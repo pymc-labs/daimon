@@ -102,7 +102,7 @@ async def reached_by(
         on = review.usable(reach, noted)
         found.append(
             AgentServer(
-                reach.rule_name,
+                reach.handle,
                 conn.url,
                 conn,
                 {row.name: True for row in on},

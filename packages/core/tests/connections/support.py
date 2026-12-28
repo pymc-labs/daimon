@@ -12,8 +12,6 @@ from daimon.core.stores.connections import (
     ConnectionRow,
     ShareRow,
 )
-from daimon.core.stores.domain import FeatureTarget
-from daimon.core.stores.feature_values import set_feature_value
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
@@ -57,15 +55,3 @@ async def named_space(
         space = Space(id=uuid.uuid4(), tenant_id=tenant_id, kind="space", label=label)
         session.add(space)
     return space.id
-
-
-async def rooms_on(
-    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, value: str = "on"
-) -> None:
-    """Rooms with outside people is on: Discord can then say which channels people from outside
-    read, which opening a connection needs."""
-    async with sessions.begin() as session:
-        await set_feature_value(
-            session, target=FeatureTarget("workspace"), key="audience_hold", value=value,
-            set_by=None, surface="cli", tenant_id=tenant_id,
-        )  # fmt: skip

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Final, Literal
@@ -148,19 +148,6 @@ def free_key(name: str, taken: Collection[str]) -> str:
     return key
 
 
-def room_names(
-    connections: Iterable[ConnectionRow], taken: Collection[str] = ()
-) -> dict[uuid.UUID, str]:
-    """Each connection by its name, numbered only among these and `taken`. Where people from
-    outside read, a key like `crm-2` would tell of a `crm` that is hidden there."""
-    used = set(taken)
-    names: dict[uuid.UUID, str] = {}
-    for conn in connections:
-        names[conn.id] = free_key(conn.name, used)
-        used.add(names[conn.id])
-    return names
-
-
 def shown_host(conn: ConnectionRow) -> str:
     """Where a connection lives, as everyone who sees it reads it: the host of its address, or
     the name an operator gave their own server, whose address is the operator's to know."""
@@ -178,16 +165,13 @@ class Reach:
     """A connection a person reaches. `needs_yes`: they never said yes to it, so nothing uses it
     for them and an agent knows only its name; `shared_by` is then who added it, where that is
     known. `shares` are the shares that name the person. `called` is an agent's older name for it,
-    where it had one. `shown` is its name in a room people from outside read, numbered only among
-    what is there, so a key never tells of a connection that is hidden. `reads_only`: guests read
-    the answer, so nothing is changed."""
+    where it had one. `reads_only`: guests read the answer, so nothing is changed."""
 
     connection: ConnectionRow
     shares: tuple[ShareRow, ...] = ()
     needs_yes: bool = False
     shared_by: str = ""
     called: str | None = None
-    shown: str | None = None
     reads_only: bool = False
 
     @property
@@ -197,12 +181,8 @@ class Reach:
 
     @property
     def handle(self) -> str:
-        """The one name that is only its own for whoever reaches it, as a caller says it."""
-        return self.shown or self.rule_name
-
-    @property
-    def rule_name(self) -> str:
-        """The name tool rules go by: never the room's, which may be another connection's key."""
+        """The one name that is only its own for whoever reaches it. Tool rules and call records
+        go by it."""
         return self.called or self.connection.key
 
     @property
@@ -256,7 +236,6 @@ __all__ = [
     "may_resume",
     "needs_yes",
     "own_account",
-    "room_names",
     "shown_address",
     "shown_host",
 ]

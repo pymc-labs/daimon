@@ -15,14 +15,10 @@ from daimon.core.stores import (
     agent_tool_rules,
     connection_approvals,
     connection_moves,
-    connection_openings,
-    connections,
     workflow_proposals,
     workflows,
 )
 from daimon.core.stores.accounts import get_account
-from daimon.core.stores.connection_openings import Channel
-from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolSafetyPolicy
 from daimon.core.turn.approvals import unattended_decider
@@ -58,15 +54,10 @@ def _action(tool_id: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _scene(
-    db_session: AsyncSession,
-    nodes: dict[str, Any],
-    *,
-    offers: Any = TOOLS,
-    home: str | None = None,
-    **shared: Any,
+    db_session: AsyncSession, nodes: dict[str, Any], *, offers: Any = TOOLS, **shared: Any
 ) -> tuple[World, SharedConnection, McpToolClient]:
     """A flow whose agent has nothing in its definition and Docs as a connection everyone has."""
-    world = await make_world(db_session, nodes, next(iter(nodes)), home=home)
+    world = await make_world(db_session, nodes, next(iter(nodes)))
     await world.grant_all()
     async with world.sm.begin() as session:
         tenant = await get_tenant(session, world.tenant_id)
@@ -377,35 +368,6 @@ async def test_a_steps_tool_list_is_checked_on_the_tool_behind_use_tool(
 
     assert [result.allow for result in said] == [True, False, False, False, True], said
     assert all(LISTED_ONLY in str(result.deny_message) for result in said[1:4]), said
-
-
-@pytest.mark.parametrize(("listed", "runs"), [("docs/search", False), ("docs-2/search", True)])
-async def test_a_steps_tool_list_goes_by_the_key_not_the_name_a_room_shows(
-    db_session: AsyncSession, listed: str, runs: bool
-) -> None:
-    """In a client's channel the connection `docs-2` is shown as `docs`: a list for the `docs`
-    that is hidden there does not let it run."""
-    room = "100"
-    world, _, tools = await _scene(db_session, _step(tools=[listed], at="home"), home=room)
-    second = await share_connection(
-        world.sm, world.settings, tenant_id=world.tenant_id, server=FakeServer(TOOLS),
-        name="docs-2",
-    )  # fmt: skip
-    async with world.sm.begin() as session:
-        await connections.rename(
-            session, tenant_id=world.tenant_id, connection_id=second.conn.id, name="Docs"
-        )
-        await mark_channel_shared(
-            session, tenant_id=world.tenant_id, platform="discord", channel_id=room, source="platform"
-        )  # fmt: skip
-        await connection_openings.open_in(
-            session, tenant_id=world.tenant_id, connection_id=second.conn.id,
-            channel=Channel("discord", room),
-        )  # fmt: skip
-
-    said, _ = await _decide(world, tools, _use("search", q="x"))
-
-    assert [result.allow for result in said] == [runs], said
 
 
 @pytest.mark.parametrize(

@@ -6,7 +6,6 @@ import { toast } from "sonner"
 import { Ago, CopyButton } from "@/components/common"
 import { AgentLink } from "@/components/links"
 import { PanelHead, PanelSection } from "@/components/panel"
-import { MultiPicker } from "@/components/picker"
 import { Empty } from "@/components/filters"
 import { QueryState, Rows } from "@/components/QueryState"
 import { Button } from "@/components/ui/button"
@@ -15,7 +14,6 @@ import { Switch } from "@/components/ui/switch"
 import { ApiError, api } from "@/lib/api"
 import { useConfirm } from "@/lib/confirm"
 import { useParam } from "@/lib/filters"
-import { channelLabel } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { Pill } from "../agents/bits"
 import { BASE, KEY, SIGN_IN, linkTab, useWrite } from "./connection-words"
@@ -88,7 +86,7 @@ function Open({ c }: { c: Connection }) {
       <PanelSection><Details c={c} /></PanelSection>
       {c.can.edit && <Block title="Who can use it"><Shares c={c} /></Block>}
       {c.can.admin && <Preapproved c={c} />}
-      {c.outside && <Outside c={c} outside={c.outside} />}
+      {c.can.outside && c.everyone && <Outside c={c} />}
       {!before && <ConnectionTools c={c} />}
       {c.skill_list.length > 0 && (
         <Block title="Skills"><ul className="space-y-1.5 text-sm">{c.skill_list.map((s) => <li key={s.uri} className="truncate">{s.name}</li>)}</ul></Block>
@@ -152,16 +150,16 @@ function KeyRow({ c }: { c: Connection }) {
   )
 }
 
-/** The channels it is open in while people from outside read there, for an admin to change. */
-function Outside({ c, outside }: { c: Connection; outside: NonNullable<Connection["outside"]> }) {
-  const set = useWrite((b: { channel_id: string; outside: boolean }) => api.put<Connection>(path(c, "/outside"), b), () => toast("Saved"))
-  const items = [...new Map([...outside.open_in, ...outside.channels].map((ch) => [ch.id, { id: ch.id, label: channelLabel(ch.name) }])).values()]
+/** One switch for people from outside the team, who read in a room they share with it. */
+function Outside({ c }: { c: Connection }) {
+  const set = useWrite((outside: boolean) => api.put<Connection>(path(c, "/outside"), { outside }), (d) => toast(d.outside ? "Opened to people from outside" : "Closed to people from outside"))
+  const on = set.isPending ? (set.variables ?? c.outside) : c.outside
   return (
     <Block title="People from outside">
-      <MultiPicker
-        items={items} value={outside.open_in.map((ch) => ch.id)} disabled={set.isPending} placeholder="Search channels" addLabel="Add channel"
-        onAdd={(id) => set.mutate({ channel_id: id, outside: true })} onRemove={(id) => set.mutate({ channel_id: id, outside: false })}
-      />
+      <label className="flex min-h-8 items-center justify-between gap-3 text-sm">
+        <span className="min-w-0">Anyone can use it in rooms people from outside read</span>
+        <Switch checked={on} disabled={set.isPending} onCheckedChange={(v) => set.mutate(v)} aria-label="People from outside" />
+      </label>
     </Block>
   )
 }
@@ -183,12 +181,7 @@ function Preapproved({ c }: { c: Connection }) {
 function Shares({ c }: { c: Connection }) {
   const add = useWrite((b: ShareBody) => api.post<Share>(path(c, "/shares"), b), () => toast("Shared"))
   const drop = useWrite((shareId: string) => api.del(path(c, `/shares/${shareId}`)))
-  return (
-    <>
-      <ShareEditor shares={c.shares} leaveOut={[c.added_by?.id]} spacesOnly={c.spaces_only} disabled={add.isPending || drop.isPending} onAdd={(b) => add.mutate(b)} onRemove={(s) => drop.mutate(s.id)} />
-      {!c.spaces_only && c.outside?.open_in.length ? <p className="mt-2 text-xs text-muted-foreground">Sharing with everyone lets people from outside use it where it is open.</p> : null}
-    </>
-  )
+  return <ShareEditor shares={c.shares} leaveOut={[c.added_by?.id]} spacesOnly={c.spaces_only} disabled={add.isPending || drop.isPending} onAdd={(b) => add.mutate(b)} onRemove={(s) => drop.mutate(s.id)} />
 }
 
 function SignInRow({ c }: { c: Connection }) {

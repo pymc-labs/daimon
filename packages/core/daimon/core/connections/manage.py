@@ -3,8 +3,8 @@
 Each function takes an `Actor` and answers with an outcome a route or a chat tool can show:
 `Done` or `Refused` (plain words ending in what to do). Everything applies at once. Whoever added
 a connection manages it, and so do admins: they share it, stop sharing it, pause and remove it.
-Only an admin says what a tool may do, whether everyone may use it without a question, and where it
-works for people from outside (`connections.openings`).
+Only an admin says what a tool may do, whether everyone may use it without a question, and whether
+people from outside may.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from daimon.core.connections.access import (
     list_shares,
     on_the_team_in,
     set_space_entry,
+    shares_of,
 )
 from daimon.core.connections.declared import looks_declared, mixes_alphabets, within
 from daimon.core.connections.model import (
@@ -50,7 +51,7 @@ from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_oauth.urls import McpUrlError, assert_public_https_url
 from daimon.core.mcp_server_url import same_mcp_url
-from daimon.core.stores import connection_approvals, connection_consents, connection_openings
+from daimon.core.stores import connection_approvals, connection_consents
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
@@ -66,6 +67,7 @@ from daimon.core.stores.connections import (
 from daimon.core.stores.connector_tokens import delete_connector_tokens_for_agent
 from daimon.core.stores.domain import ChatPlatform, CredentialRequestRow
 from daimon.core.stores.identity import list_principals_by_external_ids, platform_external_ids
+from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.spaces import space_ids
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import get_mcp_server_name_rejection
@@ -78,10 +80,6 @@ ConnectionStatus = Literal["ready", "needs_key", "paused", "withdrawn"]
 
 SPACES_ONLY: Final = "This connection can only be shared with a Space."
 ONLY_THE_TEAM: Final = "Only the team can share with everyone. Ask an admin."
-ONLY_ADMIN_WIDENS: Final = (
-    "This connection is open in channels where people from outside read, so only an admin can "
-    "share it with everyone. Ask an admin."
-)
 ADMIN_PAUSED: Final = "An admin paused this connection. Ask an admin to turn it on again."
 _BUSY: Final = "The access settings changed at the same moment. Nothing changed. Try again."
 
@@ -236,19 +234,6 @@ async def _audience_problem(
     return None
 
 
-async def widening_refusal(
-    session: AsyncSession, actor: Actor, conn: ConnectionRow, audience: Audience
-) -> Refused | None:
-    """Sharing with everyone makes what is open in a channel work for the people from outside who
-    read there: only an admin does that."""
-    if audience != "everyone" or actor.admin:
-        return None
-    opened = await connection_openings.list_channels(
-        session, tenant_id=conn.tenant_id, connection_id=conn.id
-    )
-    return Refused(ONLY_ADMIN_WIDENS) if opened else None
-
-
 async def share(
     deps: Deps,
     actor: Actor,
@@ -294,8 +279,6 @@ async def share_in(
         return Refused(f"The person who added {conn.name} already reaches it.")
     if conn.withdrawn:
         return Refused(f"{conn.name} is not set up any more. Ask whoever runs Daimon.")
-    if (widening := await widening_refusal(session, actor, conn, audience)) is not None:
-        return widening
     if conn.kept_to_spaces:
         if space_id is None:
             return Refused(SPACES_ONLY)
@@ -372,6 +355,53 @@ async def set_preapproved(
     if preapproved:
         return Done(f"Nobody is asked before {conn.name} is used for them.")
     return Done(f"Each person is asked once before {conn.name} is used for them.")
+
+
+_OUTSIDE_AUDIT: Final = "connection_outside"
+NOT_TEAM_WIDE: Final = "Share this connection with everyone here first."
+
+
+async def set_outside(
+    deps: Deps, actor: Actor, connection_id: uuid.UUID, *, outside: bool
+) -> Outcome:
+    """Let people from outside the team use the connection where they read, or stop. Only an
+    admin decides, and only while everyone here has it: it goes off when that share ends.
+    Each try is audited."""
+    async with deps.sessions.begin() as session:
+        conn = await _connection(session, actor, connection_id)
+        if conn is None:
+            return Refused(GONE)
+        if conn.kept_to_spaces:
+            return Refused(SPACES_ONLY)
+        team_wide = any(s.audience == "everyone" for s in await shares_of(session, conn))
+        changed = actor.admin and (team_wide or not outside)
+        if changed:
+            await store.set_outside(
+                session, tenant_id=conn.tenant_id, connection_id=conn.id, outside=outside
+            )
+            conn = await _connection(session, actor, connection_id) or conn
+        person = actor.person
+        await append_event(
+            session,
+            tenant_id=conn.tenant_id,
+            account_id=person.account_id,
+            agent_id=None,
+            platform=person.platform,
+            platform_user_id=person.platform_user_id,
+            tool_name=_OUTSIDE_AUDIT,
+            operation=_OUTSIDE_AUDIT,
+            outcome="allowed" if changed else "denied",
+            reason=("on" if outside else "off")
+            if changed
+            else ("not_team_wide" if actor.admin else "not_admin"),
+            scope=f"connection:{conn.id}",
+        )
+    if not actor.admin:
+        return Refused(ADMIN_ONLY)
+    if not changed:
+        return Refused(NOT_TEAM_WIDE)
+    can = "can now" if outside else "can no longer"
+    return Done(f"People from outside {can} use {conn.name}.", connection=conn)
 
 
 async def set_tools(

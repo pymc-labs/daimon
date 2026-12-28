@@ -11,8 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
 
@@ -59,8 +58,6 @@ Sessions = async_sessionmaker[AsyncSession]
 #: What an agent reads of a connection its person does not reach, where an admin may see it.
 NOT_SHARED: Final = "It is not shared with them, so I can't use it. They can see it in the web app."
 
-NOT_CLEAR: Final = "I can't tell which connection that is. Do this in the web app."
-
 
 @dataclass(frozen=True, slots=True)
 class Entry:
@@ -76,11 +73,10 @@ class Entry:
     via: tuple[ShareRow, ...] = ()
     needs_yes: bool = False
     shared_by: str = ""
-    shown: str | None = None
 
     @property
     def handle(self) -> str:
-        return self.shown or self.connection.key
+        return self.connection.key
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -123,17 +119,11 @@ def _entry(
 
 
 async def listing(
-    sessions: Sessions,
-    actor: Actor,
-    *,
-    now: datetime,
-    only: frozenset[uuid.UUID] | None = None,
-    shown: Mapping[uuid.UUID, str] | None = None,
+    sessions: Sessions, actor: Actor, *, now: datetime, only: frozenset[uuid.UUID] | None = None
 ) -> list[Entry]:
     """The connections the reader sees, in the workspace's order: all of them for an admin,
     otherwise those they reach. `only` is what a room may hear of (`agent_use.shown_in`), each
-    as anyone who only reaches it sees it. `shown` are the names a room people from outside read
-    goes by (`agent_use.room_handles`), so no key tells of a connection hidden there."""
+    as anyone who only reaches it sees it."""
     tenant_id = actor.person.tenant_id
     reaches: dict[uuid.UUID, Reach] = {}
     if only is None:
@@ -144,12 +134,7 @@ async def listing(
         shares = await list_shares(session, tenant_id=tenant_id)
     seen = only if only is not None else None if actor.admin else reaches.keys()
     return [
-        replace(
-            _entry(
-                actor, conn, shares, only is None and manages(actor, conn), reaches.get(conn.id)
-            ),
-            shown=None if shown is None else shown.get(conn.id),
-        )
+        _entry(actor, conn, shares, only is None and manages(actor, conn), reaches.get(conn.id))
         for conn in connections
         if seen is None or conn.id in seen
     ]
@@ -162,18 +147,13 @@ async def named(
     *,
     now: datetime,
     only: frozenset[uuid.UUID] | None = None,
-    shown: Mapping[uuid.UUID, str] | None = None,
-    quiet: bool = False,
 ) -> Entry | Refused:
     """The connection the reader names, by handle, else by a name only one has. Only what they
     see is searched, so nobody learns of one they do not reach; `only` is `listing`'s, and in a
-    room a hidden one gets the same answer as one that does not exist. `quiet`: people from
-    outside may read the answer, so a name of none and one of several get one answer. A card and
-    the call it approves both find it here."""
-    entries = await listing(sessions, actor, now=now, only=only, shown=shown)
+    room a hidden one gets the same answer as one that does not exist. A card and the call it
+    approves both find it here."""
+    entries = await listing(sessions, actor, now=now, only=only)
     found = pick(entries, name, missing=UNKNOWN if only is None else PRIVATE_ONLY)
-    if quiet and isinstance(found, Refused):
-        return Refused(NOT_CLEAR)
     if found == Refused(UNKNOWN):
         return Refused(await unread_note(sessions, actor, now=now) or UNKNOWN)
     return found

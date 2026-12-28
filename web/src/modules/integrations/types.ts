@@ -85,13 +85,13 @@ export type Connection = ConnectionRow & {
   has_key: boolean
   /** The reader's own sign-in, for "Each person signs in". */
   signed_in: boolean
-  /** The channels it is open in while people from outside read there, and those it can be opened in. Null for all but an admin, and where there is neither. */
-  outside: { open_in: Ref[]; channels: Ref[] } | null
+  /** People from outside use it where they read. */
+  outside: boolean
   tools: ConnectionTool[]
   skill_list: ConnectionSkill[]
   knowledge: { uri: string; name: string }[]
-  /** `admin`: set tool levels and whether anybody is asked first. `stop`: the reader's own yes can be taken back. */
-  can: { edit: boolean; resume: boolean; stop: boolean; admin: boolean }
+  /** `admin`: set tool levels and whether anybody is asked first. `stop`: the reader's own yes can be taken back. `outside`: the reader may switch it for people from outside, which only an admin may and never for a connection kept to Spaces. */
+  can: { edit: boolean; resume: boolean; stop: boolean; outside: boolean; admin: boolean }
   /** Why what is shown may be out of date, in plain words. */
   note: string | null
 }

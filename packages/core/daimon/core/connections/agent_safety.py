@@ -37,7 +37,6 @@ from daimon.core.connections.declared import own_card_server
 from daimon.core.connections.here import readers
 from daimon.core.connections.manage_card import TOO_LONG, manage_card
 from daimon.core.connections.model import Actor, Offered, Reach, Refused
-from daimon.core.connections.openings import admin_of, channel_asked_in
 from daimon.core.connections.words import USES
 from daimon.core.stores import connection_moves
 from daimon.core.stores.connections import ConnectionRow
@@ -79,7 +78,7 @@ def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn)
     async def verdict(reach: Reach, tool: Offered, arguments: Mapping[str, JsonValue]) -> Rule:
         call = ToolCall(
             tool_use_id="connection",
-            server_name=reach.rule_name,
+            server_name=reach.handle,
             tool_name=tool.name,
             input=dict(arguments),
         )
@@ -100,7 +99,7 @@ def runs_alone(policy: ToolSafetyPolicy, turn: AgentTurn, reach: Reach, tool: Of
         and not conn.kept_to_spaces
         and any(
             unattended_write_listed(policy, server_name=name, tool_name=tool.name)
-            for name in (reach.rule_name, conn.key)
+            for name in (reach.handle, conn.key)
         )
     )
 
@@ -138,7 +137,7 @@ async def safety_of(
         names = await names_of(sessions, reach)
     except Exception:  # named boundary: as a rule that cannot be read, it refuses or asks
         log.warning("connection.names_read_failed", exc_info=True)
-        names, unread = [reach.rule_name], True
+        names, unread = [reach.handle], True
     found = [
         await _judged(
             sessions,
@@ -162,7 +161,7 @@ async def names_of(sessions: Sessions, reach: Reach) -> list[str]:
         rows = await connection_moves.list_moves(
             session, tenant_id=conn.tenant_id, connection_id=conn.id
         )
-    return list(dict.fromkeys((reach.rule_name, conn.key, *(row.name for row in rows))))
+    return list(dict.fromkeys((reach.handle, conn.key, *(row.name for row in rows))))
 
 
 async def _judged(
@@ -229,13 +228,11 @@ async def connection_card(
     now. A connection that cannot be used here is refused in the words its name alone gets, so
     no card names it. A change the server declares a card for gets that card."""
     if call.tool_name in CONNECTION_MANAGE_TOOLS:
-        opens = call.tool_name == "change_connection" and call.input.get("outside") is not None
-        if opens and isinstance(channel := channel_asked_in(turn), Refused):
-            return channel
-        if turn.person is None or not (turn.asks or turn.present):
+        if turn.person is None or not turn.asks:
             return Refused(ask_in_person(settings, turn))
-        actor = Actor(turn.person, await admin_of(sessions, settings, turn, admin=admin))
-        return await manage_card(sessions, settings.mcp_identity, client, actor, call, turn=turn)
+        return await manage_card(
+            sessions, settings.mcp_identity, client, Actor(turn.person, admin), call
+        )
     use = await agent_use(sessions, settings, turn, now=datetime.now(UTC))
     if isinstance(use, Refused):
         return use

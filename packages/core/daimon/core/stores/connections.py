@@ -57,6 +57,7 @@ class ConnectionRow(BaseModel):
     paused: bool
     paused_by: uuid.UUID | None = None
     preapproved: bool = False
+    outside: bool = False
     answers_per_person: bool = False
     kept_to_spaces: bool = False
     withdrawn: bool = False
@@ -194,13 +195,6 @@ async def _update_connection(
     return _changed(result)
 
 
-async def rename(
-    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, name: str
-) -> bool:
-    """Call the connection something else; its key stays."""
-    return await _update_connection(session, tenant_id, connection_id, name=name)
-
-
 async def rename_key(
     session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, key: str
 ) -> bool:
@@ -317,6 +311,19 @@ async def set_preapproved(
     return await _update_connection(session, tenant_id, connection_id, preapproved=preapproved)
 
 
+async def set_outside(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, outside: bool
+) -> bool:
+    """Let people from outside the team use the connection (or not). Checks nothing: the
+    admin's request does, and the move writes it for less. Off ends the channel yeses with no
+    person."""
+    if not outside:
+        await connection_consents.end_for_connection(
+            session, connection_id=connection_id, outside=True
+        )
+    return await _update_connection(session, tenant_id, connection_id, outside=outside)
+
+
 async def add_share(
     session: AsyncSession,
     *,
@@ -371,7 +378,7 @@ async def get_share(
 
 
 async def drop_share(session: AsyncSession, *, tenant_id: uuid.UUID, share_id: uuid.UUID) -> bool:
-    """Delete a share. Once it is not everyone's, nothing the move kept for guests is left."""
+    """Delete a share. The outside switch of a connection with no share to everyone is off."""
     dropped = (
         await session.execute(
             delete(ConnectionShare)
@@ -383,7 +390,7 @@ async def drop_share(session: AsyncSession, *, tenant_id: uuid.UUID, share_id: u
         return False
     connection_id, audience = dropped
     if connection_id is not None and audience == "everyone":
-        await connection_consents.end_for_guests(session, connection_id=connection_id)
+        await set_outside(session, tenant_id=tenant_id, connection_id=connection_id, outside=False)
     return True
 
 

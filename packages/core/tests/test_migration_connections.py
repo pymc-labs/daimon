@@ -36,7 +36,6 @@ def _run(step: str, slug: str = "connections") -> Callable[[Connection], None]:
 async def _before_first_use(session: AsyncSession) -> None:
     """The tables as the release before had them, empty."""
     connection = await session.connection()
-    await connection.run_sync(_run("downgrade", "connection_openings"))
     await connection.run_sync(_run("downgrade", "connections_first_use"))
 
 

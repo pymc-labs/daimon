@@ -104,21 +104,32 @@ async def test_a_channel_ends_with_the_person_the_connection_and_the_agent(
     assert await _holds(db_session, other, wiki), "another agent keeps its own"
 
 
-async def test_what_the_move_kept_for_people_from_outside_ends_with_the_share_to_everyone(
+async def test_the_outside_switch_and_its_channels_end_with_the_share_to_everyone(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session)
-    ana, docs = await make_account(db_session, tenant=tenant), await _connection(db_session, tenant)
+    docs = await _connection(db_session, tenant)
+    assert not docs.outside, "off until an admin turns it on"
     ids = {"tenant_id": tenant.id, "connection_id": docs.id}
     everyone = await connection_store.add_share(
         db_session, **ids, audience="everyone", requested_by=None
     )
-    hers, theirs = _channel(tenant, ana), _channel(tenant, None)
-    for key in (hers, theirs):
-        await connection_consents.allow(db_session, key, docs.id)
-    await connection_store.drop_share(db_session, tenant_id=tenant.id, share_id=everyone.id)
-    assert await _holds(db_session, hers, docs), "a team member's own stays"
-    assert not await _holds(db_session, theirs, docs)
+
+    async def outside() -> bool:
+        found = await connection_store.get_connection(db_session, **ids)
+        assert found is not None
+        return found.outside
+
+    channel = _channel(tenant, None)
+    for turn_off in ("switch", "share"):
+        await connection_store.set_outside(db_session, **ids, outside=True)
+        await connection_consents.allow(db_session, channel, docs.id)
+        assert await outside()
+        if turn_off == "switch":
+            await connection_store.set_outside(db_session, **ids, outside=False)
+        else:
+            await connection_store.drop_share(db_session, tenant_id=tenant.id, share_id=everyone.id)
+        assert not await outside() and not await _holds(db_session, channel, docs), turn_off
 
 
 async def _ask(

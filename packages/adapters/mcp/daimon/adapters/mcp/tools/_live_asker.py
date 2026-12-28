@@ -22,7 +22,7 @@ from daimon.adapters.mcp.tools._call_place import placed_turn
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
 from daimon.core.agent_chat_turns import conversation_of_scope
 from daimon.core.call_place import CallPlace, of_bound_key, of_personal
-from daimon.core.connections.agent_use import AgentTurn, owner_turn, turn_of, usable_in_room
+from daimon.core.connections.agent_use import AgentTurn, owner_turn, turn_of
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores import session_settle_state as settle_state
 from daimon.core.stores.domain import TurnOriginRow
@@ -116,15 +116,4 @@ async def live_asker(runtime: McpRuntime, auth: AuthIdentity) -> Asking | None:
     return Asking(turn, None if chat is None else origin)
 
 
-async def usable_here(runtime: McpRuntime, auth: AuthIdentity) -> frozenset[uuid.UUID] | None:
-    """The connections a refusal may name where the agent works now: None for all of them, but
-    where people from outside read, or nobody can say, only those usable there."""
-    asking = await live_asker(runtime, auth)
-    if asking is None:
-        return None
-    return await usable_in_room(
-        runtime.session_factory, runtime.settings, asking.turn, now=datetime.now(UTC)
-    )
-
-
-__all__ = ["Asking", "live_asker", "usable_here"]
+__all__ = ["Asking", "live_asker"]

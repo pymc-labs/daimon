@@ -16,7 +16,7 @@ from daimon.core._models import FeatureValue, Space
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.config import McpIdentitySettings
-from daimon.core.connections import declared, manage, openings
+from daimon.core.connections import declared, manage
 from daimon.core.connections.access import list_shares, reachable
 from daimon.core.connections.agent_safety import connection_card
 from daimon.core.connections.agent_use import AgentTurn
@@ -38,7 +38,6 @@ from daimon.core.stores.access_policy import (
     load_access_policy_and_revision,
     set_access_policy,
 )
-from daimon.core.stores.connection_openings import Channel
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -54,7 +53,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ..stores.test_discord_raw_facts import FACTS
 from ..test_door_selection import REVISE
 from .conftest import World
-from .support import NOW, rooms_on
+from .support import NOW
 from .test_agent_use import DM, ROOM
 
 Sessions = async_sessionmaker[AsyncSession]
@@ -436,11 +435,7 @@ async def test_a_data_server_is_shared_with_a_space_and_nobody_else(place: Place
         place.deps, place.admin, conn.id, audience="person", person_id=place.outsider.account_id
     )
     assert named == only
-    await rooms_on(place.deps.sessions, place.tenant_id)
-    opened = await openings.set_outside(
-        place.deps, place.admin, conn.id, channel=Channel("discord", "100"), outside=True
-    )
-    assert opened == Refused(openings.NOT_FOR_OUTSIDE)
+    assert await manage.set_outside(place.deps, place.admin, conn.id, outside=True) == only
     assert await place.entries() == {"north": (), "south": ()}
 
 

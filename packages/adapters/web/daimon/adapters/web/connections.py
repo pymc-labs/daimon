@@ -22,7 +22,7 @@ from daimon.adapters.web.faces import avatars_of
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import agent_editing
 from daimon.core.agent_editing import AgentEditError
-from daimon.core.connections import approval, calls, connect, keys, manage, openings, sign_in, views
+from daimon.core.connections import approval, calls, connect, keys, manage, sign_in, views
 from daimon.core.connections import deps as connection_deps
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect_card import shown_of
@@ -154,15 +154,8 @@ class Can(BaseModel):
     edit: bool
     resume: bool
     stop: bool
+    outside: bool
     admin: bool
-
-
-class Outside(BaseModel):
-    """`open_in`: the channels it is open in while people from outside read there. `channels`:
-    those an admin can open it in."""
-
-    open_in: list[Ref]
-    channels: list[Ref]
 
 
 class Connection(Row):
@@ -170,7 +163,7 @@ class Connection(Row):
     created_at: datetime
     has_key: bool
     signed_in: bool
-    outside: Outside | None
+    outside: bool
     tools: list[Tool]
     skill_list: list[Skill]
     knowledge: list[Knowledge]
@@ -219,7 +212,6 @@ class ToolsBody(BaseModel):
 
 
 class OutsideBody(BaseModel):
-    channel_id: str
     outside: bool
 
 
@@ -383,21 +375,6 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             named = (await space_ids(db, tenant_id=tenant_id)).named
         return _Names(people, {id_: label for label, id_ in named.items()})
 
-    async def outside_of(actor: Actor, entry: views.Entry) -> Outside | None:
-        """Where the connection is open to channels people from outside read: for admins, and
-        only where there is one to open or to close."""
-        if not actor.admin or entry.connection.withdrawn:
-            return None
-        found = await openings.openings(runtime.sessionmaker, entry.connection)
-        no = openings.refusal(entry.connection, entry.shares) is not None
-        choices = {} if no else found.choices
-        if not found.open_in and not choices:
-            return None
-        return Outside(
-            open_in=[Ref(id=id_, name=name or "") for id_, name in found.open_in.items()],
-            channels=[Ref(id=id_, name=name) for id_, name in choices.items()],
-        )
-
     async def connection_doc(actor: Actor, connection_id: uuid.UUID) -> Connection:
         found = await views.detail(deps(), actor, connection_id)
         if found is None:
@@ -430,7 +407,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             created_at=conn.created_at,
             has_key=conn.key_ciphertext is not None,
             signed_in=found.signed_in,
-            outside=await outside_of(actor, found.entry),
+            outside=conn.outside,
             tools=tools,
             skill_list=[Skill(uri=s.uri, name=s.name) for s in found.skills],
             knowledge=[Knowledge(uri=address, name=name) for name, address in found.knowledge],
@@ -438,6 +415,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                 edit=found.can_edit,
                 resume=found.can_resume,
                 stop=found.can_stop,
+                outside=actor.admin and not conn.kept_to_spaces and not conn.withdrawn,
                 admin=found.can_set_tools,
             ),
             note=found.note,
@@ -709,13 +687,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         await settle(
             actor,
             "outside",
-            await openings.set_outside_from_web(
-                deps().changes,
-                actor,
-                connection_id,
-                channel_id=body.channel_id,
-                outside=body.outside,
-            ),
+            await manage.set_outside(deps().changes, actor, connection_id, outside=body.outside),
         )
         return await connection_doc(actor, connection_id)
 

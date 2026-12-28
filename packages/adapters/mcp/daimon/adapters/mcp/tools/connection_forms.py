@@ -195,7 +195,7 @@ async def set_connection_key_impl(
     origin_context_id: str | None,
     requested_work: str | None = None,
 ) -> str:
-    deps, actor, asking = await _asker(runtime, auth, posts_card=True)
+    deps, actor, asking = await _asker(runtime, auth)
     conn = (await _entry(deps, actor, connection)).connection
     if (refusal := keys.key_refusal(deps.changes, actor, conn)) is not None:
         raise ToolError(refusal.text)

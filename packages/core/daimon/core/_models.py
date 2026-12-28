@@ -133,8 +133,7 @@ class Tenant(Base):
     retired_at: Mapped[datetime | None]
     # No server leaves an agent's definition until an operator starts the move
     # (`connections.move`). From then until `servers_open_until` one becomes a connection with its
-    # tools approved as they are; NULL or past, they wait for an admin. The migration that drops
-    # these first refuses while a workspace is held or its days are open.
+    # tools approved as they are; NULL or past, they wait for an admin.
     servers_held: Mapped[FalseFlag]
     servers_open_until: Mapped[datetime | None]
     registered_at: Mapped[TsNow]
@@ -1020,8 +1019,8 @@ class AgentGoogleBinding(Base):
 class AgentMcpCredential(Base):
     """Agent-scoped bearer token for an external MCP server still on an agent's definition.
 
-    Nothing new is stored: `connections/move.py` makes such a server a connection. This table
-    stays until no workspace is held (`Tenant.servers_held`). Until then every
+    Nothing new is stored: `connections/move.py` makes such a server a connection, and this
+    table goes the release after. Until then every
     caller who mentions the agent gets its toolset. MA resolves the credential
     from the vault mounted on the session, and that vault is per
     (account, agent) — so a token written into only the attacher's vault leaves
@@ -8883,9 +8882,8 @@ class Connection(Base):
     says: `answers_per_person` (its answers depend on who asks), `kept_to_spaces` (its shares
     are the Spaces whose policy entry lists it) and `withdrawn` (the settings name it no
     more, so nobody reaches it). `preapproved` leaves out the question at a person's first use.
-    `paused_by` is whoever paused it, who may resume it. `outside` is unused, as `ConnectionOpening`
-    replaced it: the previous release reads it, so a later contract migration drops it.
-    `approve_until` is set on one made from a server agents already had,
+    `paused_by` is whoever paused it, who may resume it. `outside` lets it be used where people
+    from outside read. `approve_until` is set on one made from a server agents already had,
     until its first good listing: its tools keep what they could do up to that time. Erasure only
     clears who added and who paused it."""
 
@@ -9006,34 +9004,10 @@ class ConnectionApproval(Base):
     approved_at: Mapped[TsNow]
 
 
-class ConnectionOpening(Base):
-    """A channel, with its threads, where a connection may be used although people from outside
-    read there. `channel_id` is the channel's id on `platform`. `by_move` is one the move made,
-    which its undo deletes. Who opened it is in the audit log, so no person is here."""
-
-    __tablename__ = "connection_openings"
-    __table_args__ = (
-        PrimaryKeyConstraint(
-            "connection_id", "platform", "channel_id", name="pk_connection_openings"
-        ),
-        Index("ix_connection_openings_channel", "tenant_id", "platform", "channel_id"),
-    )
-
-    connection_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("connections.id", ondelete="CASCADE")
-    )
-    platform: Mapped[str]
-    channel_id: Mapped[str]
-    tenant_id: Mapped[TenantFK]
-    by_move: Mapped[FalseFlag]
-    created_at: Mapped[TsNow]
-
-
 class ConnectionConsent(Base):
-    """A channel where the move let an agent go on using a connection: for one person, whom it is
-    listed for there without being named, or with no person for people from outside, where the
-    connection is open (`ConnectionOpening`). `agent_id` is the Managed Agents id, `place_id` the
-    channel's id on `platform`. The person's erasure deletes theirs."""
+    """A channel people from outside read where the move let an agent go on using a connection.
+    `agent_id` is the Managed Agents id, `place_id` the channel's id on `platform`. With no person
+    it covers people from outside. The person's erasure deletes theirs."""
 
     __tablename__ = "connection_consents"
     __table_args__ = (

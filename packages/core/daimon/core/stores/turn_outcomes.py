@@ -136,28 +136,6 @@ async def last_started_at(session: AsyncSession, tenant_id: UUID, agent_id: str)
     ).scalar_one()
 
 
-async def list_channels_answered_in(
-    session: AsyncSession, *, tenant_id: UUID, platform: str, agent_ids: Collection[str]
-) -> list[str]:
-    """The channels, never a thread or a private chat, where one of `agent_ids` finished an answer
-    to somebody. A routine's run or another agent's question is not one."""
-    rows = await session.scalars(
-        select(TurnOutcome.channel_id)
-        .where(
-            TurnOutcome.tenant_id == tenant_id,
-            TurnOutcome.platform == platform,
-            TurnOutcome.agent_id.in_(list(agent_ids)),
-            TurnOutcome.channel_id.is_not(None),
-            TurnOutcome.reason == "completed",
-            TurnOutcome.origin.in_(("chat", "handoff")),
-            TurnOutcome.is_dm.is_(False),
-        )
-        .distinct()
-        .order_by(TurnOutcome.channel_id)
-    )
-    return [channel_id for channel_id in rows if channel_id is not None]
-
-
 # A turn counts as an answer when `turn.finished` was logged for it (the alert denominator).
 # A row from before `alertable` was stored falls back to the old reading: not a command-line
 # run, and not a boundary's catch-all (reason unknown with no error class).

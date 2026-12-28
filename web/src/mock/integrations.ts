@@ -105,8 +105,7 @@ type Rec = {
   /** Kept to its Spaces; the operator's server also has to list them. */
   kept?: boolean
   withdrawn?: boolean
-  /** The channels it is open in, by id. */
-  open_in?: string[]
+  outside?: boolean
 }
 
 const person = (id: string): Ref => ({ id, name: PEOPLE.find((p) => p.id === id)!.name })
@@ -134,7 +133,7 @@ const call = (h: number, by: string | null, name: string, outcome: "ran" | "refu
 
 const recs: Rec[] = [
   {
-    id: "cn_docs", name: "Docs search", url: "https://docs.example.com/mcp", sign_in: "none", signed_server: null, paused: false, open_in: ["c_clv"],
+    id: "cn_docs", name: "Docs search", url: "https://docs.example.com/mcp", sign_in: "none", signed_server: null, paused: false, outside: true,
     added_by: person("p_jonas"), created_at: ago(24 * 40), key: false, shares: [share("everyone")], approved: new Set(["p_maya"]),
     tools: [tool("search_docs", "Search every page of the handbook and return the best matches.", "read"), tool("get_page", "Fetch one page by its path.", "read"), tool("update_page", "Replace the text of one page.", "change", "none")],
     skill_list: [{ uri: "skill://docs/style-guide", name: "Style guide" }, { uri: "skill://docs/release-notes", name: "Release notes" }],
@@ -216,13 +215,6 @@ const row = (r: Rec): ConnectionRow => {
     needs_yes: asks, shared_by: asks ? r.added_by?.name ?? "" : "",
   }
 }
-/** The channels people from outside read. */
-const OUTSIDE: Ref[] = [{ id: "c_clv", name: "client-ventures" }, { id: "c_partners", name: "partners" }]
-const spaceOnly = (r: Rec) => !!r.kept || (r.shares.some((s) => s.audience === "space") && !r.shares.some((s) => s.audience === "everyone"))
-const outsideOf = (r: Rec): Connection["outside"] => {
-  const open_in = OUTSIDE.filter((c) => r.open_in?.includes(c.id)), channels = spaceOnly(r) ? [] : OUTSIDE
-  return !writer() || r.withdrawn || !(open_in.length + channels.length) ? null : { open_in, channels }
-}
 function detail(r: Rec): Connection {
   const m = me()!
   const mine = r.added_by?.id === m.id
@@ -232,10 +224,10 @@ function detail(r: Rec): Connection {
   return {
     ...row(r), url: !r.signed_server && manage ? r.url : null, created_at: r.created_at, has_key: r.key, signed_in: r.signed_in.has(m.id),
     tools: (manage ? r.tools : hidden ? [] : r.tools.filter((t) => levelOf(t) !== "none" && !t.instructions)).map(({ level, ...t }) => ({ ...t, level: level ?? levelOf({ ...t, level }), default: level === null })),
-    skill_list: hidden ? [] : r.skill_list, knowledge: hidden ? [] : r.knowledge, outside: outsideOf(r),
+    skill_list: hidden ? [] : r.skill_list, knowledge: hidden ? [] : r.knowledge, outside: !!r.outside,
     can: {
       edit: manage, resume: !!writer() || (mine && !r.paused), admin: !!writer(),
-      stop: reaches(r, m.id) && !(asks || r.preapproved || r.sign_in === "person") && !mine,
+      stop: reaches(r, m.id) && !(asks || r.preapproved || r.sign_in === "person") && !mine, outside: !!writer() && !r.kept && !r.withdrawn,
     },
     note: connectionsMode() === "down" ? `${r.name} did not answer. Try again in a moment.` : null,
   }
@@ -510,10 +502,10 @@ export const connectionsHandlers: HttpHandler[] = [
     const r = find(params.id)
     if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
     if (!writer()) return forbidden(ADMIN_ONLY)
-    const { channel_id, outside } = (await request.json()) as { channel_id: string; outside: boolean }
-    if (outside && spaceOnly(r)) return invalid("This connection can't work where people from outside read, because of who has it. An admin can change that in the web app.")
-    if (outside && !OUTSIDE.some((c) => c.id === channel_id)) return invalid("People from outside don't read that channel. Choose another one.")
-    r.open_in = [...(r.open_in ?? []).filter((id) => id !== channel_id), ...(outside ? [channel_id] : [])]
+    const { outside } = (await request.json()) as { outside: boolean }
+    if (r.kept) return invalid("This connection can only be shared with a Space.")
+    if (outside && !row(r).everyone) return invalid("Share this connection with everyone here first.")
+    r.outside = outside
     return HttpResponse.json(detail(r))
   }),
   // Agent shares: who else may use an agent.

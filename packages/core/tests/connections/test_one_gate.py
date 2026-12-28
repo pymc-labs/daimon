@@ -40,7 +40,6 @@ from daimon.core.stores import (
     audience_facts,
     connection_approvals,
     connection_consents,
-    connection_openings,
     connector_tokens,
     discord_raw_facts,
     workspace_members,
@@ -149,7 +148,6 @@ def _calling(name: str) -> set[str]:
 #: Who asks what an agent may use. The first four are held against the tables below; a step's
 #: call is in `workflows/test_connected.py`, the tools in the MCP adapter's own tests.
 CALLERS = {
-    "core/connections/agent_use.py",
     "core/connections/calls.py",
     "core/connections/agent_safety.py",
     "core/connections/turn_line.py",
@@ -163,17 +161,11 @@ CALLERS = {
 
 def test_what_an_agent_may_use_is_decided_in_one_place_for_a_turn_on_record() -> None:
     """A caller cannot make up for whom a turn runs or where, one place writes a person's yes,
-    and one says whether it is needed. The move alone keeps a connection listed in a channel, and
-    it and an admin's request alone open one there."""
+    and one says whether it is needed. The move alone keeps channels open."""
     assert _calling("agent_use") == CALLERS
     assert _calling("AgentTurn") == {"core/connections/agent_use.py"}
     assert _calling("connection_consents.held") == {"core/connections/agent_use.py"}
     assert _calling("connection_consents.allow") == {"core/connections/move.py"}
-    assert _calling("connection_openings.list_open_in") == {"core/connections/agent_use.py"}
-    assert _calling("connection_openings.open_in") == {
-        "core/connections/move.py",
-        "core/connections/openings.py",
-    }
     assert _calling("connection_approvals.approve") == {"core/connections/approval.py"}
     assert _calling("needs_yes") == {"core/connections/access.py"}
 
@@ -272,21 +264,23 @@ HAS: dict[str, tuple[str, bool]] = {
 }
 ROOM_TABLE: dict[str, dict[Where, str]] = {
     "everyone": {"private": "run", "space": "run", "open": "run",
-                 "outsiders": "opened", "unreadable": "opened"},
+                 "outsiders": "switch", "unreadable": "switch"},
     "space": {"private": "run", "space": "run", "open": "named",
               "outsiders": "never", "unreadable": "never"},
     "some": {"private": "run", "space": "named", "open": "named",
-             "outsiders": "opened", "unreadable": "never"},
+             "outsiders": "channel", "unreadable": "never"},
 }  # fmt: skip
 
 
-def _expected(key: str, where: Where, yes: bool, kept: bool, opened: bool) -> Shown | None:
-    """`kept`: the move keeps it listed in the channel. `opened`: in the channel too."""
+def _expected(key: str, where: Where, yes: bool, kept: bool, switch: bool) -> Shown | None:
+    """`kept`: the move keeps the channel open."""
     who, asks = HAS[key]
+    if key == "north" and where == "outsiders":
+        who = "some"  # a room outsiders read is no room of that Space
     rule = ROOM_TABLE[who][where]
     if rule == "named" and not kept:
         return "by name"
-    here = {"run": True, "named": kept, "opened": opened}
+    here = {"run": True, "named": kept, "switch": switch, "channel": switch and kept}
     if not here.get(rule, False):
         return None
     return "waiting" if asks and not yes else "usable"
@@ -337,9 +331,9 @@ class World:
         )  # fmt: skip
         return AgentTurn(place, AGENT, self.person, asks=True, own=True, asked=True)
 
-    async def set(self, where: Where, *, yes: bool, kept: bool, opened: bool) -> None:
+    async def set(self, where: Where, *, yes: bool, kept: bool, switch: bool) -> None:
         tenant_id, account_id = self.tenant.id, self.person.account_id
-        channel, under = self.turn(where).channel, self.turn(where).kept_under
+        channel = self.turn(where).channel
         async with self.sessions.begin() as s:
             await connection_consents.end_for_agent(s, agent_id=AGENT, tenant_id=tenant_id)
             await connection_approvals.delete_for_account(s, account_id=account_id)
@@ -347,11 +341,9 @@ class World:
                 ids = {"tenant_id": tenant_id, "connection_id": each}
                 if yes:
                     await connection_approvals.approve(s, account_id=account_id, **ids)
-                if channel is not None and under is not None:
-                    change = connection_openings.open_in if opened else connection_openings.close_in
-                    await change(s, channel=channel, **ids)
-                    if kept:
-                        await connection_consents.allow(s, under, each)
+                await store.set_outside(s, outside=switch, **ids)
+                if kept and channel is not None:
+                    await connection_consents.allow(s, channel, each)
 
 
 async def _company_data(world: World, *, kept_to_spaces: bool = True) -> None:
@@ -450,16 +442,16 @@ async def test_the_two_tables_hold_in_every_room_for_every_yes(
 ) -> None:
     """What people and agents may rely on: whose it is against who reads, and when it asks."""
     world = await _world(committing_sessionmaker, where)
-    for yes, kept, opened in product((False, True), repeat=3):
-        await world.set(where, yes=yes, kept=kept, opened=opened)
+    for yes, kept, switch in product((False, True), repeat=3):
+        await world.set(where, yes=yes, kept=kept, switch=switch)
         use = await agent_use(
             world.sessions, make_settings(), world.turn(where), now=datetime.now(UTC)
         )
         assert isinstance(use, AgentUse) and use.room.kind == where, use
         lists = {"usable": use.usable, "waiting": use.waiting, "by name": use.by_name}
         found = {r.connection.key: name for name, reaches in lists.items() for r in reaches}
-        expected = {key: _expected(key, where, yes, kept, opened) for key in HAS}
-        case = (where, yes, kept, opened)
+        expected = {key: _expected(key, where, yes, kept, switch) for key in HAS}
+        case = (where, yes, kept, switch)
         assert found == {key: shown for key, shown in expected.items() if shown}, case
         for key, shown in expected.items():
             runs = shown is not None and (yes or not HAS[key][1])
@@ -468,35 +460,14 @@ async def test_the_two_tables_hold_in_every_room_for_every_yes(
 
 #: A signed connection that answers by the person, which `north` has: what each room does with
 #: it, as any connection and kept to its Spaces. `reads`: no change runs there.
-@pytest.mark.parametrize("where", ["open", "outsiders", "unreadable"])
-async def test_a_person_from_outside_uses_only_what_is_opened_there_and_everyone_has(
-    committing_sessionmaker: Sessions, where: Where
-) -> None:
-    """Never an own account, one that only some or a Space has, or one kept to its Spaces."""
-    world = await _world(committing_sessionmaker, where)
-    await _company_data(world)
-    asker = replace(world.turn(where).place, person=None)
-    for opened in (False, True):
-        await world.set(where, yes=True, kept=True, opened=opened)
-        use = await agent_use(
-            world.sessions, make_settings(), AgentTurn(asker, AGENT, asked=True),
-            now=datetime.now(UTC),
-        )  # fmt: skip
-        assert isinstance(use, AgentUse) and not (use.waiting or use.by_name), use
-        works = {"all"} if opened and where == "outsiders" else set[str]()
-        assert {reach.connection.key for reach in use.usable} == works, (where, opened)
-        for key in {*HAS, "ledger"} - works:
-            assert use.find(key) == use.find("nothing"), "it is a name like any other"
-
-
 SPACE_ROOMS: dict[Where, tuple[str, str]] = {
     "private": ("run", "run"),
     "space": ("run", "run"),
     "guests": ("run", "reads"),
-    "guests, held": ("never", "never"),
-    "contained": ("never", "never"),
+    "guests, held": ("channel", "never"),
+    "contained": ("channel", "never"),
     "open": ("run", "never"),
-    "outsiders": ("never", "never"),
+    "outsiders": ("channel", "never"),
     "unreadable": ("never", "never"),
 }
 
@@ -506,7 +477,7 @@ async def test_what_is_kept_to_its_spaces_opens_only_in_their_rooms(
     committing_sessionmaker: Sessions, where: Where
 ) -> None:
     """In a room guests read, the Space's reads work and changes do not; in one that counts as
-    read from outside nothing does; and neither a yes nor an opening lets it work anywhere else."""
+    read from outside nothing does; and no yes and no switch opens it anywhere else."""
     world = await _world(committing_sessionmaker, where)
     ids = {"tenant_id": world.tenant.id}
     for to_spaces, runs in zip((False, True), SPACE_ROOMS[where], strict=True):
@@ -519,15 +490,17 @@ async def test_what_is_kept_to_its_spaces_opens_only_in_their_rooms(
                     s, audience="space", space_id=named_space_id(world.tenant.id, "north"),
                     requested_by=None, **ledger,
                 )  # fmt: skip
-        for yes, kept, opened in product((False, True), repeat=3):
-            await world.set(where, yes=yes, kept=kept, opened=opened)
+        for yes, kept, switch in product((False, True), repeat=3):
+            await world.set(where, yes=yes, kept=kept, switch=switch)
             use = await agent_use(
                 world.sessions, make_settings(), world.turn(where), now=datetime.now(UTC)
             )
             assert isinstance(use, AgentUse), use
-            usable = yes and runs != "never"
+            opened = yes and {
+                "run": True, "reads": True, "never": False, "channel": switch and kept,
+            }[runs]  # fmt: skip
             found = use.find("ledger")
-            assert isinstance(found, model.Reach) is usable, (to_spaces, yes, kept, use.room)
+            assert isinstance(found, model.Reach) is opened, (to_spaces, yes, kept, use.room)
             if isinstance(found, model.Reach):
                 read, change = [
                     decide_call(found, model.Offered("t", "", {}, kind, "ask"), "make_change",
@@ -615,7 +588,7 @@ async def test_every_caller_in_core_goes_by_the_tables(
 ) -> None:
     """What a room may not be told of is answered as a name that does not exist."""
     world = await _world(committing_sessionmaker, where)
-    await world.set(where, yes=yes, kept=False, opened=True)
+    await world.set(where, yes=yes, kept=False, switch=True)
     turn, settings, sessions = world.turn(where), make_settings(), world.sessions
     shown = {key: _expected(key, where, yes, False, True) for key in HAS}
     waits = {key for key, how in shown.items() if how == "waiting"}
