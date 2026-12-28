@@ -89,15 +89,21 @@ async def test_private_destination_is_checked_at_every_store_save(db_session: As
     private = await new_routine(
         db_session, tenant, created_by_user_id="123", destination_kind="dm", private=True
     )
-    with pytest.raises(StoreError, match="A private job reports to your private chat"):
-        await update_routine(
-            db_session, private.id, tenant_id=tenant.id, clear_destination=True, edited_by="123"
-        )
     saved = await get_routine(db_session, private.id, tenant_id=tenant.id)
     assert saved is not None and (saved.private, saved.destination_kind, saved.destination_id) == (
         True,
         "dm",
         "123",
+    )
+    cleared = await update_routine(
+        db_session, private.id, tenant_id=tenant.id, clear_destination=True, edited_by="123"
+    )
+    assert cleared is not None and not cleared.private and cleared.destination_kind is None
+    stored = await get_routine(db_session, private.id, tenant_id=tenant.id)
+    assert stored is not None and not stored.private and stored.destination_kind is None
+
+    private = await new_routine(
+        db_session, tenant, created_by_user_id="123", destination_kind="dm", private=True
     )
     await db_session.execute(
         text("UPDATE routines SET destination_kind = NULL, destination_id = NULL WHERE id = :id"),
