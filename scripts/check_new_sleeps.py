@@ -277,6 +277,8 @@ def priority(previous: Call, item: Call) -> int | None:
     same_place = previous.path == item.path and previous.scope == item.scope
     if same_place and previous.exact == item.exact:
         return 0
+    if item.opted_out:
+        return None
     if same_place and previous.timing == item.timing:
         return 1
     return 2 if previous.exact == item.exact else None

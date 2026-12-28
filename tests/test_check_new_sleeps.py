@@ -170,6 +170,47 @@ def test_brand_new_opted_out_wait_is_quiet(repo: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("destination", ["function", "file"])
+def test_new_opted_out_wait_cannot_take_moved_wait_credit(repo: Path, destination: str) -> None:
+    other = "packages/core/tests/test_other_clock.py"
+    original = "    await asyncio.wait_for(a(), 5)\n"
+    commit(repo, {TEST: HEADER + original})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    opted = "    await asyncio.wait_for(brand_new(), 5)  # sleep-ok: legacy\n"
+    moved = "import asyncio\nasync def test_other():\n" + original
+    if destination == "function":
+        commit(
+            repo,
+            {
+                TEST: HEADER
+                + opted
+                + "async def test_other():\n    if True:\n        await asyncio.wait_for(a(), 5)\n"
+            },
+        )
+    else:
+        commit(repo, {TEST: HEADER + opted, other: moved})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_opted_out_duplicate_cannot_relay_credit_to_new_wait(repo: Path) -> None:
+    wait = "    await asyncio.wait_for(a(), 5)\n"
+    old = "import asyncio\nasync def test_a():\n" + wait + "async def test_b():\n" + wait
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new = (
+        "import asyncio\nasync def test_a():\n"
+        "    await asyncio.wait_for(a(), 5)  # sleep-ok: legacy\n"
+        "    await asyncio.wait_for(brand_new(), 5)\n"
+        "async def test_b():\n    pass\n"
+    )
+    commit(repo, {TEST: new})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "1 finding(s)" in result.stdout
+    assert f"{TEST}:4:" in result.stdout
+
+
 @pytest.mark.parametrize("inside", ["        # old comment\n", "\n"])
 def test_deleted_line_inside_wait_names_duplicate_added_above(repo: Path, inside: str) -> None:
     wait = "    await asyncio.wait_for(\n        work(),\n        5,\n    )\n"
