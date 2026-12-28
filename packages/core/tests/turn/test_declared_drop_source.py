@@ -686,7 +686,9 @@ def test_custom_tool_permission_gate_requires_tools_on_another_provider(captured
             ),
         }
     )
-    assert "tools" in classify_source_obligations(source, target, environment=None)
+    obligations = classify_source_obligations(source, target, environment=None)
+    assert "tools" in obligations
+    assert "source_definition" not in obligations, "the tool must be read, not rejected"
 
 
 def test_the_agent_is_told_the_exact_model_setting_that_is_off():
