@@ -35,6 +35,8 @@ from daimon.core.credential_env import (
     assemble_env_bytes,
     github_repo_map_sha256,
     github_repo_script_sha256,
+    key_mode,
+    withheld_keys,
 )
 from daimon.core.db_transient import sqlstate
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
@@ -422,7 +424,8 @@ async def desired_snapshot_for(
     """
     async with sessionmaker() as session:
         rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_uuid)
-        rows = [row for row in rows if row.key not in ("GH_TOKEN", "GITHUB_TOKEN")]
+        github = await key_mode(session, tenant_id, agent_uuid)
+        rows = [row for row in rows if row.key not in withheld_keys(rows, github)]
         memory_store_id, personal_memory_store_id = await _desired_memory_stores(
             session,
             tenant_id=tenant_id,
@@ -498,7 +501,7 @@ async def desired_snapshot_for(
             github_repo_script_sha256() if has_multi_installation_tokens else None
         ),
         env_sha256=(
-            hash_env_bytes(assemble_env_bytes(rows)) if rows and toolset.env_file else None
+            hash_env_bytes(assemble_env_bytes(rows, github)) if rows and toolset.env_file else None
         ),
         repo_url=None,
         repo_branch=None,

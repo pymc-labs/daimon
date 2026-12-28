@@ -53,10 +53,11 @@ from daimon.core.credential_env import (
     ENV_REQUIREMENT_PREFIX,
     github_repo_map_sha256,
     github_repo_script_sha256,
-    session_env_key,
+    key_mode,
     upload_env_and_mount,
     upload_git_identity_and_mount,
     upload_github_repo_helpers_and_mount,
+    withheld_keys,
 )
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ACCOUNT,
@@ -437,6 +438,19 @@ async def project_session_resources(
         keys = await agent_files.list_agent_file_revisions(
             session, tenant_id=tenant_id, agent_id=agent_uuid
         )
+        github = await key_mode(session, tenant_id, agent_uuid) if app_mode else "keep"
+        withheld: set[str] = (
+            withheld_keys(
+                await agent_files.list_agent_files(
+                    session, tenant_id=tenant_id, agent_id=agent_uuid
+                ),
+                github,
+            )
+            if github == "person"
+            else {"GH_TOKEN", "GITHUB_TOKEN"}
+            if github == "app"
+            else set()
+        )
         credentials = (
             await credential_store.list_credential_revisions(
                 session, tenant_id=tenant_id, agent_id=agent_uuid
@@ -518,7 +532,7 @@ async def project_session_resources(
     requirements: list[ResourceBinding] = []
     generations: list[tuple[str, dt.datetime]] = []
     for key, updated in keys:
-        if session_env_key(key, exclude_github=app_mode):
+        if key not in withheld:
             identity = f"{ENV_REQUIREMENT_PREFIX}{tenant_id}:{agent_uuid}:{key}"
             requirements.append(
                 ResourceBinding(

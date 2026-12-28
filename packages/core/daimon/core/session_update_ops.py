@@ -55,7 +55,7 @@ from daimon.core.agent_mcp_credentials import (
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import GithubAppSettings, McpSettings
 from daimon.core.connector_relay import relay_url as connector_url
-from daimon.core.credential_env import assemble_env_bytes, upload_env_file
+from daimon.core.credential_env import assemble_env_bytes, key_mode, upload_env_file, withheld_keys
 from daimon.core.errors import DaimonError
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.github_app_session import rotate_live_app_tokens
@@ -222,14 +222,20 @@ async def _replace_env_file(
     which is what a fresh session for it would mount, as does `agent_env_file` Off.
     """
     rows: list[AgentFileRow] = []
-    if op.keep:
-        async with sessionmaker() as session:
+    async with sessionmaker() as session:
+        github = (
+            await key_mode(session, tenant_id, agent_uuid)
+            if snapshot.github_mode == "app"
+            else "keep"
+        )
+        if op.keep:
             rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_uuid)
-    if snapshot.github_mode == "app":
-        rows = [row for row in rows if row.key not in ("GH_TOKEN", "GITHUB_TOKEN")]
+    rows = [row for row in rows if row.key not in withheld_keys(rows, github)]
 
     file_id = (
-        await upload_env_file(anthropic, sessionmaker, rows=rows, scope=scope) if rows else None
+        await upload_env_file(anthropic, sessionmaker, rows=rows, github=github, scope=scope)
+        if rows
+        else None
     )
     cleared = snapshot.model_copy(
         update={"env_sha256": None, "env_file_id": None, "env_resource_id": None}
@@ -264,7 +270,7 @@ async def _replace_env_file(
 
     return snapshot.model_copy(
         update={
-            "env_sha256": hash_env_bytes(assemble_env_bytes(rows)),
+            "env_sha256": hash_env_bytes(assemble_env_bytes(rows, github)),
             "env_file_id": file_id,
             "env_resource_id": added.id,
         }

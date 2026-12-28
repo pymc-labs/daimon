@@ -18,6 +18,7 @@ import importlib.resources
 import re
 import shlex
 import uuid
+from typing import Literal
 
 import structlog
 from anthropic import AsyncAnthropic
@@ -26,6 +27,7 @@ from anthropic.types.beta.beta_managed_agents_file_resource_params import (
     BetaManagedAgentsFileResourceParams,
 )
 from daimon.core.env_file import env_row_skip_reason, serialize_env_file
+from daimon.core.features.staged import github_person_mode
 from daimon.core.github_app_auth import BotIdentity
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import upload_credential_file
@@ -44,6 +46,39 @@ GITHUB_REPOS_MOUNT_PATH = "github-repos.tsv"
 GITHUB_REPO_SCRIPT_MOUNT_PATH = "github-repo.sh"
 _REPOSITORY_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 _TOKEN_VARIABLE = re.compile(r"GH_TOKEN_I[0-9]+_[0-9]+\Z")
+GitHubKeyMode = Literal["keep", "app", "person"]
+_GITHUB_KEY_NAMES = frozenset(
+    {
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "GITHUB_PAT",
+        "GH_PAT",
+    }
+)
+# https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/about-authentication-to-github#githubs-token-formats
+_GITHUB_TOKEN_VALUE = re.compile(r"(?:ghp_|gho_|ghu_|ghs_|ghr_|github_pat_)[A-Za-z0-9_.-]{20,}")
+
+
+async def key_mode(
+    session: AsyncSession, tenant_id: uuid.UUID, agent_id: uuid.UUID
+) -> GitHubKeyMode:
+    """The key policy for this agent's next session or turn."""
+    return "person" if await github_person_mode(session, tenant_id, agent_id) == "on" else "app"
+
+
+def withheld_keys(rows: list[AgentFileRow], github: GitHubKeyMode) -> set[str]:
+    """Names withheld from one keys file; never expose or log their values."""
+    if github == "keep":
+        return set()
+    if github == "app":
+        return {row.key for row in rows if row.key in ("GH_TOKEN", "GITHUB_TOKEN")}
+    return {
+        row.key
+        for row in rows
+        if row.key in _GITHUB_KEY_NAMES or _GITHUB_TOKEN_VALUE.search(row.content)
+    }
 
 
 def github_repo_script_bytes() -> bytes:
@@ -116,12 +151,7 @@ async def upload_github_repo_helpers_and_mount(
 ENV_REQUIREMENT_PREFIX = "agent-env:"
 
 
-def session_env_key(key: str, *, exclude_github: bool) -> bool:
-    """The session owner's app-mode exclusion, before value decoding/upload."""
-    return not exclude_github or key not in ("GH_TOKEN", "GITHUB_TOKEN")
-
-
-def assemble_env_bytes(rows: list[AgentFileRow]) -> bytes:
+def assemble_env_bytes(rows: list[AgentFileRow], github: GitHubKeyMode = "keep") -> bytes:
     """Pure: build .env byte content from secret rows.
 
     Returns empty bytes for empty rows (caller decides whether to skip upload).
@@ -141,7 +171,10 @@ def assemble_env_bytes(rows: list[AgentFileRow]) -> bytes:
     admin-set ordinary name such as `DATABASE_URL` still mounts.
     """
     kept: list[tuple[str, str]] = []
+    withheld = withheld_keys(rows, github)
     for row in rows:
+        if row.key in withheld:
+            continue
         problem = env_row_skip_reason(row.key, row.content)
         if problem is not None:
             _log.warning(
@@ -160,6 +193,7 @@ async def upload_env_file(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     rows: list[AgentFileRow],
+    github: GitHubKeyMode = "keep",
     ttl_hours: int = 1,
     scope: Scope | None = None,
 ) -> str:
@@ -173,7 +207,7 @@ async def upload_env_file(
     file_id = await _upload_disposable(
         anthropic,
         session_factory,
-        content=assemble_env_bytes(rows),
+        content=assemble_env_bytes(rows, github),
         mount_path=_MOUNT_PATH,
         ttl_hours=ttl_hours,
         secret_values=[row.content for row in rows],
@@ -271,7 +305,8 @@ async def upload_env_and_mount(
     """
     async with session_factory() as session:
         rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
-    rows = [row for row in rows if session_env_key(row.key, exclude_github=exclude_github)]
+        github = await key_mode(session, tenant_id, agent_id) if exclude_github else "keep"
+    rows = [row for row in rows if row.key not in withheld_keys(rows, github)]
     if not rows:
         return None
 
@@ -279,6 +314,7 @@ async def upload_env_and_mount(
         anthropic,
         session_factory,
         rows=rows,
+        github=github,
         ttl_hours=ttl_hours,
         scope=resource_scope(tenant_id=str(tenant_id)),
     )

@@ -18,9 +18,11 @@ from daimon.core.credential_env import (
     upload_env_and_mount,
     upload_git_identity_and_mount,
     upload_github_repo_helpers_and_mount,
+    withheld_keys,
 )
 from daimon.core.github_app_auth import BotIdentity
-from daimon.core.stores.domain import AgentFileRow
+from daimon.core.stores.domain import AgentFileRow, FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.pending_file_deletes import list_due_pending_file_deletes
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_tenant
@@ -45,6 +47,49 @@ def test_assemble_env_bytes_multi_rows_produces_key_value_lines() -> None:
     assert assemble_env_bytes(rows) == b"A=1\nB=2\n", (
         "multi-row assembly should produce KEY=VALUE lines with trailing newline"
     )
+
+
+def test_github_key_modes_keep_existing_bytes_until_person_mode() -> None:
+    rows = [_row("GH_ENTERPRISE_TOKEN", "ordinary"), _row("OPENAI_API_KEY", "other")]
+    assert (
+        assemble_env_bytes(rows, github="keep")
+        == b"GH_ENTERPRISE_TOKEN=ordinary\nOPENAI_API_KEY=other\n"
+    )
+    assert (
+        assemble_env_bytes(rows, github="app")
+        == b"GH_ENTERPRISE_TOKEN=ordinary\nOPENAI_API_KEY=other\n"
+    )
+    assert assemble_env_bytes(rows, github="person") == b"OPENAI_API_KEY=other\n"
+
+
+@pytest.mark.parametrize(
+    "name",
+    (
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "GITHUB_PAT",
+        "GH_PAT",
+    ),
+)
+def test_person_mode_withholds_named_github_credentials(name: str) -> None:
+    assert withheld_keys([_row(name, "ordinary")], "person") == {name}
+
+
+@pytest.mark.parametrize("prefix", ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"))
+def test_person_mode_withholds_github_token_values(prefix: str) -> None:
+    value = f"before:{prefix}{'a' * 20}.part:after"
+    assert withheld_keys([_row("CUSTOM_KEY", value)], "person") == {"CUSTOM_KEY"}
+
+
+def test_person_mode_keeps_similar_ordinary_keys() -> None:
+    rows = [
+        _row("GH_HELP", "ghs_short"),
+        _row("PAT_HINT", "github_pat_abc"),
+        _row("OTHER", "ghs_" + "a" * 19),
+    ]
+    assert withheld_keys(rows, "person") == set()
 
 
 def test_assemble_env_bytes_empty_rows_produces_empty_bytes() -> None:
@@ -223,6 +268,41 @@ async def test_upload_env_and_mount_uploads_env_and_returns_mount_dict(
     assert b"A=1\nB=2\n" in capture.uploaded_bodies[0], (
         "uploaded multipart body should contain the assembled .env bytes"
     )
+
+
+@pytest.mark.asyncio
+async def test_personal_github_switch_withholds_value_token_from_mounted_file(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    agent_id = uuid.uuid4()
+    await new_agent_file(
+        db_session, tenant, agent_id=agent_id, key="CUSTOM_KEY", content="ghs_" + "a" * 20
+    )
+    await new_agent_file(db_session, tenant, agent_id=agent_id, key="API_KEY", content="ordinary")
+    await db_session.commit()
+    capture = _UploadCapture(file_id="file_person")
+    client = _client_for(capture)
+    await upload_env_and_mount(
+        client, db_session_factory, tenant_id=tenant.id, agent_id=agent_id, exclude_github=True
+    )
+    assert b"CUSTOM_KEY=ghs_" in capture.uploaded_bodies[0]
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="on",
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    await upload_env_and_mount(
+        client, db_session_factory, tenant_id=tenant.id, agent_id=agent_id, exclude_github=True
+    )
+    assert b"CUSTOM_KEY" not in capture.uploaded_bodies[1]
+    assert b"API_KEY=ordinary" in capture.uploaded_bodies[1]
 
 
 @pytest.mark.asyncio

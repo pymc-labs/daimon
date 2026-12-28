@@ -15,7 +15,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from daimon.core.credential_env import assemble_env_bytes, session_env_key
+from daimon.core.credential_env import assemble_env_bytes, key_mode, withheld_keys
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.sandbox_paths import WORKSPACE
 from daimon.core.self_helpers import is_self_helper_thread
@@ -46,10 +46,11 @@ async def agent_env_file(
     """
     async with sessionmaker() as session:
         rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
-    rows = [row for row in rows if session_env_key(row.key, exclude_github=True)]
+        github = await key_mode(session, tenant_id, agent_id)
+    rows = [row for row in rows if row.key not in withheld_keys(rows, github)]
     if not rows:
         return None
-    body = assemble_env_bytes(rows)
+    body = assemble_env_bytes(rows, github)
     return EnvFile(body=body, sha256=hash_env_bytes(body))
 
 

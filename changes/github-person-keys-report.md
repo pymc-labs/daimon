@@ -1,0 +1,1 @@
+- **Review personal GitHub access before enabling it.** Operators can report each person's current and prospective repository access, including unchecked answers and keys that would be withheld. When Personal GitHub access is On, agent key files omit recognizable GitHub credentials.

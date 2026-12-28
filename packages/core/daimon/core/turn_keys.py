@@ -37,7 +37,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 from xml.sax.saxutils import quoteattr
 
-from daimon.core.credential_env import assemble_env_bytes
+from daimon.core.credential_env import assemble_env_bytes, key_mode, withheld_keys
 from daimon.core.env_file import env_row_skip_reason
 from daimon.core.session_snapshot import hash_env_bytes
 from daimon.core.stores.agent_files import list_agent_files
@@ -91,11 +91,17 @@ async def list_mounted_key_names(
     if env_sha256 is None:
         return ()
     rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
-    if not rows or hash_env_bytes(assemble_env_bytes(rows)) != env_sha256:
+    github = await key_mode(session, tenant_id, agent_id)
+    if not rows or hash_env_bytes(assemble_env_bytes(rows, github)) != env_sha256:
         return ()
     # A row the assembler leaves out (hard-denied name, NUL value) is not in the
     # mounted file; naming it would promise the model a key it cannot read.
-    return tuple(row.key for row in rows if env_row_skip_reason(row.key, row.content) is None)
+    withheld = withheld_keys(rows, github)
+    return tuple(
+        row.key
+        for row in rows
+        if row.key not in withheld and env_row_skip_reason(row.key, row.content) is None
+    )
 
 
 def answering_env_sha256(prepared: PreparedTurn, live: ThreadSessionRow | None) -> str | None:

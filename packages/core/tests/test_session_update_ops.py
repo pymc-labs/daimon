@@ -58,6 +58,8 @@ from daimon.core.session_update_ops import (
 from daimon.core.stores import credential_requests as requests_store
 from daimon.core.stores import mcp_oauth_flows as flows_store
 from daimon.core.stores.agent_files import list_agent_files
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.mcp_tokens import list_mcp_tokens
 from daimon.core.stores.pending_file_deletes import list_due_pending_file_deletes
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
@@ -296,6 +298,36 @@ async def test_env_replacement_deletes_the_old_resource_before_adding_the_new_on
     assert state.sandbox[session_id]["/mnt/session/uploads/.env"] == b"TOGGL_TOKEN=tok\n", (
         "the session must be able to read the new secrets at the same path"
     )
+    await new_agent_file(
+        db_session, tenant, agent_id=agent_uuid, key="CUSTOM_KEY", content="ghs_" + "a" * 20
+    )
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="on",
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    personal = await _apply(
+        client,
+        db_session_factory,
+        ops=(
+            ReplaceEnvFile(
+                old_resource_id=result.snapshot.env_resource_id,
+                old_file_id=result.snapshot.env_file_id,
+            ),
+        ),
+        session_id=session_id,
+        recorded=result.snapshot,
+        tenant_id=tenant.id,
+        agent_uuid=agent_uuid,
+    )
+    assert isinstance(personal, AppliedOps)
+    assert state.sandbox[session_id]["/mnt/session/uploads/.env"] == b"TOGGL_TOKEN=tok\n"
+    assert personal.snapshot.env_sha256 == hash_env_bytes(b"TOGGL_TOKEN=tok\n")
 
 
 async def test_env_replacement_enqueues_the_new_file_for_ttl_deletion(

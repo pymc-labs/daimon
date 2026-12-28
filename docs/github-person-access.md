@@ -14,3 +14,22 @@ an hour, never immediately.
 Skill text imported from a repository stays readable by everyone who can call
 the agent. What an agent wrote into a chat stays in the chat. Existing
 conversations keep work they already read.
+
+## For operators
+
+Run the access report before turning on Personal GitHub access for an agent:
+
+```bash
+daimon github people report --tenant <workspace-id> --agent <agent-name>
+```
+
+Add `--json` for structured output. The report lists each person's current access,
+what On would give, and repositories whose access would drop. People whose GitHub
+answers are incomplete appear as **not checked yet**, separate from losses. It
+also lists routine owners, agent key makers, workspace workflow run-as accounts, shared
+threads, withheld key names, private repository skills, and installation limits.
+
+With the switch On, a session's keys file omits GitHub credentials. This covers
+the standard GitHub key names and recognizable GitHub token values. A token
+hidden inside another encoding is not detected. Report only keeps current key
+delivery while showing what On would withhold.

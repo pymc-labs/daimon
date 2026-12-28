@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import getpass
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
@@ -10,6 +11,7 @@ from typing import Annotated, Literal
 import httpx
 import typer
 from anthropic import AsyncAnthropic
+from daimon.adapters.cli.commands.github_people_report import report_agent
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.flags import JSON_OPTION
 from daimon.adapters.cli.output import emit_rows
@@ -823,3 +825,86 @@ def people_unpair(
     user: Annotated[str | None, typer.Option("--user")] = None,
 ) -> None:
     _run_people_command(tenant, "unpair", account=account, platform=platform, user=user)
+
+
+@people_app.command("report")
+def people_report(
+    tenant: Annotated[uuid.UUID, typer.Option("--tenant")],
+    agent: Annotated[str | None, typer.Option("--agent")] = None,
+    as_json: Annotated[bool, JSON_OPTION] = False,
+) -> None:
+    """Show each person's current and possible GitHub repository access."""
+    settings = load_settings()
+    console = Console(highlight=False)
+
+    async def _run() -> None:
+        engine = build_engine(
+            str(settings.database.url),
+            role="app",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
+        )
+        try:
+            sessions = build_session_factory(engine)
+            async with sessions() as session:
+                await _people_admin(session, tenant)
+            key = settings.anthropic.resolved_api_key()
+            if key:
+                async with AsyncAnthropic(
+                    api_key=key,
+                    base_url=str(settings.anthropic.base_url),
+                ) as anthropic:
+                    agents = await list_agents_by_tenant(
+                        anthropic,
+                        tenant_id=tenant,
+                        records=sessions,
+                    )
+            else:
+                agents = await list_agents_by_tenant(None, tenant_id=tenant, records=sessions)
+            selected = [item for item in agents if agent is None or item.name == agent]
+            if agent is not None and not selected:
+                raise ValueError("agent must be a current agent in this workspace")
+            keys = tuple(secret.get_secret_value() for secret in settings.crypto.keys)
+            fernet = build_multifernet(keys) if keys else None
+            reports = [
+                await report_agent(
+                    sessions,
+                    settings,
+                    fernet,
+                    tenant,
+                    derive_agent_uuid(tenant_id=tenant, ma_agent_id=item.id),
+                    item.name,
+                    item.id,
+                )
+                for item in selected
+            ]
+            if as_json:
+                console.print(json.dumps(reports, sort_keys=True), markup=False)
+            else:
+                for report in reports:
+                    console.print(f"{report['agent']} ({report['agent_id']})")
+                    for person in report["people"]:
+                        if person["account_id"] in report["not_checked_yet"]:
+                            console.print(f"  {person['account_id']}: not checked yet")
+                        else:
+                            console.print(
+                                f"  {person['account_id']}: today {person['today']}, "
+                                f"On {person['on']}; losses: "
+                                f"{', '.join(person['losses']) or 'none'}"
+                            )
+                    for field in (
+                        "no_github_account",
+                        "routines",
+                        "agent_keys",
+                        "workspace_workflow_run_as_accounts",
+                        "shared_threads_last_30_days",
+                        "withheld_keys",
+                        "private_repository_skills",
+                        "multiple_installations",
+                        "installation_hour_limits",
+                        "load",
+                    ):
+                        console.print(f"  {field.replace('_', ' ')}: {report[field]}")
+        finally:
+            await engine.dispose()
+
+    run_cli(_run(), console=console)
