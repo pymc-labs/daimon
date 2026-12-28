@@ -604,7 +604,9 @@ async def record_run(
                 & (GithubAsk.lease_owner == owner)
                 & (owner is not None),
                 (GithubAsk.cleanup_pending.is_(True))
-                & GithubAsk.state.in_(("done", "failed", "stopped", "over_budget", "timed_out"))
+                & GithubAsk.state.in_(
+                    ("delivering", "done", "failed", "stopped", "over_budget", "timed_out")
+                )
                 & (GithubAsk.environment_id == cleanup_environment_id)
                 & (GithubAsk.run_id == run.native_id)
                 & (cleanup_environment_id is not None),

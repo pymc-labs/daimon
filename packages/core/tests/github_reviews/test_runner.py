@@ -3925,8 +3925,10 @@ async def test_switch_off_after_provider_result_prevents_the_next_github_read(
     assert late_reads == 0 and not world.github.reviews
 
 
+@pytest.mark.parametrize("delivering", [False, True])
 async def test_cleanup_corrects_an_estimated_charge_from_completed_provider_usage(
     world: World,
+    delivering: bool,
 ) -> None:
     ask_id = await world.ask()
     google = FakeTransport()
@@ -3958,8 +3960,22 @@ async def test_cleanup_corrects_an_estimated_charge_from_completed_provider_usag
             db, ask_id, owner=runner.owner, environment_id="environment-1", run_id="run-1"
         )
         await store.charge_reserve(db, ask_id, owner=runner.owner)
-        assert await store.finish(db, ask_id, state="failed", now=world.now, owner=runner.owner)
-    await world.drain(runner)
+        if delivering:
+            assert await store.save_delivery(
+                db,
+                ask_id,
+                owner=runner.owner,
+                kind="notice",
+                payload={"body": "The review failed on our side."},
+                result_state="failed",
+                now=world.now,
+            )
+        else:
+            assert await store.finish(db, ask_id, state="failed", now=world.now, owner=runner.owner)
+    if delivering:
+        await runner._cleanup(await world.row(ask_id))  # pyright: ignore[reportPrivateUsage]
+    else:
+        await world.drain(runner)
     row = await world.row(ask_id)
     assert row.cost_usd == Decimal("0.159") and not row.cost_estimated
     assert row.reserved_usd == 0 and not row.cleanup_pending

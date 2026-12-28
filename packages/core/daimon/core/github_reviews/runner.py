@@ -242,7 +242,7 @@ class ReviewRunner:
             )
             if measured is not None:
                 async with self.sm.begin() as db:
-                    await store.record_run(
+                    settled = await store.record_run(
                         db,
                         ask.id,
                         tenant_id=ask.tenant_id,
@@ -251,6 +251,8 @@ class ReviewRunner:
                         markup=self.settings.billing.markup,
                         cleanup_environment_id=ask.environment_id,
                     )
+                if not settled:
+                    return
         if await self.worker.clear(ask.environment_id, ask.run_id):
             async with self.sm.begin() as db:
                 await store.cleaned(
