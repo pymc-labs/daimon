@@ -14,3 +14,12 @@ an hour, never immediately.
 Skill text imported from a repository stays readable by everyone who can call
 the agent. What an agent wrote into a chat stays in the chat. Existing
 conversations keep work they already read.
+
+### What a person sees
+
+When a request needs a repository Daimon cannot reach for that person, it explains
+the gap in the conversation. In Discord and Slack, the person can choose **Link
+GitHub** and sign in with their own account. Daimon continues the waiting request
+when the check finishes. A person can also open the GitHub page and link before
+making a request. In Teams or the web app, ask an admin to connect the person's
+GitHub username.

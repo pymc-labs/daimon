@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import AsyncMock
 
 import pytest
@@ -13,14 +14,16 @@ from daimon.core.stores.domain import Role
 from ..harness import auth_identity
 
 
-async def test_teams_request_points_to_connect_github_not_another_platform(
+@pytest.mark.parametrize("platform", ("teams", "web"))
+async def test_without_link_button_points_to_an_admin(
     monkeypatch: pytest.MonkeyPatch,
+    platform: Literal["teams", "web"],
 ) -> None:
-    """Teams has no admin request cards yet; Connect GitHub works there instead."""
-    origin = SimpleNamespace(platform="teams", helper_of=None)
+    """Teams and web have no personal GitHub link button yet."""
+    origin = SimpleNamespace(platform=platform, helper_of=None)
     monkeypatch.setattr(requests_module, "require_turn_origin", AsyncMock(return_value=origin))
     auth = auth_identity(
-        uuid.uuid4(), uuid.uuid4(), role=Role.USER, platform="teams", platform_user_id="aad-member"
+        uuid.uuid4(), uuid.uuid4(), role=Role.USER, platform=platform, platform_user_id="member"
     )
     result = await requests_module.request_github_access_impl(
         SimpleNamespace(),  # type: ignore[arg-type]
@@ -30,8 +33,8 @@ async def test_teams_request_points_to_connect_github_not_another_platform(
         required_ability="write",
         remaining_work="Review the open pull request",
     )
-    assert result.status == "unavailable", "Teams should not queue an admin request"
-    assert "connect GitHub" in result.message, "the reply should point to Connect GitHub"
+    assert result.status == "unavailable", "this path should not queue an admin request"
+    assert result.message == "Ask an admin to connect your GitHub username."
     assert "Discord" not in result.message and "Slack" not in result.message, (
         "a Teams user should not be sent to another platform"
     )

@@ -19,16 +19,13 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.github_request_delivery import deliver_private_request_card
 from daimon.adapters.mcp.web_icons import icon
 from daimon.core.config import Settings
-from daimon.core.github_app_session import effective_repo_state
 from daimon.core.github_connect_views import host_cookie
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.github_request_cards import RequestCard
-from daimon.core.stores.github_access import list_authorized_repos
 from daimon.core.stores.github_access_requests import (
-    AccessRequest,
     get_delivery,
     list_asker_requests,
-    ready_and_continue,
+    resume_settled,
 )
 from daimon.core.stores.github_links import save_verified_link, verified_platform_account
 from daimon.core.stores.github_person_identity import GitHubNumberHeld
@@ -76,45 +73,6 @@ def _back(platform: str, workspace_id: str) -> str:
             f"{icon('discord')}Back to Discord</a>"
         )
     return "In Slack, run <code>/github</code>."
-
-
-async def _resume_linked_requests(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    *,
-    settings: Settings,
-    fernet: MultiFernet,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-) -> tuple[list[AccessRequest], set[uuid.UUID]]:
-    async with sessionmaker() as session:
-        pending = await list_asker_requests(session, tenant_id=tenant_id, account_id=account_id)
-        repos = await list_authorized_repos(session, tenant_id=tenant_id)
-    by_name = {repo.repo_full_name.casefold(): repo.repo_id for repo in repos}
-    ready: set[uuid.UUID] = set()
-    for request in pending:
-        try:
-            state = await effective_repo_state(
-                sessionmaker,
-                tenant_id=tenant_id,
-                agent_id=request.agent_id,
-                account_id=account_id,
-                config=settings.github_app,
-                fernet=fernet,
-            )
-        except (ValueError, httpx.HTTPError):
-            continue
-        available = {name.removeprefix("https://github.com/").casefold() for name in state.urls}
-        if not all(name.casefold() in available for name in request.repo_names):
-            continue
-        if request.required_ability == "write" and not all(
-            state.permissions.get(by_name.get(name.casefold(), -1), {}).get("contents") == "write"
-            for name in request.repo_names
-        ):
-            continue
-        async with sessionmaker.begin() as session:
-            if await ready_and_continue(session, tenant_id=tenant_id, request_id=request.id):
-                ready.add(request.id)
-    return pending, ready
 
 
 def build_personal_link_routes(
@@ -507,12 +465,8 @@ def build_personal_link_routes(
         except ValueError:
             _log.exception("Personal GitHub link failed")
             return _page("GitHub didn't answer. Try again in a minute.", status=502)
-        pending, resumed_ids = await _resume_linked_requests(
-            sessionmaker,
-            settings=settings,
-            fernet=fernet,
-            tenant_id=intent.tenant_id,
-            account_id=intent.account_id,
+        pending, resumed_ids = await resume_settled(
+            sessionmaker, settings, fernet, intent.tenant_id, intent.account_id, wait=30
         )
         if runtime is not None:
             for waiting in pending:
@@ -527,7 +481,13 @@ def build_personal_link_routes(
                     continue
                 link_url: str | None = None
                 card = RequestCard(f"✓ Linked as @{login}", None)
-                if waiting.id not in resumed_ids:
+                if waiting.id not in resumed_ids and waiting.waits_for == "person":
+                    card = RequestCard(
+                        f"Linked as @{login}. Daimon is checking your access; "
+                        "your request continues when that is done.",
+                        None,
+                    )
+                elif waiting.id not in resumed_ids:
                     async with sessionmaker.begin() as session:
                         link_url = await mint_link(
                             session,
@@ -556,6 +516,9 @@ def build_personal_link_routes(
         message = (
             f"Linked as @{login}. You can close this tab; your request is continuing."
             if resumed_ids
+            else f"Linked as @{login}. Daimon is checking your access; "
+            "your request continues when that is done."
+            if any(waiting.waits_for == "person" for waiting in pending)
             else "This GitHub account doesn't have access to what this request needs."
             if pending
             else f"Linked as @{login}."

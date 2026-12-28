@@ -1,0 +1,1 @@
+- **Link GitHub and continue.** A person in Discord or Slack can link their GitHub account when a request needs it, and Daimon continues that request after checking access.

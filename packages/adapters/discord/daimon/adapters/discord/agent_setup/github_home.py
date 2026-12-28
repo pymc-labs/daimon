@@ -28,6 +28,7 @@ from daimon.core.roster import RosterAgent
 from daimon.core.stores.github_access import list_agent_repos, request_repositories
 from daimon.core.stores.github_access_requests import list_asker_requests
 from daimon.core.stores.github_links import account_link_status
+from daimon.core.stores.github_personal_links import mint_link, personal_link_enabled
 
 import discord
 
@@ -120,31 +121,52 @@ class GitHubHomeView(PanelViewBase):
                 view=notice_card("This panel is private."), ephemeral=True
             )
             return
-        if not is_platform_admin(interaction):  # pyright: ignore[reportArgumentType]
-            await interaction.response.send_message(
-                view=notice_card("Ask a server admin to connect GitHub."), ephemeral=True
-            )
-            return
         tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(self.state.guild_id))
         try:
             async with self.runtime.sessionmaker.begin() as session:
-                await sync_connect_admin(
+                if await personal_link_enabled(
                     session,
                     tenant_id=tenant_id,
-                    platform="discord",
-                    platform_user_id=str(interaction.user.id),
-                    is_platform_admin=True,
-                )
-                url = await connect_link(
-                    session,
-                    settings=self.runtime.settings,
-                    tenant_id=tenant_id,
-                    platform="discord",
-                    platform_user_id=str(interaction.user.id),
-                    verified_tenant_admin=True,
-                    workspace_label=interaction.guild.name if interaction.guild else None,
-                    requester_label=interaction.user.display_name,
-                )
+                    agent_ids={
+                        derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.ma_agent_id)
+                        for agent in self.state.roster_agents
+                    },
+                ):
+                    root = self.runtime.settings.mcp.app_root_url
+                    if root is None:
+                        raise ValueError("GitHub linking is unavailable here.")
+                    url = await mint_link(
+                        session,
+                        tenant_id=tenant_id,
+                        account_id=self.state.account_id,
+                        platform="discord",
+                        platform_user_id=str(interaction.user.id),
+                        root_url=str(root),
+                    )
+                else:
+                    if not is_platform_admin(interaction):  # pyright: ignore[reportArgumentType]
+                        await interaction.response.send_message(
+                            view=notice_card("Ask a server admin to connect GitHub."),
+                            ephemeral=True,
+                        )
+                        return
+                    await sync_connect_admin(
+                        session,
+                        tenant_id=tenant_id,
+                        platform="discord",
+                        platform_user_id=str(interaction.user.id),
+                        is_platform_admin=True,
+                    )
+                    url = await connect_link(
+                        session,
+                        settings=self.runtime.settings,
+                        tenant_id=tenant_id,
+                        platform="discord",
+                        platform_user_id=str(interaction.user.id),
+                        verified_tenant_admin=True,
+                        workspace_label=interaction.guild.name if interaction.guild else None,
+                        requester_label=interaction.user.display_name,
+                    )
         except ValueError:
             await interaction.response.send_message(
                 view=notice_card("GitHub didn't answer. Try again in a minute."),

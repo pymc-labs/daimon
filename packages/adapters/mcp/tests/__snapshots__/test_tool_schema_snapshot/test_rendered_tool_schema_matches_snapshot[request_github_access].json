@@ -1,8 +1,9 @@
 {
   "description": [
-    "Ask for token access to a repo needed for this agent's current request.",
+    "Ask for GitHub access to a repository needed for this unfinished request.",
     "",
-    "Use the active turn's origin ID and exactly one owner/repo. Give only the",
+    "Use the active turn's origin ID and exactly one owner/repo. Set",
+    "required_ability to read or write for the work requested. Give only the",
     "unfinished work, so the queued turn will not repeat completed steps.",
     "The agent has at most one working repo in its filesystem; other granted",
     "repos are reached by token and cloned by name when asked. Name only",
@@ -21,6 +22,14 @@
         "type": "string"
       },
       "repo_name": {
+        "type": "string"
+      },
+      "required_ability": {
+        "default": "write",
+        "enum": [
+          "read",
+          "write"
+        ],
         "type": "string"
       }
     },

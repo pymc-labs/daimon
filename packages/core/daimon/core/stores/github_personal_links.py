@@ -5,15 +5,31 @@ from __future__ import annotations
 import hashlib
 import secrets
 import uuid
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 
-from daimon.core._models import Account, GitHubPersonalLinkIntent, PlatformPrincipal, Tenant
+from daimon.core._models import (
+    Account,
+    GitHubPersonalLinkIntent,
+    PlatformPrincipal,
+    Tenant,
+)
+from daimon.core.features.staged import github_person_mode
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
 def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+async def personal_link_enabled(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_ids: Collection[uuid.UUID]
+) -> bool:
+    """Whether a workspace has a GitHub access switch in use by an agent."""
+    return any(
+        [await github_person_mode(session, tenant_id, agent_id) != "off" for agent_id in agent_ids]
+    )
 
 
 async def mint_link(

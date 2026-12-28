@@ -9,13 +9,18 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from cryptography.fernet import Fernet, MultiFernet
 from daimon.core._models import (
     Account,
+    AgentGitHubGrant,
     CredentialRequest,
     GitHubAccessRequest,
+    GitHubAccountAccess,
+    GitHubRepoFacts,
     Tenant,
     TenantGitHubRepo,
 )
+from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.github_request_cards import requester_card
 from daimon.core.github_request_expiry import (
@@ -24,7 +29,8 @@ from daimon.core.github_request_expiry import (
 )
 from daimon.core.stores import github_access, github_app_installations, github_panel_grants
 from daimon.core.stores.credential_requests import create_credential_request
-from daimon.core.stores.domain import CredentialRequestRow
+from daimon.core.stores.domain import CredentialRequestRow, FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access_requests import (
     cancel_request,
     claim_due_expiry_group,
@@ -39,9 +45,11 @@ from daimon.core.stores.github_access_requests import (
     record_reposted_requester_card,
     record_shared_card,
     request_access,
+    resume_settled,
     set_status,
     shared_card_mention_allowed,
 )
+from daimon.core.stores.github_person_identity import pair
 from daimon.core.stores.github_request_actions import (
     approve_connected_request,
     approve_connection_request,
@@ -49,8 +57,270 @@ from daimon.core.stores.github_request_actions import (
     lock_confirmed_request_repos,
 )
 from daimon.core.stores.task_continuations import get_continuation
+from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
+from pydantic import PostgresDsn
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+
+@pytest.mark.asyncio
+async def test_personal_request_does_not_use_admin_request_limit(
+    db_session: AsyncSession,
+) -> None:
+    tenant_id, asker_id, agent_id = (uuid.uuid4() for _ in range(3))
+    db_session.add(Tenant(id=tenant_id, platform="discord", external_id=str(tenant_id)))
+    await db_session.flush()
+    db_session.add(Account(id=asker_id, tenant_id=tenant_id, role="user"))
+    await db_session.flush()
+    for index in range(3):
+        request = await request_access(
+            db_session,
+            tenant_id=tenant_id,
+            requester_account_id=asker_id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id=str(index),
+            agent_id=agent_id,
+            ma_agent_id="agent",
+            agent_name="Helper",
+            repo_name="one/repo",
+            requested_work="Continue task",
+            is_admin=False,
+            waits_for="person",
+        )
+        assert request.waits_for == "person"
+    admin = await request_access(
+        db_session,
+        tenant_id=tenant_id,
+        requester_account_id=asker_id,
+        requester_platform_user_id="person",
+        platform="discord",
+        parent_channel_id="channel",
+        thread_id="admin",
+        agent_id=agent_id,
+        ma_agent_id="agent",
+        agent_name="Helper",
+        repo_name="two/repo",
+        requested_work="Continue task",
+        is_admin=False,
+    )
+    assert admin.waits_for is None
+
+
+@pytest.mark.asyncio
+async def test_personal_request_reuses_its_row_but_replaces_an_admin_wait(
+    db_session: AsyncSession,
+) -> None:
+    tenant_id, asker_id, agent_id = (uuid.uuid4() for _ in range(3))
+    db_session.add(Tenant(id=tenant_id, platform="discord", external_id=str(tenant_id)))
+    await db_session.flush()
+    db_session.add(Account(id=asker_id, tenant_id=tenant_id, role="user"))
+    await db_session.flush()
+    details: dict[str, Any] = dict(
+        tenant_id=tenant_id,
+        requester_account_id=asker_id,
+        requester_platform_user_id="person",
+        platform="discord",
+        parent_channel_id="channel",
+        thread_id="thread",
+        agent_id=agent_id,
+        ma_agent_id="agent",
+        agent_name="Helper",
+        repo_name="one/repo",
+        requested_work="Continue task",
+        required_ability="read",
+        is_admin=False,
+    )
+    admin = await request_access(db_session, **details)
+    personal = await request_access(db_session, waits_for="person", **details)
+    assert personal.id != admin.id
+    former = await get_request(db_session, tenant_id=tenant_id, request_id=admin.id)
+    assert former is not None and former.status == "cancelled"
+    repeated = await request_access(db_session, waits_for="person", **details)
+    assert repeated.id == personal.id
+
+
+@pytest.mark.asyncio
+async def test_default_request_keeps_admin_wait_and_limit(db_session: AsyncSession) -> None:
+    tenant_id, asker_id, agent_id = (uuid.uuid4() for _ in range(3))
+    db_session.add(Tenant(id=tenant_id, platform="discord", external_id=str(tenant_id)))
+    await db_session.flush()
+    db_session.add(Account(id=asker_id, tenant_id=tenant_id, role="user"))
+    await db_session.flush()
+    for index in range(3):
+        request = await request_access(
+            db_session,
+            tenant_id=tenant_id,
+            requester_account_id=asker_id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id=str(index),
+            agent_id=agent_id,
+            ma_agent_id="agent",
+            agent_name="Helper",
+            repo_name="one/repo",
+            requested_work="Continue task",
+            is_admin=False,
+        )
+        assert request.waits_for is None
+    with pytest.raises(ValueError, match="Your admins already have requests"):
+        await request_access(
+            db_session,
+            tenant_id=tenant_id,
+            requester_account_id=asker_id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="fourth",
+            agent_id=agent_id,
+            ma_agent_id="agent",
+            agent_name="Helper",
+            repo_name="one/repo",
+            requested_work="Continue task",
+            is_admin=False,
+        )
+
+
+@pytest.mark.asyncio
+async def test_personal_request_continues_once_when_reach_settles(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    now = datetime.now(UTC)
+    agent_id = uuid.uuid4()
+    settings = Settings.model_validate(
+        {
+            "database": DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
+            "github_app": GithubAppSettings(),
+        }
+    )
+    fernet = MultiFernet([Fernet(Fernet.generate_key())])
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        account = await make_account(session, tenant=tenant)
+        await github_app_installations.upsert(
+            session,
+            installation_id=71,
+            account_login="sample",
+            repo_full_names=["sample/repo"],
+        )
+        await make_tenant_github_repo(
+            session, tenant_id=tenant.id, repo_id=101, full_name="sample/repo", installation_id=71
+        )
+        session.add(
+            AgentGitHubGrant(
+                tenant_id=tenant.id,
+                agent_id=agent_id,
+                repo_id=101,
+                baseline_access="none",
+                ceiling_access="write",
+                is_working_repo=False,
+            )
+        )
+        session.add(
+            GitHubRepoFacts(
+                tenant_id=tenant.id,
+                repo_id=101,
+                visibility="private",
+                checked_at=now,
+                fresh_until=now + timedelta(minutes=75),
+            )
+        )
+        session.add(
+            GitHubAccountAccess(
+                tenant_id=tenant.id,
+                account_id=account.id,
+                repo_id=101,
+                github_user_id=42,
+                login="requester",
+                level="none",
+                checked_at=now,
+                fresh_until=now - timedelta(seconds=1),
+            )
+        )
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        request = await request_access(
+            session,
+            tenant_id=tenant.id,
+            requester_account_id=account.id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="thread",
+            agent_id=agent_id,
+            ma_agent_id="agent",
+            agent_name="Helper",
+            repo_name="sample/repo",
+            requested_work="Continue task",
+            required_ability="write",
+            is_admin=False,
+            waits_for="person",
+        )
+        admin_request = await request_access(
+            session,
+            tenant_id=tenant.id,
+            requester_account_id=account.id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="admin-thread",
+            agent_id=agent_id,
+            ma_agent_id="agent",
+            agent_name="Helper",
+            repo_name="sample/other",
+            requested_work="Continue task",
+            required_ability="write",
+            is_admin=False,
+        )
+    pending, resumed = await resume_settled(
+        committing_sessionmaker, settings, fernet, tenant.id, account.id
+    )
+    assert {row.id for row in pending} == {request.id, admin_request.id}
+    assert resumed == set(), "a missing GitHub tie leaves both requests waiting"
+    async with committing_sessionmaker.begin() as session:
+        await pair(
+            session,
+            tenant_id=tenant.id,
+            account_id=account.id,
+            platform=None,
+            platform_user_id=None,
+            github_user_id=42,
+            login="requester",
+            made_by=account.id,
+        )
+    pending, resumed = await resume_settled(
+        committing_sessionmaker, settings, fernet, tenant.id, account.id
+    )
+    assert {row.id for row in pending} == {request.id, admin_request.id}
+    assert resumed == set(), "a linked person still waits for the GitHub answer"
+    async with committing_sessionmaker.begin() as session:
+        await session.execute(
+            update(GitHubAccountAccess)
+            .where(
+                GitHubAccountAccess.tenant_id == tenant.id,
+                GitHubAccountAccess.account_id == account.id,
+                GitHubAccountAccess.repo_id == 101,
+            )
+            .values(fresh_until=now + timedelta(minutes=75))
+        )
+    pending, resumed = await resume_settled(
+        committing_sessionmaker, settings, fernet, tenant.id, account.id
+    )
+    assert {row.id for row in pending} == {request.id, admin_request.id}
+    assert resumed == {request.id}, "a settled denial continues so the agent can explain it"
+    pending, resumed = await resume_settled(
+        committing_sessionmaker, settings, fernet, tenant.id, account.id
+    )
+    assert [row.id for row in pending] == [admin_request.id] and resumed == set()
 
 
 @pytest.mark.asyncio

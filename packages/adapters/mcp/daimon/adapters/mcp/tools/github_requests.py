@@ -21,7 +21,9 @@ from daimon.adapters.mcp.tools.github_request_delivery import (
 )
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
 from daimon.adapters.mcp.tools.slack._client import slack_web_client
+from daimon.core.features.staged import github_person_mode
 from daimon.core.github_app_session import effective_repo_state
+from daimon.core.github_person_answers import reach_for_request
 from daimon.core.github_request_cards import RequestCard, requester_card
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.github_access import agent_repository_inventory, list_authorized_repos
@@ -30,10 +32,12 @@ from daimon.core.stores.github_access_requests import (
     get_request,
     list_server_admin_recipients,
     request_access,
+    resume_settled,
 )
 from daimon.core.stores.github_app_installations import get as get_app_installation
 from daimon.core.stores.github_installation_coverage import installation_covers_repo
 from daimon.core.stores.github_links import account_link_is_broken, account_link_status
+from daimon.core.stores.github_person_identity import resolve as resolve_person
 from daimon.core.stores.github_personal_links import mint_link
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -47,6 +51,27 @@ class GitHubRequestResult(BaseModel):
     status: Literal["ready", "waiting", "no_admin", "personal_link", "unavailable"]
     message: str
     request_id: uuid.UUID | None = None
+
+
+def person_wait_card(state: Literal["no_tie", "broken_sign_in", "waiting", "known"]) -> RequestCard:
+    if state == "broken_sign_in":
+        return RequestCard(
+            "Your GitHub link stopped working. Link again?",
+            "Link GitHub",
+            ("Cancel request",),
+        )
+    if state == "no_tie":
+        return RequestCard(
+            "Link GitHub so Daimon can check that you have access to what this request needs.",
+            "Link GitHub",
+            ("Cancel request",),
+        )
+    return RequestCard(
+        "Daimon is still checking your GitHub access. "
+        "Your request continues when the check is done.",
+        None,
+        ("Cancel request",),
+    )
 
 
 async def _can_see_origin(
@@ -120,13 +145,10 @@ async def request_github_access_impl(
 ) -> GitHubRequestResult:
     """Request access for the verified asker's unfinished work in this thread."""
     origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
-    if origin.platform == "teams":
+    if origin.platform in ("teams", "web"):
         return GitHubRequestResult(
             status="unavailable",
-            message=(
-                "GitHub access requests aren't available here yet. "
-                "An admin for this agent can ask me to connect GitHub here."
-            ),
+            message="Ask an admin to connect your GitHub username.",
         )
     if origin.platform not in ("discord", "slack") or auth.platform_user_id is None:
         raise ToolError("GitHub requests aren't available here.")
@@ -182,10 +204,56 @@ async def request_github_access_impl(
             )
         linked_login = await account_link_status(session, account_id=origin.account_id)
         broken_link = await account_link_is_broken(session, account_id=origin.account_id)
-    grant_covers = grant is not None and grant.ceiling_access == "write"
+        person = await resolve_person(session, account_id=origin.account_id)
+        mode = await github_person_mode(session, origin.tenant_id, agent_id)
+    grant_covers = grant is not None and (
+        required_ability == "read" or grant.ceiling_access == "write"
+    )
     personal_case = grant_covers and not linked_login
+    person_case = (
+        mode == "on"
+        and connected is not None
+        and grant is not None
+        and (required_ability == "read" or grant.ceiling_access == "write")
+    )
+    person_reach = None
+    if person_case:
+        assert connected is not None
+        person_reach = await reach_for_request(
+            runtime.session_factory,
+            runtime.settings,
+            runtime.fernet,
+            origin.tenant_id,
+            agent_id,
+            origin.account_id,
+            wait=0,
+        )
+        if person is not None and not person_reach.settled:
+            person_reach = await reach_for_request(
+                runtime.session_factory,
+                runtime.settings,
+                runtime.fernet,
+                origin.tenant_id,
+                agent_id,
+                origin.account_id,
+                wait=30,
+            )
+        if person_reach.state == "known" and person_reach.settled:
+            allowed = any(
+                repo.repo_id == connected.repo_id
+                and (required_ability == "read" or level == "write")
+                for _, repo, level in person_reach.rows
+            )
+            if allowed:
+                return GitHubRequestResult(
+                    status="ready", message="GitHub access is ready. Continue the request."
+                )
+            return GitHubRequestResult(
+                status="unavailable", message="Their GitHub account cannot reach it."
+            )
     if (
-        auth.admin_for()
+        not person_case
+        and auth.admin_for()
         and connected is not None
         and grant_covers
         and linked_login
@@ -201,7 +269,8 @@ async def request_github_access_impl(
                 fernet=runtime.fernet,
             )
             if f"https://github.com/{connected.repo_full_name}" in state.urls and (
-                state.permissions.get(connected.repo_id, {}).get("contents") == "write"
+                required_ability == "read"
+                or state.permissions.get(connected.repo_id, {}).get("contents") == "write"
             ):
                 return GitHubRequestResult(
                     status="ready", message="GitHub access is ready. Continue the request."
@@ -212,6 +281,7 @@ async def request_github_access_impl(
             )
         # The answer for an unusable connected repo must not reveal whether it exists.
     asker_is_admin = auth.admin_for()
+    waits_for: Literal["person"] | None = "person" if person_case else None
     try:
         async with runtime.session_factory.begin() as session:
             request = await request_access(
@@ -227,46 +297,56 @@ async def request_github_access_impl(
                 agent_name=origin.responder_name,
                 repo_name=repo_name,
                 requested_work=remaining_work,
-                required_ability="write",
+                required_ability=required_ability,
                 is_admin=asker_is_admin,
+                waits_for=waits_for,
             )
     except ValueError as error:
         if str(error) == "Your admins already have requests from you waiting.":
             return GitHubRequestResult(status="waiting", message=str(error))
         raise ToolError(str(error)) from error
     workspace_id = auth.external_id or ""
-    if personal_case:
-        root = runtime.settings.mcp.app_root_url
-        if root is None:
-            raise ToolError("GitHub linking is unavailable here.")
-        async with runtime.session_factory.begin() as session:
-            url = await mint_link(
-                session,
-                tenant_id=origin.tenant_id,
-                account_id=origin.account_id,
-                platform=origin.platform,
-                platform_user_id=auth.platform_user_id,
-                root_url=str(root),
-            )
-        card = (
-            RequestCard(
-                "This GitHub account doesn't have access to what this request needs.",
-                "Use another GitHub account",
-                ("Cancel request",),
-            )
-            if linked_login
-            else RequestCard(
-                "Your GitHub link stopped working. Link again?",
-                "Link GitHub",
-                ("Cancel request",),
-            )
-            if broken_link
-            else RequestCard(
-                "Link GitHub so Daimon can check that you have access to what this request needs.",
-                "Link GitHub",
-                ("Cancel request",),
-            )
+    if person_case or personal_case:
+        needs_link = not person_case or (
+            person_reach is not None and person_reach.state in ("no_tie", "broken_sign_in")
         )
+        url: str | None = None
+        if needs_link:
+            root = runtime.settings.mcp.app_root_url
+            if root is None:
+                raise ToolError("GitHub linking is unavailable here.")
+            async with runtime.session_factory.begin() as session:
+                url = await mint_link(
+                    session,
+                    tenant_id=origin.tenant_id,
+                    account_id=origin.account_id,
+                    platform=origin.platform,
+                    platform_user_id=auth.platform_user_id,
+                    root_url=str(root),
+                )
+        if person_case and person_reach is not None:
+            card = person_wait_card(person_reach.state)
+        else:
+            card = (
+                RequestCard(
+                    "This GitHub account doesn't have access to what this request needs.",
+                    "Use another GitHub account",
+                    ("Cancel request",),
+                )
+                if linked_login
+                else RequestCard(
+                    "Your GitHub link stopped working. Link again?",
+                    "Link GitHub",
+                    ("Cancel request",),
+                )
+                if broken_link
+                else RequestCard(
+                    "Link GitHub so Daimon can check that you have access "
+                    "to what this request needs.",
+                    "Link GitHub",
+                    ("Cancel request",),
+                )
+            )
         await deliver_private_request_card(
             runtime,
             tenant_id=origin.tenant_id,
@@ -278,11 +358,30 @@ async def request_github_access_impl(
             card=card,
             link_url=url,
         )
+        if person_case and runtime.fernet is not None:
+            await resume_settled(
+                runtime.session_factory,
+                runtime.settings,
+                runtime.fernet,
+                origin.tenant_id,
+                origin.account_id,
+            )
         return GitHubRequestResult(
-            status="waiting", message="I've asked an admin.", request_id=request.id
+            status="waiting",
+            message=(
+                "Still checking their GitHub access. The request continues when the check is done."
+                if person_case
+                and person_reach is not None
+                and person_reach.state not in ("no_tie", "broken_sign_in")
+                and not person_reach.settled
+                else "I've asked them to link GitHub. The request continues when they have."
+                if person_case
+                else "I've asked an admin."
+            ),
+            request_id=request.id,
         )
     connected_names = (connected.repo_full_name,) if connected is not None else ()
-    ability: Literal["write"] = "write"
+    ability: Literal["read", "write"] = required_ability
     if asker_is_admin:
         card = requester_card(
             request,
@@ -366,10 +465,12 @@ def register_github_request_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         origin_context_id: str,
         repo_name: str,
         remaining_work: str,
+        required_ability: Literal["read", "write"] = "write",
     ) -> GitHubRequestResult:
-        """Ask for token access to a repo needed for this agent's current request.
+        """Ask for GitHub access to a repository needed for this unfinished request.
 
-        Use the active turn's origin ID and exactly one owner/repo. Give only the
+        Use the active turn's origin ID and exactly one owner/repo. Set
+        required_ability to read or write for the work requested. Give only the
         unfinished work, so the queued turn will not repeat completed steps.
         The agent has at most one working repo in its filesystem; other granted
         repos are reached by token and cloned by name when asked. Name only
@@ -383,6 +484,6 @@ def register_github_request_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             await _auth(ctx),
             origin_context_id=origin_context_id,
             repo_name=repo_name,
-            required_ability="write",
+            required_ability=required_ability,
             remaining_work=remaining_work,
         )

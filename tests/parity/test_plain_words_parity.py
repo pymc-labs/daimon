@@ -6,6 +6,8 @@ another), so this is the guard that they stay word for word the same.
 
 from __future__ import annotations
 
+import uuid
+
 import anthropic
 import httpx
 import pytest
@@ -13,6 +15,8 @@ from daimon.adapters.discord import credential_repo_bind as discord_repo_bind
 from daimon.adapters.discord.agent_setup import add_skill as discord_add_skill
 from daimon.adapters.discord.agent_setup.mcp_access import CODING_TOOLS_REFUSAL
 from daimon.adapters.discord.errors import error_lines as discord_error_lines
+from daimon.adapters.mcp.tools.github_request_delivery import _discord_card, _slack_blocks
+from daimon.adapters.mcp.tools.github_requests import person_wait_card
 from daimon.adapters.slack import agent_policy as slack_policy
 from daimon.adapters.slack.agent_setup.coding_tools import NEEDS_ADMIN_MESSAGE
 from daimon.adapters.slack.errors import render_error_text as slack_error_text
@@ -22,6 +26,7 @@ from daimon.adapters.teams import setup_panel as teams_setup
 from daimon.adapters.teams.app import failure_notice as teams_failure_notice
 from daimon.adapters.web.refusals import failed as web_failed
 from daimon.adapters.web.refusals import refusal_for as web_refusal_for
+from daimon.core.discord_card import component_text
 from daimon.core.errors import TurnError
 from daimon.core.turn import TerminationReason, render_termination_notice
 from daimon.core.turn.errors import AdmissionDenied
@@ -54,6 +59,19 @@ TEAMS_CODING_TOOLS = (
     "Only an admin can make a coding key here.\n\n"
     'Ask an admin to open this agent\'s Details and press "Use from your coding tools".'
 )
+
+
+@pytest.mark.parametrize("state", ("no_tie", "broken_sign_in", "waiting"))
+def test_personal_github_request_words_match_discord_and_slack(state: str) -> None:
+    card = person_wait_card(state)  # type: ignore[arg-type]
+    request_id = uuid.uuid4()
+    view = _discord_card(card, request_id=request_id, link_url="https://example.test/link")
+    discord_words = "\n".join(component_text(view.to_components()))
+    slack_words = str(
+        _slack_blocks(card, request_id=request_id, link_url="https://example.test/link")
+    )
+    assert card.text in discord_words
+    assert card.text in slack_words
 
 
 def test_starting_agent_refusal_is_the_same_everywhere() -> None:

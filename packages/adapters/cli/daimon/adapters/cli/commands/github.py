@@ -51,6 +51,7 @@ from daimon.core.stores.github_access import (
     remove_grant,
     stage_grant,
 )
+from daimon.core.stores.github_access_requests import resume_settled
 from daimon.core.stores.github_asks import SpendBy
 from daimon.core.stores.github_connect import (
     admin_account_for_platform_user,
@@ -790,6 +791,17 @@ def _run_people_command(
                     login=login,
                     made_by=admin_id,
                 )
+            if target is not None:
+                keys = tuple(secret.get_secret_value() for secret in settings.crypto.keys)
+                if keys:
+                    await resume_settled(
+                        sessionmaker,
+                        settings,
+                        build_multifernet(keys),
+                        tenant,
+                        target,
+                        wait=30,
+                    )
             console.print(f"Paired GitHub account @{login} ({github_id}).")
         finally:
             await engine.dispose()

@@ -69,6 +69,7 @@ import pytest
 import yaml
 from daimon.adapters.mcp.tools import github_connect as connect_tool
 from daimon.adapters.mcp.tools.discord import _tidy as discord_tidy
+from daimon.adapters.mcp.tools.github_requests import request_github_access_impl
 from daimon.adapters.mcp.tools.teams import _tidy as teams_tidy
 from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
 from daimon.adapters.teams import here, memory
@@ -104,6 +105,22 @@ TEAMS_DELIBERATE_GAPS = {
 }
 TENANT = "00000000-0000-0000-0000-000000000001"
 CONTENT_URL = "https://example.sharepoint.com/sites/team/Shared%20Documents/q3.xlsx"
+
+
+def test_personal_github_link_gap_points_teams_and_web_to_an_admin() -> None:
+    """Neither surface has a personal link button in this build."""
+    source = ast.parse(inspect.getsource(request_github_access_impl))
+    branch = next(
+        node
+        for node in ast.walk(source)
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test) == "origin.platform in ('teams', 'web')"
+    )
+    assert any(
+        isinstance(node, ast.Constant)
+        and node.value == "Ask an admin to connect your GitHub username."
+        for node in ast.walk(branch)
+    )
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])

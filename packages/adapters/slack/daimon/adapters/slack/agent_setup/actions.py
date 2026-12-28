@@ -167,6 +167,7 @@ from daimon.core.stores.channel_skills import list_channel_skills
 from daimon.core.stores.github_access_requests import list_asker_requests
 from daimon.core.stores.github_connected_repos import agent_repo_summary
 from daimon.core.stores.github_links import account_link_status
+from daimon.core.stores.github_personal_links import mint_link, personal_link_enabled
 from daimon.core.stores.identity import get_or_create_platform_principal
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -1139,7 +1140,6 @@ async def _dispatch_panel_action(
     if action_id in {
         panel_views.ACTION_GITHUB_CONNECT,
         panel_views.ACTION_GITHUB_BACK,
-        panel_views.ACTION_GITHUB_PERSONAL_LINK,
     }:
         is_admin = await resolve_is_platform_admin(client, user_id=user_id)
         if not is_admin:
@@ -1174,34 +1174,71 @@ async def _dispatch_panel_action(
         return
 
     if action_id == panel_views.ACTION_GITHUB_PERSONAL_LINK:
-        if not is_admin:
-            await post_ephemeral(
-                client,
-                channel_id=meta.channel_id or user_id,
-                user_id=user_id,
-                text="Ask a workspace admin to connect GitHub.",
-                error=True,
-            )
-            return
+        is_admin = await resolve_is_platform_admin(client, user_id=user_id)
         try:
             async with runtime.sessionmaker.begin() as session:
-                await sync_connect_admin(
+                roster = await load_panel_roster(
+                    session,
+                    runtime.anthropic,
+                    tenant_id=tenant_id,
+                    channel_id=meta.channel_id,
+                    thread_id=None,
+                    default=runtime.deployment_default,
+                    is_admin=is_admin,
+                    records=runtime.sessionmaker,
+                )
+                if await personal_link_enabled(
                     session,
                     tenant_id=tenant_id,
-                    platform="slack",
-                    platform_user_id=user_id,
-                    is_platform_admin=True,
-                )
-                url = await connect_link(
-                    session,
-                    settings=runtime.settings,
-                    tenant_id=tenant_id,
-                    platform="slack",
-                    platform_user_id=user_id,
-                    verified_tenant_admin=True,
-                    origin_parent_channel_id=meta.channel_id or None,
-                    origin_thread_id=meta.thread_id,
-                )
+                    agent_ids={
+                        derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=row.ma_agent_id)
+                        for row in roster.rows
+                    },
+                ):
+                    root = runtime.settings.mcp.app_root_url
+                    if root is None:
+                        raise ValueError("GitHub linking is unavailable here.")
+                    principal = await get_or_create_platform_principal(
+                        session,
+                        tenant_id=tenant_id,
+                        platform="slack",
+                        external_id=user_id,
+                    )
+                    url = await mint_link(
+                        session,
+                        tenant_id=tenant_id,
+                        account_id=principal.account_id,
+                        platform="slack",
+                        platform_user_id=user_id,
+                        root_url=str(root),
+                    )
+                else:
+                    if not is_admin:
+                        await post_ephemeral(
+                            client,
+                            channel_id=meta.channel_id or user_id,
+                            user_id=user_id,
+                            text="Ask a workspace admin to connect GitHub.",
+                            error=True,
+                        )
+                        return
+                    await sync_connect_admin(
+                        session,
+                        tenant_id=tenant_id,
+                        platform="slack",
+                        platform_user_id=user_id,
+                        is_platform_admin=True,
+                    )
+                    url = await connect_link(
+                        session,
+                        settings=runtime.settings,
+                        tenant_id=tenant_id,
+                        platform="slack",
+                        platform_user_id=user_id,
+                        verified_tenant_admin=True,
+                        origin_parent_channel_id=meta.channel_id or None,
+                        origin_thread_id=meta.thread_id,
+                    )
         except ValueError as error:
             await post_ephemeral(
                 client,

@@ -11,18 +11,22 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
+import httpx
+from cryptography.fernet import MultiFernet
 from daimon.core._models import (
     Account,
     GitHubAccessRequest,
     GitHubAccessRequestDelivery,
     PlatformPrincipal,
+    TenantGitHubRepo,
 )
+from daimon.core.config import Settings
 from daimon.core.db import allow_provider_lock_wait
 from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, or_, select, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 RequestStatus = Literal["open", "waiting_github", "ready", "cancelled", "declined", "expired"]
 _ACTIVE = ("open", "waiting_github")
@@ -45,6 +49,7 @@ class AccessRequest(BaseModel):
     agent_name: str
     repo_names: list[str]
     required_ability: Literal["read", "write"]
+    waits_for: Literal["person"] | None
     approved_by_account_id: uuid.UUID | None
     requested_work: str | None
     status: RequestStatus
@@ -118,6 +123,7 @@ async def request_access(
     requested_work: str | None,
     is_admin: bool,
     required_ability: Literal["read", "write"] = "read",
+    waits_for: Literal["person"] | None = None,
     now: datetime | None = None,
 ) -> AccessRequest:
     """Keep each approval card limited to one repo and its own ability."""
@@ -153,6 +159,7 @@ async def request_access(
     if row is not None and (
         repo_name.casefold() not in {name.casefold() for name in row.repo_names}
         or row.required_ability != required_ability
+        or row.waits_for != waits_for
     ):
         # Only one live card is allowed per thread. Supersede the old decision
         # so the new card cannot inherit its write access or approve its repo.
@@ -161,13 +168,14 @@ async def request_access(
         await session.flush()
         row = None
     if row is None:
-        if not is_admin:
+        if not is_admin and waits_for is None:
             since = current - timedelta(hours=24)
             count = await session.scalar(
                 select(func.count(GitHubAccessRequest.id)).where(
                     GitHubAccessRequest.tenant_id == tenant_id,
                     GitHubAccessRequest.requester_account_id == requester_account_id,
                     GitHubAccessRequest.created_at >= since,
+                    GitHubAccessRequest.waits_for.is_(None),
                 )
             )
             if (count or 0) >= 3:
@@ -185,6 +193,7 @@ async def request_access(
             agent_name=agent_name,
             repo_names=[],
             required_ability=required_ability,
+            waits_for=waits_for,
             created_at=current,
             updated_at=current,
             expires_at=current + _LIFETIME,
@@ -193,6 +202,7 @@ async def request_access(
     row.repo_names = [repo_name]
     row.requested_work = requested_work[:500] if requested_work else None
     row.required_ability = required_ability
+    row.waits_for = waits_for
     row.agent_name = agent_name
     row.ma_agent_id = ma_agent_id
     row.updated_at = current
@@ -236,6 +246,95 @@ async def list_asker_requests(
         .order_by(GitHubAccessRequest.created_at.desc())
     )
     return [AccessRequest.model_validate(row) for row in rows]
+
+
+async def tenants_with_open_requests(session: AsyncSession) -> list[uuid.UUID]:
+    return list(
+        await session.scalars(
+            select(GitHubAccessRequest.tenant_id)
+            .where(
+                GitHubAccessRequest.status.in_(_ACTIVE),
+                GitHubAccessRequest.expires_at > datetime.now(UTC),
+                GitHubAccessRequest.tenant_id.in_(live_tenant_ids()),
+            )
+            .distinct()
+        )
+    )
+
+
+async def resume_settled(
+    sessions: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    fernet: MultiFernet,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID | None = None,
+    *,
+    wait: float = 0,
+) -> tuple[list[AccessRequest], set[uuid.UUID]]:
+    """Continue saved work only when the condition recorded on its request is met."""
+    from daimon.core.github_app_session import effective_repo_state
+    from daimon.core.github_person_answers import reach_for_request
+
+    async with sessions() as session:
+        if account_id is None:
+            requests = list(
+                await session.scalars(
+                    select(GitHubAccessRequest).where(
+                        GitHubAccessRequest.tenant_id == tenant_id,
+                        GitHubAccessRequest.status.in_(_ACTIVE),
+                        GitHubAccessRequest.expires_at > datetime.now(UTC),
+                    )
+                )
+            )
+            pending = [AccessRequest.model_validate(row) for row in requests]
+        else:
+            pending = await list_asker_requests(session, tenant_id=tenant_id, account_id=account_id)
+        repos = await session.execute(
+            select(TenantGitHubRepo.repo_id, TenantGitHubRepo.repo_full_name).where(
+                TenantGitHubRepo.tenant_id == tenant_id
+            )
+        )
+        by_name = {name.casefold(): repo_id for repo_id, name in repos}
+    ready: set[uuid.UUID] = set()
+    for request in pending:
+        try:
+            if request.waits_for == "person":
+                reach = await reach_for_request(
+                    sessions,
+                    settings,
+                    fernet,
+                    tenant_id,
+                    request.agent_id,
+                    request.requester_account_id,
+                    wait=wait,
+                )
+                satisfied = reach.state == "known" and reach.settled
+            else:
+                state = await effective_repo_state(
+                    sessions,
+                    tenant_id=tenant_id,
+                    agent_id=request.agent_id,
+                    account_id=request.requester_account_id,
+                    config=settings.github_app,
+                    fernet=fernet,
+                )
+                available = {
+                    name.removeprefix("https://github.com/").casefold() for name in state.urls
+                }
+                satisfied = all(name.casefold() in available for name in request.repo_names)
+                if satisfied and request.required_ability == "write":
+                    satisfied = all(
+                        state.permissions.get(by_name.get(name.casefold(), -1), {}).get("contents")
+                        == "write"
+                        for name in request.repo_names
+                    )
+        except (ValueError, httpx.HTTPError):
+            continue
+        if satisfied:
+            async with sessions.begin() as session:
+                if await ready_and_continue(session, tenant_id=tenant_id, request_id=request.id):
+                    ready.add(request.id)
+    return pending, ready
 
 
 async def list_waiting(
