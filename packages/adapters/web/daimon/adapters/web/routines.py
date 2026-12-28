@@ -102,6 +102,7 @@ class Routine(BaseModel):
     last_output: str | None
     mine: bool
     owner: str | None
+    became_shared_because_owner_changed: bool = False
     #: The workflow it runs as since an admin moved it; it changes there until moved back.
     workflow: Choice | None = None
 
@@ -389,6 +390,7 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
                     last_output=row.last_error or row.last_result_tail,
                     mine=mine,
                     owner=None if mine else (label.name if label else None),
+                    became_shared_because_owner_changed=row.became_shared_because_owner_changed,
                     workflow=Choice(id=str(moved[row.id][0]), name=moved[row.id][1])
                     if row.id in moved
                     else None,

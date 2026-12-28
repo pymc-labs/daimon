@@ -32,6 +32,7 @@ from daimon.testing.factories import make_platform_principal
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
 from pydantic import SecretStr
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .chat_support import (
@@ -421,6 +422,40 @@ async def test_changing_a_routine_needs_a_linked_chat_account(rig: Rig) -> None:
         refused = await client.patch(f"/api/routines/{theirs}", json={"message": "mine now"})
     assert choices["can_dm"] is False
     assert refused.status_code == 409
+
+
+async def test_web_admin_edit_makes_a_newer_private_job_shared(rig: Rig) -> None:
+    async with rig.open(as_="owner") as (client, ws, _):
+        async with rig.factory.begin() as db:
+            tenant = await tenants_store.get_tenant(db, ws.tenant_id)
+            admin = await accounts_store.get_account(db, ws.person.account_id)
+            await make_platform_principal(
+                db,
+                platform="discord",
+                external_id="333333333333333333",
+                tenant=tenant,
+                account=admin,
+            )
+            row = await new_routine(
+                db,
+                ws.tenant_id,
+                created_by_user_id="222222222222222222",
+                agent_id=AGENT_ID,
+                agent_name=DEFAULT_AGENT_NAME,
+                destination_kind="dm",
+                destination_id="222222222222222222",
+            )
+            await db.execute(
+                text("UPDATE routines SET private = true WHERE id = :id"), {"id": row.id}
+            )
+        edited = await client.patch(f"/api/routines/{row.id}", json={"message": "new words"})
+
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["became_shared_because_owner_changed"] is True
+    async with rig.factory() as db:
+        [saved] = await list_routines_for_tenant(db, tenant_id=ws.tenant_id)
+    assert saved.created_by_user_id == "333333333333333333"
+    assert saved.private is False
 
 
 _VIEW_CHANNEL = 1 << 10
