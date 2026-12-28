@@ -24,12 +24,17 @@ from daimon.core.credential_env import (
     withheld_keys,
 )
 from daimon.core.github_app_auth import BotIdentity
+from daimon.core.session_snapshot import hash_env_bytes
 from daimon.core.stores.domain import AgentFileRow, FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.pending_file_deletes import list_due_pending_file_deletes
+from daimon.core.turn.agent_notices import github_key_notice_for
+from daimon.core.turn.provider_env import agent_env_file
+from daimon.core.turn_keys import list_mounted_key_names
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_tenant
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 _NOW = dt.datetime(2026, 5, 29, 12, 0, 0, tzinfo=dt.UTC)
 
@@ -70,6 +75,14 @@ def test_github_key_modes_keep_existing_bytes_until_person_mode() -> None:
         == b"GH_ENTERPRISE_TOKEN=ordinary\nOPENAI_API_KEY=other\n"
     )
     assert assemble_env_bytes(rows, github="person") == b"OPENAI_API_KEY=other\n"
+
+
+@pytest.mark.parametrize("mode", ("keep", "app"))
+def test_legacy_lowercase_github_row_keeps_mains_empty_file_bytes(mode: str) -> None:
+    rows = [_row("gh_token", "older-token")]
+    assert withheld_keys(rows, mode) == set()
+    assert assemble_env_bytes(rows, github=mode) == b""
+    assert withheld_keys(rows, "person") == {"gh_token"}
 
 
 @pytest.mark.parametrize(
@@ -322,6 +335,43 @@ async def test_upload_env_and_mount_uploads_env_and_returns_mount_dict(
     )
 
 
+@pytest.mark.parametrize("mode", ("off", "shadow"))
+async def test_old_lowercase_github_row_still_mounts_an_empty_file(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    mode: str,
+) -> None:
+    tenant = await make_tenant(db_session)
+    agent_id = uuid.uuid4()
+    await db_session.execute(
+        text("""
+        INSERT INTO agent_files (tenant_id, agent_id, key, content)
+        VALUES (:tenant, :agent, 'gh_token', 'old')
+    """),
+        {"tenant": tenant.id, "agent": agent_id},
+    )
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value=mode,
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    capture = _UploadCapture(file_id="file_legacy")
+    mounted = await upload_env_and_mount(
+        _client_for(capture),
+        db_session_factory,
+        tenant_id=tenant.id,
+        agent_id=agent_id,
+        exclude_github=True,
+    )
+    assert mounted == {"type": "file", "file_id": "file_legacy", "mount_path": ".env"}
+    assert capture.upload_count == 1
+
+
 @pytest.mark.asyncio
 async def test_personal_github_switch_withholds_value_token_from_mounted_file(
     db_session: AsyncSession,
@@ -381,13 +431,33 @@ async def test_upload_env_and_mount_returns_none_and_skips_upload_when_no_secret
 
     capture = _UploadCapture(file_id="file_unused")
     client = _client_for(capture)
+    agent_id = uuid.uuid4()
+    connection = db_session.bind
+    assert isinstance(connection, AsyncConnection)
+    statements: list[str] = []
 
-    result = await upload_env_and_mount(
-        client, db_session_factory, tenant_id=tenant.id, agent_id=uuid.uuid4()
-    )
+    def observe(_conn, _cursor, statement, _params, _context, _many):
+        statements.append(statement)
+
+    event.listen(connection.sync_connection, "before_cursor_execute", observe)
+    try:
+        result = await upload_env_and_mount(
+            client, db_session_factory, tenant_id=tenant.id, agent_id=agent_id
+        )
+        provider_file = await agent_env_file(
+            db_session_factory, tenant_id=tenant.id, agent_id=agent_id
+        )
+        names = await list_mounted_key_names(
+            db_session, tenant_id=tenant.id, agent_id=agent_id, env_sha256=hash_env_bytes(b"")
+        )
+        notice = await github_key_notice_for(db_session_factory, tenant.id, agent_id)
+    finally:
+        event.remove(connection.sync_connection, "before_cursor_execute", observe)
 
     assert result is None, "no secrets should return None"
     assert capture.upload_count == 0, "no secrets should perform no upload"
+    assert provider_file is None and names == () and notice is None
+    assert not any("feature_values" in statement for statement in statements)
 
 
 @pytest.mark.asyncio

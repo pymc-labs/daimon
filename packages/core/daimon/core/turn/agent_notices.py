@@ -16,7 +16,7 @@ from xml.sax.saxutils import escape
 
 import structlog
 from daimon.core.credential_env import key_mode, withheld_keys
-from daimon.core.stores.agent_files import list_agent_files
+from daimon.core.stores.agent_files import list_agent_file_revisions, list_agent_files
 from daimon.core.turn.state import McpServerFailure
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -147,7 +147,10 @@ async def github_key_notice_for(
         return None
     try:
         async with sessions() as session:
-            if access_on is None and await key_mode(session, tenant_id, agent_id) != "person":
+            if access_on is None and (
+                not await list_agent_file_revisions(session, tenant_id=tenant_id, agent_id=agent_id)
+                or await key_mode(session, tenant_id, agent_id) != "person"
+            ):
                 return None
             rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
     except SQLAlchemyError as error:

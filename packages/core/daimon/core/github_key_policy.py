@@ -23,8 +23,13 @@ def normalise_github_key_name(name: str) -> str:
 
 
 def legacy_reserved_github_name(name: str) -> bool:
-    """The two names that storage and every key-file mode have always excluded."""
+    """The serializer's case-insensitive hard denial, shared with storage."""
     return normalise_github_key_name(name) in LEGACY_RESERVED_GITHUB_KEYS
+
+
+def legacy_delivery_github_name(name: str) -> bool:
+    """Main's exact-name prefilter, before the serializer's case-insensitive denial."""
+    return name in LEGACY_RESERVED_GITHUB_KEYS
 
 
 def personal_github_key(name: str, value: str) -> bool:

@@ -26,10 +26,12 @@ daimon github people report --tenant <workspace-id> --agent <agent-name>
 Add `--json` for structured output. The report lists each person's current access,
 what On would give, and repositories whose access would drop. People whose GitHub
 answers are incomplete appear as **not checked yet**, separate from losses. It
-also lists people paired before their first message, routine owners, agent key makers,
+also lists paired people, routine owners, agent key makers,
 workspace workflow run-as accounts, shared threads, withheld key names, private
 repository skills, installation limits, and the answers needed to keep access warm.
 An unknown installation limit or skill source appears as not checked yet.
+The 13,500-answer figure is an arithmetic ceiling; measured warm capacity and
+the rollout comparison appear as **not measured**.
 
 With the switch On, a session's keys file omits GitHub credentials. This covers
 the standard GitHub key names and recognizable GitHub token values. A token

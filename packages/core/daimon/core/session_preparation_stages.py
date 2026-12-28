@@ -424,7 +424,7 @@ async def desired_snapshot_for(
     """
     async with sessionmaker() as session:
         rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_uuid)
-        github = await key_mode(session, tenant_id, agent_uuid)
+        github = await key_mode(session, tenant_id, agent_uuid) if rows else "app"
         rows = [row for row in rows if row.key not in withheld_keys(rows, github)]
         memory_store_id, personal_memory_store_id = await _desired_memory_stores(
             session,

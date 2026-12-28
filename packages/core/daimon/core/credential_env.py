@@ -29,7 +29,7 @@ from anthropic.types.beta.beta_managed_agents_file_resource_params import (
 from daimon.core.env_file import env_row_skip_reason, serialize_env_file
 from daimon.core.features.staged import github_person_mode
 from daimon.core.github_app_auth import BotIdentity
-from daimon.core.github_key_policy import legacy_reserved_github_name, personal_github_key
+from daimon.core.github_key_policy import legacy_delivery_github_name, personal_github_key
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import upload_credential_file
 from daimon.core.stores.agent_files import list_agent_files
@@ -60,7 +60,7 @@ async def key_mode(
 def withheld_keys(rows: list[AgentFileRow], github: GitHubKeyMode) -> set[str]:
     """Names withheld from one keys file; never expose or log their values."""
     if github != "person":
-        return {row.key for row in rows if legacy_reserved_github_name(row.key)}
+        return {row.key for row in rows if legacy_delivery_github_name(row.key)}
     return {row.key for row in rows if personal_github_key(row.key, row.content)}
 
 
@@ -288,7 +288,7 @@ async def upload_env_and_mount(
     """
     async with session_factory() as session:
         rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
-        github = await key_mode(session, tenant_id, agent_id) if exclude_github else "keep"
+        github = await key_mode(session, tenant_id, agent_id) if exclude_github and rows else "keep"
     rows = [row for row in rows if row.key not in withheld_keys(rows, github)]
     if not rows:
         return None

@@ -18,7 +18,9 @@ from daimon.core.shared_threads import bound_shared_owners
 from daimon.core.stores import github_person_identity, github_user_access, user_skills
 from daimon.core.stores.agent_files import list_agent_files
 from daimon.core.stores.github_access import (
+    admissible_grant_rows,
     agent_repository_inventory,
+    installation_tenants,
     warm_answer_candidates,
     warm_session_candidates,
 )
@@ -45,6 +47,39 @@ def _losses(today: dict[str, str], on: dict[str, str]) -> list[str]:
         if next_level == "none" or level == "write" and next_level == "read":
             losses.append(f"{name}: {level} to {next_level}")
     return losses
+
+
+async def _warm_people(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    now: datetime,
+    accounts: set[uuid.UUID] | None = None,
+) -> dict[uuid.UUID, set[uuid.UUID]]:
+    """Use the scheduler's candidate readers, counting only real accounts."""
+    if accounts is None:
+        accounts = set(
+            await session.scalars(
+                text("SELECT id FROM accounts WHERE tenant_id = :tenant"),
+                {"tenant": tenant_id},
+            )
+        )
+    eligible, _ = await warm_answer_candidates(session, tenant_id=tenant_id)
+    recent, routers, requests = await warm_session_candidates(
+        session, tenant_id=tenant_id, since=now - timedelta(days=1), now=now
+    )
+    active: dict[uuid.UUID, set[uuid.UUID]] = {}
+    for ma_agent_id, account_id, _ in recent:
+        candidate = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id)
+        if candidate in eligible and account_id is not None and account_id in accounts:
+            active.setdefault(candidate, set()).add(account_id)
+    for candidate, account_id, _ in routers:
+        if candidate in eligible and account_id is not None and account_id in accounts:
+            active.setdefault(candidate, set()).add(account_id)
+    for candidate, account_id in requests:
+        if candidate in eligible and account_id is not None and account_id in accounts:
+            active.setdefault(candidate, set()).add(account_id)
+    return active
 
 
 async def report_agent(
@@ -132,21 +167,7 @@ async def report_agent(
             )
             or 0
         )
-        eligible, _ = await warm_answer_candidates(session, tenant_id=tenant_id)
-        recent, routers, requests = await warm_session_candidates(
-            session, tenant_id=tenant_id, since=now - timedelta(days=1), now=now
-        )
-        active: dict[uuid.UUID, set[uuid.UUID]] = {}
-        for ma_agent_id, account_id, _ in recent:
-            candidate = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id)
-            if candidate in eligible and account_id is not None and account_id in account_set:
-                active.setdefault(candidate, set()).add(account_id)
-        for candidate, account_id, _ in routers:
-            if candidate in eligible and account_id is not None and account_id in account_set:
-                active.setdefault(candidate, set()).add(account_id)
-        for candidate, account_id in requests:
-            if candidate in eligible and account_id is not None and account_id in account_set:
-                active.setdefault(candidate, set()).add(account_id)
+        active = await _warm_people(session, tenant_id=tenant_id, now=now, accounts=account_set)
         active_people = len(active.get(agent_id, set()))
         saved = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
         skill_rows = await user_skills.list_user_skills_for_agent_name(
@@ -197,8 +218,8 @@ async def report_agent(
             no_account.append(account)
         if not on_reach.settled:
             not_checked.append(account)
-        today = _levels(live_reach.rows)
-        on = _levels(on_reach.rows)
+        today = _levels(admissible_grant_rows(live_reach.rows)[0])
+        on = _levels(admissible_grant_rows(on_reach.rows)[0])
         people.append(
             {
                 "account_id": account,
@@ -237,19 +258,30 @@ async def report_agent(
             accounts={},
             repo_ids={repo.repo_id for _, repo in inventory},
         )
-        warm_answers: dict[int, set[tuple[uuid.UUID, int]]] = {}
-        for candidate, people_for_agent in active.items():
-            if (
-                candidate != agent_id
-                and await github_person_mode(session, tenant_id, candidate) != "on"
-            ):
-                continue
-            for _, repo in await agent_repository_inventory(
-                session, tenant_id=tenant_id, agent_id=candidate
-            ):
-                warm_answers.setdefault(repo.installation_id, set()).update(
-                    (person, repo.repo_id) for person in people_for_agent
-                )
+        warm_answers: dict[int, set[tuple[uuid.UUID, uuid.UUID, int]]] = {}
+        for workspace in await installation_tenants(
+            session, installation_ids=set(installation_ids)
+        ):
+            workspace_active = (
+                active
+                if workspace == tenant_id
+                else await _warm_people(session, tenant_id=workspace, now=now)
+            )
+            for candidate, people_for_agent in workspace_active.items():
+                if (workspace != tenant_id or candidate != agent_id) and await github_person_mode(
+                    session, workspace, candidate
+                ) not in (
+                    "shadow",
+                    "on",
+                ):
+                    continue
+                for _, repo in await agent_repository_inventory(
+                    session, tenant_id=workspace, agent_id=candidate
+                ):
+                    if repo.installation_id in installation_ids:
+                        warm_answers.setdefault(repo.installation_id, set()).update(
+                            (workspace, person, repo.repo_id) for person in people_for_agent
+                        )
     answers_by_installation = {
         installation_id: len(warm_answers.get(installation_id, set()))
         for installation_id in installation_ids
@@ -305,8 +337,9 @@ async def report_agent(
             "active_people_last_day": active_people,
             "answers_to_keep_warm": answers_to_keep_warm,
             "answers_to_keep_warm_by_installation": answers_by_installation,
-            "warm_capacity_45_minutes": 13500,
-            "over_warm_capacity": any(n > 13500 for n in answers_by_installation.values()),
+            "warm_arithmetic_ceiling_45_minutes": 13500,
+            "measured_warm_capacity_45_minutes": "not measured",
+            "over_warm_capacity": "not measured",
             "cold_capacity_per_hour": cold_capacity,
             "cold_fill_seconds": cold_fill_seconds,
         },

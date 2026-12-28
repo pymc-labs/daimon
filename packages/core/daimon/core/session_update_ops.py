@@ -55,7 +55,13 @@ from daimon.core.agent_mcp_credentials import (
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import GithubAppSettings, McpSettings
 from daimon.core.connector_relay import relay_url as connector_url
-from daimon.core.credential_env import assemble_env_bytes, key_mode, upload_env_file, withheld_keys
+from daimon.core.credential_env import (
+    GitHubKeyMode,
+    assemble_env_bytes,
+    key_mode,
+    upload_env_file,
+    withheld_keys,
+)
 from daimon.core.errors import DaimonError
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.github_app_session import rotate_live_app_tokens
@@ -222,14 +228,12 @@ async def _replace_env_file(
     which is what a fresh session for it would mount, as does `agent_env_file` Off.
     """
     rows: list[AgentFileRow] = []
-    async with sessionmaker() as session:
-        github = (
-            await key_mode(session, tenant_id, agent_uuid)
-            if snapshot.github_mode == "app"
-            else "keep"
-        )
-        if op.keep:
+    github: GitHubKeyMode = "keep"
+    if op.keep:
+        async with sessionmaker() as session:
             rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_uuid)
+            if rows and snapshot.github_mode == "app":
+                github = await key_mode(session, tenant_id, agent_uuid)
     rows = [row for row in rows if row.key not in withheld_keys(rows, github)]
 
     file_id = (

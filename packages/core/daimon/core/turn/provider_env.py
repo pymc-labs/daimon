@@ -46,7 +46,7 @@ async def agent_env_file(
     """
     async with sessionmaker() as session:
         rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
-        github = await key_mode(session, tenant_id, agent_id)
+        github = await key_mode(session, tenant_id, agent_id) if rows else "app"
     rows = [row for row in rows if row.key not in withheld_keys(rows, github)]
     if not rows:
         return None

@@ -8,6 +8,7 @@ from io import StringIO
 
 import httpx
 import pytest
+from cryptography.fernet import Fernet, MultiFernet
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from daimon.adapters.cli.commands.github import (
@@ -18,6 +19,7 @@ from daimon.adapters.cli.commands.github import (
 )
 from daimon.adapters.cli.commands.github_people_report import report_agent
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
+from daimon.core.github_app_session import effective_app_grant_view
 from daimon.core.github_person_answers import reach_for_request
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.shared_threads import shared_owner, shared_slot
@@ -95,6 +97,15 @@ def test_people_report_json_and_text_survive_narrow_terminal_and_markup() -> Non
     )
     assert "[prod]" in output.getvalue() and "[member]" in output.getvalue()
     assert "over what this installation can keep warm" in " ".join(output.getvalue().split())
+    report["load"] = {"over_warm_capacity": "not measured"}
+    output = StringIO()
+    render_people_reports(
+        Console(file=output, width=30, color_system=None), [report], as_json=False
+    )
+    assert "warm capacity and rollout comparison: not measured" in " ".join(
+        output.getvalue().split()
+    )
+    assert "over what this installation can keep warm" not in output.getvalue()
 
 
 async def test_first_people_report_reads_facts_its_check_just_fetched(
@@ -368,7 +379,7 @@ async def test_report_lists_unseen_person_and_withheld_key_without_secret(
             tenant_id=tenant.id,
             target=FeatureTarget("agent", agent_id="agent-other"),
             key="github_user_access",
-            value="on",
+            value="shadow",
             set_by=None,
             surface="cli",
         )
@@ -454,6 +465,9 @@ async def test_report_lists_unseen_person_and_withheld_key_without_secret(
     assert result["shared_threads_last_30_days"] == 1
     assert result["load"]["active_people_last_day"] == 2
     assert result["load"]["answers_to_keep_warm_by_installation"] == {4401: 3}
+    assert result["load"]["warm_arithmetic_ceiling_45_minutes"] == 13500
+    assert result["load"]["measured_warm_capacity_45_minutes"] == "not measured"
+    assert result["load"]["over_warm_capacity"] == "not measured"
     assert result["installation_hour_limits"] == {4401: 12500}
     assert result["private_repository_skills"] == ["https://github.com/example/repo"]
     assert result["workflow_run_as_scope"] == (
@@ -536,6 +550,192 @@ async def test_report_lists_unseen_person_and_withheld_key_without_secret(
         "read": 0,
         "write": 1,
     }
+    async with committing_sessionmaker.begin() as session:
+        other_workspace = await make_tenant(session)
+        remote = await make_account(session, tenant=other_workspace)
+        remote_agent = derive_agent_uuid(tenant_id=other_workspace.id, ma_agent_id="agent-remote")
+        await make_tenant_github_repo(
+            session,
+            tenant_id=other_workspace.id,
+            repo_id=6103,
+            full_name="example/other",
+            installation_id=4401,
+        )
+        await session.execute(
+            text("""
+            INSERT INTO agent_github_grants
+                (tenant_id, agent_id, repo_id, baseline_access, ceiling_access)
+            VALUES (:tenant, :agent, 6103, 'read', 'read')
+        """),
+            {"tenant": other_workspace.id, "agent": remote_agent},
+        )
+        await set_feature_value(
+            session,
+            tenant_id=other_workspace.id,
+            target=FeatureTarget("agent", agent_id="agent-remote"),
+            key="github_user_access",
+            value="shadow",
+            set_by=None,
+            surface="cli",
+        )
+        remote_thread = await new_thread_session(
+            session,
+            tenant_id=other_workspace.id,
+            thread_id="remote-active",
+            ma_session_id="remote-session",
+            ma_agent_id="agent-remote",
+            account_id=remote.id,
+        )
+        await session.execute(
+            text("UPDATE thread_sessions SET last_turn_at=:now WHERE id=:id"),
+            {"now": now, "id": remote_thread.id},
+        )
+    cross_workspace = await report_agent(
+        committing_sessionmaker,
+        config,
+        None,
+        tenant.id,
+        agent_id,
+        "Example",
+        "agent-example",
+    )
+    assert cross_workspace["load"]["answers_to_keep_warm_by_installation"][4401] == 4
+
+
+async def test_report_levels_match_session_admission_across_installations(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    now = datetime.now(UTC)
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        person = await make_account(session, tenant=tenant)
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-example")
+        await github_person_identity.pair(
+            session,
+            tenant_id=tenant.id,
+            account_id=person.id,
+            platform="discord",
+            platform_user_id="person",
+            github_user_id=801,
+            login="person-gh",
+            made_by=person.id,
+        )
+        for installation, repo_id, name, level in (
+            (4401, 6101, "older/read", "read"),
+            (4402, 6102, "newer/write", "write"),
+        ):
+            await make_github_app_installation(
+                session,
+                installation_id=installation,
+                account_login=name.split("/")[0],
+                repo_full_names=[name],
+                github_repo_full_names=[name],
+            )
+            await make_tenant_github_repo(
+                session,
+                tenant_id=tenant.id,
+                repo_id=repo_id,
+                full_name=name,
+                installation_id=installation,
+            )
+            await session.execute(
+                text("""
+                INSERT INTO agent_github_grants
+                    (tenant_id, agent_id, repo_id, baseline_access, ceiling_access)
+                VALUES (:tenant, :agent, :repo, :level, :level)
+            """),
+                {
+                    "tenant": tenant.id,
+                    "agent": agent_id,
+                    "repo": repo_id,
+                    "level": level,
+                },
+            )
+            await session.execute(
+                text("""
+                UPDATE tenant_github_repos SET authorized_at=:authorized
+                WHERE tenant_id=:tenant AND repo_id=:repo
+            """),
+                {
+                    "authorized": now - timedelta(days=1) if installation == 4401 else now,
+                    "tenant": tenant.id,
+                    "repo": repo_id,
+                },
+            )
+            await put_answer(
+                session,
+                tenant_id=tenant.id,
+                due=DueAnswer(person.id, repo_id, 801, "person-gh", None, installation),
+                login="person-gh",
+                level="none" if installation == 4401 else "write",
+                etag=None,
+                now=now,
+                fresh_until=now + timedelta(minutes=75),
+            )
+            await put_visibility(
+                session,
+                tenant_id=tenant.id,
+                visibility={repo_id: "private"},
+                now=now,
+                fresh_until=now + timedelta(minutes=75),
+            )
+    config = Settings.model_validate(
+        {
+            "database": DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
+            "github_app": GithubAppSettings(),
+        }
+    )
+    report = await report_agent(
+        committing_sessionmaker,
+        config,
+        None,
+        tenant.id,
+        agent_id,
+        "Example",
+        "agent-example",
+    )
+    person_row = next(row for row in report["people"] if row["account_id"] == str(person.id))
+    fernet = MultiFernet([Fernet(Fernet.generate_key())])
+    admitted_today, _, _, _ = await effective_app_grant_view(
+        committing_sessionmaker,
+        tenant_id=tenant.id,
+        agent_id=agent_id,
+        fernet=fernet,
+        asker=person.id,
+    )
+    assert (
+        person_row["today"]
+        == {
+            "read": sum(level == "read" for _, _, level in admitted_today),
+            "write": sum(level == "write" for _, _, level in admitted_today),
+        }
+        == {"read": 1, "write": 0}
+    )
+    async with committing_sessionmaker.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+    admitted_on, _, _, _ = await effective_app_grant_view(
+        committing_sessionmaker,
+        tenant_id=tenant.id,
+        agent_id=agent_id,
+        fernet=fernet,
+        asker=person.id,
+    )
+    assert (
+        person_row["on"]
+        == {
+            "read": sum(level == "read" for _, _, level in admitted_on),
+            "write": sum(level == "write" for _, _, level in admitted_on),
+        }
+        == {"read": 0, "write": 1}
+    )
 
 
 async def test_cli_pair_list_and_unpair_show_a_number_without_a_missing_name(

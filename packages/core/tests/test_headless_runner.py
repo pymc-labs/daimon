@@ -73,9 +73,11 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.errors import TurnError
 from daimon.core.lead_intake_execution import current_intake_execution
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.rule_views import RoutineOrigin
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolCall
 from daimon.core.turn.posture import PolicyApproval
 from daimon.core.turn.unattended_capabilities import StepTools
@@ -2213,6 +2215,63 @@ async def test_a_steps_memory_file_tools_follow_the_built_ins_guardrail(
     )
     read = await postures[0].decide(ToolCall(tool_use_id="t", server_name=None, tool_name="read"))
     assert read.allow is allowed, "the memory's file tools run only where built-ins are allowed"
+
+
+@pytest.mark.parametrize(
+    ("mode", "resume", "notice"),
+    (("off", False, False), ("shadow", False, False), ("on", False, True), ("on", True, False)),
+)
+async def test_continued_workflow_step_gets_key_notice_only_for_a_new_on_turn(
+    run_turn: RunTurn,
+    headless_identity: HeadlessIdentity,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    mode: str,
+    resume: bool,
+    notice: bool,
+) -> None:
+    tenant_id = headless_identity.tenant_id
+    agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_x")
+    tenant = await get_tenant(db_session, tenant_id)
+    assert tenant is not None
+    await new_agent_file(
+        db_session,
+        tenant,
+        agent_id=agent_uuid,
+        key="gh_pat",
+        content="older-secret",
+    )
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant_id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value=mode,
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    sent: list[dict[str, Any]] = []
+    await run_turn(
+        anthropic=_build_client(_idle_events(), send_capture=sent, terminal_less_script=resume),
+        agent_id="agent_x",
+        environment_id="env_x",
+        trigger_message="next step",
+        agent_uuid=agent_uuid,
+        session_factory=db_session_factory,
+        session_id=_SESSION_ID,
+        step=headless_runner.StepTurn(
+            tools=StepTools(),
+            decide=lambda base: base,
+            workflow_run_id=uuid.uuid4(),
+            workflow_step_id=uuid.uuid4(),
+            on_session=AsyncMock(return_value=None),
+            resume=resume,
+        ),
+    )
+    message = str(sent)
+    assert ("gh_pat" in message) is notice
+    assert "older-secret" not in message
 
 
 async def test_a_workflow_step_session_is_stamped_and_settles_through_usage_recording(

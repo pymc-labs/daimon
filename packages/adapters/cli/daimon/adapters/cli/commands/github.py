@@ -864,11 +864,13 @@ def render_people_reports(
             "load",
         ):
             console.print(f"  {field.replace('_', ' ')}: {report[field]}", markup=False)
-        if report["load"]["over_warm_capacity"]:
+        if report["load"]["over_warm_capacity"] is True:
             console.print(
                 "over what this installation can keep warm: build the cheap listing first (step L)",
                 markup=False,
             )
+        elif report["load"]["over_warm_capacity"] == "not measured":
+            console.print("warm capacity and rollout comparison: not measured", markup=False)
 
 
 @people_app.command("report")

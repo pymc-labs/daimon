@@ -22,6 +22,7 @@ from daimon.core.turn.replace_binding import BindingFacts, binding_decision
 from daimon.core.turn_keys import answering_env_sha256
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_tenant
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 TENANT, AGENT = uuid.uuid4(), uuid.uuid4()
@@ -72,6 +73,49 @@ async def test_the_file_is_claudes_bytes_and_hash_without_github_tokens(
             committing_sessionmaker, tenant_id=tenant.id, agent_id=AGENT
         )
         is None
+    )
+
+
+@pytest.mark.parametrize("mode", ("off", "shadow"))
+async def test_old_lowercase_github_row_keeps_provider_file_and_hash(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], mode: str
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        agent_id = uuid.uuid4()
+        await session.execute(
+            text("""
+            INSERT INTO agent_files (tenant_id, agent_id, key, content)
+            VALUES (:tenant, :agent, 'gh_token', 'old')
+        """),
+            {"tenant": tenant.id, "agent": agent_id},
+        )
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value=mode,
+            set_by=None,
+            surface="cli",
+        )
+    env = await provider_env.agent_env_file(
+        committing_sessionmaker, tenant_id=tenant.id, agent_id=agent_id
+    )
+    assert env is not None
+    assert env.body == b"" and env.sha256 == hash_env_bytes(b"")
+    recorded = BindingFacts(
+        profile="openai.persistent_workspace",
+        provider="openai",
+        config_revision=1,
+        agent="a",
+        account_scope="s",
+        model="m",
+        plan_digest="p",
+        env_sha256=hash_env_bytes(b""),
+    )
+    assert not isinstance(
+        binding_decision(recorded, replace(recorded, env_sha256=env.sha256)), ReplaceSession
     )
 
 

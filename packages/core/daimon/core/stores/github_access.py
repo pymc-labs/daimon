@@ -390,6 +390,21 @@ async def warm_answer_candidates(
     return agents, oldest
 
 
+async def installation_tenants(
+    session: AsyncSession, *, installation_ids: set[int]
+) -> set[uuid.UUID]:
+    """Workspaces with repositories on these installation-wide rate limits."""
+    if not installation_ids:
+        return set()
+    return set(
+        await session.scalars(
+            select(TenantGitHubRepo.tenant_id)
+            .where(TenantGitHubRepo.installation_id.in_(installation_ids))
+            .distinct()
+        )
+    )
+
+
 async def warm_session_candidates(
     session: AsyncSession, *, tenant_id: uuid.UUID, since: datetime, now: datetime
 ) -> tuple[

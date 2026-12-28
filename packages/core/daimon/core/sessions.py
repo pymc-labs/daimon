@@ -90,7 +90,7 @@ from daimon.core.github_app_session import (
     resolve_bot_identity,
     revoke_app_access,
 )
-from daimon.core.github_key_policy import legacy_reserved_github_name
+from daimon.core.github_key_policy import legacy_delivery_github_name
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_hold import hold_key
 from daimon.core.mcp_identity import DmRoutineRelay, RelayBinding, SessionKind, identity_relay_urls
@@ -449,7 +449,7 @@ async def project_session_resources(
                 github,
             )
             if github == "person"
-            else {key for key, _ in keys if legacy_reserved_github_name(key)}
+            else {key for key, _ in keys if legacy_delivery_github_name(key)}
         )
         credentials = (
             await credential_store.list_credential_revisions(

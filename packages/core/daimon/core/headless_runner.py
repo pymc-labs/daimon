@@ -1102,9 +1102,16 @@ async def run_turn_impl(
                     tenant_id,
                     agent_uuid
                     or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=session.agent.id),
-                    access_on=True,
+                    access_on=True if session_id is None else None,
                 )
-                if person_access_on and session_factory is not None and session_id is None
+                if session_factory is not None
+                and (
+                    session_id is None
+                    and person_access_on
+                    or session_id is not None
+                    and step is not None
+                    and not step.resume
+                )
                 else None
             )
             key_notice_prefix = (

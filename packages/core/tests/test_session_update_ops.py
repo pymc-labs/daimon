@@ -77,7 +77,8 @@ from mux.testing.drivers.anthropic.ma import (
 )
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from pydantic import SecretStr
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 _NOW = datetime(2026, 9, 13, 12, 0, tzinfo=UTC)
 _AGENT_ID = "ag_update_ops"
@@ -413,23 +414,37 @@ async def test_env_replacement_that_keeps_nothing_only_removes_the_mount(
     client = _build_client(state)
     session_id, recorded = await _session_with_env(client, content=b"OLD=1\n")
 
-    result = await _apply(
-        client,
-        db_session_factory,
-        ops=(
-            ReplaceEnvFile(old_resource_id=recorded.env_resource_id, old_file_id=None, keep=False),
-        ),
-        session_id=session_id,
-        recorded=recorded,
-        tenant_id=tenant.id,
-        agent_uuid=agent_uuid,
-    )
+    connection = db_session.bind
+    assert isinstance(connection, AsyncConnection)
+    statements: list[str] = []
+
+    def observe(_conn, _cursor, statement, _params, _context, _many):
+        statements.append(statement)
+
+    event.listen(connection.sync_connection, "before_cursor_execute", observe)
+    try:
+        result = await _apply(
+            client,
+            db_session_factory,
+            ops=(
+                ReplaceEnvFile(
+                    old_resource_id=recorded.env_resource_id, old_file_id=None, keep=False
+                ),
+            ),
+            session_id=session_id,
+            recorded=recorded,
+            tenant_id=tenant.id,
+            agent_uuid=agent_uuid,
+        )
+    finally:
+        event.remove(connection.sync_connection, "before_cursor_execute", observe)
 
     assert isinstance(result, AppliedOps)
     assert not [
         r for r in state.resources[session_id] if isinstance(r, BetaManagedAgentsFileResource)
     ], "no .env is mounted"
     assert result.snapshot.env_sha256 is None
+    assert not any("feature_values" in statement for statement in statements)
 
 
 async def test_env_replacement_clears_the_recorded_env_when_the_add_fails_after_the_delete(

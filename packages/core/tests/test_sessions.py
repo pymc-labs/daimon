@@ -2657,8 +2657,9 @@ async def test_source_projection_refuses_changed_source_before_database_or_nativ
         )
 
 
+@pytest.mark.parametrize("mode", ("off", "shadow"))
 async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
-    db_preflight, db_committing_engine, monkeypatch
+    db_preflight, db_committing_engine, monkeypatch, mode: str
 ):
     import inspect
 
@@ -2666,9 +2667,11 @@ async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.mux_backend import resource_scope
     from daimon.core.sessions import project_session_resources
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
     from daimon.testing.db import require_owned_sessionmaker
     from mux.testing.drivers.anthropic.ma_transport import ScriptedTransport
-    from sqlalchemy import event
+    from sqlalchemy import event, text
 
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     require_owned_sessionmaker(sessions)
@@ -2681,6 +2684,22 @@ async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
             db, tenant, agent_id=identity, key="SOURCE_KEY", content="private-env-value"
         )
         await new_agent_file(db, tenant, agent_id=identity, key="gh_pat", content="older-token")
+        await db.execute(
+            text("""
+            INSERT INTO agent_files (tenant_id, agent_id, key, content)
+            VALUES (:tenant, :agent, 'gh_token', 'old')
+        """),
+            {"tenant": tenant.id, "agent": identity},
+        )
+        await set_feature_value(
+            db,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value=mode,
+            set_by=None,
+            surface="cli",
+        )
         credential = await upsert_credential(
             db,
             tenant_id=tenant.id,
@@ -2735,11 +2754,12 @@ async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
     } == {
         f"agent-env:{tenant.id}:{identity}:SOURCE_KEY",
         f"agent-env:{tenant.id}:{identity}:gh_pat",
+        f"agent-env:{tenant.id}:{identity}:gh_token",
         f"agent-mcp:{credential.id}",
         f"caller-mcp:{tenant.id}:{account.id}:{identity}",
     }
     assert projected.repository_sources == ()
-    assert len(projected.resource_generations) == 3
+    assert len(projected.resource_generations) == 4
     for output in (repr(projected), projected.model_dump_json()):
         assert "private-env-value" not in output and "private-ciphertext" not in output
         assert "owned-repo-credential" not in output and "SOURCE_KEY" not in output
@@ -2766,6 +2786,7 @@ async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
         if resource.credential_ref is not None
     }
     assert f"agent-env:{tenant.id}:{identity}:gh_pat" not in personal_keys
+    assert f"agent-env:{tenant.id}:{identity}:gh_token" not in personal_keys
     assert f"agent-env:{tenant.id}:{identity}:SOURCE_KEY" in personal_keys
 
 
