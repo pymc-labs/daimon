@@ -70,6 +70,19 @@ def _plan_lines(found: Sequence[Planned]) -> list[str]:
             lines.append(f"  who may use it: {', '.join(sorted(each.people))}")
         else:
             lines.append(f"  who may use it: an admin picks{', after that' if each.waits else ''}")
+        where = "anywhere" if each.only_in is None else ", ".join(each.only_in) or "no channel"
+        lines.append(f"  works in: {where}")
+        if each.only_in is not None:
+            lines.append(
+                "  people from outside can use it in those channels"
+                if each.people is None
+                else "  in those channels only the people above can use it, not people from outside"
+            )
+        if each.left_out:
+            lines.append(
+                f"  not kept to, where another agent answers instead: {', '.join(each.left_out)}"
+                "; an admin can add it there"
+            )
         if each.sign_in == "signed":
             lines.append("  tools: listed when someone first uses it")
         elif each.tools is None:

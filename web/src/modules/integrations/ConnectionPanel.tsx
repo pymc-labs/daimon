@@ -8,6 +8,7 @@ import { AgentLink } from "@/components/links"
 import { PanelHead, PanelSection } from "@/components/panel"
 import { Empty } from "@/components/filters"
 import { QueryState, Rows } from "@/components/QueryState"
+import { MultiPicker } from "@/components/picker"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
@@ -19,7 +20,7 @@ import { Pill } from "../agents/bits"
 import { BASE, KEY, SIGN_IN, linkTab, useWrite } from "./connection-words"
 import { Block, ShareEditor, StatusPill } from "./connection-bits"
 import { ConnectionTools } from "./ConnectionTools"
-import type { Connection, ConnectionCall, Share, ShareBody } from "./types"
+import type { Connection, ConnectionCall, Ref, Share, ShareBody } from "./types"
 
 const path = (c: Pick<Connection, "id">, rest = "") => `${BASE}/${c.id}${rest}`
 
@@ -86,7 +87,8 @@ function Open({ c }: { c: Connection }) {
       <PanelSection><Details c={c} /></PanelSection>
       {c.can.edit && <Block title="Who can use it"><Shares c={c} /></Block>}
       {c.can.admin && <Preapproved c={c} />}
-      {c.can.outside && c.everyone && <Outside c={c} />}
+      {c.can.outside && <Outside c={c} />}
+      {c.can.outside && <Where c={c} />}
       {!before && <ConnectionTools c={c} />}
       {c.skill_list.length > 0 && (
         <Block title="Skills"><ul className="space-y-1.5 text-sm">{c.skill_list.map((s) => <li key={s.uri} className="truncate">{s.name}</li>)}</ul></Block>
@@ -157,9 +159,37 @@ function Outside({ c }: { c: Connection }) {
   return (
     <Block title="People from outside">
       <label className="flex min-h-8 items-center justify-between gap-3 text-sm">
-        <span className="min-w-0">Anyone can use it in rooms people from outside read</span>
+        <span className="min-w-0">Anyone who has it can use it in channels people from outside read</span>
         <Switch checked={on} disabled={set.isPending} onCheckedChange={(v) => set.mutate(v)} aria-label="People from outside" />
       </label>
+      {c.outside && c.everyone && <p className="text-xs text-muted-foreground">It is shared with everyone, so people from outside can use it too.</p>}
+    </Block>
+  )
+}
+
+/** Anywhere, or only in the channels picked (and their threads). Taking off the last one leaves no channel; only "Anywhere" widens it. */
+function Where({ c }: { c: Connection }) {
+  const options = useQuery({ queryKey: [...KEY, "channels"], queryFn: () => api.get<Ref[]>(`${BASE}/channels`) })
+  const set = useWrite((channels: string[] | null) => api.put<Connection>(path(c, "/channels"), { channels }), (d) => toast(d.only_in === null ? "Works anywhere" : "Kept to the channels you chose"))
+  const [picking, setPicking] = useState(false)
+  const kept = c.only_in !== null
+  const chosen = c.only_in ?? []
+  const items = [...(options.data ?? []), ...chosen].filter((ch, i, all) => all.findIndex((x) => x.id === ch.id) === i).map((ch) => ({ id: ch.id, label: ch.name }))
+  const ids = chosen.map((ch) => ch.id)
+  return (
+    <Block title="Where it works">
+      <div className="space-y-2 text-sm">
+        <div className="flex gap-1.5">
+          <Button variant={kept || picking ? "outline" : "secondary"} size="sm" disabled={set.isPending} aria-pressed={!kept && !picking} onClick={() => { setPicking(false); if (kept) set.mutate(null) }}>Anywhere</Button>
+          <Button variant={kept || picking ? "secondary" : "outline"} size="sm" disabled={set.isPending} aria-pressed={kept || picking} onClick={() => setPicking(true)}>Only in these channels</Button>
+        </div>
+        {(kept || picking) && (
+          <>
+            <MultiPicker items={items} value={ids} disabled={set.isPending} placeholder="Search channels" unknown="Deleted channel" addLabel="Add channel" onAdd={(id) => set.mutate([...ids, id])} onRemove={(id) => set.mutate(ids.filter((x) => x !== id))} />
+            {kept && chosen.length === 0 && <p className="text-xs text-muted-foreground">No channel: it works in no channel until you add one or choose Anywhere. Private chats and the web app are not channels.</p>}
+          </>
+        )}
+      </div>
     </Block>
   )
 }
