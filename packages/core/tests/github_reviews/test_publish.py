@@ -767,7 +767,7 @@ def test_hostile_sentinel_prefix_finishes_promptly(raw: str) -> None:
 
 
 def test_seeded_github_markdown_inputs_keep_the_rendered_invariant() -> None:
-    count = int(os.environ.get("GHFIX_STRESS_CASES", "2000"))
+    count = int(os.environ.get("GITHUB_REVIEWS_STRESS_CASES", "2000"))
     rng = random.Random(20261226)
     fragments = (
         "```\n",
