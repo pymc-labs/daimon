@@ -14,15 +14,15 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Annotated, Any, Final
 
 from daimon.core.capability_tools import CONNECTION_USE_TOOLS
 from daimon.core.connections import calls, sign_in, skills_knowledge
-from daimon.core.connections.agent_use import UNKNOWN, pick
+from daimon.core.connections.agent_use import UNKNOWN, pick, resembles
 from daimon.core.connections.calls import CallDeps, Caller, Result
 from daimon.core.connections.decide import Via
-from daimon.core.connections.model import Offered, Reach, Refused
+from daimon.core.connections.model import Offered, Reach, Refused, shown_host
 from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.connections.upstream import NeedsSignIn
 from daimon.core.workflows.agent_step import LISTED_ONLY
@@ -65,6 +65,8 @@ _CHANGE_AGENT: Final = (
     "before it runs. Any other tool runs with use_tool."
 )
 _FOUND_AT_MOST: Final = 10
+HAVE: Final = "You have here:"
+_NO_TOOL: Final = "No tool matches. Try other words."
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +97,8 @@ Look = Callable[[Context], Awaitable[Found]]
 class Connection:
     """One connection `caller` reaches. `only` is all a workflow step's tool list, or a
     private job's, leaves of it: no other tool, and no skill or knowledge. `refusal` is what a
-    call to any other is told."""
+    call to any other is told. `mark` is said in a list of a connection that not everyone in the
+    room has."""
 
     deps: CallDeps
     caller: Caller
@@ -104,6 +107,7 @@ class Connection:
     workspace: str = ""
     only: frozenset[str] | None = None
     refusal: str = f"Refused: {LISTED_ONLY}"
+    mark: str = ""
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -146,7 +150,7 @@ class Connection:
     async def overview(self) -> str:
         """What it holds. A part that could not be read never hides the others."""
         use, conn = (self.deps, self.caller, self.reach), self.reach.connection
-        head = f"- {conn.name} ({self.handle})"
+        head = f"- {conn.name} ({self.handle}){f', {self.mark}' if self.mark else ''}"
         if conn.paused:
             return f"{head}: paused, so nothing can be used for now."
         if self.only is None:
@@ -223,6 +227,10 @@ async def run(
 
 
 _ConnectionName = Annotated[str, Field(description="The connection, as what_can_i_use shows it")]
+_Only = Annotated[
+    str | None,
+    Field(description="Part of a name or address as the person said it, even misspelled; else all"),
+]
 _ToolName = Annotated[str, Field(description="The tool's name, as what_can_i_use shows it")]
 _Arguments = Annotated[
     dict[str, Any], Field(description="What the tool takes", default_factory=dict)
@@ -241,31 +249,56 @@ async def overview(found: Found, *, app: bool) -> str:
     return "\n\n".join([*parts, f"{_HOW_APP if app else _HOW_AGENT} {_FIND}", *found.notes])
 
 
+def _narrow(found: Found, connection: str | None) -> Found:
+    """`found` kept to the connections a person's words may mean: part of a name or of the
+    server's address, in any case, with a small slip. None match: it says so and names those
+    they have here. Only a look takes it so; a call needs the exact name (`Found.find`)."""
+    if not connection or not found.sources:
+        return found
+    said = [
+        s
+        for s in found.sources
+        if resembles(connection, (*s.names, s.handle, shown_host(s.reach.connection)))
+    ]
+    if said:
+        return replace(found, sources=said, notes=())
+    names = ", ".join(f"{s.names[0]} ({s.handle})" for s in found.sources)
+    return replace(found, sources=[], empty=f"No connection here matches that. {HAVE} {names}.")
+
+
 def register_connection_tools(mcp: FastMCP, look: Look, *, app: bool) -> None:
     """The one set of tools, for whoever `look` finds. A coding tool (`app`) asks its person by
     how a tool is marked, so its `use_tool` is marked as a read and never runs a change; an
     agent's runs whatever has full access, so it is not."""
 
     @mcp.tool(annotations=READS)
-    async def what_can_i_use(ctx: Context) -> str:  # pyright: ignore[reportUnusedFunction]
+    async def what_can_i_use(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context, connection: _Only = None
+    ) -> str:
         """Show the connections that can be used here: their tools (which change things, and
         which ask first), skills, knowledge and server instructions, and what is needed first
-        where something is: a sign-in, or the person's yes."""
-        return await overview(await look(ctx), app=app)
+        where something is: a sign-in, or the person's yes. `connection` shows only the matching
+        ones."""
+        return await overview(_narrow(await look(ctx), connection), app=app)
 
     @mcp.tool(annotations=READS)
     async def find_tools(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context, query: Annotated[str, Field(description="What you want to do")]
+        ctx: Context,
+        query: Annotated[str, Field(description="What you want to do")],
+        connection: _Only = None,
     ) -> str:
         """Search the tools of your connections by what you want to do. Each match shows its
-        connection, its name, whether it changes things or asks first, and what it takes."""
-        found = await look(ctx)
+        connection, its name, whether it changes things or asks first, and what it takes.
+        `connection` searches only the matching ones."""
+        found = _narrow(await look(ctx), connection)
+        if connection and not found.sources:
+            return "\n\n".join(filter(None, [found.empty, *found.notes])) or _NO_TOOL
         listed = await asyncio.gather(*(s.tools() for s in found.sources))
         entries = [(s, t) for s, tools in zip(found.sources, listed, strict=True) for t in tools]
         index = _BM25Index()
         index.build([f"{' '.join(s.names)} {t.name} {t.description}" for s, t in entries])
         hits = [_described(*entries[i]) for i in index.query(query, _FOUND_AT_MOST)]
-        return "\n\n".join([*(hits or ["No tool matches. Try other words."]), *found.notes])
+        return "\n\n".join([*(hits or [_NO_TOOL]), *found.notes])
 
     @mcp.tool(
         annotations=READS if app else None,
@@ -305,8 +338,9 @@ def register_connection_tools(mcp: FastMCP, look: Look, *, app: bool) -> None:
 
 
 def _described(source: Connection, tool: Offered) -> str:
+    mark = f", {source.mark}" if source.mark else ""
     return (
-        f"{tool.name} on {source.names[0]} ({source.handle}): {_kind(tool)}\n"
+        f"{tool.name} on {source.names[0]} ({source.handle}): {_kind(tool)}{mark}\n"
         f"{tool.description}\nTakes: {json.dumps(tool.schema)}"
     )
 
@@ -314,6 +348,7 @@ def _described(source: Connection, tool: Offered) -> str:
 __all__ = [
     "CHANGES",
     "CONNECTION_TOOLS",
+    "HAVE",
     "HUB_INSTRUCTION",
     "HUB_NOTE",
     "NONE",

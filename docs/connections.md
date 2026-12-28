@@ -114,10 +114,10 @@ Who reads the room also counts:
 | Who has the connection | Private chat | A public thread of one Space | Other rooms of the workspace |
 | --- | --- | --- | --- |
 | Everyone here | Works | Works | Works |
-| That Space | Works | Works | Works when you name it |
-| You alone, named people or another Space | Works | Works when you name it | Works when you name it |
+| That Space | Works | Works | Works if asked for |
+| You alone, named people or another Space | Works | Works if asked for | Works if asked for |
 
-In a room the agent lists only what works there, and never tells of a connection others there do not have.
+A room only your team reads also lists what only you have, marked, for when you ask about it. Elsewhere only what works there.
 
 A connection works in every channel, private chat and coding tool by default, with nothing opened. Where people from outside read, or where Daimon cannot check who reads, it works only if its **People from outside** switch is on. Then those who have it can use it there. People from outside use it with nobody's own account, and only if everyone here has it.
 

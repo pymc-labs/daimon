@@ -19,6 +19,7 @@ from daimon.core.connections import calls, review
 from daimon.core.connections.access import reachable
 from daimon.core.connections.agent_use import (
     ASK_THEM,
+    LISTS_HERE,
     NOBODY,
     THEY_ARE_ASKED,
     UNKNOWN,
@@ -500,7 +501,9 @@ async def test_a_routine_uses_what_everyone_has_with_the_connection_s_own_key(
     await scene.for_agent()
     routine = scene.routine(scene.colleague)
     refused = await call(scene.deps, routine, "docs", "search", {}, via="use_tool")
-    lacks = Refused(f"{UNKNOWN} If it is theirs and waits for their yes: {THEY_ARE_ASKED}")
+    lacks = Refused(
+        f"{UNKNOWN} {LISTS_HERE} If it is theirs and waits for their yes: {THEY_ARE_ASKED}"
+    )
     assert refused == lacks and scene.server.methods == [], "its owner lacks it"
 
     await scene.with_shared_key()

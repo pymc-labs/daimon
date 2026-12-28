@@ -438,6 +438,7 @@ async def test_search_is_always_listed_and_every_name_runs_whatever_the_count(
         names = await hub.names("ana")
         await _set(sessionmaker, conn, "full", "tool7")
         found, _ = await hub.call("ana", "find_tools", {"query": "tool7"})
+        named, _ = await hub.call("ana", "find_tools", {"query": "tool7", "connection": "docs"})
         used, used_failed = await hub.call(
             "ana", "use_tool", {"connection": "docs", "tool": "tool7"}
         )
@@ -447,6 +448,7 @@ async def test_search_is_always_listed_and_every_name_runs_whatever_the_count(
     assert len(_direct(names)) == (count if count <= SEARCH_AFTER else 0)
     assert "tool7 on Docs (docs): reads" in found and 'Takes: {"type": "object"}' in found, found
     assert found.endswith(HUB_NOTE), "a search ends with the same line as the list"
+    assert named == found.removesuffix(f"\n\n{HUB_NOTE}"), "a name searches that one alone"
     assert (used, used_failed) == ("ran tool7", False)
     assert (direct, direct_failed) == ("ran tool8", False), "a name listed earlier still runs"
 

@@ -28,6 +28,7 @@ from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
 from daimon.core.connections import approval, calls
 from daimon.core.connections.agent_safety import inner_verdict, runs_alone
 from daimon.core.connections.agent_use import (
+    NOT_EVERYONE,
     SPACES_UNREAD,
     AgentUse,
     agent_use,
@@ -176,11 +177,18 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         return using(found) or Refused(missing)
 
     missing = ONLY_TO_OWNER if private else use.missing
+    # A team room's list also holds what only the asker has, marked. A private job or a workflow
+    # step lists nothing more than before.
+    shown = replace(use, by_name=()) if private or asking.step is not None else use
+    sources = [source for reach in use.usable if (source := using(reach))]
+    sources += [
+        replace(source, mark=NOT_EVERYONE) for reach in shown.theirs if (source := using(reach))
+    ]
     return Found(
-        [source for reach in use.usable if (source := using(reach))],
+        sources,
         missing=missing,
         empty="",  # the closing line says it
-        notes=tuple(filter(None, (use.closing, SPACES_UNREAD if use.spaces_unread else None))),
+        notes=tuple(filter(None, (shown.closing, SPACES_UNREAD if use.spaces_unread else None))),
         by_name=by_name,
     )
 
@@ -275,8 +283,8 @@ def register_connection_use_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         show what you can use. `connection` is its name or its server's address. They answer on
         a card. Their yes counts for every agent, chat, task and coding tool of theirs until
         they stop it. Call it when a tool says a connection waits for their yes and the request
-        needs it. Where others read the conversation, call it only for a connection the person
-        named. A tool that asks first still asks each time.
+        needs it. Where others read the conversation, call it only for one their request is
+        about. A tool that asks first still asks each time.
 
         With `stop`, end their yes when they ask for that: no card, and the next use asks them
         again."""

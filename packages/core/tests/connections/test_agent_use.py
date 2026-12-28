@@ -554,13 +554,18 @@ async def test_a_guest_of_another_organisation_gets_nothing_shared_with_everyone
 
 
 async def test_a_room_uses_what_only_the_person_has_once_it_is_named(any_world: World) -> None:
-    """Claim 7: the list, its note and a log line say nothing about `mine` or `named`, and a name
-    that waits reads as one that does not exist. A shared channel (a Slack Connect channel on
-    Slack) is read by outsiders."""
+    """Claim 7: a team room's list holds what only the person has, marked, and names what of it
+    waits; a log line says nothing of them, and an exact name that waits reads as one that does
+    not exist. A shared channel (a Slack Connect channel on Slack) is read by outsiders."""
     world = any_world
     use = await world.ready(world.turn(ROOM))
     assert (_keys(use), _waiting(use), use.closed) == ([], ["all", "mail"], None)
-    assert use.closing == f"These wait for their yes: all, mail. {rule.ASK_THEM} {rule.BY_NAME}"
+    assert [r.connection.key for r in use.theirs] == ["mine"], "listed, marked"
+    assert [r.connection.key for r in use.theirs_waiting] == ["named"], "named as waiting"
+    assert use.closing == (
+        f"These wait for their yes: all, mail. {rule.ASK_THEM} "
+        f"{rule.WAITING_THEIRS.format(names='named')} {rule.SOME_HAVE}"
+    )
     assert "mine" not in repr(use) and "named" not in repr(use)
     assert isinstance(use.find("mine"), Reach), "they named it, and added it"
     assert _says(use, "named") == _says(use, "nothing"), "a guess learns nothing"
@@ -800,6 +805,7 @@ async def test_a_thread_people_share_never_uses_anyone_s_own_account(world: Worl
     await world.allow()
     use = await world.ready(shared)
     assert _keys(use) == ["all"]
+    assert use.theirs == use.theirs_waiting == (), "nothing only one has is listed there"
     assert _says(use, "mine") == _says(use, "nothing") == rule.YOUR_OWN
     await _sign_in(world, datetime.now(UTC) - timedelta(days=1))
     await world.keep_open("mail", "mine")

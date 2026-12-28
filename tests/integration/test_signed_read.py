@@ -34,6 +34,7 @@ from daimon.core.config import McpIdentitySettings
 from daimon.core.connections import declared, review
 from daimon.core.connections.agent_use import (
     ASK_THEM,
+    LISTS_HERE,
     PRIVATE_ONLY,
     TRY_AGAIN,
     UNKNOWN,
@@ -1807,7 +1808,7 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch, c
 
 
 #: What a name its room does not list gets, whether the connection exists or not.
-UNLISTED = f"{UNKNOWN} If it is theirs and waits for their yes: {ASK_THEM}"
+UNLISTED = f"{UNKNOWN} {LISTS_HERE} If it is theirs and waits for their yes: {ASK_THEM}"
 READ = json.loads(relay.PROJECTED)["result"]
 CATALOGUE = (
     b'{"jsonrpc":"2.0","id":9,"result":{"tools":['
