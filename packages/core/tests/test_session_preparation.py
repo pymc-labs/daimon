@@ -4631,6 +4631,19 @@ async def test_changed_room_agent_starts_a_fresh_conversation_in_place(
     assert transport.state.sessions[handed.ma_session_id].agent.id == "ag_research"
     assert handed.continuity.state == "replaced"
     assert carried == [], "the new agent cannot receive the old conversation"
+    from daimon.core.stores.agent_notices import take_agent_notices
+    from daimon.core.turn.agent_notices import RESPONDER_CHANGED_NOTICE
+
+    async with db_session_factory.begin() as session:
+        notices = await take_agent_notices(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread-1",
+            agent_id="ag_research",
+            since=_NOW,
+        )
+    assert notices == [RESPONDER_CHANGED_NOTICE]
     assert first.mapping_id is not None
     old = await get_thread_session_by_id(db_session, id=first.mapping_id)
     assert old is not None and old.status == "superseded", "the old session is closed"

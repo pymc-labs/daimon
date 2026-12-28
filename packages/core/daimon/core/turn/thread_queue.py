@@ -44,6 +44,10 @@ class HeldThreads[Key: Hashable](set[Key]):
     def same_responder(self, key: Key, agent_id: str | None) -> bool:
         return agent_id is not None and self._responders.get(key) == agent_id
 
+    def has_responder(self, key: Key) -> bool:
+        """Whether admission has identified this running reply's agent."""
+        return key in self._responders
+
     def add(self, element: Key) -> None:
         if element not in self:
             self.start_turn(element)

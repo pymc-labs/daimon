@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
@@ -56,12 +57,15 @@ async def inspect_answer(
     room: str | None,
     user: str | None,
     roles: tuple[str, ...],
+    snapshot: AsyncSession | None = None,
 ) -> str:
     """One read-only lookup through the same answering and access decisions as a turn."""
     agents = await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=sessions)
     by_name = {agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name: agent for agent in agents}
     by_id = {agent.id: name for name, agent in by_name.items()}
-    async with read_only_snapshot(sessions) as session:
+    async with (
+        read_only_snapshot(sessions) if snapshot is None else nullcontext(snapshot)
+    ) as session:
         policy = await load_access_policy(session, tenant_id=tenant_id)
         tenant = await get_scope(session, scope=TenantScopeRef(tenant_id=tenant_id))
         channel_row = (
@@ -201,19 +205,21 @@ def who_answers_command(
                         "Current server roles are unavailable for this workspace."
                     )
                 role_cases = [(role_id,) for role_id in sorted(raw.facts.roles)]
-            for case in role_cases:
-                result = await inspect_answer(
-                    tenant_id=tenant_id,
-                    sessions=rt.sessionmaker,
-                    anthropic=rt.anthropic,
-                    settings=settings,
-                    deployment_agent=rt.deployment_default.agent_name,
-                    kind=kind,
-                    room=room,
-                    user=user,
-                    roles=case,
-                )
-                label = f"Role {case[0]}: " if all_roles else ""
-                console.print(label + result)
+            async with read_only_snapshot(rt.sessionmaker) as snapshot:
+                for case in role_cases:
+                    result = await inspect_answer(
+                        tenant_id=tenant_id,
+                        sessions=rt.sessionmaker,
+                        anthropic=rt.anthropic,
+                        settings=settings,
+                        deployment_agent=rt.deployment_default.agent_name,
+                        kind=kind,
+                        room=room,
+                        user=user,
+                        roles=case,
+                        snapshot=snapshot,
+                    )
+                    label = f"Role {case[0]}: " if all_roles else ""
+                    console.print(label + result)
 
     run_cli(run(), console=console)

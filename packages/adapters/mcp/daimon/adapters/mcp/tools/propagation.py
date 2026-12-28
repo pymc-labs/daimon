@@ -510,9 +510,12 @@ async def _explain_agent_resolution_impl(
     hidden_winner = (
         binding is None and chosen_name is not None and _visible(caller, chosen_name) is None
     )
-    winning_tier = (
-        "space" if isinstance(answer, Answers) and answer.row == 1 else resolved.agent_name_tier
-    )
+    if not isinstance(answer, Answers):
+        winning_tier = None
+    elif answer.row == 1:
+        winning_tier = "space"
+    else:
+        winning_tier = resolved.agent_name_tier
 
     return AgentResolutionExplanation(
         channel_id=channel_id,

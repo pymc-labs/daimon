@@ -110,7 +110,11 @@ from daimon.core.turn.admission import (
     reauthorize,
     restrict_inherited_memory,
 )
-from daimon.core.turn.agent_notices import loadable_skills_notice, missing_skills_notice
+from daimon.core.turn.agent_notices import (
+    RESPONDER_CHANGED_NOTICE,
+    loadable_skills_notice,
+    missing_skills_notice,
+)
 from daimon.core.turn.ceiling import ceiling_error, remaining_s, turn_deadline
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPreparationFailed
@@ -1033,6 +1037,21 @@ async def insert_mapping(
             agent_id=admission.agent.id,
             texts=[created.left_out],
         )
+    if predecessor_id is not None:
+        predecessor = await get_thread_session_by_id(db, id=predecessor_id)
+        if (
+            predecessor is not None
+            and predecessor.ma_agent_id is not None
+            and predecessor.ma_agent_id != admission.agent.id
+        ):
+            await record_agent_notices(
+                db,
+                tenant_id=tenant_id,
+                platform=platform,
+                thread_id=thread_id,
+                agent_id=admission.agent.id,
+                texts=[RESPONDER_CHANGED_NOTICE],
+            )
     return FreshSession(
         ma_session_id=created.ma_session_id,
         mapping_id=row.id,

@@ -7354,6 +7354,7 @@ class DaimonBot(commands.Bot):
                     self.runtime.anthropic,
                     tenant_id=tenant_id,
                     records=self.runtime.sessionmaker,
+                    include_archived=True,
                 )
                 post_names = {
                     derive_agent_uuid(

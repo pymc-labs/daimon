@@ -307,6 +307,7 @@ from daimon.core.outbound.opt_out import untag_opted_out
 from daimon.core.output_runtime import OutputRuntime
 from daimon.core.platform_words import words_for
 from daimon.core.routine_delivery import run_delivery_poller
+from daimon.core.stores.answering import current_answer_name
 from daimon.core.stores.credential_requests import peek_credential_request
 from daimon.core.stores.domain import Role, TaskContinuationRow
 from daimon.core.stores.github_access_requests import AccessRequest
@@ -2255,14 +2256,31 @@ class SlackApp:
             generation = self._processing.generation(thread_key)
             notify = self._processing.should_notify(thread_key)
             # 👀 says the running reply took it (`daimon.core.turn.steering`), files and all.
-            if not event.get("_handover_agent_id") and await self._processing.offer(
-                thread_key,
-                _author_id(event),
-                str(event.get("text") or ""),
-                _steer_key(event),
-                functools.partial(self._attached, event, team_id, web_client)
-                if event.get("files")
-                else None,
+            answer_name = (
+                await current_answer_name(
+                    self.runtime.sessionmaker,
+                    tenant_id=tenant_id,
+                    platform="slack",
+                    channel_id=channel,
+                    thread_id=thread_id,
+                    user_id=_author_id(event),
+                    default=self.runtime.deployment_default,
+                )
+                if self._processing.has_responder(thread_key)
+                else None
+            )
+            if (
+                not event.get("_handover_agent_id")
+                and self._processing.same_responder(thread_key, answer_name)
+                and await self._processing.offer(
+                    thread_key,
+                    _author_id(event),
+                    str(event.get("text") or ""),
+                    _steer_key(event),
+                    functools.partial(self._attached, event, team_id, web_client)
+                    if event.get("files")
+                    else None,
+                )
             ):
                 event["_steered"] = True
             with contextlib.suppress(SlackApiError, aiohttp.ClientError, asyncio.TimeoutError):
@@ -2837,6 +2855,10 @@ class SlackApp:
                 )
             return
         is_admin = admission.is_admin
+        if admission.config.agent_name is not None:
+            self._processing.set_responder(
+                (team_id, channel, thread_id), admission.config.agent_name
+            )
 
         agent = admission.agent
         _lc_agent_name: str = admission.display_name(agent.name)

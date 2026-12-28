@@ -145,6 +145,7 @@ from daimon.core.participation_gates import ParticipationGates
 from daimon.core.routine_delivery import RoutinePoster, run_delivery_poller
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.agent_posts import list_recent_posts
+from daimon.core.stores.answering import current_answer_name
 from daimon.core.stores.domain import (
     Role,
     TaskContinuationRow,
@@ -1513,7 +1514,20 @@ class TeamsApp:
             # The turn waiting or running here answers this message too; a running one
             # may take it at once.
             self._last_message_at[key] = datetime.now(UTC)
-            if _steerable(inbound):
+            answer_name = (
+                await current_answer_name(
+                    self.runtime.sessionmaker,
+                    tenant_id=tenant_id,
+                    platform="teams",
+                    channel_id=inbound.channel_id,
+                    thread_id=inbound.thread_id,
+                    user_id=inbound.user_id,
+                    default=self.runtime.deployment_default,
+                )
+                if self._processing.has_responder(key)
+                else None
+            )
+            if _steerable(inbound) and self._processing.same_responder(key, answer_name):
                 await self._processing.offer(
                     key, inbound.user_id, inbound.text, inbound.activity_id, self._load(inbound)
                 )
@@ -1527,8 +1541,25 @@ class TeamsApp:
             generation = self._processing.generation(key)
             notify = self._processing.should_notify(key)
             self._supersede_batch(inbound)
-            if _steerable(inbound) and await self._processing.offer(
-                key, inbound.user_id, inbound.text, inbound.activity_id, self._load(inbound)
+            answer_name = (
+                await current_answer_name(
+                    self.runtime.sessionmaker,
+                    tenant_id=tenant_id,
+                    platform="teams",
+                    channel_id=inbound.channel_id,
+                    thread_id=inbound.thread_id,
+                    user_id=inbound.user_id,
+                    default=self.runtime.deployment_default,
+                )
+                if self._processing.has_responder(key)
+                else None
+            )
+            if (
+                _steerable(inbound)
+                and self._processing.same_responder(key, answer_name)
+                and await self._processing.offer(
+                    key, inbound.user_id, inbound.text, inbound.activity_id, self._load(inbound)
+                )
             ):
                 # 👀 for ⌛ says the running reply took it.
                 self._reactions.clear_queued([inbound])
@@ -1848,6 +1879,8 @@ class TeamsApp:
             if reraise:
                 raise AdmissionDenied(reason="invoker_not_allowed")
             return
+        if admission.config.agent_name is not None:
+            self._processing.set_responder(inbound.conversation_id, admission.config.agent_name)
         if continuation is not None:
             # A wake runs only as the agent it was queued for: refused before any card.
             check_wake_responder(

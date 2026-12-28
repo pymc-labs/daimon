@@ -227,11 +227,14 @@ async def test_a_thread_drain_finishes_what_a_reply_took_and_runs_the_rest():
 def test_a_thread_steers_only_to_the_running_agents_reply() -> None:
     held: HeldThreads[str] = HeldThreads()
     held.add("thread")
+    assert not held.has_responder("thread")
     assert not held.same_responder("thread", "agent-a")
     held.set_responder("thread", "agent-a")
+    assert held.has_responder("thread")
     assert held.same_responder("thread", "agent-a")
     assert not held.same_responder("thread", "agent-b")
     held.start_turn("thread")
+    assert not held.has_responder("thread")
     assert not held.same_responder("thread", "agent-a")
 
 

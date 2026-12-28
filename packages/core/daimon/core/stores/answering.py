@@ -4,9 +4,47 @@ from __future__ import annotations
 
 import uuid
 
+from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.stores.access_policy import load_access_policy, spaces_on
 from daimon.core.who_answers import Answers, NoAnswer, Person, Place, Setup, who_answers
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+async def current_answer_name(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel_id: str,
+    thread_id: str | None,
+    user_id: str,
+    default: DeploymentDefault,
+) -> str | None:
+    """The queued writer's answer, for steering into a reply already running."""
+    from daimon.core.stores.scoped_config_read import resolve
+
+    async with sessions() as session:
+        person = await person_for_request(
+            session,
+            tenant_id=tenant_id,
+            platform=platform,
+            channel_id=channel_id,
+            user_id=user_id,
+        )
+        config = await resolve(
+            session,
+            context=ScopeContext(
+                tenant_id=tenant_id,
+                platform=platform,
+                channel_id=channel_id,
+                thread_id=thread_id,
+                requester_present=True,
+                requester_internal=person.internal,
+                requester_role_ids=tuple(person.role_ids) if person.role_ids is not None else None,
+            ),
+            default=default,
+        )
+        return config.agent_name
 
 
 async def person_for_request(

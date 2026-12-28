@@ -372,6 +372,47 @@ async def test_space_agent_uses_shared_slot_only_when_it_is_room_agent(
     )
 
 
+@pytest.mark.parametrize("outside_first", [False, True])
+async def test_two_agents_in_one_shared_thread_keep_separate_sessions(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    outside_first: bool,
+) -> None:
+    tenant = await make_tenant(db_session)
+    inside = await make_account(db_session, tenant=tenant)
+    outside = await make_account(db_session, tenant=tenant)
+    room_agent, env = await _app_agent(db_session, tenant)
+    other_agent = ma_agent(id="ag_2", name="agent-b", tenant_id=tenant.id)
+    revision = await set_channel_backend(
+        db_session, channel_ref(tenant.id, "discord", "chan-1"), _SHARED
+    )
+    await db_session.commit()
+    deps = replace(
+        _deps(db_session_factory, _Fake()),
+        deployment_default=DeploymentDefault(agent_name="daimon"),
+    )
+    room_turn = _admission(inside.id, room_agent, env, revision)
+    outside_turn = replace(
+        _admission(outside.id, other_agent, env, revision),
+        config=ResolvedConfig(
+            agent_name="agent-b", agent_name_tier="space", environment_name="default"
+        ),
+    )
+    turns = (
+        [(outside_turn, "outside"), (room_turn, "inside")]
+        if outside_first
+        else [(room_turn, "inside"), (outside_turn, "outside")]
+    )
+    prepared = {name: await _bind(deps, tenant, admission, user=name) for admission, name in turns}
+    assert prepared["inside"].ma_session_id != prepared["outside"].ma_session_id
+    assert prepared["inside"].session_account_id == (
+        inside.id if outside_first else shared_owner(_slot(tenant))
+    )
+    assert prepared["outside"].session_account_id == outside.id
+    assert prepared["inside"].admission.agent.id == room_agent.id
+    assert prepared["outside"].admission.agent.id == other_agent.id
+
+
 async def test_c01_two_callers_share_one_workspace_with_their_own_attribution(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:

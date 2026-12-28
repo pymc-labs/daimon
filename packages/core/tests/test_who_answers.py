@@ -10,7 +10,7 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.spaces import SpaceSpec, from_yaml_spaces
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.answering import person_for_request
+from daimon.core.stores.answering import current_answer_name, person_for_request
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.who_answers import Answers, NoAnswer, Person, Place, Setup, who_answers
@@ -177,6 +177,36 @@ async def test_without_an_applied_space_the_room_still_answers(db_session: Async
         default=DeploymentDefault(agent_name="deployment-agent"),
     )
     assert config.agent_name == "room-agent"
+
+
+async def test_steering_reads_the_current_answer_for_the_queued_writer(
+    db_session: AsyncSession, db_session_factory
+) -> None:
+    tenant = await make_tenant(db_session, platform="slack", workspace_id="workspace-a")
+    db_session.add(TenantConfig(tenant_id=tenant.id, agent_name="agent-a"))
+    await db_session.flush()
+    first = await current_answer_name(
+        db_session_factory,
+        tenant_id=tenant.id,
+        platform="slack",
+        channel_id="room-a",
+        thread_id="thread-a",
+        user_id="person-a",
+        default=DeploymentDefault(),
+    )
+    assert first == "agent-a"
+    db_session.add(ChannelConfig(tenant_id=tenant.id, channel_id="room-a", agent_name="agent-b"))
+    await db_session.flush()
+    changed = await current_answer_name(
+        db_session_factory,
+        tenant_id=tenant.id,
+        platform="slack",
+        channel_id="room-a",
+        thread_id="thread-a",
+        user_id="person-a",
+        default=DeploymentDefault(),
+    )
+    assert changed == "agent-b"
 
 
 async def test_unknown_requester_does_not_get_the_room_agent(db_session: AsyncSession) -> None:
