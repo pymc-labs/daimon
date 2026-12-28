@@ -65,7 +65,7 @@ from pydantic import JsonValue
 
 log = structlog.get_logger(__name__)
 
-ALREADY: Final = "They said yes to it already. Run what_can_i_use."
+ALREADY: Final = "They said yes to it already. Run what_can_i_use with its name."
 _TOOL_WIDTH: Final = 64
 _NAME_WIDTH: Final = 80
 _STRICTEST: Final = ("deny", "ask", "allow")

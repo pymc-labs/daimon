@@ -25,8 +25,12 @@ AFTER_COMPANY_DATA_REFUSAL: Final = (
 
 AFTER_COMPANY_DATA_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
     {
-        "what_can_i_use": "lists the person's connections; takes no words",
-        "find_tools": "searches that list inside Daimon; no server gets the words",
+        "what_can_i_use": (
+            "lists the person's connections; takes only a connection's name, which no server gets"
+        ),
+        "find_tools": (
+            "searches that list inside Daimon; no server gets the words or a connection's name"
+        ),
         "prepare_company_data_change": (
             "stores a change that only the person's own app can confirm; sends nothing"
         ),

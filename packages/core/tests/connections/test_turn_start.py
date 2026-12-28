@@ -20,6 +20,7 @@ from daimon.core.connections.model import Person
 from daimon.core.connections.named_context import NamedContext
 from daimon.core.connections.review import tool_notes
 from daimon.core.connections.turn_line import (
+    MORE_OF_THEIR_OWN,
     agent_chat_line,
     connections_line,
     line_of,
@@ -266,7 +267,10 @@ async def test_the_line_says_what_waits_for_their_yes(chat: Chat) -> None:
 
     waits = f"These wait for their yes: notes. {ASK_THEM}"
     assert f"{LINE}\n{waits}\n</connections>" in await line(DM)
-    assert "notes" not in await line(ROOM), "others read it"
+    here = await line(ROOM)
+    assert "notes" not in here, "others read it"
+    assert MORE_OF_THEIR_OWN in here, "but it says there is more, and that what_can_i_use lists it"
+    assert MORE_OF_THEIR_OWN not in await line(DM), "in private it is named"
 
 
 async def test_the_line_says_where_the_rest_is(chat: Chat) -> None:
