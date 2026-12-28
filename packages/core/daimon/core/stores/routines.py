@@ -352,7 +352,6 @@ async def update_routine(
     channel_id: str | None = None,
     expected_updated_at: datetime | None = None,
     edited_by: str = "unknown",
-    by_owner_on_web: bool = False,
     private: bool | None = None,
 ) -> RoutineRow | None:
     """PATCH: `None` leaves a field alone. A destination is set as a pair, with
@@ -473,8 +472,6 @@ async def _save_routine_edit(
     )
     if authority_transferred:
         values["created_by_user_id"] = edited_by
-        if current.private:
-            values["private"] = False
         if values.get("destination_kind", current.destination_kind) == "dm":
             # Private delivery follows the new author, never the prior author's
             # credential, inbox or personal memory.
@@ -492,6 +489,13 @@ async def _save_routine_edit(
     if expected_updated_at is not None and current.updated_at != expected_updated_at:
         raise StoreError("Routine changed while being edited; reload it and try again.")
     proposed = current.model_copy(update=values)
+    if (
+        proposed.private
+        and proposed.destination_kind == "dm"
+        and not pause_only
+        and not proposed.source_provenance_known
+    ):
+        raise StoreError("Recreate the routine from the channel or thread to get DM delivery.")
     if proposed.destination_kind == "dm" and not pause_only:
         await validate_dm_source(
             session, current.tenant_id, current.source_channel_id, current.source_thread_id

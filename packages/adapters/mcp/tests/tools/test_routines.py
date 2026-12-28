@@ -61,8 +61,16 @@ _list_routines_impl = _routines_mod._list_routines_impl  # pyright: ignore[repor
 _update_routine_impl = _routines_mod._update_routine_impl  # pyright: ignore[reportPrivateUsage]
 
 
-async def test_owner_transfer_view_says_the_job_was_private(
-    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+@pytest.mark.parametrize(
+    ("seen_private", "saved_private"),
+    [(False, True), (True, False)],
+    ids=["stale-shared-view", "stale-private-view"],
+)
+async def test_owner_transfer_view_uses_the_transaction_not_a_stale_before(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    seen_private: bool,
+    saved_private: bool,
 ) -> None:
     tenant = await make_tenant(db_session, platform="discord")
     before = await create_routine(
@@ -75,24 +83,31 @@ async def test_owner_transfer_view_says_the_job_was_private(
         timezone_="UTC",
         trigger_message="original",
         destination_kind="dm",
-        private=True,
+        private=seen_private,
     )
     from daimon.core.stores.routines import update_routine
+    from sqlalchemy import text
 
-    after = await update_routine(
-        db_session,
-        before.id,
-        tenant_id=tenant.id,
-        trigger_message="new owner",
-        edited_by="456",
-    )
-    assert after is not None
     await db_session.commit()
+    async with committing_sessionmaker.begin() as writer:
+        await writer.execute(
+            text("UPDATE routines SET private = :private WHERE id = :id"),
+            {"private": saved_private, "id": before.id},
+        )
+    async with committing_sessionmaker.begin() as writer:
+        after = await update_routine(
+            writer,
+            before.id,
+            tenant_id=tenant.id,
+            trigger_message="new owner",
+            edited_by="456",
+        )
+    assert after is not None
     runtime = _runtime(committing_sessionmaker)
     runtime.settings.web = None
     auth = _auth_identity(tenant_id=tenant.id, platform_user_id="456", is_admin=True)
-    view = await _routines_mod._viewed_change(runtime, auth, before, after)  # pyright: ignore[reportPrivateUsage]
-    assert view.became_shared_because_owner_changed
+    view = await _routines_mod._viewed(runtime, auth, after)  # pyright: ignore[reportPrivateUsage]
+    assert view.became_shared_because_owner_changed is saved_private
     assert not view.private
 
 
@@ -320,8 +335,20 @@ async def test_private_save_requires_the_persons_own_attended_turn(
             return await _update_routine_impl(runtime, auth, routine_id=routine_id, private=value)
 
         if origin_kind == "owner":
-            assert (await make()).private
-            assert (await switch(shared.id, True)).private
+            created = await make()
+            assert (
+                _routines_mod.RoutineView.model_validate(created, from_attributes=True).model_dump(
+                    mode="json"
+                )["private"]
+                is True
+            )
+            switched = await switch(shared.id, True)
+            assert (
+                _routines_mod.RoutineView.model_validate(switched, from_attributes=True).model_dump(
+                    mode="json"
+                )["private"]
+                is True
+            )
             assert not (await switch(private.id, False)).private
         else:
             for attempt in (
@@ -424,9 +451,7 @@ async def test_create_routine_computes_next_fire_at_before_insert(
     assert row.next_fire_at is not None, "next_fire_at must be computed before insert"
     assert row.next_fire_at > before, "next_fire_at must be in the future relative to creation time"
     view = _routines_mod.RoutineView.model_validate(row, from_attributes=True)
-    assert "private" not in view.model_dump(mode="json"), (
-        "not exposed before private jobs can be saved"
-    )
+    assert view.model_dump(mode="json")["private"] is False
 
 
 async def test_create_routine_raises_on_invalid_timezone(

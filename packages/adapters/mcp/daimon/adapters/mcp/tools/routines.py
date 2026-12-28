@@ -117,7 +117,7 @@ from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.teams_graph import GraphUnavailable
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
-from pydantic import BaseModel, BeforeValidator, Field
+from pydantic import BaseModel, BeforeValidator
 from slack_sdk.errors import SlackApiError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -802,7 +802,7 @@ class RoutineView(RoutineRow):
     """A routine as the tools return it: its page on the web when there is one, and whether
     it is opted in to built-in sandbox tools, by its own setting or its agent's."""
 
-    private: bool = Field(default=False, exclude=True)
+    private: bool = False
     web_url: WebUrl = None
     sandbox_tools: bool = False
     moved_to: MovedTo | None = None
@@ -834,21 +834,6 @@ async def _views(
 async def _viewed(runtime: McpRuntime, auth: AuthIdentity, row: RoutineRow) -> RoutineView:
     [view] = await _views(runtime, auth, [row])
     return view
-
-
-async def _viewed_change(
-    runtime: McpRuntime, auth: AuthIdentity, before: RoutineRow, row: RoutineRow
-) -> RoutineView:
-    view = await _viewed(runtime, auth, row)
-    return view.model_copy(
-        update={
-            "became_shared_because_owner_changed": (
-                before.private
-                and not row.private
-                and before.created_by_user_id != row.created_by_user_id
-            )
-        }
-    )
 
 
 def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
@@ -1012,7 +997,6 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         the tool resolves it to a live MA agent id at the call boundary.
         """
         auth = await _auth(ctx)
-        before = await _get_routine_impl(runtime, auth, routine_id=routine_id)
         row = await _update_routine_impl(
             runtime,
             auth,
@@ -1028,7 +1012,7 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             clear_destination=clear_destination,
             private=private,
         )
-        return await _viewed_change(runtime, auth, before, row)
+        return await _viewed(runtime, auth, row)
 
     update_routine.__doc__ = (update_routine.__doc__ or "").replace(
         "{PRIVATE_JOB_CONFIRMATION}", PRIVATE_JOB_CONFIRMATION

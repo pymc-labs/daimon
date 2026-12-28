@@ -159,8 +159,6 @@ class RoutineCaller:
     fresh_subject: Callable[[], Awaitable[Subject]] | None = None
     """Reads the caller's roles from the platform right now; called only when the agent
     being saved is limited to roles, once the earlier checks have passed."""
-    on_web: bool = False
-    """Whether the call is made from the web app, where the owner sees what they change."""
     attended_owner: bool = False
     """The signed chat origin says this person started the current turn."""
 
@@ -771,6 +769,16 @@ async def update_routine(
             effective_kind, effective_id = change.destination_kind, destination_id
         else:
             effective_kind, effective_id = row.destination_kind, row.destination_id
+        # The store makes an older writer's transfer shared; this save path still requires
+        # the owner to choose shared before moving a private job out of their DM.
+        if (
+            row.private
+            and change.private is not False
+            and change != RoutineChange(enabled=False)
+            and row.created_by_user_id == caller.user_id
+            and (effective_kind != "dm" or effective_id != row.created_by_user_id)
+        ):
+            raise RoutineRefused(private_destination_refusal(effective_id))
         policy = await _load_policy(session, tenant_id)
 
         # Recompute next_fire_at only when cron or timezone is being changed.
@@ -857,7 +865,6 @@ async def update_routine(
                 clear_destination=change.clear_destination,
                 channel_id=new_destination_channel_id,
                 edited_by=caller.user_id or "unknown",
-                by_owner_on_web=caller.on_web,
                 private=change.private,
             )
         except StoreError as err:

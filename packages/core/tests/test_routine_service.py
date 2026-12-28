@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from inspect import signature
 
 import pytest
 from anthropic import AsyncAnthropic
@@ -49,6 +50,13 @@ from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, lis
 from mux.testing.drivers.anthropic.ma_models import ma_model_config
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+
+def test_routine_save_has_no_unused_web_marker() -> None:
+    from daimon.core.stores.routines import update_routine as store_update_routine
+
+    assert "on_web" not in RoutineCaller.__dataclass_fields__
+    assert "by_owner_on_web" not in signature(store_update_routine).parameters
 
 
 def _client(tenant_id: uuid.UUID, *names: str) -> AsyncAnthropic:

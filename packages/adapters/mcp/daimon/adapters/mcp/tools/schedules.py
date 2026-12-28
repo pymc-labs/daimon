@@ -57,7 +57,6 @@ from daimon.adapters.mcp.tools.routines import (
     _list_routines_impl,  # pyright: ignore[reportPrivateUsage]
     _update_routine_impl,  # pyright: ignore[reportPrivateUsage]
     _viewed,  # pyright: ignore[reportPrivateUsage]
-    _viewed_change,  # pyright: ignore[reportPrivateUsage]
     _views,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
@@ -559,7 +558,7 @@ async def _change(
     return Changed(
         before={name: old[name] for name in changes},
         after={name: new[name] for name in changes},
-        routine=await _viewed_change(runtime, auth, before, row),
+        routine=await _viewed(runtime, auth, row),
     )
 
 

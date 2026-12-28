@@ -287,6 +287,21 @@ async def test_unknown_legacy_source_cannot_be_converted_to_dm(db_session):
         )
 
 
+async def test_unknown_legacy_dm_source_cannot_be_switched_to_private(db_session):
+    row = await _create(db_session, destination_kind="dm")
+    await db_session.execute(
+        text("UPDATE routines SET source_provenance_known = false WHERE id = :id"), {"id": row.id}
+    )
+    with pytest.raises(StoreError, match="Recreate the routine"):
+        await update_routine(
+            db_session,
+            row.id,
+            edited_by=row.created_by_user_id,
+            tenant_id=row.tenant_id,
+            private=True,
+        )
+
+
 async def test_unknown_thread_clears_without_changing_creation_provenance(db_session):
     row = await _create(db_session, destination_kind="thread", destination_id="789")
     cleared = await update_routine(
