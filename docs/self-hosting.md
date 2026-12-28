@@ -242,6 +242,10 @@ Who may use the connection follows from who could ask the agent on that day:
 
 Nobody is asked before their first use of a moved connection. People can use a connection from any agent and, except on Teams, from their coding tools.
 
+<!-- knowledge: web -->
+In the web app, an admin or whoever added it shares it on the Connections tab.
+<!-- /knowledge -->
+
 A server that an agent used in channels people from outside read, and still answers in, becomes a connection with **People from outside** on. It is kept to every channel where that agent answered before and still answers, team channels included. A server of any other agent works anywhere, with that switch off.
 
 The dry run lists each kept channel, and any channel left out because another agent answers there. An admin can add it.

@@ -675,7 +675,8 @@ async def _read(
             continue
         elif not works_in(conn, turn.place, room):
             if room.kind in ("open", "space"):
-                (limited if answer == "listed" else limited_named).append(reach)
+                everyone = ROOM_RULE[who_has(reach, room)][room.kind] == "run"
+                (limited if everyone else limited_named).append(reach)
         elif answer == "named":
             by_name.append(reach)
         elif reach.needs_yes:

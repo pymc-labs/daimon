@@ -41,7 +41,7 @@ from daimon.core.stores.domain import (
     WebMessageRow,
     WebPersonRow,
 )
-from daimon.core.stores.platform_names import KnownName, upsert_user_names
+from daimon.core.stores.platform_names import KnownName, upsert_channel_names, upsert_user_names
 from daimon.core.stores.spaces import named_space_id, put_named_spaces
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.web_people import list_people
@@ -766,6 +766,13 @@ async def test_whoever_added_it_or_an_admin_opens_a_connection_to_outside_and_ke
         kept = await member.put(
             f"{path}/channels", json={"channels": ["100000000000000001"]}, headers=OWN
         )
+        async with db_session_factory.begin() as session:
+            await store.set_only_in(
+                session,
+                tenant_id=owner.tenant_id,
+                connection_id=uuid.UUID(conn["id"]),
+                channels=["100000000000000001"],
+            )
         empty = await admin.put(f"{path}/channels", json={"channels": []}, headers=OWN)
         by_other_channels = await member.put(
             f"{BASE}/{theirs['id']}/channels", json={"channels": []}, headers=OWN
@@ -780,15 +787,50 @@ async def test_whoever_added_it_or_an_admin_opens_a_connection_to_outside_and_ke
     assert by_other.status_code == 403 and by_other_channels.status_code == 403
     assert by_owner.status_code == 200 and by_owner.json()["outside"] is True, by_owner.text
     assert by_owner.json()["can"]["outside"] and seen[1]["only_in"] is None
-    assert kept.status_code == 200 and kept.json()["only_in"] == [
-        {"id": "100000000000000001", "name": "100000000000000001"}
-    ], kept.text
+    assert kept.status_code in (403, 422), "a channel the picker never offered is no pick"
     assert empty.status_code == 200 and empty.json()["only_in"] == [], "no channel, not anywhere"
     assert seen[0]["only_in"] == [], seen
     assert calls.status_code == 200 and all_calls.status_code == 403, "an admin reads all of them"
     assert back.json()["only_in"] is None
     assert spaces.status_code == 422, "a Space-only one has none"
     assert listed.status_code == 200
+
+
+async def test_an_owner_takes_only_channels_they_can_pick_and_reads_no_name_of_another(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """The web names no channel the person could not pick: not by putting its id in, nor by
+    reading its name off a connection. What is on the connection stays removable."""
+    seen, hidden = "100000000000000001", "100000000000000002"
+    async with _two_clients(db_session, db_session_factory) as (admin, member, owner):
+        async with db_session_factory.begin() as session:
+            tenant = await get_tenant(session, owner.tenant_id)
+            assert tenant is not None
+            await upsert_channel_names(
+                session,
+                tenant_id=owner.tenant_id,
+                platform=tenant.platform,
+                names={hidden: "board-private"},
+            )
+        conn = await _add(member)
+        path = f"{BASE}/{conn['id']}"
+        picked = await member.put(f"{path}/channels", json={"channels": [hidden]}, headers=OWN)
+        async with db_session_factory.begin() as session:
+            await store.set_only_in(
+                session,
+                tenant_id=owner.tenant_id,
+                connection_id=uuid.UUID(conn["id"]),
+                channels=[seen, hidden],
+            )
+        by_owner = (await member.get(path)).json()["only_in"]
+        by_admin = (await admin.get(path)).json()["only_in"]
+        kept = await member.put(f"{path}/channels", json={"channels": [hidden]}, headers=OWN)
+        removed = await member.put(f"{path}/channels", json={"channels": []}, headers=OWN)
+    assert picked.status_code in (403, 422), picked.text
+    assert [c["name"] for c in by_owner] == ["A channel you can't see"] * 2
+    assert {c["id"]: c["name"] for c in by_admin} == {seen: seen, hidden: "board-private"}
+    assert kept.status_code == 200, "what is on it already may stay"
+    assert removed.status_code == 200 and removed.json()["only_in"] == []
 
 
 async def test_a_member_never_learns_that_a_space_they_are_not_in_has_a_connection(

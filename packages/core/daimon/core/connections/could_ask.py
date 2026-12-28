@@ -323,7 +323,8 @@ async def _still_answering(
 async def _with_outsiders(
     session: AsyncSession, tenant: TenantRow, rooms: Sequence[_Room]
 ) -> frozenset[str]:
-    """The channels of `rooms` that people from outside read, as far as Daimon knows."""
+    """The channels of `rooms` that people from outside read. One whose readers cannot be told yet
+    (`NotRead`) puts the whole read off, so a move never goes by part of the channels."""
     found = set[str]()
     for room in rooms:
         audience = await connection_audience(
@@ -334,7 +335,9 @@ async def _with_outsiders(
             thread_id=room.id if room.parent else None,
             public_thread=room.public_thread,
         )
-        if audience.contained and audience.known:
+        if audience.contained and not audience.known:
+            raise NotRead("who reads a channel is not known yet")  # the move waits
+        if audience.contained:
             found.add(room.channel)
     return frozenset(found)
 

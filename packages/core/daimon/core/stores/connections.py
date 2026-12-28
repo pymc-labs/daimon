@@ -399,7 +399,8 @@ async def get_share(
 
 
 async def drop_share(session: AsyncSession, *, tenant_id: uuid.UUID, share_id: uuid.UUID) -> bool:
-    """Delete a share. The outside switch of a connection with no share to everyone is off."""
+    """Delete a share. Dropping the share to everyone turns the outside switch off, so people from
+    outside never keep a connection that nobody here shares any more."""
     dropped = (
         await session.execute(
             delete(ConnectionShare)

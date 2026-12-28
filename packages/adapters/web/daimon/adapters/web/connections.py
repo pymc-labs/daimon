@@ -68,6 +68,8 @@ User = Annotated[WebCaller, Depends(requires("connections.use"))]
 
 _CALLS_SHOWN = 50
 _PEOPLE_SHOWN = 50
+UNSEEN_CHANNEL = "A channel you can't see"
+NOT_YOURS_TO_PICK = "Pick the channels from the list. Another one is not a channel you can see."
 _SOMEONE = "Someone"
 _DELETED_SPACE = "Deleted Space"
 
@@ -380,10 +382,20 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             named = (await space_ids(db, tenant_id=tenant_id)).named
         return _Names(people, {id_: label for label, id_ in named.items()})
 
-    async def limit_of(actor: Actor, conn: ConnectionRow) -> list[Ref] | None:
-        """The channels it is kept to, by name, for who rules it; null is anywhere."""
+    async def offered_to(caller: WebCaller) -> dict[str, str]:
+        """The channels the picker offers this person, by id."""
+        async with runtime.sessionmaker() as db:
+            tenant = await tenants_store.get_tenant(db, caller.person.tenant_id)
+            return await reachable_channels_of(
+                runtime, db, caller, tenant.platform if tenant is not None else ""
+            )
+
+    async def limit_of(caller: WebCaller, actor: Actor, conn: ConnectionRow) -> list[Ref] | None:
+        """The channels it is kept to, for who rules it; null is anywhere. An admin sees every
+        name, anyone else only the names of the channels they could pick themselves."""
         if conn.only_in is None or not rules_over(actor, conn):
             return None
+        seen = None if actor.admin else await offered_to(caller)
         async with runtime.sessionmaker() as db:
             tenant = await tenants_store.get_tenant(db, actor.person.tenant_id)
             named = await get_channel_names(
@@ -392,9 +404,14 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                 platform=tenant.platform if tenant is not None else "",
                 channel_ids=conn.only_in,
             )
-        return [Ref(id=c, name=named.get(c, c)) for c in conn.only_in]
+        return [
+            Ref(id=c, name=named.get(c, c) if seen is None or c in seen else UNSEEN_CHANNEL)
+            for c in conn.only_in
+        ]
 
-    async def connection_doc(actor: Actor, connection_id: uuid.UUID) -> Connection:
+    async def connection_doc(
+        caller: WebCaller, actor: Actor, connection_id: uuid.UUID
+    ) -> Connection:
         found = await views.detail(deps(), actor, connection_id)
         if found is None:
             raise HTTPException(status_code=404, detail=GONE)
@@ -427,7 +444,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             has_key=conn.key_ciphertext is not None,
             signed_in=found.signed_in,
             outside=conn.outside,
-            only_in=await limit_of(actor, found.entry.connection),
+            only_in=await limit_of(caller, actor, found.entry.connection),
             tools=tools,
             skill_list=[Skill(uri=s.uri, name=s.name) for s in found.skills],
             knowledge=[Knowledge(uri=address, name=name) for name, address in found.knowledge],
@@ -476,7 +493,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             actor, "add", await connect.add_alone(deps(), actor, url=body.url, name=body.name)
         )
         assert isinstance(done, Done) and done.connection is not None, "an add makes a connection"
-        return await connection_doc(actor, done.connection.id)
+        return await connection_doc(caller, actor, done.connection.id)
 
     @router.get(f"{base}/asked/{{request_id}}")
     async def asked(request_id: uuid.UUID, caller: User) -> Asked:  # pyright: ignore[reportUnusedFunction]
@@ -572,12 +589,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     @router.get(f"{base}/channels")
     async def channel_options(caller: User) -> list[Ref]:  # pyright: ignore[reportUnusedFunction]
         """The channels the reader could keep a connection to."""
-        async with runtime.sessionmaker() as db:
-            tenant = await tenants_store.get_tenant(db, caller.person.tenant_id)
-            found = await reachable_channels_of(
-                runtime, db, caller, tenant.platform if tenant is not None else ""
-            )
-        return [Ref(id=id_, name=name) for id_, name in found.items()]
+        return [Ref(id=id_, name=name) for id_, name in (await offered_to(caller)).items()]
 
     @router.get(f"{base}/audience")
     async def audience(caller: User, q: str = "") -> Options:  # pyright: ignore[reportUnusedFunction]
@@ -596,7 +608,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
 
     @router.get(f"{base}/{{connection_id}}")
     async def one(connection_id: uuid.UUID, caller: User) -> Connection:  # pyright: ignore[reportUnusedFunction]
-        return await connection_doc(await asker(caller), connection_id)
+        return await connection_doc(caller, await asker(caller), connection_id)
 
     @router.delete(f"{base}/{{connection_id}}", status_code=204)
     async def remove(connection_id: uuid.UUID, caller: User) -> Response:  # pyright: ignore[reportUnusedFunction]
@@ -616,7 +628,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     ) -> Connection:
         actor = await asker(caller)
         await settle(actor, "pause", await manage.pause(deps().changes, actor, connection_id))
-        return await connection_doc(actor, connection_id)
+        return await connection_doc(caller, actor, connection_id)
 
     @router.post(f"{base}/{{connection_id}}/resume")
     async def resume(  # pyright: ignore[reportUnusedFunction]
@@ -624,7 +636,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     ) -> Connection:
         actor = await asker(caller)
         await settle(actor, "resume", await manage.resume(deps().changes, actor, connection_id))
-        return await connection_doc(actor, connection_id)
+        return await connection_doc(caller, actor, connection_id)
 
     @router.post(f"{base}/{{connection_id}}/shares")
     async def share(  # pyright: ignore[reportUnusedFunction]
@@ -678,7 +690,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             runtime.sessionmaker, actor.person, connection_id, now=runtime.now()
         )
         await settle(actor, "approve", outcome)
-        return await connection_doc(actor, connection_id)
+        return await connection_doc(caller, actor, connection_id)
 
     @router.delete(f"{base}/{{connection_id}}/approval")
     async def stop_using(connection_id: uuid.UUID, caller: User) -> Connection:  # pyright: ignore[reportUnusedFunction]
@@ -688,7 +700,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             runtime.sessionmaker, actor.person, connection_id, now=runtime.now()
         )
         await settle(actor, "stop", outcome)
-        return await connection_doc(actor, connection_id)
+        return await connection_doc(caller, actor, connection_id)
 
     @router.put(f"{base}/{{connection_id}}/preapproved")
     async def set_preapproved(  # pyright: ignore[reportUnusedFunction]
@@ -702,7 +714,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                 deps().changes, actor, connection_id, preapproved=body.preapproved
             ),
         )
-        return await connection_doc(actor, connection_id)
+        return await connection_doc(caller, actor, connection_id)
 
     @router.put(f"{base}/{{connection_id}}/tools")
     async def set_tools(  # pyright: ignore[reportUnusedFunction]
@@ -713,7 +725,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         await settle(
             actor, "tool", await manage.set_tools(deps().changes, actor, connection_id, body.levels)
         )
-        return await connection_doc(actor, connection_id)
+        return await connection_doc(caller, actor, connection_id)
 
     @router.put(f"{base}/{{connection_id}}/outside")
     async def set_outside(  # pyright: ignore[reportUnusedFunction]
@@ -725,19 +737,27 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             "outside",
             await manage.set_outside(deps().changes, actor, connection_id, outside=body.outside),
         )
-        return await connection_doc(actor, connection_id)
+        return await connection_doc(caller, actor, connection_id)
 
     @router.put(f"{base}/{{connection_id}}/channels")
     async def set_channels(  # pyright: ignore[reportUnusedFunction]
         connection_id: uuid.UUID, body: ChannelsBody, caller: User
     ) -> Connection:
         actor = await asker(caller)
+        async with runtime.sessionmaker() as db:
+            conn = await store.get_connection(
+                db, tenant_id=actor.person.tenant_id, connection_id=connection_id
+            )
+        if conn is not None and rules_over(actor, conn) and body.channels is not None:
+            allowed = {*await offered_to(caller), *(conn.only_in or ())}
+            if any(each not in allowed for each in body.channels):
+                await settle(actor, "channels", Refused(NOT_YOURS_TO_PICK))
         await settle(
             actor,
             "channels",
             await manage.set_only_in(deps().changes, actor, connection_id, channels=body.channels),
         )
-        return await connection_doc(actor, connection_id)
+        return await connection_doc(caller, actor, connection_id)
 
     @router.get("/api/agents/{agent_id}/shares")
     async def agent_shares(agent_id: str, caller: User) -> AgentShares:  # pyright: ignore[reportUnusedFunction]

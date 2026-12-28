@@ -66,7 +66,6 @@ _OUTSIDE: Final = (
     "It also works in rooms that people from outside read, for the people who have it."
 )
 _OUTSIDE_EVERYONE: Final = " Everyone here has it, so people from outside can use it there too."
-_ANYWHERE: Final = "It works in every channel again."
 _NO_CHANNEL: Final = "It works in no channel."
 _NOT_OUTSIDE: Final = "It stops working in rooms that people from outside read."
 _PREAPPROVED: Final = "Nobody is asked before it is used for them."
@@ -267,7 +266,7 @@ async def _change(on: _Reading, sent: _Change) -> ConnectionCard | Refused:
             _OUTSIDE + _OUTSIDE_EVERYONE if everyone else _OUTSIDE if sent.outside else _NOT_OUTSIDE
         )
     if sent.anywhere:
-        lines.append(_ANYWHERE)
+        lines.append(manage.ANYWHERE)
     if sent.channels is not None:
         said = await on.channels(sent.channels)
         if isinstance(said, Refused):

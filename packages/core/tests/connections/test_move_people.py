@@ -417,6 +417,22 @@ async def test_an_old_answer_where_another_agent_answers_now_is_left_out(
     assert await _outsider_has(install, SHARED, AGENT_ID) == []
 
 
+async def test_a_channel_nobody_can_tell_the_readers_of_puts_the_move_off(
+    install: Install,
+) -> None:
+    """The agent answered in one channel outsiders read and in one that is not read yet: it goes
+    on with its server and nothing moves by half of the channels."""
+    if install.platform != "teams":
+        pytest.skip("only Teams has a channel of a kind not told yet; Discord's facts are off here")
+    await _set(install)
+    await _turn(install, CLIENT)
+    await _turn(install, "7099")  # no record of who reads it
+    [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
+    assert planned.waits and planned.only_in is None
+    await install.sweep()
+    assert await install.held() == [], "no connection is made from half of what it answers in"
+
+
 async def test_a_teams_channel_is_the_same_one_in_an_answer_and_in_its_rules(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:

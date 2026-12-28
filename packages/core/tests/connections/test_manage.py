@@ -554,3 +554,13 @@ async def test_a_connection_goes_to_chosen_channels_and_only_anywhere_widens_it(
     assert sorted(e.reason or "" for e in events) == [
         "anywhere", "kept", "kept", "kept", "not_allowed", "not_allowed", "not_allowed",
     ], "each try is in the audit"  # fmt: skip
+
+
+async def test_a_connection_is_kept_to_a_few_channels_not_hundreds(world: World) -> None:
+    conn = await _add(world, world.member)
+    ids = [str(10**17 + n) for n in range(manage.MOST_CHANNELS + 1)]
+    refused = await manage.set_only_in(world.deps, world.member, conn.id, channels=ids)
+    assert isinstance(refused, Refused) and str(manage.MOST_CHANNELS) in refused.text
+    assert (await _stored(world, conn)).only_in is None
+    done = await manage.set_only_in(world.deps, world.member, conn.id, channels=ids[:-1])
+    assert isinstance(done, Done) and len((await _stored(world, conn)).only_in or ()) == 100

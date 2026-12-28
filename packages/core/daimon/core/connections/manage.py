@@ -416,6 +416,7 @@ async def set_outside(
     )
 
 
+MOST_CHANNELS: Final = 100
 ANYWHERE: Final = "It works in every channel again."
 
 
@@ -434,6 +435,8 @@ async def set_only_in(
         platform = "" if tenant is None else tenant.platform
         kept: list[str] = []
         refusal = power_refusal(actor, conn)
+        if refusal is None and len(set(channels or ())) > MOST_CHANNELS:
+            refusal = Refused(f"A connection can be kept to at most {MOST_CHANNELS} channels.")
         if refusal is None:
             try:
                 kept = [normalize_channel_id(platform, each) for each in channels or ()]

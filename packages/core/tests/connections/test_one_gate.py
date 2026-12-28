@@ -458,6 +458,30 @@ async def test_the_two_tables_hold_in_every_room_for_every_yes(
             assert isinstance(use.find(key), model.Reach) is runs, (key, *case)
 
 
+async def test_a_space_room_tells_only_of_what_everyone_there_has_that_is_kept_elsewhere(
+    committing_sessionmaker: Sessions,
+) -> None:
+    """The move's consent for one person's connection in this channel does not make it everyone's:
+    only the ones the Space or everyone has are told of, as kept to other channels."""
+    world = await _world(committing_sessionmaker, "space")
+    await world.set("space", yes=True, kept=True, switch=False)
+    async with world.sessions.begin() as s:
+        for key in ("all", "north", "named", "mine"):
+            await store.set_only_in(
+                s, tenant_id=world.tenant.id, connection_id=world.ids[key], channels=["999"]
+            )
+    use = await agent_use(
+        world.sessions, make_settings(), world.turn("space"), now=datetime.now(UTC)
+    )
+    assert isinstance(use, AgentUse) and use.room.kind == "space", use
+    assert {r.connection.key for r in use.kept} == {"all", "north"}
+    assert {r.connection.key for r in use.kept_named} == {"named", "mine"}
+    said = use.closing or ""
+    assert "all" in said and "north" in said and "named" not in said and "mine" not in said
+    for key in ("named", "mine"):
+        assert isinstance(found := use.find(key), model.Refused) and "other channels" in found.text
+
+
 #: A signed connection that answers by the person, which `north` has: what each room does with
 #: it, as any connection and kept to its Spaces. `reads`: no change runs there.
 SPACE_ROOMS: dict[Where, tuple[str, str]] = {

@@ -119,9 +119,9 @@ Who reads the room also counts:
 
 In a room the agent lists only what works there, and never tells of a connection others there do not have.
 
-A connection works in every channel, private chat and coding tool by default, with nothing opened. Where people from outside read, or where Daimon cannot check who reads, it works only if its **People from outside** switch is on. Then those who have it can use it there, with nobody's own account. If everyone here has it, people from outside can use it too.
+A connection works in every channel, private chat and coding tool by default, with nothing opened. Where people from outside read, or where Daimon cannot check who reads, it works only if its **People from outside** switch is on. Then those who have it can use it there. People from outside use it with nobody's own account, and only if everyone here has it.
 
-To use a connection only in some channels, keep it to them. It then works in those channels and their threads, and nowhere else in channels. Private chats, the web app and coding tools are no channels, so it works there as before. In a channel it is not kept to, where people from outside read, it answers as a name that does not exist. In a team channel, someone who has it may be told it works only in other channels. A connection kept to no channel works in none until you choose **Anywhere** again.
+To use a connection only in some channels, keep it to them. It then works in those channels and their threads, and nowhere else in channels. Private chats and coding tools are no channels, so it works there as before. In a channel it is not kept to, where people from outside read, it answers as a name that does not exist. In a team channel, someone who has it may be told it works only in other channels. A connection kept to no channel works in none until you choose **Anywhere** again.
 
 The person who added a connection, or an admin, sets both, by asking an agent in chat. A guest who added one cannot.
 
