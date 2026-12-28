@@ -311,6 +311,18 @@ def test_unicode_line_separators_start_a_command_line(separator: str) -> None:
     assert "x\n`/merge`" in posted
 
 
+@pytest.mark.parametrize("raw", ["height", "right", "max_height", "`height`", "`max_height`"])
+def test_plain_words_and_code_identifiers_keep_their_letters(raw: str) -> None:
+    assert finish_text(clean(raw)) == raw
+
+
+@pytest.mark.parametrize("raw", ["GH-123", r"GH\-123", "www.x", r"www\.x"])
+def test_references_and_web_addresses_still_break(raw: str) -> None:
+    posted = finish_text(clean(raw))
+    assert "\u2060" in posted
+    assert safe_rendered(posted)
+
+
 @pytest.mark.parametrize(
     "command",
     [

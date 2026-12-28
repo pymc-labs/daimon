@@ -35,9 +35,9 @@ _SENTINEL = "DAIMON_END_OF_POST_9f4b1d6e"
 LIVE_FORMS: Final = (
     (r"@", r"@\w", "@name", r"@\_name"),
     (r"#", r"#\d", "#123", r"\#123"),
-    (r"GH", r"GH-\d", "GH-123", r"GH\-123"),
+    (r"GH(?=\\*-)", r"GH-\d", "GH-123", r"GH\-123"),
     (r":", r"://", "https://x.example", r"https\://x.example"),
-    (r"www", r"www\.", "www.x.example", r"www\.x.example"),
+    (r"www(?=\\*\.)", r"www\.", "www.x.example", r"www\.x.example"),
 )
 """Break triggers and their rendered form, with plain and escaped test examples."""
 _ACTIVE = re.compile("|".join(f"(?:{form[1]})" for form in LIVE_FORMS), re.I)
