@@ -29,7 +29,10 @@ off, ordinary calls are allowed. With it on:
 - a third-party write is refused, and the agent told why, unless
   [`DAIMON_TOOL_SAFETY__UNATTENDED_WRITES`](configuration.md#daimon_tool_safety__unattended_writes)
   lists it or an agent `allow` rule with `chat_and_routines` covers it;
-- a `deny` rule always refuses, and an `ask` rule refuses.
+- a write to a company data server is refused, except one that a
+  [workflow step](workflow-access.md#company-data-in-a-step) allows;
+- a `deny` rule always refuses, and an `ask` rule refuses, except for a tool that
+  [publishing a workflow](workflow-access.md#tools-a-step-may-use) approved.
 
 Actions that wait for a person's card in chat are refused, whatever the
 setting. Switching an agent's backend and sending Microsoft mail or invites

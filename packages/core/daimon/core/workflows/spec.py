@@ -48,6 +48,8 @@ ToolName = Annotated[str, StringConstraints(pattern=r"^[^/\s]+/[^/\s]+$")]
 OptionName = Annotated[str, StringConstraints(pattern=r"^[\w-]{1,64}$")]
 #: One write tool's rule in an agent step; `ask` waits for an approver's answer mid-step.
 WriteRule = Literal["allow", "ask", "refuse"]
+#: What a call outside a step's approved tools does: told no, ends the step, or asks a person.
+OtherTools = Literal["refuse", "stop", "ask"]
 _DURATION_PART = re.compile(r"(\d+)([smhd])")
 _BUSINESS_DAYS = re.compile(r"(\d+)bd")
 _UNITS: Final = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -183,6 +185,9 @@ class AgentNode(_Flow):
         | dict[Annotated[str, StringConstraints(pattern=r"^(\*|[^/\s]+/[^/\s]+)$")], WriteRule]
         | None
     ) = None
+    #: A call to a tool not in `tools`, or a change `writes` says nothing about; the workflow's
+    #: default else `refuse`.
+    other_tools: OtherTools | None = None
     #: Who answers its asks (default the owner), or `auto` to send proposals unreviewed.
     review: Literal["auto"] | list[str] | None = None
     #: Where asks and questions go: DM (default), the step's thread, or only the inbox.
@@ -502,6 +507,7 @@ class Concurrency(_Model):
 
 class Defaults(_Model):
     agent: str | None = None
+    other_tools: OtherTools | None = None
     budget_usd: float | None = Field(default=None, gt=0)
 
 
@@ -525,7 +531,7 @@ class Spec(_Model):
     home: Home | None = None
     #: Channel ids and `person:<id>` that templated delivery targets may resolve to.
     destinations: list[str] | None = None
-    #: An admin's reason untrusted data may reach every step's writes with no person
+    #: The reason untrusted data may reach every step's writes with no person
     #: approving each; writes still need their own grant (`writes: allow`, an Action's).
     untrusted_waiver: str | None = None
     #: For `run.date`, business days and schedules without their own; UTC when unset.
@@ -533,7 +539,7 @@ class Spec(_Model):
     card: Card | None = None
     visibility: Literal["private", "shared"] | None = None
     #: Only the owner sees what runs read and made; others see steps, status and timings.
-    #: Needs `visibility: private` and an admin's approval.
+    #: Needs `visibility: private` and its maker's approval.
     sealed: bool | None = None
     #: How many days a sealed workflow keeps finished runs, below the deployment's.
     retention_days: int | None = Field(default=None, ge=1)
@@ -599,6 +605,36 @@ def _digest(document: JsonValue) -> str:
 def spec_hash(spec: Spec) -> str:
     """sha256 of the canonical JSON; versions store it."""
     return _digest(dump_spec(spec))
+
+
+#: What a schedule carries besides being there: its times and the inputs it starts with.
+_SCHEDULE_DATA: Final = ("with_", "cron", "timezone", "every_weeks", "anchor", "at")
+
+
+def same_steps(one: Spec, other: Spec) -> bool:
+    """Whether two specs differ at most in the data their runs work on: a schedule's times
+    and `with` values, and the inputs' defaults. Anything else, a trigger added or of
+    another kind included, is a step change."""
+    return spec_hash(_without_data(one)) == spec_hash(_without_data(other))
+
+
+def _without_data(spec: Spec) -> Spec:
+    # The whole spec less the named fields, so a field added later counts as a step's.
+    triggers = [
+        t.model_copy(update=dict.fromkeys(_SCHEDULE_DATA)) if isinstance(t, ScheduleTrigger) else t
+        for t in spec.triggers or []
+    ]
+    inputs = spec.inputs and spec.inputs.model_copy(
+        update={
+            "properties": {
+                name: prop.model_copy(update={"default": None})
+                for name, prop in spec.inputs.properties.items()
+            }
+        }
+    )
+    return spec.model_copy(
+        update={"triggers": triggers if spec.triggers else spec.triggers, "inputs": inputs}
+    )
 
 
 def node_hash(node: AnyNode) -> str:

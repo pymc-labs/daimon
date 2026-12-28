@@ -140,7 +140,7 @@ The token carries these claims:
 | `routine` | the routine whose run posts to `channel` |
 | `wake` | why a call with no new message runs |
 | `rev`, `routine_name` | with `routine`: a hash of its prompt, owner, agent name and destination (none while paused), and its name |
-| `owner` | with a channel or thread `routine`, or a workflow's agent step: the routine's owner or the person the run is for, not an asker |
+| `owner` | with a channel or thread `routine`, or a workflow's agent step: the routine's owner or whoever published the workflow, not an asker |
 | `chat` | `agent`, in [an agent chat](unattended.md#an-agent-chat) |
 
 A call from a coding tool signs the person as `sub`, their workspace as `ws`, an all-zero `agent` and no place. A call from an agent also signs that agent and its place.

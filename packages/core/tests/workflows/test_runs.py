@@ -20,19 +20,22 @@ from daimon.core._models import (
     WorkflowRun,
     WorkflowRunEvent,
     WorkflowStep,
+    WorkflowVersion,
 )
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.pricing import MODEL_PRICING
-from daimon.core.stores import tenant_ledger, workflow_runs
+from daimon.core.stores import tenant_ledger, tenants, workflow_runs
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.web_people import update_person
 from daimon.core.stores.workflow_run_events import NewEvent, append_events, list_events
 from daimon.core.workflows import engine, preflight, run_views, runs, service
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import parse_spec
+from daimon.testing.factories import make_account, make_web_person
 from daimon.testing.workflows import NOW, World, make_settings, make_world
 from mux.contracts.config import BackendConfig
 from mux.profiles import selectable_models
@@ -51,6 +54,44 @@ AGENT: dict[str, Any] = {
     "a": {"kind": "agent", "instructions": "Do it", "next": "f"},
     "f": {"kind": "finish", "output": "${{ steps.a.output }}"},
 }
+
+
+async def test_every_live_run_acts_as_the_publisher_however_it_started(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, INLINE, "b")
+    async with world.sm.begin() as s:
+        tenant = await tenants.get_tenant(s, world.tenant_id)
+        publisher = (await make_account(s, tenant=tenant)).id
+        starter = (await make_account(s, tenant=tenant)).id
+    await world.made_by(publisher)
+    for kind in ("manual", "mention", "webhook", "schedule", "email", "call"):
+        run = await world.run_by(starter, trigger_kind=kind, trigger_key=kind, inputs={"n": 3})
+        assert run.run_as_account_id == publisher, f"{kind} acts as the publisher"
+        assert run.started_by == starter, f"{kind} keeps who started it"
+    test = await world.run(mode="test", inputs={"n": 3})
+    assert test.run_as_account_id == world.owner, "a test run acts as its tester"
+
+
+async def test_a_running_run_stops_at_its_next_step_once_its_publisher_left(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, AGENT, "a")
+    async with world.sm.begin() as s:
+        tenant = await tenants.get_tenant(s, world.tenant_id)
+        assert tenant is not None
+        editor = await make_account(s, tenant=tenant)
+        person = await make_web_person(s, tenant=tenant, account=editor)
+    await world.made_by(editor.id)
+    going, stopped = await world.run(), await world.run()
+    await world.execute(await world.claim(going.id, "a"), engine.Succeeded())
+    assert (await world.steps(going.id))["a"].status == "succeeded", "an editor's version runs"
+    claimed = await world.claim(stopped.id, "a")
+    async with world.sm.begin() as s:
+        await update_person(s, person_id=person.id, status="suspended")
+    await world.execute(claimed, engine.Succeeded())
+    step = (await world.steps(stopped.id))["a"]
+    assert step.status == "failed" and "not on the team" in str(step.error_message), step
 
 
 async def test_a_manual_run_goes_through_branch_transform_finish(db_session: AsyncSession) -> None:
@@ -131,14 +172,12 @@ async def test_preflight_refuses_before_anything_is_created(db_session: AsyncSes
         f"feature off: {refused}"
     )
     assert await db_session.scalar(select(WorkflowRun.id)) is None, "a refusal creates no run"
+    async with world.sm.begin() as s:
+        await s.execute(update(WorkflowVersion).values(maker_account_id=None))
     bad = await runs.start_run(
-        world.sm,
-        make_settings(),
-        tenant_id=world.tenant_id,
-        start=world.start(run_as_account_id=uuid.uuid4()),
-        now=NOW,
+        world.sm, make_settings(), tenant_id=world.tenant_id, start=world.start(), now=NOW
     )
-    assert isinstance(bad, Refusal) and bad.reason == "run_as_not_allowed", f"unknown run-as: {bad}"
+    assert isinstance(bad, Refusal) and bad.reason == "run_as_not_allowed", f"no maker: {bad}"
 
 
 async def test_an_agent_step_on_openai_needs_its_built_ins_before_the_run(
@@ -728,6 +767,25 @@ async def test_a_paused_workflow_tells_who_can_resume_it_to_resume_it(
         assert (str(started.value), str(again.value)) == (want, want), name
 
 
+async def test_a_run_in_progress_goes_on_while_its_workflow_is_paused(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, AGENT, "a")
+    run = await world.run()
+    async with world.sm.begin() as s:
+        await workflows_store.set_status(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, status="paused"
+        )
+    env = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
+    with pytest.raises(service.Refused, match="runs in progress. Cancel them first"):
+        await service.delete(env, world.workflow_id)
+    await world.execute(await world.claim(run.id, "a"), engine.Succeeded("done"))
+    assert {k: v.status for k, v in (await world.steps(run.id)).items()} == {
+        "a": "succeeded",
+        "f": "succeeded",
+    }
+
+
 PRIVATE_FLOW: dict[str, Any] = {
     "p": {"kind": "agent", "instructions": "Read my notes", "memory": "personal", "next": "a"},
     "a": {"kind": "agent", "instructions": "Go on", "next": "post"},
@@ -746,7 +804,8 @@ async def test_a_private_steps_result_reaches_only_the_person_it_runs_as(
     world = await make_world(db_session, PRIVATE_FLOW, "p")
     as_person = await _runner(db_session, world)
     person = as_person.who.account_id
-    run = await world.run(run_as_account_id=person)
+    await world.made_by(person)
+    run = await world.run()
     file = {"file_id": "f1", "filename": "notes.txt", "mime_type": "text/plain", "size_bytes": 3}
     async with world.sm.begin() as s:
         await workflow_runs.save_steps(
@@ -784,7 +843,7 @@ async def test_a_private_steps_result_reaches_only_the_person_it_runs_as(
     assert "post" in pinned, "the post reading it is the person's own"
     assert await service._pins(owner, run.id, ["post"]) == {}, "and nobody else's"  # pyright: ignore[reportPrivateUsage]
     for runner, copied in ((world.owner, None), (person, "secret")):
-        fork = await world.run(run_as_account_id=runner, fork_of=(run.id, "f"))
+        fork = await world.run_by(runner, fork_of=(run.id, "f"))
         steps = await world.steps(fork.id)
         assert (steps["p"].output if "p" in steps else None) == copied, f"fork as {runner}"
         assert ("post" in steps) is (copied is not None), f"the post's text, fork as {runner}"
@@ -797,7 +856,8 @@ async def test_a_private_steps_file_warnings_name_its_files_only_to_the_person_i
     from daimon.core.workflows.post_step import PostStepExecutor
 
     world = await make_world(db_session, PRIVATE_FLOW, "p")
-    run = await world.run(run_as_account_id=(await _runner(db_session, world)).who.account_id)
+    await world.made_by((await _runner(db_session, world)).who.account_id)
+    run = await world.run()
     kept = "`salaries.xlsx` (300 MB) was too large to keep, so the step went without it."
     sent = "`salaries.xlsx` (30 MB) was too large to attach, so the post went without it."
     async with world.sm.begin() as s:
@@ -852,8 +912,8 @@ async def test_a_private_step_reads_the_private_steps_before_it_and_others_do_no
         "f": {"kind": "finish"},
     }
     world = await make_world(db_session, flow, "p")
-    person = (await _runner(db_session, world)).who.account_id
-    run = await world.run(run_as_account_id=person)
+    await world.made_by((await _runner(db_session, world)).who.account_id)
+    run = await world.run()
     async with world.sm.begin() as s:
         await workflow_runs.save_steps(
             s, tenant_id=world.tenant_id, run_id=run.id,
@@ -873,10 +933,10 @@ async def test_a_private_step_reads_the_private_steps_before_it_and_others_do_no
 async def test_only_the_run_as_person_or_an_admin_redrives_a_private_run(
     db_session: AsyncSession,
 ) -> None:
-    """Its steps read that person's personal memory; the workflow's owner can't restart it."""
+    """Its steps read that person's memory; an owner who did not start it can't restart it."""
     world = await make_world(db_session, PRIVATE_FLOW, "p")
-    person = (await _runner(db_session, world)).who.account_id
-    run = await world.run(run_as_account_id=person)
+    await world.made_by((await _runner(db_session, world)).who.account_id)
+    run = await world.run(trigger_kind="schedule", triggered_by={"kind": "schedule"})
     await world.execute(await world.claim(run.id, "p"), engine.Failed("agent", "no"))
     assert (await world.get(run.id)).status == "failed"
     as_owner = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
@@ -890,8 +950,8 @@ async def test_only_the_run_as_person_or_an_admin_retries_a_private_runs_unknown
     db_session: AsyncSession,
 ) -> None:
     world = await make_world(db_session, PRIVATE_FLOW, "p")
-    person = (await _runner(db_session, world)).who.account_id
-    run = await world.run(run_as_account_id=person)
+    await world.made_by((await _runner(db_session, world)).who.account_id)
+    run = await world.run(trigger_kind="schedule", triggered_by={"kind": "schedule"})
     claimed = await world.claim(run.id, "p")
     async with world.sm.begin() as s:
         await workflow_runs.mark_send_intent(s, step_id=claimed.step.id, now=NOW)
@@ -928,9 +988,9 @@ async def test_a_sealed_run_shows_others_how_it_went_and_only_its_owner_what_it_
     sealed = {"sealed": True, "visibility": "private"}
     world = await make_world(db_session, INLINE, "b", spec_fields=sealed)
     with pytest.raises(AssertionError, match="grant_needs_review"):
-        await world.run(inputs={"n": 3})
+        await world.run_by(world.owner, inputs={"n": 3})
     assert await world.grant_all() == ["sealed"], "an unapproved seal never runs"
-    run = await world.run(inputs={"n": 3})
+    run = await world.run_by(world.owner, inputs={"n": 3})
     owner = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
     other = Account(tenant_id=world.tenant_id)
     db_session.add(other)
@@ -1003,7 +1063,7 @@ async def test_a_sealed_version_keeps_finished_runs_for_its_own_days(
     fields = {"sealed": True, "visibility": "private", "retention_days": 1}
     world = await make_world(db_session, INLINE, "b", spec_fields=fields)
     await world.grant_all()
-    await world.run(inputs={"n": 3})
+    await world.run_by(world.owner, inputs={"n": 3})
     workflow = await db_session.get(Workflow, world.workflow_id)
     assert workflow is not None
     draft = {**workflow.draft_spec, "retention_days": 5}
@@ -1011,7 +1071,7 @@ async def test_a_sealed_version_keeps_finished_runs_for_its_own_days(
         update(Workflow).where(Workflow.id == world.workflow_id).values(draft_spec=draft)
     )
     await db_session.commit()
-    await world.run(inputs={"n": 3}, mode="test")
+    await world.run_by(world.owner, inputs={"n": 3}, mode="test")
 
     async def days(_: uuid.UUID) -> int:
         return 30

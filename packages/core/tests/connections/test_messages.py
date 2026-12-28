@@ -64,7 +64,7 @@ async def test_a_task_with_no_owner_goes_only_to_the_admins_picked_for_it(world:
     assert stop == (world.tenant_id, "stop-ownerless")
 
 
-async def test_a_publish_request_goes_to_the_admins_picked_and_never_to_the_person_it_is_from(
+async def test_a_publish_request_goes_to_the_admins_picked_for_it(
     world: World,
 ) -> None:
     await chat_of(world)
@@ -75,14 +75,10 @@ async def test_a_publish_request_goes_to_the_admins_picked_and_never_to_the_pers
         told = await messages.admins_to_tell(
             session, SETTINGS, world.tenant_id, "publish", raised=later
         )
-        own = await messages.admins_to_tell(
-            session, SETTINGS, world.tenant_id, "publish", raised=later, leaving=mine
-        )
         other = await messages.admins_to_tell(
             session, SETTINGS, world.tenant_id, "ownerless", raised=later
         )
     assert told == [messages.Recipient(mine, "u0")], "the admin picked for it"
-    assert own == [], "not the person who asked"
     assert other == [], "picked for one kind is not picked for another"
     assert messages.LABELS["publish"] == "Publish requests"
 

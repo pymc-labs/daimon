@@ -16,7 +16,7 @@ import structlog
 from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.core.config import DoorServer
 from daimon.core.door_selection import PRIVATE_DRAFT
-from daimon.core.mcp_identity import IdentitySigner, ReservedAudience, SignedEdit
+from daimon.core.mcp_identity import IdentitySigner, ReservedAudience, SignedEdit, SignedRunWrite
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES, PROTOCOL_VERSION, mcp_headers
 from daimon.core.mcp_tool_call import McpCallError, read_bounded_response, sse_data
 from daimon_door import (
@@ -637,9 +637,10 @@ def _edit_unconfirmed(meta: dict[str, JsonValue]) -> bool:
 
 
 def edit_outcome(
-    reply: BufferedDoorReply | None, *, sent: bool
+    reply: BufferedDoorReply | None, *, sent: bool, marked: bool = False
 ) -> Literal["confirmed", "failed", "uncertain"]:
-    """What became of one recorded edit."""
+    """What became of one recorded edit, or of a workflow step's change (`marked`), whose
+    error counts as failed only when the server marks that nothing changed."""
     if not sent:
         return "failed"
     if reply is None or reply.status != 200 or reply.answer is None:
@@ -655,6 +656,8 @@ def edit_outcome(
         return "confirmed"
     meta = result.get("_meta")
     unsure = isinstance(meta, dict) and _edit_unconfirmed(meta)
+    if marked and not (isinstance(meta, dict) and meta.get(EFFECT) in ("unchanged", "needs_input")):
+        unsure = True
     return "uncertain" if unsure else "failed"
 
 
@@ -674,6 +677,7 @@ def edit_never_ran(reply: BufferedDoorReply) -> bool:
 
 class _SigningOptions(TypedDict, total=False):
     edit: SignedEdit
+    run_write: SignedRunWrite
     draft_arguments: str | None
 
 
@@ -713,6 +717,7 @@ async def buffer_door_reply(
     )
     draft = False
     edit: SignedEdit | None = None
+    run_write: SignedRunWrite | None = None
     if method == "tools/call":
         params = body["params"]
         assert isinstance(params, dict)
@@ -737,8 +742,16 @@ async def buffer_door_reply(
         ):
             edit = SignedEdit(name, signed_arguments, origin)
         if (
+            document is not None
+            and isinstance(document.operation, GateOff)
+            and document.operation.by == "routine"
+            and signed_arguments is not None
+        ):
+            run_write = SignedRunWrite(name, signed_arguments)
+        if (
             not draft
             and edit is None
+            and run_write is None
             and not (
                 document is not None
                 and isinstance(document.operation, Read)
@@ -756,6 +769,8 @@ async def buffer_door_reply(
         signing_options: _SigningOptions = {}
         if edit is not None:
             signing_options["edit"] = edit
+        elif run_write is not None:
+            signing_options["run_write"] = run_write
         elif draft:
             signing_options["draft_arguments"] = signed_arguments
         token, audience, call_digest = signer.door_token(
@@ -763,7 +778,7 @@ async def buffer_door_reply(
         )
     except ReservedAudience:
         return BufferedDoorReply(503)
-    writes = draft or edit is not None
+    writes = draft or edit is not None or run_write is not None
     if audience is not None:
         params = body["params"]
         assert isinstance(params, dict)

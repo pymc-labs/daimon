@@ -10,8 +10,9 @@ import { duration, modelLabel } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { useCatalog, useStep } from "../api"
 import { KIND, STEP } from "../kinds"
-import type { Proposal, RunDetail, RunEvent, StepDetail, StepRun } from "../types"
+import type { ActivityLine, Proposal, RunDetail, RunEvent, StepDetail, StepRun } from "../types"
 import { answerWord, clock, stepTitle, stillAsked, until } from "./lib"
+import { Calls } from "./Calls"
 import { FileList, JsonTree, StepIcon } from "./parts"
 import { answerRows, sentRows } from "./rows"
 
@@ -187,18 +188,31 @@ function Activity({ d }: { d: StepDetail }) {
         </PanelSection>
       )}
       <PanelSection title="Activity" className={cn(!d.plan.length && "border-t-0")}>
-        {d.activity.map((l, i) => {
-          const I = LINE[l.kind]
+        {groups(d.activity).map((g, i) => {
+          if (Array.isArray(g)) return <Calls key={i} lines={g} />
+          const I = LINE[g.kind]
           return (
             <div key={i} className="grid grid-cols-[64px_16px_1fr] items-start gap-2 py-1 text-sm">
-              <span className="text-xs text-muted-foreground tabular">{clock(l.at)}</span><I className="mt-0.5 size-3.5 text-muted-foreground" />
-              <span className="min-w-0">{l.tool && <Mono className="mr-1.5 text-xs">{l.tool}</Mono>}{l.text}</span>
+              <span className="text-xs text-muted-foreground tabular">{clock(g.at)}</span><I className="mt-0.5 size-3.5 text-muted-foreground" />
+              <span className="min-w-0">{g.tool && <Mono className="mr-1.5 text-xs">{g.tool}</Mono>}{g.text}</span>
             </div>
           )
         })}
       </PanelSection>
     </>
   )
+}
+
+/** Messages and notes one by one; tool calls that follow each other as one run. */
+function groups(lines: ActivityLine[]): (ActivityLine | ActivityLine[])[] {
+  const out: (ActivityLine | ActivityLine[])[] = []
+  for (const l of lines) {
+    const last = out.at(-1)
+    if (l.kind !== "tool") out.push(l)
+    else if (Array.isArray(last)) last.push(l)
+    else out.push([l])
+  }
+  return out
 }
 
 function Events({ events }: { events: RunEvent[] }) {

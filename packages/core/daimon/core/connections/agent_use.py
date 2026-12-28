@@ -19,7 +19,7 @@ from typing import Final, Literal, Protocol
 
 import structlog
 from cryptography.fernet import InvalidToken
-from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES, SELF_HOSTED_ID_PREFIXES
 from daimon.core.artifact_pages.model import ArtifactError
 from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.caller import is_live_person_turn
@@ -162,8 +162,9 @@ class AgentTurn:
     it. `asked`: somebody asks now, which is all a person from outside needs where the switch is
     on. `common`: the next person goes on in the same session, so nobody's own account is used.
     `page` is who can open the page the question came from. `task` is the routine, watch or
-    workflow that runs, whose owner is asked in private. `agent_name` is what a
-    signed call says besides the id, empty where the turn's record does not have it."""
+    workflow that runs, whose owner is asked in private. `step` is the kind of run a workflow's
+    agent step works in. `agent_name` is what a signed call says besides the id, empty where the
+    turn's record does not have it."""
 
     place: CallPlace
     agent_id: str
@@ -174,6 +175,7 @@ class AgentTurn:
     common: bool = False
     page: RoomKind | None = None
     task: tuple[TaskKind, str] | None = None
+    step: Literal["live", "test"] | None = None
     agent_name: str = field(default="", compare=False)
 
     def __post_init__(self) -> None:
@@ -209,8 +211,16 @@ class AgentTurn:
     def where(self) -> CallWhere:
         """Where its tools are used, for the tools that do not work everywhere."""
         place, hosted = self.place, self.agent_id.startswith(DAIMON_ID_PREFIXES)
+        # A run in a Discord room reaches it on every provider but a self-hosted one, and so
+        # does a workflow's step that works nowhere, for the person it runs as.
+        here = place.platform == "discord" and not self.agent_id.startswith(SELF_HOSTED_ID_PREFIXES)
+        in_room = here and place.kind in ("channel", "thread")
         match place.entry, place.kind:
-            case "routine", _ if place.routine_id is not None and not hosted:
+            case "routine", kind if self.step is not None:
+                if not in_room and not (here and kind == "dm"):
+                    return "nowhere"
+                return "step" if self.step == "live" else "run"
+            case "routine", _ if place.routine_id is not None and (in_room or not hosted):
                 return "run"
             case _, "personal" if not hosted:
                 return "app"
@@ -261,13 +271,14 @@ async def owner_turn(
     agent_id: str,
     *,
     task: tuple[TaskKind, str] | None = None,
+    step: Literal["live", "test"] | None = None,
 ) -> AgentTurn:
     """A run nobody attends, for its owner or the person it runs as, or a turn a person's own
     coding tool began, where no card can reach them. The caller has proven whose it is."""
     if task is None and place.routine_id is not None:
         task = ("routine", str(place.routine_id))
     person = await person_of(session, place.tenant_id, place.person) if place.known else None
-    return AgentTurn(place, agent_id, person, task=task)
+    return AgentTurn(place, agent_id, person, task=task, step=step)
 
 
 async def _watch_of_turn(
@@ -657,7 +668,10 @@ async def _read(
         elif reach.needs_yes:
             waiting.append(reach)
         else:
-            usable.append(replace(reach, reads_only=_only_reads(reach, room)))
+            # A live step's change is checked against its approval when sent.
+            usable.append(
+                replace(reach, reads_only=_only_reads(reach, room) and turn.where != "step")
+            )
     known = {reach.connection.id for reach in (*usable, *waiting)}
     more = _called([reach for reach in guests if reach.connection.id not in known], rows, own)
     return AgentUse(

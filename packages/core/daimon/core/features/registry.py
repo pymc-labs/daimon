@@ -1639,7 +1639,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "workflow_scoped_writes",
         "Workflow scoped writes",
         "Limited unattended writes.",
-        page="workflows-advanced.md#writes-inside-a-scope",
+        page="workflow-access.md#writes-inside-a-scope",
         tiers=("deployment", "workspace"),
         binds="turn",
         authority=_SERVER_ADMIN,

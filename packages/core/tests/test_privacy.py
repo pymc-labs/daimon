@@ -1262,6 +1262,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
                 "workflow_wait_answers",
                 "workflow_proposals",
                 "workflow_wait_posts",
+                "workflow_step_activity",
             ),
             "accounts.id FKs; workflows.erase_for_account",
         ),

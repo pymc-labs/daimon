@@ -56,10 +56,13 @@ _SERVER: TypeAdapter[BetaManagedAgentsMCPServerURLDefinition] = TypeAdapter(
 _TOOL: TypeAdapter[MaTool] = TypeAdapter(MaTool)
 
 
-CallWhere = Literal["private", "hosted", "room", "hosted_room", "run", "app", "own_app", "nowhere"]
+CallWhere = Literal[
+    "private", "hosted", "room", "hosted_room", "run", "step", "app", "own_app", "nowhere"
+]
 """Where a connection is used: a private chat or a room (`hosted`, `hosted_room`: with an agent
-another provider runs, which changes nothing there), a routine's run, a conversation with an
-agent asked from an app, or a person's own app."""
+another provider runs, which changes nothing there), a routine's run or a workflow's test run,
+an agent step of a workflow's live run, a conversation with an agent asked from an app, or a
+person's own app."""
 ToolFit = Literal["runs", "prepared", "in_chat", "no"]
 """`prepared`: listed, for its inputs, though only the tools that prepare a change start it.
 `in_chat`: a change that is made only in a chat, never from an app."""
@@ -147,6 +150,9 @@ def tool_fit(door: DoorSettings, tool: str, where: CallWhere) -> ToolFit:
         return "prepared" if where == "app" and kind != "read" else "runs"
     if app and use is not None:
         return "no"
+    if where == "step" and kind != "read":
+        # Nobody is there for a card or an exact yes: the step's published scope allows it.
+        return "runs" if kind == "write" and not personal_google(door, tool) else "no"
     if kind != "read":
         private = where == "private"
         shown = where in ("room", "private") and _write_shown(door, tool, kind, private=private)

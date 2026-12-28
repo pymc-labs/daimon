@@ -3,7 +3,7 @@ import { usd } from "@/lib/format"
 import { titleOf } from "./spec"
 import { mappingText } from "./mapping"
 import { approverLabel } from "./kinds"
-import { ANSWER, BUILTINS, labelOf, NETWORK, OUTCOME, placeOptions, RULES, SESSION, WHERE, WRITES, type Choices } from "./options"
+import { ANSWER, BUILTINS, labelOf, NETWORK, OTHER_TOOLS, OUTCOME, placeOptions, RULES, SESSION, WHERE, WRITES, type Choices } from "./options"
 import type { Catalog, Kind, Node, Spec, Trigger, TriggerKind } from "./types"
 
 export type Effect = "added" | "changed" | "removed"
@@ -57,6 +57,7 @@ const FIELDS: Record<string, [string, (c: Ctx, v: unknown, n: Node) => string]> 
   memory: ["Personal memory", () => "On"],
   session: ["Session", choice(SESSION)],
   writes: ["Writes", choice(WRITES)],
+  other_tools: ["Other tools", choice(OTHER_TOOLS)],
   review: ["Approvers", (c, v) => (v === "auto" ? "Sends unreviewed" : [v].flat().map((a) => approverLabel(text(a), c.catalog)).join(", "))],
   ask_in: ["Ask in", choice(WHERE)],
   builtins: ["Built-ins", choice(BUILTINS)],
@@ -130,6 +131,7 @@ export function reviewDiff(live: Spec | null, next: Spec, opts: ReviewOpts = {})
   const top = (s: Spec): Record<string, string> => ({ Name: s.name, ...(s.goal && { Goal: s.goal }), ...(s.label && { Label: s.label }), "Start step": target(s, s.start) })
   const access = (s: Spec): Record<string, string> => Object.fromEntries(([
     ["Visibility", s.visibility ?? "private"], ["Home channel", s.home && ch(s.home.channel)], ["Budget per step", s.defaults?.budget_usd != null && usd(s.defaults.budget_usd)],
+    ["Other tools", s.defaults?.other_tools && labelOf(OTHER_TOOLS, s.defaults.other_tools)],
     ["Run budget", s.limits?.budget_usd != null && usd(s.limits.budget_usd)], ["Deadline", s.limits?.deadline],
     ["Concurrency", s.concurrency && `${s.concurrency.on_conflict ?? "queue"}, limit ${s.concurrency.limit ?? 1}`],
   ] as const).filter(([, v]) => v) as [string, string][])
