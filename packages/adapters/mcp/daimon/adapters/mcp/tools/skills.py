@@ -160,6 +160,7 @@ async def _resolve_sync_token(
             http_client,
             tenant_id=auth.tenant_id,
             agent_id=agent_id,
+            asker=auth.account_id,
             repo_url=url,
             app_id=runtime.settings.github_app.app_id,
             app_private_key=runtime.settings.github_app.private_key,

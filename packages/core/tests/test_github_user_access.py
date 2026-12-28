@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from daimon.core import github_user_access
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
 from daimon.core.github_user_access import FRESH_FOR, PASS_LIMIT, Cooldowns, GitHub, refresh
-from daimon.core.stores import external_ids
+from daimon.core.stores import external_ids, github_person_identity
 from daimon.core.stores import github_user_access as store
 from daimon.core.stores.external_ids import ExternalId
 from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
@@ -127,7 +127,7 @@ async def _world(session: AsyncSession) -> World:
             session,
             tenant_id=tenant.id,
             account_id=account,
-            tie=ExternalId("github", str(number), "test", label=login),
+            tie=ExternalId("github", str(number), "imported", label=login),
         )
     for repo in (SEEN, OTHER):
         await make_tenant_github_repo(
@@ -146,12 +146,13 @@ async def _world(session: AsyncSession) -> World:
 def _fake() -> FakeGitHub:
     return FakeGitHub(
         # Ben renamed, and his old login is someone else's now; 9004 is gone.
-        logins={9001: "ana-gh", 9002: "ben-gh", 9999: "ben-old"},
+        logins={9001: "ana-gh", 9002: "ben-gh", 9003: "cai-gh", 9999: "ben-old"},
         access={
             (SEEN, "ana-gh"): "maintain",
             (OTHER, "ana-gh"): "triage",
             (SEEN, "ben-gh"): "triage",
             (SEEN, "ben-old"): "admin",
+            (SEEN, "cai-gh"): "maintain",
         },
         visibility={SEEN: "private", OTHER: "public"},
     )
@@ -202,6 +203,25 @@ async def test_a_pass_asks_github_for_each_linked_person_and_follows_a_rename(
     _, facts = await store.load(db_session, tenant_id=w.tenant, accounts={}, repo_ids=(SEEN, OTHER))
     assert {r: f.visibility for r, f in facts.items()} == {SEEN: "private", OTHER: "public"}
     assert not any(etag for _, etag in fake.seen), "nothing held yet, so no ETag sent"
+
+
+async def test_an_admin_pairing_reaches_the_access_cache(db_session: AsyncSession) -> None:
+    w = await _world(db_session)
+    await github_person_identity.pair(
+        db_session,
+        tenant_id=w.tenant,
+        account_id=w.cai,
+        platform="discord",
+        platform_user_id="cai",
+        github_user_id=9003,
+        login="cai-gh",
+        made_by=w.ana,
+    )
+    await refresh(db_session, w.tenant, _github(_fake(), now=NOW), now=NOW)
+    answers, _ = await store.load(
+        db_session, tenant_id=w.tenant, accounts={w.cai: 9003}, repo_ids=(SEEN,)
+    )
+    assert answers[(w.cai, SEEN)].level == "write"
 
 
 async def test_an_unchanged_answer_is_asked_with_its_etag_and_counts_again(
@@ -347,7 +367,7 @@ async def test_an_answer_counts_only_for_the_github_account_it_was_asked_about(
         db_session,
         tenant_id=w.tenant,
         account_id=w.ana,
-        tie=ExternalId("github", "9555", "test", label="ana-new"),
+        tie=ExternalId("github", "9555", "imported", label="ana-new"),
     )
     await external_ids.unlink(db_session, account_id=w.ben, kind="github")
     gone = await store.forget_unlinked(db_session, tenant_id=w.tenant)

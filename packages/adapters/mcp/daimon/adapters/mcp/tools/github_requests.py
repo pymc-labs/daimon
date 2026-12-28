@@ -24,7 +24,7 @@ from daimon.adapters.mcp.tools.slack._client import slack_web_client
 from daimon.core.github_app_session import effective_repo_state
 from daimon.core.github_request_cards import RequestCard, requester_card
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores.github_access import list_agent_grants, list_authorized_repos
+from daimon.core.stores.github_access import agent_repository_inventory, list_authorized_repos
 from daimon.core.stores.github_access_requests import (
     AdminRecipient,
     get_request,
@@ -170,8 +170,11 @@ async def request_github_access_impl(
             grant = next(
                 (
                     row
-                    for row in await list_agent_grants(
-                        session, tenant_id=origin.tenant_id, agent_id=agent_id
+                    for row in await agent_repository_inventory(
+                        session,
+                        tenant_id=origin.tenant_id,
+                        agent_id=agent_id,
+                        raw_grants=True,
                     )
                     if row.repo_id == connected.repo_id
                 ),
