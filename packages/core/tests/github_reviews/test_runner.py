@@ -111,6 +111,9 @@ class Model:
         self.cleared.append((environment, run_id))
         return self.clear_ok
 
+    async def completed_cost(self, run_id: str, step: str) -> RunCost | None:
+        return None
+
     async def run(self, order: Order) -> Answer:
         self.orders.append(order)
         if self.error is not None:
@@ -3859,3 +3862,53 @@ async def test_switch_off_after_provider_result_prevents_the_next_github_read(
     row = await world.row(ask_id)
     assert row.state == "stopped" and row.cost_usd == Decimal("1.20")
     assert late_reads == 0 and not world.github.reviews
+
+
+async def test_cleanup_corrects_an_estimated_charge_from_completed_provider_usage(
+    world: World,
+) -> None:
+    ask_id = await world.ask()
+    google = FakeTransport()
+    google.environment_files["environment-1"] = {}
+    google.saved["run-1"] = {
+        "id": "run-1",
+        "status": "completed",
+        "usage": {
+            "total_input_tokens": 100_000,
+            "total_cached_tokens": 60_000,
+            "total_output_tokens": 2_000,
+        },
+        "steps": [],
+    }
+    runner = world.runner(Model([]))
+    runner.worker = NeonWorker(google, poll_s=0.001)
+    async with world.sm.begin() as db:
+        claimed = await store.claim(
+            db,
+            ask_id,
+            owner=runner.owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        assert isinstance(claimed, GithubAskRow)
+        assert await store.note(
+            db, ask_id, owner=runner.owner, environment_id="environment-1", run_id="run-1"
+        )
+        await store.charge_reserve(db, ask_id, owner=runner.owner)
+        assert await store.finish(db, ask_id, state="failed", now=world.now, owner=runner.owner)
+    await world.drain(runner)
+    row = await world.row(ask_id)
+    assert row.cost_usd == Decimal("0.159") and not row.cost_estimated
+    assert row.reserved_usd == 0 and not row.cleanup_pending
+    async with world.sm() as db:
+        debits = (
+            await db.scalars(
+                select(TenantLedger.delta_usd).where(
+                    TenantLedger.tenant_id == world.tenant_id,
+                    TenantLedger.reason == "github_review_debit",
+                )
+            )
+        ).all()
+    assert sum(debits, Decimal(0)) == Decimal("-0.159")

@@ -587,19 +587,28 @@ async def record_run(
     ask_id: uuid.UUID,
     *,
     tenant_id: uuid.UUID,
-    owner: uuid.UUID,
+    owner: uuid.UUID | None,
     run: RunCost,
     plain_result: dict[str, str] | None = None,
     markup: Decimal = Decimal(1),
     now: datetime | None = None,
+    cleanup_environment_id: str | None = None,
 ) -> bool:
     """Settle a run on the ask and workspace in the runner's transaction, once."""
     ask = await session.scalar(
         select(GithubAsk)
         .where(
             GithubAsk.id == ask_id,
-            GithubAsk.state == "running",
-            GithubAsk.lease_owner == owner,
+            or_(
+                (GithubAsk.state == "running")
+                & (GithubAsk.lease_owner == owner)
+                & (owner is not None),
+                (GithubAsk.cleanup_pending.is_(True))
+                & GithubAsk.state.in_(("done", "failed", "stopped", "over_budget", "timed_out"))
+                & (GithubAsk.environment_id == cleanup_environment_id)
+                & (GithubAsk.run_id == run.native_id)
+                & (cleanup_environment_id is not None),
+            ),
         )
         .with_for_update()
     )

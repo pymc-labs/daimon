@@ -113,6 +113,10 @@ class Worker(Protocol):
         """End what a process that died left: its run, and the sandbox with the code."""
         ...
 
+    async def completed_cost(self, run_id: str, step: Step) -> RunCost | None:
+        """Read terminal measured usage before cleanup removes a saved run id."""
+        ...
+
 
 class NotStarted(Exception):
     """The worker could not start, so nothing was spent. `later`: the same try may work soon."""
@@ -385,6 +389,33 @@ class NeonWorker:
         if transport is None:
             return False
         return await clear_provider_resources(transport, environment, run_id, poll_s=self.poll_s)
+
+    async def completed_cost(self, run_id: str, step: Step) -> RunCost | None:
+        transport = self.transport
+        if transport is None:
+            return None
+        try:
+            run = await _bounded(transport.get(run_id))
+        except (TimeoutError, ProviderError):
+            return None
+        usage = run.get("usage")
+        if run.get("status") not in OUTCOMES or not isinstance(usage, dict):
+            return None
+        measured = _spent(usage)
+        if not measured:
+            return None
+        fresh, cached, output = _tokens(usage)
+        return RunCost(
+            step=step,
+            provider=INLINE_REUSE.provider,
+            model=MODEL,
+            native_id=run_id,
+            outcome=str(run["status"]),
+            input_tokens=fresh,
+            cached_tokens=cached,
+            output_tokens=output,
+            cost_usd=measured,
+        )
 
     async def _delete(self, transport: EnvironmentTransport, environment: str) -> bool:
         return await _delete_environment(transport, environment, poll_s=self.poll_s)

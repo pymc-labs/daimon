@@ -235,6 +235,21 @@ class ReviewRunner:
     async def _cleanup(self, ask: GithubAskRow) -> None:
         if ask.environment_id is None:
             return
+        if ask.run_id is not None and ask.cost_estimated:
+            measured = await self.worker.completed_cost(
+                ask.run_id, "review" if ask.kind == "review" else "answer"
+            )
+            if measured is not None:
+                async with self.sm.begin() as db:
+                    await store.record_run(
+                        db,
+                        ask.id,
+                        tenant_id=ask.tenant_id,
+                        owner=None,
+                        run=measured,
+                        markup=self.settings.billing.markup,
+                        cleanup_environment_id=ask.environment_id,
+                    )
         if await self.worker.clear(ask.environment_id, ask.run_id):
             async with self.sm.begin() as db:
                 await store.cleaned(
