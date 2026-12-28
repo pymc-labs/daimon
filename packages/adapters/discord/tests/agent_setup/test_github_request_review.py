@@ -16,6 +16,9 @@ from daimon.core import github_request_decisions as decisions
 from daimon.core.discord_card import component_text
 from daimon.core.github_connect_cards import build_connect_card
 from daimon.core.stores.github_access import InstallationLimitError
+from daimon.core.stores.identity import create_platform_principal
+from daimon.testing.factories import make_account, make_tenant
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 def _said(kwargs: Mapping[str, Any]) -> str:
@@ -32,6 +35,40 @@ class _Sessions:
     @asynccontextmanager
     async def begin(self):  # type: ignore[no-untyped-def]
         yield object()
+
+
+@pytest.mark.asyncio
+async def test_personal_denial_button_links_only_its_account(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id="123")
+        account = await make_account(session, tenant=tenant)
+        await create_platform_principal(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            external_id="99",
+            account_id=account.id,
+        )
+    runtime = SimpleNamespace(
+        sessionmaker=committing_sessionmaker,
+        settings=SimpleNamespace(mcp=SimpleNamespace(app_root_url="https://private.example")),
+    )
+    interaction = MagicMock()
+    interaction.data = {"custom_id": f"github_person_link:{account.id}"}
+    interaction.guild_id = 123
+    interaction.user.id = 99
+    interaction.response.send_message = AsyncMock()
+    assert await module.handle_request_card(interaction, runtime)  # type: ignore[arg-type]
+    sent = interaction.response.send_message.await_args.kwargs
+    assert sent["ephemeral"] is True
+    assert "https://private.example/oauth/github/link/" in str(sent["view"].to_components())
+    interaction.user.id = 100
+    interaction.response.send_message.reset_mock()
+    assert await module.handle_request_card(interaction, runtime)  # type: ignore[arg-type]
+    sent = interaction.response.send_message.await_args.kwargs
+    assert "https://private.example" not in str(sent["view"].to_components())
 
 
 @pytest.mark.asyncio

@@ -396,6 +396,7 @@ async def apply_pending(
     platform: str,
     platform_user_id: str,
     account_id: uuid.UUID,
+    github_only: bool = False,
 ) -> int:
     """Move the ties held for a chat user onto their account, once it exists. How many moved.
 
@@ -403,9 +404,10 @@ async def apply_pending(
     tenant has stays held. So does one held for another chat user too: whether two chat ids
     are one person is in the import's file, not here. A kind the account already has keeps
     its own tie; the held one is dropped."""
-    moved = await session.execute(
-        text(
-            """
+    moved = (
+        await session.execute(
+            text(
+                """
             WITH gone AS (
                 DELETE FROM pending_identity_links h
                 WHERE h.tenant_id = :tenant AND h.platform = :platform
@@ -433,15 +435,18 @@ async def apply_pending(
             FROM gone
             ON CONFLICT (account_id, kind) DO NOTHING
             """
-        ),
-        {
-            "tenant": tenant_id,
-            "platform": platform,
-            "user": platform_user_id,
-            "account": account_id,
-        },
+            ),
+            {
+                "tenant": tenant_id,
+                "platform": platform,
+                "user": platform_user_id,
+                "account": account_id,
+            },
+        )
+        if not github_only
+        else None
     )
-    count = cast(CursorResult[Any], moved).rowcount
+    count = cast(CursorResult[Any], moved).rowcount if moved is not None else 0
     from daimon.core.stores.github_person_identity import GitHubNumberHeld, require_available
 
     pending = await session.scalars(
@@ -485,6 +490,7 @@ async def apply_pending(
             and await session.get(AccountExternalId, (account_id, GITHUB_PAIRING)) is not None
         ):
             _log.warning("identity.pending_github_pairing_exists", tenant_id=str(tenant_id))
+            await session.delete(held_row)
             continue
         if existing is None:
             added = await session.scalar(

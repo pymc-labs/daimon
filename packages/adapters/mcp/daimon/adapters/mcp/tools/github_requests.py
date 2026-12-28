@@ -16,6 +16,7 @@ from daimon.adapters.mcp.tools.discord._client import (
     rest_client,
 )
 from daimon.adapters.mcp.tools.github_request_delivery import (
+    deliver_personal_denial_card,
     deliver_private_request_card,
     deliver_shared_admin_card,
 )
@@ -248,6 +249,29 @@ async def request_github_access_impl(
                 return GitHubRequestResult(
                     status="ready", message="GitHub access is ready. Continue the request."
                 )
+            link_url: str | None = None
+            if origin.platform == "slack":
+                root = runtime.settings.mcp.app_root_url
+                if root is not None:
+                    async with runtime.session_factory.begin() as session:
+                        link_url = await mint_link(
+                            session,
+                            tenant_id=origin.tenant_id,
+                            account_id=origin.account_id,
+                            platform=origin.platform,
+                            platform_user_id=auth.platform_user_id,
+                            root_url=str(root),
+                        )
+            await deliver_personal_denial_card(
+                runtime,
+                platform=origin.platform,
+                workspace_id=auth.external_id or "",
+                parent_channel_id=origin.parent_channel_id,
+                thread_id=origin.thread_id,
+                platform_user_id=auth.platform_user_id,
+                account_id=origin.account_id,
+                link_url=link_url,
+            )
             return GitHubRequestResult(
                 status="unavailable", message="Their GitHub account cannot reach it."
             )

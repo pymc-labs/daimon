@@ -15,7 +15,12 @@ from daimon.adapters.discord import credential_repo_bind as discord_repo_bind
 from daimon.adapters.discord.agent_setup import add_skill as discord_add_skill
 from daimon.adapters.discord.agent_setup.mcp_access import CODING_TOOLS_REFUSAL
 from daimon.adapters.discord.errors import error_lines as discord_error_lines
-from daimon.adapters.mcp.tools.github_request_delivery import _discord_card, _slack_blocks
+from daimon.adapters.mcp.tools.github_request_delivery import (
+    _discord_card,
+    _discord_person_denial_card,
+    _slack_blocks,
+    person_denial_card,
+)
 from daimon.adapters.mcp.tools.github_requests import person_wait_card
 from daimon.adapters.slack import agent_policy as slack_policy
 from daimon.adapters.slack.agent_setup.coding_tools import NEEDS_ADMIN_MESSAGE
@@ -72,6 +77,18 @@ def test_personal_github_request_words_match_discord_and_slack(state: str) -> No
     )
     assert card.text in discord_words
     assert card.text in slack_words
+
+
+def test_known_github_denial_words_match_discord_and_slack() -> None:
+    card = person_denial_card()
+    discord_words = str(_discord_person_denial_card(account_id=uuid.uuid4()).to_components())
+    slack_words = str(
+        _slack_blocks(card, request_id=uuid.UUID(int=0), link_url="https://example.test/link")
+    )
+    for words in (discord_words, slack_words):
+        assert card.text in words
+        assert card.primary in words
+        assert "repo" not in words.lower()
 
 
 def test_starting_agent_refusal_is_the_same_everywhere() -> None:

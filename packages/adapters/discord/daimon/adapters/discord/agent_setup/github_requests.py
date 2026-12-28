@@ -25,6 +25,7 @@ from daimon.core.github_request_decisions import (
     approve_with_connect,
     decline,
 )
+from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.operation_policy import TargetFacts, decide_operation
 from daimon.core.stores.github_access import list_authorized_repos
 from daimon.core.stores.github_access_requests import (
@@ -113,6 +114,45 @@ async def update_requester_card(
 async def handle_request_card(interaction: discord.Interaction, runtime: DiscordRuntime) -> bool:
     data = interaction.data or {}
     custom_id = str(data.get("custom_id") or "")
+    if custom_id.startswith("github_person_link:"):
+        try:
+            account_id = uuid.UUID(custom_id.removeprefix("github_person_link:"))
+        except ValueError:
+            account_id = None
+        if account_id is None or interaction.guild_id is None:
+            await interaction.response.send_message(
+                view=notice_card("This link is unavailable."), ephemeral=True
+            )
+            return True
+        tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(interaction.guild_id))
+        async with runtime.sessionmaker() as session:
+            principal = await find_platform_principal(
+                session,
+                tenant_id=tenant_id,
+                platform="discord",
+                external_id=str(interaction.user.id),
+            )
+        root = runtime.settings.mcp.app_root_url
+        if principal is None or principal.account_id != account_id or root is None:
+            await interaction.response.send_message(
+                view=notice_card("This link is unavailable."), ephemeral=True
+            )
+            return True
+        async with runtime.sessionmaker.begin() as session:
+            url = await mint_link(
+                session,
+                tenant_id=tenant_id,
+                account_id=account_id,
+                platform="discord",
+                platform_user_id=str(interaction.user.id),
+                root_url=str(root),
+            )
+        from daimon.adapters.discord.agent_setup.github_home import connect_controls
+
+        await interaction.response.send_message(
+            view=github_card("Link GitHub.", controls=connect_controls(url)), ephemeral=True
+        )
+        return True
     if not custom_id.startswith("github_request:"):
         return False
     parts = custom_id.split(":")

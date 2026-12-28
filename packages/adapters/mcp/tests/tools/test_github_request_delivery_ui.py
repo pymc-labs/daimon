@@ -72,6 +72,64 @@ def test_personal_link_is_private_on_discord_and_keeps_its_label() -> None:
     assert action["elements"][0]["url"] == "https://private.example/link"
 
 
+def test_known_denial_card_keeps_the_link_private_without_a_saved_request() -> None:
+    account_id = uuid.uuid4()
+    view = delivery_module._discord_person_denial_card(account_id=account_id)
+    (button,) = _buttons(view)
+    assert button.label == "Use another GitHub account"
+    assert button.url is None
+    assert button.custom_id == f"github_person_link:{account_id}"
+    card = delivery_module.person_denial_card()
+    blocks = _slack_blocks(
+        card, request_id=uuid.UUID(int=0), link_url="https://private.example/link"
+    )
+    action = next(block for block in blocks if block["type"] == "actions")
+    assert action["elements"][0]["url"] == "https://private.example/link"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_known_denial_delivers_without_a_request(
+    platform: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = SimpleNamespace(
+        settings=SimpleNamespace(discord=SimpleNamespace(bot_token=SecretStr("token")))
+    )
+    if platform == "discord":
+
+        class Thread:
+            send = AsyncMock()
+
+        client = SimpleNamespace(fetch_channel=AsyncMock(return_value=Thread()))
+
+        @asynccontextmanager
+        async def rest_client(_token: str):  # type: ignore[no-untyped-def]
+            yield client
+
+        monkeypatch.setattr(delivery_module.discord, "Thread", Thread)
+        monkeypatch.setattr(delivery_module, "rest_client", rest_client)
+    else:
+        client = SimpleNamespace(chat_postEphemeral=AsyncMock())
+        monkeypatch.setattr(delivery_module, "slack_web_client", AsyncMock(return_value=client))
+    assert await delivery_module.deliver_personal_denial_card(
+        runtime,  # type: ignore[arg-type]
+        platform=platform,
+        workspace_id="workspace",
+        parent_channel_id="100",
+        thread_id="200",
+        platform_user_id="person",
+        account_id=uuid.uuid4(),
+        link_url="https://private.example/link" if platform == "slack" else None,
+    )
+    if platform == "discord":
+        sent = Thread.send.await_args.kwargs
+        assert "private.example" not in str(sent["view"].to_components())
+    else:
+        sent = client.chat_postEphemeral.await_args.kwargs
+        assert sent["user"] == "person"
+        assert "https://private.example/link" in str(sent["blocks"])
+
+
 @pytest.mark.asyncio
 async def test_slack_admin_visibility_requires_private_channel_membership(
     monkeypatch: pytest.MonkeyPatch,

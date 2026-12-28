@@ -76,6 +76,67 @@ def _discord_card(
     return card_view(detail or None, title=title, controls=card_rows(buttons))
 
 
+def person_denial_card() -> RequestCard:
+    """The known denial, with no repository name or saved request."""
+    return RequestCard(
+        "This GitHub account doesn't have access to what this request needs.",
+        "Use another GitHub account",
+        (),
+    )
+
+
+def _discord_person_denial_card(*, account_id: uuid.UUID) -> discord.ui.LayoutView:
+    card = person_denial_card()
+    button: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
+        label=card.primary,
+        style=discord.ButtonStyle.primary,
+        custom_id=f"github_person_link:{account_id}",
+    )
+    return card_view(title=card.text, controls=card_rows([button]))
+
+
+async def deliver_personal_denial_card(
+    runtime: McpRuntime,
+    *,
+    platform: str,
+    workspace_id: str,
+    parent_channel_id: str,
+    thread_id: str,
+    platform_user_id: str,
+    account_id: uuid.UUID,
+    link_url: str | None,
+) -> bool:
+    """Deliver a private denial without creating an access request."""
+    card = person_denial_card()
+    try:
+        if platform == "discord":
+            if runtime.settings.discord is None:
+                return False
+            token = runtime.settings.discord.bot_token.get_secret_value()
+            async with rest_client(token) as client:
+                channel = await client.fetch_channel(int(thread_id))
+                if not isinstance(channel, discord.Thread):
+                    return False
+                await channel.send(
+                    view=_discord_person_denial_card(account_id=account_id),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return True
+        if platform == "slack" and link_url:
+            client = await slack_web_client(runtime, team_id=workspace_id)
+            await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
+                channel=parent_channel_id,
+                thread_ts=thread_id,
+                user=platform_user_id,
+                text=card.text,
+                blocks=_slack_blocks(card, request_id=uuid.UUID(int=0), link_url=link_url),
+            )
+            return True
+    except (discord.HTTPException, SlackApiError, ValueError):
+        return False
+    return False
+
+
 async def deliver_shared_admin_card(
     runtime: McpRuntime,
     *,
