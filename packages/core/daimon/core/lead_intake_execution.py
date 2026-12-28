@@ -62,7 +62,7 @@ def execution_metadata(
     holder = _RUN_KEY if isinstance(execution, WorkflowExecution) else _ROUTINE_KEY
     metadata = {holder: str(execution[0]), _GRANT_KEY: str(execution[1])}
     if not isinstance(execution, WorkflowExecution):
-        kind = routine_start_private(execution) if started_private is None else started_private
+        kind = started_private
         if kind is not None:
             metadata[ROUTINE_START_KIND_METADATA_KEY] = "private" if kind else "shared"
     return metadata

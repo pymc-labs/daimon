@@ -15,7 +15,12 @@ import httpx
 import jwt as pyjwt
 import pytest
 from anthropic import AsyncAnthropic
-from daimon.core.lead_intake_execution import current_intake_execution
+from daimon.core.connector_relay import relay_url as connector_url
+from daimon.core.lead_intake_execution import (
+    WorkflowExecution,
+    current_intake_execution,
+    execution_metadata,
+)
 from daimon.core.mcp_auth import ISOLATED_CLAIM, mint_chat_mcp_token
 from daimon.core.mcp_hold import (
     HOLD_CLAIM,
@@ -33,6 +38,7 @@ from daimon.core.mcp_vault import (
     SEAL_METADATA_KEY,
     chat_mcp_credential,
     ensure_agent_mcp_vault,
+    promote_receiver_session_credentials,
     refresh_mounted_mcp_vaults,
 )
 from daimon.core.session_seal import (
@@ -588,3 +594,147 @@ async def test_a_routine_start_kind_survives_vault_restore_outside_its_fire(
         posts[0]["auth"]["token"], SECRET, algorithms=["HS256"], options={"verify_exp": False}
     )
     assert claims.get("routine_started_private") is started_private
+
+
+@pytest.mark.parametrize("saved_kind", ["shared", None], ids=["disagrees", "older metadata"])
+async def test_a_vault_refresh_checks_the_routine_kind_its_caller_started_with(
+    db_session_factory: async_sessionmaker[AsyncSession], saved_kind: str | None
+) -> None:
+    async with db_session_factory() as db, db.begin():
+        tenant = await make_tenant(db, platform="discord")
+        account = await make_account(db, tenant=tenant)
+        routine = await new_routine(
+            db, tenant, created_by_user_id="42", destination_kind="dm", destination_id="42"
+        )
+        await set_routine_private(db, routine.id)
+    agent_id = uuid.uuid4()
+    posts: list[dict[str, Any]] = []
+    async with routine_execution(
+        db_session_factory, tenant.id, routine.id, lifetime_s=3600, started_private=True
+    ):
+        grant = current_intake_execution.get()
+        assert grant is not None
+        async with db_session_factory() as db, db.begin():
+            payload = await chat_mcp_credential(
+                db,
+                account_id=account.id,
+                agent_id=agent_id,
+                jwt_secret=SECRET,
+                public_url=SESSION_URL,
+                now=NOW,
+                chat_session_id=SESSION,
+                routine_execution=grant,
+            )
+        metadata = dict(payload["metadata"])
+        if saved_kind is None:
+            del metadata["daimon_routine_started_private"]
+        else:
+            metadata["daimon_routine_started_private"] = saved_kind
+        name = f"daimon-mcp:{account.id}:{agent_id}:session:{SESSION}"
+        refresh = ensure_agent_mcp_vault(
+            _client(_warm_session_handler(name, metadata, posts)),
+            account_id=account.id,
+            agent_id=agent_id,
+            jwt_secret=SECRET,
+            public_url=SESSION_URL,
+            now=NOW + dt.timedelta(minutes=55),
+            session_factory=db_session_factory,
+            chat_session_id=SESSION,
+        )
+        if saved_kind is not None:
+            with pytest.raises(ValueError, match="routine_execution_grant_mismatch"):
+                await refresh
+            assert posts == []
+        else:
+            await refresh
+            assert len(posts) == 1
+            claims = pyjwt.decode(
+                posts[0]["auth"]["token"],
+                SECRET,
+                algorithms=["HS256"],
+                options={"verify_exp": False},
+            )
+            assert "routine_started_private" not in claims
+
+
+@pytest.mark.parametrize(
+    "case", ["disagrees", "workflow", "older"], ids=["kinds", "workflow", "older metadata"]
+)
+async def test_promoted_receivers_check_start_kind(
+    db_session_factory: async_sessionmaker[AsyncSession], case: str
+) -> None:
+    account_id, agent_id = await _account(db_session_factory), uuid.uuid4()
+    grant = (uuid.uuid4(), uuid.uuid4())
+    receivers = {name: connector_url(URL, name) for name in ("one", "two")}
+    metadata = [
+        {
+            **execution_metadata(
+                WorkflowExecution(*grant) if case == "workflow" else grant,
+                started_private=True,
+            ),
+            "daimon_chat_session": SESSION,
+            "daimon_chat_identity": str(agent_id),
+            "daimon_receiver_name": name,
+            "daimon_routine_started_private": "private" if index == 0 else "shared",
+        }
+        for index, name in enumerate(receivers)
+    ]
+    if case == "older":
+        del metadata[0]["daimon_routine_started_private"]
+        metadata[1]["daimon_routine_started_private"] = "private"
+    posts: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET" and req.url.path == "/v1/vaults/vlt_w/credentials":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        _credential("vlt_w", saved, receivers[name])
+                        for saved, name in zip(metadata, receivers, strict=True)
+                    ],
+                    "has_more": False,
+                },
+            )
+        if req.method == "POST" and req.url.path == "/v1/vaults/vlt_w/credentials":
+            posts.append(json.loads(req.content))
+            return httpx.Response(200, json=_credential("vlt_w", {}, SESSION_URL))
+        if req.method == "POST" and req.url.path == "/v1/vaults/vlt_w/credentials/vcrd_1":
+            return httpx.Response(200, json=_credential("vlt_w", {}, SESSION_URL))
+        raise AssertionError(f"unexpected call: {req.method} {req.url}")
+
+    async def promote() -> None:
+        await promote_receiver_session_credentials(
+            _client(handler),
+            vault_id="vlt_w",
+            account_id=account_id,
+            agent_id=agent_id,
+            jwt_secret=SECRET,
+            public_url=URL,
+            grant=SESSION,
+            receivers=receivers,
+            now=NOW,
+            session_factory=db_session_factory,
+            scope=Scope.legacy_host_authorized(call_site="test_mcp_vault_hold"),
+            hold=None,
+        )
+
+    if case == "older":
+        await promote()
+        assert len(posts) == 1
+        claims = pyjwt.decode(
+            posts[0]["auth"]["token"],
+            SECRET,
+            algorithms=["HS256"],
+            options={"verify_exp": False},
+        )
+        assert "routine_started_private" not in claims
+    else:
+        with pytest.raises(
+            ValueError,
+            match="workflow credential has routine start kind"
+            if case == "workflow"
+            else "routine_execution_grant_mismatch",
+        ):
+            await promote()
+        assert posts == []

@@ -1115,6 +1115,19 @@ async def test_revoked_owner_gets_no_run_and_no_delivery(
     assert after is not None and after.last_error and after.delivery_status is None
 
 
+def _admit_with_openai_revision(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_admit = direct_messages.admit
+
+    async def native_admit(*args: Any, **kwargs: Any) -> Any:
+        admission = await real_admit(*args, **kwargs)
+        revision = type("Revision", (), {"profile": "openai.persistent_workspace"})()
+        return replace(admission, backend_revision=revision, backend_revision_origin="agent")
+
+    monkeypatch.setattr(
+        direct_messages, "admit", native_admit
+    )  # patch-ok: real admission runs; only its backend revision changes because this MA harness has no native agent
+
+
 @pytest.mark.parametrize("opted_in", [False, True])
 async def test_an_openai_agent_without_the_sandbox_opt_in_is_refused_before_any_session(
     harness: Harness, monkeypatch: pytest.MonkeyPatch, opted_in: bool
@@ -1131,16 +1144,7 @@ async def test_an_openai_agent_without_the_sandbox_opt_in_is_refused_before_any_
             return admission
 
         monkeypatch.setattr(provider_routine, "with_routine_sandbox", sandboxed)
-    real_admit = direct_messages.admit
-
-    async def native_admit(*args: Any, **kwargs: Any) -> Any:
-        admission = await real_admit(*args, **kwargs)
-        revision = type("Revision", (), {"profile": "openai.persistent_workspace"})()
-        return replace(admission, backend_revision=revision, backend_revision_origin="agent")
-
-    monkeypatch.setattr(
-        direct_messages, "admit", native_admit
-    )  # patch-ok: the real admission runs; only its backend revision changes because this MA harness has no native agent
+    _admit_with_openai_revision(monkeypatch)
     row = await _routine_row(harness)
     await harness.fire(row)
     assert opened == []
@@ -2456,14 +2460,7 @@ async def test_a_private_job_on_another_provider_is_refused_before_any_session(
     harness: Harness, monkeypatch: pytest.MonkeyPatch
 ):
     """Only a Managed Agents session can be limited to the list, sandbox opt-in or not."""
-    real_admit = direct_messages.admit
-
-    async def native_admit(*args: Any, **kwargs: Any) -> Any:
-        admission = await real_admit(*args, **kwargs)
-        revision = type("Revision", (), {"profile": "openai.persistent_workspace"})()
-        return replace(admission, backend_revision=revision, backend_revision_origin="agent")
-
-    monkeypatch.setattr(direct_messages, "admit", native_admit)
+    _admit_with_openai_revision(monkeypatch)
     row = await _private_row(harness)
     await harness.fire(row)
     after = await harness.reload(row)

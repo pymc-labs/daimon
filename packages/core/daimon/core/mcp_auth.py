@@ -29,7 +29,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 
 import jwt as pyjwt
 from daimon.core.access_policy import TenantAccessPolicy
@@ -624,7 +624,7 @@ async def mint_chat_mcp_token(
     session_kind: SessionKind | None = None,
     receiver_name: str | None = None,
     routine_execution: tuple[uuid.UUID, uuid.UUID] | None = None,
-    routine_started_private: bool | None = None,
+    routine_started_private: bool | None | Literal["from_fire"] = "from_fire",
     hold: TurnHold | None = None,
     relay: RelayBinding | None = None,
     ttl: dt.timedelta = CHAT_TOKEN_TTL,
@@ -684,15 +684,15 @@ async def mint_chat_mcp_token(
         (routine_execution or current_intake_execution.get()) if chat_session_id else None
     )
     run = isinstance(execution, WorkflowExecution)
+    # Explicit None keeps an older vault's credential claim-free during refresh.
+    started_private = (
+        (routine_start_private(execution) if not run else None)
+        if routine_started_private == "from_fire"
+        else routine_started_private
+    )
     token = mint_jwt(
         routine_id=execution[0] if execution and not run else None,
-        routine_started_private=(
-            routine_started_private
-            if routine_started_private is not None
-            else routine_start_private(execution)
-            if not run
-            else None
-        ),
+        routine_started_private=started_private,
         workflow_run_id=execution[0] if execution and run else None,
         execution_id=execution[1] if execution else None,
         account_id=account_id,
