@@ -30,6 +30,7 @@ nav:
       - Microsoft Teams: teams.md
       - Web app: web.md
       - GitHub: github.md
+      - GitHub access by person: github-person-access.md
       - MCP servers: mcp-servers.md
       - Connections: connections.md
       - Messages from Daimon: messages.md

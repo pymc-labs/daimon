@@ -261,7 +261,7 @@ async def test_live_readers_use_one_statement_across_many_grants(db_session: Asy
             lambda: github_access.request_repositories(
                 db_session, tenant_id=tenant_id, agent_id=agent_id, asker=asker
             ),
-            3,
+            2,
         ),
     ):
         statements.clear()

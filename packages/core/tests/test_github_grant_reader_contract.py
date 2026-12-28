@@ -98,23 +98,30 @@ def _modules() -> list[tuple[str, ast.Module]]:
             if "tests" in path.parts:
                 continue
             source = path.read_text()
-            if not any(
-                name in source
-                for name in (
-                    "AgentGitHubGrant",
-                    "agent_github_grants",
-                    "list_live_grant_repositories",
-                    "list_agent_grants",
-                    "list_agent_repos",
-                    "request_repositories",
-                    "may_read_grant_inventory",
-                    "AskerNotKnown",
-                    "github_user_access",
-                )
-            ):
+            if not _relevant_source(source):
                 continue
             result.append((str(path.relative_to(ROOT)), ast.parse(source)))
     return result
+
+
+def _relevant_source(source: str) -> bool:
+    return any(
+        name in source
+        for name in (
+            "AgentGitHubGrant",
+            "agent_github_grants",
+            "list_live_grant_repositories",
+            "list_agent_grants",
+            "list_agent_repos",
+            "request_repositories",
+            "may_read_grant_inventory",
+            "AskerNotKnown",
+            "NoPerson",
+            "person_level",
+            "grant_profile",
+            "github_user_access",
+        )
+    )
 
 
 def test_grant_table_reads_stay_in_stores() -> None:
@@ -191,19 +198,103 @@ def test_person_level_is_applied_only_by_the_request_reader() -> None:
 
 
 def test_person_switch_is_resolved_in_the_feature_module() -> None:
-    readers = {
-        path
-        for path, tree in _modules()
-        if any(
-            isinstance(node, ast.Subscript)
-            and isinstance(node.value, ast.Name)
-            and node.value.id == "FEATURES"
-            and isinstance(node.slice, ast.Constant)
-            and node.slice.value == "github_user_access"
-            for node in ast.walk(tree)
-        )
+    violations = [
+        (path, line) for path, tree in _modules() for line in _person_switch_violations(path, tree)
+    ]
+    assert violations == []
+
+
+_PERSON_SWITCH_MENTIONS = {
+    "packages/core/daimon/core/features/registry.py",
+    "packages/core/daimon/core/features/staged.py",
+    "packages/adapters/scheduler/daimon/adapters/scheduler/staged.py",
+    "packages/core/daimon/core/capability_tools.py",
+    "packages/core/daimon/core/erasure.py",
+    "packages/core/daimon/core/privacy.py",
+    "packages/core/daimon/core/github_user_access.py",
+}
+_PERSON_SWITCH_READS = {
+    "packages/core/daimon/core/features/staged.py",
+    "packages/adapters/scheduler/daimon/adapters/scheduler/staged.py",
+}
+_FEATURE_READERS = {
+    "switch_on",
+    "feature_in",
+    "feature_in_or_none",
+    "place_feature",
+    "place_feature_or_none",
+    "place_guardrail",
+}
+
+
+def _person_switch_violations(path: str, tree: ast.Module) -> list[int]:
+    docstrings = {
+        id(node.body[0].value)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.body
+        and isinstance(node.body[0], ast.Expr)
+        and isinstance(node.body[0].value, ast.Constant)
+        and isinstance(node.body[0].value.value, str)
     }
-    assert readers == {"packages/core/daimon/core/features/staged.py"}
+    mentions = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and "github_user_access" in node.value
+        and id(node) not in docstrings
+    ]
+    aliases = {
+        target.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign) and node.value in mentions
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+
+    def names_the_switch(node: ast.AST) -> bool:
+        return any(
+            sub in mentions or isinstance(sub, ast.Name) and sub.id in aliases
+            for sub in ast.walk(node)
+        )
+
+    violations = [node.lineno for node in mentions] if path not in _PERSON_SWITCH_MENTIONS else []
+    if path not in _PERSON_SWITCH_READS:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                name = (
+                    node.func.id
+                    if isinstance(node.func, ast.Name)
+                    else getattr(node.func, "attr", "")
+                )
+                if name in _FEATURE_READERS and any(
+                    names_the_switch(arg)
+                    for arg in (*node.args, *(kw.value for kw in node.keywords))
+                ):
+                    violations.append(node.lineno)
+            elif (
+                isinstance(node, ast.Subscript)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "FEATURES"
+                and names_the_switch(node.slice)
+            ):
+                violations.append(node.lineno)
+    return violations
+
+
+def test_person_switch_contract_catches_other_reader_shapes() -> None:
+    for reader in ("switch_on", "feature_in", "place_feature"):
+        tree = ast.parse(f'{reader}(session, tenant_id, "github_user_access")')
+        assert _person_switch_violations("packages/core/daimon/core/other.py", tree)
+        assert _person_switch_violations("packages/core/daimon/core/privacy.py", tree)
+        alias_tree = ast.parse(f'KEY = "github_user_access"\n{reader}(session, tenant_id, KEY)')
+        assert _person_switch_violations("packages/core/daimon/core/privacy.py", alias_tree)
+
+
+def test_discovery_includes_only_guarded_function_calls() -> None:
+    for name in ("person_level", "_grant_profile", "NoPerson"):
+        assert _relevant_source(f"from daimon.core.stores.github_access import {name}\n{name}()")
 
 
 def test_grant_profile_is_private_to_the_grant_reader() -> None:
@@ -282,8 +373,11 @@ def _unknown_asker_uses(tree: ast.Module) -> Counter[str]:
         for node in ast.walk(tree)
         if isinstance(node, ast.Attribute)
         and (
-            (isinstance(node.value, ast.Name) and node.value.id == "AskerNotKnown")
-            or (isinstance(node.value, ast.Attribute) and node.value.attr == "AskerNotKnown")
+            (isinstance(node.value, ast.Name) and node.value.id in {"AskerNotKnown", "NoPerson"})
+            or (
+                isinstance(node.value, ast.Attribute)
+                and node.value.attr in {"AskerNotKnown", "NoPerson"}
+            )
         )
     )
 
@@ -294,15 +388,19 @@ def _aliased_unknown_asker_imports(tree: ast.Module) -> list[str]:
         for node in ast.walk(tree)
         if isinstance(node, ast.ImportFrom)
         for imported in node.names
-        if imported.name == "AskerNotKnown" and imported.asname is not None
+        if imported.name in {"AskerNotKnown", "NoPerson"} and imported.asname is not None
     ]
 
 
 def test_unknown_asker_contract_catches_module_attribute() -> None:
     tree = ast.parse("asker=github_access.AskerNotKnown.HEADLESS_SESSION")
     assert _unknown_asker_uses(tree) == {"HEADLESS_SESSION": 1}
+    tree = ast.parse("asker=github_access.NoPerson.NO_ACCOUNT")
+    assert _unknown_asker_uses(tree) == {"NO_ACCOUNT": 1}
 
 
 def test_unknown_asker_contract_rejects_aliased_import() -> None:
     tree = ast.parse("from daimon.core.stores.github_access import AskerNotKnown as U")
+    assert _aliased_unknown_asker_imports(tree) == ["U"]
+    tree = ast.parse("from daimon.core.stores.github_access import NoPerson as U")
     assert _aliased_unknown_asker_imports(tree) == ["U"]
