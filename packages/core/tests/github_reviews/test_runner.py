@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -45,8 +45,11 @@ from daimon.core.stores import retention as retention_store
 from daimon.core.stores import tenant_retirement as retirement_store
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.github_asks import GithubAskRow, RunCost
+from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.github_reviews import SHA, GitHub, comment_event
+from daimon.testing.hang_limit import hang_limit
+from daimon.testing.stopped_clock import stopped_clock
 from mux.contracts.completions import CompletionResult, CompletionUsage
 from mux.errors import ProviderError
 from mux.testing.drivers.gemini.fake import FakeCompletions, FakeTransport
@@ -56,6 +59,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 type Sessions = async_sessionmaker[AsyncSession]
+
+
+async def _hang[T](action: Awaitable[T], what: str) -> T:
+    async with hang_limit(what):
+        return await action
 
 
 def test_recovery_docstring_names_the_plain_call_limit() -> None:
@@ -111,7 +119,7 @@ class Model:
         if self.hangs:
             await asyncio.Event().wait()
         if self.wait_for_stop:
-            await asyncio.wait_for(order.stop.wait(), 5)
+            await _hang(order.stop.wait(), "run")
             outcome = "stopped"
         return Answer(
             outcome,
@@ -209,8 +217,7 @@ class World:
     async def started(self, runner: ReviewRunner, model: Model) -> None:
         """Sweep, and return once the model works."""
         await runner.sweep()
-        while not model.orders:
-            await asyncio.sleep(0.01)
+        await _hang(model.held.wait(), "model start")
 
     async def drain(self, runner: ReviewRunner) -> None:
         await runner.sweep()
@@ -226,6 +233,11 @@ class World:
             row = await store.get(db, ask_id)
         assert row is not None, "asks are kept"
         return row
+
+
+async def _run_id_saved(world: World, ask_id: uuid.UUID, expected: str | None = None) -> bool:
+    run_id = (await world.row(ask_id)).run_id
+    return run_id is not None if expected is None else run_id == expected
 
 
 @pytest.fixture
@@ -433,23 +445,41 @@ async def test_slow_delivery_keeps_its_lease_until_the_post_finishes(
         world.http = http
         first.http = http
         second = world.runner(Model([]))
-        began = time.monotonic()
-        first.clock = second.clock = lambda: world.now + timedelta(seconds=time.monotonic() - began)
-        await first.sweep()
-        try:
-            await asyncio.wait_for(searching.wait(), 2)
-            await asyncio.sleep(0.35)
-            await second.sweep()
-            await asyncio.gather(*second.tasks.values())
-            current = await world.row(ask_id)
-            async with world.sm() as db:
-                lease_owner = await db.scalar(
-                    select(GithubAsk.lease_owner).where(GithubAsk.id == ask_id)
-                )
-            assert current.state == "delivering" and lease_owner == first.owner
-        finally:
-            release.set()
-            await first.wait()
+
+        async def renewed_past(moment: datetime) -> None:
+            while True:
+                async with world.sm() as db:
+                    expires = await db.scalar(
+                        select(GithubAsk.lease_expires_at).where(GithubAsk.id == ask_id)
+                    )
+                if expires is not None and expires > moment:
+                    return
+                await asyncio.sleep(0)
+
+        with stopped_clock("time.monotonic") as clock:
+            began = time.monotonic()
+            first.clock = second.clock = lambda: (
+                world.now + timedelta(seconds=time.monotonic() - began)
+            )
+            await first.sweep()
+            try:
+                await clock.finish(searching.wait())
+                for step in range(1, 8):
+                    await clock.advance(0.05)
+                    await clock.finish(
+                        renewed_past(world.now + timedelta(seconds=step * 0.05 + 0.1))
+                    )
+                await second.sweep()
+                await asyncio.gather(*second.tasks.values())
+                current = await world.row(ask_id)
+                async with world.sm() as db:
+                    lease_owner = await db.scalar(
+                        select(GithubAsk.lease_owner).where(GithubAsk.id == ask_id)
+                    )
+                assert current.state == "delivering" and lease_owner == first.owner
+            finally:
+                release.set()
+                await first.wait()
     assert len(world.github.reviews) == 1 and (await world.row(ask_id)).state == "done"
 
 
@@ -491,7 +521,7 @@ async def test_delivery_losing_its_lease_before_a_write_posts_nothing(world: Wor
     async with httpx.AsyncClient(transport=httpx.MockTransport(github)) as http:
         runner.http = http
         await runner.sweep()
-        await asyncio.wait_for(entered.wait(), 2)
+        await _hang(entered.wait(), "test_delivery_losing_its_lease_before_a_write_posts_nothing")
         async with world.sm.begin() as db:
             await db.execute(
                 update(GithubAsk).where(GithubAsk.id == ask_id).values(lease_owner=uuid.uuid4())
@@ -969,9 +999,10 @@ async def test_heartbeat_waits_for_done_status_edit(world: World) -> None:
         runner = world.runner(Model([review_text(FINDING)]))
         sweep = asyncio.create_task(world.drain(runner))
         try:
-            await asyncio.wait_for(editing.wait(), 2)
+            await _hang(editing.wait(), "test_heartbeat_waits_for_done_status_edit")
             assert (await world.row(ask_id)).state == "done"
-            await asyncio.sleep(0.06)  # three short heartbeats after settlement
+            with stopped_clock() as clock:
+                await clock.advance(0.06)  # three heartbeat intervals after settlement
             assert not cancelled, "a finished ask still owns its final status edit"
         finally:
             release.set()
@@ -1025,14 +1056,14 @@ async def test_slow_status_edit_does_not_hold_run_controls(world: World, reason:
         runner.worker = NeonWorker(google, poll_s=0.005)
         sweep = asyncio.create_task(world.drain(runner))
         try:
-            await asyncio.wait_for(editing.wait(), 2)
+            await _hang(editing.wait(), "test_slow_status_edit_does_not_hold_run_controls")
             if reason == "stop":
                 async with world.sm.begin() as db:
                     assert await store.request_stop(db, repo_id=3, pr_number=12) == 1
-            await asyncio.wait_for(cancelled.wait(), 0.3)
+            await _hang(cancelled.wait(), "test_slow_status_edit_does_not_hold_run_controls")
         finally:
             release.set()
-            await asyncio.wait_for(sweep, 3)
+            await _hang(sweep, "test_slow_status_edit_does_not_hold_run_controls")
     assert google.cancelled == ["run-1"]
 
 
@@ -1400,11 +1431,10 @@ async def test_erasure_stops_and_settles_an_active_run(world: World) -> None:
     model = Model([], wait_for_stop=True, cost=Decimal("0.30"))
     runner = world.runner(model)
     await world.started(runner, model)
-    while (await world.row(ask_id)).run_id is None:
-        await asyncio.sleep(0.01)
+    assert await eventually(lambda: _run_id_saved(world, ask_id))
     async with world.sm.begin() as db:
         await store.forget_person(db, github_user_id=5)
-    await asyncio.wait_for(runner.wait(), 2)
+    await _hang(runner.wait(), "test_erasure_stops_and_settles_an_active_run")
     row = await world.row(ask_id)
     assert (row.state, row.cost_usd) == ("stopped", Decimal("0.30"))
     assert secret not in row.model_dump_json()
@@ -1492,8 +1522,7 @@ async def test_stop_ends_the_running_review(world: World) -> None:
     model = Model([], wait_for_stop=True)
     runner = world.runner(model)
     await runner.sweep()
-    while not model.orders:
-        await asyncio.sleep(0.01)
+    await _hang(model.held.wait(), "model start")
     stop_id = await world.ask("stop")
     await world.drain(runner)
     assert (await world.row(ask_id)).state == "stopped", "the review stopped"
@@ -1516,8 +1545,7 @@ async def test_a_restart_reattaches_the_existing_provider_run(world: World) -> N
     first = Model([], wait_for_stop=True, cost=Decimal("0.30"))
     runner = world.runner(first)
     await world.started(runner, first)
-    while (await world.row(ask_id)).run_id is None:
-        await asyncio.sleep(0.01)
+    assert await eventually(lambda: _run_id_saved(world, ask_id))
     await runner.close()
     row = await world.row(ask_id)
     assert row.run_context is not None
@@ -1547,8 +1575,7 @@ async def test_a_waiting_provider_run_holds_its_month_slot_and_review_place(worl
     model = Model([], hangs=True)
     runner = world.runner(model, monthly_usd=Decimal(5))
     await world.started(runner, model)
-    while (await world.row(first)).run_id is None:
-        await asyncio.sleep(0.01)
+    assert await eventually(lambda: _run_id_saved(world, first))
     await runner.close()
     another_review = await world.ask()
     another_repo = await world.ask(pr_number=13)
@@ -1581,8 +1608,7 @@ async def test_turning_reviews_off_stops_and_settles_a_waiting_run(world: World)
     first = Model([], hangs=True)
     runner = world.runner(first)
     await world.started(runner, first)
-    while (await world.row(ask_id)).run_id is None:
-        await asyncio.sleep(0.01)
+    assert await eventually(lambda: _run_id_saved(world, ask_id))
     await runner.close()
     async with world.sm.begin() as db:
         await feature_values.set_feature_value(
@@ -1628,8 +1654,7 @@ async def test_a_run_interrupted_by_shutdown_is_resumed(world: World) -> None:
     model = Model([], hangs=True)
     runner = world.runner(model)
     await world.started(runner, model)
-    while (await world.row(ask_id)).run_id is None:
-        await asyncio.sleep(0.01)
+    assert await eventually(lambda: _run_id_saved(world, ask_id))
     await runner.close()
     row = await world.row(ask_id)
     assert (row.state, row.cost_usd) == ("queued", 0), "its provider run remains available"
@@ -1693,7 +1718,9 @@ async def test_delivery_keeps_no_database_lock_during_a_slow_github_post(world: 
         runner = world.runner(Model([]))
         task = asyncio.create_task(runner._deliver(claimed))
         try:
-            await asyncio.wait_for(started.wait(), 5)
+            await _hang(
+                started.wait(), "test_delivery_keeps_no_database_lock_during_a_slow_github_post"
+            )
             async with world.sm.begin() as db:
                 assert (
                     await db.scalar(
@@ -1704,10 +1731,13 @@ async def test_delivery_keeps_no_database_lock_during_a_slow_github_post(world: 
                     == ask_id
                 )
             other = world.runner(Model([]))
-            await asyncio.wait_for(other._deliver(claimed), 1)
+            await _hang(
+                other._deliver(claimed),
+                "test_delivery_keeps_no_database_lock_during_a_slow_github_post",
+            )
         finally:
             release.set()
-            await asyncio.wait_for(task, 5)
+            await _hang(task, "test_delivery_keeps_no_database_lock_during_a_slow_github_post")
             world.http = original
     assert len(world.github.reviews) == 1
 
@@ -1858,14 +1888,19 @@ async def test_an_ask_taken_for_recovery_posts_nothing_from_its_old_owner(world:
     model = Model([], hangs=True)
     runner = world.runner(model)
     await world.started(runner, model)
-    await asyncio.wait_for(model.held.wait(), 5)
+    await _hang(
+        model.held.wait(), "test_an_ask_taken_for_recovery_posts_nothing_from_its_old_owner"
+    )
     async with world.sm.begin() as db:
         # A heartbeat may hold the row while take_lost uses skip_locked.
         # Wait for that write, then keep the row for this deliberate takeover.
         assert await db.get(GithubAsk, ask_id, with_for_update=True) is not None
         lost = await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
     assert not lost and (await world.row(ask_id)).state == "queued", "another process took it"
-    await asyncio.wait_for(asyncio.gather(*runner.tasks.values()), 5)
+    await _hang(
+        asyncio.gather(*runner.tasks.values()),
+        "test_an_ask_taken_for_recovery_posts_nothing_from_its_old_owner",
+    )
     assert not world.github.reviews, "the first process stops working on it"
     next_model = Model([review_text()])
     next_runner = world.runner(next_model)
@@ -1940,13 +1975,14 @@ async def test_a_lost_owner_cannot_publish_a_late_result(world: World) -> None:
     runner = world.runner(model)
     runner.heartbeat_s = 1.0  # keep the heartbeat from racing the deliberate lease takeover
     await runner.sweep()
-    while (await world.row(ask_id)).run_id != "late":
-        await asyncio.sleep(0.01)
+    assert await eventually(lambda: _run_id_saved(world, ask_id, "late"))
     async with world.sm.begin() as db:
         lost = await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
     assert not lost and (await world.row(ask_id)).state == "queued"
     release.set()
-    await asyncio.wait_for(asyncio.gather(*runner.tasks.values()), 5)
+    await _hang(
+        asyncio.gather(*runner.tasks.values()), "test_a_lost_owner_cannot_publish_a_late_result"
+    )
     assert not world.github.reviews
 
 
@@ -2190,8 +2226,7 @@ async def test_one_review_at_a_time_on_a_pull_request(world: World) -> None:
     model = Model([], wait_for_stop=True)
     runner = world.runner(model)
     await runner.sweep()
-    while not model.orders:
-        await asyncio.sleep(0.01)
+    await _hang(model.held.wait(), "model start")
     second = await world.ask()
     await runner.sweep()
     await runner.tasks[second]
@@ -2336,9 +2371,9 @@ async def test_two_sweeps_start_one_cleanup_per_ask(world: World) -> None:
     model = WaitingModel([])
     runner = world.runner(model)
     await runner.sweep()
-    await asyncio.wait_for(entered.wait(), 1)
+    await _hang(entered.wait(), "test_two_sweeps_start_one_cleanup_per_ask")
     await runner.sweep()
-    await asyncio.sleep(0.01)
+    assert set(runner._cleanup_tasks) == {ask_id}
     assert model.cleared == [("e", None)]
     release.set()
     await runner.wait()
@@ -2368,7 +2403,7 @@ async def test_late_cleanup_cannot_clear_a_newer_resource(
     first = world.runner(SlowCleanup([]))
     second = world.runner(Model([]))
     old_cleanup = asyncio.create_task(first._cleanup(stale))
-    await asyncio.wait_for(entered.wait(), 1)
+    await _hang(entered.wait(), "test_late_cleanup_cannot_clear_a_newer_resource")
     await second._cleanup(stale)
     async with world.sm.begin() as db:
         claimed = await store.claim(
@@ -2553,11 +2588,10 @@ async def test_unconfirmed_cancel_keeps_saved_run_and_reserve_for_recovery(world
     runner = world.runner(Model([]))
     runner.worker = NeonWorker(google, poll_s=0.005)
     await runner.sweep()
-    while (await world.row(ask_id)).run_id is None:
-        await asyncio.sleep(0.005)
+    assert await eventually(lambda: _run_id_saved(world, ask_id))
     async with world.sm.begin() as db:
         await store.request_stop(db, repo_id=3, pr_number=12)
-    await asyncio.wait_for(runner.wait(), 2)
+    await _hang(runner.wait(), "test_unconfirmed_cancel_keeps_saved_run_and_reserve_for_recovery")
     row = await world.row(ask_id)
     assert row.state == "queued" and row.reserved_usd == Decimal(5)
     assert row.run_id == "run-1" and row.environment_id == "environment-1"
@@ -2579,7 +2613,9 @@ async def test_shutdown_during_create_charges_and_cleans_without_restarting(worl
 
     runner = world.runner(Creating([]))
     await runner.sweep()
-    await asyncio.wait_for(creating.wait(), 1)
+    await _hang(
+        creating.wait(), "test_shutdown_during_create_charges_and_cleans_without_restarting"
+    )
     await runner.close()
     row = await world.row(ask_id)
     assert (row.state, row.cost_usd, row.cost_estimated) == ("delivering", Decimal(5), True)
@@ -2754,8 +2790,7 @@ async def test_spend_waits_for_real_usage_when_reattachment_fails(
     first = Model([], wait_for_stop=True, cost=Decimal("0.30"))
     runner = world.runner(first)
     await world.started(runner, first)
-    while (await world.row(ask_id)).run_id is None:
-        await asyncio.sleep(0.01)
+    assert await eventually(lambda: _run_id_saved(world, ask_id))
     await runner.close()
     await world.drain(world.runner(Model([], error=RuntimeError("boom"))))
     async with world.sm() as db:

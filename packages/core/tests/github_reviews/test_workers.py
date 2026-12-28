@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Awaitable
 from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -16,7 +17,10 @@ from daimon.core.github_reviews import workers
 from daimon.core.github_reviews.client import RepoFile, pack
 from daimon.core.github_reviews.workers import PACKAGE_SITES, NeonWorker, NotStarted, Order
 from daimon.core.stores.github_asks import Step
+from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_tenant
+from daimon.testing.hang_limit import hang_limit
+from daimon.testing.stopped_clock import stopped_clock
 from mux.contracts.completions import CompletionResult, CompletionUsage
 from mux.errors import ProviderError
 from mux.testing.drivers.gemini.fake import FakeCompletions, FakeTransport
@@ -25,6 +29,12 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 type Sessions = async_sessionmaker[AsyncSession]
+
+
+async def _hang[T](action: Awaitable[T], what: str) -> T:
+    async with hang_limit(what):
+        return await action
+
 
 SETTINGS = Settings(
     database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
@@ -106,9 +116,11 @@ async def test_a_run_answers_and_reports_its_cost_for_settlement(
 
 async def attached(google: FakeTransport) -> None:
     """Until the worker reads the run's stream."""
-    async with asyncio.timeout(5):
-        while "run-1" not in google.attached:
-            await asyncio.sleep(0)
+
+    async def has_stream() -> bool:
+        return "run-1" in google.attached
+
+    assert await eventually(has_stream)
 
 
 @pytest.mark.parametrize(
@@ -128,7 +140,7 @@ async def test_neon_is_cancelled_with_its_stream_closed(
         await attached(google)
         assert not work.done(), "it runs until it is stopped"
         given.stop.set()
-    answer = await asyncio.wait_for(work, 5)
+    answer = await _hang(work, "test_neon_is_cancelled_with_its_stream_closed")
     assert answer.outcome == outcome, "the run ends early and says why"
     assert google.cancelled == ["run-1"], "Google was told once, with no stream attached"
     assert answer.cost.cost_usd == Decimal("0.159"), (
@@ -144,7 +156,10 @@ async def test_plain_read_stops_a_run_when_its_stream_has_no_usage(
     terminal_cancel(google)
     google.held_streams.add("run-1")
     worker = NeonWorker(google, poll_s=0.01, usage_gap_s=0.01)
-    answer = await asyncio.wait_for(worker.run(await order(sm, max_usd="0.10")), 1)
+    answer = await _hang(
+        worker.run(await order(sm, max_usd="0.10")),
+        "test_plain_read_stops_a_run_when_its_stream_has_no_usage",
+    )
     assert answer.outcome == "over_budget" and google.cancelled == ["run-1"]
     agent_config = google.requests[0]["agent_config"]
     assert isinstance(agent_config, dict) and agent_config["max_total_tokens"] == 33333
@@ -201,7 +216,7 @@ async def test_a_neon_run_survives_its_worker_for_reattachment(
     work = asyncio.create_task(NeonWorker(google, poll_s=0.01).run(await order(sm)))
     await attached(google)
     work.cancel()
-    await asyncio.wait({work}, timeout=5)
+    await _hang(asyncio.wait({work}), "cancelled worker")
     assert work.cancelled() and not google.cancelled, "the provider run stays available"
     assert not google.deleted_environments, "its environment stays until the resumed run ends"
 
@@ -258,7 +273,9 @@ async def test_unreadable_usage_cancels_a_run_before_its_time_limit(
     worker = NeonWorker(google, poll_s=0.01)
     worker.usage_gap_s = 0.01
     worker.unreadable_s = 0.02
-    answer = await asyncio.wait_for(worker.run(given), 1)
+    answer = await _hang(
+        worker.run(given), "test_unreadable_usage_cancels_a_run_before_its_time_limit"
+    )
     assert answer.outcome == "over_budget" and google.cancelled == ["run-1"]
 
 
@@ -277,10 +294,12 @@ async def test_outsider_text_uses_plain_model_with_no_agent_or_sandbox(
     plain.release = asyncio.Event()
     given = await order(sm, files=None)
     work = asyncio.create_task(NeonWorker(google, completions=plain, poll_s=0.01).run(given))
-    await asyncio.wait_for(plain.entered.wait(), 1)
+    await _hang(
+        plain.entered.wait(), "test_outsider_text_uses_plain_model_with_no_agent_or_sandbox"
+    )
     assert not google.environments and not google.requests and not google.uploads
     plain.release.set()
-    answer = await asyncio.wait_for(work, 1)
+    answer = await _hang(work, "test_outsider_text_uses_plain_model_with_no_agent_or_sandbox")
     assert not google.environments and not google.requests and not google.uploads
     assert len(plain.calls) == 1
     scope, model, system, prompt, max_tokens, effort = plain.calls[0]
@@ -327,7 +346,7 @@ async def test_cancelling_plain_worker_cancels_the_provider_call(
     )
     plain.release = asyncio.Event()
     work = asyncio.create_task(NeonWorker(FakeTransport(), plain).run(given))
-    await asyncio.wait_for(plain.entered.wait(), 1)
+    await _hang(plain.entered.wait(), "test_cancelling_plain_worker_cancels_the_provider_call")
     work.cancel()
     with pytest.raises(asyncio.CancelledError):
         await work
@@ -350,10 +369,13 @@ async def test_plain_call_uses_the_ask_deadline_instead_of_control_timeout(
     )
     plain.release = asyncio.Event()
     work = asyncio.create_task(NeonWorker(FakeTransport(), plain).run(given))
-    await asyncio.wait_for(plain.entered.wait(), 1)
-    await asyncio.sleep(0.03)
+    await _hang(
+        plain.entered.wait(), "test_plain_call_uses_the_ask_deadline_instead_of_control_timeout"
+    )
+    with stopped_clock() as clock:
+        await clock.advance(0.03)
     plain.release.set()
-    answer = await asyncio.wait_for(work, 1)
+    answer = await _hang(work, "test_plain_call_uses_the_ask_deadline_instead_of_control_timeout")
     assert answer.outcome == "done" and answer.text == "okay"
 
 
@@ -370,10 +392,10 @@ async def test_plain_model_call_stops_with_its_reserve_and_no_sandbox(
     if reason == "deadline":
         given = replace(given, deadline=datetime.now(UTC) + timedelta(milliseconds=40))
     work = asyncio.create_task(NeonWorker(google, plain).run(given))
-    await asyncio.wait_for(plain.entered.wait(), 1)
+    await _hang(plain.entered.wait(), "test_plain_model_call_stops_with_its_reserve_and_no_sandbox")
     if reason == "stop":
         given.stop.set()
-    answer = await asyncio.wait_for(work, 0.2)
+    answer = await _hang(work, "test_plain_model_call_stops_with_its_reserve_and_no_sandbox")
     assert answer.outcome == ("stopped" if reason == "stop" else "timed_out")
     assert answer.cost.cost_usd == given.max_usd and answer.cost.cost_estimated
     assert not google.environments and not google.requests
@@ -502,7 +524,7 @@ async def test_a_stop_gets_through_while_google_answers_no_reads(
     given = await order(sm)
     given.stop.set()
     work = NeonWorker(google, poll_s=0.01).run(given)
-    answer = await asyncio.wait_for(work, 5)
+    answer = await _hang(work, "test_a_stop_gets_through_while_google_answers_no_reads")
     assert (answer.outcome, google.cancelled) == ("stopped", ["run-1"]), "it is cancelled at once"
 
 
@@ -533,10 +555,10 @@ async def test_stalled_provider_read_does_not_block_limits(
         given = replace(given, deadline=datetime.now(UTC) + timedelta(milliseconds=40))
     work = asyncio.create_task(NeonWorker(google, poll_s=0.01).run(given))
     try:
-        await asyncio.wait_for(entered.wait(), 1)
+        await _hang(entered.wait(), "test_stalled_provider_read_does_not_block_limits")
         if reason == "stop":
             given.stop.set()
-        answer = await asyncio.wait_for(work, 0.15)
+        answer = await _hang(work, "test_stalled_provider_read_does_not_block_limits")
         assert (
             answer.outcome
             == {"stop": "stopped", "deadline": "timed_out", "budget": "over_budget"}[reason]
@@ -566,9 +588,12 @@ async def test_unconfirmed_cancel_keeps_resources_for_cleanup(
     given.stop.set()
     worker = NeonWorker(google, poll_s=0.005)
     with pytest.raises(workers.CancellationUnconfirmed):
-        await asyncio.wait_for(worker.run(given), 0.2)
+        await _hang(worker.run(given), "test_unconfirmed_cancel_keeps_resources_for_cleanup")
     assert google.deleted_environments == []
-    assert not await asyncio.wait_for(worker.clear("environment-1", "run-1"), 0.2)
+    assert not await _hang(
+        worker.clear("environment-1", "run-1"),
+        "test_unconfirmed_cancel_keeps_resources_for_cleanup",
+    )
     assert google.deleted_environments == []
     release.set()
 
@@ -626,7 +651,10 @@ async def test_provider_create_calls_have_a_short_bound(
     setattr(google, stage, stalled)
     try:
         with pytest.raises(TimeoutError):
-            await asyncio.wait_for(NeonWorker(google, poll_s=0.005).run(await order(sm)), 0.2)
+            await _hang(
+                NeonWorker(google, poll_s=0.005).run(await order(sm)),
+                "test_provider_create_calls_have_a_short_bound",
+            )
     finally:
         release.set()
     assert google.deleted_environments == (
@@ -649,7 +677,10 @@ async def test_stalled_stream_open_is_bounded_while_plain_reads_finish(
 
     google.open_stream = stalled_stream  # type: ignore[method-assign]
     try:
-        answer = await asyncio.wait_for(NeonWorker(google, poll_s=0.01).run(await order(sm)), 0.2)
+        answer = await _hang(
+            NeonWorker(google, poll_s=0.01).run(await order(sm)),
+            "test_stalled_stream_open_is_bounded_while_plain_reads_finish",
+        )
     finally:
         release.set()
     assert answer.outcome == "done" and answer.text == "Because."
@@ -719,7 +750,7 @@ async def test_shutdown_after_create_waits_for_the_run_id_to_be_saved(
     work = asyncio.create_task(
         NeonWorker(google, poll_s=0.01).run(replace(await order(sm), holds=holds))
     )
-    await asyncio.wait_for(holding.wait(), 1)
+    await _hang(holding.wait(), "test_shutdown_after_create_waits_for_the_run_id_to_be_saved")
     work.cancel()
     release.set()
     with pytest.raises(asyncio.CancelledError):
@@ -744,13 +775,14 @@ async def test_stalled_run_id_save_has_a_bounded_shutdown(
     work = asyncio.create_task(
         NeonWorker(google, poll_s=0.01).run(replace(await order(sm), holds=holds))
     )
-    await asyncio.wait_for(holding.wait(), 1)
+    await _hang(holding.wait(), "test_stalled_run_id_save_has_a_bounded_shutdown")
     work.cancel()
-    await asyncio.sleep(0.06)
+    with stopped_clock() as clock:
+        await clock.advance(0.06)
     ended_before_release = work.done()
     release.set()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(work, 1)
+        await _hang(work, "test_stalled_run_id_save_has_a_bounded_shutdown")
     assert ended_before_release, "shutdown cannot wait for an unresponsive database save"
 
 
@@ -777,15 +809,15 @@ async def test_stalled_run_id_save_uses_one_shutdown_grace(
     work = asyncio.create_task(
         NeonWorker(google, poll_s=0.01).run(replace(await order(sm), holds=holds))
     )
-    await asyncio.wait_for(holding.wait(), 1)
+    await _hang(holding.wait(), "test_stalled_run_id_save_uses_one_shutdown_grace")
     work.cancel()
-    await asyncio.wait_for(save_cancelled.wait(), 1)
+    await _hang(save_cancelled.wait(), "test_stalled_run_id_save_uses_one_shutdown_grace")
     for _ in range(3):
         await asyncio.sleep(0)
     finished_after_one_grace = work.done()
     release.set()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(work, 1)
+        await _hang(work, "test_stalled_run_id_save_uses_one_shutdown_grace")
     assert finished_after_one_grace, "a cancelled save must not get a second grace"
 
 
@@ -806,11 +838,14 @@ async def test_slow_run_id_save_without_shutdown_waits_for_the_database(
     task = asyncio.create_task(
         NeonWorker(google, poll_s=0.01).run(replace(await order(sm), holds=holds))
     )
-    await asyncio.wait_for(entered.wait(), 1)
-    await asyncio.sleep(0.03)
+    await _hang(entered.wait(), "test_slow_run_id_save_without_shutdown_waits_for_the_database")
+    with stopped_clock() as clock:
+        await clock.advance(0.03)
     assert not task.done(), "a normal save outlasts the shutdown-only grace"
     release.set()
-    assert (await asyncio.wait_for(task, 1)).outcome == "done"
+    assert (
+        await _hang(task, "test_slow_run_id_save_without_shutdown_waits_for_the_database")
+    ).outcome == "done"
     assert google.cancelled == []
 
 
@@ -847,14 +882,14 @@ async def test_run_controls_continue_while_its_id_is_being_saved(
         given = replace(given, deadline=datetime.now(UTC) + timedelta(milliseconds=40))
     task = asyncio.create_task(NeonWorker(google, poll_s=0.005).run(replace(given, holds=holds)))
     try:
-        await asyncio.wait_for(saving.wait(), 1)
+        await _hang(saving.wait(), "test_run_controls_continue_while_its_id_is_being_saved")
         if reason == "stop":
             given.stop.set()
-        await asyncio.wait_for(cancelled.wait(), 0.3)
+        await _hang(cancelled.wait(), "test_run_controls_continue_while_its_id_is_being_saved")
         assert not task.done(), "the accepted run id still has to be saved"
     finally:
         release.set()
-    answer = await asyncio.wait_for(task, 1)
+    answer = await _hang(task, "test_run_controls_continue_while_its_id_is_being_saved")
     assert (
         answer.outcome
         == {"stop": "stopped", "deadline": "timed_out", "budget": "over_budget"}[reason]
@@ -884,15 +919,15 @@ async def test_shutdown_during_cancel_still_waits_for_the_run_id_save(
     google.cancel = cancel  # type: ignore[method-assign]
     given = await order(committing_sessionmaker)
     task = asyncio.create_task(NeonWorker(google, poll_s=0.005).run(replace(given, holds=holds)))
-    await asyncio.wait_for(saving.wait(), 1)
+    await _hang(saving.wait(), "test_shutdown_during_cancel_still_waits_for_the_run_id_save")
     given.stop.set()
-    await asyncio.wait_for(cancelling.wait(), 1)
+    await _hang(cancelling.wait(), "test_shutdown_during_cancel_still_waits_for_the_run_id_save")
     task.cancel()
     await asyncio.sleep(0)
     assert not task.done(), "shutdown still waits for the accepted run id"
     save_release.set()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, 1)
+        await _hang(task, "test_shutdown_during_cancel_still_waits_for_the_run_id_save")
     assert saved == ["run-1"]
 
 
