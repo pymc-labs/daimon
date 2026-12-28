@@ -44,6 +44,7 @@ from daimon.core.setup_conversations import get_setup_agent
 from daimon.core.stores import agent_mcp_credentials, mcp_oauth_flows, scoped_config_read
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import McpOAuthGrantRow, Platform
+from daimon.core.stores.github_access import AskerNotKnown, asker_or_unknown
 from daimon.core.stores.identity import (
     get_discord_principal_for_account,
     get_slack_principal_for_account,
@@ -574,6 +575,7 @@ async def load_here_card(
             github=github,
             public_mcp_url=public_mcp_url,
             is_admin=is_admin,
+            asker=asker_or_unknown(caller_account_id, AskerNotKnown.AGENT_DETAILS),
             channel_label=channel_id,
             preloaded_agent=ma_agent,
             records=records,
