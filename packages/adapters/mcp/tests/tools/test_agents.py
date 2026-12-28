@@ -5948,7 +5948,7 @@ async def test_a_refused_update_moves_to_no_other_provider(
     async def change(*args: object) -> None:
         moved.append(args)
 
-    monkeypatch.setattr(agents_mod, "_move_to_other_provider", lambda _auth, _model: object())
+    monkeypatch.setattr(agents_mod, "_move_to_other_provider", AsyncMock(return_value=object()))
     monkeypatch.setattr(agents_mod, "_change_agent_model", change)
     tenant_id, account_id = uuid.uuid4(), uuid.uuid4()
     update_calls: list[dict[str, Any]] = []
@@ -5995,7 +5995,7 @@ async def test_a_connection_edit_with_a_provider_move_moves_the_named_agent(
     async def change(_runtime: object, _auth: object, name: str, *_rest: object) -> None:
         moved.append(name)
 
-    monkeypatch.setattr(agents_mod, "_move_to_other_provider", lambda _auth, _model: object())
+    monkeypatch.setattr(agents_mod, "_move_to_other_provider", AsyncMock(return_value=object()))
     monkeypatch.setattr(agents_mod, "_change_agent_model", change)
     tenant_id, account_id = uuid.uuid4(), uuid.uuid4()
     update_calls: list[dict[str, Any]] = []

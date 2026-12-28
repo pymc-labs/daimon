@@ -41,28 +41,21 @@ _RANK: Mapping[Access, int] = {"none": 0, "read": 1, "write": 2}
 _LEVELS: tuple[Access, ...] = ("none", "read", "write")
 
 
-def effective_access(
-    agent_abilities: Mapping[int, Access],
-    asker_permissions: Mapping[int, Access],
-    baselines: Mapping[int, Access] | None = None,
-    *,
-    caps: Mapping[int, Access] | None = None,
-) -> dict[int, Literal["read", "write"]]:
-    """Give the floor plus person access up to the ceiling, bounded by the workspace cap."""
-    result: dict[int, Literal["read", "write"]] = {}
-    for repo_id, ability in agent_abilities.items():
-        baseline = (baselines or {}).get(repo_id, "none")
-        cap = (caps or {}).get(repo_id, "write")
-        person_level = _RANK[asker_permissions.get(repo_id, "none")]
-        level = _LEVELS[
-            min(
-                _RANK[cap],
-                max(_RANK[baseline], min(_RANK[ability], person_level)),
-            )
-        ]
-        if level != "none":
-            result[repo_id] = level
-    return result
+def person_level(
+    cap: Access,
+    ceiling: Access,
+    person: Access,
+    public: bool,
+    multi_installation: bool,
+    mode: Literal["off", "shadow", "on"],
+) -> Access:
+    """The level one request gets on a connected repository."""
+    level = min(_RANK[cap], _RANK[ceiling])
+    if mode == "on":
+        level = min(level, max(_RANK[person], int(public)))
+        if multi_installation and level == _RANK["read"]:
+            level = _RANK["none"]
+    return _LEVELS[level]
 
 
 class PermissionCache:

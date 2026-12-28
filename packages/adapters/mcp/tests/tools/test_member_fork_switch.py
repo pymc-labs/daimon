@@ -51,13 +51,10 @@ TOOLSET = [
         "type": "mcp_toolset",
         "mcp_server_name": "daimon-mcp",
         "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
-        # As the deployed agent has it: a provider switch always asks first (the card).
+        # As the deployed agent has them: these always ask first (the card).
         "configs": [
-            {
-                "name": "request_agent_backend_switch",
-                "enabled": True,
-                "permission_policy": {"type": "always_ask"},
-            }
+            {"name": name, "enabled": True, "permission_policy": {"type": "always_ask"}}
+            for name in ("request_agent_backend_switch", "request_channel_pin")
         ],
     }
 ]
@@ -112,6 +109,8 @@ class FakeMA:
         self.created.append(payload)
         base = next(iter(self.agents.values()))
         identity = f"agent_copy_{len(self.created)}"
+        if isinstance(model := payload.get("model"), str):
+            payload["model"] = {"id": model, "speed": "standard"}
         self.agents[identity] = {
             **base,
             **payload,

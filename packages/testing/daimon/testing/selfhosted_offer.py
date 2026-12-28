@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import Any
 
 from daimon.core._models import SelfHostedEnvironmentRecord
@@ -15,9 +17,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 
 async def offer_hosted_models(
-    session: AsyncSession, tenant_id: uuid.UUID, models: dict[str, list[dict[str, Any]] | None]
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    models: dict[str, list[dict[str, Any]] | None],
+    *,
+    names: Mapping[str, str] = MappingProxyType({}),
 ) -> None:
-    """Offer free `models` (the first is the default), each with who runs it."""
+    """Offer free `models` (the first is the default), each with who runs it and, when it
+    is in `names`, the name its gateway lists it by."""
     environment_id = f"sh_env_{uuid.uuid4().hex[:8]}"
     session.add(
         SelfHostedEnvironmentRecord(
@@ -41,7 +48,7 @@ async def offer_hosted_models(
                 {
                     "id": model,
                     "provider": "gateway",
-                    "name": model,
+                    "name": names.get(model, model),
                     "supports": ["tools"],
                     "price": {"source": "free", "as_of": now.isoformat()},
                     "hosts": hosts,

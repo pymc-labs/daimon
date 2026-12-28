@@ -706,10 +706,14 @@ async def _describe_agent_impl(
     if auth.agent_id is None:
         raise ToolError("agent not found")
     async with runtime.session_factory() as session:
-        grants = await request_repositories(
-            session, tenant_id=auth.tenant_id, agent_id=auth.agent_id, asker=auth.account_id
-        )
-    repo_url = next((repo.repo_full_name for grant, repo in grants if grant.is_working_repo), None)
+        grants = (
+            await request_repositories(
+                session, tenant_id=auth.tenant_id, agent_id=auth.agent_id, asker=auth.account_id
+            )
+        ).rows
+    repo_url = next(
+        (repo.repo_full_name for grant, repo, _profile in grants if grant.is_working_repo), None
+    )
     skill_names = [sk.skill_id for sk in ma_agent.skills]
     role_summary = (ma_agent.system or "")[:200]
     return AgentDescription(

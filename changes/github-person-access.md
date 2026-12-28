@@ -1,0 +1,1 @@
+- **GitHub access by person.** An admin can limit an agent's connected repositories to those the asking person's GitHub account can reach. Public repositories remain readable where the agent uses one GitHub installation.
