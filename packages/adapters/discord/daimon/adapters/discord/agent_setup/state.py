@@ -15,7 +15,6 @@ from daimon.core.scope import (
     ChannelConfigRow,
     DeploymentDefault,
     TenantConfigRow,
-    pick_agent,
 )
 from daimon.core.specs import AgentSpec
 
@@ -207,9 +206,22 @@ class PanelState:
     ) -> PanelState:
         tenant_row, channel_rows = cascade_view if cascade_view is not None else (None, [])
         channel_row = next((row for row in channel_rows if row.channel_id == str(channel_id)), None)
-        responder_name, _ = pick_agent(
-            channel_row, tenant_row, deployment_default or DeploymentDefault()
+        from daimon.core.who_answers import Answers, Place, Setup, who_answers
+
+        answer = who_answers(
+            Place("room", "discord", str(channel_id)),
+            None,
+            Setup(
+                room_agent=channel_row.agent_name
+                if channel_row is not None and channel_row.mode == "agent"
+                else None,
+                workspace_agent=tenant_row.agent_name
+                if tenant_row is not None and tenant_row.mode == "agent"
+                else None,
+                deployment_agent=(deployment_default or DeploymentDefault()).agent_name,
+            ),
         )
+        responder_name = answer.agent_name if isinstance(answer, Answers) else None
         state = cls(
             roster=roster,
             selected=next((entry for entry in roster if entry.name == responder_name), None),

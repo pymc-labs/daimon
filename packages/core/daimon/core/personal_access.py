@@ -53,7 +53,7 @@ from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.personal_tools import PersonalTools, PersonalToolsUnreadable, personal_tools_in
 from daimon.core.place_decision import History as PlacementHistory
 from daimon.core.place_decision import PlaceCalculation, calculate_place_in, room_maps
-from daimon.core.scope import DeploymentDefault, ScopeContext, TenantConfigRow, pick_agent
+from daimon.core.scope import DeploymentDefault, ScopeContext, TenantConfigRow
 from daimon.core.signed_contents import ROOM_TYPES, THREAD_PARENT_TYPES, is_canonical_id
 from daimon.core.signed_evidence import (
     EvidenceBase,
@@ -1202,8 +1202,28 @@ async def calculate_personal_evidence(
             context=ScopeContext(tenant_id=identity.tenant_id),
             default=prepared.deployment_default,
         )
-        if (config.agent_name, config.agent_name_tier) != pick_agent(
-            None, raw_config, prepared.deployment_default
+        from daimon.core.who_answers import Answers, Place, Setup, who_answers
+
+        expected = who_answers(
+            Place("room", "discord"),
+            None,
+            Setup(
+                workspace_agent=raw_config.agent_name
+                if raw_config is not None and raw_config.mode == "agent"
+                else None,
+                deployment_agent=prepared.deployment_default.agent_name,
+            ),
+        )
+        expected_tier = (
+            "tenant"
+            if raw_config is not None and raw_config.mode == "agent" and raw_config.agent_name
+            else "deployment"
+            if prepared.deployment_default.agent_name
+            else None
+        )
+        if (config.agent_name, config.agent_name_tier) != (
+            expected.agent_name if isinstance(expected, Answers) else None,
+            expected_tier,
         ):
             return "invalid"
         switch_on = _switch_is_on(sources.observation)

@@ -67,7 +67,7 @@ from daimon.core.permissions import (
     with_channel_rule,
 )
 from daimon.core.platform_words import inside_meaning
-from daimon.core.scope import DeploymentDefault, pick_agent
+from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.access_policy import (
     load_access_policy,
     lock_access_policy,
@@ -457,7 +457,24 @@ async def _channel_agent(
     tenant, channels = await list_propagations_for_tenant(session, tenant_id=tenant_id)
     row = next((row for row in channels if row.channel_id == channel_id), None)
     name = row.agent_name if row is not None and row.mode == "agent" else None
-    answering = pick_agent(row, tenant, default)[0]
+    from daimon.core.stores.answering import answering as answer_for_place
+    from daimon.core.who_answers import Answers, Setup
+    from daimon.core.who_answers import Place as AnswerPlace
+
+    answer = await answer_for_place(
+        session,
+        tenant_id=tenant_id,
+        place=AnswerPlace("room", platform, channel_id),
+        person=None,
+        setup=Setup(
+            room_agent=row.agent_name if row is not None and row.mode == "agent" else None,
+            workspace_agent=tenant.agent_name
+            if tenant is not None and tenant.mode == "agent"
+            else None,
+            deployment_agent=default.agent_name,
+        ),
+    )
+    answering = answer.agent_name if isinstance(answer, Answers) else None
     if name is None:
         return _ChannelAgent(None, answering, "no_channel_agent")
     agent = (
