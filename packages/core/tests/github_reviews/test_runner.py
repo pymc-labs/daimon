@@ -2246,7 +2246,15 @@ async def test_removed_review_setup_settles_existing_work(world: World, missing:
     assert await eventually(lambda: _run_id_saved(world, ask_id))
     await running.close()
     worker = Model([])
-    recovery = world.runner(worker)
+    recovery = world.runner(Model([]))
+    recovery.worker = NeonWorker(None, None)
+    factory_calls: list[int] = []
+
+    def make_worker() -> Model:
+        factory_calls.append(1)
+        return worker
+
+    recovery.worker_factory = make_worker
     old = recovery.settings.github_reviews
     reviews = old.model_copy(
         update={
@@ -2261,12 +2269,22 @@ async def test_removed_review_setup_settles_existing_work(world: World, missing:
     assert row.state == "stopped" and row.cost_usd == Decimal("1.20")
     assert not row.cleanup_pending and row.environment_id is None
     assert len(worker.resumed) == 1
+    assert len(factory_calls) == 1 and recovery.worker is worker
     assert not world.github.reviews
 
 
 async def test_off_reviews_idle_sweep_checks_for_work_once(world: World) -> None:
     runner = world.runner(Model([]))
     runner.settings = runner.settings.model_copy(update={"github_reviews": GithubReviewsSettings()})
+    idle_worker = NeonWorker(None, None)
+    runner.worker = idle_worker
+    factory_calls: list[int] = []
+
+    def make_worker() -> Model:
+        factory_calls.append(1)
+        return Model([])
+
+    runner.worker_factory = make_worker
     engine = world.sm.kw["bind"]
     assert isinstance(engine, AsyncEngine)
     queries: list[str] = []
@@ -2288,6 +2306,7 @@ async def test_off_reviews_idle_sweep_checks_for_work_once(world: World) -> None
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", count_queries)
     assert len(queries) == 1
+    assert factory_calls == [] and runner.worker is idle_worker
 
 
 async def test_a_run_interrupted_by_shutdown_is_resumed(world: World) -> None:
