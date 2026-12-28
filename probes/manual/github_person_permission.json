@@ -2,10 +2,10 @@
   "source": {
     "permission_200": "observed",
     "unknown_login_status": "observed",
-    "outside_installation_status": "documented; probe written, not run",
-    "unchanged_status": "documented; probe written, not run",
+    "outside_installation_status": "observed",
+    "unchanged_status": "observed",
     "listing_fields": "observed",
-    "revoke_status": "documented; probe written, not run"
+    "revoke_status": "observed"
   },
   "permission_200": {
     "permission": "none",
