@@ -27,7 +27,7 @@ from daimon.adapters.web.files import (
     seal_attachment,
 )
 from daimon.adapters.web.lifecycle import WebTurnLifecycle
-from daimon.adapters.web.refusals import busy, changed_chat_agent, failed, refusal_for
+from daimon.adapters.web.refusals import busy, failed, refusal_for
 from daimon.adapters.web.stream import StreamRegistry, TurnStream
 from daimon.adapters.web.stream_events import ReplyView
 from daimon.core.anthropic_guard import guard_selfhosted_channel
@@ -43,8 +43,6 @@ from daimon.core.continuity.continuation import (
     load_asking_agent_id,
     reason_attended,
 )
-from daimon.core.defaults.ma_index import list_agents_by_tenant
-from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.direct_messages import bounded_turns
 from daimon.core.errors import UserFacingError
 from daimon.core.handoff_context import TranscriptTurn, render_previous_session
@@ -59,11 +57,9 @@ from daimon.core.output_delivery import (
     sweep_outputs,
 )
 from daimon.core.output_runtime import OutputRuntime
-from daimon.core.scope import TenantConfigRow, TenantScopeRef, answering_agent_pin
 from daimon.core.stores import artifact_pages as artifact_store
 from daimon.core.stores import file_uploads
 from daimon.core.stores import web_chat as chat_store
-from daimon.core.stores.answering import answering
 from daimon.core.stores.domain import (
     ContinuationReason,
     Role,
@@ -77,7 +73,6 @@ from daimon.core.stores.domain import (
     WebRefusalCard,
     WebThreadRow,
 )
-from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.tenants import get_turn_cap
 from daimon.core.stores.thread_sessions import (
     clear_active_turn,
@@ -90,7 +85,6 @@ from daimon.core.stores.turn_card_intents import (
     retire_turn_card_intent,
 )
 from daimon.core.stores.web_notices import WebControlNotice, WebNotice
-from daimon.core.stores.web_workspace_settings import get_settings as get_web_settings
 from daimon.core.turn import turn_deadline
 from daimon.core.turn.admission import (
     Admission,
@@ -116,12 +110,10 @@ from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.slots import holding, release_turn_slot, wait_for_slot
 from daimon.core.turn.state import ToolUseBlock
-from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_origin import PageOrigin, render_turn_origin, turn_origin
 from daimon.core.turn_queue import TurnQueue
 from daimon.core.untrusted import render_untrusted
 from daimon.core.web_identity import WebPrincipal, place_of, thread_key, with_spend_person
-from daimon.core.who_answers import Answers, Person, Place, Setup
 from daimon.core.workflows import service
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.catalog import tenant_agents, tenant_environments, tenant_skills
@@ -435,50 +427,6 @@ class WebTurns:
             except Exception:
                 log.exception("web.turn.finish_failed")
 
-    async def _chat_answer(
-        self, principal: WebPrincipal, tenant_id: uuid.UUID
-    ) -> tuple[str, str] | None:
-        """Resolve a personal chat without its saved agent binding."""
-        agents = await list_agents_by_tenant(
-            self.deps.anthropic, tenant_id=tenant_id, records=self.sessionmaker
-        )
-        by_name = {
-            agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name: agent for agent in agents
-        }
-        by_id = {agent.id: name for name, agent in by_name.items()}
-        async with self.sessionmaker() as session:
-            web_settings = await get_web_settings(session, tenant_id=tenant_id)
-            if web_settings.default_agent is not None and web_settings.default_agent not in by_id:
-                return None
-            tenant = await get_scope(session, scope=TenantScopeRef(tenant_id=tenant_id))
-            tenant = tenant if isinstance(tenant, TenantConfigRow) else None
-            answer = await answering(
-                session,
-                tenant_id=tenant_id,
-                place=Place("web", "web"),
-                person=Person(
-                    internal=None
-                    if principal.org is RequesterOrg.UNKNOWN
-                    else principal.org is not RequesterOrg.OUTSIDER,
-                    role_ids=frozenset(principal.role_ids),
-                ),
-                setup=Setup(
-                    web_agent=(
-                        by_id.get(web_settings.default_agent)
-                        if web_settings.default_agent is not None
-                        else None
-                    ),
-                    workspace_agent=(
-                        answering_agent_pin(tenant.mode, tenant.agent_name) if tenant else None
-                    ),
-                    deployment_agent=self.deps.deployment_default.agent_name,
-                ),
-            )
-        if not isinstance(answer, Answers):
-            return None
-        chosen = by_name.get(answer.agent_name)
-        return (chosen.id, answer.agent_name) if chosen is not None else None
-
     async def _admitted(
         self,
         person: WebPersonRow,
@@ -529,17 +477,6 @@ class WebTurns:
                 card=refusal_for(err, agent=thread.agent_name, admin=principal.role is Role.ADMIN),
             )
             return
-        if thread.artifact_id is None:
-            current = await self._chat_answer(principal, tenant_id)
-            if current is None or current[0] != thread.agent_id:
-                if queued is not None:
-                    raise ResponderChanged(
-                        target_name=thread.agent_name,
-                        current_name=current[1] if current else "another agent",
-                        reason=queued.reason,
-                    )
-                await lifecycle.finish("done", card=changed_chat_agent())
-                return
         if queued is not None:
             await self._check_responder(queued, admission)
         async with self.sessionmaker.begin() as session:
