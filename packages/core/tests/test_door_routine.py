@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 from daimon.core import door_private
-from daimon.core._models import LeadIntakeExecution, PlatformPrincipal
+from daimon.core._models import LeadIntakeExecution, PlatformPrincipal, Routine
 from daimon.core.audience_facts import AudienceChannel, AudienceMember
 from daimon.core.caller import SessionTurn
 from daimon.core.caller_proof import (
@@ -35,7 +35,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.private_job import tools_digest
 from daimon.core.private_job_words import SHARED_JOB_HINT
-from daimon.core.routine_approval import revision_now
+from daimon.core.routine_approval import proven_private_run, revision_now
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon.core.stores.external_ids import unlink
@@ -59,6 +59,7 @@ from daimon_door import (
     document_text,
     read_document,
 )
+from sqlalchemy import update
 from sqlalchemy.exc import MultipleResultsFound
 from structlog.testing import capture_logs
 
@@ -720,6 +721,7 @@ async def _ask(setup, monkeypatch, tool, credential):
         ("google_workspace_read", "stale proof", Read),
         ("google_workspace_read", "watch", None),
         ("google_workspace_read", "other person", None),
+        ("google_workspace_read", "missing origin", None),
         ("google_workspace_read", "live", Read),
     ],
 )
@@ -732,7 +734,7 @@ async def test_private_run_read_signing(read_setup, monkeypatch, tool, case, exp
     digest = tools_digest(_with_own_google(setup.request["settings"]))
     credential = replace(setup.issued.credential, connection=True)
     if case != "live":
-        _, credential = await start_fire(
+        routine, credential = await start_fire(
             setup,
             digest="stale"
             if case == "stale proof"
@@ -744,10 +746,43 @@ async def test_private_run_read_signing(read_setup, monkeypatch, tool, case, exp
     if case == "watch":
         credential = replace(credential, routine_execution=None)
     elif case == "other person":
+        async with setup.sessions.begin() as db:
+            # A DM routine's destination must match its owner.
+            tenant = await get_tenant(db, routine.tenant_id)
+            assert tenant is not None
+            other_account = await make_account(db, tenant=tenant)
+            await make_platform_principal(
+                db, platform="discord", external_id=OTHER, tenant=tenant, account=other_account
+            )
+            await db.execute(
+                update(Routine)
+                .where(Routine.id == routine.id)
+                .values(created_by_user_id=OTHER, destination_id=OTHER)
+            )
+            changed = await get_routine(db, routine.id, tenant_id=routine.tenant_id)
+            assert changed is not None
+            claim = credential.routine_execution
+            assert claim is not None
+            await db.execute(
+                update(LeadIntakeExecution)
+                .where(LeadIntakeExecution.id == claim[1])
+                .values(routine_revision=await revision_now(db, changed))
+            )
+            assert await proven_private_run(
+                db, _with_own_google(setup.request["settings"]), credential
+            )
+    elif case == "missing origin":
         credential = replace(credential, account_id=uuid4())
     if expected is None:
-        with pytest.raises(ReadRefused):
+        with pytest.raises(ReadRefused) as refused:
             await _ask(setup, monkeypatch, tool, credential)
+        if case == "other person":
+            assert (refused.value.reason, refused.value.message) == (
+                "access",
+                REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
+            )
+        elif case == "missing origin":
+            assert refused.value.reason == "changed"
         return
     setup.queue()
     decision = await _ask(setup, monkeypatch, tool, credential)
