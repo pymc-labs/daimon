@@ -50,7 +50,14 @@ def test_assemble_env_bytes_multi_rows_produces_key_value_lines() -> None:
 
 
 def test_github_key_modes_keep_existing_bytes_until_person_mode() -> None:
-    rows = [_row("GH_ENTERPRISE_TOKEN", "ordinary"), _row("OPENAI_API_KEY", "other")]
+    rows = [
+        _row("GH_TOKEN", "old-one"),
+        _row("GITHUB_TOKEN", "old-two"),
+        _row("GH_ENTERPRISE_TOKEN", "ordinary"),
+        _row("OPENAI_API_KEY", "other"),
+    ]
+    assert withheld_keys(rows, "keep") == {"GH_TOKEN", "GITHUB_TOKEN"}
+    assert withheld_keys(rows, "app") == {"GH_TOKEN", "GITHUB_TOKEN"}
     assert (
         assemble_env_bytes(rows, github="keep")
         == b"GH_ENTERPRISE_TOKEN=ordinary\nOPENAI_API_KEY=other\n"

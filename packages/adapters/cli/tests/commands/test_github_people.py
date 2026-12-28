@@ -149,6 +149,9 @@ async def test_report_lists_unseen_person_and_withheld_key_without_secret(
     assert result["withheld_keys"] == ["GH_ENTERPRISE_TOKEN"]
     assert result["routines"] == [{"id": str(routine.id), "name": None, "owner": str(person.id)}]
     assert result["agent_keys"] == [{"id": str(token.jti), "maker": str(person.id)}]
+    assert result["workflow_run_as_scope"] == (
+        "Workflow run-as accounts cover the workspace because runs do not record which agent answered."
+    )
     assert "ghs_" not in str(result)
     async with committing_sessionmaker.begin() as session:
         await set_feature_value(

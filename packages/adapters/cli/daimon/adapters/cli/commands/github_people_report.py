@@ -242,6 +242,10 @@ async def report_agent(
         ],
         "agent_keys": [{"id": str(row.jti), "maker": str(row.account_id)} for row in keys],
         "workspace_workflow_run_as_accounts": sorted(str(account) for account in workflows),
+        "workflow_run_as_scope": (
+            "Workflow run-as accounts cover the workspace because runs do not record "
+            "which agent answered."
+        ),
         "shared_threads_last_30_days": shared_threads,
         "withheld_keys": sorted(withheld_keys(saved, "person")),
         "private_repository_skills": sorted(private_skills),

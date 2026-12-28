@@ -896,6 +896,7 @@ def people_report(
                         "routines",
                         "agent_keys",
                         "workspace_workflow_run_as_accounts",
+                        "workflow_run_as_scope",
                         "shared_threads_last_30_days",
                         "withheld_keys",
                         "private_repository_skills",

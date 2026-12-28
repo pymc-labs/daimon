@@ -435,22 +435,12 @@ async def project_session_resources(
     if caller_vault and account_id is None:
         raise ScopeViolation("source-preparation", "caller vault has no authorized account")
     async with session_factory() as session:
-        keys = await agent_files.list_agent_file_revisions(
+        key_rows = await agent_files.list_agent_files(
             session, tenant_id=tenant_id, agent_id=agent_uuid
         )
+        keys = [(row.key, row.updated_at) for row in key_rows]
         github = await key_mode(session, tenant_id, agent_uuid) if app_mode else "keep"
-        withheld: set[str] = (
-            withheld_keys(
-                await agent_files.list_agent_files(
-                    session, tenant_id=tenant_id, agent_id=agent_uuid
-                ),
-                github,
-            )
-            if github == "person"
-            else {"GH_TOKEN", "GITHUB_TOKEN"}
-            if github == "app"
-            else set()
-        )
+        withheld = withheld_keys(key_rows, github)
         credentials = (
             await credential_store.list_credential_revisions(
                 session, tenant_id=tenant_id, agent_id=agent_uuid

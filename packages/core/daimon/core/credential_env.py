@@ -29,6 +29,11 @@ from anthropic.types.beta.beta_managed_agents_file_resource_params import (
 from daimon.core.env_file import env_row_skip_reason, serialize_env_file
 from daimon.core.features.staged import github_person_mode
 from daimon.core.github_app_auth import BotIdentity
+from daimon.core.github_key_policy import (
+    GITHUB_TOKEN_VALUE,
+    PERSON_GITHUB_KEY_NAMES,
+    legacy_reserved_github_name,
+)
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import upload_credential_file
 from daimon.core.stores.agent_files import list_agent_files
@@ -47,18 +52,6 @@ GITHUB_REPO_SCRIPT_MOUNT_PATH = "github-repo.sh"
 _REPOSITORY_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 _TOKEN_VARIABLE = re.compile(r"GH_TOKEN_I[0-9]+_[0-9]+\Z")
 GitHubKeyMode = Literal["keep", "app", "person"]
-_GITHUB_KEY_NAMES = frozenset(
-    {
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "GH_ENTERPRISE_TOKEN",
-        "GITHUB_ENTERPRISE_TOKEN",
-        "GITHUB_PAT",
-        "GH_PAT",
-    }
-)
-# https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/about-authentication-to-github#githubs-token-formats
-_GITHUB_TOKEN_VALUE = re.compile(r"(?:ghp_|gho_|ghu_|ghs_|ghr_|github_pat_)[A-Za-z0-9_.-]{20,}")
 
 
 async def key_mode(
@@ -70,14 +63,12 @@ async def key_mode(
 
 def withheld_keys(rows: list[AgentFileRow], github: GitHubKeyMode) -> set[str]:
     """Names withheld from one keys file; never expose or log their values."""
-    if github == "keep":
-        return set()
-    if github == "app":
-        return {row.key for row in rows if row.key in ("GH_TOKEN", "GITHUB_TOKEN")}
+    if github != "person":
+        return {row.key for row in rows if legacy_reserved_github_name(row.key)}
     return {
         row.key
         for row in rows
-        if row.key in _GITHUB_KEY_NAMES or _GITHUB_TOKEN_VALUE.search(row.content)
+        if row.key in PERSON_GITHUB_KEY_NAMES or GITHUB_TOKEN_VALUE.search(row.content)
     }
 
 

@@ -128,6 +128,7 @@ from daimon.core.turn.admission import (
 from daimon.core.turn.agent_notices import (
     GITHUB_KEY_RESTART_NOTICE,
     LOST_WORKSPACE_NOTICE,
+    github_key_notice_for,
     mcp_failure_notices,
     render_agent_notices,
     without_skill_notice,
@@ -276,7 +277,7 @@ from mux.profiles import MANAGED_AGENTS, get_profile
 from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from mux.state.lease import Lease, lease_instant
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _JOB_ALLOWLIST = frozenset({ServerTool("daimon-mcp", "get_long_job")})
 
@@ -1617,6 +1618,25 @@ CROSSED_SPACE_NOTICE = (
 _LOSS_NOTICES = frozenset({OMITTED_SUMMARY_NOTICE, CROSSED_SPACE_NOTICE})
 
 
+async def _with_person_key_notice(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    user_message: str,
+    reseed_user_message: Callable[[], Awaitable[str]],
+) -> tuple[str, Callable[[], Awaitable[str]]]:
+    """Tell this turn which saved GitHub keys its own keys file withheld."""
+    notice = await github_key_notice_for(sessions, tenant_id, agent_id)
+    if notice is None:
+        return user_message, reseed_user_message
+    block = render_agent_notices((notice,))
+
+    async def reseed() -> str:
+        return f"{block}\n\n{await reseed_user_message()}"
+
+    return f"{block}\n\n{user_message}", reseed
+
+
 async def _with_agent_notices(
     deps: TurnDeps,
     prepared: PreparedTurn,
@@ -1806,6 +1826,13 @@ async def run_prepared_turn(
     send_succeeded: list[bool] = []
     taken_notices: list[str] = []
     omitted_summary: list[str] = []
+    user_message, reseed_user_message = await _with_person_key_notice(
+        deps.sessionmaker,
+        tenant_id,
+        derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=prepared.admission.agent.id),
+        user_message,
+        reseed_user_message,
+    )
     if origin in _CHAT_RENDERED_ORIGINS:
         user_message, seeded = await _with_handoff_summary(
             deps,

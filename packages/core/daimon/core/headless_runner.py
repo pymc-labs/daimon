@@ -98,6 +98,7 @@ from daimon.core.sessions import create_session
 from daimon.core.stores import access_policy as policy_store
 from daimon.core.thread_models import with_model_override
 from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.turn.agent_notices import github_key_notice_for, render_agent_notices
 from daimon.core.turn.approvals import daimon_rule_tools_for
 from daimon.core.turn.ceiling import (
     TURN_CEILING_S,
@@ -1088,12 +1089,21 @@ async def run_turn_impl(
                 )
             ),
         ):
+            key_notice = (
+                await github_key_notice_for(session_factory, tenant_id, agent_uuid)
+                if session_factory is not None and agent_uuid is not None
+                else None
+            )
+            key_notice_prefix = (
+                f"{render_agent_notices((key_notice,))}\n\n" if key_notice is not None else ""
+            )
             state: TurnState = await drive_turn(
                 anthropic=anthropic,
                 scope=turn_scope,
                 session_id=session.id,
                 user_message=(
-                    (
+                    key_notice_prefix
+                    + (
                         ""
                         if step is not None
                         else context_prompt(

@@ -12,13 +12,16 @@ import pytest
 from daimon.core._models import ThreadSession
 from daimon.core.errors import TurnError
 from daimon.core.stores.agent_notices import record_agent_notices
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.turn import run as run_module
 from daimon.core.turn.agent_notices import GITHUB_KEY_RESTART_NOTICE, LOST_WORKSPACE_NOTICE
 from daimon.core.turn.driver import SEND_ATTEMPTED
 from daimon.core.turn.prepare import CONTINUED, ContinuityOutcome
 from daimon.core.turn.state import McpServerFailure, TurnState
+from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_tenant, make_thread_session
-from sqlalchemy import update
+from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _DROPPED = McpServerFailure(
@@ -27,6 +30,61 @@ _DROPPED = McpServerFailure(
     message="timeout",
     retry_status="exhausted",
 )
+
+
+async def test_personal_github_key_notice_names_only_withheld_keys(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    agent_id = uuid.uuid4()
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        await new_agent_file(
+            db, tenant, agent_id=agent_id, key="CUSTOM_KEY", content="ghs_" + "a" * 20
+        )
+        await new_agent_file(db, tenant, agent_id=agent_id, key="API_KEY", content="ordinary")
+
+    async def reseed() -> str:
+        return "again"
+
+    off, off_reseed = await run_module._with_person_key_notice(  # pyright: ignore[reportPrivateUsage]
+        db_session_factory, tenant.id, agent_id, "hello", reseed
+    )
+    assert off == "hello" and off_reseed is reseed
+
+    async with db_session_factory.begin() as db:
+        await set_feature_value(
+            db,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+
+    message, recovery = await run_module._with_person_key_notice(  # pyright: ignore[reportPrivateUsage]
+        db_session_factory,
+        tenant.id,
+        agent_id,
+        "hello",
+        reseed,
+    )
+    assert "CUSTOM_KEY" in message and "hello" in message
+    assert "ghs_" not in message
+    assert "CUSTOM_KEY" in await recovery()
+    async with db_session_factory.begin() as db:
+        await db.execute(
+            text("DELETE FROM agent_files WHERE tenant_id=:tenant AND agent_id=:agent"),
+            {"tenant": tenant.id, "agent": agent_id},
+        )
+    empty, same_reseed = await run_module._with_person_key_notice(  # pyright: ignore[reportPrivateUsage]
+        db_session_factory,
+        tenant.id,
+        agent_id,
+        "hello",
+        reseed,
+    )
+    assert empty == "hello" and same_reseed is reseed
 
 
 async def test_the_next_turn_takes_queued_notices_in_front_of_its_message(
@@ -238,7 +296,13 @@ def _outcome(
     )
 
 
-async def _run(monkeypatch: pytest.MonkeyPatch, outcome: Any, *, sent: bool) -> list[list[str]]:
+async def _run(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    outcome: Any,
+    *,
+    sent: bool,
+) -> list[list[str]]:
     """Run one chat turn whose message carried the queued notice "earlier"."""
     queued: list[list[str]] = []
 
@@ -289,14 +353,17 @@ async def _run(monkeypatch: pytest.MonkeyPatch, outcome: Any, *, sent: bool) -> 
         continuity=CONTINUED,
     )
     deps = SimpleNamespace(
+        sessionmaker=db_session_factory,
         running_turns=SimpleNamespace(track=contextlib.nullcontext),
         backend_selection_enabled=False,
     )
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
     with contextlib.suppress(RuntimeError):
         await run_module.run_prepared_turn(
             deps,  # pyright: ignore[reportArgumentType]
             prepared,  # pyright: ignore[reportArgumentType]
-            tenant_id=uuid.uuid4(),
+            tenant_id=tenant.id,
             platform="discord",
             thread_id="T",
             external_user_id="42",
@@ -311,10 +378,14 @@ async def _run(monkeypatch: pytest.MonkeyPatch, outcome: Any, *, sent: bool) -> 
 
 async def test_an_answered_turn_without_a_server_queues_it_for_the_agent(
     monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """The dropped server is the agent's to mention next turn; sent notices are not kept."""
     queued = await _run(
-        monkeypatch, _outcome(TurnState(content=[], mcp_failures=(_DROPPED,))), sent=True
+        monkeypatch,
+        db_session_factory,
+        _outcome(TurnState(content=[], mcp_failures=(_DROPPED,))),
+        sent=True,
     )
     assert len(queued) == 1 and len(queued[0]) == 1, "one notice, for the dropped server"
     assert "`notion`" in queued[0][0], "the notice names the server"
@@ -322,27 +393,34 @@ async def test_an_answered_turn_without_a_server_queues_it_for_the_agent(
 
 async def test_notices_go_back_when_the_turn_never_sent_its_message(
     monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """The agent never saw them, so the next turn still has them."""
-    queued = await _run(monkeypatch, RuntimeError("provider failed"), sent=False)
+    queued = await _run(
+        monkeypatch, db_session_factory, RuntimeError("provider failed"), sent=False
+    )
     assert queued == [["earlier"]], "taken notices are queued again"
 
 
 async def test_a_failed_turn_after_a_lost_workspace_queues_the_loss_not_the_servers(
     monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """The person saw the error card; the agent hears of the loss next turn."""
     failed = TurnState(error=TurnError(kind="upstream", message="boom"), mcp_failures=(_DROPPED,))
     lost = ContinuityOutcome(state="replaced_after_loss", transfer_kind="history")
-    queued = await _run(monkeypatch, _outcome(failed, lost), sent=True)
+    queued = await _run(monkeypatch, db_session_factory, _outcome(failed, lost), sent=True)
     assert queued == [[LOST_WORKSPACE_NOTICE]], "only the loss; the card covered the failure"
 
 
 async def test_a_failed_turn_whose_replacement_heard_of_the_loss_queues_nothing(
     monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """The replacement was sent its loss framing; telling it again would repeat it."""
     failed = TurnState(error=TurnError(kind="upstream", message="boom"))
     lost = ContinuityOutcome(state="replaced_after_loss", transfer_kind="history")
-    queued = await _run(monkeypatch, _outcome(failed, lost, loss_told=True), sent=True)
+    queued = await _run(
+        monkeypatch, db_session_factory, _outcome(failed, lost, loss_told=True), sent=True
+    )
     assert queued == [[]], "no loss notice the agent already had"
