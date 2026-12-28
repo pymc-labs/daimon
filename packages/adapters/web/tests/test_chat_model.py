@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
+import pytest
 from anthropic.types.beta import BetaManagedAgentsModelConfig
 from daimon.adapters.web.chat_model import model_on, thread_model
 from daimon.adapters.web.refusals import backend_refusal
@@ -26,6 +27,8 @@ from .agent_support import agent_people as _people
 from .agent_support import make_admin as _admin
 from .agent_support import provider_choice
 from .agent_support import sign_in_token as _token
+
+pytestmark = pytest.mark.usefixtures("provider_keys")
 
 
 def _denied(cause: str | None) -> AdmissionDenied:
@@ -61,7 +64,7 @@ def test_the_header_model_follows_the_provider_the_chat_is_on() -> None:
 
 def test_a_refusal_card_offers_the_way_back_only_to_an_admin() -> None:
     """An admin gets the Switch back action; anyone else is told who can help."""
-    causes = ("channel_pin", "provider_not_allowed", "provider_not_configured", "network_limits")
+    causes = ("channel_pin", "provider_not_configured", "network_limits")
     for cause in (*causes, None):
         admin = backend_refusal(_denied(cause), agent="Scout", admin=True)
         member = backend_refusal(_denied(cause), agent="Scout", admin=False)
@@ -78,12 +81,14 @@ def test_a_record_on_claude_card_offers_no_way_back_to_claude() -> None:
 
 
 async def test_the_way_back_answers_with_a_line_or_the_words_that_refuse(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An admin's button on a chat answers with a line; a member's is refused in words."""
     agents, owner, member = await _people(db_session)
     await _admin(db_session_factory, owner)
-    settings = await provider_choice(db_session_factory, owner, ("anthropic", "openai"))
+    settings = provider_choice(monkeypatch, "openai")
     async with db_session_factory.begin() as db:
         threads = [
             await chat_store.create_thread(
@@ -112,13 +117,15 @@ async def test_the_way_back_answers_with_a_line_or_the_words_that_refuse(
 
 
 async def test_a_chat_keeps_its_own_model_and_a_member_cannot_move_it_off_the_provider(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A Claude pick on a Claude agent is kept at once and shows in the header; a pick on
     another provider is refused in words to someone who neither owns the agent nor is an admin."""
     agents, owner, member = await _people(db_session)
     await _admin(db_session_factory, owner)
-    settings = await provider_choice(db_session_factory, owner, ("anthropic", "openai"))
+    settings = provider_choice(monkeypatch, "openai")
     async with db_session_factory.begin() as db:
         threads = [
             await chat_store.create_thread(

@@ -592,14 +592,14 @@ async def test_minted_token_is_registered_expiring_redacted_and_tenant_bound(
 
 
 def test_skill_count_cap_and_identical_reference_deduplication() -> None:
-    from daimon.core.constants import AGENT_SKILL_CAP
+    from daimon.core.constants import LOADABLE_SKILL_CAP
 
-    refs = tuple(SkillRef(id=f"s-{i}") for i in range(AGENT_SKILL_CAP + 1))
+    refs = tuple(SkillRef(id=f"s-{i}") for i in range(LOADABLE_SKILL_CAP + 1))
     bundles: dict[tuple[str, str | None], SkillBundle] = {
         (ref.id, None): bundle(ref.id) for ref in refs
     }
     accepted = build(refs=refs[:-1], bundles=bundles)
-    assert len(accepted.skills) == AGENT_SKILL_CAP
+    assert len(accepted.skills) == LOADABLE_SKILL_CAP
     assert (
         build(refs=(refs[0], refs[0]), bundles=bundles).skills
         == build(refs=(refs[0],), bundles=bundles).skills
@@ -650,9 +650,9 @@ def test_daimon_url_requires_tls_and_cannot_be_aliased() -> None:
 
 
 def test_platform_and_channel_skills_trim_to_remaining_room() -> None:
-    from daimon.core.constants import AGENT_SKILL_CAP
+    from daimon.core.constants import LOADABLE_SKILL_CAP
 
-    refs = tuple(SkillRef(id=f"own-{i}") for i in range(AGENT_SKILL_CAP - 1))
+    refs = tuple(SkillRef(id=f"own-{i}") for i in range(LOADABLE_SKILL_CAP - 1))
     extra = (SkillRef(id="platform-first"), SkillRef(id="platform-last"))
     bundles: dict[tuple[str, str | None], SkillBundle] = {
         (ref.id, None): bundle(ref.id) for ref in (*refs, *extra)
@@ -661,7 +661,7 @@ def test_platform_and_channel_skills_trim_to_remaining_room() -> None:
     tools = build(
         refs=refs, platform_refs=extra, rows=(row("channel", "channel"),), bundles=bundles
     )
-    assert len(tools.skills) == AGENT_SKILL_CAP
+    assert len(tools.skills) == LOADABLE_SKILL_CAP
     assert {skip.name for skip in tools.skipped} == {"platform-last", "channel"}
     assert all(skip.reason == "skill_cap" for skip in tools.skipped)
 

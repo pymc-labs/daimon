@@ -390,15 +390,15 @@ def _other_providers_text(providers: Iterable[str]) -> str | None:
 async def account_other_providers(
     sm: async_sessionmaker[AsyncSession], *, account_id: uuid.UUID
 ) -> tuple[str, ...]:
-    """The providers besides Anthropic the account's tenant admin turned on."""
-    from daimon.core.stores.access_policy import load_access_policy
+    """The providers besides Anthropic the account's tenant can use."""
+    from daimon.core.stores.access_policy import configured_providers
 
     async with sm() as session:
         account = await accounts_store.get_account(session, account_id)
         if account is None:
             return ()
-        policy = await load_access_policy(session, tenant_id=account.tenant_id)
-    return tuple(p for p in _OTHER_PROVIDERS if p in policy.enabled_backends)
+        providers = await configured_providers(session, tenant_id=account.tenant_id)
+    return tuple(p for p in _OTHER_PROVIDERS if p in providers)
 
 
 def privacy_lines(

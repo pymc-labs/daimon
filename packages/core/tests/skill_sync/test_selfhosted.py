@@ -71,7 +71,7 @@ async def sync(
         )
 
 
-async def world(factory: Factory):
+async def world(factory: Factory, provider: str = "selfhosted"):
     async with factory() as db, db.begin():
         tenant = await make_tenant(db)
         account = await make_account(db, tenant=tenant)
@@ -79,17 +79,18 @@ async def world(factory: Factory):
     records = SelfHostedAgents(factory)
     agent = await records.create(
         scope,
-        AgentSpec(name="helper", model=ModelRef(provider="selfhosted", id="gpt-6-luna")),
+        AgentSpec(name="helper", model=ModelRef(provider=provider, id="gpt-6-luna")),
         key="create",
     )
     return tenant.id, account.id, scope, records, agent
 
 
+@pytest.mark.parametrize("provider", ["selfhosted", "openai"])
 async def test_repo_skills_are_stored_pinned_versioned_and_unpinned(
-    db_session_factory: Factory, tmp_path: Path
+    db_session_factory: Factory, tmp_path: Path, provider: str
 ) -> None:
     """With no Anthropic key, by name or by id, a sync pins the repo's skills and follows it."""
-    tenant, account, scope, records, agent = await world(db_session_factory)
+    tenant, account, scope, records, agent = await world(db_session_factory, provider)
 
     first = await sync(
         db_session_factory, repo_tarball(a="one", b="two"), tenant=tenant, account=account

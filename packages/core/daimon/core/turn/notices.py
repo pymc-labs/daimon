@@ -334,10 +334,6 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
         "This channel is pinned to {provider}, which can't run here.",
         'Ask {who} to say "clear this channel\'s pin", so {agent_mid} answers on its own provider.',
     ),
-    "provider_not_allowed": _Copy(
-        "{Provider} isn't turned on for this {scope}.",
-        'Ask {who} to turn it on, or to say "switch {agent_mid} to {default}".',
-    ),
     "provider_not_configured": _Copy(
         "{Provider} isn't set up on this Daimon install yet.",
         "Ask whoever runs Daimon to add the {provider} key.",
@@ -380,6 +376,10 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
         "{agent} is one of Daimon's own agents, which Claude can't run.",
         "Ask {who} to switch {agent_mid} to another provider, or to clear any Claude pin here.",
     ),
+    "host_rule": _Copy(
+        "{agent} only runs on the hosts chosen for it, and none of them runs this model now.",
+        "Pick another model, or ask {who} to change who may run it.",
+    ),
     # The provider no longer holds this thread's conversation or files (idle too long).
     "session_lost": _Copy(
         "This conversation can't be continued.",
@@ -407,8 +407,8 @@ _SELFHOSTED_REFUSALS: dict[str, _Copy] = {
         "It resets at midnight UTC; use another provider until then.",
     ),
     "provider_not_configured": _Copy(
-        "Self-hosted models aren't set up for this {scope}.",
-        "Ask whoever runs Daimon to run `daimon selfhosted init`.",
+        "Self-hosted models aren't set up on this Daimon install yet.",
+        "Ask whoever runs Daimon to connect its self-hosted harness.",
     ),
 }
 _PROVIDER_NAMES = {
@@ -425,8 +425,6 @@ def _model_label(model: str | None) -> str:
 
     if not model:
         return "model"
-    if "/" in model:
-        return model  # a self-hosted id, `<provider>/<model>`, as the pickers show it
     provider = (
         INLINE_REUSE.provider
         if model.startswith(INLINE_REUSE.provider)
@@ -441,16 +439,13 @@ def provider_name(provider: str | None) -> str:
 
 
 def uses_phrase(provider: str | None, model: str | None) -> str:
-    """What an agent runs on, as a person says it: "Gemini 4 Argon", else the provider.
-
-    A self-hosted model keeps its id, which has no everyday name.
-    """
+    """What an agent runs on, as a person says it: "Gemini 4 Argon", else the provider."""
     from daimon.core.agent_model_names import model_name
     from mux.contracts.ids import ModelRef, Provider
 
     if not model:
         return provider_name(provider)
-    if provider is None or provider == LOOP.provider:
+    if provider is None:
         return f"{provider_name(provider)} ({model})"
     return model_name(ModelRef(provider=cast("Provider", provider), id=model))
 

@@ -13,7 +13,7 @@ from daimon.adapters.mcp.tools.agents import (
 from daimon.adapters.mcp.tools.task_continuity import _hand_off_task_impl
 from daimon.core.channel_backend import backend_selection_enabled
 from daimon.core.config import Settings, TurnSettings
-from daimon.core.provider_keys import DEFAULT_KEY_ENV, default_enabled_backends
+from daimon.core.provider_keys import DEFAULT_KEY_ENV, team_providers
 
 from .test_j2_gemini_root_e2e import fresh_chat as fresh_chat
 
@@ -55,23 +55,26 @@ def test_j9_a_new_tenant_follows_the_keys_and_keyed_providers_have_code_default_
     """No rows: Anthropic alone until a provider is keyed, then it is on; each has code-default rows."""
     from daimon.core.turn.runtime_defaults import default_rows
 
-    tenant = str(uuid.uuid4())
+    team = uuid.uuid4()
+    tenant = str(team)
     monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "offline")
     for provider in ("openai", "gemini"):
         monkeypatch.delenv(DEFAULT_KEY_ENV[provider], raising=False)
-    assert default_enabled_backends() == ("anthropic",)
+    assert team_providers(team, selfhosted=False) == ("anthropic",)
     assert default_rows(tenant) == []
     for provider in ("openai", "gemini"):
         monkeypatch.setenv(DEFAULT_KEY_ENV[provider], "offline")
-    assert default_enabled_backends() == ("anthropic", "openai", "gemini"), "a key enables it"
+    assert team_providers(team, selfhosted=False) == ("anthropic", "openai", "gemini"), (
+        "a key enables it"
+    )
     rows = default_rows(tenant)
     assert {row["profile"] for row in rows} == {"gemini.inline_reuse"}
     assert all(row["tenant_id"] == tenant for row in rows)
 
 
 @pytest.mark.parametrize("backend", ["openai", "gemini"])
-async def test_j9_a_never_seen_tenant_switches_once_it_opted_in(fresh_chat, backend):
-    """J1/J2's first step on a tenant created just now and opted in: the copy's switch applies."""
+async def test_j9_a_never_seen_tenant_switches(fresh_chat, backend):
+    """J1/J2's first step on a tenant created just now: the copy's switch applies."""
     copy = await _fork_agent_impl(
         fresh_chat.runtime,
         fresh_chat.auth,

@@ -12,7 +12,7 @@ from daimon.adapters.cli.flags import JSON_OPTION
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.core.config import load_settings
 from daimon.core.defaults.apply import apply_defaults, rename_selfhosted_defaults
-from daimon.core.defaults.owned import owned_defaults_possible
+from daimon.core.defaults.owned import NoKeyedProvider, keyless_model
 from daimon.core.defaults.provisioning import verify_tenant_defaults
 from daimon.core.defaults.report import ApplyReport, ResourceOutcome, classify_verification
 from daimon.core.ma_identity import derive_tenant_uuid
@@ -93,12 +93,14 @@ async def defaults_apply(
 ) -> None:
     client = None if rt.settings.anthropic.api_key is None else rt.anthropic
     local = {derive_tenant_uuid(platform="cli", workspace_id="local")}
-    if client is None and not await owned_defaults_possible(rt.sessionmaker, next(iter(local))):
-        console.print(
-            "defaults apply: no Anthropic, OpenAI or Gemini key or self-hosted setup is "
-            "configured, so there is nothing to run the default agents on. Set a provider key "
-            "or run `daimon selfhosted init`, then run it again."
-        )
+    nothing_runs = None
+    if client is None:
+        try:
+            await keyless_model(rt.sessionmaker, next(iter(local)))
+        except NoKeyedProvider as error:
+            nothing_runs = str(error)
+    if nothing_runs is not None:
+        console.print(f"defaults apply: skipped. {nothing_runs}")
         # Self-hosted records need only Postgres, so they still move.
         report = await rename_selfhosted_defaults(
             rt.sessionmaker, None, defaults_root, dry_run=dry_run, only_tenant_ids=local

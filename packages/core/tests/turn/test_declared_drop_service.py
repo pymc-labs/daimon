@@ -6,7 +6,6 @@ import pytest
 from daimon.core.channel_backend import AgentBackendRefused, AgentBackendService
 from daimon.core.stores import security_audit
 
-from ..test_agent_backend import enable
 from ..test_agent_backend import owned as owned
 from .source_projection_support import captured_source
 
@@ -32,7 +31,6 @@ async def switching(owned):
         return captured[0]
 
     service = AgentBackendService(sessions, enabled=True, capture_source=capture)
-    await enable(service, agent, actor)
     return service, agent, actor, sessions, captured, reads
 
 
@@ -48,7 +46,7 @@ async def test_a_switch_writes_and_audits_what_the_source_loses(switching, provi
     assert await service.revision(agent, 1) == revision, "the revision reads back"
     async with sessions() as db:
         audit = await security_audit.list_events(db, tenant_id=agent.tenant_id)
-    assert [row.operation for row in audit] == ["allowlist", "set"], audit
+    assert [row.operation for row in audit] == ["set"], audit
     assert audit[-1].reason == "completed; declared_drops=sandbox", audit[-1].reason
     assert audit[-1].account_id == actor.account_id, "audited as the person who switched"
 
@@ -76,7 +74,7 @@ async def test_concurrent_switches_have_one_revision_and_audit(switching):
     assert sum(isinstance(value, AgentBackendRefused) for value in results) == 1, results
     assert (await service.current(agent)).local == 1, "one revision"
     audit = await service.audit(agent.tenant_id)
-    assert [row.operation for row in audit] == ["allowlist", "set"], "one audit row"
+    assert [row.operation for row in audit] == ["set"], "one audit row"
 
 
 async def test_clear_and_revert_apply_over_any_source_change(switching):
@@ -103,7 +101,7 @@ async def test_unknown_or_required_publishing_approval_is_never_dropped(switchin
     with pytest.raises(AgentBackendRefused, match="source unsupported"):
         await service.preview(agent, "openai")
     assert await service.current(agent) is None
-    assert [row.operation for row in await service.audit(agent.tenant_id)] == ["allowlist"]
+    assert [row.operation for row in await service.audit(agent.tenant_id)] == []
 
 
 async def test_a_read_only_service_never_writes(switching):
@@ -122,7 +120,6 @@ async def test_a_read_only_service_never_writes(switching):
 async def test_a_switch_without_a_source_capture_declares_nothing(owned):
     """With no source to read, nothing is declared off; the run decides what it carries."""
     service, agent, actor, _ = owned
-    await enable(service, agent, actor)
     preview = await service.preview(agent, "openai")
     assert not preview.declared_drops, preview
     revision = await service.set_backend(agent, "openai", 0, actor)

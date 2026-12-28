@@ -27,6 +27,12 @@ _FAST = "-fast"
 _EFFORT_ORDER: tuple[Effort, ...] = ("low", "medium", "high")
 
 
+class CatalogHost(BaseModel):
+    slug: str
+    name: str
+    no_retention: bool
+
+
 class CatalogModel(BaseModel):
     id: str
     label: str
@@ -41,6 +47,8 @@ class CatalogModel(BaseModel):
     efforts: tuple[Effort, ...] = ()
     # The model can search the web (self-hosted models list it).
     web_search: bool = False
+    # Who runs a self-hosted model; empty when that can't be chosen.
+    hosts: tuple[CatalogHost, ...] = ()
 
 
 def provider_efforts(provider: Provider) -> tuple[Effort, ...]:

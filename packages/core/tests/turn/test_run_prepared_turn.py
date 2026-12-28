@@ -4638,7 +4638,11 @@ def test_direct_mention_admission_requires_a_personal_human_turn(case: str) -> N
         case "no-grant":
             admission = dataclasses.replace(admission, grant=None)
     assert is_direct_mention_admission(admission, thread_id="thread-1") is (
-        case in ("personal", "managed-profile", "native-profile", "non-client-hold", "handoff")
+        case
+        in (
+            *("personal", "managed-profile", "native-profile", "selfhosted-profile"),
+            *("non-client-hold", "handoff"),
+        )
     )
 
 

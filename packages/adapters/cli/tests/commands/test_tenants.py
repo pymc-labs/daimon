@@ -1036,20 +1036,6 @@ async def test_access_policy_accepts_platform_ids(
     assert policy.invoker_user_ids == tuple(users)
 
 
-@pytest.mark.parametrize("enabled", [("anthropic",), ("anthropic", "openai")])
-def test_policy_json_keeps_legacy_shape_until_backends_are_configured(enabled):
-    policy = TenantAccessPolicy(enabled_backends=enabled)
-    console = _make_console()
-    tenants_mod._print_policy(console, label="tenant", policy=policy, as_json=True)
-    payload = json.loads(_output(console))
-    assert payload["channel_rules"] == {}
-    assert payload["agent_rules"] == {}
-    if enabled == ("anthropic",):
-        assert "enabled_backends" not in payload
-    else:
-        assert payload["enabled_backends"] == ["anthropic", "openai"]
-
-
 @pytest.mark.asyncio
 async def test_invoker_roles_set_show_and_clear(db_session_factory, stub_anthropic):  # type: ignore[no-untyped-def]
     rt = build_cli_runtime(db_session_factory, anthropic=stub_anthropic, settings=_FakeSettings())

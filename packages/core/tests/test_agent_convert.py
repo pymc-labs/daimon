@@ -41,9 +41,10 @@ from daimon.core.selfhosted_models import catalog_row
 from daimon.core.skills import selfhosted
 from daimon.core.skills.add import SkillAddResult
 from daimon.core.skills.ingest import SkillIngestError, bundle_from_upload
+from daimon.core.stores import agent_backends, selfhosted_catalog, selfhosted_memory
 from daimon.core.stores import agent_memory_stores as bindings
-from daimon.core.stores import selfhosted_catalog, selfhosted_memory
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.domain import HostRule
 from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog, library_owner
 from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, personal_scope
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
@@ -340,6 +341,33 @@ async def test_an_agent_stamped_as_a_reader_is_never_converted(
         )
 
 
+async def test_an_agent_held_to_hosts_is_not_converted(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """The new record could not keep the rule, so the agent stays as it is."""
+    tenant = await make_tenant(db_session)
+    await agent_backends.put_revision(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_ma1"),
+        local=1,
+        backend="selfhosted",
+        digest="d",
+        previous_local=None,
+        agent_name="analyst",
+        preview_digest="p",
+        model="gateway/a",
+        hosts=HostRule(no_retention=True),
+    )
+    await db_session.commit()
+    router = MARouter()  # No archive route: archiving the source would fail loudly.
+    router.add_agent_list(ma_agent(id="agent_ma1", name="analyst", tenant_id=tenant.id))
+    with pytest.raises(UserFacingError, match="only runs on the hosts chosen for it"):
+        await _to_daimon(db_session_factory, router, tenant.id, None)
+    with pytest.raises(ProviderError):
+        await SelfHostedAgents(db_session_factory).resolve(owned_scope(tenant.id, None), "analyst")
+
+
 def _skill_zip(name: str) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
@@ -514,9 +542,7 @@ async def test_convert_to_a_self_hosted_model_carries_skills_as_to_openai(
         environment_id=setup.environment_id,
         now=datetime.now(UTC),
     )
-    await selfhosted_catalog.replace_models(
-        db_session, tenant_id=setup.tenant_id, environment_id=setup.environment_id, rows=[row]
-    )
+    await selfhosted_catalog.replace_models(db_session, setup, [row])
     person = await make_account(db_session, tenant=await get_tenant(db_session, setup.tenant_id))
     await db_session.commit()
     _downloads(monkeypatch)
@@ -907,9 +933,7 @@ async def _selfhosted_tenant(db: AsyncSession) -> tuple[uuid.UUID, uuid.UUID]:
         environment_id=setup.environment_id,
         now=datetime.now(UTC),
     )
-    await selfhosted_catalog.replace_models(
-        db, tenant_id=setup.tenant_id, environment_id=setup.environment_id, rows=[row]
-    )
+    await selfhosted_catalog.replace_models(db, setup, [row])
     person = await make_account(db, tenant=await get_tenant(db, setup.tenant_id))
     await db.commit()
     return setup.tenant_id, person.id

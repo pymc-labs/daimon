@@ -46,7 +46,6 @@ from daimon.core.selfhosted_models import (
     read_models,
 )
 from daimon.core.stores import agent_backends, selfhosted_catalog
-from daimon.core.stores.access_policy import load_backend_policy
 from daimon.core.stores.domain import SelfHostedModelRow, SelfHostedSetupRow
 from daimon.core.stores.selfhosted_resources import (
     SelfHostedAgents,
@@ -546,7 +545,7 @@ def selfhosted_init_command(
                     raise typer.BadParameter(
                         f"The team {tenant} does not exist.", param_hint="--tenant-id"
                     )
-                existing = await selfhosted_catalog.get_setup(session, tenant_id=tenant)
+                existing = await selfhosted_catalog.own_setup(session, tenant_id=tenant)
             # Everything the harness must prove comes before the first write.
             rows = await _read_harness(harness, token, tenant, datetime.now(UTC))
             if not rows:
@@ -636,20 +635,7 @@ def selfhosted_init_command(
                     follow=True,
                 )
                 await selfhosted_catalog.upsert_setup(session, setup)
-                await selfhosted_catalog.replace_models(
-                    session,
-                    tenant_id=tenant,
-                    environment_id=environment_id,
-                    rows=[
-                        row.model_copy(update={"environment_id": environment_id})
-                        for row in rows.values()
-                    ],
-                )
-                # A replaced environment's rows would linger unread.
-                await selfhosted_catalog.drop_other_environments(
-                    session, tenant_id=tenant, environment_id=environment_id
-                )
-                policy = await load_backend_policy(session, tenant_id=tenant)
+                await selfhosted_catalog.replace_models(session, setup, list(rows.values()))
             outcome = _Outcome(
                 tenant,
                 environment_id,
@@ -666,11 +652,6 @@ def selfhosted_init_command(
                     f"Agent {record_name} keeps the model somebody chose for it. To move it: "
                     f"daimon agents backend set {shlex.quote(record_name)} {LOOP.provider} "
                     f"--model {shlex.quote(chosen)}."
-                )
-            if policy.explicit and LOOP.provider not in policy.enabled_backends:
-                outcome.todo.append(
-                    "An admin must add selfhosted to this team's provider list "
-                    "before anyone can pick these models."
                 )
             if _keyless(settings) and not keyless:
                 outcome.todo.append(

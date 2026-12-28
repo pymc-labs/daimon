@@ -330,6 +330,7 @@ async def test_a_selfhosted_turn_meets_the_daily_model_cap_and_the_ceiling(
     monkeypatch.setattr(selfhosted_models, "load_turn_setup", load_turn_setup)
     request = SimpleNamespace(
         admission=SimpleNamespace(
+            agent=SimpleNamespace(id="agent_1"),
             backend_revision=SimpleNamespace(profile=PROFILE, model="m"),
             resolved=lambda key: None,
         ),

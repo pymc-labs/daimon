@@ -51,13 +51,12 @@ AdmissionDenialReason = Literal[
     "provider_setup_pending",
 ]
 # Why a `backend_unsupported` turn refused, for copy that names the fix: the
-# channel's own backend pin, a provider the tenant's allowlist doesn't turn on,
-# or the agent's backend that this deployment can't run.
+# channel's own backend pin, a provider this deployment never set up, or the agent's
+# backend that it can't run.
 # Also carries the one balance cause: a server that never had credit ("no_credit_yet")
 # rather than one whose credit ran out.
 BackendRefusalCause = Literal[
     "channel_pin",
-    "provider_not_allowed",
     "agent_backend",
     "provider_not_configured",
     "no_credit_yet",
@@ -75,6 +74,9 @@ BackendRefusalCause = Literal[
     # One of Daimon's own agents where the turn would answer on Claude, which runs only
     # Anthropic's agents: switch the agent to another provider, or clear the Claude pin.
     "record_on_claude",
+    # The agent is held to chosen hosts and none of them runs the model this turn would use,
+    # or it is another provider's: change the model or who may run it.
+    "host_rule",
     # A channel pinned to a keyed provider whose code defaults hold no channel row
     # (OpenAI's needs a native agent): the operator adds a row, or the pin is cleared.
     "channel_row_missing",

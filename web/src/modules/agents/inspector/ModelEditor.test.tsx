@@ -19,11 +19,11 @@ const catalog = {
   ],
 } as Catalog
 const agent = { id: "ag_1", model: { id: "claude-opus-5-5", backend: "anthropic" } } as Agent
-const show = (model: AgentConfig["model"], update = vi.fn()) => {
+const show = (model: AgentConfig["model"], update = vi.fn(), models = catalog) => {
   const config = { model } as AgentConfig
   render(
     <QueryClientProvider client={new QueryClient()}><TooltipProvider>
-      <ModelEditor node="model" agent={agent} config={config} catalog={catalog} ro={false} changed={new Set()} update={update} select={() => {}} />
+      <ModelEditor node="model" agent={agent} config={config} catalog={models} ro={false} changed={new Set()} update={update} select={() => {}} />
     </TooltipProvider></QueryClientProvider>,
   )
   return update
@@ -112,5 +112,21 @@ describe("ModelEditor", () => {
     const c = { model: { id: "claude-opus-5-5", backend: "anthropic", speed: "standard", effort: "high" } } as AgentConfig
     vi.mocked(update).mock.calls[0]![0](c)
     expect(c.model.effort, "no level shown on a model without one").toBeNull()
+  })
+
+  it("holds a self-hosted model to chosen hosts, and never loosens by unticking the last", async () => {
+    const hosts = [{ slug: "acme", name: "Acme", no_retention: true }, { slug: "bolt", name: "Bolt", no_retention: false }]
+    const withHosts = { models: [...catalog.models, { id: "open-1", label: "Open 1", backend: "selfhosted", group: "gateway", in_usd: 1, out_usd: 2, hosts }] } as Catalog
+    const update = show({ id: "open-1", backend: "selfhosted", speed: "standard", effort: null, hosts: { no_retention: true, only: ["acme"] } }, vi.fn(), withHosts)
+    expect(screen.getByRole("checkbox", { name: /Acme/ }), "the last chosen host stays").toBeDisabled()
+    await userEvent.click(screen.getByRole("checkbox", { name: /Bolt/ }))
+    const config = { model: { id: "open-1" } } as AgentConfig
+    update.mock.calls[0]![0](config)
+    expect(config.model.hosts, "adding a host keeps the no-data rule").toEqual({ no_retention: true, only: ["acme", "bolt"] })
+  })
+
+  it("offers no host choice where the model has none", () => {
+    show({ id: "gpt-6-plain", backend: "selfhosted", speed: "standard", effort: null })
+    expect(screen.queryByText("Who may run it")).toBeNull()
   })
 })

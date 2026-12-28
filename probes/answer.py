@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import NoReturn
 
 HTTP_TIMEOUT = 20
-MAX_BODY_BYTES = 1 << 20
+MAX_BODY_BYTES = 4 << 20
 
 
 class _NoRedirect(urllib.request.HTTPErrorProcessor):
@@ -64,7 +64,7 @@ def no_redirect() -> urllib.request.OpenerDirector:
 
 
 def get_json(url: str, headers: Mapping[str, str] | None = None) -> tuple[int, object]:
-    """Get one status and read at most 1 MiB of JSON from a 200 response."""
+    """Get one status and read at most 4 MiB of JSON from a 200 response."""
     if not _is_http_url(url):
         sys.exit("Invalid probe request URL")
     request = urllib.request.Request(url, headers={"User-Agent": "daimon-probe", **(headers or {})})

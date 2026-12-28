@@ -1,11 +1,10 @@
-"""Executable record: which backends load Dynamic skills, and why each other runs them as On.
+"""Executable record: how each backend loads Dynamic skills.
 
 A backend loads when its conversation records its loadable skills where the loader reads them
 (`caller_loadable_skills`: a Claude session's `loadable_skills`, a Gemini or OpenAI binding's
-`loader_refs`) and its model can call the loader. Every other backend resolves Dynamic as On
-(`registry.loads_skills_on`, `fallback="backend"`), so its own attach path never sees Dynamic
-and no skill is left out. On a loading backend a conversation with no loader (`REACH`)
-attaches the skills as On, and off Claude goes without the platform's and capabilities'.
+`loader_refs`) and its model can call the loader. A conversation there with no loader
+(`REACH`) attaches the skills as On, and off Claude goes without the platform's and
+capabilities'. A self-hosted agent opens every skill on demand itself (`NATIVE`).
 """
 
 from __future__ import annotations
@@ -29,7 +28,6 @@ from daimon.core.features.registry import (
     DYNAMIC,
     DYNAMIC_KEYS,
     FEATURES,
-    loads_skills_on,
 )
 from daimon.core.features.session_identity import SessionIdentity
 from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot, resolve_one
@@ -37,7 +35,9 @@ from daimon.core.skill_loading import loader_reaches, session_identity
 from daimon.core.stores.domain import FeatureValueRow
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.admission import Admission
+from daimon.core.turn.selfhosted_tools import switched_skills
 from daimon.testing.ma_models import ma_agent
+from mux.contracts.ids import SkillRef
 from mux.profiles import PROFILES
 from pydantic import HttpUrl, SecretStr
 
@@ -48,17 +48,15 @@ _CHANNEL = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_x", versi
 _PLATFORM = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_p", version="1")
 
 LOADS: frozenset[str] = frozenset({"anthropic", "gemini", "openai"})
-"""Backends whose conversations record loadable skills and reach the loader, for every skill
-feature: platform, agent and channel skills, and each capability's skill."""
-NO_LOADER: Mapping[str, str] = {
+"""Backends whose conversations record loadable skills and reach Daimon's loader, for every
+skill feature: platform, agent and channel skills, and each capability's skill."""
+NATIVE: Mapping[str, str] = {
     "selfhosted": (
-        "its conversation is a provider binding with no recorded loadable skills, and its "
-        "chat credential's tool list leaves the loader out (it is found by tool search only); "
-        "it builds skills each turn from the place's value, so Off leaves the channel's out "
-        "(`test_selfhosted_host`, `retained_skills_off`)"
+        "the harness puts only each skill's name and description in the prompt, and the agent "
+        "opens its files when a task needs it (`Workspace.skills`)"
     ),
 }
-"""Backends where Dynamic runs as On, and why (`registry.loads_skills_on`)."""
+"""Backends that open every skill on demand themselves, On or Dynamic, and how."""
 REACH: Mapping[str, str] = {
     "a workflow step": "its step decides each call by its own tool list (`step_refusal`)",
     "a shared thread": "its conversation carries no caller's credential (`loader_reaches`)",
@@ -109,42 +107,42 @@ def _row(place: FeaturePlace, key: str, value: str) -> FeatureValueRow:
     )
 
 
-def _resolved(key: str, backend: str, value: str) -> tuple[str, str | None]:
-    found = _found(key, backend, value).get(key)
-    return found.value, found.fallback
-
-
-def test_every_backend_loads_dynamic_skills_or_is_recorded_with_why() -> None:
-    """Every backend, through the resolver: a loading one keeps Dynamic; the rest run it as
-    On and say why (`fallback`), so a new backend must be added here, one way or the other."""
-    assert _backends() == LOADS | set(NO_LOADER), "every backend is recorded"
-    assert not LOADS & set(NO_LOADER), "one way or the other"
-    assert all(why for why in (*NO_LOADER.values(), *REACH.values())), "each with its reason"
+def test_every_backend_keeps_dynamic_and_is_recorded_with_how() -> None:
+    """Every backend, through the resolver, so a new one must be added here."""
+    assert _backends() == LOADS | set(NATIVE), "every backend is recorded"
+    assert not LOADS & set(NATIVE), "one way or the other"
+    assert all(how for how in (*NATIVE.values(), *REACH.values())), "each with its reason"
     for backend in _backends():
-        loads = backend in LOADS
-        assert loads_skills_on(backend) == loads, backend
         for key in DYNAMIC_KEYS:
-            got = _resolved(key, backend, DYNAMIC)
-            on, fallback = _resolved(key, backend, "on")
-            assert fallback is None, f"{key} on {backend}: On is no fallback"
+            on = _found(key, backend, "on").get(key).value
             # A backend that fixes the value, or keeps the feature off, overrides any choice.
             fixed = on != "on" or backend in FEATURES[key].backend_fixed
-            reason = None if fixed else "backend"
-            want = (DYNAMIC, None) if loads else (on, reason)
-            assert got == want, f"{key} on {backend}: {got}"
+            got = _found(key, backend, DYNAMIC).get(key).value
+            assert got == (on if fixed else DYNAMIC), f"{key} on {backend}: {got}"
 
 
 def test_each_skill_is_attached_or_loadable_on_every_backend() -> None:
     """Every channel-skills value on every backend, through the resolver and
-    `session_identity`: a loading backend leaves the skill to the loader, another attaches
-    it as On, and Off neither; never neither where On attaches it, never both."""
+    `session_identity`: a loading backend leaves the skill to the loader, a self-hosted reply
+    carries it either way, and Off neither; never neither where On attaches it, never both."""
     agent = ma_agent(id="a", mcp_servers=[_SERVER])
     for backend in _backends():
         for value in ("on", DYNAMIC, "off"):
+            chosen = SessionIdentity.of(_found("channel_skills", backend, value))
+            if backend in NATIVE:
+                pin = SkillRef(id="skill_x", version="1")
+                kept, _, _ = switched_skills(
+                    replace(chosen, values={"agent_skills": chosen.values["channel_skills"]}),
+                    agent=(pin,),
+                    platform=(),
+                    channel=(),
+                )
+                assert kept == (() if value == "off" else (pin,)), f"{value} on {backend}"
+                continue
             admission = cast(
                 Admission,
                 SimpleNamespace(
-                    identity=SessionIdentity.of(_found("channel_skills", backend, value)),
+                    identity=chosen,
                     shared_owner=None,
                     account_id=_ACCOUNT,
                     agent=agent,
@@ -155,7 +153,7 @@ def test_each_skill_is_attached_or_loadable_on_every_backend() -> None:
             identity = session_identity(admission, _MCP)
             attached = identity.extra_skills((_CHANNEL,), frozenset())
             loadable = identity.loadable_skills((), (_CHANNEL,), frozenset())
-            loads = value == DYNAMIC and backend in LOADS
+            loads = value == DYNAMIC
             want = ((), ()) if value == "off" else ((), (_CHANNEL,)) if loads else ((_CHANNEL,), ())
             assert (attached, loadable) == want, f"{value} on {backend}"
 

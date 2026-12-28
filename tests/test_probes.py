@@ -180,7 +180,7 @@ get_json("data:application/json,{}")
 def test_a_large_reply_is_not_read_as_json(platform):
     url, answers, _ = platform
     answers["openidconfiguration"] = Response(
-        body=b" " * (1 << 20) + json.dumps(_METADATA).encode()
+        body=b" " * (4 << 20) + json.dumps(_METADATA).encode()
     )
     done = run_probe(url)
     assert (done.returncode, done.stdout, done.stderr) == (

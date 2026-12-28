@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import Literal
 from uuid import uuid4
@@ -18,7 +19,7 @@ from daimon.core.db import read_only_snapshot
 from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_decision import ReadRefused
 from daimon.core.door_hosted import HostedCredential
-from daimon.core.mcp_auth import mint_agent_mcp_token
+from daimon.core.mcp_auth import mint_agent_mcp_token, mint_chat_mcp_token
 from daimon.core.scope import DeploymentDefault
 from daimon.core.session_seal import origin_stamp, seal_ids
 from daimon.core.signed_evidence import (
@@ -29,8 +30,10 @@ from daimon.core.signed_evidence import (
 from daimon.core.stores import discord_admission_kv, mux_state
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.prepare import stamp_session_seal
+from mux.contracts.profile import Profile
 from mux.contracts.resources import ProviderBinding
 from mux.profiles.openai import PERSISTENT_WORKSPACE
+from mux.profiles.selfhosted import LOOP
 from mux.testing.isolated_sdk import build_async_anthropic
 
 from .test_door_decision import SECRET, SESSION, SESSION_PATH, ReadSetup
@@ -50,7 +53,10 @@ from .test_signed_evidence import certified_room as certified_room
 from .test_signed_evidence import sessions as sessions
 
 
-async def _hosted_credential(setup: ReadSetup) -> HostedCredential:
+async def _hosted_credential(
+    setup: ReadSetup, host: Profile = PERSISTENT_WORKSPACE, minted_for: Profile | None = None
+) -> HostedCredential:
+    """The credential of a turn on `host`, or one that `minted_for`'s turns get."""
     origin, slot = setup.origin, setup.lease.slot
     agent_id = setup.issued.facts.authority.agent_id
     grant, jti = str(origin.id), uuid4()
@@ -63,8 +69,8 @@ async def _hosted_credential(setup: ReadSetup) -> HostedCredential:
             ProviderBinding(
                 id=binding.id,
                 thread=slot.thread,
-                provider=PERSISTENT_WORKSPACE.provider,
-                profile=PERSISTENT_WORKSPACE.profile_id,
+                provider=host.provider,
+                profile=host.profile_id,
                 native_refs={"session": "hosted-session", "agent": origin.responder_ma_agent_id},
                 generation=binding.generation + 1,
                 config_revision=binding.config_revision,
@@ -72,26 +78,39 @@ async def _hosted_credential(setup: ReadSetup) -> HostedCredential:
             ),
             expected_generation=binding.generation,
         )
-        await mint_agent_mcp_token(
-            db,
-            account_id=origin.account_id,
-            tenant_id=origin.tenant_id,
-            agent_id=agent_id,
-            label="offline provider turn",
-            secret=SECRET.encode(),
-            now=_at(1),
-            ttl_days=0.005,
-            chat_execution=True,
-            surface="provider_turn",
-            jti=jti,
-        )
+        if (minted_for or host) is LOOP:
+            _, jti, _ = await mint_chat_mcp_token(
+                db,
+                account_id=origin.account_id,
+                agent_id=agent_id,
+                secret=SECRET.encode(),
+                now=_at(1),
+                ttl=timedelta(seconds=432),
+                anthropic_disabled=True,
+            )
+        else:
+            await mint_agent_mcp_token(
+                db,
+                account_id=origin.account_id,
+                tenant_id=origin.tenant_id,
+                agent_id=agent_id,
+                label="offline provider turn",
+                secret=SECRET.encode(),
+                now=_at(1),
+                ttl_days=0.005,
+                chat_execution=True,
+                surface="provider_turn",
+                jti=jti,
+            )
     return HostedCredential(
         origin.tenant_id, origin.account_id, agent_id, grant, jti, _at(433), ASKER
     )
 
 
-async def _hosted_read(setup: ReadSetup):
-    credential = await _hosted_credential(setup)
+async def _hosted_read(
+    setup: ReadSetup, host: Profile = PERSISTENT_WORKSPACE, minted_for: Profile | None = None
+):
+    credential = await _hosted_credential(setup, host, minted_for)
     settings = setup.request["settings"]
     (declaration,) = settings.mcp_identity.doors
     return await door_hosted.decide_hosted_read(
@@ -105,6 +124,20 @@ async def _hosted_read(setup: ReadSetup):
         tool_name=setup.request["tool_name"],
         arguments=setup.request["arguments"],
     )
+
+
+@pytest.mark.parametrize("host", [PERSISTENT_WORKSPACE, LOOP], ids=lambda p: p.provider)
+@pytest.mark.parametrize("minted_for", [PERSISTENT_WORKSPACE, LOOP], ids=lambda p: p.provider)
+async def test_a_hosts_turn_reads_with_the_credential_that_host_mints_alone(
+    read_setup: ReadSetup, host: Profile, minted_for: Profile
+) -> None:
+    if host is minted_for:
+        decision = await _hosted_read(read_setup, host, minted_for)
+        assert decision.tool == read_setup.request["tool_name"]
+        return
+    with pytest.raises(ReadRefused) as refused:
+        await _hosted_read(read_setup, host, minted_for)
+    assert refused.value.reason == "changed"
 
 
 def _narrow_room(setup: ReadSetup) -> None:
