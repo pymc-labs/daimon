@@ -737,19 +737,22 @@ class ReviewRunner:
             if reason is not None:
                 await settle_block(reason)
                 return
-            async with self.sm.begin() as db:
+            async with self.sm() as db:
                 current = await store.get(db, ask.id)
-                if current is None or current.state != "running":
-                    return
-                paid = current.run_id is not None or current.plain_result is not None
-                retry = (
-                    paid
-                    or isinstance(error, _UnknownProviderRead)
-                    or (
-                        (passing(error) or (isinstance(error, NotStarted) and error.later))
-                        and self.clock() - ask.created_at < _RETRY_FOR
-                    )
+            if current is None or current.state != "running":
+                return
+            paid = current.run_id is not None or current.plain_result is not None
+            retry = (
+                paid
+                or isinstance(error, _UnknownProviderRead)
+                or (
+                    (passing(error) or (isinstance(error, NotStarted) and error.later))
+                    and self.clock() - ask.created_at < _RETRY_FOR
                 )
+            )
+            if retry and isinstance(error, NotStarted):
+                await self._quietly(ask, self._say(ask, _WAITING))
+            async with self.sm.begin() as db:
                 if retry:
                     await store.put_back(db, ask.id, owner=self.owner, keep_run=paid)
                 elif ask.id in self._spending:
@@ -763,8 +766,6 @@ class ReviewRunner:
                     payload={"body": _failed(ask, error)},
                     result_state="failed",
                 )
-            elif isinstance(error, NotStarted):
-                await self._quietly(ask, self._say(ask, _WAITING))
 
     async def _drive(
         self,
@@ -822,13 +823,19 @@ class ReviewRunner:
 
     async def _say(self, ask: GithubAskRow, text: str) -> None:
         """Write Daimon's own status text, including its trusted result link."""
+
+        async def allowed() -> None:
+            if await self._block_reason(ask, asyncio.Event()) is not None:
+                raise _LostLease
+
+        await allowed()
         client = self._client(ask)
         async with self.sm.begin() as db:
             current = await store.get(db, ask.id)
         if current is not None and current.status_comment_id is not None:
-            await client.edit_comment(current.status_comment_id, text)
+            await client.edit_comment(current.status_comment_id, text, before_send=allowed)
             return
-        made = await client.comment(ask.pr_number, text)
+        made = await client.comment(ask.pr_number, text, before_send=allowed)
         async with self.sm.begin() as db:
             await store.note(
                 db,

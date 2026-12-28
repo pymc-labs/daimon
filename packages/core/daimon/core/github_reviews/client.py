@@ -161,9 +161,9 @@ class RepoClient:
     ) -> httpx.Response:
         async def once() -> httpx.Response:
             async def send() -> httpx.Response:
-                headers = await self._headers(accept)
                 if before_send is not None:
                     await before_send()
+                headers = await self._headers(accept)
                 return await self._http.request(
                     method,
                     f"{_API}/repos/{self.repo}/{path}",
@@ -199,12 +199,22 @@ class RepoClient:
                 await asyncio.sleep(wait_s)
         return await call()
 
-    async def _pages(self, path: str, *, retry: bool = True) -> list[dict[str, Any]]:
+    async def _pages(
+        self,
+        path: str,
+        *,
+        retry: bool = True,
+        before_send: Callable[[], Awaitable[None]] | None = None,
+    ) -> list[dict[str, Any]]:
         found: list[dict[str, Any]] = []
         page = 1
         while True:
             response = await self._call(
-                "GET", path, params={"per_page": 100, "page": page}, retry=retry
+                "GET",
+                path,
+                params={"per_page": 100, "page": page},
+                retry=retry,
+                before_send=before_send,
             )
             raw: object = response.json()
             if not isinstance(raw, list) or not all(
@@ -322,8 +332,16 @@ class RepoClient:
     async def react(self, comment_path: str) -> None:
         await self._call("POST", f"{comment_path}/reactions", json={"content": "eyes"})
 
-    async def comment(self, number: int, body: str) -> int:
-        made = await self._call("POST", f"issues/{number}/comments", json={"body": body})
+    async def comment(
+        self,
+        number: int,
+        body: str,
+        *,
+        before_send: Callable[[], Awaitable[None]] | None = None,
+    ) -> int:
+        made = await self._call(
+            "POST", f"issues/{number}/comments", json={"body": body}, before_send=before_send
+        )
         return int(made.json()["id"])
 
     async def edit_comment(
@@ -346,8 +364,13 @@ class RepoClient:
     async def delete_comment(self, comment_id: int) -> None:
         await self._call("DELETE", f"issues/comments/{comment_id}")
 
-    async def _ours(self, path: str, mark: str) -> str | None:
-        for item in await self._pages(path, retry=False):
+    async def _ours(
+        self,
+        path: str,
+        mark: str,
+        before_send: Callable[[], Awaitable[None]] | None = None,
+    ) -> str | None:
+        for item in await self._pages(path, retry=False, before_send=before_send):
             if _author(item).login == self.bot_login and mark in (item.get("body") or ""):
                 return str(item["html_url"])
         return None
@@ -362,7 +385,7 @@ class RepoClient:
     ) -> str:
         """Post, unless a post with this mark is already there: an answer may have been lost."""
 
-        if url := await self._ours(listed, mark):
+        if url := await self._ours(listed, mark, before_send):
             return url
         return str(
             (await self._call("POST", path, json=body, before_send=before_send)).json()["html_url"]

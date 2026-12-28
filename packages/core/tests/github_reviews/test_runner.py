@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from itertools import product
 from typing import Any
 
 import httpx
@@ -55,7 +56,7 @@ from mux.contracts.completions import CompletionResult, CompletionUsage
 from mux.errors import ProviderError
 from mux.testing.drivers.gemini.fake import FakeCompletions, FakeTransport
 from pydantic import PostgresDsn, SecretStr
-from sqlalchemy import event, select, update
+from sqlalchemy import event, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
@@ -3176,3 +3177,324 @@ async def test_a_comment_delivered_twice_is_one_ask(world: World) -> None:
             ),
         )
     assert again is False, "GitHub may deliver one comment more than once"
+
+
+@dataclass(frozen=True)
+class ResolutionCase:
+    name: str
+    saved: str
+    block: str
+    first_read: str = "ok"
+    past: bool = False
+    after_settlement: str = "none"
+    post: str = "result"
+
+
+# These are the reachable cells of saved result × block × first read × deadline ×
+# publication error. A plain or missing result has no provider read. A blocked ask
+# never prepares a publication, so it cannot have an after-settlement GitHub error.
+# An unfinished unblocked run with a future deadline has no terminal outcome to assert.
+RESOLUTION_CASES = [
+    ResolutionCase("a_rate_limit_after_settlement", "plain", "none", after_settlement="rate"),
+    ResolutionCase("a_database_error_after_settlement", "plain", "none", after_settlement="db"),
+    ResolutionCase("b_retryable_first_read_past_deadline", "provider", "none", "retry", True),
+    ResolutionCase("c_person_stop_completed", "provider", "person", past=True, post="stop"),
+    ResolutionCase("c_reviews_off_completed", "provider", "off", post="nothing"),
+    ResolutionCase("c_archive_completed", "provider", "archive", post="nothing"),
+    ResolutionCase("d_archived_saved_delivery", "delivery", "archive", post="nothing"),
+    ResolutionCase("e_excluded_repository_recovery", "provider", "excluded", post="nothing"),
+    ResolutionCase("plain_result_future", "plain", "none"),
+    ResolutionCase("plain_result_past_deadline", "plain", "none", past=True),
+    ResolutionCase("completed_run_future", "provider", "none"),
+    ResolutionCase("completed_run_past_deadline", "provider", "none", past=True),
+    ResolutionCase("lost_preparation", "none", "none", post="failure"),
+    ResolutionCase("lost_preparation_stopped", "none", "person", post="stop"),
+    ResolutionCase("lost_preparation_excluded", "none", "excluded", post="nothing"),
+]
+
+_named_cells = {
+    (case.saved, case.block, case.first_read, case.past, case.after_settlement)
+    for case in RESOLUTION_CASES
+}
+for saved, block, first_read, past, error in product(
+    ("none", "plain", "provider", "provider_running", "delivery"),
+    ("none", "person", "off", "excluded", "archive"),
+    ("ok", "retry"),
+    (False, True),
+    ("none", "rate", "db"),
+):
+    # A missing, plain or already-saved delivery has no provider status read.
+    if saved in ("none", "plain", "delivery") and first_read != "ok":
+        continue
+    # Preparation loss and saved delivery have no running-work deadline to compare.
+    if saved in ("none", "delivery") and past:
+        continue
+    # Blocking happens before publication, so it cannot produce a publication error.
+    if block != "none" and error != "none":
+        continue
+    # Missing work has not settled money; a publication error cannot follow it.
+    if saved == "none" and error != "none":
+        continue
+    # An unblocked running provider with no terminal result is intentionally still live.
+    if saved == "provider_running" and (block == "none" or error != "none"):
+        continue
+    # A failed first read ends this sweep; an error after its later settlement is another cell.
+    if saved == "provider" and first_read == "retry" and error != "none":
+        continue
+    # A delivery already saved cannot have a database failure while saving that delivery.
+    if saved == "delivery" and error == "db":
+        continue
+    cell = saved, block, first_read, past, error
+    if cell in _named_cells:
+        continue
+    post = (
+        "nothing"
+        if block in ("off", "excluded", "archive")
+        else ("stop" if block == "person" else "failure" if saved == "none" else "result")
+    )
+    RESOLUTION_CASES.append(
+        ResolutionCase("_".join(map(str, cell)), saved, block, first_read, past, error, post)
+    )
+
+
+@pytest.mark.parametrize("case", RESOLUTION_CASES, ids=lambda case: case.name)
+async def test_one_leased_resolution_rule_for_recovery(world: World, case: ResolutionCase) -> None:
+    """The saved answer wins over errors; only a live, allowed ask reaches GitHub."""
+    world.now = datetime.now(UTC)
+    ask_id = await world.ask()
+    owner = uuid.uuid4()
+    google = FakeTransport()
+    google.environment_files["environment-1"] = {}
+    model = Model([])
+    async with world.sm.begin() as db:
+        started = world.now - timedelta(minutes=2) if case.past else world.now
+        claimed = await store.claim(
+            db,
+            ask_id,
+            owner=owner,
+            now=started,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        assert isinstance(claimed, GithubAskRow)
+        if case.saved == "delivery":
+            assert await store.save_delivery(
+                db,
+                ask_id,
+                owner=owner,
+                kind="review",
+                payload={
+                    "primary": {
+                        "commit_id": SHA,
+                        "event": "COMMENT",
+                        "body": "Done.",
+                        "comments": [],
+                    },
+                    "fallback": {
+                        "commit_id": SHA,
+                        "event": "COMMENT",
+                        "body": "Done.",
+                        "comments": [],
+                    },
+                },
+                result_state="done",
+                now=world.now,
+            )
+        elif case.saved == "plain":
+            assert await store.note(
+                db,
+                ask_id,
+                owner=owner,
+                run_context={"sha": SHA, "changed": ["a.py"], "unavailable": [], "anchors": {}},
+            )
+            assert await store.record_run(
+                db,
+                ask_id,
+                tenant_id=world.tenant_id,
+                owner=owner,
+                run=RunCost(
+                    step="review",
+                    provider="p",
+                    model="m",
+                    native_id="plain:one",
+                    outcome="done",
+                    cost_usd=Decimal("0.30"),
+                ),
+                plain_result={"outcome": "done", "text": review_text()},
+            )
+            assert await store.put_back(db, ask_id, owner=owner, keep_run=True)
+        else:
+            if case.saved in ("provider", "provider_running"):
+                assert await store.note(
+                    db,
+                    ask_id,
+                    owner=owner,
+                    environment_id="environment-1",
+                    run_id="run-1",
+                    run_context={"sha": SHA, "changed": ["a.py"], "unavailable": [], "anchors": {}},
+                )
+                google.saved["run-1"] = {
+                    "id": "run-1",
+                    "status": "completed" if case.saved == "provider" else "in_progress",
+                    "usage": {"total_input_tokens": 1000, "total_output_tokens": 100},
+                    "steps": [
+                        {
+                            "type": "model_output",
+                            "content": [{"type": "text", "text": review_text()}],
+                        }
+                    ],
+                }
+                if case.first_read == "retry":
+                    google.reads["run-1"] = [ProviderError("overloaded", retryable=True)]
+            else:
+                assert await store.note(
+                    db, ask_id, owner=owner, note="the process running it went away"
+                )
+            assert await store.put_back(db, ask_id, owner=owner, keep_run=True)
+
+    if case.block == "person":
+        async with world.sm.begin() as db:
+            assert await store.request_stop(db, repo_id=3, pr_number=12) == 1
+    elif case.block == "off":
+        async with world.sm.begin() as db:
+            await feature_values.set_feature_value(
+                db,
+                tenant_id=world.tenant_id,
+                target=FeatureTarget("workspace"),
+                key="github_reviews",
+                value="off",
+                set_by=None,
+                surface="system",
+            )
+    elif case.block == "archive":
+        await set_provision_status(world.sm, tenant_id=world.tenant_id, archive=True)
+
+    runner = world.runner(
+        model,
+        **({"excluded_repos": ("acme/model",)} if case.block == "excluded" else {}),
+        max_minutes=1 if case.past else 20,
+    )
+    if case.saved in ("provider", "provider_running"):
+        runner.worker = NeonWorker(google, poll_s=0.001)
+    limited: httpx.AsyncClient | None = None
+    if case.after_settlement == "rate" and case.saved == "delivery":
+        world.github.limited_posts = 1
+    elif case.after_settlement == "rate":
+        left = 3  # the two safe-read retries and the final GitHub attempt
+
+        def limited_pull(request: httpx.Request) -> httpx.Response:
+            nonlocal left
+            if request.method == "GET" and request.url.path.endswith("/pulls/12") and left:
+                left -= 1
+                return httpx.Response(
+                    403, headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": "0"}
+                )
+            return world.github(request)
+
+        limited = httpx.AsyncClient(transport=httpx.MockTransport(limited_pull))
+        runner.http = limited
+    trigger = f"resolution_refusal_{uuid.uuid4().hex}"
+    if case.after_settlement == "db":
+        async with world.sm.begin() as db:
+            await db.execute(
+                text(
+                    f"CREATE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                    f"BEGIN IF NEW.id = '{ask_id}'::uuid AND NEW.state = 'delivering' "
+                    "THEN RAISE EXCEPTION 'synthetic database refusal'; END IF; RETURN NEW; END $$"
+                )
+            )
+            await db.execute(
+                text(
+                    f"CREATE TRIGGER {trigger} BEFORE UPDATE ON github_asks "
+                    f"FOR EACH ROW EXECUTE FUNCTION {trigger}()"
+                )
+            )
+    try:
+        if case.name == "e_excluded_repository_recovery":
+            entered, release = asyncio.Event(), asyncio.Event()
+            original_get = google.get
+
+            async def held_get(run_id: str) -> dict[str, Any]:
+                entered.set()
+                await release.wait()
+                return await original_get(run_id)
+
+            google.get = held_get  # type: ignore[method-assign]  # vendor read held in flight
+            with stopped_clock() as clock:
+                await clock.finish(runner.sweep())
+                await clock.finish(entered.wait())
+                async with world.sm() as db:
+                    raw = await db.get(GithubAsk, ask_id)
+                    assert raw is not None
+                    original_lease = raw.lease_expires_at
+                world.now += timedelta(seconds=1)
+                await clock.advance(1)
+
+            async def lease_renewed() -> bool:
+                async with world.sm() as db:
+                    raw = await db.get(GithubAsk, ask_id)
+                    assert raw is not None and original_lease is not None
+                    return (
+                        raw.lease_expires_at is not None and raw.lease_expires_at > original_lease
+                    )
+
+            try:
+                assert await eventually(lease_renewed, seconds=0.5)
+            finally:
+                release.set()
+                await runner.wait()
+        else:
+            await world.drain(runner)
+    finally:
+        if case.after_settlement == "db":
+            async with world.sm.begin() as db:
+                await db.execute(text(f"DROP TRIGGER {trigger} ON github_asks"))
+                await db.execute(text(f"DROP FUNCTION {trigger}()"))
+    # A retryable provider read and a refused post each need the next sweep.
+    if case.first_read == "retry" or case.after_settlement in ("rate", "db"):
+        await world.drain(runner)
+    if limited is not None:
+        await limited.aclose()
+    row = await world.row(ask_id)
+    expected_state = (
+        "done" if case.post == "result" else "failed" if case.post == "failure" else "stopped"
+    )
+    assert row.state == expected_state
+    assert row.reserved_usd == 0
+    assert not model.orders and not google.requests, "recovery starts no extra model call"
+    if case.saved == "plain":
+        assert row.cost_usd == Decimal("0.30")
+    elif case.saved in ("provider", "provider_running"):
+        assert row.cost_usd > 0
+    else:
+        assert row.cost_usd == 0
+    if case.post == "result":
+        assert len(world.github.reviews) == 1 and row.plain_result is None
+        assert row.delivery_payload is not None, "the posted payload records what was sent"
+    elif case.post == "nothing":
+        assert not world.github.reviews and not world.github.comments
+        assert not world.github.token_bodies and not world.github.archives_read
+        assert row.delivery_payload is None and row.plain_result is None
+    else:
+        assert not world.github.reviews
+        assert ("Stopped" if case.post == "stop" else "failed") in world.github.comments[100]
+        assert row.plain_result is None
+        if case.post == "stop":
+            assert row.delivery_payload is None
+    if case.block in ("off", "archive"):
+        if case.block == "off":
+            async with world.sm.begin() as db:
+                await feature_values.set_feature_value(
+                    db,
+                    tenant_id=world.tenant_id,
+                    target=FeatureTarget("workspace"),
+                    key="github_reviews",
+                    value="on",
+                    set_by=None,
+                    surface="system",
+                )
+        else:
+            await set_provision_status(world.sm, tenant_id=world.tenant_id, archive=False)
+        await world.drain(runner)
+        assert not world.github.reviews and not world.github.comments

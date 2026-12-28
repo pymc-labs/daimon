@@ -173,6 +173,7 @@ async def queued(session: AsyncSession, *, limit: int) -> list[GithubAskRow]:
             or_(
                 GithubAsk.tenant_id.in_(live_tenant_ids()),
                 GithubAsk.run_id.is_not(None),
+                GithubAsk.plain_result.is_not(None),
                 GithubAsk.note == "the process running it went away",
             ),
         )
@@ -801,7 +802,9 @@ async def finish(
             question="",
             run_context=None,
             plain_result=None,
-            delivery_payload=None if drop_delivery else GithubAsk.delivery_payload,
+            delivery_payload=None
+            if drop_delivery or state == "stopped"
+            else GithubAsk.delivery_payload,
             finished_at=now,
             reserved_usd=0,
             lease_owner=None,
@@ -836,14 +839,14 @@ async def take_lost(session: AsyncSession, *, now: datetime) -> list[GithubAskRo
 
 
 async def request_stop(session: AsyncSession, *, repo_id: int, pr_number: int) -> int:
-    """Ask every running or waiting ask on a pull request to stop."""
+    """Ask every unfinished ask on a pull request to stop."""
     result = await session.execute(
         update(GithubAsk)
         .where(
             GithubAsk.repo_id == repo_id,
             GithubAsk.pr_number == pr_number,
             GithubAsk.kind != "stop",
-            GithubAsk.state.in_(("queued", "running")),
+            GithubAsk.state.in_(("queued", "running", "delivering")),
         )
         .values(stop_requested=True)
     )
