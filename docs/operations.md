@@ -89,9 +89,9 @@ those tables.
 ## Deploy without dropping turns
 
 Compose gives workers 90 seconds to stop. They refuse new mentions, wait up
-to 60 seconds for active turns, then cancel remaining deliveries. On restart
-Daimon recovers finished answers or marks interrupted cards. Allow extra
-time when recreating services.
+to 60 seconds for active turns, then cancel remaining deliveries. The web app
+stays reachable while its turns finish. On restart Daimon recovers finished
+answers or marks interrupted cards. Allow extra time when recreating services.
 
 ```bash
 docker compose up -d --remove-orphans --timeout 95
@@ -296,8 +296,8 @@ docker compose logs --tail 100 discord
 | Unhealthy | Repeated probes failed. Check the service log and configured port. |
 | Healthy | The probe succeeded. Check the log for connection or sign-in errors if replies still fail. |
 
-Discord, Slack, Teams, the scheduler and MCP write one JSON line per record,
-including records from libraries. `event` is the message. Each line has
+Discord, Slack, Teams, the web app, the scheduler and MCP write one JSON line
+per record, including records from libraries. `event` is the message. Each line has
 `process`, `logger`, `level`, `severity`, `timestamp` and, for errors, a
 structured `exception` list. After SIGTERM or SIGINT, lines also carry
 `shutting_down: true`. Redaction applies to every line.

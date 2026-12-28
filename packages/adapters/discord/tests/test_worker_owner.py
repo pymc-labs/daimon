@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from secrets import randbits
@@ -78,6 +79,26 @@ async def test_owner_role_survives_short_idle_timeout(
             assert not lost.is_set()
     finally:
         await owner_engine.dispose()
+
+
+async def test_a_first_start_may_take_longer_than_a_heartbeat(
+    db_nullpool_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, owner_key: int
+) -> None:
+    """On a busy machine the first connection alone can take longer than a heartbeat may."""
+    async with AsyncExitStack() as stack:
+        with monkeypatch.context() as heartbeat:
+            heartbeat.setattr(runtime_module, "OWNER_PROBE_TIMEOUT_S", 0)
+            owner = hold_worker_owner(
+                db_nullpool_engine,
+                owner_key=owner_key,
+                ownership_lost=asyncio.Event(),
+                probe_interval_s=3600,  # no heartbeat runs in this test
+            )
+            try:
+                await stack.enter_async_context(owner)
+            except TimeoutError:
+                pytest.fail("Discord gave up its first start at the limit of a running heartbeat")
+        await _assert_owner_lock(db_nullpool_engine, owner_key)
 
 
 async def test_transient_owner_connection_loss_does_not_cancel_worker(

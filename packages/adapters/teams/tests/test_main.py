@@ -1,11 +1,15 @@
-"""``__main__`` gating: the adapter only boots when Teams settings exist."""
+"""``__main__``: the adapter only boots when Teams settings exist, and stops cleanly."""
 
 from __future__ import annotations
 
+import asyncio
+import signal
 from unittest.mock import MagicMock, patch
 
 import pytest
-from daimon.adapters.teams.__main__ import main
+import uvicorn
+from daimon.adapters.teams.__main__ import _Server, main  # pyright: ignore[reportPrivateUsage]
+from fastapi import FastAPI
 
 
 async def test_main_exits_cleanly_without_teams_settings() -> None:
@@ -28,3 +32,19 @@ async def test_main_requires_crypto_keys_for_token_decryption() -> None:
     ):
         await main()
     assert exc.value.code == 1
+
+
+async def test_serve_returns_after_a_stop_signal() -> None:
+    """The cleanup after `serve` runs only then: uvicorn raises its own signals again."""
+    raised: list[int] = []
+    before = signal.signal(signal.SIGTERM, lambda sig, _frame: raised.append(sig))
+    try:
+        server = _Server(uvicorn.Config(FastAPI(), port=0, log_config=None))
+        serving = asyncio.create_task(server.serve())
+        while not server.started:
+            await asyncio.sleep(0)
+        signal.raise_signal(signal.SIGTERM)
+        await serving
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    assert raised == [], "the signal reached the process, which ends it before the runtime closes"
