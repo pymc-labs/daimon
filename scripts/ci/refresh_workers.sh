@@ -13,12 +13,18 @@ cd /etc/daimon
 
 # The VM's own service account, without gcloud: starting that takes this small machine
 # seconds of CPU, which loading the release needs. The token stays in a folder only root
-# reads: neither the log nor a command line shows it.
+# reads: neither the log nor a command line shows it. Never add `-v` to these curl calls: it
+# prints the token, and the deploy log is public.
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-token=$(curl -fsS --max-time 10 --retry 3 --retry-connrefused -H "Metadata-Flavor: Google" \
-  http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token |
-  python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')
+unread() {
+  echo "could not read $1" >&2
+  return 1
+}
+curl -fsS --max-time 10 --retry 3 --retry-connrefused -H "Metadata-Flavor: Google" -o "$tmp/token" \
+  http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token ||
+  unread "the machine's own token"
+token=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])' <"$tmp/token")
 printf 'Authorization: Bearer %s\n' "$token" >"$tmp/header"
 printf %s "$token" |
   DOCKER_CONFIG=$tmp docker login -u oauth2accesstoken --password-stdin "${DAIMON_IMAGE%%/*}" >/dev/null
@@ -27,7 +33,8 @@ pull=$!
 
 fetch() {
   curl -fsS --max-time 30 --retry 3 --retry-connrefused -H "@$tmp/header" \
-    -o "$tmp/$1" -w '%{http_code}' "https://storage.googleapis.com/${ASSETS#gs://}/$1"
+    -o "$tmp/$1" -w '%{http_code}' "https://storage.googleapis.com/${ASSETS#gs://}/$1" ||
+    unread "$1 from the assets bucket"
 }
 fetch daimon-refresh-env >/dev/null
 fetch compose.worker.yml >/dev/null

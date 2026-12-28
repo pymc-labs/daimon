@@ -42,7 +42,10 @@ def workers():
 
 if tool == "curl" and args[-1].startswith("http://metadata.google.internal/"):
     assert "Metadata-Flavor: Google" in args, args
-    print(json.dumps({"access_token": token, "expires_in": 3599, "token_type": "Bearer"}))
+    if "the machine's own token" in state["read_errors"]:
+        sys.exit(22)
+    answer = {"access_token": token, "expires_in": 3599, "token_type": "Bearer"}
+    pathlib.Path(args[args.index("-o") + 1]).write_text(json.dumps(answer))
 elif tool == "curl" and args[-1].startswith("https://storage.googleapis.com/assets/"):
     assert "-fsS" in args, "without -f an error page would be saved as the file"
     header = pathlib.Path(args[args.index("-H") + 1].removeprefix("@"))
@@ -51,7 +54,7 @@ elif tool == "curl" and args[-1].startswith("https://storage.googleapis.com/asse
     (here / "token-folder").write_text(str(header.parent))
     name = args[-1].rsplit("/", 1)[1]
     file = here / "bucket" / name
-    status = state["bucket_errors"].get(name, 200 if file.exists() else 404)
+    status = state["read_errors"].get(name, 200 if file.exists() else 404)
     print(status, end="")
     if status != 200:
         sys.exit(22)
@@ -126,7 +129,7 @@ class Machine:
         self.write_state(
             containers=[],
             token="ya29.secret",
-            bucket_errors={},
+            read_errors={},
             labels={"old": NEW_FILE, "new": NEW_FILE},
             broken_images=[],
             missing_images=[],
@@ -233,18 +236,26 @@ def test_without_the_new_compose_file_in_the_bucket_the_old_layout_is_used(
 
 @pytest.mark.parametrize(
     ("file", "status"),
-    [(NEW_FILE, 403), (NEW_FILE, 503), (OLD_FILE, 404), ("daimon-refresh-env", 404)],
+    [
+        (NEW_FILE, 403),
+        (NEW_FILE, 503),
+        (OLD_FILE, 404),
+        ("daimon-refresh-env", 404),
+        ("the machine's own token", 503),
+    ],
 )
 def test_a_file_that_cannot_be_read_changes_nothing(
     running: Machine, file: str, status: int
 ) -> None:
     before = {path: path.read_text() for path in running.etc.iterdir()}
     running.set_secrets("second")
-    running.write_state(bucket_errors={file: status})
+    running.write_state(read_errors={file: status})
 
-    code, out, _ = running.deploy("new")
+    code, out, err = running.deploy("new")
 
     assert code != 0, "only a missing compose file has a fallback"
+    assert f"could not read {file}" in err
+    assert "Traceback" not in err
     assert "::warning::" not in out
     assert {path: path.read_text() for path in running.etc.iterdir()} == before
     assert running.containers() == [("workers", 1, "old")]

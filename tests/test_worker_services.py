@@ -30,6 +30,12 @@ log = structlog.get_logger()
 HERE = Path(__file__).parent
 event.listen(Mapper, "after_configured", lambda: log.info("mappers.configured"))
 
+class Loaded:
+    def __del__(self, write=os.write):
+        write(1, b'{"event": "torn down", "process": "any"}\\n')
+
+loaded = Loaded()
+
 def serve(drained=HERE):
     def stop(*_):
         while not drained.exists():
@@ -151,6 +157,7 @@ async def test_each_service_moves_to_the_new_container_when_the_old_one_lets_go(
             ("stopped", "old"),
             ("serving", "new"),
         ], f"{service}: one copy at a time, and none from the container that was dropped"
+    assert "torn down" not in [line["event"] for line in containers.lines()]
 
 
 async def test_a_crashed_service_starts_again_and_the_others_keep_running(
