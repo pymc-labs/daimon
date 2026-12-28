@@ -8,13 +8,14 @@ from typing import Any, get_args
 
 import pytest
 from daimon.core.tool_safety import ToolSafetyPolicy
-from daimon.core.workflows.spec import Spec, Trigger, WriteScope, parse_spec
+from daimon.core.workflows.spec import AgentNode, Spec, Trigger, WriteScope, parse_spec
 from daimon.core.workflows.taint import untrusted
 from daimon.core.workflows.unattended import (
     Call,
     Writes,
     decide_unattended_call,
     exposed_at_run,
+    preapproved,
     scope_allows,
     waiver_at_run,
     write_rule,
@@ -157,7 +158,7 @@ def _for_each_spec(waiver: str | None) -> Spec:
 def test_a_manual_run_and_a_for_each_waiver_read_alike_in_the_validator_and_at_run() -> None:
     for waiver, exposed in ((None, True), ("reviewed", False)):
         spec = _for_each_spec(waiver)
-        codes = {p.code for p in validate_spec(spec).errors}
+        codes = {p.code for p in validate_spec(spec).warnings}
         assert ("rule_of_two" in codes) is exposed, f"the validator, waiver {waiver}"
         assert exposed_at_run(spec, "each", untrusted_inputs=untrusted("manual")) is exposed, (
             f"the run, waiver {waiver}"
@@ -185,10 +186,13 @@ def test_a_workflow_waiver_lifts_the_rule_of_two_for_every_step_but_not_its_writ
     """The validator and the run agree; the waiver is one grant with no step, every write
     still needs its own grant, and a write it lets through says so (`waived`)."""
     bare = _waived_spec(None)
-    assert {p.node for p in validate_spec(bare).errors if p.code == "rule_of_two"} == {"a", "b"}
+    warned = validate_spec(bare)
+    assert {p.node for p in warned.warnings if p.code == "rule_of_two"} == {"a", "b"}
+    outside = {g.node for g in warned.grants if g.kind == "untrusted_waiver"}
+    assert outside == {"a", "b"}, "with no waiver, publishing approves each step"
     spec = _waived_spec("Calendar invites only; reviewed weekly.")
     checked = validate_spec(spec)
-    assert not [p for p in checked.errors if p.code == "rule_of_two"], checked.errors
+    assert not [p for p in checked.warnings if p.code == "rule_of_two"], checked.warnings
     grants = {(g.kind, g.node) for g in checked.grants}
     assert ("untrusted_waiver", None) in grants, grants
     assert {("unattended_write", "a"), ("unattended_write", "b")} <= grants, "writes need grants"
@@ -227,3 +231,22 @@ def test_every_start_path_counts_inputs_as_untrusted_as_the_taint_rule_does() ->
     assert (
         "untrusted_inputs=trigger.kind in UNTRUSTED_TRIGGERS" in (root / "triggers.py").read_text()
     )
+
+
+@pytest.mark.parametrize(
+    ("step", "approved"),
+    [
+        ({"writes": {"crm/set": "allow"}}, True),
+        ({"writes": {"crm/set": "allow"}, "tools": ["crm/get"]}, False),
+        ({"writes": "allow", "tools": ["crm/set"]}, True),
+        ({"writes": {"*": "allow"}, "tools": ["crm/set"]}, True),
+        ({"writes": "allow"}, False),
+        ({"writes": {"*": "allow"}}, False),
+        ({"writes": {"crm/set": "ask"}}, False),
+    ],
+)
+def test_publishing_approves_only_a_tool_the_step_names(
+    step: dict[str, Any], approved: bool
+) -> None:
+    node = AgentNode.model_validate({"kind": "agent", "instructions": "Go"} | step)
+    assert preapproved(node, "crm/set") is approved

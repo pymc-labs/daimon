@@ -146,6 +146,25 @@ def test_native_readback_canonicalization_never_erases_a_widening(fault):
     assert native_tools_match(expected, observed) is (fault is None)
 
 
+@pytest.mark.parametrize(
+    ("policy", "matches"),
+    [(None, True), ("always_allow", True), ("always_ask", False), ("auto", False)],
+)
+def test_custom_tool_readback_does_not_erase_a_permission_gate(policy, matches):
+    from mux.drivers.anthropic.resources.agents import native_tools_match
+
+    expected = {
+        "type": "custom",
+        "name": "weather",
+        "description": "Weather",
+        "input_schema": {"type": "object"},
+    }
+    if policy is not None:
+        expected["permission_policy"] = {"type": policy}
+    observed = {**expected, "permission_policy": {"type": "always_allow"}}
+    assert native_tools_match([expected], [observed]) is matches
+
+
 @pytest.mark.parametrize("policy,permission", [("always_allow", "auto"), ("always_ask", "ask")])
 def test_recorded_resolved_defaults_project_unlisted_builtins_exactly(policy, permission):
     tools = json.loads(

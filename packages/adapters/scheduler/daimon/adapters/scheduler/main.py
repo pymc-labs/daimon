@@ -174,6 +174,7 @@ from daimon.core.wizard_sweep import sweep_expired_wizard_sessions
 from daimon.core.workflows import waits as workflow_waits
 from daimon.core.workflows.action_step import ActionStepExecutor
 from daimon.core.workflows.agent_step import AgentStepExecutor, session_files, skill_text
+from daimon.core.workflows.always_allow import always_allow
 from daimon.core.workflows.call_step import WorkflowStepExecutor
 from daimon.core.workflows.code_step import CodeStepExecutor
 from daimon.core.workflows.code_worker import ManagedCodeWorker
@@ -957,9 +958,9 @@ async def _sweep_retention(
 
 
 # Each run lists every vault, and live sessions once a relay vault is old enough.
-# Seeded at import so a restart does not sweep at once.
+# `run` seeds the time so a restart does not sweep at once.
 _RELAY_VAULT_ARCHIVE_INTERVAL = timedelta(minutes=10)
-_last_relay_vault_archive: dict[str, datetime] = {"started": datetime.now(UTC)}
+_last_relay_vault_archive: dict[str, datetime] = {}
 
 
 @scheduler_step
@@ -1910,6 +1911,7 @@ async def run(
     database state as the test's setup code. When provided, ``run`` does
     NOT dispose the engine on exit — the test owns its lifecycle.
     """
+    _last_relay_vault_archive["started"] = datetime.now(UTC)
     parser = argparse.ArgumentParser(prog="daimon-scheduler")
     parser.add_argument("--once", action="store_true", help="Run exactly one tick and exit")
     args = parser.parse_args(argv)
@@ -1918,7 +1920,7 @@ async def run(
     # Configure the JSON log chain BEFORE the first log line so structured output
     # takes effect for the whole process (OB-1; this entrypoint owns the call site
     # since 61 is unexecuted).
-    configure_logging(settings.log.level)
+    configure_logging(settings.log.level, process="scheduler")
     log.info("door.declaration", receivers=door_declaration_digests(settings.mcp_identity))
     init_sentry(
         dsn=settings.sentry.dsn.get_secret_value() if settings.sentry.dsn else None,
@@ -2213,6 +2215,7 @@ async def run(
                     collect_files=functools.partial(session_files, client),
                     skill_text=functools.partial(skill_text, client),
                     targets=lane_turn.targets,
+                    always=functools.partial(always_allow, sm, settings, client),
                 ),
                 "action": ActionStepExecutor(
                     sm,

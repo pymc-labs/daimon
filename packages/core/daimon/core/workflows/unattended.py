@@ -17,6 +17,7 @@ from typing import Final, Literal
 
 from daimon.core.continuity.watch_projection import project
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
+from daimon.core.lead_intake_execution import is_decide_step, is_research_step
 from daimon.core.tool_safety import (
     ToolAnnotations,
     ToolSafetyPolicy,
@@ -28,6 +29,7 @@ from daimon.core.workflows.spec import (
     AgentNode,
     ApprovalNode,
     ArgRule,
+    OtherTools,
     Spec,
     WriteRule,
     WriteScope,
@@ -43,6 +45,10 @@ Verdict = Literal["allow", "propose", "refuse"]
 CREATED: Final = "write.created"
 #: Ledger event: a write an untrusted-input waiver let go out with no person reviewing it.
 WAIVED: Final = "write.waived"
+#: Ledger event: a change about to leave for a company data server, saved before it does.
+CHANGE_SENT: Final = "write.sent"
+#: Ledger event: a sent change that certainly changed nothing.
+CHANGE_FAILED: Final = "write.failed"
 #: One plain address: exactly one `@`, and no display name, quotes, comments, `%` or `!` routes.
 _ADDRESS: Final = re.compile(r"[A-Za-z0-9.#$&*+/=?^_{|}~-]+@([A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+)")
 
@@ -54,11 +60,10 @@ class Call:
     `writes` is what the step may do with writes (an Action under its grant is `allow`);
     `exposed` says untrusted data can steer it in this run (the Rule of Two at run time);
     `approved` says a person approved exactly this call (a bound approval whose hash still
-    matches, or a reviewed proposal). `waived` says untrusted data can steer it but an
-    admin's waiver lets it go unreviewed (`waiver_at_run`); `exposed` is then False. `scopes`
-    are the step's granted `writes_to` (empty
-    while `workflow_scoped_writes` is off) and `created` the ids this run's earlier allowed
-    calls returned, by `server/tool`.
+    matches, or a reviewed proposal). `waived` says untrusted data can steer it but
+    its maker let it go unreviewed; `exposed` is then False. `scopes` are the step's granted
+    `writes_to` (empty while `workflow_scoped_writes` is off) and `created` the ids this
+    run's earlier allowed calls returned, by `server/tool`.
     """
 
     server: str
@@ -73,6 +78,8 @@ class Call:
     args: Mapping[str, JsonValue] = field(default_factory=dict[str, JsonValue])
     scopes: Sequence[WriteScope] = ()
     created: Mapping[str, Collection[str]] = field(default_factory=dict[str, Collection[str]])
+    #: The step's `writes_to` names this tool, so its rule lets out only what a scope covers.
+    limited: bool = False
 
 
 @dataclass(frozen=True)
@@ -101,6 +108,8 @@ def decide_unattended_call(policy: ToolSafetyPolicy, call: Call) -> Decision:
     if call.approved or scope_allows(call.scopes, key, call.args, call.created):
         return Decision("allow")
     granted = call.writes in ("allow", "policy")
+    if granted and call.limited:
+        return Decision("refuse", "outside_limit", "This step's `writes_to` doesn't allow it.")
     if call.writes in ("propose", "ask") or (granted and call.exposed):
         reason = "untrusted" if call.exposed else None
         return Decision("propose", reason, "A person reviews this write before it is sent.")
@@ -114,6 +123,29 @@ def write_rule(writes: StepWrites, tool: str) -> Writes:
     if isinstance(writes, Mapping):
         return writes.get(tool) or writes.get("*") or "refuse"
     return writes or "refuse"
+
+
+def other_tools_of(spec: Spec, node: AgentNode) -> OtherTools:
+    """What a call outside the step's approved tools does: its own word, else the workflow's.
+    A lead intake step has only its own tools."""
+    if is_decide_step(node) or is_research_step(node):
+        return "refuse"
+    return node.other_tools or (spec.defaults and spec.defaults.other_tools) or "refuse"
+
+
+def unset_rule(writes: StepWrites, tool: str) -> bool:
+    """Whether the step's `writes` says nothing about this tool."""
+    if isinstance(writes, Mapping):
+        return tool not in writes and "*" not in writes
+    return writes is None
+
+
+def preapproved(node: AgentNode, tool: str) -> bool:
+    """Whether publishing approved this tool for the step: listed, with its writes allowed. A
+    step with no `tools` list approves only what its `writes` names, never by `*` or a word."""
+    if isinstance(node.tools, list):
+        return tool in node.tools and write_rule(node.writes, tool) == "allow"
+    return isinstance(node.writes, Mapping) and node.writes.get(tool) == "allow"
 
 
 def asks_now(node: AgentNode) -> bool:
@@ -238,9 +270,8 @@ def created_ids(paths: Collection[str], result: JsonValue) -> list[str]:
 def exposed_at_run(
     spec: Spec, node_id: str, *, untrusted_inputs: bool, catalog: Catalog | None = None
 ) -> bool:
-    """Untrusted data reaches this step in this run, and no admin waived it (the step's own
-    waiver or the workflow's). A manual run by anyone but the publisher counts its inputs as
-    untrusted."""
+    """Untrusted data reaches this step in this run, and no waiver covers it (the step's own
+    or the workflow's)."""
     if spec.untrusted_waiver or waiver_of(spec.nodes[node_id]):
         return False
     return node_id in tainted_steps(spec, catalog, untrusted_inputs=untrusted_inputs)

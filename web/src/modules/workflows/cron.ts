@@ -91,8 +91,14 @@ function offset(ts: number, zone: string): number {
   return Date.UTC(p.year!, p.month! - 1, p.day!, p.hour!, p.minute!, p.second!) - Math.floor(ts / 1000) * 1000
 }
 
-/** The next `count` times a cron expression fires in a time zone, as ISO strings; empty when it cannot be read. */
-export function nextFires(cron: string, zone: string, from: number, count = 3): string[] {
+/** Every few weeks, counted from the ISO week (Monday first) of `anchor`, a `YYYY-MM-DD` date. */
+export type Weeks = { every: number; anchor: string }
+
+const monday = (day: Date) => day.getTime() - ((day.getUTCDay() + 6) % 7) * 86_400_000
+
+/** The next `count` times a cron expression fires in a time zone, as ISO strings; empty when it cannot be read.
+ * With `weeks` it fires only in the weeks `n * every` after the anchor's, as the scheduler counts them (`clock.next_slot`). */
+export function nextFires(cron: string, zone: string, from: number, count = 3, weeks?: Weeks): string[] {
   const f = cron.trim().split(/\s+/)
   if (f.length !== 5) return []
   const sets = [field(f[0]!, 0, 59), field(f[1]!, 0, 23), field(f[2]!, 1, 31), field(f[3]!, 1, 12), field(f[4]!.replace(/\b7\b/g, "0"), 0, 6)]
@@ -101,12 +107,17 @@ export function nextFires(cron: string, zone: string, from: number, count = 3): 
   const domAny = f[2] === "*", dowAny = f[4] === "*"
   const out: string[] = []
   const start = new Date(from + offset(from, zone))
+  const first = weeks && monday(new Date(`${weeks.anchor}T00:00:00Z`))
   for (let d = 0; d < 800 && out.length < count; d++) {
     const day = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate() + d))
     const domOk = doms!.has(day.getUTCDate()), dowOk = dows!.has(day.getUTCDay())
     // Cron fires when either day field matches if both are restricted.
     const dayOk = domAny || dowAny ? domOk && dowOk : domOk || dowOk
     if (!mons!.has(day.getUTCMonth() + 1) || !dayOk) continue
+    if (weeks && Number.isFinite(first)) {
+      const week = Math.round((monday(day) - first!) / (7 * 86_400_000))
+      if (week < 0 || week % weeks.every) continue
+    }
     for (const h of [...hours!].sort((a, b) => a - b)) for (const m of [...mins!].sort((a, b) => a - b)) {
       const guess = Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), h, m)
       const at = guess - offset(guess - offset(guess, zone), zone)

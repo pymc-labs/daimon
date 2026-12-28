@@ -90,8 +90,12 @@ Claude, or in private chats only. It only reads.
 ## Data servers in rooms
 
 With Spaces On, a staff member of the one fitting Space can use its data server, a
-[connection](connections.md), with a typed mention in a public thread. A room routine can read on behalf of its owner,
-who must also be a staff member of that Space and able to view the room.
+[connection](connections.md), with a typed mention in a public thread. A room routine on
+Claude, OpenAI or Gemini can read on behalf of its owner, who must also be a staff member of
+that Space and able to view the room. A workflow's Agent step in a room reads under the same
+rules, for whoever published the workflow. In a room only the team
+can read, it can also
+[change data](workflow-access.md#company-data-in-a-step) with the tools its publisher allowed.
 
 If a Space lists rooms, it fits only those rooms and every viewer must hold a member
 or guest role of the Space. If it lists no rooms, it fits rooms pinned to no named Space

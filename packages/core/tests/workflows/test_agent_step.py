@@ -936,7 +936,7 @@ def _crm(tool: str) -> ToolCall:
 @pytest.mark.parametrize(
     ("node", "call", "asked"),
     [
-        ({"writes": {"crm/create_deal": "allow"}}, _crm("create_deal"), True),
+        ({"writes": {"*": "allow"}}, _crm("create_deal"), True),
         ({"writes": {"crm/create_deal": "ask"}}, _crm("create_deal"), True),
         ({"writes": "allow"}, _crm("create_deal"), True),
         ({"writes": {"*": "allow"}}, _crm("search"), True),
@@ -955,7 +955,7 @@ def _crm(tool: str) -> ToolCall:
         ),
     ],
     ids=[
-        "allowed write",
+        "write allowed by *",
         "asked write",
         "after-turn review",
         "read mid-step",
@@ -969,7 +969,8 @@ async def test_a_tool_the_agents_rules_ask_about_is_asked_of_the_steps_reviewers
     node: dict[str, Any], call: ToolCall, asked: bool
 ) -> None:
     """An agent rule's `ask` is asked of the step's reviewers where a person sees the call,
-    and refused where nobody would; a step's own refusal still wins."""
+    and refused where nobody would; a step's own refusal still wins. Publishing answers it
+    only for a tool the step names (`preapproved`)."""
     agent = AgentNode.model_validate({"kind": "agent", "instructions": "x"} | node)
     policy = step_policy(ToolSafetyPolicy(enabled=True, agent_rules=True), agent.writes)
     proposed: list[str] = []

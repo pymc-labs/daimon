@@ -676,7 +676,7 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
             "triggers": [{"id": "s", "kind": "schedule", "cron": "0 9 * * *", "with": {"q": "x"}}],
             "nodes": _FEED,
         },
-        {"error:rule_of_two"},
+        {"warning:rule_of_two"},
     ),
     (
         "M73 a for_each agent with a waiver is exempt",
@@ -1028,7 +1028,7 @@ def test_a_seal_needs_an_admins_grant() -> None:
     assert [g.kind for g in validate_document(spec, None).grants] == ["sealed"]
 
 
-def test_an_own_write_after_an_own_read_breaks_the_rule_of_two(
+def test_an_own_write_after_an_own_read_warns_of_the_rule_of_two(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import MappingProxyType
@@ -1048,4 +1048,4 @@ def test_an_own_write_after_an_own_read_breaks_the_rule_of_two(
     }
     schedule: JsonValue = {"id": "s", "kind": "schedule", "cron": "0 9 * * *", "with": {"q": "x"}}
     nodes: JsonValue = {"a": read, "w": write, "done": {"kind": "finish"}}
-    assert _codes(_with({"triggers": [schedule], "nodes": nodes})) == {"error:rule_of_two"}
+    assert _codes(_with({"triggers": [schedule], "nodes": nodes})) == {"warning:rule_of_two"}

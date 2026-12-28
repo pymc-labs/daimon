@@ -1,6 +1,6 @@
 """Which Discord process may be connected to the gateway.
 
-During a deploy the old and the new Discord process overlap. Only the holder of
+Two Discord processes can run at once, on two machines for example. Only the holder of
 one PostgreSQL session advisory lock (one per database, so one per environment)
 may open the gateway connection. The lock sits on the process's owner
 connection (`hold_worker_owner`), so losing that connection loses the lease.

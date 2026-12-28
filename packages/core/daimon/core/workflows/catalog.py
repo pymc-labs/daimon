@@ -24,7 +24,7 @@ from daimon.core.defaults.ma_index import (
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, strip_tenant_prefix
 from daimon.core.stores import web_people
 from daimon.core.stores import workflow_reads as reads
-from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy, is_daimon_server
+from daimon.core.tool_safety import DeclaredPolicy, ToolCall, ToolSafetyPolicy, is_daimon_server
 from daimon.core.turn.approvals import RuleLookup, rule_for
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.spec import ActionNode, AgentNode, ForEachNode, Spec, parse_spec, slug
@@ -186,10 +186,11 @@ async def _rules(
         step = node.do if isinstance(node, ForEachNode) else node
         if isinstance(step, AgentNode | ActionNode) and (key := agent_of(parsed, step)) in agents:
             named.setdefault(key, set()).update(named_tools(step))
+    data = policy.data_tools if isinstance(policy, DeclaredPolicy) else {}
     found: dict[str, dict[str, Literal["ask", "deny"]]] = {}
     for key, tools in named.items():
         lookup = of(agents[key])
-        theirs = {s.name for s in servers.get(agents[key].id, ()) if s.connection is not None}
+        theirs = {s.name: s for s in servers.get(agents[key].id, ()) if s.connection is not None}
         for tool in sorted(tools):
             server, _, name = tool.rpartition("/")
             call = ToolCall(tool_use_id="", server_name=server, tool_name=name)
@@ -197,6 +198,9 @@ async def _rules(
             rule, _ = await read(policy, call, lookup)
             if rule is not None and rule.rule != "allow":
                 found.setdefault(key, {})[tool] = rule.rule
+            elif data.get(tool) == "read" and server in theirs and name in theirs[server].asks:
+                # No run gets a read of company data that waits for a person.
+                found.setdefault(key, {})[tool] = "ask"
     return found
 
 

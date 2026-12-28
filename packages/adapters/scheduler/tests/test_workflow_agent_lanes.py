@@ -357,7 +357,8 @@ async def test_a_steps_session_signs_in_as_the_person_the_run_runs_as(
 
     executor = AgentStepExecutor(world.sm, settings, turn, clock=clock)
     engine = WorkflowEngine(world.sm, settings, {"agent": executor}, owner="w1", clock=clock)
-    run = await world.run(run_as_account_id=person.id)
+    await world.made_by(person.id)
+    run = await world.run()
     for _ in range(5):
         await run_once(engine)
     done, step = await world.get(run.id), (await world.steps(run.id))["a"]

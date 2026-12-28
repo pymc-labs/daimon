@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable
+from typing import TypedDict
 
 import structlog
 from anthropic import AsyncAnthropic
@@ -126,6 +127,15 @@ async def _untagged(
     return await untag_opted_out(
         sessionmaker, tenant_id=job.tenant_id, platform="discord", text=text
     )
+
+
+class _Previews(TypedDict, total=False):
+    suppress_embeds: bool
+
+
+def _previews(job: DeliveryJob) -> _Previews:
+    """A private job's post shows no link previews: Discord would fetch the address."""
+    return {"suppress_embeds": True} if job.private else {}
 
 
 async def channel_placement(
@@ -390,7 +400,9 @@ def make_discord_poster(
             return True
 
         async def notice(text: str) -> None:
-            await destination.send(content=text, allowed_mentions=discord.AllowedMentions.none())
+            await destination.send(
+                content=text, allowed_mentions=discord.AllowedMentions.none(), **_previews(job)
+            )
 
         async def upload(file: DeliverableFile) -> None:
             await upload_output_file(destination, file)
@@ -448,7 +460,9 @@ def make_discord_poster(
                     return refused
                 if not await may_post():
                     return DeliveryOutcome(status="skipped", note="Fallback DM access changed.")
-                await dm.send(content=chunk, allowed_mentions=discord.AllowedMentions.none())
+                await dm.send(
+                    content=chunk, allowed_mentions=discord.AllowedMentions.none(), **_previews(job)
+                )
             await attach(job, dm, fallback_guard=may_post)
         except (discord.HTTPException, LookupError) as err:
             log.warning(
@@ -549,7 +563,11 @@ def make_discord_poster(
                 for chunk in split_fenced(text, _DISCORD_MAX_CHARS, word_boundary=True):
                     if (refused := await creator_still_cleared(job)) is not None:
                         return refused
-                    await dm.send(content=chunk, allowed_mentions=discord.AllowedMentions.none())
+                    await dm.send(
+                        content=chunk,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                        **_previews(job),
+                    )
                 await attach(job, dm)
             except (discord.HTTPException, LookupError, ValueError, TypeError) as err:
                 log.info(

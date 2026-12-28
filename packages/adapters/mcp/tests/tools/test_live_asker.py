@@ -224,7 +224,12 @@ async def test_a_routine_runs_for_its_owner(turns: Turns) -> None:
         began = await revision_now(session, row)
 
     async with routine_execution(
-        sessions, tenant.id, made.id, lifetime_s=60, revision=revision_of(began)
+        sessions,
+        tenant.id,
+        made.id,
+        lifetime_s=60,
+        started_private=False,
+        revision=revision_of(began),
     ):
         grant = current_intake_execution.get()
         assert grant is not None

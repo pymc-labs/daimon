@@ -18,11 +18,9 @@ exception).
 
 Authorization is requester-only for the env and MCP kinds: `interaction_check`
 compares the clicking user's id against the id the request was minted for,
-and there is deliberately NO admin gate for either — the setup panel's
-mutation buttons are admin-only, but this flow intentionally widens that to
-"whoever the agent was talking to" for one-click UX. Do not "restore" an
-admin check for either of those two kinds without a deliberate decision to
-change that.
+and there is deliberately NO admin gate for either. This flow admits the
+requester for one-click UX. Do not add an admin check for either of those
+two kinds without a deliberate decision to change that.
 
 The repo kind is the deliberate exception: a repo binding changes what code
 the agent clones and runs and, on a shared agent, reaches every member of

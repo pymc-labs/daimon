@@ -331,7 +331,6 @@ async def replay(env: Env, workflow_id: uuid.UUID, key: str, ref: str) -> Delive
             session, tenant_id=trigger.tenant_id, workflow_id=trigger.workflow_id
         )
         assert workflow is not None
-        run_as: uuid.UUID | None = env.who.account_id
         if event.test:
             spec: dict[str, Any] = workflow.draft_spec
         elif workflow.live_version is None or trigger.live is None:
@@ -344,7 +343,7 @@ async def replay(env: Env, workflow_id: uuid.UUID, key: str, ref: str) -> Delive
                 number=workflow.live_version,
             )
             assert live is not None
-            spec, run_as = live.spec, live.published_by_account_id or env.who.account_id
+            spec = live.spec
     if event.payload is None or event.status in ("rejected", "duplicate"):
         raise Refused("Only accepted deliveries can be replayed.")
     config = _named(spec, key) or {}
@@ -359,7 +358,7 @@ async def replay(env: Env, workflow_id: uuid.UUID, key: str, ref: str) -> Delive
         tenant_id=trigger.tenant_id,
         start=runs.Start(
             workflow_id=trigger.workflow_id,
-            run_as_account_id=run_as,
+            run_as_account_id=env.who.account_id,
             triggered_by={
                 "kind": "webhook",
                 "trigger_id": str(trigger.id),

@@ -111,7 +111,7 @@ from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.teams_graph import GraphUnavailable
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from slack_sdk.errors import SlackApiError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -781,6 +781,7 @@ class RoutineView(RoutineRow):
     """A routine as the tools return it: its page on the web when there is one, and whether
     it is opted in to built-in sandbox tools, by its own setting or its agent's."""
 
+    private: bool = Field(default=False, exclude=True)
     web_url: WebUrl = None
     sandbox_tools: bool = False
     moved_to: MovedTo | None = None

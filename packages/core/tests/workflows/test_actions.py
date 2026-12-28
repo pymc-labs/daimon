@@ -6,13 +6,13 @@ from __future__ import annotations
 import ast
 import asyncio
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
-from daimon.core._models import Account
+from daimon.core._models import WorkflowGrant
 from daimon.core.stores import (
     workflow_deliveries,
     workflow_proposals,
@@ -53,8 +53,10 @@ from daimon.core.workflows.agent_step import step_decider
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import AgentNode, parse_spec
 from daimon.core.workflows.unattended import WAIVED, Call, Decision, decide_unattended_call
+from daimon.core.workflows.validate import OUTSIDE_GRANT
 from daimon.testing.workflows import NOW, World, agents_with, make_world
 from pydantic import JsonValue
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 Answers = dict[str, list[engine.Outcome]]
@@ -192,6 +194,11 @@ async def test_3_inbound_lead_sends_exactly_the_approved_email(db_session: Async
     assert wait is not None and wait.shown_hash, "the approval records what it covers"
     async with world.sm() as s:
         [ask] = await workflow_deliveries.deliveries_of_wait(s, approved[0])
+        page = await run_views.step_detail(s, done, "send", None, now=NOW)
+    assert page is not None and page.input == sent
+    [call] = page.activity
+    assert (call.outcome, call.approved_how) == ("done", "once"), "its approval let it go out"
+    assert call.approved_by is not None and call.approved_by.id == str(world.owner)
     text = str(ask.payload["text"])
     assert "Exactly what runs on approval" in text and "lead@example.com" in text, (
         f"the chat ask shows the call as the inbox does: {text}"
@@ -208,17 +215,22 @@ async def test_3_inbound_lead_sends_exactly_the_approved_email(db_session: Async
 async def test_a_workflow_waiver_sends_an_unbound_write_and_records_it_with_its_reason(
     db_session: AsyncSession,
 ) -> None:
-    """Untrusted inputs reach an Action with no approval: refused without a waiver; with the
-    workflow's waiver it goes out, and the ledger names the write and the waiver's reason,
-    once it went out (or may have) and not for a call that failed."""
+    """Untrusted inputs reach an Action with no approval: refused in a version nobody approved
+    it for, as old ones are; with the maker's approval or the workflow's waiver it goes out,
+    and the ledger names the write and why, once it went out (or may have) and not for a call
+    that failed."""
     send = {"kind": "action", "tool": "gmail/send_message", "args": {"to": "${{ inputs.email }}"}}
     nodes = {"send": {**send, "next": "done"}, "done": {"kind": "finish"}}
     reason = "Replies only to the address that wrote in."
-    for waiver in (None, reason):
-        fields = {"untrusted_waiver": waiver} if waiver else {}
+    for waiver, approved in ((None, False), (OUTSIDE_GRANT, True), (reason, True)):
+        fields = {"untrusted_waiver": waiver} if waiver == reason else {}
         world = await make_world(db_session, nodes, "send", spec_fields=fields)
-        granted = await world.grant_all()
-        assert ("untrusted_waiver" in granted) is bool(waiver), granted
+        assert "untrusted_waiver" in await world.grant_all()
+        if not approved:
+            await db_session.execute(
+                delete(WorkflowGrant).where(WorkflowGrant.kind == "untrusted_waiver")
+            )
+            await db_session.commit()
         failed = await world.run(inputs={"email": "lead@example.com"}, untrusted_inputs=True)
         await drive(world, failed.id, {}, Failing(failure=ToolFailed("Down.", sent=False)))
         async with world.sm() as s:
@@ -229,13 +241,13 @@ async def test_a_workflow_waiver_sends_an_unbound_write_and_records_it_with_its_
         step = (await world.steps(run.id))["send"]
         async with world.sm() as s:
             waived = await list_events(s, run.id, types=[WAIVED])
-        if waiver is None:
+        if not approved:
             assert (step.status, tools.calls) == ("failed", []), "the Rule of Two holds"
             assert waived == [], waived
             continue
         assert step.status == "succeeded" and len(tools.calls) == 1, step
         assert [(e.step_key, e.data) for e in waived] == [
-            ("send", {"tool": "gmail/send_message", "waiver": reason})
+            ("send", {"tool": "gmail/send_message", "waiver": waiver})
         ], waived
         cut = await world.run(inputs={"email": "lead@example.com"}, untrusted_inputs=True)
         await drive(world, cut.id, {}, Failing(failure=ToolFailed("Cut off.", sent=True)))
@@ -243,7 +255,7 @@ async def test_a_workflow_waiver_sends_an_unbound_write_and_records_it_with_its_
             maybe = await list_events(s, cut.id, types=[WAIVED])
             shown = [e.detail for e in await run_views.event_views(s, cut) if e.type == WAIVED]
         assert [e.data for e in maybe] == [
-            {"tool": "gmail/send_message", "waiver": reason, "maybe_sent": True}
+            {"tool": "gmail/send_message", "waiver": waiver, "maybe_sent": True}
         ], "a send that may have gone out is recorded as possibly sent"
         assert shown[0].startswith("May have been sent"), shown
 
@@ -298,26 +310,20 @@ async def test_a_waived_auto_review_records_a_write_that_may_have_gone_out(
 async def test_a_workflow_waiver_holds_only_for_the_reason_and_writers_approved(
     db_session: AsyncSession,
 ) -> None:
-    """An admin's publish approves the workflow's waiver; a new reason, a changed tainted writer
+    """The maker's publish approves the workflow's waiver; a new reason, a changed tainted writer
     or a new tainted step writing by operator policy needs a fresh approval, each checked
-    against the approved spec, so the owner cannot publish it alone."""
+    against the approved spec."""
     send = {"kind": "action", "tool": "gmail/send_message", "args": {"to": "${{ inputs.email }}"}}
     nodes = {"send": {**send, "next": "done"}, "done": {"kind": "finish"}}
     email = {"email": {"type": "string"}}
     inputs = {"type": "object", "properties": email, "required": ["email"]}
     fields = {"untrusted_waiver": "Replies only to the address that wrote in.", "inputs": inputs}
     world = await make_world(db_session, nodes, "send", spec_fields=fields)
-    admin = Account(tenant_id=world.tenant_id)
-    db_session.add(admin)
-    await db_session.commit()
     agents = agents_with({"mailer": ["gmail/send_message"]})
     owner = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW, agents)
-    approver = Env(
-        world.sm, world.settings, Who(world.tenant_id, admin.id, admin=True), NOW, agents
-    )
-    await service.publish(approver, world.workflow_id, "Ship")
+    await service.publish(owner, world.workflow_id, "Ship")
     draft = await service.get_draft(owner, world.workflow_id)
-    assert draft.new_grants == [], "the admin's publish approved the waiver"
+    assert draft.new_grants == [], "the maker's publish approved the waiver"
     again = {**send, "args": {"to": "${{ inputs.email }}", "cc": "x@example.com"}}
     policy_step = {
         "kind": "agent", "agent": "mailer", "instructions": "Reply.", "writes": "policy",
@@ -336,9 +342,6 @@ async def test_a_workflow_waiver_holds_only_for_the_reason_and_writers_approved(
         draft = await service.get_draft(owner, world.workflow_id)
         new = [(g.kind, g.node) for g in draft.new_grants]
         assert ("untrusted_waiver", None) in new, f"{change} needs the waiver again: {new}"
-        with pytest.raises(service.Refused, match="Request approval"):
-            await service.publish(owner, world.workflow_id, "Ship")
-        draft = await service.get_draft(owner, world.workflow_id)
     async with world.sm.begin() as s:
         flow = await workflows.get_workflow(
             s, tenant_id=world.tenant_id, workflow_id=world.workflow_id
@@ -357,7 +360,7 @@ async def test_a_workflow_waiver_holds_only_for_the_reason_and_writers_approved(
         await publish_requests.add_grants(
             s, tenant_id=world.tenant_id, workflow_id=flow.id, version=live.number,
             grants=[{"kind": "untrusted_waiver", "node_id": None, "pins": {}}],
-            approved_by=admin.id, now=NOW,
+            approved_by=world.owner, now=NOW,
         )  # fmt: skip
         assert await preflight.missing_grant(*args), "a waiver row with no pin is not held"
 
@@ -963,14 +966,9 @@ async def test_a_write_grant_is_requested_approved_and_carried_over(
         "done": {"kind": "finish"},
     }
     world = await make_world(db_session, nodes, "send")
-    admin = Account(tenant_id=world.tenant_id)
-    db_session.add(admin)
-    await db_session.commit()
     agents = agents_with({"mailer": ["gmail/send_message"]})
     owner = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW, agents)
-    approver = Env(
-        world.sm, world.settings, Who(world.tenant_id, admin.id, admin=True), NOW, agents
-    )
+    agent = replace(owner, who=replace(owner.who, external=True))
 
     async def status() -> str:
         async with world.sm() as s:
@@ -982,12 +980,12 @@ async def test_a_write_grant_is_requested_approved_and_carried_over(
     assert await status() == "needs_review", "the live version lacks its write grant"
     draft = await service.get_draft(owner, world.workflow_id)
     assert [g.kind for g in draft.new_grants] == ["unattended_write"], "the draft says so"
-    with pytest.raises(service.Refused, match="Request approval"):
-        await service.publish(owner, world.workflow_id, "Ship")
-    await service.request_publish(owner, world.workflow_id, "Ship")
-    (item,) = await inbox.list_items(approver)
-    await inbox.decide(approver, uuid.UUID(item.id), inbox.Decide(route="approve"))
-    assert await status() == "live", "the admin's approval granted the write"
+    with pytest.raises(service.Forbidden, match="needs a person"):
+        await service.publish(agent, world.workflow_id, "Ship")
+    await service.request_publish(agent, world.workflow_id, "Ship")
+    (item,) = await inbox.list_items(owner)
+    await inbox.decide(owner, uuid.UUID(item.id), inbox.Decide(route="approve"))
+    assert await status() == "live", "the owner's approval granted the write"
     tools = FakeTools()
     run = await world.run()
     await drive(world, run.id, {}, tools)
@@ -1182,3 +1180,45 @@ async def test_a_lost_worker_runs_a_read_action_again_but_asks_about_a_write(
             world.sm, world.settings, step_id=claimed.step.id, now=NOW + timedelta(minutes=10)
         )
         assert (await world.steps(run.id))["a"].status == status, tool
+
+
+@pytest.mark.parametrize(
+    ("tool", "failure", "outcome"),
+    [
+        (READ, None, "done"),
+        (WRITE, None, "done"),
+        (READ, ToolFailed("Refused."), "failed"),
+        (WRITE, ToolFailed("Dropped.", transient=True), "failed"),
+    ],
+    ids=["read", "write", "failed read", "unknown write"],
+)
+async def test_a_run_keeps_what_an_action_sent_and_who_approved_it(
+    db_session: AsyncSession, tool: str, failure: Exception | None, outcome: str
+) -> None:
+    """The run page shows the stored call, never the arguments worked out again later."""
+    args = {"text": "x" * 3000, "at": "${{ now() }}", "link": "https://x.test/?token=hunter2"}
+    nodes = _one_action(tool, args=args)
+    sealed = {"sealed": True, "visibility": "private"}
+    world = await make_world(db_session, nodes, "a", spec_fields=sealed)
+    await world.grant_all()
+    tools = FakeTools() if failure is None else Failing(failure=failure)
+    run = await world.run(triggered_by={"kind": "person", "account_id": str(world.owner)})
+    claimed = await world.claim(run.id, "a")
+    real = ActionStepExecutor(world.sm, world.settings, tools, clock=lambda: NOW)
+    await runs.execute(world.sm, world.settings, {"action": real}, claimed, clock=lambda: NOW)
+
+    later = NOW + timedelta(days=1)
+    async with world.sm() as s:
+        page = await run_views.step_detail(s, run, "a", None, now=later)
+        other = await run_views.step_detail(s, run, "a", None, now=later, private=True)
+    assert page is not None and other is not None, "the step has run"
+    assert (other.input, other.activity) == ({}, []), "a sealed run shows them to nobody else"
+    [call] = page.activity
+    by = None if tool == READ else str(world.owner)
+    assert (call.tool, call.outcome) == (tool, outcome)
+    assert (call.approved_by and call.approved_by.id, call.approved_how) == (
+        by, None if tool == READ else "publish",
+    )  # fmt: skip
+    assert page.input["at"].startswith(NOW.date().isoformat()), "as it was then"
+    assert "more characters" in page.input["text"], "long values are cut one by one"
+    assert "hunter2" not in str(page), "and no secret is kept"

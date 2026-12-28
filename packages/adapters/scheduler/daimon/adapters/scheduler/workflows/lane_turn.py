@@ -69,6 +69,7 @@ from daimon.core.usage_recording import record_turn_usage
 from daimon.core.workflows import engine
 from daimon.core.workflows.agent_step import LaneReply
 from daimon.core.workflows.code_step import CodeWorkerFailed
+from daimon.core.workflows.delivery import recipient
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.place import (
     StepPlace,
@@ -310,6 +311,7 @@ class HeadlessLaneTurn:
             or platform != "discord"
             or discord is None
             or "run_as" not in posts
+            or recipient(work.run, work.spec) != work.run.run_as_account_id
         ):
             return None
         try:

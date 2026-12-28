@@ -62,11 +62,10 @@ A routine can be converted to a workflow so each message is decided in its own s
    daimon workflows update WORKFLOW_UUID lead_intake.yaml --tenant TENANT_UUID
    ```
 
-3. Have the workflow owner publish it. The publish requests the three Daimon actions and two waivers needed for the message-read and web-research steps. An administrator approves if the owner is not an administrator.
+3. Have the workflow owner publish it. Publishing approves the three Daimon actions and the two waivers the message-read and web-research steps need. Every run then acts as the owner.
 
    ```bash
-   daimon workflows publish WORKFLOW_UUID --tenant TENANT_UUID \
-     --request --as OWNER_UUID
+   daimon workflows publish WORKFLOW_UUID --tenant TENANT_UUID --as OWNER_UUID
    ```
 
 4. Run a test, then resume the workflow:
@@ -108,7 +107,7 @@ When `--deals-from-posts` is on, intake waits for the deal associated with the D
 
 The tools `lead_intake_submit` and `lead_intake_resume` record and recover work. `lead_intake_resolve` records an authorized person's evidence and exact CRM selections before resuming. `lead_intake_get`, `lead_intake_list` and `lead_intake_health` provide private readback. Lists paginate with `after_id` and omit records the caller cannot read; health reports aggregate counts. Every submission that stores nothing receives a reason code.
 
-`lead_intake_decide` decides one message in a workflow step and ends that step. It has no tools beyond those needed for that message, no browser access, no memory and no other skills. An administrator approves the workflow's external-mail access before it runs. The research step receives only the sender's company domain, looks it up online and stores up to five lines for the dossier.
+`lead_intake_decide` decides one message in a workflow step and ends that step. It has no tools beyond those needed for that message, no browser access, no memory and no other skills. Whoever publishes the workflow approves its external-mail access. The research step receives only the sender's company domain, looks it up online and stores up to five lines for the dossier.
 
 ## When intake needs a person
 

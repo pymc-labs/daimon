@@ -2847,9 +2847,8 @@ class DaimonBot(commands.Bot):
             self._startup_replay_started = True
             self._spawn(self._replay_missed_messages())
         # The first on_ready's reconcile tasks are watched so the process logs one
-        # aggregate event when they have all finished (the staging deploy waits on
-        # it before `daimon defaults verify`). The watcher only awaits; it never
-        # holds on_ready or changes what is reconciled.
+        # aggregate event when they have all finished. The watcher only awaits; it
+        # never holds on_ready or changes what is reconciled.
         watch_boot_reconcile = not self._boot_reconcile_watched
         self._boot_reconcile_watched = True
         boot_tasks: list[asyncio.Task[_ReconcileOutcome]] = []

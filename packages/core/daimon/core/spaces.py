@@ -154,13 +154,16 @@ PATHS: Final[Mapping[PathKey, PathRow]] = {
     ("routine", "teams", "channel"): PathRow("none", "outside", NO_FACTS),
     ("routine", "teams", "thread"): PathRow("none", "outside", NO_FACTS),
     ("routine", "teams", None): PathRow("none", "unknown", "no destination recorded"),
+    ("run", "discord", "channel"): PathRow("room facts", _FACTS, "the room a step works in"),
+    ("run", "discord", "thread"): PathRow("room facts", _FACTS, "the thread a step works in"),
+    ("run", "discord", "dm"): PathRow("no place", "private", "a step that works nowhere"),
     ("handle", "mcp", "personal"): PathRow(
         "one person's credential", "private", "a personal connection from an AI app"
     ),
     ("handle", "discord", "bound"): PathRow("room facts", _FACTS, "a key bound to a room"),
     ("handle", "slack", "bound"): PathRow("none", "outside", NO_FACTS),
     ("handle", "teams", "bound"): PathRow("none", "outside", NO_FACTS),
-    ("unknown", None, None): PathRow("none", "unknown", "a gone origin, a workflow, a key"),
+    ("unknown", None, None): PathRow("none", "unknown", "a gone origin, a key"),
 }
 #: A call held to a room is decided as from inside that room.
 HELD_PATH: Final[PathKey] = ("turn", "discord", "channel")
@@ -655,9 +658,9 @@ class Call:
     """The room the call is held to (a held credential's, or an agent kept to its own room)."""
     reach: bool = False
     """Whether the turn origin holds own-DM reach (`TurnOriginRow.own_dm_reach`)."""
-    attended: bool = False
-    """Whether a person started the turn (a job is not): only theirs lifts a limit set by
-    hand, and only theirs reads a pinned room."""
+    whole: bool = False
+    """Whether it may read all its person can (`authz.OwnDmRead.whole`): only then is a limit
+    set by hand lifted and a pinned room read."""
 
 
 class Share(NamedTuple):
@@ -961,7 +964,7 @@ def _policy_reads(
     public: bool,
     asker: str | None,
     reach: bool,
-    attended: bool,
+    whole: bool,
 ) -> bool:
     """The policy's room rule for one channel: `readable_from`, and where that refuses and
     the origin holds own-DM reach, `authorize(READ_CHANNEL)` with the evidence the Discord
@@ -978,7 +981,7 @@ def _policy_reads(
             action=Action.READ_CHANNEL,
             place=AuthzPlace(channel_id=c, parent_channel_id=p, public_thread=public),
             origin_channel_ids=frozenset(),
-            own_dm_read=OwnDmRead("discord", frozenset({c}), attended),
+            own_dm_read=OwnDmRead("discord", frozenset({c}), whole),
         )
     )
 
@@ -992,7 +995,7 @@ def _ruled(
     *,
     asker: str | None = None,
     reach: bool = False,
-    attended: bool = False,
+    whole: bool = False,
 ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """The policy's room rule on top of Discord's: the rooms left, the threads left out
     here, and the only threads let through (the rule is always an allow-list).
@@ -1014,7 +1017,7 @@ def _ruled(
         judged = pol.rules_at(c, p)
         public = p is not None
         return _policy_reads(
-            judged, origin, c, p, public=public, asker=asker, reach=reach, attended=attended
+            judged, origin, c, p, public=public, asker=asker, reach=reach, whole=whole
         ) and (reads is None or reads(c, p, caller_checked=True, public_thread=public))
 
     kept = tuple(r for r in rooms if _room_of(r) not in pol.excluded and ok(_room_of(r), None))
@@ -1255,8 +1258,8 @@ def _private(facts: SpacesSnapshot, pol: _Policy, call: Call) -> Audience:
     if f is None:
         return _nothing("private", STALE)
     reads_chat = call.path[1] in ("discord", "web", "mcp")
-    # A pinned room is read from its Space; its reader's own attended chat reads it too.
-    pinned: frozenset[str] = frozenset() if call.reach and call.attended else pol.pinned_rooms
+    # A pinned room is read from its Space; its reader's own chat or private job reads it too.
+    pinned: frozenset[str] = frozenset() if call.reach and call.whole else pol.pinned_rooms
     rooms = (
         [r for r in _chat_rooms(f, call.asker_discord, None) if _room_of(r) not in pinned]
         if reads_chat
@@ -1270,7 +1273,7 @@ def _private(facts: SpacesSnapshot, pol: _Policy, call: Call) -> Audience:
         call.reads,
         asker=call.asker_discord,
         reach=call.reach,
-        attended=call.attended,
+        whole=call.whole,
     )
     mine = [sp for sp in pol.spaces.values() if _holds(f, call.asker_discord, sp.members)]
     return Audience(

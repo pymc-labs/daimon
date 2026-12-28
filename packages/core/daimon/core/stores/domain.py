@@ -369,6 +369,7 @@ class RoutineRow(BaseModel):
     last_result_tail: str | None
     destination_kind: RoutineDestinationKind | None = None
     destination_id: str | None = None
+    private: bool = False
     delivery_status: RoutineDeliveryStatus | None = None
     delivery_note: str | None = None
     delivery_payload: str | None = None

@@ -1,63 +1,60 @@
 -------------------------- MODULE CiDeployGate --------------------------
 EXTENDS TLC
 
-CONSTANT EarlyTag
-VARIABLES tests, candidate, deploy, canonical
-vars == <<tests, candidate, deploy, canonical>>
+CONSTANTS TagBeforeTests, TagAfterSuperseded
+VARIABLES tests, deploy, canonical
+vars == <<tests, deploy, canonical>>
 
 Init == /\ tests = "pending"
-        /\ candidate = FALSE
         /\ deploy = "idle"
         /\ canonical = FALSE
-
-PublishCandidate ==
-    /\ ~candidate
-    /\ candidate' = TRUE
-    /\ UNCHANGED <<tests, deploy, canonical>>
 
 PassTests ==
     /\ tests = "pending"
     /\ tests' = "passed"
-    /\ UNCHANGED <<candidate, deploy, canonical>>
+    /\ UNCHANGED <<deploy, canonical>>
 
 FailTests ==
     /\ tests = "pending"
     /\ tests' = "failed"
-    /\ UNCHANGED <<candidate, deploy, canonical>>
+    /\ UNCHANGED <<deploy, canonical>>
 
 StartDeploy ==
     /\ deploy = "idle"
-    /\ candidate
-    /\ tests = "passed"
     /\ deploy' = "running"
-    /\ UNCHANGED <<tests, candidate, canonical>>
+    /\ UNCHANGED <<tests, canonical>>
+
+Supersede ==
+    /\ deploy = "idle"
+    /\ deploy' = "superseded"
+    /\ UNCHANGED <<tests, canonical>>
 
 FinishDeploy ==
     /\ deploy = "running"
     /\ deploy' = "passed"
-    /\ UNCHANGED <<tests, candidate, canonical>>
+    /\ UNCHANGED <<tests, canonical>>
 
 FailDeploy ==
     /\ deploy = "running"
     /\ deploy' = "failed"
-    /\ UNCHANGED <<tests, candidate, canonical>>
+    /\ UNCHANGED <<tests, canonical>>
 
 TagCanonical ==
     /\ ~canonical
-    /\ IF EarlyTag THEN candidate ELSE deploy = "passed"
+    /\ \/ deploy = "passed"
+       \/ TagAfterSuperseded /\ deploy = "superseded"
+    /\ TagBeforeTests \/ tests = "passed"
     /\ canonical' = TRUE
-    /\ UNCHANGED <<tests, candidate, deploy>>
+    /\ UNCHANGED <<tests, deploy>>
 
-Next == PublishCandidate \/ PassTests \/ FailTests \/ StartDeploy
+Next == PassTests \/ FailTests \/ StartDeploy \/ Supersede
         \/ FinishDeploy \/ FailDeploy \/ TagCanonical
 Spec == Init /\ [][Next]_vars
 
 TypeOK == /\ tests \in {"pending", "passed", "failed"}
-          /\ candidate \in BOOLEAN
-          /\ deploy \in {"idle", "running", "passed", "failed"}
+          /\ deploy \in {"idle", "running", "passed", "failed", "superseded"}
           /\ canonical \in BOOLEAN
 
 PromotableOnlyAfterStagingPass == canonical => (tests = "passed" /\ deploy = "passed")
-NoDeployAfterTestFailure == tests = "failed" => deploy = "idle"
 
 =========================================================================

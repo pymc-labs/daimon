@@ -351,7 +351,7 @@ def _back(move: Move, **over: Any) -> WorkflowSnapshot:
         id=move.id, tenant_id=flow["tenant_id"], name=flow["name"], status=flow["status"],
         owner_account_id=flow["owner_account_id"], home_channel_id=flow["home_channel_id"],
         made_in=flow["made_in"], converted_from=flow["converted_from"], spec=version["spec"],
-        published_by=version["published_by_account_id"], next_fire_at=trigger["next_fire_at"],
+        maker=version["maker_account_id"], next_fire_at=trigger["next_fire_at"],
         last_fired_slot=trigger["last_fired_slot"], seeded_after=trigger["seeded_after"],
         deliveries=posts, intake=intake,
     )  # fmt: skip

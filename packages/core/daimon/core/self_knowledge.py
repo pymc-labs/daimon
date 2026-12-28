@@ -25,14 +25,20 @@ SELF_KNOWLEDGE_HINT: Final = (
     "answering how Daimon works, how to set it up or why it behaves as it does."
 )
 """The turn controls' note where `self_knowledge` is On: the tools sit behind `search_tools`."""
+PRIVATE_JOB_KNOWLEDGE_HINT: Final = (
+    "This release's docs can be read with read_daimon_docs and search_daimon_docs. "
+    "Read them before answering how Daimon works, how to set it up or why it behaves as it does."
+)
 
 
-def controls_hint(*, on: bool, held: bool, daimon_tools: bool) -> str | None:
+def controls_hint(*, on: bool, held: bool, daimon_tools: bool, private: bool = False) -> str | None:
     """`SELF_KNOWLEDGE_HINT` for a turn's controls where the feature is On, none for a held
     turn (it refuses these tools, `mcp_hold.HELD_TOOL_ALLOWLIST`) or an agent without Daimon's
     tools (an isolated one, `SessionToolset.daimon_tools`). Every renderer of a
     `<turn_controls>` element that opens a person's or a routine's turn calls this."""
-    return SELF_KNOWLEDGE_HINT if on and daimon_tools and not held else None
+    if not on or not daimon_tools or held:
+        return None
+    return PRIVATE_JOB_KNOWLEDGE_HINT if private else SELF_KNOWLEDGE_HINT
 
 
 CONNECTIONS_HINT: Final = (
@@ -45,6 +51,10 @@ RUN_CONNECTIONS_HINT: Final = (
 )
 """Where nobody asks (a routine, a helper) or people from outside read: only what needs no
 question, or was allowed for it before, can be used."""
+PRIVATE_JOB_CONNECTIONS_HINT: Final = (
+    "Some connections may work here. If the work needs one, call what_can_i_use, "
+    "then use_tool only for a listed read."
+)
 CONNECTIONS_OFF_HINT: Final = (
     "Connections are off here, so you have no company data and no other outside tools through "
     "them. If a request needs one, say so, and that an admin can turn Connections on."
@@ -52,7 +62,12 @@ CONNECTIONS_OFF_HINT: Final = (
 
 
 def connections_hint(
-    told: Literal["on", "off"] | None, *, held: bool, daimon_tools: bool, asked: bool
+    told: Literal["on", "off"] | None,
+    *,
+    held: bool,
+    daimon_tools: bool,
+    asked: bool,
+    private: bool = False,
 ) -> str | None:
     """The one line about connections in a turn's controls, called where `controls_hint` is.
     `told` is `tool_gate.connections_told`, so a blocked agent reads nothing about them, not even
@@ -60,6 +75,8 @@ def connections_hint(
     (`daimon_tools` False) has the tools it names in its own list, not behind `call_tool`."""
     if told != "on":
         return CONNECTIONS_OFF_HINT if told == "off" else None
+    if private:
+        return PRIVATE_JOB_CONNECTIONS_HINT if daimon_tools else None
     hint = CONNECTIONS_HINT if asked and not held else RUN_CONNECTIONS_HINT
     return hint if daimon_tools else hint.replace(" with call_tool", "")
 

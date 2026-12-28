@@ -71,6 +71,7 @@ from daimon.core.door_selection import CallWhere
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_rpc import McpStatusError
 from daimon.core.mcp_tool_call import INTERACTIVE_LIMITS, Limits, McpCallError
+from daimon.core.private_job import attached_reads, private_use
 from daimon.core.stores import connection_run_asks
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow
@@ -158,11 +159,13 @@ channel's rules, as for an external server the agent's definition lists."""
 class ByAgent:
     """An agent's use in its running turn, with the access of the person it runs for
     (`turn.person`), None for somebody from outside. `approved` is for a call Daimon makes for the
-    agent (`via` is `run`): a person approved exactly this one."""
+    agent (`via` is `run`): a person approved exactly this one. `private` keeps the job's
+    attached reads on the second lookup before a connection is called."""
 
     turn: AgentTurn
     verdict: Verdict
     approved: bool = False
+    private: bool = False
 
 
 Caller = Person | ByAgent
@@ -481,7 +484,11 @@ async def _reach(deps: CallDeps, caller: Caller, key: str) -> Reach | None:
     use = await agent_use(sessions, deps.settings, caller.turn, now=now)
     if isinstance(use, Refused):
         raise Stop("not_here", use.text)
-    found = await find_here(sessions, caller.turn, use, key)
+    if caller.private:
+        use = private_use(use, attached_reads(deps.settings))
+        found = use.find(key)
+    else:
+        found = await find_here(sessions, caller.turn, use, key)
     if isinstance(found, Refused):
         waits = isinstance(use.named(key), Reach)
         raise Stop("needs_yes" if waits else "not_here", found.text)
@@ -683,17 +690,17 @@ async def _ready(
     rows = await _tool_rows(deps, reach.connection, listed)
     offered = review.tool_standing(listed, rows, tool)
     rule: Rule = "allow"
-    attended, app = True, isinstance(caller, Person)
+    attended, step, app = True, False, isinstance(caller, Person)
     if via == "attached":
         reads = offered is not None and offered.reads
         via, app = ("use_tool" if reads else "make_change"), False
     if placed:
         _check_place(deps, caller, reach.connection, offered)
     if isinstance(caller, ByAgent) and arguments is not None:
-        attended = caller.turn.asks or caller.approved
+        attended, step = caller.turn.asks or caller.approved, caller.turn.where == "step"
         if offered is not None:
             rule = await caller.verdict(reach, offered, arguments)
-    decision = decide_call(reach, offered, via, app=app, rule=rule, attended=attended)
+    decision = decide_call(reach, offered, via, app=app, rule=rule, attended=attended, step=step)
     if decision.verdict == "refuse":
         raise Stop(decision.code, decision.text)
     assert offered is not None, "a missing tool was refused above"

@@ -298,8 +298,8 @@ docker compose logs --tail 100 discord
 
 Discord, Slack, Teams, the scheduler and MCP write one JSON line per record,
 including records from libraries. `event` is the message. Each line has
-`logger`, `level`, `severity`, `timestamp` and, for errors, a structured
-`exception` list. After SIGTERM or SIGINT, lines also carry
+`process`, `logger`, `level`, `severity`, `timestamp` and, for errors, a
+structured `exception` list. After SIGTERM or SIGINT, lines also carry
 `shutting_down: true`. Redaction applies to every line.
 
 These events carry identifiers, counts and durations, never message text:

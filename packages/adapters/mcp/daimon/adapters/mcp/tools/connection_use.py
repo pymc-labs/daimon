@@ -21,6 +21,7 @@ from daimon.adapters.mcp.connection_tools import (
     register_connection_tools,
 )
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._call_place import routine_privacy
 from daimon.adapters.mcp.tools._card import require_card_in, require_older_than_card
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
@@ -33,11 +34,13 @@ from daimon.core.connections.agent_use import (
     for_yes,
     named_for_yes,
 )
-from daimon.core.connections.calls import ByAgent, CallDeps, Result
-from daimon.core.connections.decide import Via
+from daimon.core.connections.calls import ByAgent, CallDeps, Result, Verdict
+from daimon.core.connections.decide import Rule, Via
 from daimon.core.connections.model import Offered, Outcome, Person, Reach, Refused
 from daimon.core.connections.skills_knowledge import copy_skill
 from daimon.core.mcp_skills.install import ServerSkill
+from daimon.core.private_job import NEEDS_OWNER_YES, ONLY_TO_OWNER, attached_reads, private_use
+from daimon.core.routine_place import RUN_UNAVAILABLE
 from daimon.core.tool_safety import ToolSafetyPolicy
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -71,6 +74,10 @@ class _Approved(Connection):
 
     async def call(self, tool: str, arguments: Mapping[str, JsonValue], via: Via) -> Result:
         # With nobody there to approve, `calls` refuses what asks first itself.
+        if self.auth.routine_id is not None:
+            live = await routine_privacy(self.runtime, self.auth)
+            if live is None or (self.asking.turn.place.private_job and not live):
+                raise ToolError(RUN_UNAVAILABLE)
         if via == "make_change" and self.asking.turn.asks:
             card = (self.runtime, self.auth, self.asking.origin)
             await require_card_in(*card, tool_name="make_change")
@@ -85,6 +92,12 @@ async def _asks(runtime: McpRuntime, auth: AuthIdentity) -> tuple[CallDeps, Aski
     asking = await live_asker(runtime, auth)
     if asking is None:
         raise ToolError(NOT_AN_AGENT)
+    if (
+        auth.routine_id is not None
+        and auth.routine_started_private is not False
+        and not asking.turn.place.known
+    ):
+        raise ToolError(RUN_UNAVAILABLE)
     return runtime.connections, asking
 
 
@@ -96,33 +109,74 @@ async def _use(deps: CallDeps, asking: Asking) -> AgentUse:
     return use
 
 
+def _said_yes(verdict: Verdict, approved: frozenset[str]) -> Verdict:
+    """A workflow step's approved tools run with no other yes, unless a rule turns them off."""
+
+    async def said(reach: Reach, tool: Offered, arguments: Mapping[str, JsonValue]) -> Rule:
+        rule = await verdict(reach, tool, arguments)
+        yes = rule != "deny" and f"{reach.handle}/{tool.name}" in approved
+        return "alone" if yes else rule
+
+    return said
+
+
 async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     """What the calling agent may use now."""
     deps, asking = await _asks(runtime, auth)
     use = await _use(deps, asking)
+    before_private = use
     policy, listed = runtime.settings.tool_safety, None
+    # The same verified place decided the run's private fact and its revision.
+    private = asking.turn.place.private_job
+    attached: Mapping[str, frozenset[str]] = {}
+    if private:
+        attached = attached_reads(runtime.settings)
+        use = private_use(use, attached)
     if asking.step is not None:
         policy, listed = asking.step.policy, asking.step.tools.tool_allowlist
-    caller = ByAgent(asking.turn, inner_verdict(deps.upstream.sessions, policy, asking.turn))
+    verdict = inner_verdict(deps.upstream.sessions, policy, asking.turn)
+    if asking.step is not None and asking.step.approved:
+        verdict = _said_yes(verdict, asking.step.approved)
+    caller = ByAgent(asking.turn, verdict, private=private)
 
     def using(reach: Reach) -> _Approved | None:
         only = None
         if listed is not None:
             only = frozenset(t.tool for t in listed if t.server == reach.handle)
-            if not only:
-                return None
+        elif private:
+            only = attached.get(reach.connection.signed_server or "", frozenset())
+        if only is not None and not only:
+            return None
         return _Approved(
             deps, caller, reach, reach.handle,
             only=only, runtime=runtime, auth=auth, asking=asking, policy=policy,
+            **({"refusal": ONLY_TO_OWNER} if private else {}),
         )  # fmt: skip
 
     async def by_name(wanted: str) -> Connection | Refused:
-        found = await calls.find_here(deps.upstream.sessions, asking.turn, use, wanted)
-        return found if isinstance(found, Refused) else using(found) or Refused(use.missing)
+        # A private run may refuse a name, but must never leave a first-use ask for anyone.
+        if private:
+            waiting = before_private.named(wanted)
+            if (
+                isinstance(waiting, Reach)
+                and waiting.needs_yes
+                and asking.turn.place.kind == "dm"
+                and attached.get(waiting.connection.signed_server or "")
+            ):
+                return Refused(NEEDS_OWNER_YES)
+        found = (
+            use.find(wanted)
+            if private
+            else await calls.find_here(deps.upstream.sessions, asking.turn, use, wanted)
+        )
+        if isinstance(found, Refused):
+            return Refused(missing) if private else found
+        return using(found) or Refused(missing)
 
+    missing = ONLY_TO_OWNER if private else use.missing
     return Found(
         [source for reach in use.usable if (source := using(reach))],
-        missing=use.missing,
+        missing=missing,
         empty="",  # the closing line says it
         notes=tuple(filter(None, (use.closing, SPACES_UNREAD if use.spaces_unread else None))),
         by_name=by_name,
@@ -146,6 +200,8 @@ async def copy_connection_skill(
     fewer than everyone here, or read with their account: everyone who talks to the agent reads
     it."""
     deps, asking = await _asks(runtime, auth)
+    if asking.turn.place.private_job:
+        raise ToolError(ONLY_TO_OWNER)
     if asking.turn.agent_id != agent_id:
         raise ToolError(ANOTHER_AGENT)
     reach = (await _use(deps, asking)).find(connection)

@@ -49,6 +49,7 @@ from daimon.core.lead_intake_access import (
 from daimon.core.lead_intake_execution import (
     WorkflowExecution,
     current_intake_execution,
+    current_routine_start_private,
     lane_grant,
 )
 from daimon.core.stores.identity import find_platform_principal
@@ -1133,6 +1134,7 @@ async def bind_routine_execution(
     execution_id: UUID,
     *,
     lifetime_s: float,
+    started_private: bool,
     revision: RevisionReader | None = None,
 ) -> AsyncIterator[None]:
     """Issue a known grant and bind it to the turn. Its caller owns retirement. `revision`
@@ -1150,9 +1152,11 @@ async def bind_routine_execution(
             )
         )
     token = current_intake_execution.set((routine_id, execution_id))
+    private_token = current_routine_start_private.set(started_private)
     try:
         yield
     finally:
+        current_routine_start_private.reset(private_token)
         current_intake_execution.reset(token)
 
 
@@ -1176,6 +1180,7 @@ async def routine_execution(
     routine_id: UUID,
     *,
     lifetime_s: float,
+    started_private: bool,
     revision: RevisionReader | None = None,
 ) -> AsyncIterator[None]:
     """A standalone routine grant. Dispatched fires retire it with their outcome."""
@@ -1189,6 +1194,7 @@ async def routine_execution(
             identity,
             lifetime_s=lifetime_s,
             revision=revision,
+            started_private=started_private,
         ):
             yield
         completed = True
@@ -1243,15 +1249,20 @@ async def workflow_execution(
 class RoutineExecutionRead(NamedTuple):
     expires_at: datetime
     revision: str | None
+    tools_digest: str | None = None
 
 
 async def read_routine_execution(
     session: AsyncSession, tenant_id: UUID, routine_id: UUID, execution_id: UUID
 ) -> RoutineExecutionRead | None:
-    """Read the exact fire's expiry and revision in one statement."""
+    """Read the exact fire's expiry, revision and tool list in one statement."""
     row = (
         await session.execute(
-            select(LeadIntakeExecution.expires_at, LeadIntakeExecution.routine_revision).where(
+            select(
+                LeadIntakeExecution.expires_at,
+                LeadIntakeExecution.routine_revision,
+                LeadIntakeExecution.tools_digest,
+            ).where(
                 LeadIntakeExecution.tenant_id == tenant_id,
                 LeadIntakeExecution.routine_id == routine_id,
                 LeadIntakeExecution.id == execution_id,
@@ -1259,6 +1270,23 @@ async def read_routine_execution(
         )
     ).one_or_none()
     return RoutineExecutionRead(*row) if row is not None else None
+
+
+async def record_tools_digest(
+    session: AsyncSession, tenant_id: UUID, routine_id: UUID, execution_id: UUID, digest: str
+) -> bool:
+    """Note the tool list this fire's session took; False when the fire's grant is gone."""
+    noted = await session.execute(
+        update(LeadIntakeExecution)
+        .where(
+            LeadIntakeExecution.tenant_id == tenant_id,
+            LeadIntakeExecution.routine_id == routine_id,
+            LeadIntakeExecution.id == execution_id,
+        )
+        .values(tools_digest=digest)
+        .returning(LeadIntakeExecution.id)
+    )
+    return noted.scalar_one_or_none() is not None
 
 
 async def execution_is_active(
@@ -1284,6 +1312,19 @@ async def workflow_execution_is_active(
 ) -> bool:
     row = await session.get(LeadIntakeExecution, (tenant_id, execution_id))
     return row is not None and row.workflow_run_id == run_id and row.expires_at > datetime.now(UTC)
+
+
+async def workflow_execution_expiry(
+    session: AsyncSession, tenant_id: UUID, run_id: UUID, execution_id: UUID
+) -> datetime | None:
+    """When this run's lane grant ends; None when it is gone or another run's."""
+    return await session.scalar(
+        select(LeadIntakeExecution.expires_at).where(
+            LeadIntakeExecution.tenant_id == tenant_id,
+            LeadIntakeExecution.workflow_run_id == run_id,
+            LeadIntakeExecution.id == execution_id,
+        )
+    )
 
 
 async def purge_expired(session: AsyncSession, now: datetime) -> None:

@@ -429,13 +429,14 @@ class OwnDmRead:
     Built by a caller that holds both facts: the turn's server-set capability (the turn
     origin's `own_dm_reach`, recorded at admission) and `checked`, the exact channel or thread
     ids whose live View, History and thread membership it checked for the caller in this
-    very call. `platform` is the turn origin's. `attended` is whether a person started the
-    turn, not a job. Never built from a model-supplied value.
+    very call. `platform` is the turn origin's. `whole` is whether it may
+    read all its person can: they started the turn, or it is their private job's run with its
+    proof (`routine_approval.private_run`). Never built from a model-supplied value.
     """
 
     platform: str
     checked: frozenset[str]
-    attended: bool = False
+    whole: bool = False
 
 
 @dataclass(frozen=True)
@@ -730,8 +731,8 @@ def own_read(policy: TenantAccessPolicy, req: Request) -> bool:
     agent key or a client) whose turn the caller verified. The caller built the evidence
     only for a turn whose origin holds the capability. A room kept to its own agents stays
     shut. A limit the room facts made is lifted for a chat and a job alike, excluded or not,
-    as before. A limit an admin set by hand is lifted only for a person's own attended chat,
-    and not for an excluded room or one under an excluded room.
+    as before. A limit an admin set by hand is lifted only for a person's own attended chat
+    or private job (`whole`), and not for an excluded room or one under an excluded room.
     """
     evidence = req.own_dm_read
     place = _placed(policy, req.place)
@@ -744,7 +745,7 @@ def own_read(policy: TenantAccessPolicy, req: Request) -> bool:
         and not place.permissions.keeps_content
         and (
             all(channel_rule(policy, i).readers == "any" for i in ids)
-            or (evidence.attended and not any(i in policy.excluded_room_ids for i in ids))
+            or (evidence.whole and not any(i in policy.excluded_room_ids for i in ids))
         )
         and req.subject.platform_user_id is not None
         and not req.subject.via_agent_key

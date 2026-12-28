@@ -37,7 +37,7 @@ from daimon.core.workflows.catalog import AgentLister
 from daimon.core.workflows.routine_translation import STEP
 from daimon.core.workflows.service import Env, Forbidden, Invalid, Refused
 from daimon.core.workflows.spec import AgentNode, parse_spec
-from daimon.testing.builders import new_routine
+from daimon.testing.builders import new_routine, set_routine_private
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.workflows import NOW, agents_with, make_settings
 from mux.contracts.config import BackendConfig
@@ -143,6 +143,22 @@ async def test_routines_that_cannot_move_are_refused(db_session: AsyncSession) -
     member = Env(env.sm, env.settings, Who(env.who.tenant_id, env.who.account_id), NOW)
     with pytest.raises(Forbidden):
         await convert.from_routine(member, plain)
+
+
+async def test_a_private_job_stays_a_routine(db_session: AsyncSession) -> None:
+    """A workflow has no private kind, so a move would lose what its owner chose."""
+    env = await _env(db_session)
+    private = await _routine(
+        db_session, env, created_by_user_id="1001", destination_kind="dm", destination_id="1001"
+    )
+    await set_routine_private(db_session, private)
+    await db_session.commit()
+    for move in (convert.preview, convert.from_routine):
+        with pytest.raises(Refused, match="can make it a shared job first"):
+            await move(env, private)
+    async with env.sm() as s:
+        kept = await routines.get_routine(s, private, tenant_id=env.who.tenant_id)
+    assert kept is not None and kept.private
 
 
 async def test_a_dm_routine_becomes_a_private_step_that_posts_to_the_person_it_runs_as(
@@ -339,9 +355,8 @@ async def test_a_workflow_on_a_multi_week_or_one_time_schedule_does_not_move_bac
         await convert.to_routine(env, flow)
 
 
-async def test_manual_run_runs_as_presser(db_session: AsyncSession) -> None:
-    """A moved routine run by hand runs as whoever pressed it, as any workflow's does; where
-    it works then checks that person (place admission)."""
+async def test_a_run_by_hand_runs_as_the_publisher(db_session: AsyncSession) -> None:
+    """A moved routine run by hand runs as its owner, as when its schedule starts it."""
     env = await _env(db_session)
     tid = env.who.tenant_id
     flow = await convert.from_routine(env, await _routine(db_session, env))
@@ -365,7 +380,7 @@ async def test_manual_run_runs_as_presser(db_session: AsyncSession) -> None:
         ran_as = await db_session.scalar(
             select(WorkflowRun.run_as_account_id).where(WorkflowRun.id == run)
         )
-        assert ran_as == person, "the presser, not the routine's owner"
+        assert ran_as == owner, f"started by {person}"
         await db_session.execute(delete(WorkflowRun).where(WorkflowRun.id == run))
         await db_session.commit()
 

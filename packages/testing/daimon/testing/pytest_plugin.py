@@ -110,12 +110,12 @@ def restoring_structlog_config() -> Iterator[None]:
     try:
         yield
     finally:
-        # `configure_logging` also installs the uncaught-exception hooks, and a
-        # service's shutdown marks every later line; none of that outlives the test.
+        # `configure_logging` also installs the uncaught-exception hooks and names the
+        # process, and a shutdown marks every later line; none of that outlives the test.
         sys.excepthook, threading.excepthook = saved_hooks
         logging_setup = sys.modules.get("daimon.core.logging_setup")
         if logging_setup is not None:
-            logging_setup.clear_shutting_down()
+            logging_setup.clear_process_state()
         observability = sys.modules.get("daimon.core.observability")
         if observability is not None:
             observability.set_unraisable_logger(None)
