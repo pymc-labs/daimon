@@ -25,23 +25,21 @@ async def github_person_mode(
     from daimon.core.features.registry import FEATURES
     from daimon.core.features.resolver import TierValue, resolve_feature
     from daimon.core.ma_identity import derive_agent_uuid
-    from daimon.core.stores.domain import FeatureTarget
-    from daimon.core.stores.feature_values import agent_rows_for_key, get_feature_value
+    from daimon.core.stores.feature_values import list_feature_values
 
     spec = FEATURES["github_user_access"]
     values: list[TierValue] = []
     deployment = deployment_value(None, spec)
     if deployment is not None:
         values.append(deployment)
-    workspace = await get_feature_value(
-        session, tenant_id=tenant_id, target=FeatureTarget("workspace"), key=spec.key
-    )
-    if workspace is not None:
-        values.append(TierValue("workspace", workspace.value, workspace.locked))
-    for row in await agent_rows_for_key(session, tenant_id=tenant_id, key=spec.key):
-        if derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=row.agent_id) == agent_id:
+    for row in await list_feature_values(session, tenant_id=tenant_id, keys=[spec.key]):
+        if row.tier == "workspace":
+            values.append(TierValue("workspace", row.value, row.locked))
+        elif (
+            row.tier == "agent"
+            and derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=row.agent_id) == agent_id
+        ):
             values.append(TierValue("agent", row.value, row.locked))
-            break
     return resolve_feature(spec, values).value  # type: ignore[return-value]
 
 

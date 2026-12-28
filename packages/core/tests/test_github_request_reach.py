@@ -210,6 +210,7 @@ async def test_on_uses_asking_account_and_public_visibility(db_session: AsyncSes
     )
     assert lapsed.state == "waiting" and not lapsed.settled
     assert _levels(lapsed) == {102: "read", 103: "read"}
+    answer.fresh_until = now + timedelta(minutes=75)
     answer.github_user_id = 43
     wrong_number = await request_repositories(
         db_session, tenant_id=tenant.id, agent_id=agent, asker=account.id
