@@ -3207,6 +3207,8 @@ class ResolutionCase:
     after_settlement: str = "none"
     post: str = "result"
     saved_age_hours: int = 0
+    slots_full: bool = False
+    shutdown: bool = False
 
 
 # These are the reachable cells of saved result × block × first read × deadline ×
@@ -3225,12 +3227,22 @@ RESOLUTION_CASES = [
         saved_age_hours=25,
     ),
     ResolutionCase("b_retryable_first_read_past_deadline", "provider", "none", "retry", True),
+    ResolutionCase("first_read_timeout_then_completed", "provider", "none", "timeout"),
     ResolutionCase("c_person_stop_completed", "provider", "person", past=True, post="stop"),
     ResolutionCase("c_reviews_off_completed", "provider", "off", post="nothing"),
     ResolutionCase("c_archive_completed", "provider", "archive", post="nothing"),
     ResolutionCase("d_archived_saved_delivery", "delivery", "archive", post="nothing"),
     ResolutionCase("e_excluded_repository_recovery", "provider", "excluded", post="nothing"),
     ResolutionCase("plain_result_future", "plain", "none"),
+    ResolutionCase("slots_full_saved_plain", "plain", "none", slots_full=True),
+    ResolutionCase("shutdown_at_plain_commit", "plain", "none", shutdown=True),
+    ResolutionCase(
+        "permanent_post_refusal_keeps_paid_result",
+        "plain",
+        "none",
+        after_settlement="permanent",
+        post="failed_saved",
+    ),
     ResolutionCase("plain_result_past_deadline", "plain", "none", past=True),
     ResolutionCase("completed_run_future", "provider", "none"),
     ResolutionCase("completed_run_past_deadline", "provider", "none", past=True),
@@ -3405,6 +3417,22 @@ async def test_one_leased_resolution_rule_for_recovery(world: World, case: Resol
     )
     if case.saved in ("provider", "provider_running"):
         runner.worker = NeonWorker(google, poll_s=0.001)
+    if case.first_read == "timeout":
+        original_get = google.get
+        first_get = True
+
+        async def timed_out_get(run_id: str) -> dict[str, Any]:
+            nonlocal first_get
+            if first_get:
+                first_get = False
+                raise TimeoutError
+            return await original_get(run_id)
+
+        google.get = timed_out_get  # type: ignore[method-assign]  # provider timeout boundary
+    if case.slots_full:
+        runner._running[uuid.uuid4()] = asyncio.Event()  # pyright: ignore[reportPrivateUsage]
+    if case.after_settlement == "permanent":
+        world.github.refuse_posts = True
     limited: httpx.AsyncClient | None = None
     if case.after_settlement == "rate" and case.saved == "delivery":
         world.github.limited_posts = 1
@@ -3478,6 +3506,19 @@ async def test_one_leased_resolution_rule_for_recovery(world: World, case: Resol
                 finally:
                     release.set()
                     await clock.finish(runner.wait())
+        elif case.shutdown:
+            async with world.sm.begin() as db:
+                resumed = await store.claim_resume(db, ask_id, owner=runner.owner, now=world.now)
+            assert resumed is not None
+            runner._spending.add(ask_id)  # pyright: ignore[reportPrivateUsage]
+            await runner._resolve(  # pyright: ignore[reportPrivateUsage]
+                resumed,
+                runner._client(resumed),
+                asyncio.Event(),  # pyright: ignore[reportPrivateUsage]
+                resume=True,
+                shutdown=True,
+            )
+            await world.drain(runner)
         else:
             await world.drain(runner)
     finally:
@@ -3491,7 +3532,9 @@ async def test_one_leased_resolution_rule_for_recovery(world: World, case: Resol
         world.now += timedelta(minutes=21) + store.LEASE + timedelta(seconds=1)
         await world.drain(runner)
     # A retryable provider read and a refused post each need the next sweep.
-    if case.first_read == "retry" or case.after_settlement in ("rate", "db"):
+    if case.first_read in ("retry", "timeout") or case.after_settlement in ("rate", "db"):
+        if case.first_read == "timeout":
+            assert not google.deleted_environments
         await world.drain(runner)
     if limited is not None:
         await limited.aclose()
@@ -3519,7 +3562,10 @@ async def test_one_leased_resolution_rule_for_recovery(world: World, case: Resol
         assert row.delivery_payload is not None, "the posted payload records what was sent"
     elif case.post == "failed_saved":
         assert not world.github.reviews and row.plain_result is not None
-        assert row.delivery_payload is None
+        if case.after_settlement == "permanent":
+            assert row.delivery_payload is not None, "the refused result is retained"
+        else:
+            assert row.delivery_payload is None
     elif case.post == "nothing":
         assert not world.github.reviews and not world.github.comments
         assert not world.github.token_bodies and not world.github.archives_read

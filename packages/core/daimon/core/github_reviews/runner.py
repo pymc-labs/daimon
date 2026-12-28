@@ -861,7 +861,9 @@ class ReviewRunner:
                 + store.LEASE
             ):
                 async with self.sm.begin() as db:
-                    if not await store.has_recorded_run(db, ask.id, current.run_id):
+                    if current.run_id is not None and not await store.has_recorded_run(
+                        db, ask.id, current.run_id
+                    ):
                         await store.charge_reserve(
                             db, ask.id, owner=self.owner, markup=self.settings.billing.markup
                         )
