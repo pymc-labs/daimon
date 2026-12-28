@@ -211,9 +211,14 @@ def test_opted_out_duplicate_cannot_relay_credit_to_new_wait(repo: Path) -> None
     assert f"{TEST}:4:" in result.stdout
 
 
-def test_existing_opted_out_wait_keeps_its_own_credit_when_reindented(repo: Path) -> None:
+@pytest.mark.parametrize("plain_first", [False, True])
+def test_existing_opted_out_wait_keeps_its_own_credit_when_reindented(
+    repo: Path, plain_first: bool
+) -> None:
     other = "packages/core/tests/test_other_clock.py"
-    old = HEADER + "    time.sleep(1)  # sleep-ok: deliberate\n    time.sleep(1)\n"
+    opted = "    time.sleep(1)  # sleep-ok: deliberate\n"
+    plain = "    time.sleep(1)\n"
+    old = HEADER + (plain + opted if plain_first else opted + plain)
     commit(repo, {TEST: old})
     base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     new = HEADER + "    if True:\n        time.sleep(1)  # sleep-ok: deliberate\n"
@@ -222,12 +227,13 @@ def test_existing_opted_out_wait_keeps_its_own_credit_when_reindented(repo: Path
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_existing_opted_out_wait_does_not_take_plain_edit_credit(repo: Path) -> None:
-    old = (
-        HEADER
-        + "    await asyncio.wait_for(a(), 5)  # sleep-ok: deliberate\n"
-        + "    await asyncio.wait_for(a(), 5)\n"
-    )
+@pytest.mark.parametrize("plain_first", [False, True])
+def test_existing_opted_out_wait_does_not_take_plain_edit_credit(
+    repo: Path, plain_first: bool
+) -> None:
+    opted = "    await asyncio.wait_for(a(), 5)  # sleep-ok: deliberate\n"
+    plain = "    await asyncio.wait_for(a(), 5)\n"
+    old = HEADER + (plain + opted if plain_first else opted + plain)
     commit(repo, {TEST: old})
     base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     new = (
@@ -674,15 +680,23 @@ def test_unpaid_maximizes_matches_against_brute_force() -> None:
     sys.path.insert(0, str(SCRIPT.parent))
     from check_new_sleeps import Call, unpaid
 
+    def rank(left: Call, right: Call) -> int | None:
+        if left.kind != right.kind:
+            return None
+        local = left.path == right.path and left.scope == right.scope
+        exact = left.exact == right.exact
+        if local and exact and left.opted_out == right.opted_out:
+            return 0
+        if local and exact and not left.opted_out and right.opted_out:
+            return 1
+        if left.opted_out or right.opted_out:
+            return None
+        if local and left.timing == right.timing:
+            return 2
+        return 3 if exact else None
+
     def edge(left: Call, right: Call) -> bool:
-        return left.kind == right.kind and (
-            left.exact == right.exact
-            or (
-                left.path == right.path
-                and left.scope == right.scope
-                and left.timing == right.timing
-            )
-        )
+        return rank(left, right) is not None
 
     def brute_force(old: list[Call], new: list[Call]) -> int:
         @cache
@@ -723,33 +737,41 @@ def test_unpaid_maximizes_matches_against_brute_force() -> None:
                 kind=rng.choice(("asyncio.sleep", "asyncio.wait_for")),
                 timing=rng.choice(("1", "5")),
                 scope=(rng.choice(("test_f", "test_h")),),
+                opted_out=rng.choice((False, False, True)),
+                gap_only=rng.choice((False, True)),
             )
 
         old = [call(index) for index in range(rng.randrange(6))]
         new = [call(index) for index in range(rng.randrange(6))]
 
-        # Rank-zero pairs are final, so maximize only on the calls left after them.
+        # Ranks zero and one are final; maximize only on the calls left after them.
         locked_old: set[int] = set()
         locked_new: set[int] = set()
-        for new_index in sorted(
-            range(len(new)), key=lambda index: (new[index].path, new[index].line, index)
-        ):
-            item = new[new_index]
-            match = next(
-                (
-                    old_index
-                    for old_index, previous in enumerate(old)
-                    if old_index not in locked_old
-                    and previous.path == item.path
-                    and previous.scope == item.scope
-                    and previous.kind == item.kind
-                    and previous.exact == item.exact
-                ),
-                None,
-            )
-            if match is not None:
-                locked_old.add(match)
-                locked_new.add(new_index)
+        order = sorted(
+            range(len(new)),
+            key=lambda index: (
+                new[index].opted_out,
+                not new[index].gap_only,
+                new[index].path,
+                new[index].line,
+                index,
+            ),
+        )
+        for stage in (0, 1):
+            for new_index in order:
+                if new_index in locked_new:
+                    continue
+                match = next(
+                    (
+                        old_index
+                        for old_index, previous in enumerate(old)
+                        if old_index not in locked_old and rank(previous, new[new_index]) == stage
+                    ),
+                    None,
+                )
+                if match is not None:
+                    locked_old.add(match)
+                    locked_new.add(new_index)
         remaining_old = [item for index, item in enumerate(old) if index not in locked_old]
         remaining_new = [item for index, item in enumerate(new) if index not in locked_new]
         missing = unpaid(old, new)

@@ -278,12 +278,12 @@ def priority(previous: Call, item: Call) -> int | None:
     if previous.opted_out:
         return 0 if item.opted_out and same_place and previous.exact == item.exact else None
     if same_place and previous.exact == item.exact:
-        return 0
+        return 1 if item.opted_out else 0
     if item.opted_out:
         return None
     if same_place and previous.timing == item.timing:
-        return 1
-    return 2 if previous.exact == item.exact else None
+        return 2
+    return 3 if previous.exact == item.exact else None
 
 
 def unpaid(old: list[Call], new: list[Call]) -> list[int]:
@@ -349,11 +349,11 @@ def unpaid(old: list[Call], new: list[Call]) -> list[int]:
                     queue.append(previous)
         return False
 
-    for stage in (0, 1, 2):
+    for stage in (0, 1, 2, 3):
         for index in order:
             if matched_old[index] < 0:
                 augment(index, stage)
-        if stage == 0:
+        if stage in (0, 1):
             locked_old = [new_index >= 0 for new_index in owner]
     return [index for index in range(len(new)) if matched_old[index] < 0]
 
