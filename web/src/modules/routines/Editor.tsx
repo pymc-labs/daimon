@@ -118,7 +118,7 @@ export function Editor({ routine, choices, onDone }: { routine?: Routine; choice
       if (dest !== first.dest) { if (dest === NONE) change.clear_destination = true; else if (dest === DM) change.dm = true; else change.destination = dest }
       return api.patch<Routine>(`/api/routines/${routine.id}`, change)
     },
-    onSuccess: (saved) => { void qc.invalidateQueries({ queryKey: ["routines"] }); toast(routine ? "Saved" : "Routine added"); onDone(saved.id) },
+    onSuccess: (saved) => { void qc.invalidateQueries({ queryKey: ["routines"] }); toast(saved.became_shared_because_owner_changed ? "This job became shared because its owner changed." : routine ? "Saved" : "Routine added"); onDone(saved.id) },
   })
   const ready = !!agent && !!message.trim() && !!cron && !!zone
 

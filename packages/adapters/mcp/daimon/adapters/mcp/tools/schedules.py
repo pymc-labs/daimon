@@ -31,6 +31,7 @@ from daimon.adapters.mcp.tools._channel_policy import (
     get_verified_origin,
 )
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._private_argument import private_boolean
 from daimon.adapters.mcp.tools._rule_view import load_isolation_view
 from daimon.adapters.mcp.tools.channels import resolve_place
 from daimon.adapters.mcp.tools.discord._client import (
@@ -56,6 +57,7 @@ from daimon.adapters.mcp.tools.routines import (
     _list_routines_impl,  # pyright: ignore[reportPrivateUsage]
     _update_routine_impl,  # pyright: ignore[reportPrivateUsage]
     _viewed,  # pyright: ignore[reportPrivateUsage]
+    _viewed_change,  # pyright: ignore[reportPrivateUsage]
     _views,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
@@ -94,7 +96,7 @@ from daimon.core.stores.domain import (
 from daimon.core.workflows.agent_step import AUTOMATION_REFUSAL, changes_automation
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 
 Action = Literal["list", "show", "change", "pause", "resume", "run", "remove"]
 Kind = Literal["routine", "reminder", "watch"]
@@ -134,7 +136,7 @@ _NOT_FOR: Final[dict[tuple[Kind, Action], str]] = {
     ("watch", "remove"): "To remove a watch use delete_watch. Nothing was changed.",
 }
 #: The flat fields `set` takes, each one of `update_routine`'s inputs.
-_SET_FIELDS: Final = ("do", "every", "timezone", "deliver", "catch_up", "agent")
+_SET_FIELDS: Final = ("do", "every", "timezone", "deliver", "catch_up", "agent", "private")
 _CATCH_UP: Final[tuple[CatchUpPolicy, ...]] = ("skip", "run-once")
 #: Words that say nothing about which routine or reminder is meant.
 _FILLER: Final = frozenset(
@@ -162,15 +164,15 @@ class ScheduleList(BaseModel):
 class Changed(BaseModel):
     """The fields a change named, before and after it."""
 
-    before: dict[str, str | None]
-    after: dict[str, str | None]
+    before: dict[str, str | bool | None]
+    after: dict[str, str | bool | None]
     routine: RoutineView
 
 
 class Removed(BaseModel):
     kind: Literal["routine", "reminder"]
     id: str
-    remake: dict[str, str]
+    remake: dict[str, str | bool]
     owner: str | None
     note: str = _NOT_BACK
 
@@ -239,6 +241,7 @@ async def _schedule_impl(
     catch_up: CatchUpPolicy | None = None,
     agent: str | None = None,
     origin_context_id: str | None = None,
+    private: bool = False,
 ) -> Timer | RoutineView:
     if (at is None) == (every is None):
         raise ToolError(
@@ -252,6 +255,8 @@ async def _schedule_impl(
     old = "create_timer" if at is not None else "create_routine"
     await _refuse_part(runtime, auth, "schedule", old, origin_context_id)
     if at is not None:
+        if private:
+            raise ToolError("A private job repeats; a one-time reminder cannot be private.")
         return await _reminder(runtime, auth, do, at, deliver, agent, origin_context_id)
     assert every is not None
     if _held(auth):
@@ -261,7 +266,8 @@ async def _schedule_impl(
             "`every` needs `timezone`, an IANA name such as Europe/Berlin. Nothing was saved."
         )
     origin = await get_verified_origin(runtime, auth, origin_context_id)
-    kind, destination_id = await _deliver_place(runtime, auth, deliver or "here", origin)
+    requested_delivery = deliver if deliver is not None else "dm" if private else "here"
+    kind, destination_id = await _deliver_place(runtime, auth, requested_delivery, origin)
     agent_name = agent or (origin.responder_name if origin is not None else None)
     if not agent_name:
         raise ToolError(
@@ -278,6 +284,7 @@ async def _schedule_impl(
         destination_kind=kind,
         destination_id=destination_id,
         origin_context_id=origin_context_id,
+        private=private,
     )
     return await _viewed(runtime, auth, row)
 
@@ -459,7 +466,9 @@ async def _routine_action(
         return Removed(
             kind="routine",
             id=str(row.id),
-            remake={k: v for k, v in _fields(row).items() if v is not None},
+            remake={
+                k: v for k, v in _fields(row).items() if v is not None and (k != "private" or v)
+            },
             owner=row.created_by_user_id,
         )
     if action in ("pause", "resume"):
@@ -477,7 +486,7 @@ def _deliver_of(row: RoutineRow) -> str | None:
     return "dm" if row.destination_kind == "dm" else row.destination_id
 
 
-def _fields(row: RoutineRow) -> dict[str, str | None]:
+def _fields(row: RoutineRow) -> dict[str, str | bool | None]:
     """A routine as schedule's inputs name it."""
     return {
         "do": row.trigger_message,
@@ -486,6 +495,7 @@ def _fields(row: RoutineRow) -> dict[str, str | None]:
         "deliver": _deliver_of(row),
         "catch_up": row.catch_up_policy,
         "agent": row.agent_name,
+        "private": row.private,
     }
 
 
@@ -508,11 +518,17 @@ async def _change(
                 f"`set` takes {fields}, flat and by name; {name!r} is not one of them. "
                 "Nothing was changed."
             )
+        if name == "private":
+            if type(value) is not bool:
+                raise ToolError("`private` in `set` is true or false. Nothing was changed.")
+            continue
         if not isinstance(value, str):
             raise ToolError(
                 f"Each field in `set` is text, flat: {name} is not. Nothing was changed."
             )
-    given: dict[str, str] = {name: str(value) for name, value in changes.items()}
+    given: dict[str, str] = {
+        name: str(value) for name, value in changes.items() if name != "private"
+    }
     catch_up: CatchUpPolicy | None = None
     if "catch_up" in given:
         if given["catch_up"] not in _CATCH_UP:
@@ -525,6 +541,7 @@ async def _change(
         here = given["deliver"].strip().lower() == "here"
         origin = await get_session_turn_origin(runtime, auth) if here else None
         kind, destination_id = await _deliver_place(runtime, auth, given["deliver"], origin)
+    private_change = changes.get("private")
     row = await _update_routine_impl(
         runtime,
         auth,
@@ -536,12 +553,13 @@ async def _change(
         catch_up_policy=catch_up,
         destination_kind=kind,
         destination_id=destination_id,
+        private=private_change if isinstance(private_change, bool) else None,
     )
     old, new = _fields(before), _fields(row)
     return Changed(
-        before={name: old[name] for name in given},
-        after={name: new[name] for name in given},
-        routine=await _viewed(runtime, auth, row),
+        before={name: old[name] for name in changes},
+        after={name: new[name] for name in changes},
+        routine=await _viewed_change(runtime, auth, before, row),
     )
 
 
@@ -784,6 +802,9 @@ def register_schedule_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             CatchUpPolicy | None, Field(description=SCHEDULE_INPUTS["catch_up"])
         ] = None,
         agent: Annotated[str | None, Field(description=SCHEDULE_INPUTS["agent"])] = None,
+        private: Annotated[
+            bool, BeforeValidator(private_boolean), Field(description=SCHEDULE_INPUTS["private"])
+        ] = False,
         origin_context_id: Annotated[
             str | None, Field(description=SCHEDULE_INPUTS["origin_context_id"])
         ] = None,
@@ -798,6 +819,7 @@ def register_schedule_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             deliver=deliver,
             catch_up=catch_up,
             agent=agent,
+            private=private,
             origin_context_id=origin_context_id,
         )
 

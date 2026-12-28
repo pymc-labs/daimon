@@ -51,7 +51,7 @@ from daimon.core.hub_identity import HubTenant
 from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.posted_controls import PostedCard
-from daimon.core.private_job import NEEDS_OWNER_YES
+from daimon.core.private_job import NEEDS_OWNER_YES, tools_digest
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores import connection_approvals, mux_state
 from daimon.core.stores import connections as store
@@ -59,7 +59,7 @@ from daimon.core.stores.accounts import set_role
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import AccountRow, Role, TurnOriginRow
 from daimon.core.stores.host_call_cards import HostCallCardRow, cancel, list_cards
-from daimon.core.stores.lead_intake import routine_execution
+from daimon.core.stores.lead_intake import record_tools_digest, routine_execution
 from daimon.core.stores.routines import create_routine, get_routine
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.thread_sessions import create_thread_session
@@ -538,7 +538,15 @@ async def test_a_private_job_uses_only_the_declared_reads_of_the_attached_server
     scene: Scene, private: bool
 ) -> None:
     """By the job itself, so also for a run whose session never took the list. The server is
-    known by its registered name: here its handle is another."""
+    known by its registered name: here its handle is another. A plain read still runs before
+    the private proof, while a personal read waits for it."""
+    scene.server.names.append("fetch_docket")
+    scene.server.names.append("google_mail_find")
+    scene.server.schemas["fetch_docket"] = {
+        "type": "object",
+        "properties": {"case_id": {"type": "string"}},
+        "required": ["case_id"],
+    }
     tenant = scene.turns.tenant
     async with scene.sessions.begin() as session:
         await store.create_connection(
@@ -560,22 +568,60 @@ async def test_a_private_job_uses_only_the_declared_reads_of_the_attached_server
     [door] = door_settings("records").mcp_identity.doors
     entry = door.model_dump(mode="json")
     entry["channel_scoped"] = False
-    entry["door"]["tools"] = [["list_issues", "read"], ["create_issue", "write"]]
+    entry["door"]["tools"] = [
+        ["list_issues", "read"],
+        ["fetch_docket", "read"],
+        ["google_mail_find", "read"],
+        ["create_issue", "write"],
+    ]
     identity = McpIdentitySettings.model_validate({"servers": [entry]})
     scene.configure(_settings().model_copy(update={"mcp_identity": identity}))
     await scene.allow()
 
     async with _routine_run(scene, made.id) as run:
+        if private:
+            discovery = await scene.call("what_can_i_use", identity=run)
+            assert "list_issues on Tracker" in discovery
+            assert "google_mail_find" not in discovery
+            assert await scene.call("use_tool", READ, identity=run) == "ran list_issues"
+            with pytest.raises(ToolError, match="cannot use your personal reads"):
+                await scene.call(
+                    "use_tool",
+                    {"connection": "Tracker", "tool": "google_mail_find", "arguments": {}},
+                    identity=run,
+                )
+            assert run.execution_id is not None
+            async with scene.sessions.begin() as session:
+                assert await record_tools_digest(
+                    session,
+                    tenant.id,
+                    made.id,
+                    run.execution_id,
+                    tools_digest(scene.turns.runtime.settings),
+                )
         found = await connection_use.look(scene.turns.runtime, run)
         used = {source.handle: source.only for source in found.sources}
         if not private:
             assert used.get("library", "not limited") is None, used
             return
-        assert used == {"tracker": frozenset({"list_issues"})}
-        for call in (CHANGE, READ | {"connection": "library"}):
-            with pytest.raises(ToolError, match="This is a private job"):
-                await scene.call("use_tool", call, identity=run)
-    assert scene.server.called == []
+        assert used == {"tracker": frozenset({"list_issues", "fetch_docket", "google_mail_find"})}
+        discovery = await scene.call("what_can_i_use", identity=run)
+        assert "fetch_docket on Tracker" in discovery
+        assert '"required": ["case_id"]' in discovery
+        assert "find_tools" not in discovery and "create_issue" not in discovery
+        assert (
+            await scene.call(
+                "use_tool",
+                {"connection": "Tracker", "tool": "fetch_docket", "arguments": {"case_id": "Q-12"}},
+                identity=run,
+            )
+            == "ran fetch_docket"
+        )
+        with pytest.raises(ToolError, match="This tool is outside this private job's read list"):
+            await scene.call("use_tool", CHANGE, identity=run)
+        with pytest.raises(ToolError, match="This tool is outside this private job's read list"):
+            await scene.call("use_tool", READ | {"connection": "library"}, identity=run)
+    assert scene.server.called == (["list_issues", "fetch_docket"] if private else [])
 
 
 @pytest.mark.parametrize("destination", ["dm", "channel"])
@@ -604,7 +650,9 @@ async def test_a_private_job_does_not_ask_for_first_use_or_run_unasked(
         with pytest.raises(ToolError) as refused:
             await scene.call("use_tool", READ, identity=run)
         assert str(refused.value) == (
-            NEEDS_OWNER_YES if destination == "dm" else connection_use.ONLY_TO_OWNER
+            NEEDS_OWNER_YES
+            if destination == "dm"
+            else connection_use.PRIVATE_CONNECTION_TOOL_REFUSAL
         )
     async with scene.sessions() as session:
         assert await run_asks(session, kind="routine", place_id=str(routine)) == []
@@ -629,7 +677,7 @@ async def test_a_private_job_without_a_resolved_owner_never_opens_an_admin_ask(
     scene.configure(_settings().model_copy(update={"mcp_identity": identity}))
 
     async with _routine_run(scene, routine) as run:
-        with pytest.raises(ToolError, match="This is a private job"):
+        with pytest.raises(ToolError, match="This tool is outside this private job's read list"):
             await scene.call("use_tool", READ, identity=run)
     async with scene.sessions() as session:
         assert await run_asks(session, kind="routine", place_id=str(routine)) == []

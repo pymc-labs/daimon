@@ -52,6 +52,17 @@ The CLI creates routines for an owner (`daimon routines create`), sets
 below; `--dry-run` saves nothing. The operator may name any agent, counted as the
 owner's own.
 
+### Private jobs
+
+| Task | What happens |
+| --- | --- |
+| Make one | In a Discord chat you started, ask to "make it a private job", or set `private=true` on `schedule` with `every` or on `create_routine`. Only the owner can do this. |
+| Read | A private job can read the owner's mail, calendar, tasks, closed rooms, named document outlines, sheets and slide outlines. Shared jobs cannot use those personal reads. A shared job reporting to its owner's private chat can still read a room limited automatically if the owner can open it. A room an admin restricted needs a private job. |
+| Deliver | A private job reports only to its owner's private chat. `schedule(private=true)` defaults there when `deliver` is omitted. |
+| Switch | Use `schedules` with `action=change` and `set.private=true` or `false`, or ask to "make it a shared job" to restore shared delivery. |
+| Limits | A private job cannot message others, change data or search the web. Slack, Teams and CLI create shared jobs only. |
+| Problem | A private run explains a problem to its owner. Issues use `private_job_agent_elsewhere` or `private_job_reports_elsewhere` when its agent or delivery prevents a run; the panel shows a plain sentence. Choose an agent that can run it or restore delivery to its owner's private chat. |
+
 `schedule` and `create_routine` refuse a caller with no platform identity (a CLI-only
 token), a bad timezone or cron expression, and an agent outside the tenant.
 
@@ -280,10 +291,10 @@ Owner DMs use a plain card for interruptions, reported problems, denied
 admission and balance, cap or budget refusals. For eligible failures the
 agent may write the DM. DM routines send only the owner notice.
 
-A run that could not do its task calls `report_routine_problem`. Admins see it on Issues,
+A shared run that could not do its task calls `report_routine_problem`. Admins see it on Issues,
 and its owner gets one best-effort DM until a run reports none.
 
-The `last_error` values are a closed set: `invoker_not_allowed` (the creator was
+Common `last_error` values include `invoker_not_allowed` (the creator was
 removed from the allowlist), `access_policy_unreadable`, `balance_depleted`,
 `cap_exceeded`, `channel_budget_exceeded`, `owner_lacks_agent_role`, `scheduler_shutdown`,
 `timeout: exceeded <n>s`, and otherwise `<ExceptionType>: <message>` cut to 500

@@ -542,16 +542,17 @@ def render_turn_origin(
             "reason. Earlier messages posted by that account may have come from a different "
             "agent that answered through it then; judge them by what they say."
         )
-    rendered += (
-        "\nUse the explicitly requested target when named; otherwise configure the "
-        "configuration_target. If is_setup is true and no target is selected, ask which "
-        "agent to configure before mutation. Only ordinary chat defaults to the responder. "
-        "Never substitute a "
-        "recreated namesake for a missing identity. Ask one concise question when the "
-        "target is missing or ambiguous. Pass expected_ma_agent_id with target-bearing "
-        "tools. Use set_setup_target to switch this setup conversation's target and "
-        "state the switch briefly. Pass origin_context_id to every tool that takes it."
-    )
+    if not private:
+        rendered += (
+            "\nUse the explicitly requested target when named; otherwise configure the "
+            "configuration_target. If is_setup is true and no target is selected, ask which "
+            "agent to configure before mutation. Only ordinary chat defaults to the responder. "
+            "Never substitute a "
+            "recreated namesake for a missing identity. Ask one concise question when the "
+            "target is missing or ambiguous. Pass expected_ma_agent_id with target-bearing "
+            "tools. Use set_setup_target to switch this setup conversation's target and "
+            "state the switch briefly. Pass origin_context_id to every tool that takes it."
+        )
     if words is not None and origin.platform in CHAT_PLATFORMS:
         rendered += words_sentence(origin.platform)
     if running_on is not None:

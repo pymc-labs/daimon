@@ -137,6 +137,7 @@ from daimon.core.turn.approvals import (
     OwnCardFor,
     RoomWriteHost,
     admitted_page_publish,
+    admitted_person_change,
     agent_rule_lookup,
     attached_pause,
     channel_for_tool_rules,
@@ -2369,6 +2370,7 @@ async def run_prepared_turn_impl(
         origin,
         fragments=prepared.admission.feature_on("origin_fragments"),
         system=prepared.admission.agent.system,
+        private=dm_private_run.get(),
     )
     plans = progress_plans_prefix(
         prepared.admission.resolved("progress_plans"),
@@ -3519,6 +3521,14 @@ async def run_prepared_turn_impl(
                 page_publish_for=lambda call: admitted_page_publish(
                     deps.sessionmaker, prepared.admission, call
                 ),
+                person_call_for=lambda call: admitted_person_change(
+                    call,
+                    platform=platform,
+                    human_invocation=bool(
+                        prepared.admission.grant and prepared.admission.grant.human_invocation
+                    ),
+                    helper=bool(prepared.admission.grant and prepared.admission.grant.asked_by),
+                ),
                 approval_gate_for=lambda: refresh_approval_gate(deps, prepared.admission),
                 server_urls=server_urls,
                 skill_update_for=skill_update_lookup(deps.sessionmaker, tenant_id=tenant_id),
@@ -3948,6 +3958,7 @@ async def run_prepared_turn_impl(
                                     effective_is_admin=recovery_admission.is_admin,
                                     features=recovery_admission.features,
                                     session_state=told_state,
+                                    private=dm_private_run.get(),
                                 )
                                 + "\n"
                             )

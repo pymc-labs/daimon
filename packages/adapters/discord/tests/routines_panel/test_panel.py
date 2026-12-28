@@ -832,6 +832,43 @@ async def test_private_delivery_choice_belongs_to_owner_only(
         assert "Only the routine owner" in interaction.followup.send.await_args.args[0]
 
 
+async def test_panel_cannot_clear_a_private_jobs_delivery(db_session_factory, monkeypatch):
+    from daimon.adapters.discord.routines_panel import panel as panel_mod
+    from daimon.core.stores.routines import get_routine
+    from daimon.testing.factories import make_tenant
+
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        row = await new_routine(
+            session, tenant, created_by_user_id="123", destination_kind="dm", private=True
+        )
+    entry = RoutineEntry(routine=row, agent_name="daimon", glyph=derive_glyph(row), label="job")
+    runtime = _make_runtime()
+    runtime.sessionmaker = db_session_factory
+    view = RoutinesPanelView(_make_state([entry]), runtime=runtime, allowed_user_id=123)
+    picker = next(
+        child for child in view.walk_children() if isinstance(child, panel_mod._DestinationPicker)
+    )
+    picker._values = ["none"]
+    interaction = MagicMock(spec=discord.Interaction)
+    interaction.user.id = 123
+    interaction.response.defer = AsyncMock()
+    interaction.followup.send = AsyncMock()
+    monkeypatch.setattr(panel_mod, "_rerender", AsyncMock())
+    await picker.callback(interaction)
+    async with db_session_factory() as session:
+        saved = await get_routine(session, row.id, tenant_id=tenant.id)
+    assert saved is not None and (saved.private, saved.destination_kind, saved.destination_id) == (
+        True,
+        "dm",
+        "123",
+    )
+    sent = interaction.followup.send.await_args.kwargs["view"]
+    assert "A private job reports to your private chat" in "\n".join(
+        component_text(sent.to_components())
+    )
+
+
 @pytest.mark.parametrize("held", [True, False])
 async def test_private_delivery_for_a_role_gated_agent_needs_the_owners_live_roles(
     db_session_factory, monkeypatch, held
@@ -993,6 +1030,95 @@ async def test_creator_resume_checks_live_roles_after_answering_but_pause_does_n
         interaction.followup.send.assert_awaited_once_with(ROLES_REQUIRED_REFUSAL, ephemeral=True)
 
 
+@pytest.mark.parametrize("private", [False, True], ids=["shared", "private"])
+async def test_panel_resume_refuses_a_later_restricted_dm_source(
+    db_session_factory, private: bool
+) -> None:
+    from daimon.core.access_policy import ChannelRule
+    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.core.stores.routines import get_routine
+    from daimon.testing.factories import make_tenant
+
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id="G1")
+        row = await new_routine(
+            session, tenant, created_by_user_id="123", agent_id="ag", agent_name="daimon",
+            destination_kind="dm", destination_id="123", source_channel_id="456",
+            enabled=False, private=private,
+        )  # fmt: skip
+        await set_access_policy(
+            session,
+            tenant_id=tenant.id,
+            policy=TenantAccessPolicy(channel_rules={"456": ChannelRule(readers="inside")}),
+        )
+
+    entry = RoutineEntry(routine=row, agent_name="daimon", glyph=derive_glyph(row), label="summary")
+    runtime = _make_runtime()
+    runtime.sessionmaker = db_session_factory
+    runtime.anthropic = MagicMock()
+    view = RoutinesPanelView(_make_state([entry]), runtime=runtime, allowed_user_id=123)
+    button = next(child for child in view.walk_children() if isinstance(child, _PauseButton))
+    button._view = view
+    interaction = MagicMock(spec=discord.Interaction)
+    interaction.user = MagicMock(spec=discord.Member)
+    interaction.user.id = 123
+    interaction.guild_id = "G1"
+    interaction.guild.owner_id = 123
+    interaction.user.guild_permissions.administrator = True
+    interaction.user.guild_permissions.manage_guild = True
+    interaction.response.defer = AsyncMock()
+    interaction.response.is_done.return_value = True
+    interaction.followup.send = AsyncMock()
+    await button.callback(interaction)
+    async with db_session_factory() as session:
+        after = await get_routine(session, row.id, tenant_id=tenant.id)
+    assert after is not None and after.enabled is False
+    notice = interaction.followup.send.await_args.kwargs["view"]
+    assert "a routine from a restricted source cannot deliver by DM" in "\n".join(
+        component_text(notice.to_components())
+    )
+
+
+async def test_panel_can_clear_dm_after_source_is_restricted(db_session_factory) -> None:
+    from daimon.adapters.discord.routines_panel import panel as panel_mod
+    from daimon.core.access_policy import ChannelRule
+    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.core.stores.routines import get_routine
+    from daimon.testing.factories import make_tenant
+
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id="G1")
+        row = await new_routine(
+            session, tenant, created_by_user_id="123", agent_id="ag", agent_name="daimon",
+            destination_kind="dm", destination_id="123", source_channel_id="456",
+        )  # fmt: skip
+        await set_access_policy(
+            session, tenant_id=tenant.id,
+            policy=TenantAccessPolicy(channel_rules={"456": ChannelRule(readers="inside")}),
+        )  # fmt: skip
+
+    entry = RoutineEntry(routine=row, agent_name="daimon", glyph=derive_glyph(row), label="summary")
+    runtime = _make_runtime()
+    runtime.sessionmaker = db_session_factory
+    runtime.anthropic = MagicMock()
+    view = RoutinesPanelView(_make_state([entry]), runtime=runtime, allowed_user_id=123)
+    picker = next(
+        child for child in view.walk_children() if isinstance(child, panel_mod._DestinationPicker)
+    )
+    picker._values = ["none"]
+    interaction = MagicMock(spec=discord.Interaction)
+    interaction.user.id = 123
+    interaction.guild_id = "G1"
+    interaction.response.defer = AsyncMock()
+    interaction.response.is_done.return_value = True
+    interaction.followup.send = AsyncMock()
+    interaction.edit_original_response = AsyncMock()
+    await picker.callback(interaction)
+    async with db_session_factory() as session:
+        changed = await get_routine(session, row.id, tenant_id=tenant.id)
+    assert changed is not None and changed.destination_kind is None
+
+
 @pytest.mark.parametrize("clear_first", [False, True])
 @pytest.mark.parametrize("restricted", [False, True])
 async def test_panel_thread_dm_conversion_retains_and_checks_thread(
@@ -1059,7 +1185,8 @@ async def test_panel_thread_dm_conversion_retains_and_checks_thread(
     assert saved.destination_kind == (None if clear_first else "thread" if restricted else "dm")
     assert saved.delivery_payload is None
     if restricted or clear_first:
-        assert "restricted source" in interaction.followup.send.await_args.args[0]
+        sent = interaction.followup.send.await_args.kwargs["view"]
+        assert "restricted source" in "\n".join(component_text(sent.to_components()))
     else:
         assert (saved.channel_id, saved.source_thread_id) == ("456", "789")
         async with db_session_factory.begin() as session:
@@ -1069,7 +1196,8 @@ async def test_panel_thread_dm_conversion_retains_and_checks_thread(
                 policy=TenantAccessPolicy(channel_rules={"789": ChannelRule(readers="inside")}),
             )
         await picker.callback(interaction)
-        assert "restricted source" in interaction.followup.send.await_args.args[0]
+        sent = interaction.followup.send.await_args.kwargs["view"]
+        assert "restricted source" in "\n".join(component_text(sent.to_components()))
 
     from daimon.core.routine_delivery import poll_deliveries_once
 

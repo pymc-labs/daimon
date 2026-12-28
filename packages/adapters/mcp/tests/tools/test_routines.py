@@ -40,7 +40,7 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role, RoutineRow
 from daimon.core.stores.routines import create_routine, get_routine, list_routines_for_tenant
-from daimon.core.stores.turn_origins import create_origin
+from daimon.core.stores.turn_origins import bind_origin_session, create_origin
 from daimon.core.teams_graph import GraphUnavailable
 from daimon.testing.asgi import INIT_BODY, INIT_HEADERS, asgi_lifespan, call_mcp_tool
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
@@ -54,10 +54,93 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ..harness import auth_identity
 
 _create_routine_impl = _routines_mod._create_routine_impl  # pyright: ignore[reportPrivateUsage]
+_private_caller = _routines_mod._private_caller  # pyright: ignore[reportPrivateUsage]
 _delete_routine_impl = _routines_mod._delete_routine_impl  # pyright: ignore[reportPrivateUsage]
 _get_routine_impl = _routines_mod._get_routine_impl  # pyright: ignore[reportPrivateUsage]
 _list_routines_impl = _routines_mod._list_routines_impl  # pyright: ignore[reportPrivateUsage]
 _update_routine_impl = _routines_mod._update_routine_impl  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_owner_transfer_view_says_the_job_was_private(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    before = await create_routine(
+        db_session,
+        tenant_id=tenant.id,
+        created_by_user_id="123",
+        agent_id="ag_resolved",
+        agent_name="daimon",
+        cron_expr="0 9 * * *",
+        timezone_="UTC",
+        trigger_message="original",
+        destination_kind="dm",
+        private=True,
+    )
+    from daimon.core.stores.routines import update_routine
+
+    after = await update_routine(
+        db_session,
+        before.id,
+        tenant_id=tenant.id,
+        trigger_message="new owner",
+        edited_by="456",
+    )
+    assert after is not None
+    await db_session.commit()
+    runtime = _runtime(committing_sessionmaker)
+    runtime.settings.web = None
+    auth = _auth_identity(tenant_id=tenant.id, platform_user_id="456", is_admin=True)
+    view = await _routines_mod._viewed_change(runtime, auth, before, after)  # pyright: ignore[reportPrivateUsage]
+    assert view.became_shared_because_owner_changed
+    assert not view.private
+
+
+async def test_removed_stop_connection_argument_cannot_change_private_kind(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    secret = b"synthetic-routine-test-signing-key"
+    async with build_fake_anthropic(lambda _request: httpx.Response(500)) as client:
+        app = create_mcp_app(
+            settings=Settings(
+                database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://unused/db")),
+                anthropic=AnthropicSettings(api_key=SecretStr("synthetic-test-key")),
+                mcp=McpSettings(
+                    jwt_secret=SecretStr(secret.decode()),
+                    public_url=HttpUrl("https://mcp.test.invalid/mcp"),
+                ),
+                _env_file=None,  # type: ignore[call-arg]
+            ),
+            sessionmaker=committing_sessionmaker,
+            anthropic=client,
+        )
+        async with committing_sessionmaker.begin() as token_db:
+            token = await mint_cli_mcp_token(
+                token_db,
+                account_id=account.id,
+                tenant_id=tenant.id,
+                ttl_days=1,
+                secret=secret,
+                now=datetime.now(UTC),
+            )
+        response = await call_mcp_tool(
+            app,
+            token=token,
+            name="update_routine",
+            arguments={
+                "routine_id": str(uuid.uuid4()),
+                "stop_connection": "Linear",
+                "private": False,
+            },
+        )
+        result = response["result"]
+        assert isinstance(result, dict)
+        [answer] = result["content"]
+        assert "stop_connection" in answer["text"]
+        assert "Unexpected keyword argument" in answer["text"]
 
 
 def _ma_agent(*, agent_id: str, name: str, tenant_id: uuid.UUID) -> dict[str, object]:
@@ -128,6 +211,164 @@ def _auth_identity(
         else derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=talking_to),
         chat_session_id="test-session",
     )
+
+
+@pytest.mark.parametrize("kind", ["agent key", "job run", "client", "no person"])
+async def test_private_save_requires_an_attended_person_not_a_key_or_run(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], kind: str
+) -> None:
+    auth = _auth_identity()
+    if kind == "agent key":
+        auth = dataclasses.replace(auth, agent_id=uuid.uuid4())
+    elif kind == "job run":
+        auth = dataclasses.replace(auth, routine_id=uuid.uuid4(), execution_id=uuid.uuid4())
+    elif kind == "client":
+        auth = dataclasses.replace(auth, foreign_home_id="other")
+    else:
+        auth = dataclasses.replace(auth, platform_user_id=None)
+    caller = await _private_caller(_runtime(committing_sessionmaker), auth)
+    assert not caller.attended_owner
+
+
+@pytest.mark.parametrize(
+    "origin_kind",
+    ["owner", "helper", "foreign", "relay", "eval", "operator", "action", "continuation", "page"],
+)
+async def test_private_save_requires_the_persons_own_attended_turn(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    origin_kind: str,
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    account = await make_account(db_session, tenant=tenant)
+    origin = await create_origin(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account.id,
+        platform="web" if origin_kind == "page" else "discord",
+        parent_channel_id="456",
+        thread_id="456",
+        responder_ma_agent_id="ag_resolved",
+        responder_name="daimon",
+        configuration_target_ma_agent_id=None,
+        configuration_target_name=None,
+        role=Role.USER,
+        expires_at=datetime.now(UTC) + timedelta(minutes=10),
+        now=datetime.now(UTC),
+        sender_foreign=origin_kind == "foreign",
+        shared_channel=False,
+        helper_of=uuid.uuid4() if origin_kind == "helper" else None,
+        attended=True,
+        chat_session_id="test-session",
+    )
+    await bind_origin_session(
+        db_session,
+        origin_id=origin.id,
+        chat_session_id="test-session",
+        human_invocation=origin_kind not in {"continuation", "page"},
+    )
+    await db_session.commit()
+    client = _ma_client_with_agents(
+        [_ma_agent(agent_id="ag_resolved", name="daimon", tenant_id=tenant.id)]
+    )
+    runtime = _runtime(committing_sessionmaker, client=client)
+
+    async def verify_source(
+        _token: object, *, channel_id: str, **_kwargs: object
+    ) -> tuple[str, None]:
+        return channel_id, None
+
+    monkeypatch.setattr(_routines_mod, "verify_discord_source", verify_source)
+    auth = dataclasses.replace(
+        _auth_identity(tenant_id=tenant.id, platform_user_id="123"),
+        account_id=account.id,
+        requester_account_id=account.id if origin_kind == "relay" else None,
+        eval_item_id=uuid.uuid4() if origin_kind == "eval" else None,
+        token_kind="operator" if origin_kind == "operator" else None,
+        action_step=origin_kind == "action",
+    )
+    try:
+        caller = await _private_caller(runtime, auth)
+        assert caller.attended_owner is (origin_kind == "owner")
+        async with committing_sessionmaker.begin() as db:
+            shared = await create_routine(
+                db, tenant_id=tenant.id, created_by_user_id="123",
+                agent_id="ag_resolved", agent_name="daimon", cron_expr="0 9 * * *",
+                timezone_="UTC", trigger_message="shared", destination_kind="dm",
+            )  # fmt: skip
+            private = await create_routine(
+                db, tenant_id=tenant.id, created_by_user_id="123",
+                agent_id="ag_resolved", agent_name="daimon", cron_expr="0 9 * * *",
+                timezone_="UTC", trigger_message="private", destination_kind="dm",
+                private=True,
+            )  # fmt: skip
+
+        async def make() -> RoutineRow:
+            return await _create_routine_impl(
+                runtime,
+                auth,
+                agent_name="daimon",
+                cron_expr="0 9 * * *",
+                timezone="UTC",
+                trigger_message="new private",
+                destination_kind="dm",
+                private=True,
+            )
+
+        async def switch(routine_id: uuid.UUID, value: bool) -> RoutineRow:
+            return await _update_routine_impl(runtime, auth, routine_id=routine_id, private=value)
+
+        if origin_kind == "owner":
+            assert (await make()).private
+            assert (await switch(shared.id, True)).private
+            assert not (await switch(private.id, False)).private
+        else:
+            for attempt in (
+                make,
+                lambda: switch(shared.id, True),
+                lambda: switch(private.id, False),
+            ):
+                with pytest.raises(ToolError, match="Only the owner"):
+                    await attempt()
+    finally:
+        await client.close()
+
+
+async def test_web_chat_private_save_uses_the_web_refusal_at_the_tool(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], db_session: AsyncSession
+) -> None:
+    from daimon.core.private_job_words import PRIVATE_JOB_WEB_REFUSAL
+
+    tenant = await make_tenant(db_session, platform="discord")
+    account = await make_account(db_session, tenant=tenant)
+    origin = await create_origin(
+        db_session, tenant_id=tenant.id, account_id=account.id, platform="web",
+        parent_channel_id="web", thread_id="web-chat", responder_ma_agent_id="ag_resolved",
+        responder_name="daimon", configuration_target_ma_agent_id=None,
+        configuration_target_name=None, role=Role.USER,
+        sender_foreign=False, shared_channel=False,
+        expires_at=datetime.now(UTC) + timedelta(minutes=10), now=datetime.now(UTC),
+        attended=True, chat_session_id="test-session",
+    )  # fmt: skip
+    await bind_origin_session(
+        db_session, origin_id=origin.id, chat_session_id="test-session", human_invocation=True
+    )
+    await db_session.commit()
+    auth = dataclasses.replace(
+        _auth_identity(tenant_id=tenant.id, platform_user_id="123"), account_id=account.id
+    )
+    with pytest.raises(ToolError, match=PRIVATE_JOB_WEB_REFUSAL):
+        await _create_routine_impl(
+            _runtime(committing_sessionmaker),
+            auth,
+            agent_name="daimon",
+            cron_expr="0 9 * * *",
+            timezone="UTC",
+            trigger_message="private",
+            destination_kind="dm",
+            private=True,
+        )
 
 
 async def test_create_routine_stamps_tenant_id_from_token(
@@ -1273,6 +1514,46 @@ async def test_update_routine_sets_and_clears_a_destination(
     )
     assert (cleared.destination_kind, cleared.destination_id) == (None, None), "destination gone"
     assert cleared.channel_id == "55", "clearing the destination keeps the budget channel"
+
+
+@pytest.mark.parametrize("destination", ["clear", "room"])
+async def test_update_routine_can_leave_dm_after_source_is_restricted(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    destination: str,
+) -> None:
+    from daimon.core.access_policy import ChannelRule
+
+    _discord_channels(monkeypatch, {55: _text_channel()})
+    tenant = await make_tenant(db_session)
+    row = await create_routine(
+        db_session, tenant_id=tenant.id, created_by_user_id="123",
+        agent_id="agent_a", agent_name="daimon", cron_expr="0 9 * * *",
+        timezone_="UTC", trigger_message="orig", destination_kind="dm", channel_id="55",
+    )  # fmt: skip
+    await set_access_policy(
+        db_session, tenant_id=tenant.id,
+        policy=TenantAccessPolicy(channel_rules={"55": ChannelRule(readers="inside")}),
+    )  # fmt: skip
+    await db_session.commit()
+    fields = (
+        {"clear_destination": True}
+        if destination == "clear"
+        else {"destination_kind": "channel", "destination_id": "55"}
+    )
+    changed = await _update_routine_impl(
+        _runtime(committing_sessionmaker),
+        _auth_identity(
+            tenant_id=tenant.id,
+            external_id=_GUILD,
+            platform_user_id="123",
+            talking_to="agent_a",
+        ),
+        routine_id=row.id,
+        **fields,
+    )
+    assert changed.destination_kind == (None if destination == "clear" else "channel")
 
 
 @pytest.mark.parametrize(

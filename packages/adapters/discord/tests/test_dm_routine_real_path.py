@@ -2359,6 +2359,9 @@ async def test_a_shared_job_keeps_the_session_it_had_before_private_jobs(harness
     )
     assert _session_arrays(harness, reply.session_id) == expected
     assert _routine_credential_kinds(harness, reply.session_id) == {False}
+    assert "report_routine_problem" in str(
+        harness.upstream.events(reply.session_id, "user.message")
+    )
 
 
 def _routine_credential_kinds(harness: Harness, session_id: str) -> set[bool]:
@@ -2372,6 +2375,23 @@ def _routine_credential_kinds(harness: Harness, session_id: str) -> set[bool]:
         for credential in harness.upstream.credentials[vault].values()
         if credential["metadata"].get("daimon_routine_execution")
     }
+
+
+async def test_a_private_jobs_sent_controls_name_its_connection_tool(harness: Harness):
+    async with harness.factory.begin() as db:
+        await set_feature_value(
+            db, tenant_id=harness.tenant.id, key="agent_connections", value="on",
+            set_by=None, target=FeatureTarget("agent", agent_id="ag_daimon"), surface="cli",
+        )  # fmt: skip
+    row = await _private_row(harness)
+    await harness.fire(row)
+    [sid] = harness.upstream.state.sessions
+    sent = json.dumps(harness.upstream.events(sid, "user.message"))
+    assert "call what_can_i_use" in sent
+    assert "use_tool" in sent
+    assert "call_tool" not in sent
+    assert "set_setup_target" not in sent
+    assert "messaging tools" not in sent
 
 
 @pytest.mark.parametrize("rebuilt", [False, True], ids=["first-session", "rebuilt-session"])
@@ -2394,6 +2414,9 @@ async def test_a_private_jobs_session_takes_only_its_list_before_the_first_send(
 
     async def inspect(upstream: Upstream, sid: str) -> AsyncIterator[bytes]:
         await upstream.wait(lambda: bool(upstream.events(sid, "user.message")))
+        sent = str(upstream.events(sid, "user.message"))
+        assert "report_routine_problem" not in sent
+        assert "final reply to the owner" in sent
         async with harness.factory() as db:
             noted = await db.scalar(
                 text("SELECT tools_digest FROM lead_intake_executions WHERE routine_id = :id"),
@@ -2465,7 +2488,9 @@ async def test_a_private_job_on_another_provider_is_refused_before_any_session(
     await harness.fire(row)
     after = await harness.reload(row)
     assert not harness.upstream.state.sessions
-    assert after is not None and after.last_error == "backend_unsupported"
+    assert after is not None and after.last_error == (
+        "A private job needs an agent on Claude; this agent runs elsewhere."
+    )
     assert after.delivery_status is None
 
 
@@ -2601,7 +2626,9 @@ async def test_a_private_job_that_would_report_to_a_channel_never_runs(harness: 
     await harness.fire(row)
     after = await harness.reload(row)
     assert not harness.upstream.state.sessions
-    assert after is not None and after.last_error == "source_provenance_unknown"
+    assert after is not None and after.last_error == (
+        "A private job reports to your private chat; this one posts in another room."
+    )
 
 
 @pytest.mark.parametrize("private", [False, True], ids=["shared", "private"])

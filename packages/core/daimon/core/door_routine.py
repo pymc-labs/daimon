@@ -26,6 +26,7 @@ from daimon.core.caller_proof import (
     CallerRefused,
     RoutineEvidence,
     classify_caller,
+    shared_dm_read_hint,
 )
 from daimon.core.config import Settings
 from daimon.core.db import read_only_snapshot
@@ -68,6 +69,7 @@ from daimon.core.door_room import (
     routine_thread_parent,
 )
 from daimon.core.door_selection import (
+    PERSONAL_GOOGLE_READS,
     PRIVATE_DRAFT,
     declared_door_choice,
     door_connections,
@@ -92,6 +94,7 @@ from daimon.core.membership_subject import live_member_subject
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.place_decision import Operation
+from daimon.core.private_job_words import SHARED_JOB_HINT
 from daimon.core.routine_approval import proven_private_run, revision_now
 from daimon.core.rule_views import routine_destination_channel
 from daimon.core.session_ports_compat import retrieve_session_record
@@ -339,6 +342,26 @@ async def decide_private_read(
             and personal_google
             and not await proven_private_run(db, settings, credential)
         ):
+            if tool_name in PERSONAL_GOOGLE_READS and credential.hold is None:
+                shared = await get_routine(db, claim[0], tenant_id=credential.tenant_id)
+                if shared is not None and shared_dm_read_hint(shared, tool_name, held=False):
+                    try:
+                        _, shared_origin, _ = await identify_private_read(db, credential=credential)
+                        await _private_proof(
+                            db,
+                            settings=settings,
+                            credential=credential,
+                            claim=claim,
+                            routine=shared,
+                            origin=shared_origin,
+                            tool_name=tool_name,
+                            now=await database_clock(db),
+                        )
+                    except ReadRefused as refused:
+                        if refused.message == SHARED_JOB_HINT:
+                            raise
+                    except ExecutionRefused:
+                        pass
             raise ReadRefused("access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)
         routine = await _dm_routine(db, credential, claim) if claim is not None else None
         try:

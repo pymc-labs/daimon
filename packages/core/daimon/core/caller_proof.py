@@ -16,7 +16,8 @@ from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, DM_SCOPE_PREFIX
 from daimon.core.door_approval import REFUSE_WRITE_NEEDS_PERSON as REFUSE_WRITE_NEEDS_PERSON
 from daimon.core.door_selection import PERSONAL_GOOGLE_READS, PERSONAL_GOOGLE_TOOLS
 from daimon.core.fire.subject import RoutineFacts
-from daimon.core.stores.domain import TurnOriginRow
+from daimon.core.private_job_words import SHARED_JOB_HINT
+from daimon.core.stores.domain import RoutineRow, TurnOriginRow
 
 REFUSE_PERSONAL_GOOGLE_IN_ROOM = "Ask me in your private chat to use your Gmail, Calendar or Tasks."
 REFUSE_NO_ELIGIBLE_SPACE = "I can’t use this data server here."
@@ -127,6 +128,18 @@ _GOOGLE_IN_ROOM = CallerRefused("personal_google_in_room", REFUSE_PERSONAL_GOOGL
 _UNSUPPORTED_GOOGLE = CallerRefused(
     "unsupported_run_personal_google", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE
 )
+_SHARED_JOB_READ = CallerRefused("unsupported_run_personal_google", SHARED_JOB_HINT)
+
+
+def shared_dm_read_hint(routine: RoutineFacts | RoutineRow, tool_name: str, *, held: bool) -> bool:
+    """A shared owner-DM job can recover a listed personal read by becoming private."""
+    return (
+        tool_name in PERSONAL_GOOGLE_READS
+        and not routine.private
+        and routine.destination_kind == "dm"
+        and routine.destination_id == routine.created_by_user_id
+        and not held
+    )
 
 
 def classify_caller(
@@ -153,6 +166,12 @@ def classify_caller(
             and tool_name in PERSONAL_GOOGLE_READS
         )
         if personal_google and not reads_own:
+            if (
+                not evidence.private_run
+                and shared_dm_read_hint(routine, tool_name, held=evidence.held is not None)
+                and isinstance(_classify_routine(evidence, now=now), CallerProof)
+            ):
+                return _SHARED_JOB_READ
             return _UNSUPPORTED_GOOGLE
         return _classify_routine(evidence, now=now)
     return _UNSUPPORTED_GOOGLE if personal_google else _NO_SPACE

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -10,7 +11,9 @@ import pytest
 from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.door_selection import PERSONAL_GOOGLE_READS, PERSONAL_GOOGLE_TOOLS, tool_fit
 from daimon.core.mcp_identity import routine_revision
+from daimon.core.ops_catalog import reason_label
 from daimon.core.private_job import ONLY_TO_OWNER, attached_reads, private_tools, tools_digest
+from daimon.core.private_job_words import SHARED_JOB_HINT, private_destination_refusal
 from daimon.core.routine_approval import private_run, revision_now
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.lead_intake import record_tools_digest
@@ -31,6 +34,28 @@ _OWN_GOOGLE = [
     [t, "read" if t in PERSONAL_GOOGLE_READS or t == "google_file_facts" else "write"]
     for t in sorted(PERSONAL_GOOGLE_TOOLS)
 ]
+
+
+def test_shared_job_hint_promises_only_the_private_reads() -> None:
+    assert "mail, calendar, tasks" in SHARED_JOB_HINT
+    assert "named document outlines, sheets and slide outlines" in SHARED_JOB_HINT
+    assert "closed rooms" in SHARED_JOB_HINT
+    assert "read what you can read" not in SHARED_JOB_HINT
+    assert "Drive" not in SHARED_JOB_HINT
+
+
+def test_private_run_refusals_have_plain_panel_words() -> None:
+    assert reason_label("private_job_reports_elsewhere") == "Private job reports to another room"
+    assert reason_label("private_job_agent_elsewhere") == "Private job needs a different agent"
+    assert private_destination_refusal("123456789012345678").endswith("another room.")
+    assert private_destination_refusal("C0123456789").endswith("another room.")
+    assert private_destination_refusal("19:abc@thread.tacv2").endswith("another room.")
+    assert private_destination_refusal("C01234:1700.001").endswith("another room.")
+    assert private_destination_refusal("raw-room-id").endswith("another room.")
+    assert list(inspect.signature(private_destination_refusal).parameters) == ["destination_id"]
+    assert private_destination_refusal(None) == (
+        "A private job reports to your private chat; this one has no delivery set yet."
+    )
 
 
 def _settings(name: str = "records") -> Settings:
@@ -67,6 +92,46 @@ def test_a_shared_jobs_revision_is_what_it_was_before_private_jobs() -> None:
     shared = routine_revision(_row(), workspace="discord:111")
     assert shared == "895511759bb065044f13497ace9a97a153d3297112dc504cbf0107388c10cbf3"
     assert routine_revision(_row(private=True), workspace="discord:111") != shared
+
+
+async def test_a_copy_is_shared_unless_private_is_requested(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    original = await new_routine(
+        db_session, tenant, created_by_user_id=OWNER, destination_kind="dm", private=True
+    )
+    copy = await new_routine(
+        db_session, tenant, created_by_user_id=OWNER, source_routine_id=original.id
+    )
+    another = await new_routine(
+        db_session, tenant, created_by_user_id=OWNER, destination_kind="dm", private=True
+    )
+    requested = await new_routine(
+        db_session,
+        tenant,
+        created_by_user_id=OWNER,
+        source_routine_id=another.id,
+        destination_kind="dm",
+        private=True,
+    )
+    assert original.private and not copy.private
+    assert requested.private
+
+
+async def test_an_owner_transfer_makes_a_private_job_shared(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    original = await new_routine(
+        db_session, tenant, created_by_user_id=OWNER, destination_kind="dm", private=True
+    )
+    changed = await update_routine(
+        db_session,
+        original.id,
+        tenant_id=tenant.id,
+        trigger_message="another task",
+        edited_by="43",
+    )
+    assert changed is not None
+    assert changed.created_by_user_id == "43"
+    assert not changed.private
 
 
 @pytest.mark.parametrize(

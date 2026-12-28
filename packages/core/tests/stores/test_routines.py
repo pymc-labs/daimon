@@ -14,6 +14,7 @@ import pytest
 import pytest_asyncio
 from daimon.core._models import Routine, Tenant
 from daimon.core.defaults.provisioning import provision_tenant
+from daimon.core.errors import StoreError
 from daimon.core.stores.routines import (
     advance_stale,
     claim_due_fireable,
@@ -76,6 +77,62 @@ async def test_create_round_trip(db_session: AsyncSession, tenant_id: uuid.UUID)
     fetched = await get_routine(db_session, row.id, tenant_id=tenant_id)
     assert fetched is not None, "newly created routine must be fetchable by id"
     assert fetched.id == row.id, "fetched row id must match created row id"
+
+
+async def test_private_destination_is_checked_at_every_store_save(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    with pytest.raises(StoreError, match="A private job reports to your private chat"):
+        await new_routine(
+            db_session, tenant, created_by_user_id="123", destination_kind="channel",
+            destination_id="room", private=True,
+        )  # fmt: skip
+    private = await new_routine(
+        db_session, tenant, created_by_user_id="123", destination_kind="dm", private=True
+    )
+    with pytest.raises(StoreError, match="A private job reports to your private chat"):
+        await update_routine(
+            db_session, private.id, tenant_id=tenant.id, clear_destination=True, edited_by="123"
+        )
+    saved = await get_routine(db_session, private.id, tenant_id=tenant.id)
+    assert saved is not None and (saved.private, saved.destination_kind, saved.destination_id) == (
+        True,
+        "dm",
+        "123",
+    )
+    await db_session.execute(
+        text("UPDATE routines SET destination_kind = NULL, destination_id = NULL WHERE id = :id"),
+        {"id": private.id},
+    )
+    paused = await update_routine(
+        db_session, private.id, tenant_id=tenant.id, edited_by="123", enabled=False
+    )
+    assert paused is not None and not paused.enabled
+    for fields in (
+        {"enabled": True},
+        {"name": "renamed"},
+        {"cron_expr": "0 10 * * *"},
+        {"trigger_message": "new prompt"},
+    ):
+        with pytest.raises(StoreError, match="A private job reports to your private chat"):
+            await update_routine(
+                db_session, private.id, tenant_id=tenant.id, edited_by="123", **fields
+            )
+    with pytest.raises(StoreError, match="A private job reports to your private chat"):
+        await update_routine(
+            db_session, private.id, tenant_id=tenant.id,
+            agent_name="another", edited_by="123",
+        )  # fmt: skip
+
+
+@pytest.mark.parametrize("platform", ["slack", "teams"])
+async def test_store_refuses_private_job_on_app_without_private_delivery(
+    db_session: AsyncSession, platform: str
+) -> None:
+    tenant = await make_tenant(db_session, platform=platform)
+    with pytest.raises(StoreError, match="This chat app cannot deliver a private job"):
+        await new_routine(
+            db_session, tenant, created_by_user_id="123", destination_kind="dm", private=True
+        )
 
 
 async def test_archived_tenant_routine_is_not_claimed(db_session: AsyncSession) -> None:

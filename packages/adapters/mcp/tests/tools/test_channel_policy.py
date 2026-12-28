@@ -39,7 +39,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token, mint_panel_mcp_token
 from daimon.core.platform_words import inside_meaning
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.turn_origins import create_origin
 from daimon.testing.asgi import call_mcp_tool
@@ -401,6 +401,37 @@ def test_read_policy_allows_a_sealed_channel_only_from_inside_it(
         policy=TenantAccessPolicy(sealed_channel_ids=("vault",)), origin_channel_ids=origin
     )
     assert read_policy.allows(channel_id, parent_channel_id) is expected
+
+
+def test_excluded_room_refusal_does_not_suggest_a_private_job() -> None:
+    from daimon.adapters.mcp.tools._channel_policy import ChannelReadRefused
+    from daimon.core.private_job import SHARED_JOB_HINT
+
+    now = dt.datetime.now(dt.UTC)
+    policy = ChannelReadPolicy(
+        policy=TenantAccessPolicy(excluded_room_ids=(_SEALED,), sealed_channel_ids=(_SEALED,)),
+        platform="discord",
+        origin=TurnOriginRow(
+            id=uuid.uuid4(),
+            tenant_id=uuid.uuid4(),
+            account_id=uuid.uuid4(),
+            platform="discord",
+            parent_channel_id=_SEALED,
+            thread_id="dm:owner",
+            responder_ma_agent_id="agent",
+            responder_name="Agent",
+            configuration_target_ma_agent_id=None,
+            configuration_target_name=None,
+            role=Role.USER,
+            created_at=now,
+            expires_at=now + dt.timedelta(hours=1),
+            own_dm_reach=True,
+            attended=False,
+        ),
+    )
+    with pytest.raises(ChannelReadRefused) as refused:
+        policy.require(_SEALED, caller_checked=True)
+    assert str(refused.value) != SHARED_JOB_HINT
 
 
 @pytest.mark.asyncio

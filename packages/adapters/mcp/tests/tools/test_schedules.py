@@ -13,11 +13,13 @@ from unittest.mock import AsyncMock
 
 import daimon.adapters.mcp.tools.routines as routines_mod
 import daimon.adapters.mcp.tools.schedules as schedules_mod
+import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.held_tools import held_tool_refusal
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.channels import Place
+from daimon.adapters.mcp.tools.own_tool_texts import SCHEDULE_TEXT, SCHEDULES_TEXT
 from daimon.adapters.mcp.tools.routine_run import RoutineRunQueued
 from daimon.adapters.mcp.tools.routines import (
     _create_routine_impl,  # pyright: ignore[reportPrivateUsage]
@@ -45,12 +47,14 @@ from daimon.adapters.mcp.tools.watches import list_watches_impl, manage_watch_im
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import set_channel_backend
-from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
+from daimon.core.config import AnthropicSettings, DatabaseSettings, DiscordSettings, Settings
 from daimon.core.continuity import timers
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.continuity.wakes import claim_wake
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
+from daimon.core.discord_membership import verify_discord_source
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.private_job_words import PRIVATE_JOB_CONFIRMATION
 from daimon.core.scope import DeploymentDefault
 from daimon.core.security_audit import capture_decision
 from daimon.core.stores import watches
@@ -69,6 +73,7 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import claim_due_fireable, create_routine, get_routine
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.thread_sessions import create_thread_session
+from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
@@ -267,6 +272,108 @@ async def test_schedule_makes_what_create_timer_and_create_routine_make(world: _
     assert not isinstance(new_routine, Timer)
     assert _saved(new_routine) == _saved(old_routine), "delivered here: this thread"
     assert new_routine.created_by_user_id == "42", "its owner is the person asking"
+
+
+async def test_schedule_private_uses_the_same_owner_gate(world: _World) -> None:
+    async with world.origin() as origin:
+        with pytest.raises(ToolError, match="Only the owner"):
+            await _schedule_impl(
+                world.runtime,
+                world.auth,
+                do="digest",
+                **EVERY,
+                origin_context_id=str(origin.id),
+                private=True,
+            )
+
+
+async def test_schedules_private_switch_uses_the_same_owner_gate(world: _World) -> None:
+    routine = await world.routine()
+    with pytest.raises(ToolError, match="Only the owner"):
+        await _schedules_impl(
+            world.runtime,
+            world.auth,
+            action="change",
+            id=str(routine.id),
+            changes={"private": True},
+        )
+
+
+def test_schedules_tells_agent_when_owner_takeover_makes_job_shared() -> None:
+    assert "This job became shared because its owner changed." in SCHEDULES_TEXT
+
+
+async def test_attended_owner_creates_switches_and_remakes_a_private_schedule(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def discord_channel(request: httpx.Request) -> httpx.Response:
+        channel = request.url.path.rsplit("/", 1)[1]
+        return httpx.Response(
+            200,
+            json={
+                "id": channel,
+                "guild_id": "424242",
+                "type": 11 if channel == THREAD else 0,
+                "parent_id": PARENT,
+            },
+        )
+
+    original_verify = verify_discord_source
+
+    async def verify(token: str, **kwargs: Any) -> tuple[str, str | None]:
+        return await original_verify(
+            token, **kwargs, transport=httpx.MockTransport(discord_channel)
+        )
+
+    monkeypatch.setattr(routines_mod, "verify_discord_source", verify)
+    world.runtime.settings.discord = DiscordSettings(bot_token=SecretStr("offline"))
+    world.auth = replace(world.auth, external_id="424242")
+    assert PRIVATE_JOB_CONFIRMATION in SCHEDULE_TEXT
+    assert PRIVATE_JOB_CONFIRMATION in SCHEDULES_TEXT
+
+    async with world.origin() as origin:
+        async with world.sm.begin() as session:
+            await bind_origin_session(
+                session, origin_id=origin.id, chat_session_id="test-session",
+                human_invocation=True,
+            )  # fmt: skip
+        made = await _schedule_impl(
+            world.runtime, world.auth, do="digest", **EVERY,
+            origin_context_id=str(origin.id), private=True,
+        )  # fmt: skip
+        assert not isinstance(made, Timer) and made.private
+        assert made.destination_kind == "dm" and made.destination_id == "42"
+        assert (await world.stored(made.id)).private  # type: ignore[union-attr]
+        with pytest.raises(ToolError, match="A private job reports to your private chat"):
+            await _schedule_impl(
+                world.runtime, world.auth, do="digest", **EVERY,
+                deliver="here", origin_context_id=str(origin.id), private=True,
+            )  # fmt: skip
+        off = await _schedules_impl(
+            world.runtime, world.auth, action="change", id=str(made.id),
+            changes={"private": False},
+        )  # fmt: skip
+        assert isinstance(off, Changed) and off.after["private"] is False
+        on = await _schedules_impl(
+            world.runtime, world.auth, action="change", id=str(made.id),
+            changes={"private": True},
+        )  # fmt: skip
+        assert isinstance(on, Changed) and on.after["private"] is True
+        with pytest.raises(ToolError, match="one-time reminder cannot be private"):
+            await _schedule_impl(
+                world.runtime, world.auth, do="once", at=_in(hours=2),
+                origin_context_id=str(origin.id), private=True,
+            )  # fmt: skip
+        with pytest.raises(ToolError, match="true or false"):
+            await _schedules_impl(
+                world.runtime, world.auth, action="change", id=str(made.id),
+                changes={"private": "true"},
+            )  # fmt: skip
+        removed = await _schedules_impl(world.runtime, world.auth, action="remove", id=str(made.id))
+        assert isinstance(removed, Removed) and removed.remake["private"] is True
+        shared = await world.routine()
+        gone = await _schedules_impl(world.runtime, world.auth, action="remove", id=str(shared.id))
+        assert isinstance(gone, Removed) and "private" not in gone.remake
 
 
 @pytest.mark.parametrize(

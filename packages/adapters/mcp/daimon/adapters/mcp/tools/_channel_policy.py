@@ -813,6 +813,22 @@ class ChannelReadPolicy:
             raise ChannelReadRefused(_HELD_READ_MSG)
         if decision.reason == "own_agents_only":
             raise ChannelReadRefused(_OWN_AGENTS_MSG)
+        if (
+            decision.reason == "not_a_reader"
+            and caller_checked
+            and self.origin is not None
+            and self.origin.own_dm_reach
+            and not self.origin.attended
+            and not self.private_run
+            and not any(
+                i in self.policy.excluded_room_ids
+                for i in (channel_id, parent_channel_id)
+                if i is not None
+            )
+        ):
+            from daimon.core.private_job import SHARED_JOB_HINT
+
+            raise ChannelReadRefused(SHARED_JOB_HINT)
         raise ChannelReadRefused(_inside_msg(self.platform))
 
 
