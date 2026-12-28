@@ -77,6 +77,11 @@ async def _set(
     )
     async with install.sessions.begin() as session:
         await install.rooms.store(session, FERNET, NOW)
+        if install.platform == "teams":  # Teams has told the kind of the team's own channels
+            await upsert_channel_names(
+                session, tenant_id=install.tenant_id, platform="teams",
+                names={room: ChannelSighting(room, kind="standard") for room in (OPEN, KEPT)},
+            )  # fmt: skip
         await set_access_policy(session, tenant_id=install.tenant_id, policy=policy)
         # The agent answers wherever no channel is kept to another one.
         await set_fields(
