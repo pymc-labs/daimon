@@ -86,6 +86,8 @@ async def _open(
     )
     assert handled
     client.views_push.assert_awaited_once()
+    if user == "U-MEMBER" and not admin:
+        actions_module.load_grants_panel.assert_not_awaited()
     return connect, sync
 
 

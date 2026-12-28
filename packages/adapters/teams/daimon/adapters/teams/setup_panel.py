@@ -69,7 +69,7 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.errors import DaimonError
-from daimon.core.github_panel import load_grants_panel
+from daimon.core.github_panel import load_grants_panel, may_read_grant_inventory
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     authorize_coding_token,
@@ -615,13 +615,19 @@ class SetupPanel:
                 platform="teams",
                 platform_user_id=actor.user_id,
             )
-            github_panel = await load_grants_panel(
-                session,
-                tenant_id=actor.tenant_id,
-                agent_id=derive_agent_uuid(
-                    tenant_id=actor.tenant_id, ma_agent_id=match.ma_agent_id
-                ),
-                agent_name=match.name,
+            github_panel = (
+                await load_grants_panel(
+                    session,
+                    tenant_id=actor.tenant_id,
+                    agent_id=derive_agent_uuid(
+                        tenant_id=actor.tenant_id, ma_agent_id=match.ma_agent_id
+                    ),
+                    agent_name=match.name,
+                )
+                if may_read_grant_inventory(
+                    manages=actor.admin_for(DelegatedAction.AGENT_SETTINGS) or owned
+                )
+                else None
             )
         coding_tools = mcp.public_url is not None and mcp.jwt_secret is not None
         channel_names = await self._channel_names(

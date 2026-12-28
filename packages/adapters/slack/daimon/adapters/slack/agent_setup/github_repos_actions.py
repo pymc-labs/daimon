@@ -16,10 +16,13 @@ from daimon.core.github_panel import (
     can_manage_agent_github,
     connect_link,
     load_grants_panel,
+    load_request_grants_panel,
+    may_read_grant_inventory,
     sync_connect_admin,
 )
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.native_admins import AdminCaller
+from daimon.core.stores.identity import get_or_create_platform_principal
 from slack_sdk.web.async_client import AsyncWebClient
 
 _ACTIONS = frozenset(
@@ -84,16 +87,23 @@ async def handle(
         agent = next((row for row in roster.rows if row.name == name), None)
         if agent is None:
             return True
-        panel = await load_grants_panel(
-            session,
-            tenant_id=tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.ma_agent_id),
-            agent_name=name,
-        )
     connect_url = None
     manages = is_admin or await _owns_agent_now(
         runtime, tenant_id=tenant_id, user_id=user_id, ma_agent_id=agent.ma_agent_id
     )
+    async with runtime.sessionmaker.begin() as session:
+        agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.ma_agent_id)
+        if may_read_grant_inventory(manages=manages):
+            panel = await load_grants_panel(
+                session, tenant_id=tenant_id, agent_id=agent_id, agent_name=name
+            )
+        else:
+            principal = await get_or_create_platform_principal(
+                session, tenant_id=tenant_id, platform="slack", external_id=user_id
+            )
+            panel = await load_request_grants_panel(
+                session, tenant_id=tenant_id, agent_id=agent_id, asker=principal.account_id
+            )
     if manages:
         try:
             async with runtime.sessionmaker.begin() as session:

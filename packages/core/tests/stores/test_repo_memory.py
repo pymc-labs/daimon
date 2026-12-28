@@ -174,12 +174,35 @@ async def test_turn_query_is_single_bounded_read(db_session: AsyncSession) -> No
             }
         ),
     )
-    grants = await request_repositories(
-        db_session, tenant_id=tenant.id, agent_id=agent, asker=alice.id
-    )
-    working_repo = next(
-        (grant.repo_id, repo.repo_full_name) for grant, repo in grants if grant.is_working_repo
-    )
+    installation = await db_session.get(GitHubAppInstallation, 901)
+    assert installation is not None
+    installation.repo_full_names = ["owner/repo", *(f"owner/extra-{n}" for n in range(24))]
+    for n in range(24):
+        repo_id = 18 + n
+        db_session.add(
+            TenantGitHubRepo(
+                tenant_id=tenant.id,
+                repo_id=repo_id,
+                owner_id=9,
+                installation_id=901,
+                repo_full_name=f"owner/extra-{n}",
+                max_access="read",
+                authorized_by_github_user_id=9,
+                authorized_by_account_id=alice.id,
+                status="active",
+            )
+        )
+        db_session.add(
+            AgentGitHubGrant(
+                tenant_id=tenant.id,
+                agent_id=agent,
+                repo_id=repo_id,
+                baseline_access="read",
+                ceiling_access="read",
+            )
+        )
+    await db_session.flush()
+    working_repo = (17, "owner/repo")
     connection = await db_session.connection()
     queries: list[str] = []
 
@@ -200,9 +223,15 @@ async def test_turn_query_is_single_bounded_read(db_session: AsyncSession) -> No
     assert next(row for row in rows if row[0] == "fact")[-1] == ""
     assert "Bob only" not in str(rows)
     sessions = async_sessionmaker(bind=connection, expire_on_commit=False)
-    state = await turn_memory_state(
-        sessions, tenant_id=tenant.id, agent_id=agent, account_id=alice.id, allowed=True
-    )
+    queries.clear()
+    event.listen(connection.sync_connection, "before_cursor_execute", capture)
+    try:
+        state = await turn_memory_state(
+            sessions, tenant_id=tenant.id, agent_id=agent, account_id=alice.id, allowed=True
+        )
+    finally:
+        event.remove(connection.sync_connection, "before_cursor_execute", capture)
+    assert len(queries) == 2, "the whole memory read is bounded across 25 grants"
     assert 'repo="owner/repo"' in state.rendered
     assert "Alice only" in state.rendered
     _, routine, _ = await turn_entries(

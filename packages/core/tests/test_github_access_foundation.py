@@ -46,7 +46,7 @@ from daimon.core.stores import github_access, github_app_installations, github_i
 from daimon.core.stores.github_new_repo_notices import queue_new_repos
 from daimon.core.stores.security_audit import append_github_token_event
 from pydantic import SecretStr
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
@@ -205,6 +205,74 @@ async def test_grants_are_live_immediately(
         )
         == []
     )
+
+
+@pytest.mark.asyncio
+async def test_live_readers_use_one_statement_across_many_grants(db_session: AsyncSession) -> None:
+    from daimon.core.github_panel import load_grants_panel, load_request_grants_panel
+
+    tenant_id, agent_id, asker = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    db_session.add(Tenant(id=tenant_id, platform="discord", external_id=str(tenant_id)))
+    await db_session.flush()
+    names = [f"example/repo-{n}" for n in range(25)]
+    await github_app_installations.upsert(
+        db_session, installation_id=77, account_login="example", repo_full_names=names
+    )
+    for n, name in enumerate(names):
+        db_session.add(
+            TenantGitHubRepo(
+                tenant_id=tenant_id,
+                repo_id=100 + n,
+                owner_id=1,
+                installation_id=77,
+                repo_full_name=name,
+                max_access="read",
+                authorized_by_github_user_id=2,
+                status="active",
+            )
+        )
+        db_session.add(
+            AgentGitHubGrant(
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                repo_id=100 + n,
+                baseline_access="read",
+                ceiling_access="read",
+            )
+        )
+    await db_session.flush()
+    connection = await db_session.connection()
+    statements: list[str] = []
+
+    def capture(*args: object) -> None:
+        statements.append(str(args[2]))
+
+    for reader in (
+        lambda: github_access.agent_repository_inventory(
+            db_session, tenant_id=tenant_id, agent_id=agent_id
+        ),
+        lambda: github_access.request_repositories(
+            db_session, tenant_id=tenant_id, agent_id=agent_id, asker=asker
+        ),
+    ):
+        statements.clear()
+        event.listen(connection.sync_connection, "before_cursor_execute", capture)
+        try:
+            rows = await reader()
+        finally:
+            event.remove(connection.sync_connection, "before_cursor_execute", capture)
+        assert len(rows) == 25
+        assert len(statements) == 1
+    installation = await db_session.get(GitHubAppInstallation, 77)
+    assert installation is not None
+    installation.suspended_at = datetime.now(UTC)
+    await db_session.flush()
+    manager_panel = await load_grants_panel(db_session, tenant_id=tenant_id, agent_id=agent_id)
+    member_panel = await load_request_grants_panel(
+        db_session, tenant_id=tenant_id, agent_id=agent_id, asker=asker
+    )
+    assert len(manager_panel.repos) == 25
+    assert member_panel.repos == ()
 
 
 @pytest.mark.asyncio

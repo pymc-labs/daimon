@@ -21,7 +21,7 @@ from daimon.core.github_connect_cards import (
 from daimon.core.github_panel import connect_link, sync_connect_admin
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.roster import RosterAgent
-from daimon.core.stores.github_access import list_agent_repos
+from daimon.core.stores.github_access import request_repositories
 from daimon.core.stores.github_access_requests import list_asker_requests
 from daimon.core.stores.github_links import account_link_status
 
@@ -158,12 +158,13 @@ async def load_home(state: PanelState, *, runtime: DiscordRuntime, user_id: int)
     counts: list[tuple[RosterAgent, int]] = []
     async with runtime.sessionmaker() as session:
         for agent in state.roster_agents:
-            repos = await list_agent_repos(
+            repos = await request_repositories(
                 session,
                 tenant_id=tenant_id,
                 agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.ma_agent_id),
+                asker=state.account_id,
             )
-            counts.append((agent, sum(1 for repo in repos if repo.status == "active")))
+            counts.append((agent, len(repos)))
         linked_login = await account_link_status(session, account_id=state.account_id)
         own_waiting = await list_asker_requests(
             session, tenant_id=tenant_id, account_id=state.account_id

@@ -170,6 +170,7 @@ async def test_details_offers_a_member_no_coding_tools_button_that_could_only_re
     assert "Use from your coding tools" not in details
     assert "Coding-tool access isn't set up" not in details
     assert "Set up " in details, "the way to ask for a change stays"
+    assert "Repos analyst uses" not in details, "members do not receive the grant inventory"
 
 
 async def test_routing_and_details_name_channels_from_the_stored_names_not_their_ids(

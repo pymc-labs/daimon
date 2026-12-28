@@ -7,6 +7,8 @@ from collections import Counter
 from functools import cache
 from pathlib import Path
 
+from daimon.core.github_panel import may_read_grant_inventory
+
 ROOT = Path(__file__).resolve().parents[3]
 PRODUCTION = (ROOT / "packages/core/daimon", ROOT / "packages/adapters")
 STORE = "packages/core/daimon/core/stores/"
@@ -22,6 +24,15 @@ DIRECT_GRANT_STORES = {
     f"{STORE}integration_reads.py": "integration audit inventory",
     f"{STORE}spaces.py": "space administration projection",
     f"{STORE}tenants.py": "operator tenant counts",
+}
+INVENTORY_PROJECTION_CALLERS = {
+    "packages/core/daimon/core/agent_github.py": "manager-only agent GitHub endpoint",
+    "packages/core/daimon/core/github_connect_flow.py": "grant setup and confirmation",
+}
+PLATFORM_INVENTORY_GATES = {
+    "packages/adapters/discord/daimon/adapters/discord/agent_setup/details_view.py",
+    "packages/adapters/slack/daimon/adapters/slack/agent_setup/github_repos_actions.py",
+    "packages/adapters/teams/daimon/adapters/teams/setup_panel.py",
 }
 UNKNOWN_ASKERS = {
     ("packages/core/daimon/core/sessions.py", "DECLARED_REPOSITORIES"): (
@@ -52,7 +63,7 @@ UNKNOWN_ASKERS = {
         1,
         "details must carry the viewing account",
     ),
-    ("packages/core/daimon/core/github_repo_auth.py", "SKILL_TOKEN"): (
+    ("packages/core/daimon/core/skill_sync/orchestrator.py", "SKILL_TOKEN"): (
         1,
         "skill import must identify the request or stay agent inventory",
     ),
@@ -86,7 +97,9 @@ def _modules() -> list[tuple[str, ast.Module]]:
                     "agent_github_grants",
                     "list_live_grant_repositories",
                     "list_agent_grants",
+                    "list_agent_repos",
                     "request_repositories",
+                    "may_read_grant_inventory",
                     "AskerNotKnown",
                 )
             ):
@@ -148,6 +161,48 @@ def test_request_reader_calls_supply_an_asker() -> None:
                 missing.append((path, node.lineno))
     assert len(calls) >= 3, "the request reader must be used by each GitHub reach path"
     assert missing == []
+
+
+def test_inventory_projection_callers_are_reviewed() -> None:
+    observed: set[str] = set()
+    for path, tree in _modules():
+        if path in DIRECT_GRANT_STORES:
+            continue
+        if any(
+            isinstance(node, ast.Call)
+            and (
+                (isinstance(node.func, ast.Name) and node.func.id == "list_agent_repos")
+                or (isinstance(node.func, ast.Attribute) and node.func.attr == "list_agent_repos")
+            )
+            for node in ast.walk(tree)
+        ):
+            observed.add(path)
+    assert observed == set(INVENTORY_PROJECTION_CALLERS)
+
+
+def test_platforms_share_the_manager_inventory_gate() -> None:
+    observed = {
+        path
+        for path, tree in _modules()
+        if any(
+            isinstance(node, ast.Call)
+            and (
+                (isinstance(node.func, ast.Name) and node.func.id == "may_read_grant_inventory")
+                or (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "may_read_grant_inventory"
+                )
+            )
+            for node in ast.walk(tree)
+        )
+    }
+    assert observed == PLATFORM_INVENTORY_GATES
+
+
+def test_inventory_gate_requires_a_manager_when_a_person_is_present() -> None:
+    assert may_read_grant_inventory(manages=True)
+    assert not may_read_grant_inventory(manages=False)
+    assert may_read_grant_inventory(manages=False, has_person=False)
 
 
 def test_unknown_askers_have_one_reviewed_allow_list() -> None:

@@ -15,6 +15,7 @@ from daimon.core.stores.github_access import (
     InstallationLimitError,
     ReadOnlyMultiInstallationError,
     SessionVaultBudgetError,
+    request_repositories,
 )
 from daimon.core.stores.github_connect import (
     PINNED_AGENT_MESSAGE,
@@ -52,6 +53,36 @@ __all__ = [
 ]
 
 CONNECT_COPY = "Choose repos on GitHub. If someone else has access to them, send them this link."
+
+
+def may_read_grant_inventory(*, manages: bool, has_person: bool = True) -> bool:
+    """Only an agent manager or a job without a person may see management grants."""
+    return manages or not has_person
+
+
+async def load_request_grants_panel(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, asker: uuid.UUID
+) -> GrantsPanel:
+    """Show a member only repositories available to that request."""
+    rows = await request_repositories(session, tenant_id=tenant_id, agent_id=agent_id, asker=asker)
+    repos = tuple(
+        RepoChoice(
+            repo_id=repo.repo_id,
+            full_name=repo.repo_full_name,
+            max_access=repo.max_access,
+            baseline=grant.baseline_access,
+            ceiling=grant.ceiling_access,
+            staged=False,
+            working=grant.is_working_repo,
+            live_baseline=grant.baseline_access,
+            live_ceiling=grant.ceiling_access,
+        )
+        for grant, repo in rows
+    )
+    return GrantsPanel(
+        repos=repos,
+        working_repo=next((repo.full_name for repo in repos if repo.working), None),
+    )
 
 
 async def can_manage_agent_github(

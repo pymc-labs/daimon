@@ -93,6 +93,7 @@ from daimon.core.skills.attachments import delete_skill_unless_attached
 from daimon.core.skills.plan import digest
 from daimon.core.skills.selfhosted import is_selfhosted_agent
 from daimon.core.specs import SkillRepo, merge_default_agent_toolset
+from daimon.core.stores.github_access import AskerNotKnown, asker_or_unknown
 from daimon.core.stores.user_skills import (
     delete_user_skill,
     list_user_skills_for_agent,
@@ -648,6 +649,7 @@ async def sync_agent_skills(
                             http_client,
                             tenant_id=tenant_id,
                             agent_id=resolved_agent_id,
+                            asker=asker_or_unknown(account_id, AskerNotKnown.SKILL_TOKEN),
                             repo_url=repo.url,
                             app_id=app_id,
                             app_private_key=app_private_key,
