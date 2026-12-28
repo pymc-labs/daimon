@@ -1521,7 +1521,7 @@ async def test_a_paid_run_is_not_paid_for_again_when_its_post_fails(world: World
     assert len(world.github.reviews) == 1
 
 
-async def test_paid_delivery_stays_postable_after_a_day(world: World) -> None:
+async def test_paid_delivery_ends_after_a_day_and_keeps_the_result(world: World) -> None:
     ask_id = await world.ask()
 
     class Falls(Model):
@@ -1537,9 +1537,10 @@ async def test_paid_delivery_stays_postable_after_a_day(world: World) -> None:
     world.github.down = False
     await world.drain(world.runner(Model([])))
     row = await world.row(ask_id)
-    assert row.state == "done" and row.delivery_payload == pending.delivery_payload
+    assert row.state == "failed" and row.delivery_payload == pending.delivery_payload
+    assert row.plain_result == pending.plain_result
     assert row.cost_usd == Decimal("1.20")
-    assert len(world.github.reviews) == 1
+    assert not world.github.reviews
 
 
 async def test_a_restart_between_github_post_and_finish_does_not_post_twice(world: World) -> None:

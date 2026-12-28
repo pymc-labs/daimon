@@ -263,11 +263,7 @@ class ReviewRunner:
                 saved = await store.claim_delivery(db, ask.id, owner=self.owner, now=self.clock())
         if saved is None or saved.delivery_payload is None:
             return
-        if (
-            saved.delivery_kind == "notice"
-            and saved.delivery_expires_at is not None
-            and self.clock() >= saved.delivery_expires_at
-        ):
+        if saved.delivery_expires_at is not None and self.clock() >= saved.delivery_expires_at:
             async with self.sm.begin() as db:
                 await store.finish(
                     db,

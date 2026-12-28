@@ -811,7 +811,7 @@ async def finish(
             result_url=result_url,
             question="",
             run_context=None,
-            plain_result=None,
+            plain_result=GithubAsk.plain_result if delivering and state == "failed" else None,
             delivery_payload=None
             if drop_delivery or state == "stopped"
             else GithubAsk.delivery_payload,
