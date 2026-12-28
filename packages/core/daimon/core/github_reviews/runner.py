@@ -582,9 +582,9 @@ class ReviewRunner:
         if not enabled and ask.kind != "stop":
             return await self._finish(ask, "ignored", note="reviews are off")
         if self.clock() - ask.created_at > _QUEUED_MAX_AGE:
-            return await self._finish(ask, "ignored", note="ask expired in the queue")
+            return await self._ignore_stale(ask, "ask expired in the queue")
         if ask.kind != "stop" and not self.settings.github_reviews.takes(ask.repo_full_name):
-            return await self._finish(ask, "ignored", note="repository is not allowed")
+            return await self._ignore_stale(ask, "repository is not allowed")
         client = self._client(ask)
         # Asked of GitHub each time: the right to push may be gone since the comment.
         if not await client.can_push(user_id=ask.asker_id, login=ask.asker_login):
@@ -613,6 +613,17 @@ class ReviewRunner:
             await self._quietly(ask, self._deliver(ask))
             return
         await self._drive(claimed, client, asyncio.Event(), resume=False)
+
+    async def _ignore_stale(self, ask: GithubAskRow, note: str) -> None:
+        async with self.sm() as db:
+            current = await store.get(db, ask.id)
+        if current is not None and current.status_comment_id is not None:
+            try:
+                await self._client(ask).delete_comment(current.status_comment_id)
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code != 404:
+                    raise
+        await self._finish(ask, "ignored", note=note)
 
     async def _drive(
         self,

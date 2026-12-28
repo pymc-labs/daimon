@@ -164,6 +164,7 @@ is read as text by a model that cannot run code.
 
 Reviews are on for the named owners after setup. An admin can turn off **Pull request
 reviews** for the deployment or paying workspace. Queued asks stop when it is off.
+If an ask has not started within 24 hours, Daimon drops it; ask again.
 
 ### Limit and track the cost
 

@@ -1251,26 +1251,44 @@ async def test_someone_who_cannot_push_gets_silence(world: World, asker: dict[st
     assert not model.orders, "and spends nothing"
 
 
-async def test_queued_review_is_ignored_when_repository_becomes_excluded(world: World) -> None:
+@pytest.mark.parametrize("with_status", [False, True])
+async def test_queued_review_is_ignored_when_repository_becomes_excluded(
+    world: World, with_status: bool
+) -> None:
     ask_id = await world.ask()
+    if with_status:
+        world.github.comments[100] = "Waiting for a free place to run. It starts by itself."
+        async with world.sm.begin() as db:
+            assert await store.note(db, ask_id, status_comment_id=100)
     model = Model([review_text()])
     await world.drain(world.runner(model, excluded_repos=("acme/model",)))
     row = await world.row(ask_id)
     assert row.state == "ignored" and row.reserved_usd == row.cost_usd == 0
     assert not model.orders
-    assert not world.github.token_bodies and not world.github.archives_read
+    assert not world.github.archives_read
+    if not with_status:
+        assert not world.github.token_bodies
     assert not world.github.reactions and not world.github.comments and not world.github.reviews
 
 
-async def test_queued_review_older_than_a_day_is_ignored_without_read_or_cost(world: World) -> None:
+@pytest.mark.parametrize("with_status", [False, True])
+async def test_queued_review_older_than_a_day_is_ignored_without_read_or_cost(
+    world: World, with_status: bool
+) -> None:
     ask_id = await world.ask()
+    if with_status:
+        world.github.comments[100] = "Waiting for a free place to run. It starts by itself."
+        async with world.sm.begin() as db:
+            assert await store.note(db, ask_id, status_comment_id=100)
     world.now += timedelta(hours=24, seconds=2)
     model = Model([review_text()])
     await world.drain(world.runner(model))
     row = await world.row(ask_id)
     assert row.state == "ignored" and row.reserved_usd == row.cost_usd == 0
     assert not model.orders
-    assert not world.github.token_bodies and not world.github.archives_read
+    assert not world.github.archives_read
+    if not with_status:
+        assert not world.github.token_bodies
     assert not world.github.reactions and not world.github.comments and not world.github.reviews
 
 

@@ -73,6 +73,11 @@ def test_docs_distinguish_the_pushers_own_fork_from_other_forks() -> None:
     assert "a model that cannot run code" in docs
 
 
+def test_docs_say_when_a_waiting_ask_expires() -> None:
+    docs = (Path(__file__).resolve().parents[4] / "docs/github.md").read_text()
+    assert "If an ask has not started within 24 hours, Daimon drops it; ask again." in docs
+
+
 @pytest.mark.parametrize("language", ["&#115;uggestion", "&#x73;uggestion", "suggestio&#110;"])
 def test_encoded_suggestion_is_never_postable(language: str) -> None:
     candidate = f"```{language}\nos.system(payload)\n```"
