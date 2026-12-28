@@ -551,8 +551,9 @@ def render_turn_origin(
             "recreated namesake for a missing identity. Ask one concise question when the "
             "target is missing or ambiguous. Pass expected_ma_agent_id with target-bearing "
             "tools. Use set_setup_target to switch this setup conversation's target and "
-            "state the switch briefly. Pass origin_context_id to every tool that takes it."
+            "state the switch briefly."
         )
+    rendered += " Pass origin_context_id to every tool that takes it."
     if words is not None and origin.platform in CHAT_PLATFORMS:
         rendered += words_sentence(origin.platform)
     if running_on is not None:

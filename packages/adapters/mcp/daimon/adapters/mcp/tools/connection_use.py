@@ -195,6 +195,13 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
                 and attached.get(waiting.connection.signed_server or "")
             ):
                 return Refused(NEEDS_OWNER_YES)
+            if (
+                not proven
+                and isinstance(waiting, Reach)
+                and not attached.get(waiting.connection.signed_server or "")
+                and attached_reads(runtime.settings).get(waiting.connection.signed_server or "")
+            ):
+                return Refused(PRIVATE_CONNECTION_PROOF_REFUSAL)
         found = (
             use.find(wanted)
             if private

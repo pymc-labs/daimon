@@ -2392,6 +2392,7 @@ async def test_a_private_jobs_sent_controls_name_its_connection_tool(harness: Ha
     assert "call_tool" not in sent
     assert "set_setup_target" not in sent
     assert "messaging tools" not in sent
+    assert "Pass origin_context_id to every tool that takes it." in sent
 
 
 @pytest.mark.parametrize("rebuilt", [False, True], ids=["first-session", "rebuilt-session"])

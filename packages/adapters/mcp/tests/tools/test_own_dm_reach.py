@@ -820,6 +820,8 @@ async def test_only_a_proven_private_job_reads_a_room_limited_by_hand(
     for tool, arguments in _READS:
         payload = await _call(app, who, tool, arguments)
         assert bool(payload.get("isError")) is not reads, f"{tool}: {payload!r}"
+        if private == "list not noted":
+            assert SHARED_JOB_HINT not in _text(payload), f"{tool}: {payload!r}"
     direct, proxied = await _both_ways(app, who, _window(_LIMITED))
     assert bool(direct.get("isError")) is not reads, f"got {direct!r}"
     assert proxied.get("isError"), "a private job has no proxy, and a shared one no reach"

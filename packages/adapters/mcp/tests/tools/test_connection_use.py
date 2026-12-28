@@ -672,6 +672,37 @@ async def test_a_private_row_without_a_private_start_claim_lists_no_personal_rea
         assert "google_mail_find" not in listed, listed
 
 
+async def test_a_private_job_without_proof_names_the_missing_proof_for_a_personal_only_server(
+    scene: Scene,
+) -> None:
+    routine = await _routine(scene, "u-ana", destination="dm")
+    async with scene.sessions.begin() as session:
+        await set_routine_private(session, routine)
+        await session.execute(
+            text("UPDATE connections SET signed_server = 'records' WHERE key = 'tracker'")
+        )
+    [door] = door_settings("records").mcp_identity.doors
+    entry = door.model_dump(mode="json")
+    entry["channel_scoped"] = False
+    entry["door"]["tools"] = [["google_mail_find", "read"]]
+    entry["door"]["personal_claims"] = True
+    identity = McpIdentitySettings.model_validate({"servers": [entry]})
+    scene.configure(_settings().model_copy(update={"mcp_identity": identity}))
+    scene.server.names = ["google_mail_find"]
+    await scene.allow()
+
+    async with _routine_run(scene, routine) as run:
+        shown = await scene.call("what_can_i_use", identity=run)
+        assert connection_use.PRIVATE_CONNECTION_PROOF_REFUSAL in shown
+        with pytest.raises(ToolError, match="could not confirm the private job's settings"):
+            await scene.call(
+                "use_tool",
+                {"connection": "Tracker", "tool": "google_mail_find", "arguments": {}},
+                identity=run,
+            )
+    assert scene.server.called == []
+
+
 @pytest.mark.parametrize("destination", ["dm", "channel"])
 async def test_a_private_job_does_not_ask_for_first_use_or_run_unasked(
     scene: Scene, destination: str
