@@ -1890,7 +1890,8 @@ async def test_a_waiting_provider_run_holds_its_month_slot_and_review_place(worl
             monthly_usd=Decimal(5),
             max_running=6,
         )
-    assert refused == "already_running"
+    assert isinstance(refused, GithubAskRow) and refused.note == "already_running"
+    assert refused.state == "running" and refused.delivery_payload is None
     assert waiting is None, "the other repository cannot consume the live run's reserve"
 
 
@@ -2456,18 +2457,19 @@ async def test_a_review_that_could_pass_the_month_does_not_start(world: World) -
     assert (await world.row(later)).state == "done", "a new month starts at zero"
 
 
-async def test_a_refused_claim_saves_one_notice_before_another_runner_can_claim(
+async def test_a_refused_claim_leases_one_notice_before_another_runner_can_claim(
     world: World,
 ) -> None:
     ask_id = await world.ask()
+    runner = world.runner(Model([]), monthly_usd=Decimal("0.01"))
     async with world.sm.begin() as db:
         first = await store.claim(
             db,
             ask_id,
-            owner=uuid.uuid4(),
+            owner=runner.owner,
             now=world.now,
             max_usd=Decimal(5),
-            monthly_usd=Decimal(0),
+            monthly_usd=Decimal("0.01"),
             max_running=6,
         )
     async with world.sm.begin() as db:
@@ -2477,12 +2479,15 @@ async def test_a_refused_claim_saves_one_notice_before_another_runner_can_claim(
             owner=uuid.uuid4(),
             now=world.now,
             max_usd=Decimal(5),
-            monthly_usd=Decimal(0),
+            monthly_usd=Decimal("0.01"),
             max_running=6,
         )
     row = await world.row(ask_id)
-    assert first == "month_spent" and second is None
-    assert row.state == "delivering" and row.delivery_kind == "notice"
+    assert isinstance(first, GithubAskRow) and first.note == "month_spent" and second is None
+    assert row.state == "running" and row.delivery_payload is None
+    await runner._drive(first, runner._client(first), asyncio.Event(), resume=False)
+    assert (await world.row(ask_id)).state == "refused"
+    assert "this month's limit of $0.01" in world.github.comments[100]
 
 
 async def test_money_a_running_ask_may_not_need_only_delays_the_next(world: World) -> None:

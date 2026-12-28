@@ -517,7 +517,8 @@ class ReviewRunner:
         if (
             ask.run_id is not None
             or ask.plain_result is not None
-            or ask.note == "the process running it went away"
+            or ask.note
+            in ("the process running it went away", "stopped", "already_running", "month_spent")
         ):
             async with self.sm.begin() as db:
                 resumed = await store.claim_resume(db, ask.id, owner=self.owner, now=self.clock())
@@ -562,9 +563,6 @@ class ReviewRunner:
                 max_running=limits.max_running,
             )
         if claimed is None:
-            return
-        if isinstance(claimed, str):
-            await self._quietly(ask, self._deliver(ask))
             return
         await self._drive(claimed, client, asyncio.Event(), resume=False)
 
@@ -687,7 +685,14 @@ class ReviewRunner:
                     )
             if reason == "stopped":
                 await self._save_and_deliver(
-                    ask, kind="notice", payload={"body": "Stopped."}, result_state="stopped"
+                    ask,
+                    kind="notice",
+                    payload={
+                        "body": "Stopped before it started."
+                        if ask.note == "stopped"
+                        else "Stopped."
+                    },
+                    result_state="stopped",
                 )
             else:
                 await self._finish(ask, "stopped", note="reviews unavailable")
@@ -697,7 +702,15 @@ class ReviewRunner:
             await settle_block(reason)
             return
         try:
-            if (
+            if ask.note in ("already_running", "month_spent"):
+                text = (
+                    "I am already reviewing this pull request. Ask again when that is done."
+                    if ask.note == "already_running"
+                    else f"I did not start: GitHub reviews reached this month's limit of "
+                    f"${self.settings.github_reviews.monthly_usd:f}. It starts again on the 1st."
+                )
+                delivery = _Delivery("notice", {"body": text}, "refused")
+            elif (
                 ask.note == "the process running it went away"
                 and ask.run_id is None
                 and ask.plain_result is None

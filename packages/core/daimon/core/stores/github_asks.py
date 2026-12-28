@@ -174,7 +174,14 @@ async def queued(session: AsyncSession, *, limit: int) -> list[GithubAskRow]:
                 GithubAsk.tenant_id.in_(live_tenant_ids()),
                 GithubAsk.run_id.is_not(None),
                 GithubAsk.plain_result.is_not(None),
-                GithubAsk.note == "the process running it went away",
+                GithubAsk.note.in_(
+                    (
+                        "the process running it went away",
+                        "stopped",
+                        "already_running",
+                        "month_spent",
+                    )
+                ),
             ),
         )
         .order_by(case((GithubAsk.kind == "stop", 0), else_=1), GithubAsk.created_at)
@@ -388,7 +395,7 @@ async def claim(
     max_usd: Decimal,
     monthly_usd: Decimal,
     max_running: int,
-) -> GithubAskRow | Refusal | None:
+) -> GithubAskRow | None:
     """Start a waiting ask and reserve its limit, or say why it is refused.
 
     None leaves it waiting: too many run now, running ones may still spend the month's last
@@ -403,11 +410,17 @@ async def claim(
     if ask is None or ask.state != "queued" or ask.cleanup_pending:
         return None
     if ask.stop_requested:
-        return await _refuse(session, ask, "stopped", now=now, monthly_usd=monthly_usd)
+        return await _refuse(session, ask, "stopped", owner=owner, now=now)
     running = (
         await session.scalars(
             select(GithubAsk).where(
-                (GithubAsk.state == "running")
+                (
+                    (GithubAsk.state == "running")
+                    & (
+                        GithubAsk.note.is_(None)
+                        | ~GithubAsk.note.in_(("stopped", "already_running", "month_spent"))
+                    )
+                )
                 | ((GithubAsk.state == "queued") & GithubAsk.run_id.is_not(None))
             )
         )
@@ -416,12 +429,12 @@ async def claim(
         other.kind == "review" and other.repo_id == ask.repo_id and other.pr_number == ask.pr_number
         for other in running
     ):
-        return await _refuse(session, ask, "already_running", now=now, monthly_usd=monthly_usd)
+        return await _refuse(session, ask, "already_running", owner=owner, now=now)
     spent, held = await month_spent(session, now=now)
     # An ask that starts again already counts with what it spent.
     more = max_usd - ask.cost_usd
     if spent + more > monthly_usd:
-        return await _refuse(session, ask, "month_spent", now=now, monthly_usd=monthly_usd)
+        return await _refuse(session, ask, "month_spent", owner=owner, now=now)
     if held + more > monthly_usd or len(running) >= max_running:
         return None
     ask.state = "running"
@@ -433,25 +446,15 @@ async def claim(
 
 
 async def _refuse(
-    session: AsyncSession, ask: GithubAsk, reason: Refusal, *, now: datetime, monthly_usd: Decimal
-) -> Refusal:
-    """Save the one refusal while the admission lock is still held."""
-    body = {
-        "month_spent": (
-            f"I did not start: GitHub reviews reached this month's limit of "
-            f"${monthly_usd:f}. It starts again on the 1st."
-        ),
-        "already_running": "I am already reviewing this pull request. Ask again when that is done.",
-        "stopped": "Stopped before it started.",
-    }[reason]
-    ask.state = "delivering"
+    session: AsyncSession, ask: GithubAsk, reason: Refusal, *, owner: uuid.UUID, now: datetime
+) -> GithubAskRow:
+    """Lease the one refusal under the admission lock; resolution builds its notice."""
+    ask.state = "running"
     ask.note = reason
-    ask.delivery_kind = "notice"
-    ask.delivery_payload = {"body": body}
-    ask.delivery_result_state = "stopped" if reason == "stopped" else "refused"
-    ask.delivery_expires_at = now + timedelta(hours=24)
+    ask.started_at = now
+    ask.lease_owner, ask.lease_expires_at = owner, now + LEASE
     await session.flush()
-    return reason
+    return GithubAskRow.model_validate(ask)
 
 
 async def claim_resume(
@@ -466,7 +469,14 @@ async def claim_resume(
             or_(
                 GithubAsk.run_id.is_not(None),
                 GithubAsk.plain_result.is_not(None),
-                GithubAsk.note == "the process running it went away",
+                GithubAsk.note.in_(
+                    (
+                        "the process running it went away",
+                        "stopped",
+                        "already_running",
+                        "month_spent",
+                    )
+                ),
             ),
         )
         .with_for_update(skip_locked=True)
@@ -832,7 +842,8 @@ async def take_lost(session: AsyncSession, *, now: datetime) -> list[GithubAskRo
         ask.lease_owner = None
         ask.lease_expires_at = None
         if ask.run_id is None and ask.plain_result is None:
-            ask.note = "the process running it went away"
+            if ask.note not in ("stopped", "already_running", "month_spent"):
+                ask.note = "the process running it went away"
             ask.cleanup_pending = ask.environment_id is not None
     await session.flush()
     return [GithubAskRow.model_validate(row) for row in rows]
