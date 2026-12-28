@@ -42,6 +42,7 @@ from daimon.core.stores.thread_sessions import (
     mark_turn_active,
 )
 from daimon.testing.builders import new_thread_session
+from daimon.testing.stopped_clock import stopped_clock
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from slack_sdk.errors import SlackRequestError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -986,7 +987,7 @@ async def _hung_card_among_working_ones(
     async def card(url: Any, **_kwargs: Any) -> CallbackResult:
         query = dict(url.query)
         if int(float(query["ts"])) < 3000 + hung:
-            await asyncio.sleep(60)
+            await asyncio.Event().wait()
         working = [
             {"type": "actions", "elements": [{"type": "button", "action_id": "cancel_turn"}]}
         ]
@@ -1003,12 +1004,8 @@ async def test_one_hung_card_does_not_cost_its_finished_siblings_their_sessions(
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from daimon.adapters.slack import boot_sweep
     from sqlalchemy import text
-
-    monkeypatch.setattr(boot_sweep, "_FINISH_RESERVE_SECONDS", 0.1)
 
     fernet_key = Fernet.generate_key().decode()
     siblings = await _hung_card_among_working_ones(
@@ -1019,7 +1016,15 @@ async def test_one_hung_card_does_not_cost_its_finished_siblings_their_sessions(
         fernet_key, committing_sessionmaker, anthropic=build_fake_anthropic(provider)
     )
 
-    unstopped = await retire_orphaned_turns(runtime, now=_NOW, budget_seconds=0.5)
+    async def siblings_settled() -> None:
+        while len(await list_orphaned_turns(db_session, platform="slack")) != 1:
+            await asyncio.sleep(0)
+
+    with stopped_clock() as clock:
+        sweep = asyncio.create_task(retire_orphaned_turns(runtime, now=_NOW, budget_seconds=10))
+        await clock.finish(siblings_settled())
+        await clock.advance(11)
+        unstopped = await clock.finish(sweep)
 
     updates = fake_slack_web_client.mock.requests.get(("POST", _UPDATE_URL), [])
     assert sorted(u.kwargs["json"]["ts"] for u in updates) == sorted(siblings)
@@ -1038,12 +1043,8 @@ async def test_turns_still_running_when_time_is_up_have_their_sessions_replaced_
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from daimon.adapters.slack import boot_sweep
     from sqlalchemy import text
-
-    monkeypatch.setattr(boot_sweep, "_FINISH_RESERVE_SECONDS", 0.1)
 
     fernet_key = Fernet.generate_key().decode()
     await _hung_card_among_working_ones(
@@ -1051,8 +1052,15 @@ async def test_turns_still_running_when_time_is_up_have_their_sessions_replaced_
     )
     from aioresponses import CallbackResult
 
+    writes_started = asyncio.Event()
+    writes = 0
+
     async def never(url: Any, **_kwargs: Any) -> CallbackResult:
-        await asyncio.sleep(60)
+        nonlocal writes
+        writes += 1
+        if writes == 3:
+            writes_started.set()
+        await asyncio.Event().wait()
         return CallbackResult(payload={"ok": True})  # pragma: no cover
 
     fake_slack_web_client.mock.clear()
@@ -1061,11 +1069,11 @@ async def test_turns_still_running_when_time_is_up_have_their_sessions_replaced_
     runtime = build_slack_runtime(
         fernet_key, committing_sessionmaker, anthropic=build_fake_anthropic(provider)
     )
-    started = asyncio.get_running_loop().time()
-
-    unstopped = await retire_orphaned_turns(runtime, now=_NOW, budget_seconds=0.5)
-
-    assert asyncio.get_running_loop().time() - started < 2, "the sweep ends at its budget"
+    with stopped_clock() as clock:
+        sweep = asyncio.create_task(retire_orphaned_turns(runtime, now=_NOW, budget_seconds=10))
+        await clock.finish(writes_started.wait())
+        await clock.advance(11)
+        unstopped = await clock.finish(sweep)
     assert await list_orphaned_turns(db_session, platform="slack") == []
     dead = await db_session.execute(
         text("SELECT count(*) FROM thread_sessions WHERE status <> 'live'")
