@@ -298,6 +298,10 @@ _FINISHES = "finishes work already running or posted (a lease, a budget, a child
 _EXEMPT: dict[tuple[str, str], str] = {
     (
         "stores/github_asks.py",
+        "has_unfinished",
+    ): "checks unfinished asks and cleanup across workspaces before recovery; starts and posts nothing",
+    (
+        "stores/github_asks.py",
         "archived_queued",
     ): "the leased resolver stops archived queued asks without a GitHub read or post",
     (

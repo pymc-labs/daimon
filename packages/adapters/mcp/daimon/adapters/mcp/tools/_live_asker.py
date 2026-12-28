@@ -22,7 +22,9 @@ from daimon.adapters.mcp.tools._call_place import placed_turn
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
 from daimon.core.agent_chat_turns import conversation_of_scope
 from daimon.core.call_place import CallPlace, of_bound_key, of_personal
+from daimon.core.connections.agent_safety import inner_verdict
 from daimon.core.connections.agent_use import AgentTurn, owner_turn, turn_of
+from daimon.core.connections.calls import ByAgent, CallDeps
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores import session_settle_state as settle_state
 from daimon.core.stores.domain import TurnOriginRow
@@ -116,4 +118,13 @@ async def live_asker(runtime: McpRuntime, auth: AuthIdentity) -> Asking | None:
     return Asking(turn, None if chat is None else origin)
 
 
-__all__ = ["Asking", "live_asker"]
+def reader_of(deps: CallDeps, asking: Asking | None) -> ByAgent | None:
+    """Who a server that answers per person is told is reading, where an agent shows what it
+    lists: the agent where it was asked, as a room reads the answer. None for no agent's turn."""
+    if asking is None:
+        return None
+    policy = deps.settings.tool_safety
+    return ByAgent(asking.turn, inner_verdict(deps.upstream.sessions, policy, asking.turn))
+
+
+__all__ = ["Asking", "live_asker", "reader_of"]

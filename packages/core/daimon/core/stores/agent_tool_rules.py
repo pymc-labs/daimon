@@ -22,7 +22,7 @@ from daimon.core.tool_safety import (
     ResolvedAgentToolRule,
     stricter_agent_tool_rule,
 )
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import ColumnElement, Select, Uuid, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -97,6 +97,7 @@ class StaleAgentToolRule(Exception):
 
 
 class AgentToolRule(BaseModel):
+    id: int = Field(default=0, exclude=True)
     tenant_id: uuid.UUID
     agent_id: str
     agent_name: str
@@ -121,6 +122,7 @@ class AgentToolRuleChange(BaseModel):
 
     agent_name: str
     tool_key: str
+    server_url: str
     channel_id: str | None
     set_by: str
     set_at: datetime
@@ -147,6 +149,7 @@ async def list_channel_rule_history(
         AgentToolRuleChange(
             agent_name=row.after_agent_name,
             tool_key=row.tool_key,
+            server_url=row.after_server_url,
             channel_id=row.channel_id,
             set_by=row.set_by,
             set_at=row.set_at,
@@ -161,6 +164,7 @@ async def list_channel_rule_history(
 
 def _view(row: AgentToolRuleRecord) -> AgentToolRule:
     return AgentToolRule(
+        id=row.id,
         tenant_id=row.tenant_id,
         agent_id=row.agent_id,
         agent_name=row.agent_name,

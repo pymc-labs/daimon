@@ -16,12 +16,12 @@ from typing import Final, cast
 from daimon.core.agent_servers import reached_by
 from daimon.core.call_place import CallPlace, of_routine
 from daimon.core.config import Settings
-from daimon.core.connections.agent_safety import runs_alone, safety_of
+from daimon.core.connections.agent_safety import inner_verdict, runs_alone, safety_of
 from daimon.core.connections.agent_use import AgentTurn, agent_use, owner_turn
-from daimon.core.connections.calls import find_here
+from daimon.core.connections.calls import ByAgent, CallDeps, find_here, no_answer, own_tools
 from daimon.core.connections.decide import Rule, decide_call
 from daimon.core.connections.declared import within
-from daimon.core.connections.model import Offered, Refused
+from daimon.core.connections.model import Offered, Refused, lists_per_person
 from daimon.core.connections.review import level_of
 from daimon.core.mcp_server_url import same_ascii_mcp_url
 from daimon.core.stores import connections as store
@@ -147,9 +147,12 @@ def behind_of(
     policy: ToolSafetyPolicy,
     work: StepWork,
     agent_of: Callable[[], Awaitable[str]],
+    calls: CallDeps | None = None,
 ) -> BehindOf:
     """`BehindOf` for a step under its own `policy`. The server is not asked: the call itself
-    checks the tool again, as it is listed then."""
+    checks the tool again, as it is listed then. Only one that lists tools per person is, with
+    `calls` and as the run, as nothing else says what a tool of the run's person does, and for
+    as long as the call itself waits for it."""
 
     async def behind(call: ToolCall) -> Behind | str:
         agent_id = await agent_of()
@@ -164,11 +167,17 @@ def behind_of(
             return reach.text
         name, sent = str(call.input.get("tool") or ""), call.input.get("arguments")
         arguments = cast("dict[str, object]", sent) if isinstance(sent, dict) else {}
-        async with sm() as session:
-            noted = await store.list_tools(
-                session, tenant_id=turn.place.tenant_id, connection_id=reach.connection.id
-            )
-        rows = within(settings.mcp_identity, reach.connection, noted)
+        if lists_per_person(reach.connection):
+            runner = ByAgent(turn, inner_verdict(sm, policy, turn))
+            rows = [] if calls is None else await own_tools(calls, runner, reach, patient=True)
+            if not rows:
+                return no_answer(reach.connection).text
+        else:
+            async with sm() as session:
+                noted = await store.list_tools(
+                    session, tenant_id=turn.place.tenant_id, connection_id=reach.connection.id
+                )
+            rows = within(settings.mcp_identity, reach.connection, noted)
         row = next((row for row in rows if row.name == name), None)
         tool = None if row is None else Offered(name, "", {}, row.kind, level_of(row))
         decision = decide_call(reach, tool, "run", app=False)

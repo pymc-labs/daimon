@@ -483,6 +483,18 @@ async def note_tools(
     )
 
 
+async def forget_listed(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID
+) -> None:
+    """Drop what was stored of the server's tools but the levels an admin set."""
+    held = (
+        ConnectionTool.tenant_id == tenant_id,
+        ConnectionTool.connection_id == connection_id,
+    )
+    await session.execute(delete(ConnectionTool).where(*held, ConnectionTool.level.is_(None)))
+    await session.execute(update(ConnectionTool).where(*held).values(snapshot={}))
+
+
 async def set_level(
     session: AsyncSession,
     *,

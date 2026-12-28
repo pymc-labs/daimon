@@ -205,6 +205,7 @@ turns apart:
 | A Managed Agents routine that posts to its owner's DM, while its run is live | that routine, the owner and their DM, room `dm` |
 | Any eligible queued turn that runs in its own thread, or a watch report in the new thread it opened ([every reason](mcp-servers.md#let-a-server-verify-who-is-calling)) | its reason, read as a routine posting there: `watch_fired` for a firing in the watch's own thread, `watch_report` in the new thread |
 | A watch report to its owner's DM, while it runs | its reason, the owner and their DM, room `dm` |
+| A workflow's call to a [connection](connections.md) from a step or Action with no place or in a DM, or from a wait's check | that workflow and the person the run is for as `sub`, with no place. It is not a private chat: a later step may post the result, and the run's page shows it |
 | A person's turn that their own message started, while it runs and holds its session's grant, from its first call | `wake: turn`, beside the person and message; a turn without that grant signs no `wake` |
 | A running Discord turn that a person's own message started, where `spaces` is On | its `room` from Spaces ([`room`](mcp-servers.md#let-a-server-verify-who-is-calling)); every other turn here signs its room as with `spaces` Off |
 
@@ -259,6 +260,7 @@ Discord, a signed server that set none of them gets these claims instead, beside
 | A routine posting to its owner's DM | `sub` | `routine`, `sub`, `channel`, `room: dm` |
 | A workflow's agent step in a room | none | `workflow`, `channel`, `room`, `owner` |
 | A private workflow step in its person's DM | none | `workflow`, `sub`, `channel`, `room: dm` |
+| A workflow's call to a connection with no place, in a DM, or from a wait's check | `sub` | `workflow`, `sub` |
 | An agent chat whose signed-in driver Daimon verified, with no channel | none | `sub`, `chat: agent` |
 | Any other call, including a run whose checks fail | unchanged | unchanged |
 

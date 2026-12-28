@@ -159,6 +159,7 @@ CHANNEL = CallPlace(
 )  # fmt: skip
 CHAT = replace(CHANNEL, kind="dm", room_id=None)
 ROUTINE = replace(CHANNEL, entry="routine", attended=False)
+ALONE = replace(CHAT, entry="routine", attended=False)
 ASKER = {"sub": "discord:u-1", "ws": "discord:g-1"}
 
 
@@ -201,16 +202,26 @@ async def test_an_agents_call_names_the_agent_and_its_turn() -> None:
         (_turn(replace(CHANNEL, attended=False), task=("watch", "w-1")), "team",
          {"ws": "discord:g-1", "channel": "100", "room": "team", "wake": "watch_report"}),
         (_turn(ROUTINE, task=("routine", "r-1")), None, {"ws": "discord:g-1"}),
+        (_turn(ROUTINE, task=("workflow", "f-1")), None, {"ws": "discord:g-1"}),
+        (_turn(ALONE, task=("workflow", "f-1")), None, ASKER | {"workflow": "f-1"}),
+        (_turn(replace(ALONE, kind="personal"), task=("workflow", "f-1")), None,
+         ASKER | {"workflow": "f-1"}),
+        (_turn(ALONE, task=("routine", "r-1")), None, ASKER),
+        (_turn(ALONE, task=("watch", "w-1")), None, ASKER),
     ],
     ids=[
         "channel", "thread", "no facts of the room", "private chat", "agent chat", "routine",
         "workflow", "watch", "a run whose room nobody can name",
+        "a workflow whose room nobody can name", "a workflow's step with no place, in a DM or a poll",
+        "a workflow in a person's own client", "a routine for its owner alone",
+        "a watch for its owner alone",
     ],
 )  # fmt: skip
 def test_what_a_server_is_told_of_an_agents_turn(
     turn: AgentTurn, room: SignedRoom | None, says: dict[str, str]
 ) -> None:
-    """A run that others read names whom it is for as its owner, never as an asker."""
+    """A run that others read names whom it is for as its owner, never as an asker. A workflow's
+    call that posts nowhere itself is no private chat: a later step may post what it returns."""
     claims = agent_claims(_server(), turn, room).payload(now=NOW)
     for same in ("iss", "aud", "iat", "exp", "agent", "agent_name"):
         assert claims.pop(same), f"{same} is always there"
