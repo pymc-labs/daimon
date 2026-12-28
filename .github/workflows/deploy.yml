@@ -136,6 +136,27 @@ jobs:
         if: steps.fresh.outputs.superseded != 'true'
         run: git cat-file -e "$SHA^{commit}" 2>/dev/null || git fetch --quiet --no-tags --depth=1 origin "$SHA"
 
+      - name: Check out the source to build
+        if: steps.fresh.outputs.superseded != 'true'
+        run: git worktree add --quiet --detach "$RUNNER_TEMP/source" "$SHA"
+
+      # Most deploys need this image, so its build starts before the plan knows; the real build
+      # below joins it. A head start only: it pushes nothing, and may fail or go unused.
+      - name: Start the daimon image build early
+        id: early_build
+        if: inputs.source_registry == '' && steps.fresh.outputs.superseded != 'true'
+        background: true
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          builder: default
+          context: ${{ runner.temp }}/source
+          build-args: DAIMON_RELEASE=${{ inputs.sha }}
+          provenance: false
+          outputs: type=cacheonly
+          cache-from: type=gha,scope=daimon
+
       - id: auth
         if: steps.fresh.outputs.superseded != 'true'
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
@@ -245,10 +266,6 @@ jobs:
             echo "$extra"
             exit 1
           fi
-
-      - name: Check out the source to build
-        if: (steps.daimon.outputs.build == 'true' || steps.notebook.outputs.build == 'true' || steps.report.outputs.build == 'true' || steps.harness.outputs.build == 'true') && steps.fresh.outputs.superseded != 'true'
-        run: git worktree add --quiet --detach "$RUNNER_TEMP/source" "$SHA"
 
       # Built with the runner's own Docker: no builder to set up. The cache is written at the
       # end of the job, after go-live. No provenance or SBOM: they would turn the push into an
@@ -477,6 +494,9 @@ jobs:
       # After the records: a harness failure fails the deploy without holding them back.
       - name: Wait for the harness VM
         wait: harness_vm
+
+      - name: Wait for the early image build
+        wait: early_build
 
       # The same builds again, now all cached, to write the cache the next build reads.
       - parallel:
