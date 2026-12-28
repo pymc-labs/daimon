@@ -36,6 +36,9 @@ conversation for other work, or ask in a Daimon chat. If an admin enables
 `monitor_mcp`, workspace admins can read these answers, including company data.
 Monitoring is off by default.
 
+If an older conversation says "Start a new conversation", its answering agent changed.
+Start another conversation in that workspace.
+
 If you see no daimons, the plugin is rarely the cause. You may not have
 authenticated that server with `/mcp`, Daimon may not be installed in any of
 your workspaces, or the deployment may have no mount for that platform.

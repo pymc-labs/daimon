@@ -31,6 +31,7 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
 from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import session_settle_state
+from daimon.core.stores.connections import add_share
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing import AGENT_ID, build_turn_router, ma_agent
 from daimon.testing.asgi import call_mcp_tool
@@ -171,12 +172,24 @@ async def _hub(
     owner_is_caller: bool,
     recorded: bool,
     fresh: bool = False,
+    deployment_agent: str = "test-agent",
+    shared: bool = False,
 ) -> tuple[Any, str, _Paused, async_sessionmaker[AsyncSession]]:
     tenant = await make_tenant(db_session, platform="discord", workspace_id="g1")
     principal = await make_platform_principal(
         db_session, platform="discord", external_id="u1", tenant=tenant
     )
     await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
+    if shared:
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=AGENT_ID)
+        await add_share(
+            db_session,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            audience="person",
+            person_id=principal.account_id,
+            requested_by=principal.account_id,
+        )
     await db_session.commit()
     factory = async_sessionmaker(engine, expire_on_commit=False)
     if recorded:
@@ -204,7 +217,9 @@ async def _hub(
             hub=HubSettings(),
             tool_safety=ToolSafetyPolicy(enabled=True),
         ),
-        deployment_default=DeploymentDefault(agent_name="test-agent", environment_name="test-env"),
+        deployment_default=DeploymentDefault(
+            agent_name=deployment_agent, environment_name="test-env"
+        ),
     )
     hub_tenant = HubTenant(
         tenant_id=tenant.id, account_id=principal.account_id, workspace_id="g1", workspace_name="W"
@@ -278,6 +293,36 @@ async def test_hub_continue_turn_resumes_the_owners_agent_chat_turn(
     assert [(e["type"], e.get("result")) for e in paused.sent] == [
         ("user.tool_confirmation", "deny")
     ]
+
+
+@pytest.mark.parametrize("tool", ["ask", "continue_turn", "await_turn"])
+@pytest.mark.parametrize("shared", [False, True])
+async def test_an_existing_hub_handle_asks_for_a_new_conversation_after_answer_changes(
+    db_session: AsyncSession, db_nullpool_engine: AsyncEngine, tool: str, shared: bool
+) -> None:
+    app, daimon_id, paused, _ = await _hub(
+        db_session,
+        db_nullpool_engine,
+        owner_is_caller=True,
+        recorded=True,
+        deployment_agent="agent-b",
+        shared=shared,
+    )
+    result = _payload(
+        await call_mcp_tool(
+            app,
+            token=_TOKEN,
+            name=tool,
+            arguments={
+                "daimon_id": daimon_id,
+                "handle": _SESSION,
+                **({"message": "next"} if tool == "ask" else {}),
+            },
+        )
+    )
+    assert result.get("isError"), result
+    assert "Start a new conversation." in str(result.get("content")), result
+    assert paused.sent == []
 
 
 async def test_hub_await_turn_resumes_the_owners_paused_turn_and_returns_its_answer(
