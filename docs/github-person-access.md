@@ -14,7 +14,3 @@ an hour, never immediately.
 Skill text imported from a repository stays readable by everyone who can call
 the agent. What an agent wrote into a chat stays in the chat. Existing
 conversations keep work they already read.
-
-### What a person sees
-
-### For operators
