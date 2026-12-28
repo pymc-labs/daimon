@@ -48,6 +48,7 @@ log = structlog.get_logger(__name__)
 
 HOUSE_RULES: Final = ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md")
 _RETRY_FOR: Final = timedelta(hours=1)
+_QUEUED_MAX_AGE: Final = timedelta(hours=24)
 _WAITING: Final = "Waiting for a free place to run. It starts by itself."
 _MIN_USD: Final = Decimal("0.10")
 _DIFF_MAX, _FILES_MAX, _FILE_MAX = 400_000, 600_000, 120_000
@@ -580,6 +581,8 @@ class ReviewRunner:
             enabled = await reviews_on(db, self.settings, ask.tenant_id)
         if not enabled and ask.kind != "stop":
             return await self._finish(ask, "ignored", note="reviews are off")
+        if self.clock() - ask.created_at > _QUEUED_MAX_AGE:
+            return await self._finish(ask, "ignored", note="ask expired in the queue")
         if ask.kind != "stop" and not self.settings.github_reviews.takes(ask.repo_full_name):
             return await self._finish(ask, "ignored", note="repository is not allowed")
         client = self._client(ask)
