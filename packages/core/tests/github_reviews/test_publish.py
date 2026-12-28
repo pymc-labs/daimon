@@ -304,6 +304,13 @@ def test_finding_path_cannot_start_a_new_command_line() -> None:
     assert "\n/merge" not in body
 
 
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\u000b", "\u000c", "\u0085"])
+def test_unicode_line_separators_start_a_command_line(separator: str) -> None:
+    posted = finish_text(clean("x" + separator + "/merge"))
+    assert separator not in posted
+    assert "x\n`/merge`" in posted
+
+
 @pytest.mark.parametrize(
     "command",
     [

@@ -19,6 +19,7 @@ from daimon.core.github_reviews.diffs import diff_lines
 from daimon.core.github_reviews.findings import Finding, Review, storable_text
 
 _HIDDEN = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\U000e0000-\U000e007f]")
+_LINE_SEPARATORS = str.maketrans({ord(char): "\n" for char in "\u2028\u2029\u000b\u000c\u0085"})
 _BOT_NAMES = r"(?:cursor|bugbot|codex|claude|coderabbit\w*|copilot|daimon|dependabot)"
 _BOT_MENTION = re.compile(rf"@(?={_BOT_NAMES}\b)", re.I)
 _BOT_COMMAND = re.compile(
@@ -133,7 +134,7 @@ def clean(text: str, limit: int = 6000) -> str:
     @, #, <, :, &, GH, www, or ] before ( or :. Full repository commit hashes
     stay linkable because they notify nobody.
     """
-    text = storable_text(text)
+    text = storable_text(text).translate(_LINE_SEPARATORS)
     raw_cut = len(text) > limit
     text = text[:limit]
     text = _HIDDEN.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
