@@ -77,6 +77,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     OPENAI_PINNED_MCP_LABEL,
     OPENAI_TEMPLATE_MCP_LABEL,
+    ROUTINE_STARTED_PRIVATE_CLAIM,
     SessionCredential,
 )
 from daimon.core.mcp_hold import HOLD_CLAIM, held_connectors, parse_hold_claim
@@ -298,6 +299,11 @@ def session_credential(claims: Mapping[str, object]) -> SessionCredential | None
     asker = claims.get("platform_user_id")
     raw_routine = claims.get("routine_id")
     routine = _uuid(raw_routine)
+    raw_started_private = claims.get(ROUTINE_STARTED_PRIVATE_CLAIM)
+    if ROUTINE_STARTED_PRIVATE_CLAIM in claims and (
+        type(raw_started_private) is not bool or routine is None
+    ):
+        return None
     if raw_routine is not None and (
         routine is None or turn.execution_id is None or turn.workflow_run_id is not None
     ):
@@ -320,6 +326,9 @@ def session_credential(claims: Mapping[str, object]) -> SessionCredential | None
                 if routine is not None and turn.execution_id is not None
                 else None
             ),
+            routine_started_private=raw_started_private
+            if type(raw_started_private) is bool
+            else None,
         )
     except ValueError:
         return None

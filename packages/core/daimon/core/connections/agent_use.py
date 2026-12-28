@@ -211,7 +211,7 @@ class AgentTurn:
         place, hosted = self.place, self.agent_id.startswith(DAIMON_ID_PREFIXES)
         match place.entry, place.kind:
             case "routine", _ if place.routine_id is not None and not hosted:
-                return "run"
+                return "own_run" if place.private_run and place.held is None else "run"
             case _, "personal" if not hosted:
                 return "app"
             case "turn", "dm" if place.attended:

@@ -459,6 +459,7 @@ class SessionCredential:
     asker_user_id: str | None
     session_kind: SessionKind | None = None
     routine_execution: tuple[uuid.UUID, uuid.UUID] | None = None
+    routine_started_private: bool | None = None
     connection: bool = False
     """The call came through the server's connection. The person's reach, the agent's setting and
     the room have let it through, so nothing has to be attached to the session."""

@@ -62,12 +62,13 @@ def private_tools(*, builtins: bool) -> StepTools:
 
 def attached_reads(settings: Settings | None) -> Mapping[str, frozenset[str]]:
     """The reads each attached data server declares, by its registered name: all that a private
-    job may use of any connection."""
+    job may use of any connection. The personal ones among them also need the run's proof when
+    they are called, and without it are refused as in a shared job."""
     if settings is None:
         return {}
     receivers = routine_read_receivers(settings, eligible_door_registrations(settings))
     return {
-        registration.name: frozenset(declared_door_choice(registration, door).reads)
+        registration.name: frozenset(declared_door_choice(registration, door, own_run=True).reads)
         for registration, door in receivers
     }
 

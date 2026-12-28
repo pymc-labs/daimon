@@ -26,6 +26,7 @@ from daimon.core.private_job import tools_digest
 from daimon.core.stores import routine_approvals
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.lead_intake import read_routine_execution
+from daimon.core.stores.routines import get_routine
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import ROUTINE_APPROVABLE_TOOLS, ToolCall
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -33,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 if TYPE_CHECKING:
     from daimon.core.config import Settings
     from daimon.core.fire.subject import RoutineFacts
+    from daimon.core.mcp_auth import SessionCredential
 
 log = structlog.get_logger()
 
@@ -75,6 +77,24 @@ async def private_run(
     )
 
 
+async def proven_private_run(
+    session: AsyncSession, settings: Settings, credential: SessionCredential
+) -> bool:
+    """Whether this credential is a private job's run with its proof (`private_run`). One held
+    to a room never is."""
+    claim = credential.routine_execution
+    # The signed starting kind is decisive: a shared run never gains owner reads after an
+    # edit. An older credential without the claim can prove only a shared run, not this one.
+    if (
+        claim is None
+        or credential.hold is not None
+        or credential.routine_started_private is not True
+    ):
+        return False
+    routine = await get_routine(session, claim[0], tenant_id=credential.tenant_id)
+    return routine is not None and await private_run(session, settings, routine, claim[1])
+
+
 def approval_for(
     sessions: async_sessionmaker[AsyncSession],
     *,
@@ -111,4 +131,4 @@ def approval_for(
     return ask
 
 
-__all__ = ["ApprovalCheck", "approval_for", "private_run", "revision_now"]
+__all__ = ["ApprovalCheck", "approval_for", "private_run", "proven_private_run", "revision_now"]

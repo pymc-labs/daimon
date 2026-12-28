@@ -23,9 +23,10 @@ from daimon.core.caller_proof import (
     TurnEvidence,
     classify_caller,
 )
-from daimon.core.config import SignedIdentityServer
+from daimon.core.config import DoorSettings, SignedIdentityServer
 from daimon.core.door_comparison import read_document_for
-from daimon.core.door_selection import PERSONAL_GOOGLE_TOOLS
+from daimon.core.door_selection import PERSONAL_GOOGLE_TOOLS, run_may_read
+from daimon.core.door_selection import personal_google as is_personal_google
 from daimon.core.fire.subject import Subject
 from daimon.core.mcp_identity import RelayBinding
 from daimon.core.permissions import ChannelPermissions
@@ -367,7 +368,7 @@ def test_routine_requires_a_verified_destination(evidence):
 
 
 @pytest.mark.parametrize("tool", sorted(PERSONAL_GOOGLE_TOOLS))
-def test_only_a_live_dm_may_use_personal_google(tool):
+def test_a_live_dm_may_use_personal_google_and_a_room_or_an_unproven_run_may_not(tool):
     proof = classify_caller(LIVE_DM, tool_name=tool, now=NOW)
     assert isinstance(proof, CallerProof)
     assert proof.person == ACCOUNT
@@ -375,6 +376,69 @@ def test_only_a_live_dm_may_use_personal_google(tool):
     _refused(LIVE_CHANNEL, REFUSE_PERSONAL_GOOGLE_IN_ROOM, tool=tool)
     for routine in (ROUTINE_DM, ROUTINE_THREAD, ROUTINE_CHANNEL):
         _refused(routine, REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE, tool=tool)
+
+
+#: What a private job's run may be signed for of its owner's own things. The receiving server
+#: keeps its own table, so a name added here is a change to agree on first.
+RUN_MAY_READ = {
+    "google_calendar_event",
+    "google_calendar_events",
+    "google_calendar_free_busy",
+    "google_doc_outline",
+    "google_mail_find",
+    "google_mail_labels",
+    "google_mail_read",
+    "google_mail_settings",
+    "google_sheet_read",
+    "google_slides_outline",
+    "google_tasks_read",
+}
+
+
+@pytest.mark.parametrize("tool", sorted(PERSONAL_GOOGLE_TOOLS))
+def test_a_proven_private_run_reads_only_the_listed_personal_tools(tool):
+    proven = replace(ROUTINE_DM, routine=replace(DM_SUBJECT, private=True), private_run=True)
+    if tool in RUN_MAY_READ:
+        proof = classify_caller(proven, tool_name=tool, now=NOW)
+        assert isinstance(proof, CallerProof)
+        assert (proof.caller_kind, proof.place, proof.person) == ("routine", "private", ACCOUNT)
+    else:
+        _refused(proven, REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE, tool=tool)
+    held = replace(proven, held=ROOM)
+    _refused(held, REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE, tool=tool)
+
+
+@pytest.mark.parametrize("tool", sorted(RUN_MAY_READ))
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        ROUTINE_CHANNEL,
+        ROUTINE_THREAD,
+        replace(ROUTINE_CHANNEL, routine=replace(ROUTINE_CHANNEL_SUBJECT, private=True)),
+        replace(ROUTINE_THREAD, routine=replace(ROUTINE_THREAD_SUBJECT, private=True)),
+        ROUTINE_DM,
+        replace(ROUTINE_DM, routine=replace(DM_SUBJECT, private=True, destination_id="111")),
+    ],
+    ids=["room", "thread", "private room", "private thread", "shared", "another person's chat"],
+)
+def test_a_claimed_proof_opens_nothing_for_a_job_that_is_not_its_owners_own(evidence, tool):
+    claimed = replace(evidence, private_run=True)
+    _refused(claimed, REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE, tool=tool)
+
+
+def test_of_the_known_personal_tools_a_run_may_be_signed_for_exactly_these():
+    """Also when the server declares every named personal tool, and a new file read, as a read.
+    A personal tool that is neither named nor a file is not known as personal here."""
+    names = (*sorted(PERSONAL_GOOGLE_TOOLS), "new_file_read")
+    door = DoorSettings.model_validate(
+        {
+            "tools": [[name, "read"] for name in names],
+            "from_apps": {"new_file_read": "file"},
+            "personal_claims": True,
+        }
+    )
+    assert all(is_personal_google(door, name) for name in names)
+    assert {name for name in names if run_may_read(door, name)} == RUN_MAY_READ
 
 
 @pytest.mark.parametrize("platform", ["slack", "teams", "web"])
