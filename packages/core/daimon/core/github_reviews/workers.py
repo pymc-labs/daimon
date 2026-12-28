@@ -92,6 +92,9 @@ class Order:
     started: Callable[[], Awaitable[None]] = _nothing
     #: The create call may have reached the provider even if its answer is lost.
     creating: Callable[[], Awaitable[None]] = _nothing
+    last_usage_at: datetime | None = None
+    last_usage: dict[str, JsonValue] | None = None
+    usage_seen: Callable[[str, datetime, Mapping[str, JsonValue]], Awaitable[None]] = _nothing
 
 
 @dataclass(frozen=True)
@@ -437,27 +440,13 @@ class NeonWorker:
             try:
                 initial = await _bounded(transport.get(run_id))
             except TimeoutError:
-                unknown = True
-                return Answer(
-                    "failed",
-                    "",
-                    RunCost(step=order.step, provider="", model="", native_id="", outcome="failed"),
-                    "unknown",
-                )
+                initial = {"status": "in_progress"}
             except ProviderError as error:
                 if error.category == "not_found":
                     initial = {"status": "failed"}
                     missing = True
                 elif error.retryable:
-                    unknown = True
-                    return Answer(
-                        "failed",
-                        "",
-                        RunCost(
-                            step=order.step, provider="", model="", native_id="", outcome="failed"
-                        ),
-                        "unknown",
-                    )
+                    initial = {"status": "in_progress"}
                 else:
                     raise
             answer = await self._follow(
@@ -531,8 +520,32 @@ class NeonWorker:
         missing: bool = False,
     ) -> Answer:
         live: dict[str, JsonValue] = {}
-        last_usage_at = time.monotonic()
-        plain_seen: dict[str, JsonValue] = {}
+        last_usage_at = (
+            time.monotonic() - max(0.0, (datetime.now(UTC) - order.last_usage_at).total_seconds())
+            if order.last_usage_at is not None
+            else time.monotonic()
+        )
+        plain_seen: dict[str, JsonValue] = dict(order.last_usage or {})
+        last_observed_usage = dict(order.last_usage) if order.last_usage is not None else None
+        saved: asyncio.Future[None] = asyncio.ensure_future(order.holds(environment, run_id))
+        observed_at: datetime | None = None
+        persisted_at: datetime | None = None
+
+        async def saw_usage(usage: dict[str, JsonValue]) -> None:
+            nonlocal last_usage_at, observed_at, persisted_at, last_observed_usage
+            live.update(usage)
+            if not usage or usage == last_observed_usage:
+                return
+            last_observed_usage = dict(usage)
+            last_usage_at = time.monotonic()
+            observed_at = datetime.now(UTC)
+            if saved.done():
+                saved.result()
+                await order.usage_seen(run_id, observed_at, last_observed_usage)
+                persisted_at = observed_at
+
+        if initial is not None and isinstance(initial.get("usage"), dict):
+            await saw_usage(cast(dict[str, JsonValue], initial["usage"]))
 
         async def watch() -> None:
             nonlocal last_usage_at
@@ -545,8 +558,7 @@ class NeonWorker:
                             inner.get("usage") if isinstance(inner, dict) else None
                         )
                         if isinstance(usage, dict):
-                            live.update(usage)
-                            last_usage_at = time.monotonic()
+                            await saw_usage(usage)
                         if isinstance(event.get("event_id"), str):
                             after = cast(str, event["event_id"])
                 except Exception as error:  # without it the money stop sees nothing
@@ -559,7 +571,6 @@ class NeonWorker:
         why: Outcome | None = "stopped" if missing and order.stop.is_set() else None
         reading: asyncio.Task[dict[str, JsonValue]] | None = None
         status_update: asyncio.Future[None] | None = None
-        saved: asyncio.Future[None] = asyncio.ensure_future(order.holds(environment, run_id))
         save_timed_out = False
         try:
             cancelled = False
@@ -608,6 +619,9 @@ class NeonWorker:
                         except CancellationUnconfirmed as error:
                             cancel_error = error
             saved.result()
+            if observed_at is not None and observed_at != persisted_at:
+                assert last_observed_usage is not None
+                await order.usage_seen(run_id, observed_at, last_observed_usage)
             if cancelled:
                 raise asyncio.CancelledError
             if cancel_error is not None:
@@ -623,8 +637,7 @@ class NeonWorker:
                     plain = run.get("usage")
                     if isinstance(plain, dict) and plain and plain != plain_seen:
                         plain_seen = dict(plain)
-                        live.update(plain)
-                        last_usage_at = now
+                        await saw_usage(plain)
                     else:
                         unreadable = now - last_usage_at >= self.usage_gap_s + self.unreadable_s
                 spent = _spent(live)
@@ -665,12 +678,13 @@ class NeonWorker:
                         run_id=run_id,
                         causes=backend_refusal_causes(error),
                     )
-                    run = {"status": "unknown"}
                 except TimeoutError:
                     log.warning("github_reviews.poll_timed_out", run_id=run_id)
-                    run = {"status": "unknown"}
                 finally:
                     reading = None
+                if isinstance(run.get("usage"), dict) and run["usage"] != plain_seen:
+                    plain_seen = dict(cast(dict[str, JsonValue], run["usage"]))
+                    await saw_usage(plain_seen)
                 if run.get("status") not in _GOING:
                     break
         except asyncio.CancelledError:

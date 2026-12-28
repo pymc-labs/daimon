@@ -7,6 +7,7 @@ Provider runs and saved publication payloads survive process restarts."""
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -17,7 +18,7 @@ from daimon.core._models import GithubAsk, GithubAskRun, TenantLedger
 from daimon.core.pricing import UsageTokens
 from daimon.core.stores import tenant_ledger, usage_events
 from daimon.core.stores.tenants import live_tenant_ids
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, JsonValue
 from sqlalchemy import (
     ColumnElement,
     CursorResult,
@@ -357,10 +358,19 @@ async def _cleanup_settled(
             return True
     elif not (row.run_context and row.run_context.get("create_sent")):
         return True
-    estimated = await session.scalar(
-        select(TenantLedger.id).where(
-            TenantLedger.idempotency_key == f"github-ask:{row.id}:reserve:{row.run_id or 'create'}"
+    keys = [f"github-ask:{row.id}:reserve:{row.run_id or 'create'}"]
+    if row.run_id is not None:
+        recorded = await session.scalar(
+            select(GithubAskRun.id).where(
+                GithubAskRun.ask_id == row.id,
+                GithubAskRun.native_id == row.run_id,
+                GithubAskRun.cost_estimated.is_(True),
+            )
         )
+        if recorded is not None:
+            keys.append(f"github-ask:{row.id}:run:{row.run_id}")
+    estimated = await session.scalar(
+        select(TenantLedger.id).where(TenantLedger.idempotency_key.in_(keys))
     )
     return bool(row.cost_estimated and estimated)
 
@@ -508,10 +518,10 @@ async def save_delivery(
 async def month_spent(session: AsyncSession, *, now: datetime) -> tuple[Decimal, Decimal]:
     """What this UTC month's asks spent, and that plus all that running ones may still spend."""
     start = month_start(now)
+    active = _active_reservation()
     most = case(
         (
-            (GithubAsk.state == "running")
-            | ((GithubAsk.state == "queued") & GithubAsk.run_id.is_not(None)),
+            active,
             func.greatest(GithubAsk.cost_usd, GithubAsk.reserved_usd),
         ),
         else_=GithubAsk.cost_usd,
@@ -520,14 +530,21 @@ async def month_spent(session: AsyncSession, *, now: datetime) -> tuple[Decimal,
         await session.execute(
             select(
                 func.coalesce(func.sum(GithubAsk.cost_usd), 0), func.coalesce(func.sum(most), 0)
-            ).where(
-                (GithubAsk.started_at >= start)
-                | (GithubAsk.state == "running")
-                | ((GithubAsk.state == "queued") & GithubAsk.run_id.is_not(None))
-            )
+            ).where((GithubAsk.started_at >= start) | active)
         )
     ).one()
     return Decimal(spent), Decimal(held)
+
+
+def _active_reservation():
+    """An accepted or uncertain start still occupies money and a run slot."""
+    return (GithubAsk.state == "running") | (
+        (GithubAsk.state == "queued")
+        & (
+            GithubAsk.run_id.is_not(None)
+            | GithubAsk.run_context["create_sent"].as_boolean().is_(True)
+        )
+    )
 
 
 async def claim(
@@ -570,7 +587,7 @@ async def claim(
                         | ~GithubAsk.note.in_(("stopped", "already_running", "month_spent"))
                     )
                 )
-                | ((GithubAsk.state == "queued") & GithubAsk.run_id.is_not(None))
+                | (_active_reservation() & (GithubAsk.state == "queued"))
             )
         )
     ).all()
@@ -750,6 +767,46 @@ async def note(
             GithubAsk.lease_owner == owner,
         )
         .values(**without_nul(values))
+    )
+    return _owned_change(cast(CursorResult[Any], result))
+
+
+async def usage_seen(
+    session: AsyncSession,
+    ask_id: uuid.UUID,
+    *,
+    owner: uuid.UUID,
+    run_id: str,
+    at: datetime,
+    usage: Mapping[str, JsonValue],
+) -> bool:
+    """Keep the last readable cost observation across runner restarts."""
+    result = await session.execute(
+        update(GithubAsk)
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.state == "running",
+            GithubAsk.lease_owner == owner,
+            GithubAsk.run_id == run_id,
+        )
+        .values(
+            run_context=func.coalesce(GithubAsk.run_context, cast_sql(literal("{}"), JSONB)).op(
+                "||"
+            )(
+                cast_sql(
+                    literal(
+                        json.dumps(
+                            {
+                                "usage_run_id": run_id,
+                                "usage_observed_at": at.isoformat(),
+                                "usage_snapshot": usage,
+                            }
+                        )
+                    ),
+                    JSONB,
+                )
+            )
+        )
     )
     return _owned_change(cast(CursorResult[Any], result))
 

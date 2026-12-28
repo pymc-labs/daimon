@@ -21,7 +21,7 @@ def build_runner(
     environ: Mapping[str, str] = os.environ,
 ) -> ReviewRunner | None:
     app = settings.github_app
-    if not settings.github_reviews.on or app.app_id is None or app.private_key is None:
+    if app.app_id is None or app.private_key is None:
         return None
     transport = None
     completions = None

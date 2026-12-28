@@ -1,0 +1,1 @@
+- **Pull request review recovery.** Requests from people who cannot push stay silent, and their stop requests cannot interrupt a review. Uncertain starts keep their spending and run slots until settled. Reviews recover and clean up paid work when review setup is removed or provider status is temporarily unavailable.

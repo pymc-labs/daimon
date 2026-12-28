@@ -53,6 +53,7 @@ from daimon.core.github_reviews.workers import (
 from daimon.core.stores import github_asks as store
 from daimon.core.stores.github_asks import GithubAskRow, RunCost, State
 from mux.errors import ProviderError
+from pydantic import JsonValue
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -196,10 +197,20 @@ class _RequestGuard:
             enabled = await reviews_on(db, runner.settings, row.tenant_id)
         if not enabled or not runner.settings.github_reviews.takes(row.repo_full_name):
             raise _Blocked
-        if row.stop_requested and not (
-            row.state == "delivering"
-            and row.delivery_kind == "notice"
-            and row.delivery_result_state == "stopped"
+        checking_push = (
+            row.state == "queued"
+            and method == "GET"
+            and path.startswith("collaborators/")
+            and path.endswith("/permission")
+        )
+        if (
+            row.stop_requested
+            and not checking_push
+            and not (
+                row.state == "delivering"
+                and row.delivery_kind == "notice"
+                and row.delivery_result_state == "stopped"
+            )
         ):
             raise _Blocked
 
@@ -439,11 +450,16 @@ class ReviewRunner:
         finally:
             keeper.cancel()
             await asyncio.gather(keeper, return_exceptions=True)
+            if ask.id not in self._running:
+                self._clients.pop(ask.id, None)
         if url is None:
             return
-        if saved.delivery_kind == "review":
-            sha = saved.head_sha[:8] if saved.head_sha else ""
-            await self._quietly(ask, self._say(saved, f"Done: [the review of `{sha}`]({url})."))
+        try:
+            if saved.delivery_kind == "review":
+                sha = saved.head_sha[:8] if saved.head_sha else ""
+                await self._quietly(ask, self._say(saved, f"Done: [the review of `{sha}`]({url})."))
+        finally:
+            self._clients.pop(ask.id, None)
 
     async def _post_saved(self, saved: GithubAskRow) -> str:
         """One external delivery attempt, using only the payload saved before posting."""
@@ -615,6 +631,7 @@ class ReviewRunner:
             log.exception("github_reviews.failed", ask_id=str(ask_id))
         finally:
             self._running.pop(ask_id, None)
+            self._clients.pop(ask_id, None)
 
     async def _take(self, ask_id: uuid.UUID) -> None:
         async with self.sm.begin() as db:
@@ -730,7 +747,7 @@ class ReviewRunner:
                                 markup=self.settings.billing.markup,
                             )
             elif current.run_context and current.run_context.get("create_sent") is True:
-                if not grace_passed(current):
+                if current.environment_id is not None and not grace_passed(current):
                     async with self.sm.begin() as db:
                         await store.put_back(db, ask_id, owner=self.owner, keep_run=True)
                     return
@@ -755,12 +772,37 @@ class ReviewRunner:
         if ask.state == "queued":
             reason = await self._block_reason(ask, stop)
             if reason == "silent":
-                if ask.kind == "stop":
+                await self._finish(ask, "stopped", note="reviews unavailable")
+                return None
+            if ask.asker_id == 0:
+                await self._finish(ask, "stopped", note="asker erased")
+                return None
+            if shutdown:
+                async with self.sm.begin() as db:
+                    await store.release_preparation(db, ask.id, owner=self.owner)
+                return None
+            if self.clock() - ask.created_at > _QUEUED_MAX_AGE:
+                await self._ignore_stale(ask, "ask expired in the queue")
+                return None
+            try:
+                can_push = await client.can_push(user_id=ask.asker_id, login=ask.asker_login)
+            except _Blocked:
+                async with self.sm.begin() as db:
+                    await store.release_preparation(db, ask.id, owner=self.owner)
+                return None
+            except (httpx.TransportError, GitHubRateLimitError):
+                async with self.sm.begin() as db:
+                    await store.release_preparation(db, ask.id, owner=self.owner)
+                return None
+            except httpx.HTTPStatusError as error:
+                if passing(error):
                     async with self.sm.begin() as db:
-                        await store.request_stop(db, repo_id=ask.repo_id, pr_number=ask.pr_number)
-                    await self._finish(ask, "done")
-                else:
-                    await self._finish(ask, "stopped", note="reviews unavailable")
+                        await store.release_preparation(db, ask.id, owner=self.owner)
+                    return None
+                await self._finish(ask, "failed", note="GitHub refused the push check")
+                return None
+            if not can_push:
+                await self._finish(ask, "ignored", note="cannot push to the repository")
                 return None
             if reason == "stopped":
                 limits = self.settings.github_reviews
@@ -776,27 +818,7 @@ class ReviewRunner:
                     )
                 if claimed is None:
                     raise _LostLease
-                ask = claimed
                 await settle_block(reason)
-                return None
-            if shutdown:
-                async with self.sm.begin() as db:
-                    await store.release_preparation(db, ask.id, owner=self.owner)
-                return None
-            if self.clock() - ask.created_at > _QUEUED_MAX_AGE:
-                await self._ignore_stale(ask, "ask expired in the queue")
-                return None
-            try:
-                can_push = await client.can_push(user_id=ask.asker_id, login=ask.asker_login)
-            except httpx.HTTPStatusError as error:
-                if passing(error):
-                    async with self.sm.begin() as db:
-                        await store.release_preparation(db, ask.id, owner=self.owner)
-                    return None
-                await self._finish(ask, "failed", note="GitHub refused the push check")
-                return None
-            if not can_push:
-                await self._finish(ask, "ignored", note="cannot push to the repository")
                 return None
             await self._quietly(ask, client.react(ask.comment_path))
             if ask.kind == "stop":
@@ -830,15 +852,7 @@ class ReviewRunner:
                 current = await store.get(db, ask.id)
                 if current is None or current.state != "running":
                     return None
-                if (
-                    current.run_id is None
-                    and current.plain_result is None
-                    and current.run_context is not None
-                    and current.run_context.get("create_sent") is True
-                ):
-                    await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
-                else:
-                    await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
+                await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
             return None
 
         if saved_delivery is not None:
@@ -861,7 +875,7 @@ class ReviewRunner:
                         saved_delivery = await store.stop_delivery(db, ask.id, owner=self.owner)
                     if saved_delivery is None:
                         raise _LostLease
-                if reason is None and (
+                if (
                     saved_delivery.delivery_expires_at is not None
                     and self.clock() >= saved_delivery.delivery_expires_at
                 ):
@@ -944,7 +958,7 @@ class ReviewRunner:
                 and ask.plain_result is None
             ):
                 if ask.run_context and ask.run_context.get("create_sent") is True:
-                    if not grace_passed(ask):
+                    if ask.environment_id is not None and not grace_passed(ask):
                         async with self.sm.begin() as db:
                             await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
                         return None
@@ -1344,11 +1358,34 @@ class ReviewRunner:
                 "",
                 RunCost(step=order.step, provider="", model="", native_id="", outcome="stopped"),
             )
+        observed_at = None
+        last_usage = None
+        if (
+            current.run_id is not None
+            and current.run_context is not None
+            and current.run_context.get("usage_run_id") == current.run_id
+            and isinstance(current.run_context.get("usage_observed_at"), str)
+        ):
+            observed_at = datetime.fromisoformat(current.run_context["usage_observed_at"])
+            snapshot = current.run_context.get("usage_snapshot")
+            if isinstance(snapshot, dict):
+                last_usage = cast(dict[str, JsonValue], snapshot)
+
+        async def usage_seen(run_id: str, at: datetime, usage: Mapping[str, JsonValue]) -> None:
+            async with self.sm.begin() as db:
+                if not await store.usage_seen(
+                    db, order.ask_id, owner=self.owner, run_id=run_id, at=at, usage=usage
+                ):
+                    raise _LostLease
+
         prepared = replace(
             order,
             creating=partial(
                 self._creating, order.ask_id, needs_environment=order.files is not None
             ),
+            last_usage_at=observed_at,
+            last_usage=last_usage,
+            usage_seen=usage_seen,
         )
         worker = (
             self.worker.guarded(_RequestGuard(self, order.ask_id).before_provider)
@@ -1357,7 +1394,7 @@ class ReviewRunner:
         )
         try:
             answer = (
-                await worker.resume(order, current.environment_id, current.run_id)
+                await worker.resume(prepared, current.environment_id, current.run_id)
                 if current.run_id is not None and current.environment_id is not None
                 else await worker.run(prepared)
             )
