@@ -31,6 +31,7 @@ from daimon.adapters.web.run_wakeups import RunWakeups
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core.agent_servers import reached_by, usable_by
 from daimon.core.channel_audience import channels_with_outsiders
+from daimon.core.connections.declared import declared_policy
 from daimon.core.routine_files import FileGone, read_file
 from daimon.core.stores import tenants
 from daimon.core.stores import web_chat as chat_store
@@ -100,7 +101,7 @@ class DraftPut(BaseModel):
 
 
 class MovePreview(BaseModel):
-    """What moving a routine would do: whether it starts paused, the grants the admin gives."""
+    """What moving a routine would do: whether it starts paused, the grants moving it gives."""
 
     paused: bool
     grants: list[Grant]
@@ -188,6 +189,7 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
             people = await catalog.people(db, tenant_id)
             shared = await channels_with_outsiders(db, tenant_id=tenant_id, platform=platform)
             reachable = await reachable_channels_of(runtime, db, caller, platform)
+            policy = await declared_policy(db, runtime.settings, tenant_id)
         agents: list[catalog.AgentOption] = []
         tools: dict[str, catalog.ToolOption] = {}
         usable = sorted(await usable_agents(caller), key=lambda a: a.name.lower())
@@ -197,14 +199,15 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
         for agent in usable:
             # `server/*` names no tool to pick; a spec may still name one under it.
             own = catalog.agent_tool_ids(agent, usable_by(agent, reached))
-            ids = [t for t in own if not t.endswith("/*")]
+            data = policy.data_tools
+            ids = [t for t in own if not t.endswith("/*") and data.get(t) != "unusable"]
             for tool_id in ids:
                 tools.setdefault(
                     tool_id,
                     catalog.ToolOption(
                         id=tool_id,
                         label=tool_label(tool_id),
-                        writes=tool_facts(runtime.settings.tool_safety, tool_id).writes,
+                        writes=tool_facts(policy, tool_id).writes,
                     ),
                 )
             agents.append(
@@ -459,13 +462,6 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
     @speaks
     async def publish(workflow_id: uuid.UUID, body: Note, caller: Member) -> views.Workflow:  # pyright: ignore[reportUnusedFunction]
         return await service.publish(await env_of(caller), workflow_id, body.note)
-
-    @router.post("/{workflow_id}/draft/request")
-    @speaks
-    async def request_publish(  # pyright: ignore[reportUnusedFunction]
-        workflow_id: uuid.UUID, body: Note, caller: Member
-    ) -> views.Workflow:
-        return await service.request_publish(await env_of(caller), workflow_id, body.note)
 
     @router.post("/{workflow_id}/validate")
     @speaks

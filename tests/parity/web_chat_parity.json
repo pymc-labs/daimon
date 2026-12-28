@@ -470,9 +470,6 @@
   "POST /api/workflows/{workflow_id}/draft/publish": {
    "tool": "publish_workflow"
   },
-  "POST /api/workflows/{workflow_id}/draft/request": {
-   "tool": "publish_workflow"
-  },
   "POST /api/workflows/{workflow_id}/runs": {
    "tool": "run_workflow",
    "panel": {

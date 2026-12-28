@@ -41,16 +41,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 __all__ = [
     "Ask",
+    "ALWAYS_ALLOW",
     "AskShape",
     "ask_of",
     "queue",
     "queue_reminders",
     "queue_updates",
     "record_post",
+    "reply_words",
     "tell_owner_undelivered",
 ]
 
 AskShape = Literal["approve", "choice", "text", "form", "question"]
+#: The route that adds a tool to a step for good. Typed, it is the whole reply, so
+#: "always ask me first" does not choose it.
+ALWAYS_ALLOW: Final = ("always", "Always allow")
 
 
 def route_label(route: str) -> str:
@@ -115,8 +120,14 @@ def _hint(ask: Ask) -> str:
         return "Reply here or use the Answer button."
     if ask.otherwise:
         return "Use a button, or reply here."
-    words = " or ".join(name for name, _ in ask.routes)
-    return f"Use a button, or reply starting with {words}."
+    return f"Use a button, or reply {reply_words(ask.routes)}."
+
+
+def reply_words(routes: Sequence[tuple[str, str]]) -> str:
+    """How a typed answer names its route (`answers.claim_reply`)."""
+    words = " or ".join(label.casefold() for name, label in routes if (name, label) != ALWAYS_ALLOW)
+    alone = f", or with only {ALWAYS_ALLOW[1].casefold()}" if ALWAYS_ALLOW in routes else ""
+    return f"starting with {words}{alone}"
 
 
 def ask_of(payload: dict[str, Any]) -> dict[str, Any] | None:

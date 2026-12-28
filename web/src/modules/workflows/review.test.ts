@@ -55,6 +55,15 @@ describe("reviewDiff", () => {
     expect(at).toMatchObject({ "Writes Send email": "Allow", "Writes other tools": "Ask", Approvers: "Owner", "Ask in": "Thread" })
   })
 
+  it("words what other tools do, on a step and as the workflow's default", () => {
+    const s = clone(live)
+    s.defaults = { ...s.defaults, other_tools: "ask" }
+    s.nodes.research = { ...s.nodes.research!, other_tools: "stop" }
+    const r = reviewDiff(live, s)
+    expect(r.nodes.find((n) => n.id === "research")!.changes).toContainEqual({ label: "Other tools", from: null, to: "Stop the step" })
+    expect(r.access).toContainEqual({ label: "Other tools", from: null, to: "Ask whoever published it" })
+  })
+
   it("reports removed nodes and trigger and access changes", () => {
     const s = clone(live)
     delete s.nodes.send

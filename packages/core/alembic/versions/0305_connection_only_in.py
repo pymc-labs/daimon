@@ -11,8 +11,8 @@ schema: expand
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0303_connection_only_in"
-down_revision: str | None = "0302_private_routines"
+revision: str = "0305_connection_only_in"
+down_revision: str | None = "0304_workflow_step_calls"
 branch_labels: str | None = None
 depends_on: str | None = None
 

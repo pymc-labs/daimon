@@ -7771,12 +7771,13 @@ class Workflow(Base):
 
 
 class WorkflowVersion(Base):
-    """A published spec. Runs pin one; the publisher is the run-as person of its unattended runs."""
+    """A published spec. Runs pin one, and its live runs act as its maker."""
 
     __tablename__ = "workflow_versions"
     __table_args__ = (
         PrimaryKeyConstraint("workflow_id", "number", name="pk_workflow_versions"),
         Index("ix_workflow_versions_publisher", "published_by_account_id"),
+        Index("ix_workflow_versions_maker", "maker_account_id"),
         _one_of("source", ("web", "chat", "import", "routine"), "workflow_versions"),
     )
 
@@ -7794,6 +7795,8 @@ class WorkflowVersion(Base):
     #: Library skills its steps load, by name, at the version published (`SkillPin`).
     skills: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     published_at: Mapped[TsNow]
+    #: Whose publish made its steps; someone else's edit of only its data keeps them.
+    maker_account_id: Mapped[AccountSetNull]
 
 
 class WorkflowAccess(Base):
@@ -7823,7 +7826,7 @@ class WorkflowAccess(Base):
 
 
 class WorkflowGrant(Base):
-    """An admin's approval of what a version needs at run time, pinned to the node's hash."""
+    """Its maker's approval of what a version needs at run time, pinned to the node's hash."""
 
     __tablename__ = "workflow_grants"
     __table_args__ = (
@@ -7860,7 +7863,7 @@ class WorkflowGrant(Base):
 
 
 class WorkflowPublishRequest(Base):
-    """A publish that waits for an admin to approve its grants. One pending per workflow."""
+    """A publish asked for by a caller that may not publish. One pending per workflow."""
 
     __tablename__ = "workflow_publish_requests"
     __table_args__ = (
@@ -7890,9 +7893,9 @@ class WorkflowPublishRequest(Base):
     decided_by_account_id: Mapped[AccountSetNull]
     decided_at: Mapped[datetime | None]
     comment: Mapped[str | None]
-    #: The member's card where they asked, each admin's request card, and when the
-    #: decision reached them (`publish_cards`).
+    #: Unused: the card a member pressed Publish on, from when an admin approved those.
     origin: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    #: Each request card sent, and when the decision reached them (`chat_cards`).
     cards: Mapped[list[Any] | None] = mapped_column(JSONB(none_as_null=True))
     told_at: Mapped[datetime | None]
 
@@ -8353,6 +8356,18 @@ class WorkflowStepActivity(Base):
     __table_args__ = (
         Index("ix_workflow_step_activity_step", "step_id", "id"),
         _one_of("kind", ("message", "tool", "note"), "workflow_step_activity"),
+        _one_of(
+            "outcome",
+            ("done", "failed", "refused", "waiting"),
+            "workflow_step_activity",
+            nullable=True,
+        ),
+        _one_of(
+            "approved_how",
+            ("publish", "once", "always"),
+            "workflow_step_activity",
+            nullable=True,
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
@@ -8362,6 +8377,13 @@ class WorkflowStepActivity(Base):
     kind: Mapped[str]
     text: Mapped[str]
     tool: Mapped[str | None]
+    #: A tool call: its id in the agent's session, what it sent (cut and redacted), how it went
+    #: (NULL while it runs), how it was approved and by whom.
+    call_id: Mapped[str | None]
+    arguments: Mapped[str | None]
+    outcome: Mapped[str | None]
+    approved_how: Mapped[str | None]
+    approved_by_account_id: Mapped[AccountSetNull]
 
 
 class WorkflowEventBuffer(Base):

@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[4]
 PAGES = (
     ROOT / "docs/workflows.md",
+    ROOT / "docs/workflow-access.md",
     ROOT / "docs/workflows-advanced.md",
     ROOT / "defaults/skills/workflow-authoring/SKILL.md",
 )
@@ -47,6 +48,40 @@ _SCOPED = (
     "packages/core/tests/workflows/test_agent_step.py::"
     "test_a_scoped_call_goes_out_unwatched_only_when_its_arguments_fit",
 )
+_DATA = "tests/integration/test_workflow_step_data.py::"
+_DATA_PUBLISH = _W + "test_data_tools.py::"
+_DATA_WRITES = (
+    _DATA + "test_live_step_reads_and_makes_only_its_scoped_write",
+    _DATA + "test_publishing_a_step_with_a_change_allowed_is_its_approval",
+    _DATA + "test_a_step_with_no_live_approval_only_reads",
+)
+_OTHER = _W + "test_other_tools.py::"
+_OTHER_ONCE = _OTHER + "test_an_allowed_call_goes_out_once_exactly_as_it_was_shown"
+_OTHER_ALWAYS = _OTHER + "test_always_allow_publishes_that_tool_for_that_step_and_nothing_else"
+_OTHER_NO = _OTHER + "test_a_call_nobody_allowed_never_goes_out_and_the_step_goes_on"
+_OTHER_STOP = _OTHER + "test_a_call_outside_the_approved_tools_is_refused_or_stops_the_step"
+_OTHER_TEST = _OTHER + "test_a_test_run_asks_nobody_about_a_call_and_refuses_it"
+_DATA_LIMITED = _DATA + "test_the_sessions_own_rules_refuse_a_write_its_step_only_allows"
+_APPROVED = _DATA + "test_an_approved_tool_runs_at_ask_first_and_never_at_no_access"
+_NOWHERE = _DATA + "test_a_step_that_works_nowhere_never_reads_for_someone_elses_draft"
+_AUDIT = _OTHER + "test_a_run_shows_what_each_call_sent_and_who_approved_it"
+_DATA_REFUSED = (
+    _DATA_PUBLISH + "test_publishing_refuses_a_data_tool_that_could_not_run",
+    _DATA_PUBLISH + "test_a_poll_cannot_call_a_data_tool",
+    _DATA_PUBLISH + "test_data_tools_work_only_on_discord",
+    _DATA_PUBLISH + "test_data_tools_refuse_a_self_hosted_step",
+)
+_DATA_HOSTED = (
+    "tests/integration/test_workflow_step_data_providers.py::"
+    "test_a_step_reads_and_makes_only_its_scoped_write",
+    _DATA_PUBLISH + "test_a_step_on_another_provider_publishes_with_data_tools",
+)
+_DATA_AUTHOR = _DATA + "test_a_step_reads_only_what_its_author_may_read_too"
+_DATA_SEEN = (
+    _DATA_PUBLISH + "test_publishing_warns_once_who_sees_company_data_and_who_uses_your_access"
+)
+_DATA_AGAIN = _DATA + "test_a_step_sends_the_same_change_again_only_after_a_certain_failure"
+_DATA_RETRY = _DATA + "test_a_step_that_changed_data_never_starts_again_by_itself"
 _SKILLS = (
     _W + "test_agent_step.py::test_a_step_loads_its_skills_as_published_until_republished",
     f"{_V}[a poll wait and skills the library has]",
@@ -83,9 +118,25 @@ _WAIVER = (
     _W + "test_actions.py::test_a_workflow_waiver_holds_only_for_the_reason_and_writers_approved",
 )
 _CHAT_ASK = (
-    _W + "test_chat_cards.py::"
-    "test_a_members_publish_reaches_an_admin_in_chat_and_both_cards_hear_the_outcome"
+    _W + "test_chat_cards.py::test_an_agents_publish_reaches_its_person_and_the_picked_admin"
 )
+_PC = _W + "test_publish_checks.py::"
+_OWN_STEP = "test_an_editor_changing_a_step_runs_it_as_themself_with_their_own_approvals"
+_DATA_EDIT = "test_an_editor_changing_only_data_keeps_the_publisher_and_their_approvals"
+_ONLY_DATA = "test_only_a_schedules_data_and_input_defaults_are_not_a_step_change"
+_AS_PUBLISHER = _W + "test_runs.py::test_every_live_run_acts_as_the_publisher_however_it_started"
+_TO_STARTER = (
+    _W + "test_delivery.py::"
+    "test_a_run_by_hand_sends_its_result_to_who_started_it_unless_it_is_the_publishers_own"
+)
+_APPROVER = (
+    _W + "test_chat_cards.py::test_an_approved_request_runs_as_who_approved_it_never_as_the_owner"
+)
+_KEEPS = (
+    "packages/adapters/mcp/tests/test_identity_relay_workflow.py::"
+    "test_a_running_step_keeps_its_version_until_the_workflow_is_paused"
+)
+_GOES_ON = _W + "test_runs.py::test_a_run_in_progress_goes_on_while_its_workflow_is_paused"
 _THREAD_TAGS = (
     _W + "test_waits.py::test_an_approval_names_people_by_chat_user_id_and_its_thread_ask_tags_them"
 )
@@ -180,7 +231,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     + "test_agent_step.py::test_a_turn_past_its_timeout_fails_naming_it",
     "cost counts toward its caller": _W
     + "test_fan_out.py::test_a_childs_budget_is_what_its_caller_has_left_and_its_cost_reaches_it",
-    "Calls running at once share the caller's budget": _W
+    "Calls running at once share it": _W
     + "test_fan_out.py::test_children_running_at_once_share_their_callers_budget",
     "`spend_cap_usd` sets": _W
     + "test_spec.py::test_nested_properties_required_and_spend_cap_parse_and_are_checked",
@@ -343,11 +394,16 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     + "test_delivery.py::test_the_owner_is_told_once_per_streak_of_failures",
     "the card goes by DM to the people lead intake tells": _W
     + "test_delivery.py::test_the_owner_is_told_once_per_streak_of_failures",
-    "sees outside input must not also write": _UNTRUSTED[0],
+    "Outside input can steer": _UNTRUSTED[0],
+    "Validation warns when such a step also writes": _UNTRUSTED,
     "Outside input is": _UNTRUSTED,
-    "unless an Approval before it binds the write": f"{_V}[binds an action after an agent]",
+    "It is a webhook body": _UNTRUSTED,
+    "An Approval that binds the write": (
+        f"{_V}[binds an action after an agent]",
+        _UNATT,
+        *_WAIVER,
+    ),
     "unless an approval binds the write": (f"{_V}[binds an action after an agent]", *_UNTRUSTED),
-    "A write inside a": _UNATT,
     "sends exactly what was approved": _W
     + "test_actions.py::test_3_inbound_lead_sends_exactly_the_approved_email",
     "sets each write tool to allow, ask or refuse": _RULES,
@@ -368,27 +424,55 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     + "test_validate.py::test_a_step_warns_of_agent_tool_rules_on_the_tools_it_names",
     "A test run asks only its tester": _W
     + "test_waits.py::test_a_test_run_asks_only_its_tester_who_answers_alone",
-    "test run never writes to real systems": _W
+    "never writes to real systems": _W
     + "test_actions.py::test_one_rule_decides_every_unattended_call",
-    "Some settings need an admin's approval": (
+    "Publishing approves the scope": _UNATT,
+    "Publishing approves what the version needs": f"{_V}[a waived agent that writes]",
+    "Publishing approves, under your name": (
+        _W + "test_validate_rules.py::test_a_seal_needs_an_admins_grant",
         f"{_V}[a waived agent that writes]",
         f"{_V}[an unverified webhook]",
         f"{_V}[a budget over the default]",
         f"{_V}[agents per item at high concurrency with built-ins]",
     ),
-    "The admin approves from the inbox": (
+    "or an admin decides in the inbox or on a card": (
         _CHAT_ASK,
         _W + "test_waits.py::test_an_admin_approves_a_publish_request_from_the_inbox",
         _W + "test_chat_cards.py::"
-        "test_nobody_is_messaged_until_an_admin_picks_and_the_member_is_told_where_it_waits",
+        "test_an_admin_gets_publish_requests_only_once_picked_and_until_they_stop_them",
     ),
-    "The member is told where the answer shows": (
+    "An agent key asks instead of publishing": (
         _CHAT_ASK,
         _W + "test_chat_cards.py::"
-        "test_a_member_who_asked_outside_chat_hears_the_answer_and_its_comment_by_dm",
-        _MCP + "test_a_members_publish_that_needs_grants_goes_to_an_admin_who_decides_it",
+        "test_the_answer_to_an_agents_publish_reaches_its_person_with_the_comment",
+        _MCP + "test_an_agent_keys_publish_waits_for_a_person_who_decides_it",
     ),
-    "grant carries over to later versions": (
+    "An agent key's publish waits for a person": _MCP
+    + "test_an_agent_keys_publish_waits_for_a_person_who_decides_it",
+    "Until then the live version keeps running": _CHAT_ASK,
+    "An approved change runs as whoever approved it": _APPROVER,
+    "Admins get these requests by private message": _W + "test_chat_cards.py::"
+    "test_an_admin_gets_publish_requests_only_once_picked_and_until_they_stop_them",
+    "A run nobody started, a sealed one or one with a private step": _TO_STARTER,
+    "acts as whoever published the workflow's steps": _AS_PUBLISHER,
+    "It uses their connections, memory and allowance": _AS_PUBLISHER,
+    "Publish as the person the runs should act as": _AS_PUBLISHER,
+    "A test run acts as the person testing": _AS_PUBLISHER,
+    "Anyone who can run a workflow uses its publisher's access.": _AS_PUBLISHER,
+    "publish warns when the owner or people it is shared with can too": _DATA_SEEN,
+    "Anyone who can edit a workflow can publish it": _PC + _OWN_STEP,
+    "Publishing a changed step makes the workflow run as you": _PC + _OWN_STEP,
+    "So does a trigger added, removed": (_PC + _OWN_STEP, _PC + _ONLY_DATA),
+    "keeps the earlier publisher and their approvals": (_PC + _DATA_EDIT, _PC + _ONLY_DATA),
+    "An editor can so change the data": _PC + _DATA_EDIT,
+    "A run keeps its version until it ends": _KEEPS,
+    "cuts a running Agent step off from company data and Daimon's tools": _KEEPS,
+    "A run in progress otherwise goes on": _GOES_ON,
+    "It stops at its next Agent or Action step once its publisher leaves": (
+        _W + "test_runs.py::test_a_running_run_stops_at_its_next_step_once_its_publisher_left"
+    ),
+    "A workflow with runs in progress can't be deleted": _GOES_ON,
+    "approval carries over to your later versions": (
         _W + "test_waits.py::test_an_admin_approves_a_publish_request_from_the_inbox",
         _W + "test_actions.py::test_a_write_grant_is_requested_approved_and_carried_over",
     ),
@@ -402,7 +486,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     + "test_runs.py::test_deadline_and_budget_end_the_run",
     "spends its own `budget_usd`": _W
     + "test_runs.py::test_a_step_over_its_own_budget_stops_with_the_reason",
-    "cannot get past fails that run on its own": "packages/adapters/scheduler/tests/"
+    "cannot get past fails only that run": "packages/adapters/scheduler/tests/"
     "test_workflow_loops.py::test_a_run_whose_item_raises_fails_alone_and_closes_its_asks",
     "left for a later check": "packages/adapters/scheduler/tests/test_workflow_loops.py::"
     "test_a_run_whose_spec_no_longer_reads_is_left_and_the_others_go_on",
@@ -446,7 +530,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         + "test_agent_step.py::test_a_personal_memory_step_asks_only_the_person_it_runs_as_by_dm",
         f"{_V}[write rules: who asks and where]",
     ),
-    "Only that person or an admin can restart the run": _W
+    "Only they, whoever started the run or an admin can restart it": _W
     + "test_runs.py::test_only_the_run_as_person_or_an_admin_redrives_a_private_run",
     "`writes: policy` lets a step write": _ROUTINE,
     "completes with its plain reply as its": _PARITY,
@@ -467,7 +551,6 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     + "test_convert.py::test_a_cutover_copy_converts_and_keeps_its_source_link",
     "cannot move back": _W
     + "test_convert.py::test_a_workflow_on_a_multi_week_or_one_time_schedule_does_not_move_back",
-    "The preview lists what the admin approves": _ROUTINE,
     "or already moved, stays": _W + "test_convert.py::test_routines_that_cannot_move_are_refused",
     "commands act as a workspace admin": _CLI
     + "test_a_file_imports_as_a_draft_lists_shows_and_exports_the_same_spec",
@@ -650,8 +733,6 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _W + "test_runs.py::test_test_runs_use_the_draft_and_pinned_outputs",
         _W + "test_actions.py::test_one_rule_decides_every_unattended_call",
     ),
-    "An agent key cannot publish.": _MCP
-    + "test_publish_workflow_when_an_agent_key_asks_is_refused_for_a_person",
     "Every path ends at a `finish`.": (f"{_V}[no finish step]", f"{_V}[a step with no next step]"),
     "needs a `has()` guard": (
         f"{_V}[reads a branch arm that may be skipped]",
@@ -663,15 +744,16 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "a choice lists `options: [yes, no]`": (_RULES_CASES, _LATE),
     "allow `concurrency` up to 200": _RULES_CASES,
     "lets every step write after reading outside": _WAIVER,
-    "needs an admin's approval, and": _WAIVER,
+    "Publishing approves the waiver, and again": _WAIVER,
+    "Without one, publishing approves each such step": _WAIVER[0],
     "Each write still needs its own grant": _WAIVER,
-    "A spec-level `untrusted_waiver: <reason>` lifts this for every step": _WAIVER,
+    "A spec-level `untrusted_waiver: <reason>` covers every step": _WAIVER,
     "A person is `person:<account id>` or a chat user id": _CHAT_IDS,
     "People in `review`, `also` and `mention` are `person:<account id>`": (*_CHAT_IDS, *_TOO_FEW),
     "An approval left unable to reach enough people fails": _TOO_FEW,
     "A code step's inputs and result hold up to 4 MiB": _W
     + "test_code_step.py::test_a_megabyte_travels_in_and_out_as_files",
-    "reads Discord as the person the run is for": (
+    "reads Discord as the person the run acts as": (
         _W
         + "test_tool_client.py::test_an_own_tool_runs_as_the_run_as_person_on_a_one_call_credential",
         "packages/adapters/mcp/tests/test_capability_gate.py::"
@@ -698,7 +780,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _WINDOW + "test_a_bot_without_message_content_reads_nothing",
     ),
     "Its result is outside input": _W
-    + "test_validate_rules.py::test_an_own_write_after_an_own_read_breaks_the_rule_of_two",
+    + "test_validate_rules.py::test_an_own_write_after_an_own_read_warns_of_the_rule_of_two",
     "Others see each step's status, timings and error class": _SEALED,
     "Its `retention_days` keeps finished runs": (
         _W + "test_runs.py::test_a_sealed_version_keeps_finished_runs_for_its_own_days",
@@ -727,8 +809,6 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "test_a_sealed_runs_step_outputs_show_only_to_the_person_it_ran_as",
     "prints each step's input and output as JSON": "packages/adapters/cli/tests/commands/"
     "test_workflows_ops.py::test_a_sealed_runs_step_outputs_show_only_to_the_person_it_ran_as",
-    "A seal needs an admin's approval": _W
-    + "test_validate_rules.py::test_a_seal_needs_an_admins_grant",
     "Such Actions get data back": (
         "packages/adapters/mcp/tests/test_artifact_lock_action.py::"
         "test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page",
@@ -739,6 +819,68 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         "packages/adapters/cli/tests/commands/test_artifacts_import.py::"
         "test_a_lock_pins_only_a_sealed_private_workflow_version",
     ),
+    "An Agent step's `tools` lists the tools it may use": _OTHER_STOP,
+    "Publishing approves each": (_APPROVED, _AUDIT),
+    "A step without `tools` has each tool approved": _W
+    + "test_unattended.py::test_publishing_approves_only_a_tool_the_step_names",
+    "An approved tool still does not run at No access": (
+        _APPROVED,
+        _DATA + "test_running_step_loses_the_data_server_at_once",
+    ),
+    "A test run changes nothing.": _DATA_WRITES[2],
+    "`other_tools` says what a call to any other tool do": _OTHER_STOP,
+    "Set it on a step, or for every step under `defaults`": _OTHER_STOP,
+    "`stop` ends the step": _OTHER_STOP,
+    "`ask` sends whoever published the version": _OTHER_ONCE,
+    "says what a call to any other tool does": (_OTHER_STOP, _OTHER_ONCE),
+    "Allow once lets that call through one time.": _OTHER_ONCE,
+    "Always allow also adds the tool": _OTHER_ALWAYS,
+    "If the step has changed or somebody else has published since": _OTHER_ALWAYS,
+    "With no answer in a day the call is refused": _OTHER_NO,
+    "Waiting does not use up the step's `timeout`.": _OTHER_ONCE,
+    "A test run refuses the call instead of asking.": _OTHER_TEST,
+    "`writes_to` also limits a tool that `writes` allows.": _DATA_LIMITED,
+    "A run keeps what each tool call of an Action or Agent step sent": (
+        _AUDIT,
+        _W + "test_actions.py::test_a_run_keeps_what_an_action_sent_and_who_approved_it",
+    ),
+    "An Agent step can use a company data server": _DATA_WRITES[0],
+    "Its agent can run on Claude, OpenAI or Gemini.": _DATA_HOSTED,
+    "Self-hosted agents can't use company data.": _DATA_REFUSED[3],
+    "A step on OpenAI needs its built-in tools approved": _SHELL,
+    "The agent must be allowed to use connections": _DATA
+    + "test_running_step_loses_the_data_server_at_once",
+    "The step changes company data only in a live run": _DATA_WRITES,
+    "A step with no place works as the publisher's own private chat": (
+        _NOWHERE,
+        "tests/integration/test_workflow_step_data_providers.py::"
+        "test_a_step_that_works_nowhere_reads_and_changes_in_its_persons_private_place",
+    ),
+    "List each tool in the step's `tools`": _DATA_REFUSED[0],
+    "That stands in for the server's card.": (_DATA_WRITES[1], _APPROVED),
+    "Actions that need a person, file edits and personal Google tools stay closed.": (
+        _DATA_WRITES[0],
+        _DATA_REFUSED[0],
+    ),
+    "A test run only reads.": _DATA_WRITES[2],
+    "Publish again to let a step use tools added to the server": _DATA
+    + "test_a_version_published_without_the_data_server_never_gets_it",
+    "Publish refuses a company data tool in an Action or a poll.": _DATA_REFUSED,
+    "It also refuses one off Discord": _DATA_REFUSED,
+    "They hold for whoever published the step": _DATA_AUTHOR,
+    "In a test run they hold for the tester and": _DATA_AUTHOR,
+    "In a test run it reads only when the tester": _NOWHERE,
+    "A step's output shows what it read.": _DATA_SEEN,
+    "Everyone who can open the workflow can see it": _DATA_SEEN,
+    "In a room, only the team may be able to read it.": _DATA
+    + "test_running_step_loses_only_its_changes",
+    "In one try, a step cannot send the same change twice": _DATA_AGAIN,
+    "If the answer is lost or unclear, the step is told": _DATA_AGAIN,
+    "If a step fails after a change that may have been made": _DATA_RETRY,
+    "Where it would have, the run stops at that step": _DATA_RETRY,
+    "The same holds when a spending limit stops the step.": _DATA_RETRY,
+    "A loop that returns to the step can send the change again.": _DATA
+    + "test_a_loop_that_returns_to_a_step_sends_its_change_again",
     "An ask in a thread tags the people it asks.": (
         _THREAD_TAGS,
         _FORMAT + "test_a_thread_asks_tags_sit_on_their_own_line_above_its_heading",
@@ -747,10 +889,12 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
 
 #: Sentences that direct the reader or point elsewhere; they claim no behaviour.
 GUIDANCE = (
+    "See [Publishing](workflow-access.md#publishing).",
+    "What publishing a workflow approves, whose access its runs use",
+    "[Workflows](workflows.md) covers the rest.",
     "Post to chat, start runs from mentions",
     "Each is a field of the workflow spec",
     "covers mentions, polls and schedules",
-    "Prefer it to `writes: allow`.",
     "`writes: policy` writes only as the server allows every",
     "link the workflow page for the full canvas",
     "An agent step may work `at`",

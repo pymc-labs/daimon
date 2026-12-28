@@ -5,7 +5,7 @@ does not interpret them. A draft save names the revision it began from and fails
 someone saved since, so two editors never overwrite each other silently.
 
 Erasing an account (`erase_for_account`) deletes the private workflows it owns, with
-their runs; leaves the shared ones it owns or published `needs_owner`; drops its access
+their runs; leaves the shared ones it owns or made `needs_owner`; drops its access
 rows and answers; and replaces it in runs' `triggered_by` with a tombstone. The ledger
 keeps account ids only, so the chain still verifies.
 """
@@ -113,6 +113,7 @@ class WorkflowVersionRow(_Row):
     note: str
     source: VersionSource
     published_by_account_id: uuid.UUID | None
+    maker_account_id: uuid.UUID | None
     approved_by_account_id: uuid.UUID | None
     agent_tools: dict[str, list[str]] | None
     skills: dict[str, dict[str, str]] | None
@@ -335,13 +336,15 @@ async def publish_version(
     spec_hash: str,
     source: VersionSource,
     published_by: uuid.UUID,
+    maker: uuid.UUID | None = None,
     note: str = "",
     approved_by: uuid.UUID | None = None,
     now: datetime | None = None,
     agent_tools: Mapping[str, Sequence[str]] | None = None,
     skills: Mapping[str, Mapping[str, str]] | None = None,
 ) -> WorkflowVersionRow:
-    """Add the next version and make it live with its triggers; the draft now begins from it."""
+    """Add the next version and make it live with its triggers; the draft now begins from it.
+    `maker` is who made its steps when that is not who publishes."""
     workflow = await get_workflow(session, tenant_id=tenant_id, workflow_id=workflow_id, lock=True)
     if workflow is None:
         raise LookupError(f"No workflow {workflow_id}")
@@ -357,6 +360,7 @@ async def publish_version(
         source=source,
         note=note,
         published_by_account_id=published_by,
+        maker_account_id=maker or published_by,
         approved_by_account_id=approved_by,
         agent_tools={k: list(v) for k, v in agent_tools.items()} if agent_tools else None,
         skills={k: dict(v) for k, v in skills.items()} if skills else None,
@@ -509,12 +513,12 @@ def _private_owned(account_id: uuid.UUID) -> ColumnElement[bool]:
 
 
 def _shared_held(account_id: uuid.UUID) -> ColumnElement[bool]:
-    published = select(WorkflowVersion.workflow_id).where(
-        WorkflowVersion.published_by_account_id == account_id,
+    made = select(WorkflowVersion.workflow_id).where(
+        WorkflowVersion.maker_account_id == account_id,
         WorkflowVersion.number == Workflow.live_version,
     )
     return (Workflow.visibility == "shared") & or_(
-        Workflow.owner_account_id == account_id, Workflow.id.in_(published)
+        Workflow.owner_account_id == account_id, Workflow.id.in_(made)
     )
 
 

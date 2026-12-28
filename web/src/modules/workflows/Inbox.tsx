@@ -1,4 +1,4 @@
-import { Bell, CircleCheck, CircleX, ListChecks, MessageCircleQuestion, Rocket, ShieldCheck, Check } from "lucide-react"
+import { Bell, CircleCheck, CircleX, ListChecks, MessageCircleQuestion, Rocket, ShieldCheck, Check, Wrench } from "lucide-react"
 import { useState } from "react"
 import { Link } from "react-router"
 
@@ -30,6 +30,7 @@ const KIND: Record<InboxKind, { icon: typeof ShieldCheck; label: string }> = {
   approval: { icon: ShieldCheck, label: "Approval" },
   question: { icon: MessageCircleQuestion, label: "Question" },
   proposals: { icon: ListChecks, label: "Proposals" },
+  other_tools: { icon: Wrench, label: "Tool call" },
   publish: { icon: Rocket, label: "Publish" },
 }
 
@@ -169,6 +170,7 @@ function Detail({ d }: { d: InboxDetail }) {
   const [asking, setAsking] = useState<string | null>(null)
   const [comment, setComment] = useState("")
   const decide = useDecide(d.id)
+  const other = d.kind === "other_tools"
   const send = (route: string, withComment?: boolean) => decide.mutate(route === REPLY.name ? { route, values: { text: comment.trim() } } : {
     route, comment: withComment ? comment.trim() : undefined, selected: d.kind === "proposals" ? [...picked] : undefined, values: d.form ? vals : undefined,
   })
@@ -214,7 +216,22 @@ function Detail({ d }: { d: InboxDetail }) {
         </PanelSection>
       )}
       {d.show && <PanelSection title="Shown to you"><div className="rounded-lg border bg-muted/40 px-4 py-3"><Prose text={d.show} breaks /></div></PanelSection>}
-      {d.proposals.length > 0 && (
+      {other && (
+        <PanelSection title={d.proposals.length === 1 ? "Call" : "Calls"}>
+          <div className="space-y-2">
+            {d.proposals.map((p) => (
+              <div key={p.id} className="rounded-lg border">
+                <div className="flex flex-wrap items-center gap-x-2 border-b px-3 py-2 text-sm"><span className="font-mono text-xs">{p.tool}</span></div>
+                <div className="space-y-1 px-3 py-2.5">
+                  <div className="text-sm font-medium">{p.title}</div>
+                  <div className="whitespace-pre-wrap break-words font-mono text-xs text-muted-foreground">{p.detail}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </PanelSection>
+      )}
+      {!other && d.proposals.length > 0 && (
         <PanelSection title={`Proposals, ${picked.size} of ${d.proposals.length} selected`}>
           <div className="space-y-2">
             {d.proposals.map((p) => {
@@ -252,7 +269,7 @@ function Detail({ d }: { d: InboxDetail }) {
               <Textarea id="ib-comment" autoFocus value={comment} rows={3} onChange={(e) => setComment(e.target.value)} />
             </div>
           )}
-          <div className="flex justify-end gap-2 max-sm:[&>*]:flex-1">
+          <div className="flex flex-wrap justify-end gap-2 max-sm:[&>*]:flex-1">
             {ask ? (
               <>
                 <Button variant="ghost" onClick={() => { setAsking(null); setComment("") }}>Back</Button>

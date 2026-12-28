@@ -91,12 +91,12 @@ def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn)
 def runs_alone(policy: ToolSafetyPolicy, turn: AgentTurn, reach: Reach, tool: Offered) -> bool:
     """Whether a change that asks first may run in this turn because nobody is there to ask and
     the operator lets it (`unattended_writes`), by the agent's name for the connection or its
-    key. A change to what is kept to Spaces is always a person's."""
+    key. A change to what is kept to Spaces is a person's, but in a workflow's live step."""
     conn = reach.connection
     return (
         not tool.reads
         and not turn.place.attended
-        and not conn.kept_to_spaces
+        and (not conn.kept_to_spaces or turn.where == "step")
         and any(
             unattended_write_listed(policy, server_name=name, tool_name=tool.name)
             for name in (reach.handle, conn.key)

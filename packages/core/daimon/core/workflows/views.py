@@ -139,7 +139,7 @@ class Workflow(WorkflowSummary):
     updated_at: str
     is_admin: bool
     pending_request: PublishRequest | None
-    #: The newest request once an admin decided it, until a later publish.
+    #: The newest request once decided, until a later publish.
     decided_request: PublishRequest | None = None
     published: Published | None
     migration: dict[str, Any] | None
@@ -158,9 +158,11 @@ class Draft(BaseModel):
     spec: dict[str, Any]
     changes: list[Change]
     validation: Validation
-    #: Grants the draft needs that the live version does not hold for the same unchanged node:
-    #: publishing waits on an admin for these.
+    #: What publishing the draft as the reader approves: the grants they have not given the
+    #: live version for the same unchanged node.
     new_grants: list[Grant]
+    #: Whom the runs of the draft would act as once the reader publishes it.
+    run_as: Person
     updated_at: str
     updated_by: Person
 
@@ -380,7 +382,7 @@ async def list_summaries(
         for w in seen
         for a in (
             w.owner_account_id,
-            lives[w.id].published_by_account_id if w.id in lives else None,
+            lives[w.id].maker_account_id if w.id in lives else None,
         )
     }
     names = await people_of(session, who.tenant_id, runners)
@@ -391,7 +393,7 @@ async def list_summaries(
             w,
             live=lives.get(w.id),
             owner=person(names, w.owner_account_id),
-            run_as=person(names, lives[w.id].published_by_account_id)
+            run_as=person(names, lives[w.id].maker_account_id)
             if w.id in lives and w.status != "needs_owner"
             else None,
             runs=runs.get(w.id, []),
@@ -429,12 +431,9 @@ def request_view(
 
 #: The chat platforms a publish request's cards and answers reach by private message.
 DM_PLATFORMS: frozenset[str] = frozenset({"discord", "slack", "teams"})
-#: Where a requester sees the answer: the card they pressed Publish on, a private message,
-#: or the workflow itself.
-TOLD_ON_CARD = "This card shows their answer."
-TOLD_IN_CHAT = "Your Publish card in chat shows their answer."
-TOLD_BY_DM = "You get a private message with their answer."
-TOLD_LATER = "Open this workflow later to see their answer."
+#: Where a requester sees the answer: a private message, or the workflow itself.
+TOLD_BY_DM = "You get a private message with the answer."
+TOLD_LATER = "Open this workflow later to see the answer."
 
 
 async def dm_platform(session: AsyncSession, tenant_id: uuid.UUID) -> str | None:
@@ -453,7 +452,7 @@ async def requester_dm(
     account_id: uuid.UUID | None,
 ) -> str | None:
     """The chat user id a requester hears the answer at by private message, where the
-    workspace and the deployment (`env_admits`) allow one, as the admins' cards."""
+    workspace and the deployment (`env_admits`) allow one, as the request's cards."""
     platform = await dm_platform(session, tenant_id)
     if platform is None or account_id is None:
         return None
@@ -469,11 +468,8 @@ async def told_where(
     policies: Mapping[uuid.UUID, DirectMessagePolicy],
     request: publish_requests.PublishRequestRow,
 ) -> str:
-    """Where the requester sees the answer: a chat requester on their card, anyone else by
-    private message where one reaches them and they have not turned answers off, else on the
-    workflow."""
-    if request.origin:
-        return TOLD_IN_CHAT
+    """Where the requester sees the answer: by private message where one reaches them and they
+    have not turned answers off, else on the workflow."""
     who = request.requested_by_account_id
     dm = await requester_dm(session, policies, request.tenant_id, who)
     if dm is None or (
@@ -533,6 +529,7 @@ async def workflow_view(
     holding = [
         workflow.owner_account_id,
         live.published_by_account_id if live else None,
+        live.maker_account_id if live else None,
         live.approved_by_account_id if live else None,
         workflow.draft_updated_by_account_id,
         *(r.account_id for r in access),
@@ -541,7 +538,7 @@ async def workflow_view(
     names = await people_of(session, workflow.tenant_id, holding)
     owner = person(names, workflow.owner_account_id)
     run_as = (
-        person(names, live.published_by_account_id)
+        person(names, live.maker_account_id)
         if live is not None and workflow.status != "needs_owner"
         else None
     )
@@ -648,10 +645,12 @@ async def draft_view(
     workflow: WorkflowRow,
     validation: Validation,
     new_grants: list[ValidationGrant],
+    run_as: uuid.UUID,
 ) -> Draft:
     versions = await _versions_of(session, workflow)
     live = versions.get(workflow.live_version) if workflow.live_version else None
-    names = await people_of(session, workflow.tenant_id, [workflow.draft_updated_by_account_id])
+    named = [workflow.draft_updated_by_account_id, run_as]
+    names = await people_of(session, workflow.tenant_id, named)
     return Draft(
         revision=workflow.draft_revision,
         base_version=workflow.draft_base_version,
@@ -659,6 +658,7 @@ async def draft_view(
         changes=diff(live.spec if live else None, workflow.draft_spec),
         validation=validation,
         new_grants=[Grant.model_validate(g.model_dump()) for g in new_grants],
+        run_as=person(names, run_as),
         updated_at=iso(workflow.draft_updated_at) or "",
         updated_by=person(names, workflow.draft_updated_by_account_id),
     )

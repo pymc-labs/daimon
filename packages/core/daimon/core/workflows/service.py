@@ -7,8 +7,9 @@ and names who can help. Runs start, stop and move only through `runs`.
 
 from __future__ import annotations
 
+import contextlib
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
@@ -19,6 +20,7 @@ import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.agent_servers import AgentServer, reached_by, usable_by
 from daimon.core.config import Settings
+from daimon.core.connections.declared import declared_policy
 from daimon.core.cursor import Cursor, Page
 from daimon.core.routine_files import RoutineFile
 from daimon.core.stores import accounts, identity, security_audit, web_people, workflow_waits
@@ -31,7 +33,7 @@ from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.stores.workflow_runs import GrantRow, RunRow
-from daimon.core.stores.workflows import WorkflowAccessRow, WorkflowRow
+from daimon.core.stores.workflows import WorkflowAccessRow, WorkflowRow, WorkflowVersionRow
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ResolvedAgentToolRule, ToolCall
 from daimon.core.turn.approvals import RuleLookup, agent_rule_lookup
 from daimon.core.workflows import (
@@ -78,10 +80,11 @@ from daimon.core.workflows.spec import (
     WorkflowNode,
     dump_spec,
     parse_spec,
+    same_steps,
     slug,
     spec_hash,
 )
-from daimon.core.workflows.taint import Catalog
+from daimon.core.workflows.taint import Catalog, data_tools, named_tools
 from daimon.core.workflows.templates import load_template
 from daimon.core.workflows.tool_client import own_server_url
 from daimon.core.workflows.validate import (
@@ -118,6 +121,9 @@ class Invalid(WorkflowError): ...
 
 
 class Refused(WorkflowError): ...
+
+
+class NotMaker(WorkflowError): ...
 
 
 class Off(WorkflowError): ...
@@ -200,7 +206,7 @@ async def _need(session: AsyncSession, workflow: WorkflowRow, allowed: bool, wha
 
 async def _budget(env: Env, workflow_id: uuid.UUID | None = None) -> float:
     """The default run budget at the workflow's home (the workspace's for a list); a spec
-    over it needs an admin's grant, as each run's preflight reads it."""
+    over it needs its maker's grant, as each run's preflight reads it."""
     features = (
         await gate.home_features(env.sm, env.settings, env.who.tenant_id, workflow_id)
         if workflow_id is not None
@@ -224,7 +230,7 @@ async def _view(
         env.who,
         now=env.now,
         default_budget_usd=budget,
-        policy=env.settings.tool_safety,
+        policy=await declared_policy(session, env.settings, env.who.tenant_id),
         dm_policies=env.settings.direct_message_policies,
         access=access,
     )
@@ -248,19 +254,19 @@ def _rule_channels(spec: object) -> list[str | None]:
 
 
 async def _servers(
-    env: Env, agents: Sequence[BetaManagedAgentsAgent]
+    env: Env, agents: Sequence[BetaManagedAgentsAgent], account_id: uuid.UUID
 ) -> dict[str, list[AgentServer]]:
-    """What each agent has for the person who checks, by agent id."""
+    """What each agent has for the person its runs act as, by agent id."""
     if not agents:
         return {}
-    reached = await reached_by(env.sm, tenant_id=env.who.tenant_id, account_id=env.who.account_id)
+    reached = await reached_by(env.sm, tenant_id=env.who.tenant_id, account_id=account_id)
     return {agent.id: usable_by(agent, reached) for agent in agents}
 
 
-async def _catalog(env: Env, spec: object) -> Catalog:
+async def _catalog(env: Env, spec: object, account_id: uuid.UUID) -> Catalog:
     channels = _rule_channels(spec)
     listed = await env.agents() if env.agents is not None else ()
-    held = await _servers(env, listed)
+    held = await _servers(env, listed, account_id)
 
     async def again() -> Sequence[BetaManagedAgentsAgent]:
         return listed
@@ -284,8 +290,10 @@ async def _catalog(env: Env, spec: object) -> Catalog:
 
         return strictest
 
+    async with env.sm() as session:
+        policy = await declared_policy(session, env.settings, env.who.tenant_id)
     return await tool_catalogs.tool_catalog(
-        env.settings.tool_safety,
+        policy,
         None if env.agents is None else again,
         env.skills,
         spec=spec,
@@ -303,20 +311,8 @@ def _calls_workflow(spec: dict[str, Any]) -> bool:
     )
 
 
-#: The triggers whose runs run as the publisher. A manual start runs as its presser, a
-#: mention as its author, a call (and so each step) as the run's run_as.
-PUBLISHER_TRIGGERS: Final = (ScheduleTrigger, WebhookTrigger, EventTrigger, PollTrigger)
-#: Rules that judge whoever a run runs as: an error only when that is the publisher.
-_RUN_AS_REASONS: Final = frozenset(
-    {
-        "run_as_not_allowed",
-        "run_as_lapsed",
-        "private_channel",
-        "invoker_not_allowed",
-        "owner_not_allowed",
-        "routine_dms_closed",
-    }
-)
+#: The triggers that start a run with nobody there.
+_AUTOMATIC: Final = (ScheduleTrigger, WebhookTrigger, EventTrigger, PollTrigger)
 #: What publish only warns about: what it can't know (the scheduler's keys, a platform read
 #: that didn't answer), which the run refuses.
 _UNKNOWABLE: Final = frozenset(
@@ -339,19 +335,6 @@ def _caps(settings: Settings) -> Caps:
     )
 
 
-def runs_as_publisher(spec: Spec) -> bool:
-    return any(isinstance(t, PUBLISHER_TRIGGERS) for t in spec.triggers or [])
-
-
-def _demoted(refusal: Refusal, as_publisher: bool) -> Refusal | None:
-    """`refusal` as the warning publish shows instead, None when it stays an error."""
-    if refusal.reason in _UNKNOWABLE:
-        return refusal
-    if refusal.reason in _RUN_AS_REASONS and not as_publisher:
-        return Refusal(refusal.reason, f"{refusal.message} {EACH_RUN}", refusal.node)
-    return None
-
-
 @dataclass
 class _ListedOnce:
     """One agents listing per check: the catalog, live tools and lane checks share it."""
@@ -371,6 +354,13 @@ def listed_once(env: Env) -> Env:
     return replace(env, agents=_ListedOnce(env.agents))
 
 
+def _parsed(document: dict[str, Any]) -> Spec | None:
+    try:
+        return parse_spec(cast("JsonValue", document))
+    except ValidationError:
+        return None
+
+
 async def publish_checks(
     env: Env,
     workflow: WorkflowRow,
@@ -382,14 +372,12 @@ async def publish_checks(
 ) -> Validation:
     """Every check publish makes, the one list validate, the draft view, Ask Daimon, publish,
     a request and its decision all show: the static validation, then the rules each run's
-    preflight applies, run as `publisher` (the caller unless named), each refusal a problem
-    on its step. `probe` asks the chat platform who can read a channel; the draft view and
-    Ask Daimon pass False and make no platform call."""
+    preflight applies, run as the maker a publish by `publisher` (the caller unless named)
+    would leave (`_maker`), each refusal a problem on its step. `probe` asks the chat
+    platform who can read a channel; the draft view and Ask Daimon pass False and make no
+    platform call."""
     env = listed_once(env)
-    try:
-        spec: Spec | None = parse_spec(cast("JsonValue", document))
-    except ValidationError:
-        spec = None
+    spec = _parsed(document)
     # At the spec's home, read off the row in hand: a routine's move checks one not yet made.
     features = await gate.home_features(env.sm, env.settings, env.who.tenant_id, workflow, spec)
     calls = _calls_workflow(document)
@@ -397,11 +385,13 @@ async def publish_checks(
         tenant = await get_tenant(session, env.who.tenant_id)
         # Ids only, and only for a spec that calls a workflow: nothing else reads them.
         ids = await store.workflow_ids(session, tenant_id=env.who.tenant_id) if calls else None
-        by = publisher or env.who.account_id
+        by = (
+            await _maker(session, env, workflow, spec, publisher or env.who.account_id)
+        ).account_id
         children = (
             await _called_specs(session, env.who.tenant_id, spec, by) if spec and calls else {}
         )
-    catalog = catalog or await _catalog(env, document)
+    catalog = catalog or await _catalog(env, document, by)
     listed = await env.agents() if env.agents is not None else ()
     if probe and spec is not None:
         default = slug(default_agent_name(env.settings))
@@ -412,7 +402,7 @@ async def publish_checks(
             listed,
             spec,
             default,
-            await _servers(env, listed),
+            await _servers(env, listed, by),
         )
         catalog = catalog.model_copy(
             update={"live_tools": live, "tool_inputs": inputs, "needs_sign_in": sign_in}
@@ -434,10 +424,9 @@ async def publish_checks(
         return validation
     homed = workflow.model_copy(update=_sync(document))
     place = Place(workflow.tenant_id, homed, spec, workflow.live_version or 0, "live", by)
-    as_publisher = runs_as_publisher(spec)
     errors = [*feature_refusals(features, spec)]
     if spec.sealed and workflow.status != "needs_owner" and by != workflow.owner_account_id:
-        # Its runs run as the publisher on a schedule or webhook, and only as its owner.
+        # Its runs act as the publisher, and only as its owner.
         errors.append(Refusal("sealed", "Only its owner can publish a sealed workflow."))
     steps = [n.do if isinstance(n, ForEachNode) else n for n in spec.nodes.values()]
     if own_server_url(env.settings) is None and any(
@@ -456,6 +445,8 @@ async def publish_checks(
         warnings += await origin_warnings(session, env.settings, place, tenant.platform)
         warnings += await _lost_warnings(session, env.settings, place, tenant.platform, listed)
         warnings += await _webhook_warnings(session, workflow, spec, env.now)
+        maker = by if by == (publisher or env.who.account_id) else None
+        warnings += await _access_warnings(session, homed, spec, catalog, maker)
         home = place.workflow.home_channel_id
         if (
             block := await spend_block(
@@ -476,7 +467,6 @@ async def publish_checks(
         tenant_id=tenant.id,
         publisher_id=by,
         resolve=resolve,
-        speaks_as_publisher=as_publisher,
     )
     errors += [Refusal("destination_unavailable", p) for p in places.errors]
     warnings += [Refusal("destination_unseen", p) for p in places.warnings]
@@ -484,9 +474,8 @@ async def publish_checks(
         Refusal("destination_unchecked", f"Daimon couldn't check {p} just now. {EACH_RUN}")
         for p in places.unchecked
     ]
-    kept = [r for r in errors if _demoted(r, as_publisher) is None]
-    warnings += [w for r in errors if (w := _demoted(r, as_publisher)) is not None]
-    errors = kept
+    warnings += [r for r in errors if r.reason in _UNKNOWABLE]
+    errors = [r for r in errors if r.reason not in _UNKNOWABLE]
     return validation.model_copy(
         update={
             "errors": [*validation.errors, *(_problem("error", r) for r in errors)],
@@ -613,6 +602,36 @@ async def _admission_refusals(
     return found
 
 
+async def _access_warnings(
+    session: AsyncSession,
+    workflow: WorkflowRow,
+    spec: Spec,
+    catalog: Catalog,
+    maker: uuid.UUID | None,
+) -> list[Refusal]:
+    """Who else reaches the publisher's access: people named to run the workflow use it, and
+    all who can open its runs see what a company data step read. Admins always can, unsaid.
+    `maker` is None when this publish leaves another person's access in use."""
+    access = await store.list_access(session, tenant_id=workflow.tenant_id, workflow_id=workflow.id)
+    shared = workflow.visibility == "shared"
+    runs = maker is not None and (
+        workflow.owner_account_id not in (None, maker)
+        or (shared and any(r.role != "viewer" and r.account_id != maker for r in access))
+    )
+    known = data_tools(catalog).keys()
+    steps = {k: n.do if isinstance(n, ForEachNode) else n for k, n in spec.nodes.items()}
+    using = [
+        k
+        for k, n in steps.items()
+        if isinstance(n, AgentNode) and not known.isdisjoint(named_tools(n))
+    ]
+    if using and shared:
+        message = "Everyone who can open this workflow can see the company data this step reads"
+        message += ", and anyone who can run it uses your access." if runs else "."
+        return [Refusal("data_shown", message, k) for k in using]
+    return [Refusal("runs_as_you", "Anyone who can run it uses your access.")] if runs else []
+
+
 async def _lost_warnings(
     session: AsyncSession,
     settings: Settings,
@@ -658,13 +677,13 @@ def _problem(severity: Literal["error", "warning"], refusal: Refusal) -> Problem
 async def _publisher_refusals(
     session: AsyncSession, platform: str, spec: Spec, publisher: uuid.UUID
 ) -> list[Refusal]:
-    """Scheduled and automatic triggers run as the publisher: someone suspended, or with no
-    account on the chat platform (the CLI's operator), cannot post or run as themselves. A
-    manual start, a mention and a call run as someone else (`PUBLISHER_TRIGGERS`)."""
+    """Runs act as the publisher: someone suspended can't, nor for a run nobody starts by
+    hand, someone with no account on the chat platform (the CLI's operator)."""
     account = await accounts.get_account(session, publisher)
     if account is None or await who_of(session, account.tenant_id, publisher) is None:
         return [Refusal("run_as_not_allowed", "The person who publishes this is not on the team.")]
-    if not runs_as_publisher(spec) or platform not in ("discord", "slack", "teams"):
+    automatic = any(isinstance(t, _AUTOMATIC) for t in spec.triggers or [])
+    if not automatic or platform not in ("discord", "slack", "teams"):
         return []
     linked = await identity.list_platform_principals_for_account(session, account_id=publisher)
     if any(p.platform == platform for p in linked):
@@ -672,7 +691,7 @@ async def _publisher_refusals(
     return [
         Refusal(
             "run_as_unlinked",
-            f"Its scheduled and automatic triggers run as whoever publishes it, and you have no "
+            f"Its scheduled and automatic runs act as whoever publishes it, and you have no "
             f"{platform.capitalize()} account here. Ask someone with one to publish it.",
         )
     ]
@@ -730,8 +749,9 @@ async def _children_refusals(
     depth: int = 1,
 ) -> list[Refusal]:
     """Each called workflow as its call would start it (`triggers.start_called`): published
-    with a call trigger, active, runnable by the publisher (who its run runs as), within
-    `MAX_CHAIN_DEPTH`, and clear of its own preflight but the spend gate; its calls too."""
+    with a call trigger, active, runnable by the publisher (who the caller's run acts as),
+    within `MAX_CHAIN_DEPTH`, and clear of its own preflight, as its own maker, but the spend
+    gate; its calls too."""
     found: list[Refusal] = []
     for node_id, node in spec.nodes.items():
         call = node.do if isinstance(node, ForEachNode) else node
@@ -770,14 +790,16 @@ async def _children_refusals(
             refusal = Refusal("paused", "it is paused. Ask its owner.")
         elif not await may_run(session, child, publisher):
             refusal = Refusal("run_as_not_allowed", "you can't run it. Ask its owner.")
+        elif (maker := row.maker_account_id) is None:
+            refusal = Refusal("run_as_not_allowed", "whoever published it left. Ask its owner.")
         else:
-            place = Place(child.tenant_id, child, called, row.number, "live", publisher)
+            place = Place(child.tenant_id, child, called, row.number, "live", maker)
             reads = None if probe else _unprobed
             refusal = await check(
                 env.sm, env.settings, place, now=env.now, may_read=reads, spend=False
             )
             found += await _children_refusals(
-                env, session, called, publisher, probe=probe, depth=depth + 1
+                env, session, called, maker, probe=probe, depth=depth + 1
             )
         if isinstance(refusal, Refusal):
             message = f"Step {node_id} calls {child.name}: {refusal.message}"
@@ -861,7 +883,7 @@ async def list_workflows(env: Env) -> list[views.WorkflowSummary]:
             env.who,
             now=env.now,
             default_budget_usd=await _budget(env),
-            policy=env.settings.tool_safety,
+            policy=await declared_policy(session, env.settings, env.who.tenant_id),
         )
 
 
@@ -1013,13 +1035,12 @@ async def _draft(env: Env, workflow: WorkflowRow) -> views.Draft:
     """The draft as shown; call it after your transaction ends, it opens its own."""
     validation = await publish_checks(env, workflow, workflow.draft_spec, probe=False)
     async with env.sm() as session:
-        # A spec with grants parsed when it was validated.
-        new = (
-            (await _held_grants(session, workflow, parse_spec(workflow.draft_spec), grants))[1]
-            if (grants := validation.grants)
-            else []
-        )
-        return await views.draft_view(session, workflow, validation, new)
+        spec = _parsed(workflow.draft_spec)
+        maker = await _maker(session, env, workflow, spec, env.who.account_id)
+        new: list[Grant] = []
+        if spec is not None and validation.grants:
+            new = (await _held_grants(session, workflow, spec, validation.grants, maker))[1]
+        return await views.draft_view(session, workflow, validation, new, maker.account_id)
 
 
 async def get_draft(env: Env, workflow_id: uuid.UUID) -> views.Draft:
@@ -1184,55 +1205,151 @@ def _refuse(workflow: WorkflowRow, validation: Validation, words: str) -> None:
     raise Invalid(f"Fix {len(codes)} problem(s) {words}: {validation.errors[0].message}")
 
 
+@dataclass(frozen=True)
+class _Maker:
+    """Whose access and approvals a publish's runs use, and the live version it keeps both
+    of, when it changes only that version's data."""
+
+    account_id: uuid.UUID
+    kept: WorkflowVersionRow | None = None
+
+
+async def _maker(
+    session: AsyncSession, env: Env, workflow: WorkflowRow, spec: Spec | None, publisher: uuid.UUID
+) -> _Maker:
+    """The live version's maker when `publisher` changes only its data (`same_steps`), so an
+    editor of a list or a schedule approves nothing; else the publisher, so nobody's change
+    to a step runs with another person's access. A sealed workflow is only its owner's to
+    change; a maker who left or can't run it any more keeps nothing, nor does a live version
+    that lacks an approval, so whoever publishes next can give it."""
+    own = _Maker(publisher)
+    if spec is None or spec.sealed or workflow.status == "needs_owner":
+        return own
+    live = await _live_version(session, workflow)
+    if live is None or live.maker_account_id in (None, publisher):
+        return own
+    before = _parsed(live.spec)  # None when published under older rules
+    if (
+        before is None
+        or not same_steps(before, spec)
+        or not await may_run(session, workflow, live.maker_account_id)
+    ):
+        return own
+    policy = await declared_policy(session, env.settings, workflow.tenant_id)
+    budget = await _budget(env, workflow.id)
+    if await views.unreviewed(session, workflow, live, budget, policy):
+        return own
+    return _Maker(live.maker_account_id, live)
+
+
+async def _live_version(session: AsyncSession, workflow: WorkflowRow) -> WorkflowVersionRow | None:
+    if workflow.live_version is None:
+        return None
+    return await store.get_version(
+        session, tenant_id=workflow.tenant_id, workflow_id=workflow.id, number=workflow.live_version
+    )
+
+
+@dataclass(frozen=True)
+class _Probed:
+    """A spec checked with its platform probes before any row is locked: a slow platform
+    holds no lock and no transaction."""
+
+    workflow: WorkflowRow
+    maker: _Maker
+    catalog: Catalog
+    validation: Validation
+
+
+async def _probe(env: Env, workflow: WorkflowRow, document: dict[str, Any]) -> _Probed:
+    async with env.sm() as session:
+        maker = await _maker(session, env, workflow, _parsed(document), env.who.account_id)
+    catalog = await _catalog(env, document, maker.account_id)
+    validation = await publish_checks(env, workflow, document, probe=True, catalog=catalog)
+    return _Probed(workflow, maker, catalog, validation)
+
+
+#: One change to a spec (the live one, or else the draft), as a new spec; a LookupError where
+#: the spec has no place for it.
+Change = Callable[[dict[str, Any], bool], dict[str, Any]]
+
+
+async def _changed(
+    session: AsyncSession, env: Env, workflow: WorkflowRow, change: Change
+) -> WorkflowRow:
+    """`workflow` with the live version plus `change` as its draft, at the live version's number.
+    Only for whoever made that version: publishing a changed step makes its publisher the
+    maker of every step (`_maker`), and these are another person's."""
+    live = await _live_version(session, workflow)
+    if live is None or live.maker_account_id != env.who.account_id:
+        raise NotMaker("somebody else has published this workflow since.")
+    return workflow.model_copy(
+        update={"draft_spec": change(live.spec, True), "draft_revision": live.number}
+    )
+
+
 async def _probed(
-    env: Env, workflow_id: uuid.UUID, words: str
-) -> tuple[WorkflowRow, Catalog, Validation]:
-    """The draft checked with its platform probes before any row is locked: a slow
-    platform holds no lock and no transaction."""
+    env: Env, workflow_id: uuid.UUID, words: str, change: Change | None = None
+) -> _Probed:
     async with env.sm() as session:
         workflow, _, rights = await _load(session, env, workflow_id)
         await _need(session, workflow, rights.edit, "the owner or an editor")
-    catalog = await _catalog(env, workflow.draft_spec)
-    validation = await publish_checks(
-        env, workflow, workflow.draft_spec, probe=True, catalog=catalog
-    )
-    _refuse(workflow, validation, words)
-    return workflow, catalog, validation
+        if change is not None:
+            workflow = await _changed(session, env, workflow, change)
+    probed = await _probe(env, workflow, workflow.draft_spec)
+    _refuse(workflow, probed.validation, words)
+    return probed
 
 
-async def _rechecked(
-    env: Env, locked: WorkflowRow, probed: WorkflowRow, catalog: Catalog, words: str
-) -> None:
+async def _rechecked(env: Env, locked: WorkflowRow, probed: _Probed, words: str) -> None:
     """Under the lock: the same draft, still clear of every check that needs no probe."""
-    if locked.draft_revision != probed.draft_revision:
+    if locked.draft_revision != probed.workflow.draft_revision:
         raise Stale(await _draft(env, locked))
-    again = await publish_checks(env, locked, locked.draft_spec, probe=False, catalog=catalog)
+    again = await publish_checks(
+        env, locked, locked.draft_spec, probe=False, catalog=probed.catalog
+    )
     _refuse(locked, again, words)
 
 
+async def _still(
+    session: AsyncSession,
+    env: Env,
+    locked: WorkflowRow,
+    spec: Spec,
+    probed: _Probed,
+    publisher: uuid.UUID,
+) -> _Probed:
+    """`probed` with its maker read again under the lock, still the one it was checked for."""
+    maker, before = await _maker(session, env, locked, spec, publisher), probed.maker
+    if (maker.account_id, maker.kept is None) != (before.account_id, before.kept is None):
+        raise Refused("This workflow changed just now. Try again.")
+    return replace(probed, maker=maker)
+
+
 async def publish(
-    env: Env, workflow_id: uuid.UUID, note: str, *, source: Literal["web", "chat"] = "web"
+    env: Env,
+    workflow_id: uuid.UUID,
+    note: str,
+    *,
+    source: Literal["web", "chat"] = "web",
+    change: Change | None = None,
 ) -> views.Workflow:
+    """Publish the draft as the caller, who approves what it needs (`_maker`). With a `change`,
+    publish the live version with only that change instead; the draft gets it too, and keeps
+    its own edits."""
     budget = await _budget(env, workflow_id)
     env = listed_once(env)
     if env.who.external:
         raise Forbidden("Publishing needs a person. Ask the workflow's owner to publish.")
-    probed, catalog, validation = await _probed(env, workflow_id, "before publishing")
+    probed = await _probed(env, workflow_id, "before publishing", change)
     async with env.sm.begin() as session:
-        workflow, access, rights = await _load(session, env, workflow_id, lock=True)
-        await _need(session, workflow, rights.edit, "the owner or an editor")
-        await _rechecked(env, workflow, probed, catalog, "before publishing")
+        kept, access, rights = await _load(session, env, workflow_id, lock=True)
+        await _need(session, kept, rights.edit, "the owner or an editor")
+        workflow = kept if change is None else await _changed(session, env, kept, change)
+        await _rechecked(env, workflow, probed, "before publishing")
         parsed = parse_spec(workflow.draft_spec)
-        carried, new = await _held_grants(session, workflow, parsed, validation.grants)
-        if new and not env.who.admin:
-            raise Refused(
-                f"This version needs an admin's approval for {len(new)} thing(s). "
-                "Request approval instead."
-            )
-        spec = dump_spec(parsed)
-        tools = tool_catalogs.spec_agent_tools(parsed, catalog)
-        skills = tool_catalogs.spec_skills(parsed, catalog)
-        if not new and await _is_live(session, workflow, parsed, tools, skills, env.who):
+        probed = await _still(session, env, workflow, parsed, probed, env.who.account_id)
+        if await _is_live(session, workflow, parsed, probed, env.who.account_id):
             # A repeat (a double press, a retry): the live version stays, and its runs' steps.
             # The triggers still sync: a republish wakes a paused poll and reseeds a schedule.
             log.info("workflow_publish.unchanged", workflow_id=str(workflow.id))
@@ -1240,84 +1357,127 @@ async def publish(
                 session,
                 tenant_id=workflow.tenant_id,
                 workflow_id=workflow.id,
-                spec=spec,
+                spec=dump_spec(parsed),
                 now=env.now,
             )
-            return await _view(env, session, workflow, access=access, budget=budget)
-        row = await store.publish_version(
+            return await _view(env, session, kept, access=access, budget=budget)
+        await _go_live(
+            session,
+            env,
+            workflow,
+            parsed,
+            probed,
+            published_by=env.who.account_id,
+            note=note.strip()[:500],
+            source=source,
+            settings=change is None,
+        )
+        if change is not None:
+            with contextlib.suppress(LookupError):  # the draft no longer has that step
+                await store.save_draft(
+                    session,
+                    tenant_id=kept.tenant_id,
+                    workflow_id=kept.id,
+                    base_revision=kept.draft_revision,
+                    spec=change(kept.draft_spec, False),
+                    # The rest of it stays its last editor's words (`step_data._author`).
+                    account_id=kept.draft_updated_by_account_id,
+                )
+        fresh, access, _ = await _load(session, env, workflow_id)
+        return await _view(env, session, fresh, access=access, budget=budget)
+
+
+async def _go_live(
+    session: AsyncSession,
+    env: Env,
+    workflow: WorkflowRow,
+    parsed: Spec,
+    probed: _Probed,
+    *,
+    published_by: uuid.UUID,
+    note: str,
+    source: Literal["web", "chat"],
+    approved_by: uuid.UUID | None = None,
+    settings: bool = True,
+) -> int:
+    """Publish `parsed` for its maker, with their approvals and pins; the version's number.
+    Without `settings` the workflow keeps the name, visibility and home it has now."""
+    maker, kept = probed.maker, probed.maker.kept
+    spec = dump_spec(parsed)
+    tools = tool_catalogs.spec_agent_tools(parsed, probed.catalog)
+    skills = tool_catalogs.spec_skills(parsed, probed.catalog)
+    held, new = await _held_grants(session, workflow, parsed, probed.validation.grants, maker)
+    row = await store.publish_version(
+        session,
+        tenant_id=workflow.tenant_id,
+        workflow_id=workflow.id,
+        spec=spec,
+        spec_hash=spec_hash(parsed),
+        source=source,
+        published_by=published_by,
+        maker=maker.account_id,
+        approved_by=approved_by,
+        note=note,
+        now=env.now,
+        agent_tools=tools if kept is None else kept.agent_tools,
+        skills=skills if kept is None else kept.skills,
+    )
+    for approver, grants in [
+        *((g.approved_by_account_id, [_carried(g)]) for g in held),
+        (maker.account_id, grant_rows(parsed, [g.model_dump() for g in new], maker.account_id)),
+    ]:
+        await publish_requests.add_grants(
             session,
             tenant_id=workflow.tenant_id,
             workflow_id=workflow.id,
-            spec=spec,
-            spec_hash=spec_hash(parse_spec(spec)),
-            source=source,
-            published_by=env.who.account_id,
-            note=note.strip()[:500],
+            version=row.number,
+            grants=grants,
+            approved_by=approver or maker.account_id,
             now=env.now,
-            agent_tools=tools,
-            skills=skills,
         )
-        for approver, grants in [
-            *((g.approved_by_account_id, [_carried(g)]) for g in carried),
-            (env.who.account_id, grant_rows(parsed, [g.model_dump() for g in new], env.who)),
-        ]:
-            await publish_requests.add_grants(
-                session,
-                tenant_id=workflow.tenant_id,
-                workflow_id=workflow.id,
-                version=row.number,
-                grants=grants,
-                approved_by=approver or env.who.account_id,
-                now=env.now,
-            )
-        changes = _sync(spec)
-        if workflow.status == "needs_owner":
-            changes["owner_account_id"] = env.who.account_id
-            await store.set_status(
-                session, tenant_id=workflow.tenant_id, workflow_id=workflow.id, status="active"
-            )
-        await store.update_settings(
-            session, tenant_id=workflow.tenant_id, workflow_id=workflow.id, **changes
+    changes = _sync(spec) if settings else store.Settings()
+    if workflow.status == "needs_owner":
+        changes["owner_account_id"] = maker.account_id
+        await store.set_status(
+            session, tenant_id=workflow.tenant_id, workflow_id=workflow.id, status="active"
         )
-        fresh, access, _ = await _load(session, env, workflow_id)
-        view = await _view(env, session, fresh, access=access, budget=budget)
-        return view
+    await store.update_settings(
+        session, tenant_id=workflow.tenant_id, workflow_id=workflow.id, **changes
+    )
+    return row.number
 
 
 async def _is_live(
-    session: AsyncSession,
-    workflow: WorkflowRow,
-    spec: Spec,
-    tools: dict[str, list[str]],
-    skills: dict[str, dict[str, str]],
-    publisher: Who,
+    session: AsyncSession, workflow: WorkflowRow, spec: Spec, probed: _Probed, publisher: uuid.UUID
 ) -> bool:
-    """The live version is `spec`, published by `publisher`, with the same tools and skills
-    pinned, and no owner is waiting to be set by a publish."""
-    if workflow.live_version is None or workflow.status == "needs_owner":
+    """The live version is `spec`, and no owner is waiting to be set by a publish: kept for
+    its maker, or published by `publisher`, its maker, with the same tools, skills and
+    approvals."""
+    live = await _live_version(session, workflow)
+    if live is None or workflow.status == "needs_owner" or live.spec_hash != spec_hash(spec):
         return False
-    live = await store.get_version(
-        session, tenant_id=workflow.tenant_id, workflow_id=workflow.id, number=workflow.live_version
-    )
+    if probed.maker.kept is not None:
+        return True
+    catalog = probed.catalog
     return (
-        live is not None
-        and live.published_by_account_id == publisher.account_id
-        and live.spec_hash == spec_hash(spec)
-        and (live.agent_tools or {}) == tools
-        and (live.skills or {}) == skills
+        {live.published_by_account_id, live.maker_account_id} == {publisher}
+        and (live.agent_tools or {}) == tool_catalogs.spec_agent_tools(spec, catalog)
+        and (live.skills or {}) == tool_catalogs.spec_skills(spec, catalog)
+        and not (
+            await _held_grants(session, workflow, spec, probed.validation.grants, probed.maker)
+        )[1]
     )
 
 
 def grant_rows(
-    spec: Spec, grants: Sequence[Mapping[str, Any]], publisher: Who | uuid.UUID
+    spec: Spec, grants: Sequence[Mapping[str, Any]], maker: uuid.UUID
 ) -> list[dict[str, Any]]:
-    """Grant rows pinned to the node as published and to its publisher."""
-    by = publisher.account_id if isinstance(publisher, Who) else publisher
+    """Grant rows pinned to the node as published and to the version's maker."""
     return [
         {
             "kind": g["kind"],
             "node_id": g.get("node"),
-            "pins": {"published_by": str(by)} | grant_pins(spec, g.get("node"), g.get("pin")),
+            "pins": {"published_by": str(maker)} | grant_pins(spec, g.get("node"), g.get("pin")),
         }
         for g in grants
     ]
@@ -1334,17 +1494,23 @@ def _carried(grant: GrantRow) -> dict[str, Any]:
 
 
 async def _held_grants(
-    session: AsyncSession, workflow: WorkflowRow, spec: Spec, needed: Sequence[Grant]
+    session: AsyncSession,
+    workflow: WorkflowRow,
+    spec: Spec,
+    needed: Sequence[Grant],
+    maker: _Maker,
 ) -> tuple[list[GrantRow], list[Grant]]:
-    """Of the grants a spec needs, those the live version holds for the same unchanged node
-    (carried over), and those an admin must still approve."""
+    """Of the grants a spec needs, those its maker already gave the live version for the same
+    unchanged node (carried over), and those publishing it approves. A data change carries
+    every one and approves nothing."""
+    live = await _live_version(session, workflow)
     held = (
-        await runs_store.live_grants(
-            session, workflow_id=workflow.id, version=workflow.live_version
-        )
-        if workflow.live_version
+        await runs_store.live_grants(session, workflow_id=workflow.id, version=live.number)
+        if live is not None and live.maker_account_id == maker.account_id
         else []
     )
+    if maker.kept is not None:
+        return held, []
     carried: list[GrantRow] = []
     new: list[Grant] = []
     for grant in needed:
@@ -1369,18 +1535,16 @@ async def _held_grants(
 
 
 async def request_publish(env: Env, workflow_id: uuid.UUID, note: str) -> views.Workflow:
+    """Ask a person to publish the draft, for a caller that may not (`Who.external`)."""
     budget = await _budget(env, workflow_id)
     env = listed_once(env)
-    probed, catalog, validation = await _probed(env, workflow_id, "first")
+    if not env.who.external:
+        raise Refused("You can publish this yourself.")
+    probed = await _probed(env, workflow_id, "first")
     async with env.sm.begin() as session:
         workflow, _, rights = await _load(session, env, workflow_id, lock=True)
         await _need(session, workflow, rights.edit, "the owner or an editor")
-        await _rechecked(env, workflow, probed, catalog, "first")
-        _, new = await _held_grants(
-            session, workflow, parse_spec(workflow.draft_spec), validation.grants
-        )
-        if not new:
-            raise Refused("Nothing here needs approval. Publish it.")
+        await _rechecked(env, workflow, probed, "first")
         await publish_requests.open_request(
             session,
             tenant_id=workflow.tenant_id,
@@ -1388,7 +1552,7 @@ async def request_publish(env: Env, workflow_id: uuid.UUID, note: str) -> views.
             revision=workflow.draft_revision,
             spec=workflow.draft_spec,
             note=note.strip()[:500],
-            grants=[g.model_dump() for g in validation.grants],
+            grants=[g.model_dump() for g in probed.validation.grants],
             requested_by=env.who.account_id,
         )
         fresh, access, _ = await _load(session, env, workflow_id)
@@ -1408,93 +1572,72 @@ def _check_requested(validation: Validation, requested: Sequence[Mapping[str, An
         )
 
 
-ADMINS_DECIDE = "Only an admin can approve this. Ask an admin."
+async def request_of(
+    session: AsyncSession, env: Env, request_id: uuid.UUID, *, lock: bool = False
+) -> tuple[publish_requests.PublishRequestRow, WorkflowRow]:
+    """A publish request the caller may decide, and its workflow: the workflow's owner, the
+    person whose agent asked, or an admin, each while they may publish it. Never an agent."""
+    request = await publish_requests.get_request(
+        session, tenant_id=env.who.tenant_id, request_id=request_id
+    )
+    if request is None:
+        raise NotFound("This request is gone.")
+    # The workflow's row first, as `publish` takes them.
+    workflow, _, rights = await _load(session, env, request.workflow_id, lock=lock)
+    decides = rights.manage or (
+        rights.edit and request.requested_by_account_id == env.who.account_id
+    )
+    if env.who.external:
+        raise Forbidden("Deciding needs a person.")
+    if not decides:
+        owner = await _owner_name(session, workflow)
+        raise Forbidden(f"Only the workflow's owner or an admin can decide this. Ask {owner}.")
+    if lock:
+        request = await publish_requests.get_request(
+            session, tenant_id=env.who.tenant_id, request_id=request_id, lock=True
+        )
+        assert request is not None, "a request is never deleted while its workflow is locked"
+    if request.status == "replaced":
+        raise Refused("A newer request replaced this one.")
+    if request.status != "pending":
+        raise Refused("This request was already decided.")
+    return request, workflow
 
 
 async def decide_publish_request(
     env: Env, request_id: uuid.UUID, *, approve: bool, comment: str | None
 ) -> publish_requests.PublishRequestRow:
-    """A current human admin approves (publishing the requested spec with its grants, as
-    its requester) or rejects, with or without a comment."""
-    if not env.who.admin or env.who.external:
-        raise Forbidden(ADMINS_DECIDE)
+    """Decline a request, or approve it (`request_of` says who may). Approving publishes the
+    requested spec as the approver (`_maker`): whoever wrote it must not get to use the
+    access of the person whose agent asked."""
     note = (comment or "").strip()[:500] or None
-    catalog = None
     env = listed_once(env)
+    probed: _Probed | None = None
     if approve:
         async with env.sm() as session:
-            asked = await publish_requests.get_request(
-                session, tenant_id=env.who.tenant_id, request_id=request_id
-            )
-            target = (
-                await store.get_workflow(
-                    session, tenant_id=env.who.tenant_id, workflow_id=asked.workflow_id
-                )
-                if asked is not None
-                else None
-            )
-        catalog = await _catalog(env, asked.spec if asked is not None else {})
-        if asked is not None and target is not None and asked.status == "pending":
-            # Probed before the lock, as `publish`; rechecked statically under it.
-            requester = asked.requested_by_account_id or env.who.account_id
-            probed = await publish_checks(
-                env, target, asked.spec, probe=True, publisher=requester, catalog=catalog
-            )
-            _check_requested(probed, asked.grants)
+            asked, target = await request_of(session, env, request_id)
+        probed = await _probe(env, target, asked.spec)
+        _check_requested(probed.validation, asked.grants)
     async with env.sm.begin() as session:
-        request = await publish_requests.get_request(
-            session, tenant_id=env.who.tenant_id, request_id=request_id, lock=True
-        )
-        if request is None:
-            raise NotFound("This request is gone.")
-        if request.status == "replaced":
-            raise Refused("A newer request replaced this one.")
-        if request.status != "pending":
-            raise Refused("This request was already decided.")
+        request, workflow = await request_of(session, env, request_id, lock=True)
         version = None
-        if approve:
-            workflow, _, _ = await _load(session, env, request.workflow_id, lock=True)
-            assert catalog is not None, "built when approving"
-            requester = request.requested_by_account_id or env.who.account_id
+        if probed is not None:
             checked = await publish_checks(
-                env, workflow, request.spec, probe=False, publisher=requester, catalog=catalog
+                env, workflow, request.spec, probe=False, catalog=probed.catalog
             )
             _check_requested(checked, request.grants)
             parsed = parse_spec(request.spec)
-            spec = dump_spec(parsed)
-            row = await store.publish_version(
+            probed = await _still(session, env, workflow, parsed, probed, env.who.account_id)
+            version = await _go_live(
                 session,
-                tenant_id=workflow.tenant_id,
-                workflow_id=workflow.id,
-                spec=spec,
-                spec_hash=spec_hash(parsed),
-                source="web",
-                published_by=requester,
+                env,
+                workflow,
+                parsed,
+                probed,
+                published_by=request.requested_by_account_id or env.who.account_id,
+                approved_by=env.who.account_id,
                 note=request.note,
-                approved_by=env.who.account_id,
-                now=env.now,
-                agent_tools=tool_catalogs.spec_agent_tools(parsed, catalog),
-                skills=tool_catalogs.spec_skills(parsed, catalog),
-            )
-            version = row.number
-            grants = grant_rows(parsed, request.grants, requester)
-            await publish_requests.add_grants(
-                session,
-                tenant_id=workflow.tenant_id,
-                workflow_id=workflow.id,
-                version=version,
-                grants=grants,
-                approved_by=env.who.account_id,
-                now=env.now,
-            )
-            changes = _sync(spec)
-            if workflow.status == "needs_owner":
-                changes["owner_account_id"] = requester
-                await store.set_status(
-                    session, tenant_id=workflow.tenant_id, workflow_id=workflow.id, status="active"
-                )
-            await store.update_settings(
-                session, tenant_id=workflow.tenant_id, workflow_id=workflow.id, **changes
+                source="web",
             )
         await publish_requests.decide_request(
             session,
@@ -1800,7 +1943,7 @@ async def _pins(env: Env, from_run: uuid.UUID, nodes: Sequence[str]) -> dict[str
 
 async def _draft_skills(env: Env, workflow: WorkflowRow) -> dict[str, dict[str, str]]:
     """The library skills a test run of the draft loads, at their versions now."""
-    catalog = await _catalog(env, workflow.draft_spec)
+    catalog = await _catalog(env, workflow.draft_spec, env.who.account_id)
     return tool_catalogs.spec_skills(parse_spec(workflow.draft_spec), catalog)
 
 
@@ -1825,16 +1968,14 @@ async def start(
         raise Forbidden("You can see this workflow but not run it. Ask its owner.")
     pinned_from = uuid.UUID(test["pinned_from"]) if test and test.get("pinned_from") else None
     pins = await _pins(env, pinned_from, test.get("pinned") or []) if pinned_from and test else {}
-    # A manual run runs as whoever pressed Run, under the publisher's grants. Its inputs are
-    # untrusted whoever typed them: the publisher's grants never vouch for a form.
-    run_as = env.who.account_id
+    # The inputs are untrusted whoever typed them: the maker's grants never vouch for a form.
     result = await runs.start_run(
         env.sm,
         env.settings,
         tenant_id=workflow.tenant_id,
         start=runs.Start(
             workflow_id=workflow.id,
-            run_as_account_id=run_as,
+            run_as_account_id=env.who.account_id,
             triggered_by={"kind": "person", "account_id": str(env.who.account_id)},
             inputs=inputs,
             mode="test" if test is not None else "live",
@@ -1872,12 +2013,14 @@ async def cancel(env: Env, run_id: uuid.UUID) -> run_views.RunSummary:
 
 
 async def _as_run_as(env: Env, run: RunRow) -> None:
-    """A run with private steps goes on only for the person it runs as, or an admin: its
-    steps read that person's personal memory."""
+    """A run with private steps goes on only for whoever it runs as or started it, or an
+    admin: its steps read a person's own memory."""
+    if run_views.started_by_me(run, env.who.account_id):
+        return
     async with env.sm() as session:
         hidden = await run_views.hides_output(session, run, env.who.account_id)
     if hidden and not env.who.admin:
-        raise Forbidden("Only the person this run runs as, or an admin, can restart it.")
+        raise Forbidden("Only the person who started this run, or an admin, can restart it.")
 
 
 async def redrive(env: Env, run_id: uuid.UUID) -> run_views.RunSummary:
@@ -1991,7 +2134,7 @@ async def attention(env: Env) -> list[Attention]:
             env.who,
             now=env.now,
             default_budget_usd=await _budget(env),
-            policy=env.settings.tool_safety,
+            policy=await declared_policy(session, env.settings, env.who.tenant_id),
         ):
             ref = {"id": summary.id, "name": summary.name}
             workflow_id = uuid.UUID(summary.id)

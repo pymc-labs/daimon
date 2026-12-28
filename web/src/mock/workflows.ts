@@ -106,7 +106,7 @@ export function newGrants(live: Spec | null, next: Spec): Grant[] {
 
 export const mkDraft = (w: Stored, spec: Spec, revision: number, by: Person = w.owner, h = 2): Draft => ({
   revision, base_version: w.version, spec, changes: diff(w.live, spec), validation: validate(spec),
-  new_grants: newGrants(w.live, spec), updated_at: ago(h), updated_by: by,
+  new_grants: newGrants(w.live, spec), run_as: by, updated_at: ago(h), updated_by: by,
 })
 
 // Inbound lead: research instructions changed, a deal note added after send (a typo in its note reference), spam tagging with no next step.
@@ -134,7 +134,7 @@ export const mkDraft = (w: Stored, spec: Spec, revision: number, by: Person = w.
   w.draft = mkDraft(w, s, 3, P.maya!, 1.2)
 }
 
-// Meeting follow-up: files the issues without asking first, so the draft needs an admin grant.
+// Meeting follow-up: files the issues without asking first, so publishing approves that.
 {
   const w = W.find((x) => x.id === "wf_meeting")!, s = clone(SPECS.meeting)
   s.nodes.file!.instructions = "Create one Linear issue per action item in the client's project, owner set from the transcript. Skip items already filed."
@@ -143,6 +143,7 @@ export const mkDraft = (w: Stored, spec: Spec, revision: number, by: Person = w.
   w.draft = mkDraft(w, s, 2, P.maya!, 3)
   // The agent's own tool rules ask before it files an issue; only the server reads them.
   w.draft.validation.warnings.push({ severity: "warning", code: "agent_rule", message: "The agent's tool rules ask before Create issue runs", node: "file" })
+  w.draft.validation.warnings.push({ severity: "warning", code: "runs_as_you", message: "Anyone who can run it uses your access." })
 }
 
 const NOTES = ["Tighter research instructions", "Approval times out after two days", "Reply drafts propose a call", "Adds HubSpot reads", "First version"]
@@ -207,7 +208,7 @@ export function runsOf(w: Stored): Run[] {
       delivery: trig.kind === "webhook" && code !== "T" ? `dlv_${chain("", w.id + number).slice(0, 10)}` : null, by: code === "T" ? P.maya! : null, owner: w.owner,
       test: code === "T" ? { live_writes: false, pinned: [], pinned_from: null } : null, parent: null, script: scriptFor(w, spec, code, i), events: [],
     }
-    const at = w.id === "wf_access" ? T0 - (i * 168 + 50) * 3_600_000 : code === "r" ? T0 - (w.id === "wf_research" ? 75_000 : 25_000) : T0 - (i * 19 + 1.5) * 3_600_000
+    const at = w.id === "wf_access" ? T0 - (i * 336 + 50) * 3_600_000 : code === "r" ? T0 - (w.id === "wf_research" ? 75_000 : 25_000) : T0 - (i * 19 + 1.5) * 3_600_000
     start(run, at)
     return run
   })

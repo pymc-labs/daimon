@@ -72,9 +72,9 @@ keep working. A step whose named agent is gone fails; no new agent is made.
 An Agent step can work in a place: home, where the run started, or a channel or
 thread. The place's access rules apply, and the agent can post there itself. A
 later step reads where it posted in `steps.<id>.posted`. With personal memory, the
-step reads the memory of the person the run is for. Its result is private and it
+step reads the memory of the person the run acts as. Its result is private and it
 works in no place, so only a Post to that person can use the result. It asks only
-that person, by DM. Only that person or an admin can restart the run.
+that person, by DM. Only they, whoever started the run or an admin can restart it.
 
 `writes: policy` lets a step write exactly as the server's rules for unattended
 runs allow. An output field can hold `properties` and `items`, and `required` lists the
@@ -141,8 +141,7 @@ workflow tools.
 
 A private workflow is hidden from other members until you share it.
 
-On Discord, Slack and Teams, ask the agent to build or change a workflow, and it
-edits the draft with the same tools.
+On Discord, Slack and Teams, ask the agent to build or change a workflow.
 <!-- knowledge: web -->
 It links the workflow's page in the web app for the full canvas.
 <!-- /knowledge -->
@@ -153,41 +152,47 @@ press: the draft with Publish, or the inputs with Run. A run started from a card
 shows on a run card that follows it.
 
 A Finish step can post the result to the workflow's home channel, a thread, its
-owner or the person it runs as. A Post step does the same mid-run, as
+owner, or whoever started the run (`to: run_as`). A run nobody started, a
+sealed one or one with a private step tells its publisher. A Post step does the same mid-run, as
 [Advanced workflows](workflows-advanced.md) shows. When runs fail, the owner gets one card for each
 streak of failures. For the workflow lead intake is bound to, the card goes by DM
 to the people lead intake tells instead.
 
+## Who a workflow runs as
+
+A live run acts as whoever published the workflow's steps, whoever starts it. It uses their
+connections, memory and allowance. A test run acts as the person testing.
+
+Anyone who can edit a workflow can publish it, and publishing approves what it needs.
+See [Publishing](workflow-access.md#publishing).
+
 ## Grants and the Rule of Two
 
-A step that sees outside input must not also write. Outside input is a webhook
+Outside input can steer the step that sees it. It is a webhook
 body, a manual run's inputs, an answer from someone who cannot edit the workflow, or a
 fetched web page.
-Validation refuses such a step unless an Approval before it binds the write. A write inside a
-[scope](workflows-advanced.md#writes-inside-a-scope) or a
-[waiver](workflows-advanced.md#trust-outside-input) is exempt.
+Validation warns when such a step also writes, and publishing approves it. An Approval that
+binds the write, a [scope](workflow-access.md#writes-inside-a-scope) or a
+[waiver](workflow-access.md#trust-outside-input) clears the warning.
 
 A bound write sends exactly what was approved. An Agent step sets each write
-tool to allow, ask or refuse, and refuses any tool it does not name. An ask
+tool to allow, ask or refuse, and [`other_tools`](workflow-access.md#tools-a-step-may-use)
+covers the rest. An ask
 pauses the step until a person answers, in a DM, the step's thread or the inbox;
 the agent then hears what was sent. A step set to propose
 its writes sends only the ones a person approves, at most once: if sending was
 cut off, the step hears it may have been sent.
 
 The agent's own [tool rules](permissions.md#agent-tool-rules) apply too: a tool
-they refuse is refused, and one they ask about is asked of the step's approvers.
+they refuse is refused, and one they ask about is asked of the step's approvers unless
+publishing approved it.
 Validation warns on a step that names a tool they refuse or ask about.
-A test run asks only its tester, who answers every ask. A test run never writes
-to real systems.
-
-Some settings need an admin's approval: writes without
-asking, built-in tools, code with network access, an unsigned webhook, a budget
-over the default, or a step that trusts outside input. The admin approves from the
-inbox, or by private message once an admin [picks](messages.md) them; until then
-nobody is messaged. The grant carries over to later versions. The member is told where the
-answer shows.
+A test run asks only its tester and never writes to real systems.
 
 ## Runs
+
+A run keeps what each tool call of an Action or Agent step sent, how it went and who
+approved it, without secrets.
 
 You can cancel a run, retry it from the step that failed, or rerun it from any
 step with the earlier results reused. Runs past a workflow's active limit queue.
@@ -196,15 +201,15 @@ A step that spends its own `budget_usd`, or `defaults.budget_usd`, stops and fai
 A step's `timeout` is enforced.
 
 A called workflow's cost counts toward its caller, and its budget is what the caller has left.
-Calls running at once share the caller's budget: once it is spent, no new step of the caller or its calls starts.
-An error Daimon cannot get past fails that run on its own, and other runs go on.
+Calls running at once share it: once it is spent, no new step of the caller or its calls starts.
+An error Daimon cannot get past fails only that run.
 A run Daimon cannot read is left for a later check.
 <!-- knowledge: web -->
 The web app lists runs and inbox items a page at a time, newest first, and shows each
 person only their own.
 <!-- /knowledge -->
 
-Each step's spend counts against the allowance of the person the run is for.
+Each step's spend counts against the allowance of the person the run acts as.
 
 ## Routines and workflows
 
@@ -223,7 +228,7 @@ The routine's message becomes an Agent step with `writes: policy`. The step work
 where the routine posted. If it did not post for itself, a Post step sends its
 result there under the routine's agent. If it did, the Post sends only the files it made. A routine that posts to its owner's
 direct messages becomes a private step with personal memory, then a Post to its
-owner. The preview lists what the admin approves by moving it, which is nothing.
+owner.
 
 A Post step takes an agent in `as_agent`. With [agent identity](agent-identity.md)
 on, the post goes out under that agent's name and picture. Otherwise it comes
@@ -260,9 +265,8 @@ name each routine.
 ```bash
 daimon workflows update <workflow> flow.yaml --tenant <id> --set CHANNEL_ID=<id>
 daimon workflows validate <workflow> --tenant <id> --file flow.yaml
-daimon workflows publish <workflow> --tenant <id> --note "Ship it"
-daimon workflows publish <workflow> --tenant <id> --request
-daimon workflows approve-publish <request> --tenant <id>
+daimon workflows publish <workflow> --tenant <id> --as <account> --note "Ship it"
+daimon workflows approve-publish <request> --tenant <id> --as <account>
 daimon workflows deny-publish <request> --tenant <id> --comment "Why not"
 daimon workflows start <workflow> --tenant <id> --input n=3 --test --follow
 daimon workflows show-run <run> --tenant <id>
@@ -288,9 +292,9 @@ daimon workflows webhook deliveries <workflow> <trigger> --tenant <id>
 daimon workflows webhook replay <workflow> <trigger> <delivery> --tenant <id>
 ```
 
-`--as <account>` acts as that member instead of as an admin. Only the member an ask
-is for can answer it. `inbox` lists the open asks and, for an admin, the publish
-requests. `webhook rotate` prints the new secret once.
+`--as <account>` acts as that member instead of as an admin. Publish as the person the
+runs should act as. Only the member an ask is for can answer it. `inbox` lists the
+open asks and the publish requests you may decide. `webhook rotate` prints the new secret once.
 
 ## Limits
 
