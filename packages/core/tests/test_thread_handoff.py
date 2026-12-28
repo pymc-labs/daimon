@@ -438,7 +438,7 @@ async def test_the_button_refuses_an_agent_with_no_configuration_name(
         now=_NOW,
     )
     assert not outcome.switched
-    assert "no configuration name" in outcome.text
+    assert outcome.text == "Daimon picks the agent now."
     assert await _binding(db_session_factory, tenant_id) is None
 
 
@@ -531,12 +531,11 @@ async def test_a_hand_over_click_by_an_admin_is_audited(
         channel="#c1",
         now=_NOW,
     )
-    assert outcome.switched is server_admin, "only the server admin may bring it into C1"
+    assert not outcome.switched
+    assert outcome.text == "Daimon picks the agent now."
     async with db_session_factory() as session:
         events = await list_events(session, tenant_id=tenant_id)
-    assert [(e.tool_name, e.outcome, e.reason) for e in events] == [row], (
-        "one panel row per admin-tier click"
-    )
+    assert events == [], "the retired button does not attempt a switch"
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
@@ -579,7 +578,7 @@ async def test_selfhosted_handover_click_refuses_before_anthropic(
     )
     assert not result.switched
     # A missing Daimon agent is gone, read with no Anthropic call.
-    assert "no longer available" in result.text and "Nothing was changed" in result.text
+    assert result.text == "Daimon picks the agent now."
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
@@ -626,13 +625,9 @@ async def test_selfhosted_handover_to_a_claude_agent_reads_it_where_claude_is_av
         channel="this channel",
         now=_NOW,
     )
-    if keyed:
-        assert result.switched, result.text
-        assert calls == ["/v1/agents/agt_old_button"]
-    else:
-        assert not result.switched
-        assert "no longer available" in result.text and "Nothing was changed" in result.text
-        assert calls == [], "with no Anthropic key the hand-over never calls Anthropic"
+    assert not result.switched
+    assert result.text == "Daimon picks the agent now."
+    assert calls == [], "the retired button never calls Anthropic"
 
 
 @pytest.mark.parametrize("seed", [None, "yes", " research-bot ", "x" * 600])
@@ -671,7 +666,7 @@ async def test_racing_button_clickers_switch_once_and_queue_no_continuation(
         )
         return outcome.switched
 
-    assert sum(await asyncio.gather(click("U1"), click("U2"))) == 1
+    assert sum(await asyncio.gather(click("U1"), click("U2"))) == 0
     async with factory() as session:
         assert (
             await list_pending_continuations(
@@ -879,7 +874,6 @@ def _owner_caller(account_id: uuid.UUID) -> HandoffCaller:
 async def test_an_owner_binding_is_marked_and_answers_only_its_owner(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    from daimon.core.errors import UserFacingError
     from daimon.core.scope import ScopeContext
     from daimon.core.stores.scoped_config_read import resolve
 
@@ -906,10 +900,9 @@ async def test_an_owner_binding_is_marked_and_answers_only_its_owner(
 
     async with db_session_factory() as session:
         mine = await resolve(session, context=here(member.id), default=_DEFAULT)
-        assert mine.responder_ma_agent_id == "agt_copy"
-        # Someone else speaking in the thread is never run on the private copy.
-        with pytest.raises(UserFacingError, match="private copy"):
-            await resolve(session, context=here(other.id), default=_DEFAULT)
+        assert mine.responder_ma_agent_id is None and mine.agent_name == "daimon"
+        theirs = await resolve(session, context=here(other.id), default=_DEFAULT)
+        assert theirs.responder_ma_agent_id is None and theirs.agent_name == "daimon"
 
 
 @pytest.mark.parametrize("spoke", ["live_session", "closed_session", "recent_turn"])
@@ -1092,7 +1085,6 @@ async def test_owning_a_copy_never_lifts_the_channels_rules(
 async def test_an_owner_thread_stops_routing_when_its_copy_changes_owner(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], change: str
 ) -> None:
-    from daimon.core.errors import UserFacingError
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.scope import ScopeContext
     from daimon.core.stores import agent_owners
@@ -1121,8 +1113,8 @@ async def test_an_owner_thread_stops_routing_when_its_copy_changes_owner(
         tenant_id=tenant.id, channel_id="C1", account_id=member.id, platform="slack", thread_id="T1"
     )
     async with db_session_factory() as session:
-        with pytest.raises(UserFacingError, match="changed owner"):
-            await resolve(session, context=here, default=_DEFAULT)
+        resolved = await resolve(session, context=here, default=_DEFAULT)
+    assert resolved.responder_ma_agent_id is None and resolved.agent_name == "daimon"
 
 
 async def test_an_owner_thread_never_routes_a_caller_with_no_account(

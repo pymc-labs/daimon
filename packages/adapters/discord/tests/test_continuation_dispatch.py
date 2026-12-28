@@ -70,11 +70,11 @@ async def test_superseding_human_message_found_behind_six_bot_posts() -> None:
         )
         for i in range(6, 0, -1)
     ]
-    posts.append(SimpleNamespace(author=SimpleNamespace(bot=False), created_at=human_at))
+    posts.append(SimpleNamespace(author=SimpleNamespace(bot=False, id=555), created_at=human_at))
     thread = _make_thread()
     thread.history.side_effect = lambda *, limit, before=None: _AsyncIter(posts[:limit])
 
-    assert await _latest_human_message_at(thread, after=created) == human_at
+    assert await _latest_human_message_at(thread, after=created, requester_id="555") == human_at
 
 
 async def test_superseding_human_message_found_on_second_history_page() -> None:
@@ -82,7 +82,7 @@ async def test_superseding_human_message_found_on_second_history_page() -> None:
     human_at = created + timedelta(seconds=1)
     posts = [
         SimpleNamespace(
-            author=SimpleNamespace(bot=i != 100),
+            author=SimpleNamespace(bot=i != 100, id=555),
             created_at=human_at + timedelta(seconds=101 - i),
         )
         for i in range(101)
@@ -94,7 +94,7 @@ async def test_superseding_human_message_found_on_second_history_page() -> None:
         return _AsyncIter(posts[start : start + limit])
 
     thread.history.side_effect = history
-    assert await _latest_human_message_at(thread, after=created) == posts[-1].created_at
+    assert await _latest_human_message_at(thread, after=created, requester_id="555") == posts[-1].created_at
     assert thread.history.call_count == 2
 
 
@@ -104,13 +104,31 @@ async def test_history_scan_stops_at_continuation_timestamp() -> None:
         SimpleNamespace(
             author=SimpleNamespace(bot=True), created_at=created + timedelta(seconds=1)
         ),
-        SimpleNamespace(author=SimpleNamespace(bot=False), created_at=created),
+        SimpleNamespace(author=SimpleNamespace(bot=False, id=555), created_at=created),
     ]
     thread = _make_thread()
     thread.history.side_effect = lambda *, limit, before=None: _AsyncIter(posts)
 
-    assert await _latest_human_message_at(thread, after=created) is None
+    assert await _latest_human_message_at(thread, after=created, requester_id="555") is None
     assert thread.history.call_count == 1
+
+
+async def test_another_persons_newer_message_keeps_the_requesters_follow_up() -> None:
+    created = datetime.now(UTC) - timedelta(minutes=1)
+    posts = [
+        SimpleNamespace(
+            author=SimpleNamespace(bot=False, id=999),
+            created_at=created + timedelta(seconds=2),
+        ),
+        SimpleNamespace(
+            author=SimpleNamespace(bot=False, id=555),
+            created_at=created,
+        ),
+    ]
+    thread = _make_thread()
+    thread.history.side_effect = lambda *, limit, before=None: _AsyncIter(posts)
+
+    assert await _latest_human_message_at(thread, after=created, requester_id="555") is None
 
 
 async def test_history_scan_cap_counts_as_superseded() -> None:
@@ -133,7 +151,7 @@ async def test_history_scan_cap_counts_as_superseded() -> None:
     thread.history.side_effect = history
     # Retrying would rescan the same pages, so the cap resolves the row instead:
     # a time after the continuation, which decide_continuation reads as superseded.
-    latest = await _latest_human_message_at(thread, after=created)
+    latest = await _latest_human_message_at(thread, after=created, requester_id="555")
     assert latest is not None and latest > created
     assert calls == _HISTORY_MAX_PAGES
     assert thread.history.call_args.kwargs["limit"] == _HISTORY_PAGE_SIZE
@@ -145,7 +163,7 @@ async def test_failed_history_read_is_unknown() -> None:
         SimpleNamespace(status=503, reason="Unavailable"), "history unavailable"
     )
     with pytest.raises(ContinuationContextUnavailable):
-        await _latest_human_message_at(thread, after=datetime.now(UTC) - timedelta(minutes=1))
+        await _latest_human_message_at(thread, after=datetime.now(UTC) - timedelta(minutes=1), requester_id="555")
 
 
 async def _seed_pending_row(
@@ -336,7 +354,7 @@ async def test_newer_human_behind_bot_posts_skips_handoff(
         )
         for i in range(6, 0, -1)
     ]
-    posts.append(SimpleNamespace(author=SimpleNamespace(bot=False), created_at=human_at))
+    posts.append(SimpleNamespace(author=SimpleNamespace(bot=False, id=555), created_at=human_at))
     thread = _make_thread()
     thread.history.side_effect = lambda *, limit, before=None: _AsyncIter(posts[:limit])
     run_follow_up = AsyncMock()

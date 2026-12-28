@@ -1286,6 +1286,7 @@ async def _shared_thread(
         or channel_id is None
         or admission.private_dm_id is not None
         or admission.config.thread_binding_kind == "setup"
+        or admission.config.agent_name_tier == "space"
     ):
         return None
     async with deps.sessionmaker() as session:

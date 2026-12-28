@@ -37,8 +37,10 @@ _HISTORY_PAGE_SIZE = 100
 _HISTORY_MAX_PAGES = 20
 
 
-async def _latest_human_message_at(thread: discord.Thread, *, after: datetime) -> datetime | None:
-    """Newest human post after `after`; defer if the history read fails.
+async def _latest_human_message_at(
+    thread: discord.Thread, *, after: datetime, requester_id: str
+) -> datetime | None:
+    """Newest post by the requester after `after`; defer if the history read fails.
 
     Reaching the page cap is not retried: the same scan would hit it again on
     every retry. The work is treated as superseded instead, so a stale handoff
@@ -53,7 +55,7 @@ async def _latest_human_message_at(thread: discord.Thread, *, after: datetime) -
             for message in page:
                 if message.created_at <= after:
                     return None
-                if not message.author.bot:
+                if not message.author.bot and str(message.author.id) == requester_id:
                     return message.created_at
             if len(page) < _HISTORY_PAGE_SIZE:
                 return None
@@ -86,7 +88,9 @@ async def dispatch_pending_continuations(
         latest = (
             None
             if row.reason in ("timer", "watch_fired", "job_finished", "confirmed_call")
-            else await _latest_human_message_at(thread, after=row.created_at)
+            else await _latest_human_message_at(
+                thread, after=row.created_at, requester_id=row.requester_external_user_id
+            )
         )
         async with sessionmaker() as session:
             live = await get_live_thread_session(
