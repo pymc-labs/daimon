@@ -145,7 +145,8 @@ async def hold_worker_owner(
                 await candidate.close()
             raise
 
-    async with asyncio.timeout(OWNER_PROBE_TIMEOUT_S):
+    # Nothing is owned yet, so a slow start may take longer than a heartbeat.
+    async with asyncio.timeout(OWNER_RETRY_BUDGET_S):
         connection = await acquire()
 
     async def discard() -> None:
