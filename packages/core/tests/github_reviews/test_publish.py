@@ -13,6 +13,7 @@ from typing import cast
 
 import cmarkgfm
 import pytest
+from daimon.core.github_reviews import publish as publish_module
 from daimon.core.github_reviews.asks import read_ask
 from daimon.core.github_reviews.client import RepoFile, pack, unpack
 from daimon.core.github_reviews.diffs import diff_lines
@@ -60,6 +61,8 @@ def test_docs_name_changes_inside_code_blocks() -> None:
     assert "code blocks keep their characters" not in docs
     assert "line-start slash commands and named bot commands" in docs
     assert "@-mentioned bots without a verb" in docs
+    assert "after `GH` or `www` only before a linked form" in docs
+    assert "starts no other bot" not in (publish_module.__doc__ or "")
     assert "Which tokens count toward that ceiling has not been verified." not in docs
 
 

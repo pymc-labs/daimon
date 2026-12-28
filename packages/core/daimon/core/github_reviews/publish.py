@@ -1,8 +1,8 @@
 """What Daimon posts on GitHub. Pure.
 
 The model's text is data here, never a command: it notifies no one, links only
-repository commit hashes, loads nothing, starts no other bot and cannot look like
-Daimon's own hidden mark."""
+repository commit hashes, loads nothing, does not call the named bots below and
+cannot look like Daimon's own hidden mark."""
 
 from __future__ import annotations
 
@@ -20,10 +20,20 @@ from daimon.core.github_reviews.findings import Finding, Review, storable_text
 
 _HIDDEN = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\U000e0000-\U000e007f]")
 _LINE_SEPARATORS = str.maketrans({ord(char): "\n" for char in "\u2028\u2029\u000b\u000c\u0085"})
-_BOT_NAMES = r"(?:cursor|bugbot|codex|claude|coderabbit\w*|copilot|daimon|dependabot)"
-_BOT_MENTION = re.compile(rf"@(?={_BOT_NAMES}\b)", re.I)
+_BOT_NAMES: Final = (
+    "cursor",
+    "bugbot",
+    "codex",
+    "claude",
+    r"coderabbit\w*",
+    "copilot",
+    "daimon",
+    "dependabot",
+)
+_BOT_PATTERN = "(?:" + "|".join(_BOT_NAMES) + ")"
+_BOT_MENTION = re.compile(rf"@(?={_BOT_PATTERN}\b)", re.I)
 _BOT_COMMAND = re.compile(
-    rf"^([ \t]*(?:[>*-][ \t]*)*)(/\w[\w-]*|@{_BOT_NAMES}\b|{_BOT_NAMES}\b"
+    rf"^([ \t]*(?:[>*-][ \t]*)*)(/\w[\w-]*|@{_BOT_PATTERN}\b|{_BOT_PATTERN}\b"
     r"[ :]+(?:review|run|fix|resolve|approve|merge|apply)\b)",
     re.I | re.M,
 )
@@ -127,12 +137,13 @@ class ReviewRequest:
 def clean(text: str, limit: int = 6000) -> str:
     """Break live GitHub syntax in one piece, then cut it.
 
-    The command rule catches a line-start slash command, an @-named bot, or a
-    named bot followed by review, run, fix, resolve, approve, merge, or apply. It acts inside code
-    too because bots can read the raw comment. Hidden controls and HTML comments
-    are also removed inside code. Inline code may retain an invisible break after
-    @, #, <, :, &, GH, www, or ] before ( or :. Full repository commit hashes
-    stay linkable because they notify nobody.
+    The command rule catches a line-start slash command, an @-mention of a bot
+    in _BOT_NAMES, or one of those names followed by review, run, fix, resolve,
+    approve, merge, or apply. It acts inside code because bots read raw comments.
+    Hidden controls and HTML comments are also removed inside code. Inline code
+    may retain a break after @, #, or :, after GH or www only before linked forms,
+    and after <, &, or ] before a tag, entity, or link. Full repository commit
+    hashes stay linkable because they notify nobody.
     """
     text = storable_text(text).translate(_LINE_SEPARATORS)
     raw_cut = len(text) > limit
