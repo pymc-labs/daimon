@@ -86,7 +86,9 @@ def agent_claims(
     """The claims of a call an agent makes in `turn`, or `DirectCallRefused`: the shape the
     relay signs for the same caller. `room` is what `signed_room.call_room` says of its place. A
     run that posts where others read names its owner, never an asker, and only with its room;
-    without one the token names the agent and the workspace alone."""
+    without one the token names the agent and the workspace alone. A workflow's call that posts
+    nowhere itself names the workflow beside the person: others may still read what it returns, so
+    it must never pass for a private chat."""
     person, place = turn.person, turn.place
     assert person is not None, "a signed server is dialled for a person"
     _workspace(server, person)
@@ -94,7 +96,8 @@ def agent_claims(
     posts = run is not None and place.hide_personal
     placed = posts and room is not None
     owned = placed and kind in ("routine", "workflow")
-    chat = place.kind == "personal"
+    workflow = run if kind == "workflow" and (placed or not posts) else None
+    chat = place.kind == "personal" and workflow is None
     return caller_claims(
         issuer=server.issuer,
         audience=server.audience,
@@ -106,7 +109,7 @@ def agent_claims(
         place=None if chat or (posts and not placed) else TurnPlace(place.speaks_in, None),
         room=room,
         routine=run if placed and kind == "routine" else None,
-        workflow=run if placed and kind == "workflow" else None,
+        workflow=workflow,
         wake="watch_report" if placed and kind == "watch" else None,
         routine_owner=person.platform_user_id if owned else None,
         agent_chat=chat,

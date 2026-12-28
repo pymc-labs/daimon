@@ -11,12 +11,12 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import datetime
-from functools import cache, partial
+from functools import partial
 from typing import Annotated, Literal
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.web.admin_common import listed_agents, names_by_account
-from daimon.adapters.web.agent_access import actor_of, agents_client, change_deps, edit_refusal
+from daimon.adapters.web.agent_access import actor_of, call_deps, change_deps, edit_refusal
 from daimon.adapters.web.caller import WebCaller, current_caller, requires
 from daimon.adapters.web.faces import avatars_of
 from daimon.adapters.web.routines import reachable_channels_of
@@ -24,9 +24,7 @@ from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import agent_editing
 from daimon.core.agent_editing import AgentEditError
 from daimon.core.connections import approval, calls, connect, keys, manage, sign_in, views
-from daimon.core.connections import deps as connection_deps
 from daimon.core.connections.access import on_the_team_in
-from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect_card import shown_of
 from daimon.core.connections.declared import limits
 from daimon.core.connections.manage import ConnectionStatus
@@ -146,13 +144,14 @@ class Listing(BaseModel):
 
 class Can(BaseModel):
     """`admin`: decide for everyone (tool levels, no question first), for an admin and whoever
-    added it; `stop`: take back the reader's own yes."""
+    added it; `stop`: take back the reader's own yes; `remove`: `manage.remove_refusal`."""
 
     edit: bool
     resume: bool
     stop: bool
     outside: bool
     admin: bool
+    remove: bool
 
 
 class Connection(Row):
@@ -354,15 +353,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     and a route that needs them answers 503 where this process reads none."""
     router = APIRouter()
 
-    @cache
-    def deps() -> CallDeps:
-        return runtime.connections or connection_deps.build(
-            sessions=runtime.sessionmaker,
-            client=agents_client(runtime),
-            fernet=runtime.fernet,
-            settings=runtime.settings,
-        )
-
+    deps = partial(call_deps, runtime)
     base = "/api/integrations/connections"
 
     asker, settle = partial(asker_of, runtime), partial(settled, runtime)
@@ -454,6 +445,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                 stop=found.can_stop,
                 outside=rules_over(actor, conn) and not conn.kept_to_spaces and not conn.withdrawn,
                 admin=found.can_set_tools,
+                remove=manage.remove_refusal(actor, conn) is None,
             ),
             note=found.note,
         )
@@ -549,7 +541,8 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             raise _refusal(ADMIN_ONLY)
         found = await calls.recent(
             runtime.sessionmaker,
-            tenant_id,
+            actor.person,
+            deps=runtime.call_deps,
             connection=conn,
             account_id=person,
             limit=_CALLS_SHOWN,
@@ -722,9 +715,15 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     ) -> Connection:
         """Levels by tool name, all or nothing."""
         actor = await asker(caller)
-        await settle(
-            actor, "tool", await manage.set_tools(deps().changes, actor, connection_id, body.levels)
+        async with runtime.sessionmaker() as db:
+            conn = await store.get_connection(
+                db, tenant_id=caller.person.tenant_id, connection_id=connection_id
+            )
+        listed = () if conn is None else await calls.own_listing(deps(), actor.person, conn)
+        changed = await manage.set_tools(
+            deps().changes, actor, connection_id, body.levels, listed=listed
         )
+        await settle(actor, "tool", changed)
         return await connection_doc(caller, actor, connection_id)
 
     @router.put(f"{base}/{{connection_id}}/outside")

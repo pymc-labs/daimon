@@ -59,6 +59,7 @@ from daimon.core.channel_directory import (
     load_channel_row,
 )
 from daimon.core.channel_rules import READERS_LABELS, WRITERS_LABELS, ChannelRuleRefused
+from daimon.core.connections.rule_names import rule_names
 from daimon.core.errors import DaimonError, StaleChannelValue
 from daimon.core.platform_names import ChannelStatus
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, PolicyBusyError
@@ -760,6 +761,7 @@ def channels_router(runtime: WebRuntime) -> APIRouter:
             tool_rules = await list_channel_rule_history(
                 db, tenant_id=tenant_id, channel_id=channel_id
             )
+            tools = await rule_names(db, tenant_id=tenant_id)
             names = await names_by_account(db, tenant_id)
 
         def actor(account_id: uuid.UUID | None) -> HistoryActorJson | None:
@@ -787,16 +789,17 @@ def channels_router(runtime: WebRuntime) -> APIRouter:
             HistoryEntryJson(
                 at=r.set_at.isoformat(),
                 setting="tool_rule",
-                before={"agent": r.agent_name, "tool": r.tool_key, "rule": r.before_rule}
+                before={"agent": r.agent_name, "tool": tool, "rule": r.before_rule}
                 if r.before_rule is not None
                 else None,
-                after={"agent": r.agent_name, "tool": r.tool_key, "rule": r.after_rule}
+                after={"agent": r.agent_name, "tool": tool, "rule": r.after_rule}
                 if r.after_rule is not None
                 else None,
                 actor=actor(account(r.set_by)),
                 surface=None,
             )
             for r in tool_rules
+            for tool in (tools.ruled(r.tool_key, r.server_url),)
         ]
         entries.sort(key=lambda e: e.at, reverse=True)
         keys = [k for e in entries for v in (e.before, e.after) for k in _history_keys(v)]

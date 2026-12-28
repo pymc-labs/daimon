@@ -17,6 +17,7 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_servers import server_url
 from daimon.core.authz import Action, Place, authorize
 from daimon.core.channel_settings import connection_urls, rule_counts
+from daimon.core.connections.rule_names import NoSuchRule, as_shown, key_of, rule_names
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.security_audit import record_authz_denial, record_policy_decision
 from daimon.core.stores import agent_tool_rules as store
@@ -72,6 +73,21 @@ async def _agent(runtime: McpRuntime, auth: AuthIdentity, name: str) -> BetaMana
     return agent
 
 
+async def _key(
+    session: AsyncSession,
+    auth: AuthIdentity,
+    agent: BetaManagedAgentsAgent,
+    shown: str,
+    channel_id: str | None,
+) -> str:
+    try:
+        return await key_of(
+            session, shown, tenant_id=auth.tenant_id, agent_id=agent.id, channel_id=channel_id
+        )
+    except NoSuchRule as exc:
+        raise ToolError(f"{exc} Nothing was changed.") from exc
+
+
 async def _server_url(
     session: AsyncSession, tenant_id: uuid.UUID, agent: BetaManagedAgentsAgent, tool_key: str
 ) -> str:
@@ -107,6 +123,8 @@ async def _list(
         rows = await store.list_rules(
             session, tenant_id=auth.tenant_id, agent_id=agent.id, channel_id=channel
         )
+        names = await rule_names(session, tenant_id=auth.tenant_id)
+        rows = [as_shown(row, names) for row in rows]
         urls = await connection_urls(session, tenant_id=auth.tenant_id)
         counting = [row.tool_key for row in rows if _counts(runtime, urls, row)]
     return {"rules": rows, "active": _switched_on(runtime), "counting": counting}
@@ -128,13 +146,14 @@ async def _set(
     agent = await _agent(runtime, auth, agent_name)
     try:
         async with runtime.session_factory.begin() as session:
-            url = await _server_url(session, auth.tenant_id, agent, tool_key)
+            key = await _key(session, auth, agent, tool_key, channel)
+            url = await _server_url(session, auth.tenant_id, agent, key)
             row = await store.set_rule(
                 session,
                 tenant_id=auth.tenant_id,
                 agent_id=agent.id,
                 agent_name=agent.name,
-                tool_key=tool_key,
+                tool_key=key,
                 channel_id=channel,
                 server_url=url,
                 rule=rule,
@@ -146,7 +165,7 @@ async def _set(
             active = _counts(runtime, urls, row)
     except PermissionError as exc:  # the store's own answer, e.g. a private channel
         raise ToolError(f"{exc} Nothing was changed. Do not retry.") from exc
-    return {"rule": row, "active": active}
+    return {"rule": row.model_copy(update={"tool_key": tool_key}), "active": active}
 
 
 async def _clear(
@@ -163,24 +182,25 @@ async def _clear(
     agent = await _agent(runtime, auth, agent_name)
     try:
         async with runtime.session_factory.begin() as session:
+            key = await _key(session, auth, agent, tool_key, channel)
             existing = await store.get_rule(
                 session,
                 tenant_id=auth.tenant_id,
                 agent_id=agent.id,
-                tool_key=tool_key,
+                tool_key=key,
                 channel_id=channel,
             )
             url = (
                 existing.server_url
                 if existing is not None
-                else await _server_url(session, auth.tenant_id, agent, tool_key)
+                else await _server_url(session, auth.tenant_id, agent, key)
             )
             row = await store.clear_rule(
                 session,
                 tenant_id=auth.tenant_id,
                 agent_id=agent.id,
                 agent_name=agent.name,
-                tool_key=tool_key,
+                tool_key=key,
                 channel_id=channel,
                 server_url=url,
                 set_by=str(auth.account_id),
@@ -190,7 +210,7 @@ async def _clear(
             active = _counts(runtime, urls, row)
     except PermissionError as exc:  # the store's own answer, e.g. a private channel
         raise ToolError(f"{exc} Nothing was changed. Do not retry.") from exc
-    return {"rule": row, "active": active}
+    return {"rule": row.model_copy(update={"tool_key": tool_key}), "active": active}
 
 
 def register_agent_tool_rule_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
