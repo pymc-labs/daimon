@@ -11,15 +11,17 @@ from typing import TYPE_CHECKING, Final, Literal, cast
 
 import httpx
 import structlog
-from daimon.core._models import GitHubPersonSwitch
 from daimon.core.features import staged
 from daimon.core.github_app_auth import build_app_jwt
-from daimon.core.github_person_epoch import lock_person_access_epoch, person_access_epoch
+from daimon.core.github_person_epoch import (
+    has_person_access_epoch,
+    lock_person_access_epoch,
+    person_access_epoch,
+)
 from daimon.core.github_rate_limit import is_rate_limit_response
 from daimon.core.stores import github_access, github_installation_budget, github_user_access
 from daimon.core.stores.github_person_identity import resolve
 from daimon.core.stores.github_user_access import DueAnswer, Level, Visibility
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
@@ -437,7 +439,7 @@ async def reach_for_request(
     evaluate: Literal["live", "on"] = "live",
     http: httpx.AsyncClient | None = None,
 ) -> github_access.RequestReach:
-    """Mark the real switch, ask GitHub, then read the access held for this request."""
+    """Ask GitHub, then read access and sync the switch mark in one transaction."""
     async with sessions.begin() as session:
         mode = await staged.github_person_mode(session, tenant_id, agent_id)
     await ensure(
@@ -455,13 +457,8 @@ async def reach_for_request(
         # Off with no mark is a read-only path. A newly On mode is checked again
         # under the lock before the mark is written.
         current_mode = await staged.github_person_mode(session, tenant_id, agent_id)
-        existing = await session.scalar(
-            select(GitHubPersonSwitch.agent_id).where(
-                GitHubPersonSwitch.tenant_id == tenant_id,
-                GitHubPersonSwitch.agent_id == agent_id,
-            )
-        )
-        locked = current_mode == "on" or existing is not None
+        existing = await has_person_access_epoch(session, tenant_id, agent_id)
+        locked = current_mode == "on" or existing
         if locked:
             await lock_person_access_epoch(session, tenant_id, agent_id)
         reach = await github_access.request_repositories(

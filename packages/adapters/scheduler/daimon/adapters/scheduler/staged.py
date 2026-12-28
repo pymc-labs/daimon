@@ -12,18 +12,12 @@ import httpx
 import structlog
 from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.core import github_person_answers
-from daimon.core._models import (
-    GitHubAccessRequest,
-    GitHubRouterSession,
-    ThreadSession,
-)
 from daimon.core.config import Settings
 from daimon.core.features.deployment import deployment_value
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.staged import StagedSwitch, github_person_mode, switch_on
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import github_access, staged_switches
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
@@ -49,46 +43,12 @@ async def keep_warm(
     http: httpx.AsyncClient | None = None,
 ) -> None:
     """Fill active people's answers; each HTTP response lands in its own transaction."""
-    since = datetime.now(UTC) - timedelta(hours=24)
+    now = datetime.now(UTC)
+    since = now - timedelta(hours=24)
     async with sessions.begin() as session:
         agent_ids, oldest = await github_access.warm_answer_candidates(session, tenant_id=tenant_id)
-        recent = list(
-            await session.execute(
-                select(
-                    ThreadSession.ma_agent_id,
-                    ThreadSession.account_id,
-                    ThreadSession.last_turn_at,
-                    ThreadSession.ma_session_id,
-                ).where(
-                    ThreadSession.tenant_id == tenant_id,
-                    ThreadSession.status == "live",
-                    ThreadSession.last_turn_at >= since,
-                    ThreadSession.ma_agent_id.is_not(None),
-                )
-            )
-        )
-        routers = list(
-            await session.execute(
-                select(
-                    GitHubRouterSession.agent_id,
-                    GitHubRouterSession.account_id,
-                    GitHubRouterSession.id,
-                ).where(
-                    GitHubRouterSession.tenant_id == tenant_id,
-                    GitHubRouterSession.closed_at.is_(None),
-                    GitHubRouterSession.expires_at > datetime.now(UTC),
-                )
-            )
-        )
-        requests = list(
-            await session.execute(
-                select(
-                    GitHubAccessRequest.agent_id, GitHubAccessRequest.requester_account_id
-                ).where(
-                    GitHubAccessRequest.tenant_id == tenant_id,
-                    GitHubAccessRequest.status.in_(("open", "waiting_github")),
-                )
-            )
+        recent, routers, requests = await github_access.warm_session_candidates(
+            session, tenant_id=tenant_id, since=since, now=now
         )
         modes = {
             agent_id: await github_person_mode(session, tenant_id, agent_id)
@@ -96,7 +56,7 @@ async def keep_warm(
         }
     people: dict[tuple[uuid.UUID, uuid.UUID | None], bool] = {}
     session_ids: dict[tuple[uuid.UUID, uuid.UUID | None], set[str]] = {}
-    for ma_agent_id, account_id, _, session_id in recent:
+    for ma_agent_id, account_id, session_id in recent:
         agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id)
         if agent_id in agent_ids:
             people[(agent_id, account_id)] = True

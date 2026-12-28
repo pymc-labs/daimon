@@ -1,7 +1,7 @@
 """Observed GitHub App responses for personal repository access tests.
 
 Permission shapes, weak ETags, listing fields and rate headers were observed in
-read-only calls. A 403 outside an installation and retry-after are documented.
+read-only calls, including a 403 outside an installation. Retry-after is documented.
 """
 
 from __future__ import annotations
