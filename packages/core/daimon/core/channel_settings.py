@@ -50,6 +50,7 @@ from daimon.core.channel_environments import (
 )
 from daimon.core.channel_skills import REFUSALS, add_skill_to_channel, may_set_channel_skills
 from daimon.core.config import Settings
+from daimon.core.connections.rule_names import NoSuchRule, key_of
 from daimon.core.errors import StaleChannelValue
 from daimon.core.models_catalog import catalog_model
 from daimon.core.permissions import channel_rule, with_channel_rule
@@ -326,6 +327,16 @@ async def set_tool_rule(
     if actor.subject.via_agent_key or not decision:
         raise refusal_for(decision)
     async with sessionmaker.begin() as session:
+        try:
+            tool_key = await key_of(
+                session,
+                tool_key,
+                tenant_id=actor.tenant_id,
+                agent_id=agent.id,
+                channel_id=channel_id,
+            )
+        except NoSuchRule as exc:
+            raise ChannelChangeRefused(str(exc), kind="not_found") from exc
         existing = await tool_rules.get_rule(
             session,
             tenant_id=actor.tenant_id,
@@ -398,12 +409,10 @@ def pin_target(value: str, offer: ModelOffer) -> ModelRef:
     try:
         model = catalog_model(value, offer=offer)
         agent_selection(model.provider, model.id)
-    except (AgentBackendRefused, AmbiguousModel) as exc:
-        line = (
-            refusal_card(exc)[0]
-            if isinstance(exc, AgentBackendRefused)
-            else "That name fits several models. Pick one from the list."
-        )
+    except AmbiguousModel as named:
+        raise ChannelChangeRefused(f"{named} Nothing was changed.", kind="invalid") from named
+    except AgentBackendRefused as exc:
+        line = refusal_card(exc)[0]
         raise ChannelChangeRefused(f"{line} Nothing was changed.", kind="invalid") from exc
     if model.provider == DEFAULT_BACKEND:
         raise ChannelChangeRefused(

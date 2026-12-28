@@ -4,7 +4,8 @@ each tool.
 A tool may do what an admin set for its name, else the default: full access for a read, ask first
 for a change. A new tool or a new wording asks nobody. The server's instructions (how to use its
 tools) are one more name in the listing, `INSTRUCTIONS`, which an admin can turn off. Pure, but
-for `note_listing`, which records what a server lists now. The tools of a server agents already
+for `note_listing`, which records what a server lists now, and of a server that lists tools per
+person (`lists_per_person`) only the levels somebody set. The tools of a server agents already
 had keep, once, what they could do (`connections.move`).
 """
 
@@ -17,7 +18,7 @@ from typing import Final
 
 from daimon.core.connections import moved
 from daimon.core.connections.decide import decide_call, decide_read
-from daimon.core.connections.model import Level, Offered, Reach, ToolKind
+from daimon.core.connections.model import Level, Offered, Reach, ToolKind, lists_per_person
 from daimon.core.stores import connection_moves as moves
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import (
@@ -121,16 +122,38 @@ def tool_notes(listed: Sequence[Listed]) -> list[ToolNote]:
     ]
 
 
+def kept_notes(conn: ConnectionRow, listed: Sequence[Listed]) -> list[ToolNote]:
+    """`tool_notes` of tools that get a level: for a server that lists tools per person
+    (`lists_per_person`) without their words, which are no one else's to read."""
+    notes = tool_notes(listed)
+    return [replace(note, snapshot={}) for note in notes] if lists_per_person(conn) else notes
+
+
 def level_of(row: ConnectionToolRow) -> Level:
     """What an admin set for the tool, else the default for what it does."""
     return row.level or ("full" if row.kind == "read" else "ask")
 
 
 def as_listed(
-    rows: Sequence[ConnectionToolRow], listed: Sequence[Listed]
+    conn: ConnectionRow, rows: Sequence[ConnectionToolRow], listed: Sequence[Listed]
 ) -> list[ConnectionToolRow]:
-    """The tools with the kind the server says they have in this listing, as it may answer another
-    person otherwise."""
+    """The connection's tools for the reader of this listing: the stored ones, with the kind the
+    server says they have here. Of a server that lists tools per person (`lists_per_person`),
+    only what is `listed`, as listed, and a stored row gives nothing but its level."""
+    if lists_per_person(conn):
+        levels: dict[str, Level | None] = {row.name: row.level for row in rows}
+        return [
+            ConnectionToolRow(
+                tenant_id=conn.tenant_id,
+                connection_id=conn.id,
+                name=note.name,
+                kind=note.kind,
+                level=levels.get(note.name),
+                snapshot=note.snapshot,
+                noted_at=conn.created_at,
+            )
+            for note in sorted(tool_notes(listed), key=lambda note: note.name)
+        ]
     kinds = {_name(tool): tool_kind(tool) for tool in listed}
     return [row.model_copy(update={"kind": kinds.get(row.name, row.kind)}) for row in rows]
 
@@ -228,6 +251,12 @@ async def _keep_as_found(
             continue
         level = "full" if name == INSTRUCTIONS else moved.level(rows, name, hints_of(tool))
         if level != "full" or now < until:
+            await store.note_tools(
+                session,
+                tenant_id=conn.tenant_id,
+                connection_id=conn.id,
+                listed=kept_notes(conn, [tool]),
+            )
             await store.set_level(
                 session,
                 tenant_id=conn.tenant_id,
@@ -244,10 +273,12 @@ async def note_listing(
     *,
     now: datetime | None = None,
 ) -> None:
-    """Record what the server lists now."""
-    await store.note_tools(
-        session, tenant_id=conn.tenant_id, connection_id=conn.id, listed=tool_notes(listed)
-    )
+    """Record what the server lists now. A listing for one person (`lists_per_person`) is not
+    kept."""
+    if not lists_per_person(conn):
+        await store.note_tools(
+            session, tenant_id=conn.tenant_id, connection_id=conn.id, listed=tool_notes(listed)
+        )
     if conn.approve_until is not None:
         await _keep_as_found(session, conn, listed, now or datetime.now(UTC))
 
@@ -261,6 +292,7 @@ __all__ = [
     "Listed",
     "as_listed",
     "instructions",
+    "kept_notes",
     "level_of",
     "note_listing",
     "offered",

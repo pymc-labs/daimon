@@ -265,7 +265,9 @@ async def _catalog_model(
     offer = await service.model_offer(auth.tenant_id) if service.enabled else None
     try:
         return catalog_model(value, offer=offer)
-    except (channel_backend.AgentBackendRefused, AmbiguousModel) as exc:
+    except AmbiguousModel as exc:
+        raise ToolError(f"{exc} Nothing was changed.") from exc
+    except channel_backend.AgentBackendRefused as exc:
         offered = ", ".join((*THREAD_MODEL_CHOICES, "default"))
         raise ToolError(
             f"{said.strip() or 'That'} isn't a model this conversation can use. "

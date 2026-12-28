@@ -58,3 +58,41 @@ async def test_the_worker_uses_the_key_chat_turns_use(environ: dict[str, str], r
         with pytest.raises(NotStarted) as raised:
             await runner.worker.run(order)
         assert not raised.value.later, "an admin has to set the key first"
+
+
+@pytest.mark.parametrize(
+    "reviews", [GithubReviewsSettings(), GithubReviewsSettings(owners=("acme",))]
+)
+async def test_removed_review_setup_still_builds_recovery(reviews: GithubReviewsSettings) -> None:
+    settings = Settings(
+        database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
+        anthropic=AnthropicSettings(api_key=SecretStr("unused")),
+        github_app=GithubAppSettings(app_id="1", private_key=SecretStr("pem")),
+        github_reviews=reviews,
+    )
+    async with httpx.AsyncClient() as http:
+        assert build_runner(async_sessionmaker[AsyncSession](), settings, http, {}) is not None
+
+
+async def test_off_reviews_defer_gemini_setup_until_recovery() -> None:
+    settings = Settings(
+        database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
+        anthropic=AnthropicSettings(api_key=SecretStr("unused")),
+        github_app=GithubAppSettings(app_id="1", private_key=SecretStr("pem")),
+        github_reviews=GithubReviewsSettings(),
+    )
+    async with httpx.AsyncClient() as http:
+        runner = build_runner(
+            async_sessionmaker[AsyncSession](), settings, http, {"DAIMON_CHANNEL_GEMINI_KEY": "k"}
+        )
+    assert runner is not None and isinstance(runner.worker, NeonWorker)
+    assert runner.worker.transport is None and runner.worker.completions is None
+
+
+def test_review_owner_and_exclusion_lists_are_normalized() -> None:
+    reviews = GithubReviewsSettings.model_validate(
+        {"workspace_id": uuid.uuid4(), "owners": (" Acme ",), "excluded_repos": ["Acme/Secret"]}
+    )
+    assert reviews.owners == ("acme",)
+    assert reviews.excluded_repos == ("acme/secret",)
+    assert reviews.takes("ACME/model") and not reviews.takes("acme/secret")

@@ -1,0 +1,1 @@
+- **Self-hosted models work by name in chat.** Asking Daimon to create, change, copy or switch an agent finds a self-hosted model by its name or id, as it does for Claude, OpenAI and Gemini. A name that several models share asks which one, and the model list can be searched. An install without a Claude key creates the agent on the model you asked for, not on its default.

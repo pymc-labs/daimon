@@ -125,9 +125,11 @@ async def recorded(
 async def _record(session: AsyncSession, g: Grant, now: datetime, **data: JsonValue) -> None:
     if await recorded(session, run_id=g.run.id, key=g.key, attempt_id=g.attempt.id):
         raise StepRefused("This step already has a result. Stop here.")
-    if data["result"] != "fail" and isinstance(g.node.writes, dict):
+    if data["result"] != "fail":
+        # A write the step only proposes (`writes: propose`) is sent after it, so it may finish.
+        all_wait = isinstance(g.node.writes, dict)
         proposals = await workflow_proposals.proposals_of(session, g.step.id)
-        if any(p.status == "proposed" for p in proposals):
+        if any(p.status == "proposed" and (all_wait or p.by_agent) for p in proposals):
             raise StepRefused("Your asks are still open. End your turn and wait for the answer.")
     await append_events(
         session,

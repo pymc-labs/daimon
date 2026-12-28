@@ -17,6 +17,32 @@ StagedSwitch = Literal["spaces", "github_user_access"]
 STAGED_SWITCHES: Final[tuple[StagedSwitch, ...]] = get_args(StagedSwitch)
 
 
+async def github_person_mode(
+    session: AsyncSession, tenant_id: uuid.UUID, agent_id: uuid.UUID
+) -> Literal["off", "shadow", "on"]:
+    """Resolve the GitHub request switch at its deployment, workspace and agent tiers."""
+    from daimon.core.features.deployment import deployment_value
+    from daimon.core.features.registry import FEATURES
+    from daimon.core.features.resolver import TierValue, resolve_feature
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.stores.feature_values import list_feature_values
+
+    spec = FEATURES["github_user_access"]
+    values: list[TierValue] = []
+    deployment = deployment_value(None, spec)
+    if deployment is not None:
+        values.append(deployment)
+    for row in await list_feature_values(session, tenant_id=tenant_id, keys=[spec.key]):
+        if row.tier == "workspace":
+            values.append(TierValue("workspace", row.value, row.locked))
+        elif (
+            row.tier == "agent"
+            and derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=row.agent_id) == agent_id
+        ):
+            values.append(TierValue("agent", row.value, row.locked))
+    return resolve_feature(spec, values).value  # type: ignore[return-value]
+
+
 async def switch_on(session: AsyncSession, tenant_id: uuid.UUID, key: StagedSwitch) -> bool:
     """Whether `key` is On for the workspace, read at its own platform in the caller's
     session. A workspace that is gone is Off. Imported here, not at the top: the feature

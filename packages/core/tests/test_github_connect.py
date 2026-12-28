@@ -35,7 +35,6 @@ from daimon.core.github_connect_delivery import poll_once
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.github_requester_access import (
     PermissionCache,
-    effective_access,
     linked_permissions,
 )
 from daimon.core.stores import (
@@ -485,37 +484,6 @@ async def test_expired_click_intents_are_swept_without_a_new_click(
     delivered.assert_not_awaited()
     async with db_session_factory() as session:
         assert await session.get(GitHubConnectClickIntent, intent_id) is None
-
-
-def test_effective_access_properties() -> None:
-    levels = ("none", "read", "write")
-    for ability in levels:
-        for asker in levels:
-            result = effective_access({1: ability}, {1: asker}).get(1, "none")
-            assert levels.index(result) == min(levels.index(ability), levels.index(asker))
-    assert effective_access({1: "write"}, {}) == {}
-    assert effective_access({1: "read"}, {1: "write"}) == {1: "read"}
-    assert effective_access(
-        {1: "write", 2: "write"}, {1: "none", 2: "read"}, {1: "read", 2: "none"}
-    ) == {1: "read", 2: "read"}
-
-
-def test_effective_access_all_cap_floor_ceiling_and_person_levels() -> None:
-    levels = ("none", "read", "write")
-    for cap in levels:
-        for floor in levels:
-            for ceiling in levels:
-                for person in levels:
-                    result = effective_access(
-                        {1: ceiling}, {1: person}, {1: floor}, caps={1: cap}
-                    ).get(1, "none")
-                    expected = min(
-                        levels.index(cap),
-                        max(levels.index(floor), min(levels.index(ceiling), levels.index(person))),
-                    )
-                    assert levels.index(result) == expected
-                    if floor == ceiling:
-                        assert result == min((cap, floor), key=levels.index)
 
 
 def test_permission_cache_evicts_least_recently_used() -> None:

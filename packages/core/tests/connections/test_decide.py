@@ -170,7 +170,7 @@ def test_a_tool_has_the_level_of_its_name_else_the_default_for_what_it_does() ->
     ]
     levels = {"get_off": "none", "put_full": "full", "get_strict": "ask"}
     rows = [_row(_tool(str(t["name"])), levels.get(str(t["name"]))) for t in listed]  # type: ignore[arg-type]
-    rows = as_listed(rows, listed)
+    rows = as_listed(reach().connection, rows, listed)
 
     for app in (True, False):
         found = {t.name: (t.kind, t.level) for t in offered(reach(), listed, rows, app=app)}

@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from functools import partial
-from typing import Annotated, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, cast
 
 import httpx
 import structlog
@@ -71,7 +71,6 @@ from daimon.core.agent_ownership import (
     lock_member_copies,
 )
 from daimon.core.agent_servers import definition_servers
-from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.authz import Surface
 from daimon.core.backend_refusals import refusal_card
 from daimon.core.confirmation import agent_loss_word
@@ -92,7 +91,11 @@ from daimon.core.mcp_connection_names import (
     server_pairs,
 )
 from daimon.core.model_presets import ModelSelection, model_choice_id
-from daimon.core.models_catalog import is_priced_claude_model
+from daimon.core.models_catalog import (
+    catalog_model,
+    is_priced_claude_model,
+    named_selfhosted_model,
+)
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.permissions import SEALED_REFUSAL
@@ -110,6 +113,9 @@ from mux.contracts.profile import Capability, Effort
 from mux.profiles import offered_models, open_models
 from mux.profiles.gemini import RETIRED_MODELS
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter, ValidationError
+
+if TYPE_CHECKING:
+    from daimon.core.selfhosted_models import ModelOffer
 
 log = structlog.get_logger()
 
@@ -630,7 +636,7 @@ def _reject_unknown_model(model: ModelSelection) -> None:
     """Raise unless ``model`` is one this deployment meters and allows."""
     refusal = agent_editing.unknown_model_refusal(model)
     if refusal is not None:
-        raise ToolError(refusal)
+        raise ToolError(f"{refusal} Other providers' models are in list_models.")
 
 
 async def _move_this_thread(
@@ -664,8 +670,7 @@ def _resolve_native_agent_model(model: ModelSelection) -> ModelSelection:
     choice = model_choice_id(model)
     if is_priced_claude_model(choice):
         return model
-    from daimon.core.agent_model_names import agent_catalog, model_name, resolve_model
-    from daimon.core.turn.notices import provider_name
+    from daimon.core.agent_model_names import agent_catalog, resolve_model
     from mux.profiles import MANAGED_AGENTS
 
     choices = tuple(
@@ -678,12 +683,7 @@ def _resolve_native_agent_model(model: ModelSelection) -> ModelSelection:
         with contextlib.suppress(ValueError):
             other = resolve_model(choice)
             if other.provider != MANAGED_AGENTS.provider:
-                raise ToolError(
-                    f"{model_name(other)} is a {provider_name(other.provider)} model. Move "
-                    f"an existing agent to it with request_agent_backend_switch "
-                    f"(target_backend={other.provider}, model={other.id}); create_agent "
-                    "makes a new agent on it directly. Nothing was changed."
-                ) from exc
+                raise _moves_by_switch(other) from exc
         if "could mean" not in str(exc):
             # Unknown (not ambiguous): the refusal lists what this deployment offers.
             _reject_unknown_model(model)
@@ -691,7 +691,64 @@ def _resolve_native_agent_model(model: ModelSelection) -> ModelSelection:
     return resolved if isinstance(model, str) else {**model, "id": resolved}
 
 
-def _create_model(model: ModelSelection) -> tuple[ModelSelection, tuple[Provider, str] | None]:
+def _moves_by_switch(model: ModelRef) -> ToolError:
+    """How an agent gets another provider's `model` when this tool can't give it."""
+    from daimon.core.agent_model_names import model_name
+    from daimon.core.turn.notices import provider_name
+
+    return ToolError(
+        f"{model_name(model)} is a {provider_name(model.provider)} model. Move an existing "
+        f"agent to it with request_agent_backend_switch (target_backend={model.provider}, "
+        f"model={model.id}); create_agent makes a new agent on it directly. "
+        "Nothing was changed."
+    )
+
+
+async def _model_offer(runtime: McpRuntime, auth: AuthIdentity) -> ModelOffer:
+    """What this team may pick now."""
+    from daimon.core.selfhosted_models import load_model_offer
+
+    async with runtime.session_factory() as session:
+        return await load_model_offer(
+            session,
+            auth.tenant_id,
+            settings=runtime.settings,
+            now=datetime.datetime.now(datetime.UTC),
+        )
+
+
+async def _named_model(runtime: McpRuntime, auth: AuthIdentity, value: str) -> ModelRef:
+    """The model `value` names, by the rule every surface shares (`catalog_model`), or a
+    model whose provider is off here, which that provider's own check then refuses.
+
+    Raises `ValueError` with words for the person."""
+    from daimon.core.agent_model_names import resolve_model
+
+    try:
+        return catalog_model(value, offer=await _model_offer(runtime, auth))
+    except channel_backend.AgentBackendRefused:
+        return resolve_model(value)
+
+
+async def _other_provider_model(
+    runtime: McpRuntime, auth: AuthIdentity, value: str
+) -> ModelRef | None:
+    """The model `value` names on a provider other than Claude's. None for a Claude model or
+    an unknown one: the Claude path names the choices."""
+    from daimon.core.agent_model_names import AmbiguousModel
+
+    try:
+        named = await _named_model(runtime, auth, value)
+    except AmbiguousModel as exc:
+        raise ToolError(f"{exc} Nothing was changed.") from exc
+    except ValueError:
+        return None
+    return None if named.provider == DEFAULT_BACKEND else named
+
+
+async def _create_model(
+    runtime: McpRuntime, auth: AuthIdentity, model: ModelSelection
+) -> tuple[ModelSelection, tuple[Provider, str] | None]:
     """create_agent's model: a Claude model as it is, or another provider's model by its
     name or id ("flash", "luna", "gemini-4-carbon"), returned as the backend to start on.
 
@@ -699,18 +756,13 @@ def _create_model(model: ModelSelection) -> tuple[ModelSelection, tuple[Provider
     on another provider is saved on the default Claude model as its source only; its
     backend revision is what every turn runs on.
     """
-    from daimon.core.agent_model_names import resolve_model
     from daimon.core.constants import DEFAULT_AGENT_MODEL
-    from mux.profiles import MANAGED_AGENTS
 
     choice = model_choice_id(model)
     if is_priced_claude_model(choice):
         return model, None
-    try:
-        other = resolve_model(choice)
-    except ValueError:
-        return model, None  # the Claude path names the choices
-    if other.provider == MANAGED_AGENTS.provider:
+    other = await _other_provider_model(runtime, auth, choice)
+    if other is None:
         return model, None
     if not isinstance(model, str):
         raise ToolError(
@@ -878,10 +930,7 @@ async def _create_agent_impl(
     owner = may_own(auth)
 
     start: Callable[[str], Awaitable[None]] | None = None
-    if backend is not None and not anthropic_configured(runtime.client):
-        # No Anthropic key: the agent is born a Daimon record on that model.
-        spec = spec.model_copy(update={"model": backend[1]})
-    elif backend is not None:
+    if backend is not None:
         target, target_model = backend
 
         async def start_there(ma_agent_id: str) -> None:
@@ -1021,7 +1070,9 @@ def _reject_reserved_servers(
         raise ToolError(f"update_agent: {rejection} Nothing was saved.")
 
 
-def _move_to_other_provider(auth: AuthIdentity, model: ModelSelection | None) -> ModelRef | None:
+async def _move_to_other_provider(
+    runtime: McpRuntime, auth: AuthIdentity, model: ModelSelection | None
+) -> ModelRef | None:
     """The other provider's model `model` names, when update_agent may move there itself.
 
     Outside a chat turn the move is `change_model`'s; inside one it is
@@ -1029,18 +1080,13 @@ def _move_to_other_provider(auth: AuthIdentity, model: ModelSelection | None) ->
     """
     if not isinstance(model, str) or is_priced_claude_model(model):
         return None
-    from daimon.core.agent_model_names import resolve_model
-
-    try:
-        other = resolve_model(model)
-    except ValueError:
-        return None  # the Claude path names the choices
-    if other.provider == DEFAULT_BACKEND:
+    other = await _other_provider_model(runtime, auth, model)
+    if other is None:
         return None
     try:
         require_outside_chat_turn(auth)
-    except ToolError:
-        return None  # the Claude path points at request_agent_backend_switch
+    except ToolError as exc:
+        raise _moves_by_switch(other) from exc
     return other
 
 
@@ -1093,7 +1139,7 @@ async def _update_agent_impl(
     expected_ma_agent_id: str | None = None,
     origin_context_id: str | None = None,
 ) -> AgentInfo:
-    other = _move_to_other_provider(auth, model)
+    other = await _move_to_other_provider(runtime, auth, model)
     if other is not None:
         model = None
     elif model is not None:
@@ -1311,10 +1357,8 @@ async def _fork_agent_impl(
     # model must read as unavailable, never as "an admin has to do this" (J7).
     requested: ModelRef | None = None
     if model is not None:
-        from daimon.core.agent_model_names import resolve_model
-
         try:
-            requested = resolve_model(model)
+            requested = await _named_model(runtime, auth, model)
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
         # A saved copy keeps its source's model. The source is
@@ -1713,16 +1757,31 @@ async def _offered_models(
     """The models an agent here may pick on `backend`: an open backend's are the offer."""
     if not open_models(backend):
         return offered_models(backend)
-    from daimon.core.selfhosted_models import load_model_offer, pickable_models
+    from daimon.core.selfhosted_models import pickable_models
 
-    async with runtime.session_factory() as session:
-        offer = await load_model_offer(
-            session,
-            auth.tenant_id,
-            settings=runtime.settings,
-            now=datetime.datetime.now(datetime.UTC),
-        )
-    return pickable_models(offer, backend)
+    return pickable_models(await _model_offer(runtime, auth), backend)
+
+
+async def _switch_model(
+    runtime: McpRuntime, auth: AuthIdentity, backend: Provider | None, model: str | None
+) -> str | None:
+    """A switch's model as said to its id on `backend`; None means the default.
+
+    Refused in the person's words when `backend` doesn't offer it."""
+    model = _resolve_agent_model(backend, model)
+    if model is not None and backend is not None and open_models(backend):
+        try:
+            named = named_selfhosted_model(model, offer=await _model_offer(runtime, auth))
+        except ValueError as exc:
+            raise ToolError(f"{exc} Nothing changed.") from exc
+        if named is None:
+            raise ToolError(
+                f"{model} isn't one of the self-hosted models here. Find one with list_models. "
+                "Nothing changed."
+            )
+        return named.id
+    await _require_selectable_model(runtime, auth, backend, model)
+    return model
 
 
 async def _require_selectable_model(
@@ -1807,8 +1866,7 @@ async def _set_agent_backend_impl(
     preview_only: bool = False,
     model: str | None = None,
 ) -> dict[str, JsonValue]:
-    model = _resolve_agent_model(backend, model)
-    await _require_selectable_model(runtime, auth, backend, model)
+    model = await _switch_model(runtime, auth, backend, model)
     if auth.agent_id is not None:
         raise ToolError("An agent key cannot change the model provider.")
     try:
@@ -1964,8 +2022,7 @@ async def _request_agent_backend_switch_impl(
     information.
     """
     del unsaved_work, handoff_summary
-    model = _resolve_agent_model(target_backend, model)
-    await _require_selectable_model(runtime, auth, target_backend, model)
+    model = await _switch_model(runtime, auth, target_backend, model)
     if auth.agent_id is not None or auth.platform_user_id is None:
         raise ToolError("Request this change from your active chat conversation.")
     origin = await get_chat_origin(runtime, auth, origin_context_id)
@@ -2298,10 +2355,10 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         times Sonnet. Only pass an older id (``claude-sonnet-5``, ``claude-opus-5``,
         …) when the user names that version themselves.
         Any other provider's model works the same way, by name: ``"flash"``,
-        ``"carbon"``, ``"luna"``, ``"astra"`` (or its id). The agent is created on that
-        provider directly: never create it on Claude first, and nothing else is needed
-        afterwards. The result's ``applies`` says where it runs and what it won't have
-        there: post it.
+        ``"carbon"``, ``"luna"``, ``"astra"`` (or its id), and a self-hosted one by its
+        ``list_models`` name. The agent is created on that provider directly: never
+        create it on Claude first, and nothing else is needed afterwards. The result's
+        ``applies`` says where it runs and what it won't have there: post it.
         Optional: ``description``, ``system`` (the system prompt), ``tools``,
         ``mcp_servers``, and ``skill_repos`` — GitHub repos to sync skills from,
         e.g. ``[{"url": "https://github.com/owner/repo", "branch": "main"}]``.
@@ -2313,7 +2370,8 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         post it verbatim. Always pass this turn's ``origin_context_id``: a chat turn
         without it is refused while a channel in the workspace is confidential, and with
         """
-        source_model, backend = _create_model(model)
+        auth = await _auth(ctx)
+        source_model, backend = await _create_model(runtime, auth, model)
         spec = _build_create_spec(
             name=name,
             model=source_model,
@@ -2323,7 +2381,6 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             mcp_servers=mcp_servers,
             skill_repos=skill_repos,
         )
-        auth = await _auth(ctx)
         info = await _create_agent_impl(runtime, auth, spec, origin_context_id, backend=backend)
         return await _with_web_url(runtime, auth, info)
 
@@ -2516,10 +2573,10 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         ) -> AgentBackendSwitchInfo:
             """Change an agent's model to another provider's.
 
-            Use when an admin or the agent's owner asks to switch it to Anthropic, OpenAI
-            or Gemini. It stays the same agent on a new model: say "Researcher now uses
-            Gemini 4 Carbon", never a version, copy or variant. A member can make a copy
-            they own with fork_agent and switch that copy.
+            Use when an admin or the agent's owner asks to switch it to Anthropic, OpenAI,
+            Gemini or a self-hosted model. It stays the same agent on a new model: say
+            "Researcher now uses Gemini 4 Carbon", never a version, copy or variant. A member
+            can make a copy they own with fork_agent and switch that copy.
             If the named model isn't available, say that with the allowed list.
             A person may name a model naturally: "switch Researcher to carbon" or
             "switch Researcher to luna". For an Anthropic model change such as

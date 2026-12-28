@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
-from daimon.adapters.web.agent_access import Editor, Viewer, actor_of, change_deps, edit_refusal
+from daimon.adapters.web.agent_access import (
+    Editor,
+    Viewer,
+    actor_of,
+    call_deps,
+    change_deps,
+    edit_refusal,
+)
 from daimon.adapters.web.agent_audit import recorded
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import agent_tool_rule_admin
 from daimon.core.agent_editing import AgentEditError
 from daimon.core.agent_tool_rule_admin import AgentRule, RuleChoice
+from daimon.core.audit_trail import RULE_CHANGED
 from daimon.core.channel_settings import connection_urls
 from daimon.core.stores.agent_tool_rules import Rule, Scope
 from fastapi import APIRouter
@@ -47,13 +55,14 @@ def agent_tool_rules_router(runtime: WebRuntime) -> APIRouter:
                 actor=actor_of(caller),
                 ma_agent_id=agent_id,
                 enabled=switched_on(),
+                calls=call_deps(runtime),
             )
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
         async with runtime.sessionmaker() as session:
             urls = await connection_urls(session, tenant_id=caller.person.tenant_id)
         choices = await agent_tool_rule_admin.connection_choices(
-            change_deps(runtime).edit, actor=actor_of(caller)
+            change_deps(runtime).edit, actor=actor_of(caller), calls=call_deps(runtime)
         )
         return RulesDoc(
             active=switched_on(), connection_urls=sorted(urls), choices=choices, rules=rows
@@ -71,7 +80,7 @@ def agent_tool_rules_router(runtime: WebRuntime) -> APIRouter:
                 scope=body.scope,
                 expected_revision=body.expected_revision,
                 enabled=switched_on(),
-                audited=recorded(runtime, caller, "Changed tool rule", body.tool),
+                audited=recorded(runtime, caller, RULE_CHANGED, body.tool),
             )
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
