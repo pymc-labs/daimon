@@ -69,6 +69,13 @@ def _ci() -> dict[str, Any]:
         ("scripts/check_notebook_host_image.py", "notebook-host"),
         ("scripts/nightly_probes.py", "repo"),
         ("scripts/ci/clock_ahead.py", "repo"),
+        ("scripts/dockerfile_lines.py", "repo"),
+        ("Dockerfile", "all"),
+        ("apps/compute-session/Dockerfile", "compute-session"),
+        ("apps/eval-sandbox/Dockerfile", "eval-sandbox"),
+        ("apps/harness/Dockerfile", "harness"),
+        ("apps/notebook-host/Dockerfile", "notebook-host"),
+        ("apps/report-host/Dockerfile", "report-host"),
         ("apps/harness/tests/test_repository_git.py", "harness-clock-contract"),
         ("packages/core/tests/artifacts/test_azurite.py", "core"),
         ("tests/conftest.py", "tests"),
@@ -112,6 +119,42 @@ def test_shared_host_lock_check_routes_both_image_builds() -> None:
     assert "docker-build" in jobs
     deploy = plan.plan_deploy(["scripts/check_report_host_lock.py"])
     assert deploy["notebook_image"] == deploy["report_image"] == "true"
+
+
+def test_each_dockerfile_change_runs_the_image_source_contract() -> None:
+    listed = subprocess.run(
+        ["git", "-C", str(_ROOT), "ls-files", "-co", "--exclude-standard"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    dockerfiles = {
+        path for path in listed if (_ROOT / path).is_file() and plan.is_dockerfile_name(path)
+    }
+    assert dockerfiles and "Dockerfile" in dockerfiles
+    for path in sorted(dockerfiles):
+        suites, _ = _tests([path])
+        assert "core" in suites, path
+        sibling = (
+            "pyproject.toml"
+            if path == "Dockerfile"
+            else str(Path(path).with_name("pyproject.toml"))
+        )
+        assert plan.plan_deploy([path]) == plan.plan_deploy([sibling]), path
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "apps/harness/Dockerfile.dev",
+        "apps/harness/dockerfile",
+        "apps/harness/dockerfile.dev",
+        "web/Dockerfile",
+    ],
+)
+def test_new_dockerfile_names_run_the_image_source_contract(path: str) -> None:
+    suites, _ = _tests([path])
+    assert "core" in suites
 
 
 def _tests(paths: list[str] | None) -> tuple[set[str], set[str]]:

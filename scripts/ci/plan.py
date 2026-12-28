@@ -51,6 +51,7 @@ FILES: dict[str, str] = {
     "scripts/check_probe_line.py": "repo",
     "scripts/ci/rules_check.py": "repo",
     "scripts/ci/clock_ahead.py": "repo",
+    "scripts/dockerfile_lines.py": "repo",
     # The core contract reads both mixed-clock test IDs from their real JUnit reports.
     "apps/harness/tests/test_repository_git.py": "harness-clock-contract",
     "packages/core/tests/artifacts/test_azurite.py": "core",
@@ -347,6 +348,11 @@ COMPONENTS: dict[str, tuple[str, ...]] = {
 _JOURNEY = re.compile(r"(^|/)test_j[0-9]+_[^/]*\.py$")
 
 
+def is_dockerfile_name(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1].lower()
+    return name == "dockerfile" or name.startswith("dockerfile.") or name.endswith(".dockerfile")
+
+
 def area(path: str) -> str:
     if path in FILES:
         return FILES[path]
@@ -380,6 +386,8 @@ def plan_tests(paths: Iterable[str] | None) -> dict[str, str]:
         suites.update(ALL_SUITES if name == "all" else SUITES[name])
         if _JOURNEY.search(path):
             suites.add("journeys")
+        if is_dockerfile_name(path):
+            suites.add("core")
     if paths is None:
         suites.update(ALL_SUITES)
     suites.update(ALWAYS)
