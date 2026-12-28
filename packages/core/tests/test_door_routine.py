@@ -50,6 +50,7 @@ from daimon.testing.shared_helpers import settings as core_settings
 from daimon_door import (
     History,
     LiveCaller,
+    OwnerRead,
     Person,
     Placed,
     Read,
@@ -679,7 +680,10 @@ def _with_own_google(settings):
     from .test_door_decision import changed_declaration
 
     kinds = dict.fromkeys(PERSONAL_GOOGLE_TOOLS, "write")
-    kinds |= dict.fromkeys((*PERSONAL_GOOGLE_READS, "google_file_facts", "new_file_read"), "read")
+    kinds |= dict.fromkeys(
+        (*PERSONAL_GOOGLE_READS, "google_file_facts", "new_file_read", "google_workspace_read"),
+        "read",
+    )
     kinds |= dict.fromkeys((n for n in kinds if n.endswith("_edit")), "file_edit")
     files = {"google_doc_outline", "google_sheet_read", "google_slides_outline", "new_file_read"}
     files |= {name for name, kind in kinds.items() if kind == "file_edit"}
@@ -706,23 +710,55 @@ async def _ask(setup, monkeypatch, tool, credential):
     )  # fmt: skip
 
 
-@pytest.mark.parametrize("tool", sorted(PERSONAL_GOOGLE_READS))
+@pytest.mark.parametrize(
+    ("tool", "case", "expected"),
+    [(tool, "proven", Read) for tool in sorted(PERSONAL_GOOGLE_READS)]
+    + [
+        ("google_workspace_read", "proven", OwnerRead),
+        ("google_workspace_read", "shared", Read),
+        ("google_workspace_read", "missing proof", Read),
+        ("google_workspace_read", "stale proof", Read),
+        ("google_workspace_read", "watch", None),
+        ("google_workspace_read", "other person", None),
+        ("google_workspace_read", "live", Read),
+    ],
+)
 @pytest.mark.parametrize("read_setup", ["private"], indirect=True)
-async def test_a_proven_private_run_is_signed_for_each_personal_read(read_setup, monkeypatch, tool):
+async def test_private_run_read_signing(read_setup, monkeypatch, tool, case, expected):
     from daimon.core.door_decision import ReadRefused
 
     setup = read_setup
     await _tie_address(setup.room)
     digest = tools_digest(_with_own_google(setup.request["settings"]))
-    _, credential = await start_fire(setup, digest=digest)
+    credential = replace(setup.issued.credential, connection=True)
+    if case != "live":
+        _, credential = await start_fire(
+            setup,
+            digest="stale"
+            if case == "stale proof"
+            else None
+            if case == "missing proof"
+            else digest,
+            private=case != "shared",
+        )
+    if case == "watch":
+        credential = replace(credential, routine_execution=None)
+    elif case == "other person":
+        credential = replace(credential, account_id=uuid4())
+    if expected is None:
+        with pytest.raises(ReadRefused):
+            await _ask(setup, monkeypatch, tool, credential)
+        return
     setup.queue()
     decision = await _ask(setup, monkeypatch, tool, credential)
+    assert isinstance(decision.document.operation, expected)
+    if case != "proven":
+        return
     account = str(credential.account_id)
     document = decision.document
     assert document.caller == UnattendedCaller(
         "routine", Person(account, "reader@example.test", "imported")
     )
-    assert document.operation == Read()
     assert (document.place.kind, document.place.room, document.place.thread) == (
         "private",
         None,
@@ -737,7 +773,11 @@ async def test_a_proven_private_run_is_signed_for_each_personal_read(read_setup,
         await unlink(db, account_id=credential.account_id, kind="email")
     with pytest.raises(ReadRefused) as refused:
         await decision.confirm_release(by)
-    assert refused.value.message == REFUSE_UNVERIFIED_COMPANY_EMAIL
+    assert refused.value.message == (
+        REFUSE_UNVERIFIED_ROUTINE_DESTINATION
+        if tool == "google_workspace_read"
+        else REFUSE_UNVERIFIED_COMPANY_EMAIL
+    )
 
 
 @pytest.mark.parametrize(
