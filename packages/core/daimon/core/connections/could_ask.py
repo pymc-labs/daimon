@@ -314,7 +314,7 @@ async def _still_answering(
     workspace, channels = await list_propagations_for_tenant(session, tenant_id=tenant.id)
     rows = {row.channel_id: row for row in channels}
     from daimon.core.stores.answering import answering
-    from daimon.core.who_answers import Answers, Place, Setup
+    from daimon.core.who_answers import Answers, Place
 
     wanted = {name for name in names if name}
     found: list[_Room] = []
@@ -325,15 +325,9 @@ async def _still_answering(
             tenant_id=tenant.id,
             place=Place("room", tenant.platform, room.channel),
             person=None,
-            setup=Setup(
-                room_agent=channel.agent_name
-                if channel is not None and channel.mode == "agent"
-                else None,
-                workspace_agent=workspace.agent_name
-                if workspace is not None and workspace.mode == "agent"
-                else None,
-                deployment_agent=default.agent_name,
-            ),
+            channel=channel,
+            workspace=workspace,
+            deployment_agent=default.agent_name,
         )
         if isinstance(answer, Answers) and answer.agent_name in wanted:
             found.append(room)

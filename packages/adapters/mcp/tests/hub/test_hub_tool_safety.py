@@ -30,11 +30,19 @@ from daimon.core.defaults.loader import DeploymentDefault
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
 from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.stores import session_settle_state
+from daimon.core.stores.accounts import set_role
+from daimon.core.stores.domain import Role
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing import AGENT_ID, build_turn_router, ma_agent
 from daimon.testing.asgi import call_mcp_tool
-from daimon.testing.factories import make_ledger_entry, make_platform_principal, make_tenant
+from daimon.testing.factories import (
+    make_ledger_entry,
+    make_platform_principal,
+    make_tenant,
+    make_tenant_config,
+)
 from daimon.testing.ma import MARouter
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import (
@@ -164,6 +172,10 @@ class _Paused:
         return send_events_response(data=echoed)
 
 
+async def _admin_membership() -> Membership:
+    return Membership(is_member=True, is_admin=True)
+
+
 async def _hub(
     db_session: AsyncSession,
     engine: AsyncEngine,
@@ -171,12 +183,16 @@ async def _hub(
     owner_is_caller: bool,
     recorded: bool,
     fresh: bool = False,
+    different_workspace_default: bool = False,
 ) -> tuple[Any, str, _Paused, async_sessionmaker[AsyncSession]]:
     tenant = await make_tenant(db_session, platform="discord", workspace_id="g1")
     principal = await make_platform_principal(
         db_session, platform="discord", external_id="u1", tenant=tenant
     )
     await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
+    if different_workspace_default:
+        await make_tenant_config(db_session, tenant=tenant, agent_name="another-agent")
+        await set_role(db_session, principal.account_id, Role.ADMIN)
     await db_session.commit()
     factory = async_sessionmaker(engine, expire_on_commit=False)
     if recorded:
@@ -205,6 +221,11 @@ async def _hub(
             tool_safety=ToolSafetyPolicy(enabled=True),
         ),
         deployment_default=DeploymentDefault(agent_name="test-agent", environment_name="test-env"),
+        membership_resolver=(
+            CachedMembershipResolver(lambda _tenant_id, _guild_id, _user_id: _admin_membership())
+            if different_workspace_default
+            else None
+        ),
     )
     hub_tenant = HubTenant(
         tenant_id=tenant.id, account_id=principal.account_id, workspace_id="g1", workspace_name="W"
@@ -410,6 +431,32 @@ async def test_hub_ask_with_a_handle_resumes_then_answers_the_new_message(
         ("user.message", None),
         ("user.tool_confirmation", "deny"),
     ]
+
+
+async def test_hub_picked_agent_handle_supports_multiple_asks(
+    db_session: AsyncSession, db_nullpool_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(safety, "_REOPEN_S", 0.01)
+    monkeypatch.setattr(safety, "_CATCH_UP_GAP_S", 0.001)
+    app, daimon_id, paused, _ = await _hub(
+        db_session,
+        db_nullpool_engine,
+        owner_is_caller=True,
+        recorded=True,
+        different_workspace_default=True,
+    )
+    for message in ("first", "second"):
+        result = _payload(
+            await call_mcp_tool(
+                app,
+                token=_TOKEN,
+                name="ask",
+                arguments={"daimon_id": daimon_id, "handle": _SESSION, "message": message},
+            )
+        )
+        assert not result.get("isError"), result
+        await _drain()
+    assert [event["type"] for event in paused.sent].count("user.message") == 2
 
 
 def _session_obj(paused: _Paused) -> Any:

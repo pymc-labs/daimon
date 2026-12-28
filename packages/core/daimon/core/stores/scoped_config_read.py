@@ -26,7 +26,6 @@ from daimon.core.scope import (
     TenantConfigRow,
     UserConfigRow,
     UserScopeRef,
-    answering_agent_pin,
     is_agent_reachable,
     merge,
 )
@@ -43,7 +42,7 @@ async def resolve(
 ) -> ResolvedConfig:
     from daimon.core.session_seal import is_private_conversation
     from daimon.core.stores.answering import answering
-    from daimon.core.who_answers import Answers, Person, Place, Setup
+    from daimon.core.who_answers import Answers, Person, Place
 
     channel_row: ChannelConfigRow | None = None
     if context.channel_id is not None:
@@ -77,19 +76,9 @@ async def resolve(
                 context.channel_id,
             ),
             person=person,
-            setup=Setup(
-                room_agent=(
-                    answering_agent_pin(channel_row.mode, channel_row.agent_name)
-                    if channel_row is not None
-                    else None
-                ),
-                workspace_agent=(
-                    answering_agent_pin(tenant_row.mode, tenant_row.agent_name)
-                    if tenant_row is not None
-                    else None
-                ),
-                deployment_agent=default.agent_name,
-            ),
+            channel=channel_row,
+            workspace=tenant_row,
+            deployment_agent=default.agent_name,
         )
         if isinstance(answer, Answers):
             if answer.row == 1:

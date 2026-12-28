@@ -4,10 +4,41 @@ from __future__ import annotations
 
 import uuid
 
-from daimon.core.scope import DeploymentDefault, ScopeContext
+from daimon.core.scope import (
+    ChannelConfigRow,
+    DeploymentDefault,
+    ScopeContext,
+    TenantConfigRow,
+    answering_agent_pin,
+)
+from daimon.core.spaces import SpaceSpec
 from daimon.core.stores.access_policy import load_access_policy, spaces_on
 from daimon.core.who_answers import Answers, NoAnswer, Person, Place, Setup, who_answers
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+def setup_from_rows(
+    *,
+    channel: ChannelConfigRow | None = None,
+    workspace: TenantConfigRow | None = None,
+    deployment_agent: str | None = None,
+    dm_agent: str | None = None,
+    web_agent: str | None = None,
+    bound_agent: str | None = None,
+    spaces: tuple[SpaceSpec, ...] = (),
+) -> Setup:
+    """Turn stored defaults already in hand into the one answer rule's inputs."""
+    return Setup(
+        spaces=spaces,
+        room_agent=answering_agent_pin(channel.mode, channel.agent_name) if channel else None,
+        workspace_agent=answering_agent_pin(workspace.mode, workspace.agent_name)
+        if workspace
+        else None,
+        dm_agent=dm_agent,
+        web_agent=web_agent,
+        deployment_agent=deployment_agent,
+        bound_agent=bound_agent,
+    )
 
 
 async def current_answer_name(
@@ -88,9 +119,15 @@ async def answering(
     tenant_id: uuid.UUID,
     place: Place,
     person: Person | None,
-    setup: Setup,
+    channel: ChannelConfigRow | None = None,
+    workspace: TenantConfigRow | None = None,
+    deployment_agent: str | None = None,
+    dm_agent: str | None = None,
+    web_agent: str | None = None,
+    bound_agent: str | None = None,
 ) -> Answers | NoAnswer:
     """Only applied, enabled Spaces affect a person's answer."""
+    spaces: tuple[SpaceSpec, ...] = ()
     if (
         person is not None
         and person.internal is False
@@ -103,13 +140,17 @@ async def answering(
         enabled = spaces_of(
             {"spaces": policy.spaces, "excluded_room_ids": policy.excluded_room_ids}
         )
-        setup = Setup(
-            spaces=tuple(enabled.values()),
-            room_agent=setup.room_agent,
-            workspace_agent=setup.workspace_agent,
-            dm_agent=setup.dm_agent,
-            web_agent=setup.web_agent,
-            deployment_agent=setup.deployment_agent,
-            bound_agent=setup.bound_agent,
-        )
-    return who_answers(place, person, setup)
+        spaces = tuple(enabled.values())
+    return who_answers(
+        place,
+        person,
+        setup_from_rows(
+            channel=channel,
+            workspace=workspace,
+            deployment_agent=deployment_agent,
+            dm_agent=dm_agent,
+            web_agent=web_agent,
+            bound_agent=bound_agent,
+            spaces=spaces,
+        ),
+    )

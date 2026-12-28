@@ -24,6 +24,30 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 ROOT = Path(__file__).resolve().parents[3]
 
+
+def test_only_the_answer_reader_builds_setup() -> None:
+    """Keep every stored-row conversion in the reader, even for later callers."""
+    constructors: set[str] = set()
+    for path in (ROOT / "packages").rglob("*.py"):
+        relative = path.relative_to(ROOT / "packages")
+        if "tests" in relative.parts or relative.parts[0] == "testing":
+            continue
+        tree = ast.parse(path.read_text())
+        names = {"Setup"} | {
+            alias.asname or alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module == "daimon.core.who_answers"
+            for alias in node.names
+            if alias.name == "Setup"
+        }
+        if any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in names
+            for node in ast.walk(tree)
+        ):
+            constructors.add(str(relative))
+    assert constructors == {"core/daimon/core/stores/answering.py"}
+
+
 # A person-turn caller delegates the answer to admission. A stored-turn caller
 # names the agent of a routine, helper, workflow or agent chat instead.
 PERSON = {

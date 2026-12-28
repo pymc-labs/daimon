@@ -1202,15 +1202,14 @@ async def calculate_personal_evidence(
             context=ScopeContext(tenant_id=identity.tenant_id),
             default=prepared.deployment_default,
         )
-        from daimon.core.who_answers import Answers, Place, Setup, who_answers
+        from daimon.core.stores.answering import setup_from_rows
+        from daimon.core.who_answers import Answers, Place, who_answers
 
         expected = who_answers(
             Place("room", "discord"),
             None,
-            Setup(
-                workspace_agent=raw_config.agent_name
-                if raw_config is not None and raw_config.mode == "agent"
-                else None,
+            setup_from_rows(
+                workspace=raw_config,
                 deployment_agent=prepared.deployment_default.agent_name,
             ),
         )

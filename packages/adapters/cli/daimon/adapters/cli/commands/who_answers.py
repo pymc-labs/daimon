@@ -33,7 +33,6 @@ from daimon.core.scope import (
     ChannelScopeRef,
     TenantConfigRow,
     TenantScopeRef,
-    answering_agent_pin,
 )
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.answering import answering, person_for_request
@@ -41,7 +40,7 @@ from daimon.core.stores.direct_messages import get_dm_agent_name
 from daimon.core.stores.discord_raw_facts import read_raw_facts
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.web_workspace_settings import get_settings
-from daimon.core.who_answers import Answers, Person, Place, Setup, describe_no_answer
+from daimon.core.who_answers import Answers, Person, Place, describe_no_answer
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -97,23 +96,17 @@ async def inspect_answer(
             tenant_id=tenant_id,
             place=Place(kind, "discord" if kind in {"room", "dm"} else kind, room),
             person=person,
-            setup=Setup(
-                room_agent=(
-                    answering_agent_pin(channel.mode, channel.agent_name) if channel else None
-                ),
-                workspace_agent=(
-                    answering_agent_pin(tenant.mode, tenant.agent_name) if tenant else None
-                ),
-                dm_agent=await get_dm_agent_name(session, tenant_id=tenant_id)
-                if kind == "dm"
-                else None,
-                web_agent=(
-                    by_id.get(web_settings.default_agent)
-                    if web_settings and web_settings.default_agent
-                    else None
-                ),
-                deployment_agent=deployment_agent,
+            channel=channel,
+            workspace=tenant,
+            dm_agent=await get_dm_agent_name(session, tenant_id=tenant_id)
+            if kind == "dm"
+            else None,
+            web_agent=(
+                by_id.get(web_settings.default_agent)
+                if web_settings and web_settings.default_agent
+                else None
             ),
+            deployment_agent=deployment_agent,
         )
         if not isinstance(answer, Answers):
             return describe_no_answer(answer)

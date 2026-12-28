@@ -63,7 +63,6 @@ from daimon.core.scope import (
     ChannelScopeRef,
     TenantConfigRow,
     TenantScopeRef,
-    answering_agent_pin,
     merge,
 )
 from daimon.core.stores.access_policy import AccessPolicyUnreadable
@@ -76,7 +75,6 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_agent_bindings import get_binding, list_active_bindings
 from daimon.core.who_answers import Answers, describe_no_answer
 from daimon.core.who_answers import Place as AnswerPlace
-from daimon.core.who_answers import Setup as AnswerSetup
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 
@@ -495,15 +493,9 @@ async def _explain_agent_resolution_impl(
             tenant_id=tenant_id,
             place=AnswerPlace("room", auth.platform or "discord", channel_id),
             person=person,
-            setup=AnswerSetup(
-                room_agent=answering_agent_pin(channel_cfg.mode, channel_cfg.agent_name)
-                if channel_cfg is not None
-                else None,
-                workspace_agent=answering_agent_pin(tenant_cfg.mode, tenant_cfg.agent_name)
-                if tenant_cfg is not None
-                else None,
-                deployment_agent=runtime.deployment_default.agent_name,
-            ),
+            channel=channel_cfg,
+            workspace=tenant_cfg,
+            deployment_agent=runtime.deployment_default.agent_name,
         )
     resolved = merge(channel=channel_cfg, tenant=tenant_cfg, default=runtime.deployment_default)
     chosen_name = answer.agent_name if isinstance(answer, Answers) else None

@@ -206,18 +206,15 @@ class PanelState:
     ) -> PanelState:
         tenant_row, channel_rows = cascade_view if cascade_view is not None else (None, [])
         channel_row = next((row for row in channel_rows if row.channel_id == str(channel_id)), None)
-        from daimon.core.who_answers import Answers, Place, Setup, who_answers
+        from daimon.core.stores.answering import setup_from_rows
+        from daimon.core.who_answers import Answers, Place, who_answers
 
         answer = who_answers(
             Place("room", "discord", str(channel_id)),
             None,
-            Setup(
-                room_agent=channel_row.agent_name
-                if channel_row is not None and channel_row.mode == "agent"
-                else None,
-                workspace_agent=tenant_row.agent_name
-                if tenant_row is not None and tenant_row.mode == "agent"
-                else None,
+            setup_from_rows(
+                channel=channel_row,
+                workspace=tenant_row,
                 deployment_agent=(deployment_default or DeploymentDefault()).agent_name,
             ),
         )
