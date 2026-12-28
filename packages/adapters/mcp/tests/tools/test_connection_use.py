@@ -51,7 +51,7 @@ from daimon.core.hub_identity import HubTenant
 from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.posted_controls import PostedCard
-from daimon.core.private_job import NEEDS_OWNER_YES
+from daimon.core.private_job import NEEDS_OWNER_YES, tools_digest
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores import connection_approvals, mux_state
 from daimon.core.stores import connections as store
@@ -59,7 +59,7 @@ from daimon.core.stores.accounts import set_role
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import AccountRow, Role, TurnOriginRow
 from daimon.core.stores.host_call_cards import HostCallCardRow, cancel, list_cards
-from daimon.core.stores.lead_intake import routine_execution
+from daimon.core.stores.lead_intake import record_tools_digest, routine_execution
 from daimon.core.stores.routines import create_routine, get_routine
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.thread_sessions import create_thread_session
@@ -576,6 +576,54 @@ async def test_a_private_job_uses_only_the_declared_reads_of_the_attached_server
             with pytest.raises(ToolError, match="This is a private job"):
                 await scene.call("use_tool", call, identity=run)
     assert scene.server.called == []
+
+
+@pytest.mark.parametrize("start_kind", [False, None], ids=["started shared", "old credential"])
+async def test_a_private_row_without_a_private_start_claim_lists_no_personal_reads(
+    scene: Scene, start_kind: bool | None
+) -> None:
+    tenant = scene.turns.tenant
+    async with scene.sessions.begin() as session:
+        await session.execute(
+            text("UPDATE connections SET signed_server = 'records' WHERE key = 'tracker'")
+        )
+        made = await new_routine(
+            session, tenant.id, created_by_user_id="u-ana", agent_id=AGENT,
+            agent_name="Analyst",
+        )  # fmt: skip
+        await session.execute(
+            text(
+                "UPDATE routines SET destination_kind = 'dm', destination_id = created_by_user_id WHERE id = :id"
+            ),
+            {"id": made.id},
+        )
+        await set_routine_private(session, made.id)
+    [door] = door_settings("records").mcp_identity.doors
+    entry = door.model_dump(mode="json")
+    entry["channel_scoped"] = False
+    entry["door"]["tools"] = [["list_issues", "read"], ["google_mail_find", "read"]]
+    entry["door"]["personal_claims"] = True
+    identity = McpIdentitySettings.model_validate({"servers": [entry]})
+    scene.configure(_settings().model_copy(update={"mcp_identity": identity}))
+    scene.server.names.append("google_mail_find")
+    await scene.allow()
+
+    async with _routine_run(scene, made.id) as run:
+        assert run.execution_id is not None
+        async with scene.sessions.begin() as session:
+            assert await record_tools_digest(
+                session,
+                tenant.id,
+                made.id,
+                run.execution_id,
+                tools_digest(scene.turns.runtime.settings),
+            )
+        proven = await scene.call("what_can_i_use", identity=run)
+        assert "google_mail_find" in proven, proven
+        listed = await scene.call(
+            "what_can_i_use", identity=replace(run, routine_started_private=start_kind)
+        )
+        assert "google_mail_find" not in listed, listed
 
 
 @pytest.mark.parametrize("destination", ["dm", "channel"])

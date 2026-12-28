@@ -224,9 +224,7 @@ class AgentTurn:
                 return "step" if self.step == "live" else "run"
             case "routine", _ if place.routine_id is not None and (in_room or not hosted):
                 return (
-                    "own_run"
-                    if place.private_run and place.held is None and not hosted
-                    else "run"
+                    "own_run" if place.private_run and place.held is None and not hosted else "run"
                 )
             case _, "personal" if not hosted:
                 return "app"

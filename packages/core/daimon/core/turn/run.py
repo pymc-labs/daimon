@@ -808,6 +808,7 @@ async def _connections(
                     session, settings, tenant_id=tenant_id, routine_id=relay.routine_id,
                     execution_id=relay.execution, platform=platform,
                     held=admission.hold and admission.hold.channel_id,
+                    started_private=private,
                 )  # fmt: skip
                 if not place.known or not place.private_job:
                     return "", None
