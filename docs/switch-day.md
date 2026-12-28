@@ -44,8 +44,8 @@ and lose the old server's tools when its connection is removed.
 - Make sure every staff member belongs to a Space that lists the receiver.
   Private Discord chats refuse company data reads for people without that
   membership.
-- Routines on OpenAI or Gemini agents cannot read from the receiver. Review
-  those routines before the switch.
+- OpenAI or Gemini routines read from the receiver only when they post to a
+  Discord room. Review the others.
 - Supported writes in rooms and private chats require a person's approval.
   A write whose card is marked private works only in a private chat. Update
   saved instructions and name affected tools in the outage announcement.

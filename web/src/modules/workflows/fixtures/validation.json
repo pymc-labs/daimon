@@ -634,11 +634,11 @@
     }
    },
    "errors": [
-    "rule_of_two:send",
     "unknown_bind:review"
    ],
    "warnings": [
-    "owner_only_approval:review"
+    "owner_only_approval:review",
+    "rule_of_two:send"
    ]
   },
   {
@@ -1138,12 +1138,13 @@
      }
     }
    },
-   "errors": [
+   "errors": [],
+   "warnings": [
     "rule_of_two:send"
    ],
-   "warnings": [],
    "grants": [
-    "unattended_write:send"
+    "unattended_write:send",
+    "untrusted_waiver:send"
    ],
    "classes": {
     "draft": [
@@ -1242,12 +1243,13 @@
      }
     }
    },
-   "errors": [
+   "errors": [],
+   "warnings": [
     "rule_of_two:draft"
    ],
-   "warnings": [],
    "grants": [
-    "unattended_write:draft"
+    "unattended_write:draft",
+    "untrusted_waiver:draft"
    ],
    "classes": {
     "draft": [
@@ -2816,11 +2818,11 @@
    "server_only": true,
    "errors": [
     "approval_routes:review",
-    "rule_of_two:send",
     "unreachable:stop"
    ],
    "warnings": [
-    "owner_only_approval:review"
+    "owner_only_approval:review",
+    "rule_of_two:send"
    ]
   },
   {
@@ -3441,12 +3443,13 @@
     }
    },
    "server_only": true,
-   "errors": [
+   "errors": [],
+   "warnings": [
     "rule_of_two:send"
    ],
-   "warnings": [],
    "grants": [
-    "unattended_write:send"
+    "unattended_write:send",
+    "untrusted_waiver:send"
    ],
    "classes": {
     "draft": [
@@ -3542,15 +3545,15 @@
     }
    },
    "server_only": true,
-   "errors": [
-    "rule_of_two:send"
-   ],
+   "errors": [],
    "warnings": [
-    "owner_only_approval:review"
+    "owner_only_approval:review",
+    "rule_of_two:send"
    ],
    "grants": [
     "builtins:draft",
-    "unattended_write:send"
+    "unattended_write:send",
+    "untrusted_waiver:send"
    ],
    "classes": {
     "draft": [
@@ -3772,14 +3775,15 @@
    },
    "server_only": true,
    "errors": [
-    "rule_of_two:draft",
     "unknown_tool:draft"
    ],
    "warnings": [
-    "owner_only_approval:review"
+    "owner_only_approval:review",
+    "rule_of_two:draft"
    ],
    "grants": [
-    "unattended_write:draft"
+    "unattended_write:draft",
+    "untrusted_waiver:draft"
    ],
    "classes": {
     "draft": [
@@ -6296,7 +6300,7 @@
    }
   },
   {
-   "name": "an exposed agent that also writes freely breaks the Rule of Two",
+   "name": "an exposed agent that also writes freely needs approval for both",
    "spec": {
     "schema": "daimon.workflow/v1",
     "name": "Ext",
@@ -6340,14 +6344,15 @@
      }
     }
    },
-   "errors": [
+   "errors": [],
+   "warnings": [
     "rule_of_two:draft"
    ],
-   "warnings": [],
    "grants": [
     "builtins:draft",
     "scoped_write:draft",
-    "unattended_write:draft"
+    "unattended_write:draft",
+    "untrusted_waiver:draft"
    ]
   },
   {
@@ -6381,12 +6386,13 @@
      }
     }
    },
-   "errors": [
+   "errors": [],
+   "warnings": [
     "rule_of_two:draft"
    ],
-   "warnings": [],
    "grants": [
-    "unattended_write:draft"
+    "unattended_write:draft",
+    "untrusted_waiver:draft"
    ],
    "classes": {
     "draft": [
@@ -7336,12 +7342,13 @@
      }
     }
    },
-   "errors": [
+   "errors": [],
+   "warnings": [
     "rule_of_two:draft"
    ],
-   "warnings": [],
    "grants": [
-    "unattended_write:draft"
+    "unattended_write:draft",
+    "untrusted_waiver:draft"
    ],
    "classes": {
     "draft": [

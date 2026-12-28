@@ -28,11 +28,16 @@ if TYPE_CHECKING:
     from daimon.core.fire.subject import RoutineFacts
     from daimon.core.stores.domain import TurnOriginRow
 
-Entry = Literal["turn", "routine", "handle", "unknown"]
-"""How the call came: a chat turn, a routine's run, a key or client of its own, or unknown."""
+Entry = Literal["turn", "routine", "run", "handle", "unknown"]
+"""How the call came: a chat turn, a routine's run, a workflow run's agent step, a key or
+client of its own, or unknown."""
 
 #: Place kinds whose answer only the person reads.
 _OWN: Final = frozenset({"dm", "web", "personal"})
+#: Where a run with nobody there may use the workspace's data server.
+UNATTENDED_ROOMS: Final[frozenset[PathKey]] = frozenset(
+    (entry, "discord", kind) for entry in ("routine", "run") for kind in ("channel", "thread")
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,17 +150,19 @@ def of_routine(
     platform: str,
     owner: uuid.UUID | None,
     held: str | None = None,
+    step: bool = False,
     private_run: bool = False,
 ) -> CallPlace:
     """The place of a routine's run: where it posts, for its owner. With no destination
-    recorded it is a routine in no known place (`spaces.PATHS`). A proven `private_run` reads
-    what its owner can read."""
+    recorded it is a routine in no known place (`spaces.PATHS`). With `step`, `row` is a
+    workflow step's facts (`workflows.place.workflow_subject`), at the room it works in. A
+    proven `private_run` reads what its owner can read."""
     kind = row.destination_kind
     room = routine_destination_channel(row)
     thread = row.destination_id if kind == "thread" and row.destination_id != room else None
     return CallPlace(
         row.tenant_id,
-        "routine",
+        "run" if step else "routine",
         platform,
         kind,
         owner,
@@ -166,7 +173,7 @@ def of_routine(
         reach=private_run,
         private_run=private_run,
         private_job=row.private,
-        routine_id=row.id,
+        routine_id=None if step else row.id,
     )
 
 
@@ -182,4 +189,12 @@ def of_personal(tenant_id: uuid.UUID, *, person: uuid.UUID) -> CallPlace:
     return CallPlace(tenant_id, "handle", "mcp", "personal", person, None, None)
 
 
-__all__ = ["CallPlace", "Entry", "of_bound_key", "of_personal", "of_routine", "of_turn"]
+__all__ = [
+    "UNATTENDED_ROOMS",
+    "CallPlace",
+    "Entry",
+    "of_bound_key",
+    "of_personal",
+    "of_routine",
+    "of_turn",
+]

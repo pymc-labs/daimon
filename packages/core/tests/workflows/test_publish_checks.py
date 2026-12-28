@@ -51,7 +51,7 @@ from daimon.core.workflows.access import Who
 from daimon.core.workflows.catalog import AgentLister
 from daimon.core.workflows.preflight import GATE_REASONS, Refusal
 from daimon.core.workflows.service import Env
-from daimon.core.workflows.spec import parse_spec
+from daimon.core.workflows.spec import parse_spec, same_steps
 from daimon.testing.factories import make_account, make_platform_principal, make_web_person
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.workflows import NOW, World, agents_with, make_world
@@ -214,6 +214,8 @@ async def _codes(
             return gate
 
         monkeypatch.setattr(preflight, "spend_gate", blocked)
+    if case.get("stranger"):
+        await world.made_by(None)  # nobody's access to keep
     who = Who(world.tenant_id, uuid.uuid4() if case.get("stranger") else world.owner, admin=True)
     env = Env(world.sm, world.settings, who, NOW, case.get("agents", agents_with({"helper": []})))
     if (names := case.get("environments")) is not None:
@@ -248,7 +250,7 @@ async def test_a_step_on_a_selfhosted_place_publishes_as_on_other_providers(
     built-ins a step was not granted), and its open models leave the lane's to decide."""
     nodes = {**FLOW, "a": {**STEP, "model": "gpt-6-luna"}}
     errors, warnings = await _codes(
-        db_session, monkeypatch, {"nodes": nodes, "backend": SELFHOSTED}
+        db_session, monkeypatch, {"nodes": nodes, "backend": SELFHOSTED, "linked": True}
     )
     assert errors == [], errors
     assert "provider_not_configured" in warnings, "no harness setup: the run would refuse"
@@ -479,17 +481,15 @@ async def test_a_step_that_asks_in_a_held_channel_is_told_to_turn_off_its_questi
     ], errors
 
 
-async def test_who_a_check_judges_binds_only_runs_that_run_as_the_publisher(
+async def test_a_rule_on_the_publishers_reach_refuses_however_a_run_starts(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """X05: a manual start runs as its presser, so a rule on the publisher's reach only
-    warns; a schedule runs as the publisher, so it refuses."""
+    """Every run acts as whoever published it, one started by hand too."""
     manual = CASES["private_channel"]
     scheduled = manual | {"triggers": [{"id": "s", "kind": "schedule", "cron": "0 9 * * *"}]}
-    errors, warnings = await _codes(db_session, monkeypatch, manual)
-    assert "private_channel" in warnings and "private_channel" not in errors, (errors, warnings)
-    errors, _ = await _codes(db_session, monkeypatch, scheduled)
-    assert "private_channel" in errors, errors
+    for case in (manual, scheduled):
+        errors, _ = await _codes(db_session, monkeypatch, case)
+        assert "private_channel" in errors, errors
 
 
 @pytest.mark.parametrize("reason", ["provider_not_configured", "code_unavailable"])
@@ -658,8 +658,7 @@ async def test_publishing_an_unchanged_draft_again_keeps_the_live_version(
 ) -> None:
     """R2: a double press or a retry returns the live version, so no copy is added and runs
     on it keep their step credentials."""
-    world = await make_world(db_session, FLOW, "a", home="111")
-    env = _env(world)
+    world, env = await _republish_world(db_session)
     first = await service.publish(env, world.workflow_id, "n")
     again = await service.publish(env, world.workflow_id, "n")
     assert again.live_version == first.live_version, (first.live_version, again.live_version)
@@ -729,27 +728,135 @@ async def test_republishing_an_unchanged_draft_wakes_a_paused_poll_and_reseeds_a
     assert after["daily"].next_fire_at is not None, "the schedule is reseeded"
 
 
-async def test_republishing_as_another_editor_records_them_as_publisher(
-    db_session: AsyncSession,
-) -> None:
-    """D1: the publisher is the run-as of schedules and webhooks, so a takeover is a new version."""
-    world, env = await _republish_world(db_session)
+async def _editor(db_session: AsyncSession, world: World, env: Env) -> Env:
+    """`env` as another linked person with the editor role."""
     tenant = await tenants.get_tenant(db_session, world.tenant_id)
     assert tenant is not None
     other = await make_account(db_session, tenant=tenant)
     await make_platform_principal(
         db_session, platform="discord", external_id="U2", tenant=tenant, account=other
     )
+    await workflows_store.update_settings(
+        db_session, tenant_id=tenant.id, workflow_id=world.workflow_id, visibility="shared"
+    )
+    await workflows_store.set_access(
+        db_session, tenant_id=tenant.id, workflow_id=world.workflow_id, role="editor",
+        granted_by=world.owner, account_id=other.id,
+    )  # fmt: skip
     await db_session.commit()
-    takeover = replace(env, who=Who(world.tenant_id, other.id, admin=True))
-    first = (await service.get(env, world.workflow_id)).live_version
-    mine = (await service.publish(takeover, world.workflow_id, "mine")).live_version
-    assert mine == (first or 0) + 1, (first, mine)
+    return replace(env, who=Who(world.tenant_id, other.id))
+
+
+async def _publish_change(env: Env, world: World, change: dict[str, Any]) -> tuple[Any, list[Any]]:
+    """Publish the live spec with `change`: its version row and live grants."""
+    draft = await service.get_draft(env, world.workflow_id)
+    spec = draft.spec | change
+    await service.save_draft(env, world.workflow_id, base_revision=draft.revision, spec=spec)
+    number = (await service.publish(env, world.workflow_id, "n")).live_version
+    assert number is not None
     async with world.sm() as s:
-        live = await workflows_store.get_version(
-            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, number=mine or 0
+        row = await workflows_store.get_version(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, number=number
         )
-    assert live is not None and live.published_by_account_id == other.id, live
+        grants = await workflow_runs.live_grants(s, workflow_id=world.workflow_id, version=number)
+    return row, grants
+
+
+SEND = {"kind": "action", "tool": "gmail/send_message", "args": {"to": "${{ inputs.to }}"}}
+#: A write of the maker's, steered by data an editor may change.
+SENDS: dict[str, Any] = {
+    "start": "a",
+    "nodes": {"a": {**SEND, "next": "f"}, "f": {"kind": "finish"}},
+    "inputs": {"type": "object", "properties": {"to": {"type": "string", "default": "a@x.com"}}},
+    "triggers": [{"id": "daily", "kind": "schedule", "cron": "0 9 * * *", "with": {"to": "b"}}],
+}
+
+
+async def test_an_editor_changing_only_data_keeps_the_publisher_and_their_approvals(
+    db_session: AsyncSession,
+) -> None:
+    world, env = await _republish_world(db_session)
+    env = replace(env, agents=agents_with({"helper": ["gmail/send_message"]}))
+    editor = await _editor(db_session, world, env)
+    first, given = await _publish_change(env, world, SENDS)
+    approved = {("unattended_write", world.owner), ("untrusted_waiver", world.owner)}
+    assert {(g.kind, g.approved_by_account_id) for g in given} == approved, given
+    daily = {"id": "daily", "kind": "schedule", "cron": "0 7 * * 1", "with": {"to": "c"}}
+    row, kept = await _publish_change(editor, world, {"triggers": [daily]})
+    assert row.number == first.number + 1
+    assert (row.published_by_account_id, row.maker_account_id) == (
+        editor.who.account_id, world.owner,
+    ), "who edited, and whose access it runs with"  # fmt: skip
+    assert {(g.kind, g.approved_by_account_id) for g in kept} == approved, kept
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"nodes": {"a": {**SEND, "args": {"to": "me@x.com"}, "next": "f"}, "f": FLOW["f"]}},
+        {"triggers": [*SENDS["triggers"], {"id": "go", "kind": "manual"}]},
+    ],
+    ids=["step", "trigger"],
+)
+async def test_an_editor_changing_a_step_runs_it_as_themself_with_their_own_approvals(
+    db_session: AsyncSession, change: dict[str, Any]
+) -> None:
+    """Nobody's change to a step may run with another person's access."""
+    world, env = await _republish_world(db_session)
+    env = replace(env, agents=agents_with({"helper": ["gmail/send_message"]}))
+    editor = await _editor(db_session, world, env)
+    await _publish_change(env, world, SENDS)
+    row, grants = await _publish_change(editor, world, change)
+    me = editor.who.account_id
+    assert (row.published_by_account_id, row.maker_account_id) == (me, me)
+    assert {g.approved_by_account_id for g in grants} == {me}, grants
+    assert "unattended_write" in {g.kind for g in grants}, grants
+
+
+async def test_a_publish_over_a_version_missing_an_approval_takes_it_over(
+    db_session: AsyncSession,
+) -> None:
+    """An unchanged publish by another editor leaves the live version, unless it lacks an
+    approval: then they give it, and it runs as them."""
+    world, env = await _republish_world(db_session)
+    env = replace(env, agents=agents_with({"helper": ["gmail/send_message"]}))
+    editor = await _editor(db_session, world, env)
+    first, (grant, *_) = await _publish_change(env, world, SENDS)
+    same, _ = await _publish_change(editor, world, {})
+    assert (same.number, same.maker_account_id) == (first.number, world.owner)
+    async with world.sm.begin() as s:
+        await workflow_runs.revoke_grant(s, grant.id, "test")
+    taken, grants = await _publish_change(editor, world, {})
+    assert (taken.number, taken.maker_account_id) == (first.number + 1, editor.who.account_id)
+    assert {g.approved_by_account_id for g in grants} == {editor.who.account_id}
+
+
+def test_only_a_schedules_data_and_input_defaults_are_not_a_step_change() -> None:
+    base = FLOW_SPEC | SENDS
+    daily = SENDS["triggers"][0]
+    prop = {"type": "string", "default": "a@x.com"}
+
+    def same(**change: Any) -> bool:
+        return same_steps(parse_spec(base), parse_spec(base | change))
+
+    def inputs(**change: Any) -> dict[str, Any]:
+        return {"type": "object", "properties": {"to": prop | change}}
+
+    assert same(triggers=[daily | {"with": {"to": [1]}, "cron": "1 * * * *", "timezone": "UTC"}])
+    assert same(inputs=inputs(default="z@x.com"))
+    for change in (
+        {"triggers": [daily | {"catch_up": "skip"}]},
+        {"triggers": [daily | {"id": "other"}]},
+        {"triggers": [{"id": "daily", "kind": "webhook"}]},
+        {"triggers": []},
+        {"inputs": inputs(description="x")},
+        {"inputs": inputs() | {"required": ["to"]}},
+        {"name": "Other"},
+        {"limits": {"budget_usd": 9}},
+        {"defaults": {"agent": "other"}},
+        {"nodes": {**SENDS["nodes"], "f": {"kind": "finish", "title": "x"}}},
+    ):
+        assert not same(**change), change
 
 
 async def test_changed_tools_still_publish_a_new_version(db_session: AsyncSession) -> None:
@@ -952,8 +1059,8 @@ async def test_a_limit_over_the_deployment_cap_warns(db_session: AsyncSession) -
 async def test_a_for_each_waiver_published_before_grants_keeps_running(
     db_session: AsyncSession,
 ) -> None:
-    """X10: a version that never held a For each's waiver grant was published before one
-    was asked, so it runs; one whose grant was revoked does not."""
+    """X10: a version that never held an outside-input grant was published before one was
+    asked, so it runs; one whose grant was revoked does not."""
     do = {"kind": "agent", "agent": "helper", "instructions": "Do", "untrusted_waiver": "ok"}
     nodes = {
         "each": {"kind": "for_each", "items": "${{ inputs.rows }}", "do": do, "next": "f"},
@@ -975,7 +1082,7 @@ async def test_a_for_each_waiver_published_before_grants_keeps_running(
 
     with capture_logs() as logs:
         assert await missing() is None, "published before the grant was asked"
-    assert any(e.get("rule") == "for_each_waiver_before_grants" for e in logs), logs
+    assert any(e.get("rule") == "waiver_before_grants" for e in logs), logs
     assert await world.grant_all() == ["untrusted_waiver"]
     async with world.sm.begin() as session:
         held = await workflow_runs.live_grants(session, workflow_id=world.workflow_id, version=1)
@@ -1028,18 +1135,15 @@ async def test_a_step_picks_any_model_its_agents_own_lane_offers(
     for key in KEYS:
         monkeypatch.setenv(key, "set")
     gemini = selectable_models("gemini")
-    world = await make_world(
-        db_session, {**FLOW, "a": {**STEP, "model": gemini[1]}}, "a", home="111"
-    )
+    world, _ = await _republish_world(db_session)
     await agent_backends.put_revision(
         db_session, tenant_id=world.tenant_id, agent_id=uuid.uuid4(), local=1, backend="gemini",
         digest="d", previous_local=None, agent_name="helper", preview_digest="p", model=gemini[0],
     )  # fmt: skip
     await db_session.commit()
-    draft = await service.get_draft(_env(world), world.workflow_id)
-    errors = (await service.validate(_env(world), world.workflow_id, draft.spec)).errors
+    spec = FLOW_SPEC | {"nodes": {**FLOW, "a": {**STEP, "model": gemini[1]}}}
+    errors = (await service.validate(_env(world), world.workflow_id, spec)).errors
     assert errors == [], errors
-    nodes = {**draft.spec["nodes"], "a": {**draft.spec["nodes"]["a"], "model": "gemini-0-none"}}
-    unoffered = {**draft.spec, "nodes": nodes}
+    unoffered = FLOW_SPEC | {"nodes": {**FLOW, "a": {**STEP, "model": "gemini-0-none"}}}
     errors = (await service.validate(_env(world), world.workflow_id, unoffered)).errors
     assert {(p.node, p.code) for p in errors} == {("a", "model_unavailable")}, errors

@@ -32,7 +32,7 @@ from daimon.core.stores import message_choices as store
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores.workspace_members import list_chat_standings
 from daimon.core.workflows import views
-from daimon.core.workflows.access import may_decide_publish
+from daimon.core.workflows.access import admin_now
 from sqlalchemy.ext.asyncio import AsyncSession
 
 Kind = MessageKind
@@ -181,7 +181,7 @@ async def left(session: AsyncSession, tenant_id: uuid.UUID, account_id: uuid.UUI
 
 
 async def _admin_here(session: AsyncSession, tenant_id: uuid.UUID, account_id: uuid.UUID) -> bool:
-    return await may_decide_publish(session, tenant_id, account_id) and not await left(
+    return await admin_now(session, tenant_id, account_id) and not await left(
         session, tenant_id, account_id
     )
 
@@ -258,16 +258,13 @@ async def admins_to_tell(
     kind: AdminKind,
     *,
     raised: datetime,
-    leaving: uuid.UUID | None = None,
 ) -> list[Recipient]:
     """The admins who get by private message what came up at `raised`: those picked for `kind` by
     then who did not turn it off, are an admin here now, and may be messaged. Nobody until an admin
-    picks; `leaving` is never one (the person a request is from)."""
+    picks."""
     told: list[Recipient] = []
     for choice in await store.of_kind(session, tenant_id=tenant_id, kind=kind):
         if choice.off or choice.picked_at is None or choice.picked_at > raised:
-            continue
-        if choice.account_id == leaving:
             continue
         user = await _reachable(session, settings, tenant_id, choice.account_id)
         if user is not None:

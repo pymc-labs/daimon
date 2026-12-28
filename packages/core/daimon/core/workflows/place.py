@@ -162,16 +162,16 @@ async def bound_step(
     (`runs.lane_step`), read as a routine-bound relay credential reads its routine row: the
     run-as person read live, at the step's `at`.
 
-    None for a run of another tenant or no longer running, a live run whose workflow
-    publishes another version now, a run-as person with no id here, or no step running in
-    that lane.
+    A live run keeps its own version, whatever is published since. None for a run of another
+    tenant or no longer running, a live run whose workflow is paused, a run-as person with no
+    id here, or no step running in that lane.
     """
     run = await workflow_runs.get_run(session, run_id, tenant_id=tenant_id)
     if run is None or run.status != "running" or run.run_as_account_id is None:
         return None
     flow = await workflows.get_workflow(session, tenant_id=tenant_id, workflow_id=run.workflow_id)
     tenant = await tenants.get_tenant(session, tenant_id)
-    if flow is None or tenant is None or (run.mode == "live" and flow.live_version != run.version):
+    if flow is None or tenant is None or (run.mode == "live" and flow.status != "active"):
         return None
     spec = await run_spec(session, run)
     flow = homed(flow, spec)

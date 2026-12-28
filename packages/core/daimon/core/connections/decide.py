@@ -54,6 +54,7 @@ class Decision:
 RUN: Final = Decision("run", "ran", "")
 
 _HELP: Final = "Ask an admin."
+NOT_APPROVED: Final = "This step isn't approved to make this change, so nothing was changed."
 
 
 def _refuse(code: Code, text: str) -> Decision:
@@ -150,10 +151,12 @@ def decide_call(
     app: bool,
     rule: Rule = "allow",
     attended: bool = True,
+    step: bool = False,
 ) -> Decision:
     """Whether `tool` (as `review` found it for this person) runs through `reach`: the
     connection first, then `decide_level`. `None` for `reach` is a connection the person does not
-    reach; for `tool`, one the server does not list."""
+    reach; for `tool`, one the server does not list. `step` is a workflow's live agent step, whose
+    change to company data is refused in words of its own: full access would not let it."""
     refused = _reach_refusal(reach)
     if refused is not None:
         return refused
@@ -165,7 +168,11 @@ def decide_call(
             "not_here",
             "Guests read this room, so nothing can be changed from here. Ask me in a private chat.",
         )
-    return decide_level(tool.level, rule, read=tool.reads, via=via, app=app, attended=attended)
+    decided = decide_level(tool.level, rule, read=tool.reads, via=via, app=app, attended=attended)
+    company_change = reach.connection.kept_to_spaces and not tool.reads
+    if step and company_change and rule == "allow" and decided.code == "nobody_here":
+        return _refuse("nobody_here", NOT_APPROVED)
+    return decided
 
 
 def decide_read(reach: Reach | None) -> Decision:
@@ -174,6 +181,7 @@ def decide_read(reach: Reach | None) -> Decision:
 
 
 __all__ = [
+    "NOT_APPROVED",
     "RUN",
     "Code",
     "Decision",

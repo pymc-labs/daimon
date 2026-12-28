@@ -441,7 +441,7 @@ async def _tasks(place: Place, agent: BetaManagedAgentsAgent) -> list[tuple[str,
             session, tenant_id=tenant_id, workflow_id=flow.id, number=flow.live_version
         )
         if live and _runs_on(live.spec, agent_key(agent), default):
-            tasks.append((flow.name, live.published_by_account_id))
+            tasks.append((flow.name, live.maker_account_id))
     return tasks
 
 

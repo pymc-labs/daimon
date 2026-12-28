@@ -1,6 +1,6 @@
-"""The web inbox: approvals and questions waiting on this person, and publish requests for
-admins. Deciding a wait goes through `waits.decide_wait`; a publish request through
-`service.decide_publish_request`."""
+"""The web inbox: approvals and questions waiting on this person, and the publish requests
+they may decide (`service.request_of`). Deciding a wait goes through `waits.decide_wait`; a
+publish request through `service.decide_publish_request`."""
 
 from __future__ import annotations
 
@@ -35,10 +35,15 @@ _OPEN_ASKS: Final = 1000
 #: workflow's default agent, by key; the web shows the agent's name.
 ASKED_BY: Final = "Daimon"
 _NOTE: Final = {"type": "string", "title": "Note"}
-_VERB: Final = {"approve": "Approved", "reject": "Rejected", "answer": "Answered"}
+_VERB: Final = {
+    "approve": "Approved",
+    "always": "Always allowed",
+    "reject": "Rejected",
+    "answer": "Answered",
+}
 _PROPOSAL_ROUTES: Final = {waits.REJECT: "Reject all", waits.APPROVE: "Send selected"}
 
-Kind = Literal["approval", "question", "publish", "proposals"]
+Kind = Literal["approval", "question", "publish", "proposals", "other_tools"]
 
 
 class Decision(BaseModel):
@@ -110,7 +115,7 @@ def routes(node: AnyNode | None, kind: str) -> list[Route]:
             if n == waits.ANSWER
             else _PROPOSAL_ROUTES[n]
             if kind == waits.PROPOSALS
-            else asks.route_label(n),
+            else waits.route_words(kind, n),
             primary=i == len(names) - 1,
             comment=waits.needs_comment(node, kind, n),
         )
@@ -185,7 +190,7 @@ def _in_words(arguments: dict[str, Any]) -> str:
     return ", ".join(
         f"{k}: {v if isinstance(v, str | int | float) else json.dumps(v)}"
         for k, v in arguments.items()
-    )[:2000]
+    )
 
 
 async def _proposals(session: AsyncSession, wait: Wait) -> list[dict[str, Any]]:
@@ -257,7 +262,7 @@ async def _wait_detail(
     node = runs.node_of(spec, step)
     key = runs.key_of(step)
     kind = waits.kind_of(wait)
-    typed = kind != waits.PROPOSALS and _typed(node, wait)
+    typed = kind not in waits.REVIEWS and _typed(node, wait)
     decision = None
     shown = wait.shown or {}
     # A For each item's ask is titled by its For each, never by its key (`releases[0]`).
@@ -275,7 +280,7 @@ async def _wait_detail(
         )
     return InboxDetail(
         id=str(wait.id),
-        kind="question" if typed else "proposals" if kind == waits.PROPOSALS else "approval",
+        kind="question" if typed else kind if kind in waits.REVIEWS else "approval",
         title=_question(node, wait, key if step.item_index is None else step.node_id)[:120],
         workflow={"id": str(run.workflow_id), "name": workflow.name if workflow else ""},
         run={"id": str(run.id), "number": run.number},
@@ -287,13 +292,13 @@ async def _wait_detail(
         decision=decision,
         show=shown.get("show"),
         bound=[_bound(b, shown.get("binds") or {}, spec) for b in _previews(shown)],
-        proposals=await _proposals(seen.session, wait) if kind == waits.PROPOSALS else [],
+        proposals=await _proposals(seen.session, wait) if kind in waits.REVIEWS else [],
         question=_question(node, wait, key) if typed else None,
         form=_form(node, wait),
         values=dict(shown.get("values") or {})
         or ({"text": shown["options"][0]} if typed and shown.get("options") else {})
         | {f.name: f.choices[0] for f in waits.question_fields(wait) if f.required and f.choices},
-        routes=routes(node, kind),
+        routes=[r for r in routes(node, kind) if r.name != waits.ALWAYS or shown.get("always")],
         reply=waits.replies(node, kind),
         attachments=[
             run_views.file_view(run.id, f)
@@ -352,11 +357,14 @@ async def _names(
 
 
 async def _requests(session: AsyncSession, env: Env, since: datetime) -> list[PublishRequestRow]:
-    if not env.who.admin:
-        return []
     return await publish_requests.inbox_requests(
-        session, tenant_id=env.who.tenant_id, decided_since=since
+        session, tenant_id=env.who.tenant_id, decider=_decider(env), decided_since=since
     )
+
+
+def _decider(env: Env) -> uuid.UUID | None:
+    """Whose publish requests to read: an admin's are all of them."""
+    return None if env.who.admin else env.who.account_id
 
 
 def _item(detail: InboxDetail) -> InboxItem:
@@ -367,7 +375,7 @@ async def items_page(
     env: Env, *, limit: int = 100, before: Cursor | None = None, open_only: bool = False
 ) -> Page[InboxItem]:
     """The approvals and questions this person may answer, newest first, and the publish
-    requests an admin may decide (with the first page only: they are few)."""
+    requests they may decide (with the first page only: they are few)."""
     since = None if open_only else env.now - KEPT
     async with env.sm() as session:
         scope, _ = await service.run_scope(session, env)
@@ -397,8 +405,8 @@ async def items_page(
 
 
 async def open_count(env: Env) -> int:
-    """How many items wait on this person: the open asks they may answer and, for an
-    admin, the pending publish requests. The sidebar badge shows it."""
+    """How many items wait on this person: the open asks they may answer and the publish
+    requests they may decide. The sidebar badge shows it."""
     async with env.sm() as session:
         scope, _ = await service.run_scope(session, env)
         asks = (
@@ -413,10 +421,8 @@ async def open_count(env: Env) -> int:
                 scope=scope,
             )
         )
-        pending = (
-            await publish_requests.count_pending(session, tenant_id=env.who.tenant_id)
-            if env.who.admin
-            else 0
+        pending = await publish_requests.count_pending(
+            session, tenant_id=env.who.tenant_id, decider=_decider(env)
         )
     return asks + pending
 
@@ -432,10 +438,8 @@ async def _detail(session: AsyncSession, env: Env, item_id: uuid.UUID) -> InboxD
         names = await _names(session, env, [wait], [])
         if (detail := await _wait_detail(seen, env, wait, names)) is not None:
             return detail.model_copy(update={"sent": await _sent(session, wait)})
-    elif env.who.admin and (
-        request := await publish_requests.get_request(
-            session, tenant_id=env.who.tenant_id, request_id=item_id
-        )
+    elif request := await publish_requests.get_request(
+        session, tenant_id=env.who.tenant_id, request_id=item_id, decider=_decider(env)
     ):
         names = await _names(session, env, [], [request])
         if (detail := await _request_detail(seen, request, names)) is not None:

@@ -181,7 +181,14 @@ async def _poll_trigger(
         flow = await workflows.get_workflow(
             session, tenant_id=trigger.tenant_id, workflow_id=trigger.workflow_id
         )
-    if flow is None:
+        version = (
+            await workflows.get_version(
+                session, tenant_id=flow.tenant_id, workflow_id=flow.id, number=flow.live_version
+            )
+            if flow is not None and flow.live_version is not None
+            else None
+        )
+    if flow is None or version is None:
         return 0
     polled = await _read(
         client,
@@ -190,7 +197,7 @@ async def _poll_trigger(
         config.tool,
         args,
         workflow_id=flow.id,
-        person=flow.owner_account_id,  # as whom the run it starts would run
+        person=version.maker_account_id,  # as whom the run it starts runs
     )
     rows = _rows(polled.result, config)
     async with sm.begin() as session:
