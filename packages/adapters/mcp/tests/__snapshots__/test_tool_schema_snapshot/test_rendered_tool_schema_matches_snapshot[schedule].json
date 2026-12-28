@@ -3,7 +3,7 @@
     "Make something happen later: once (`at`) or repeatedly (`every`). Give exactly one. `do` is what to do when it fires, written for yourself with the details: it is all you get then besides this conversation.",
     "- `at`: one time with a UTC offset, one minute to 90 days ahead (\"remind me in two hours\", \"check back tomorrow at 9\"). You come back once to this conversation, acting for the person who asked.",
     "- `every`: a cron expression with `timezone` (\"every Monday at 9\"). It runs unattended as its owner, the person asking; a step that needs a person is refused there. `catch_up` says what happens after downtime: skip (default) or run-once.",
-    "`deliver` says where a routine's result goes: `here` (this conversation, the default), `dm` (the owner's DM, never anyone else's), or a channel or thread by name, id or link. A one-time `at` always fires here. Tell the person when it will next fire and that `schedules` can change, pause or remove it. To be told when something changes (\"tell me when the page mentions us\"), use create_watch instead. Pass this reply's `origin_context_id`."
+    "`deliver` says where a routine's result goes: `here` (this conversation, the shared job default), `dm` (the owner's DM, the private job default, never anyone else's), or a channel or thread by name, id or link. Where private jobs are supported, set `private=true` for a repeating job that reads the owner's mail, calendar, tasks, named document outlines, sheets, slide outlines and closed rooms, and reports only to their private chat. Only the owner can make it in a chat they started. Confirm: \"This is a private job: it reads what you can read and reports only to you. It cannot message other people or use the web.\" A one-time `at` always fires here. Tell the person when it will next fire and that `schedules` can change, pause or remove it. To be told when something changes (\"tell me when the page mentions us\"), use create_watch instead. Pass this reply's `origin_context_id`."
   ],
   "parameters": {
     "additionalProperties": false,
@@ -58,7 +58,7 @@
           }
         ],
         "default": null,
-        "description": "here, dm, or a channel or thread by name, id or link."
+        "description": "here, dm, or a channel or thread by name, id or link. A private job defaults to dm."
       },
       "do": {
         "description": "What to do when it fires.",
@@ -87,6 +87,11 @@
         ],
         "default": null,
         "description": "This reply's origin_context_id."
+      },
+      "private": {
+        "default": false,
+        "description": "Where private jobs are supported, for a repeating job: read the owner's mail, calendar, tasks, named document outlines, sheets, slide outlines and closed rooms; report only to them.",
+        "type": "boolean"
       },
       "timezone": {
         "anyOf": [

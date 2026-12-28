@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Final
 
+from daimon.core.private_job_words import PRIVATE_JOB_CONFIRMATION
+
 POST_TEXT: Final = (
     "Post a message somewhere other than your reply: to a channel, into a thread, or "
     "as a new thread. Your answer to the person\nin this conversation is your reply, "
@@ -119,8 +121,15 @@ SCHEDULE_TEXT: Final = (
     "runs unattended as its owner, the person asking; a step that needs a person is "
     "refused there. `catch_up` says what happens after downtime: skip (default) or "
     "run-once.\n`deliver` says where a routine's result goes: `here` (this "
-    "conversation, the default), `dm` (the owner's DM, never anyone else's), or a "
-    "channel or thread by name, id or link. A one-time `at` always fires here. Tell "
+    "conversation, the shared job default), `dm` (the owner's DM, the private job "
+    "default, never anyone else's), or a "
+    "channel or thread by name, id or link. Where private jobs are supported, set `private=true` "
+    "for a repeating job "
+    "that reads the owner's mail, calendar, tasks, named document outlines, sheets, "
+    "slide outlines and closed rooms, and reports only to their private chat. "
+    "Only the owner can make it in a chat they started. "
+    f'Confirm: "{PRIVATE_JOB_CONFIRMATION}" '
+    "A one-time `at` always fires here. Tell "
     "the person when it will next fire and that `schedules` can change, pause or "
     'remove it. To be told when something changes ("tell me when the page mentions '
     "us\"), use create_watch instead. Pass this reply's `origin_context_id`."
@@ -131,9 +140,17 @@ SCHEDULE_INPUTS: Final[dict[str, str]] = {
     "at": "ISO 8601 time with a UTC offset.",
     "every": "Cron expression, five fields.",
     "timezone": "IANA timezone for `every`.",
-    "deliver": "here, dm, or a channel or thread by name, id or link.",
+    "deliver": (
+        "here, dm, or a channel or thread by name, id or link. A private job defaults to dm."
+    ),
     "catch_up": "After downtime.",
     "agent": "Which agent runs it; default: the one in this conversation.",
+    "private": (
+        "Where private jobs are supported, for a repeating job: read the owner's "
+        "mail, calendar, tasks, "
+        "named document "
+        "outlines, sheets, slide outlines and closed rooms; report only to them."
+    ),
     "origin_context_id": "This reply's origin_context_id.",
 }
 
@@ -144,7 +161,11 @@ SCHEDULES_TEXT: Final = (
     '`id` from the list, or by a few words of what it does ("the Cedar digest"): one '
     "match is used and named, none or several answer with the candidates and nothing "
     "is changed. Name a watch by its `id`.\n- change (a routine): give `set` with only "
-    "the fields to change, flat and by name: `do`, `every`, `timezone`, `deliver`. "
+    "the fields to change, flat and by name: `do`, `every`, `timezone`, `deliver`, `private`. "
+    "Set `private` to true or false only in a supported chat app the owner started. "
+    "A private job reads the owner's mail, calendar, tasks, named document outlines, "
+    "sheets, slide outlines and closed rooms, and reports only to them. "
+    f'When switching to private, confirm: "{PRIVATE_JOB_CONFIRMATION}" '
     'Example: {"every": "0 10 * * 1", "timezone": "Europe/Berlin"}. Fields you leave '
     "out stay as they are. The answer shows old and new. If an edit gives a private "
     'job a new owner, tell the person: "This job became shared because its owner changed."'
@@ -161,7 +182,8 @@ SCHEDULES_INPUTS: Final[dict[str, str]] = {
     "action": "What to do.",
     "id": "Id from the list, or a few words of what it does.",
     "set": (
-        'For change: only the fields to change, flat, e.g. {"every": "0 10 * * 1", '
+        "For change: only the fields to change, flat, including `private` (true or false), "
+        'e.g. {"every": "0 10 * * 1", '
         '"timezone": "Europe/Berlin"}.'
     ),
     "scope": "For list.",

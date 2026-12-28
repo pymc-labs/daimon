@@ -253,13 +253,21 @@ async def test_an_actions_page_tools_stay_a_chats() -> None:
 
 def test_every_replaced_name_is_a_registered_tool() -> None:
     tools = Path(__file__).resolve().parents[1] / "daimon" / "adapters" / "mcp" / "tools"
-    registered = {
-        node.name
-        for path in tools.rglob("*.py")
-        for node in ast.walk(ast.parse(path.read_text()))
-        if isinstance(node, ast.AsyncFunctionDef)
-        and any("tool" in ast.unparse(d) and "mcp" in ast.unparse(d) for d in node.decorator_list)
-    }
+    registered: set[str] = set()
+    for path in tools.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.AsyncFunctionDef) and any(
+                "tool" in ast.unparse(d) and "mcp" in ast.unparse(d) for d in node.decorator_list
+            ):
+                registered.add(node.name)
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "tool"
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+            ):
+                registered.add(node.args[0].id)
     assert registered >= REPLACED_OWN_TOOLS, sorted(REPLACED_OWN_TOOLS - registered)
     assert not NEW_OWN_TOOLS & REPLACED_OWN_TOOLS
 

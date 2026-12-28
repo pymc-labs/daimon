@@ -207,6 +207,7 @@ def test_export_watermark_is_slot_never_claim_wall_time() -> None:
         "source_routine_id",
         "routine_id",
         "agent_name",
+        "private",
         "cron_expr",
         "timezone",
         "enabled",
@@ -219,6 +220,13 @@ def test_export_watermark_is_slot_never_claim_wall_time() -> None:
         "expected_next_run",
     }
     assert empty["source_routine_id"] is None
+
+
+def test_rollback_export_keeps_private_and_old_exports_default_to_shared() -> None:
+    private = routine_rollback_document([row(private=True)], exported_at=NOW)["routines"][0]
+    assert private["private"] is True
+    old_row = row(private=True).model_dump(exclude={"private"})
+    assert RoutineRow.model_validate(old_row).private is False
 
 
 @pytest.mark.parametrize(

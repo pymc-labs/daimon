@@ -1,0 +1,1 @@
+- **Private jobs.** An owner can save a job that reads closed rooms they can open, reports only to their private chat, and cannot message others or use the web.

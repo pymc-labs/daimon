@@ -157,6 +157,13 @@ def test_routine_controls_carry_the_knows_daimon_hint_unless_held() -> None:
     assert "self_knowledge" not in isolated, "an isolated agent has no Daimon tools"
 
 
+def test_private_routine_controls_name_only_available_docs_tools() -> None:
+    text = render_routine_controls(_row(private=True), platform="discord", knows=True)
+    assert "search_daimon_docs" in text
+    assert "search_tools" not in text
+    assert "read_daimon_source" not in text
+
+
 def test_routine_controls_say_only_that_some_connections_may_work() -> None:
     """Nobody asks in a routine, so nothing says that all of a person's connections work."""
     from daimon.core.self_knowledge import CONNECTIONS_OFF_HINT, RUN_CONNECTIONS_HINT
