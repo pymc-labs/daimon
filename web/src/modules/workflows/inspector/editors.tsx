@@ -6,9 +6,9 @@ import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { cn } from "@/lib/utils"
 import { fileRefs, finishDeliver, keepRequired, ruleAt, rulesOf, setAnswer, setRule, titleOf, toolWrites, upstreamRefs } from "../spec"
-import type { AnswerShape, AskWhere, Catalog, Node } from "../types"
+import type { AnswerShape, AskWhere, Catalog, Node, OtherTools } from "../types"
 import { approverLabel, KIND } from "../kinds"
-import { ANSWER, asOptions, BUILTINS, NETWORK, NOWHERE, NOWHERE_LABEL, OUTCOME, placeOptions, RULES, SESSION, WHERE } from "../options"
+import { ANSWER, asOptions, BUILTINS, NETWORK, NOWHERE, NOWHERE_LABEL, OTHER_TOOLS, OUTCOME, placeOptions, RULES, SESSION, WHERE } from "../options"
 import { OutputTable } from "./OutputTable"
 import { AddButton, Field, Pick, RemoveButton, RouteRows, Section, Segmented, TargetSelect, type EditorProps } from "./parts"
 import { useLocal } from "./useLocal"
@@ -109,6 +109,8 @@ export function AgentEditor(p: EditorProps) {
   const agent = catalog?.agents.find((a) => a.key === key)
   const ids = Array.isArray(n.tools) ? n.tools : (agent?.tool_ids ?? [])
   const rows: [string, string][] = [...(catalog?.tools ?? []).filter((t) => t.writes && ids.includes(t.id)).map((t): [string, string] => [t.id, t.label]), ["*", "Any other write tool"]]
+  const inherited = p.spec.defaults?.other_tools ?? "refuse"
+  const other = n.other_tools ?? inherited
   const personal = n.memory === "personal"
   const asks = !personal && Object.values(rulesOf(n)).some((r) => r === "ask" || r === "propose")
   return (
@@ -135,6 +137,7 @@ export function AgentEditor(p: EditorProps) {
         <div className="space-y-3">
           <Field label="Tools"><Pick value={Array.isArray(n.tools) ? "custom" : "inherit"} ro={ro} onChange={(v) => set((x) => { x.tools = v === "inherit" ? undefined : [] })}
             options={[{ value: "inherit", label: `Inherit (${agent?.tool_ids.length ?? 0})` }, { value: "custom", label: Array.isArray(n.tools) ? `Custom (${n.tools.length})` : "Custom" }]} /></Field>
+          <Field label="Other tools"><Pick value={other} ro={ro} onChange={(v) => set((x) => { x.other_tools = v === inherited ? undefined : (v as OtherTools) })} options={asOptions(OTHER_TOOLS)} /></Field>
           <Field label="Built-ins"><Segmented value={n.builtins ?? "none"} ro={ro} onChange={(v) => set((x) => { x.builtins = v === "none" ? undefined : v })} options={BUILTINS} /></Field>
         </div>
       </Section>

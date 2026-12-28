@@ -34,8 +34,8 @@ from daimon.core.connections.agent_use import (
     for_yes,
     named_for_yes,
 )
-from daimon.core.connections.calls import ByAgent, CallDeps, Result
-from daimon.core.connections.decide import Via
+from daimon.core.connections.calls import ByAgent, CallDeps, Result, Verdict
+from daimon.core.connections.decide import Rule, Via
 from daimon.core.connections.declared import fit
 from daimon.core.connections.model import Offered, Outcome, Person, Reach, Refused
 from daimon.core.connections.skills_knowledge import copy_skill
@@ -98,7 +98,10 @@ class _Approved(Connection):
                 raise ToolError(RUN_UNAVAILABLE)
         if (
             self.proof_missing
-            and (self.only is None or tool in self.only)
+            and tool
+            in attached_reads(self.runtime.settings).get(
+                self.reach.connection.signed_server or "", frozenset()
+            )
             and fit(self.runtime.settings.mcp_identity, self.reach.connection, tool, "run") == "no"
         ):
             raise ToolError(PRIVATE_CONNECTION_PROOF_REFUSAL)
@@ -133,6 +136,17 @@ async def _use(deps: CallDeps, asking: Asking) -> AgentUse:
     return use
 
 
+def _said_yes(verdict: Verdict, approved: frozenset[str]) -> Verdict:
+    """A workflow step's approved tools run with no other yes, unless a rule turns them off."""
+
+    async def said(reach: Reach, tool: Offered, arguments: Mapping[str, JsonValue]) -> Rule:
+        rule = await verdict(reach, tool, arguments)
+        yes = rule != "deny" and f"{reach.handle}/{tool.name}" in approved
+        return "alone" if yes else rule
+
+    return said
+
+
 async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     """What the calling agent may use now."""
     deps, asking = await _asks(runtime, auth)
@@ -144,13 +158,16 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     proven = asking.turn.place.private_run
     attached: Mapping[str, frozenset[str]] = {}
     if private:
-        attached = attached_reads(runtime.settings)
+        attached = attached_reads(
+            runtime.settings, proven_private_run=asking.turn.place.private_run
+        )
         use = private_use(use, attached)
     if asking.step is not None:
         policy, listed = asking.step.policy, asking.step.tools.tool_allowlist
-    caller = ByAgent(
-        asking.turn, inner_verdict(deps.upstream.sessions, policy, asking.turn), private=private
-    )
+    verdict = inner_verdict(deps.upstream.sessions, policy, asking.turn)
+    if asking.step is not None and asking.step.approved:
+        verdict = _said_yes(verdict, asking.step.approved)
+    caller = ByAgent(asking.turn, verdict, private=private)
 
     def using(reach: Reach) -> _Approved | None:
         only = None

@@ -6,6 +6,7 @@ import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from io import StringIO
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -23,7 +24,7 @@ from daimon.adapters.cli.runtime import CliRuntime
 from daimon.adapters.cli.tenant import TenantSelector
 from daimon.core.access_policy import AgentApprovals, TenantAccessPolicy
 from daimon.core.channel_changes import ChannelChangeRefused
-from daimon.core.config import Settings
+from daimon.core.config import GithubReviewsSettings, Settings
 from daimon.core.errors import StoreError
 from daimon.core.features.registry import FEATURES
 from daimon.core.ma_resolver import new_resolver_cache
@@ -121,9 +122,20 @@ def _row(rows: list[dict[str, Any]], key: str) -> dict[str, Any]:
 async def test_list_shows_every_registered_feature(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    rt = _runtime(db_session_factory, [])
     selector = await _tenant(db_session_factory)
-    assert [r["key"] for r in await _rows(rt, selector)] == list(FEATURES)
+    rt = replace(
+        _runtime(db_session_factory, []),
+        settings=_settings().model_copy(
+            update={
+                "github_reviews": GithubReviewsSettings(
+                    workspace_id=uuid.UUID(selector.tenant_id or ""), owners=("owner",)
+                )
+            }
+        ),
+    )
+    keys = [r["key"] for r in await _rows(rt, selector)]
+    assert keys == list(FEATURES)
+    assert keys.index("github_reviews") == keys.index("github") + 1
 
 
 async def test_set_writes_the_tier_the_place_names_and_default_clears_it(

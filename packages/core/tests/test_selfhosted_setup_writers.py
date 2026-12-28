@@ -20,7 +20,9 @@ def _sources() -> set[Path]:
     return {
         path
         for path in _PACKAGES.glob("**/daimon/**/*.py")
-        if "/tests/" not in path.as_posix() and "alembic" not in path.parts
+        if "/tests/" not in path.as_posix()
+        and "alembic" not in path.parts
+        and "testing" not in path.parts
     }
 
 

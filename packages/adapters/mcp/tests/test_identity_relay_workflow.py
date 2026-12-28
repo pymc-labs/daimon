@@ -12,10 +12,10 @@ from daimon.core.audience_facts import RoomFacts
 from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import RelayBinding, routine_destination_key, workflow_revision
-from daimon.core.stores import identity, workflow_runs
+from daimon.core.stores import identity, workflow_runs, workflows
 from daimon.core.stores.routines import create_routine
 from daimon.core.workflows.place import bound_step
-from daimon.testing.workflows import World, make_world
+from daimon.testing.workflows import NOW, World, make_world
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .test_identity_relay import OWNER, SERVER, _Person, _token, _tool_call
@@ -181,3 +181,32 @@ async def test_each_running_step_and_item_signs_its_own_lane(db_session: AsyncSe
     ], "the workflow's revision, not the step's"  # fmt: skip
     await _sql(world.sm, "UPDATE workflow_runs SET mode = 'test' WHERE id = :id", id=run.id)
     assert await signed(step_lane) == (flow, None), "no approval covers a test run"
+
+
+async def test_a_running_step_keeps_its_version_until_the_workflow_is_paused(
+    db_session: AsyncSession,
+) -> None:
+    """A newer version never cuts off a run already going, which answers to its own version."""
+    world, run_id, lane = await _running(db_session, {"at": "555"})
+    async with world.sm.begin() as s:
+        flow = await workflows.get_workflow(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+        assert flow is not None and flow.draft_spec is not None
+        await workflows.publish_version(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, spec=flow.draft_spec,
+            spec_hash="next", source="web", published_by=world.owner, now=NOW,
+        )  # fmt: skip
+
+    async def bound() -> bool:
+        async with world.sm() as s:
+            step = await bound_step(
+                s, tenant_id=world.tenant_id, run_id=run_id, execution_id=lane_grant(run_id, lane)
+            )
+        return step is not None
+
+    assert await bound(), "the run goes on under the version it started with"
+    await _sql(
+        world.sm, "UPDATE workflows SET status = 'paused' WHERE id = :id", id=world.workflow_id
+    )
+    assert not await bound(), "a paused workflow stops it"

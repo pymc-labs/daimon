@@ -21,6 +21,7 @@ import structlog
 from daimon.core import delivery as delivery_loop
 from daimon.core.billing_panel import fmt_usd
 from daimon.core.config import DirectMessagePolicy, Settings
+from daimon.core.connections.declared import declared_policy
 from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.routine_files import files_cut_note
 from daimon.core.stores import (
@@ -30,7 +31,12 @@ from daimon.core.stores import (
     workflow_waits,
     workflows,
 )
-from daimon.core.stores.workflow_run_events import NewEvent, append_events, posted_links
+from daimon.core.stores.workflow_run_events import (
+    NewEvent,
+    append_events,
+    posted_links,
+    step_events,
+)
 from daimon.core.stores.workflow_runs import AttemptRow, RunRow, StepRow, StepWrite
 from daimon.core.workflows import asks, board, callbacks, delivery, engine, run_views
 from daimon.core.workflows.asks import Ask
@@ -72,7 +78,7 @@ from daimon.core.workflows.spec import (
 from daimon.core.workflows.state import STATE_LIMIT, merged, reads_of
 from daimon.core.workflows.step_errors import classify_step_error
 from daimon.core.workflows.taint import Catalog, SkillPin, catalog_of
-from daimon.core.workflows.unattended import may_run_again
+from daimon.core.workflows.unattended import CHANGE_FAILED, CHANGE_SENT, may_run_again
 from pydantic import JsonValue
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -97,6 +103,10 @@ _ASK_STEP_CANCELLED: Final = "Closed: this step was cancelled."
 QUEUE_LIMIT: Final = 100
 #: How many runs deep a chain of event or call starts may go.
 MAX_CHAIN_DEPTH: Final = workflow_runs.MAX_CHAIN_DEPTH
+MAY_HAVE_CHANGED: Final = (
+    "This step sent a change to company data and then stopped. Check what changed before you "
+    "run it again."
+)
 
 
 def account_actor(account_id: uuid.UUID) -> str:
@@ -109,6 +119,7 @@ class Start:
     inputs it reuses. Test runs use the draft, with `pinned` outputs reused for nodes."""
 
     workflow_id: uuid.UUID
+    #: Whom a test run acts as. A live one acts as its version's maker.
     run_as_account_id: uuid.UUID | None
     triggered_by: dict[str, Any]
     trigger_kind: str = "manual"
@@ -152,6 +163,8 @@ class StepWork:
     place: Place | None = None
     #: The version's agents' tools as published, for the exposure check.
     catalog: Catalog | None = None
+    #: Its maker approved untrusted data reaching what it writes.
+    outside_approved: bool = False
 
 
 #: The ids of a step's agent and environment.
@@ -276,6 +289,8 @@ class Loaded:
     dm_policies: Mapping[uuid.UUID, DirectMessagePolicy] = field(
         default_factory=dict[uuid.UUID, DirectMessagePolicy]
     )
+    #: The steps whose writes untrusted data may reach (`untrusted_waiver` grants).
+    outside: frozenset[str] = frozenset()
 
     def views(self) -> list[StepView]:
         return [_view(s) for s in self.steps]
@@ -371,8 +386,16 @@ async def _load(session: AsyncSession, settings: Settings, run: RunRow, now: dat
     )
     steps = await workflow_runs.list_steps(session, run.id)
     pins = {k: SkillPin.model_validate(v) for k, v in skills.items()}
-    catalog = catalog_of(settings.tool_safety, agent_tools, pins or None)
-    return Loaded(run, workflow, spec, steps, facts, catalog, settings.direct_message_policies)
+    policy = await declared_policy(session, settings, run.tenant_id)
+    catalog = catalog_of(policy, agent_tools, pins or None)
+    held = (
+        await workflow_runs.live_grants(session, workflow_id=run.workflow_id, version=run.version)
+        if run.mode == "live"
+        else []
+    )
+    outside = frozenset(g.node_id for g in held if g.kind == "untrusted_waiver" and g.node_id)
+    dms = settings.direct_message_policies
+    return Loaded(run, workflow, spec, steps, facts, catalog, dms, outside)
 
 
 def lane_of(work: StepWork) -> str:
@@ -429,8 +452,8 @@ async def running_agent_node(
     tenant_id: uuid.UUID,
     run_id: uuid.UUID,
     execution_id: uuid.UUID | None,
-) -> AgentNode | None:
-    """The node of the agent step `running_agent_work` finds, read from the run, its spec, its
+) -> tuple[Spec, AgentNode] | None:
+    """The spec and node of the agent step `running_agent_work` finds, read from the run, its
     steps and items and the attempt only, without the workflow, facts, places and catalogue a
     step's decider needs. Daimon's server lists a step's tools by it on each `tools/list`."""
     run = await _running_run(session, tenant_id=tenant_id, run_id=run_id)
@@ -442,7 +465,18 @@ async def running_agent_node(
         return None
     node = node_of(spec, found[0])
     assert isinstance(node, AgentNode), "`lane_step` finds only agent steps"
-    return node
+    return spec, node
+
+
+async def maker_of(session: AsyncSession, run: RunRow) -> uuid.UUID | None:
+    """Who published the version the run runs, whose access its steps use; a test run's tester.
+    None when they left."""
+    if run.mode != "live":
+        return run.run_as_account_id
+    version = await workflows.get_version(
+        session, tenant_id=run.tenant_id, workflow_id=run.workflow_id, number=run.version
+    )
+    return None if version is None else version.maker_account_id
 
 
 async def running_action_tool(
@@ -485,6 +519,7 @@ async def running_agent_work(
         {},
         loaded.place(),
         loaded.catalog,
+        step.node_id in loaded.outside,
     )
     return work, attempt.id
 
@@ -1228,20 +1263,27 @@ async def start_run(
             if row is None:
                 return Refusal("not_found", f"Version {version} of this workflow is gone.")
             spec_document, skills = row.spec, row.skills or {}
+            if start.mode == "live":
+                start = replace(start, run_as_account_id=row.maker_account_id)
+        starter = start.triggered_by.get("account_id")
+        presser = uuid.UUID(starter) if isinstance(starter, str) else None
         source_steps = await workflow_runs.list_steps(session, source.id) if source else []
         if (
             source is not None
-            and source.run_as_account_id != start.run_as_account_id
+            and source.run_as_account_id != presser
             and (await run_spec(session, source)).sealed
         ):
             return Refusal("sealed", "Only the person a sealed run ran as can rerun it.")
-        if source is not None and await hides_output(session, source, start.run_as_account_id):
+        if source is not None and await hides_output(session, source, presser):
             # Another person's fork reuses none of the run-as person's private results.
             hidden = secret_steps(await run_spec(session, source))
             source_steps = [s for s in source_steps if s.node_id not in hidden]
         spec = parse_spec(spec_document)
+        by_hand = start.trigger_kind in ("manual", "mention")
         if spec.sealed and (
-            start.run_as_account_id is None or start.run_as_account_id != workflow.owner_account_id
+            start.run_as_account_id is None
+            or start.run_as_account_id != workflow.owner_account_id
+            or (by_hand and presser != workflow.owner_account_id)
         ):
             # Its runs show only to the person they run as: never another's access.
             return Refusal("sealed", "A sealed workflow runs only as its owner.")
@@ -1565,6 +1607,7 @@ async def execute(
             | item_context(loaded.spec, claimed.step),
             loaded.place(),
             loaded.catalog,
+            claimed.step.node_id in loaded.outside,
         )
         try:
             outcome = await executor(work)
@@ -1607,6 +1650,60 @@ async def _locked_step(
     return run, step
 
 
+@dataclass(frozen=True)
+class StepChange:
+    """One change an agent step's attempt sends to a company data server."""
+
+    run_id: uuid.UUID
+    step_id: uuid.UUID
+    step_key: str
+    attempt_id: uuid.UUID
+    tool: str
+    #: The digest of its server, tool and arguments, whatever order those came in.
+    change: str
+
+    def event(self, kind: str) -> NewEvent:
+        data = {"tool": self.tool, "change": self.change, "attempt": str(self.attempt_id)}
+        return NewEvent(kind, self.step_key, data)
+
+
+async def maybe_changed(session: AsyncSession, step: StepRow, attempt_id: uuid.UUID) -> set[str]:
+    """The changes this attempt sent that may have been made: all but those known to have
+    changed nothing. Daimon never sends one of them again by itself."""
+    made: set[str] = set()
+    for e in await step_events(
+        session, step.run_id, step_key=key_of(step), types=[CHANGE_SENT, CHANGE_FAILED]
+    ):
+        if e.data["attempt"] == str(attempt_id):
+            (made.add if e.type == CHANGE_SENT else made.discard)(e.data["change"])
+    return made
+
+
+async def send_change(
+    sm: Sessions, change: StepChange, *, now: datetime
+) -> Literal["ended", "repeat"] | None:
+    """Save that `change` is about to leave, or say why it may not: its attempt ended, or sent
+    it before and it may have been made. Nothing leaves before this commits."""
+    async with sm.begin() as session:
+        held = await _locked_step(session, change.step_id, None, "running")
+        attempt = await workflow_runs.running_attempt(session, change.step_id)
+        if held is None or attempt is None or attempt.id != change.attempt_id:
+            return "ended"
+        if change.change in await maybe_changed(session, held[1], attempt.id):
+            return "repeat"
+        await append_events(
+            session, run_id=change.run_id, events=[change.event(CHANGE_SENT)], actor=ENGINE, at=now
+        )
+    return None
+
+
+async def fail_change(sm: Sessions, change: StepChange, *, now: datetime) -> None:
+    """`change` was saved as sent, and certainly changed nothing."""
+    async with sm.begin() as session:
+        events = [change.event(CHANGE_FAILED)]
+        await append_events(session, run_id=change.run_id, events=events, actor=ENGINE, at=now)
+
+
 async def settle(
     sm: Sessions,
     settings: Settings,
@@ -1630,6 +1727,11 @@ async def settle(
                 outcome = engine.Failed("fatal", f"The run's step results passed {cap} bytes.")
         attempts = await workflow_runs.list_attempts(session, step_id)
         number = attempts[-1].number if attempts else 1
+        loaded = await _load(session, settings, run, now)
+        delay = _retry_delay_s(settings, node_of(loaded.spec, step), number, outcome)
+        if delay is not None and attempts and await maybe_changed(session, step, attempts[-1].id):
+            # A new attempt knows nothing of the change, so a person decides.
+            outcome, delay = engine.Unknown(MAY_HAVE_CHANGED), None
         failed = isinstance(outcome, engine.Failed)
         await workflow_runs.finish_attempt(
             session,
@@ -1643,8 +1745,6 @@ async def settle(
             error_class=outcome.error_class if isinstance(outcome, engine.Failed) else None,
             error_message=_cut(outcome.message) if isinstance(outcome, engine.Failed) else None,
         )
-        loaded = await _load(session, settings, run, now)
-        delay = _retry_delay_s(settings, node_of(loaded.spec, step), number, outcome)
         if delay is not None and isinstance(outcome, engine.Failed):
             await _retry_later(
                 session,
@@ -1709,7 +1809,7 @@ async def _park(
     blocked: Refusal | None = None,
 ) -> None:
     """The step waits on `park`'s wait. Its attempt runs on (a question resumes it), except
-    a blocked step's, which a recheck runs again."""
+    a blocked step's, which a recheck runs again unless it may have changed company data."""
     async with sm.begin() as session:
         held = await _locked_step(session, claimed.step.id, claimed.step.generation, "running")
         if held is None:
@@ -1717,6 +1817,8 @@ async def _park(
         run, step = held
         kind = park.kind
         if blocked:
+            attempt = await workflow_runs.running_attempt(session, step.id)
+            changed = attempt is not None and await maybe_changed(session, step, attempt.id)
             await workflow_runs.finish_attempt(
                 session,
                 step_id=step.id,
@@ -1725,6 +1827,10 @@ async def _park(
                 error_class="gate",
                 error_message=blocked.message,
             )
+            if changed:
+                loaded = await _load(session, settings, run, now)
+                await _resolve(session, loaded, step, engine.Unknown(MAY_HAVE_CHANGED), now=now)
+                return
         events: list[Event] = []
         if park.wait is None:
             wait = await workflow_runs.open_wait(

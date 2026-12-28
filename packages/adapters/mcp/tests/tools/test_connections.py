@@ -212,26 +212,52 @@ async def test_only_who_manages_a_connection_reads_its_address(scene: Scene) -> 
     assert managed.address == "https://docs.example.com/mcp"
 
 
-async def test_an_admin_only_tool_refuses_a_member(scene: Scene) -> None:
-    handle = await _added_by(scene, scene.member)
+async def test_only_whoever_added_it_or_an_admin_sets_what_it_may_do(scene: Scene) -> None:
+    mine = await _added_by(scene, scene.member)
+    theirs = await _added_by(scene, scene.admin, "Wiki")
     with pytest.raises(ToolError, match="Only an admin"):
         await tool.list_connection_calls_impl(scene.runtime, scene.member, None, None)
     async with scene.runtime.session_factory.begin() as session:
-        (conn,) = await store.list_connections(session, tenant_id=scene.tenant_id)
-        await store.note_tools(
-            session, tenant_id=scene.tenant_id, connection_id=conn.id,
-            listed=[store.ToolNote("search", "read", {})],
-        )  # fmt: skip
-    for change in ({"tools": {"search": "full"}}, {"preapproved": True}, {"outside": True}):
-        with pytest.raises(ToolError, match="[Aa]n admin"):
+        for conn in await store.list_connections(session, tenant_id=scene.tenant_id):
+            await store.add_share(
+                session, tenant_id=scene.tenant_id, connection_id=conn.id, audience="everyone",
+                requested_by=None,
+            )  # fmt: skip
+            await store.note_tools(
+                session, tenant_id=scene.tenant_id, connection_id=conn.id,
+                listed=[store.ToolNote("search", "read", {})],
+            )  # fmt: skip
+    changes = ({"tools": {"search": "full"}}, {"preapproved": True}, {"outside": True},
+               {"channels": ["100000000000000001"]}, {"anywhere": True})  # fmt: skip
+    for change in changes:
+        with pytest.raises(ToolError, match="Only the person who added it or an admin"):
             await tool.change_connection_impl(
-                scene.runtime, await scene.carded(scene.member), connection=handle, **change
+                scene.runtime, await scene.carded(scene.member), connection=theirs, **change
             )
+        with pytest.raises(ToolError, match="Only the person who added it or an admin"):
+            await tool.list_connection_calls_impl(scene.runtime, scene.member, theirs, None)
     async with scene.runtime.session_factory() as session:
-        (now,) = await store.list_connections(session, tenant_id=scene.tenant_id)
-        (row,) = await store.list_tools(session, tenant_id=scene.tenant_id, connection_id=conn.id)
-    assert not now.preapproved and not now.outside
-    assert row.level is None, "who added it did not set it by any of these"
+        found = {c.key: c for c in await store.list_connections(session, tenant_id=scene.tenant_id)}
+    assert not found[theirs].preapproved and not found[theirs].outside
+    assert found[theirs].only_in is None
+
+    await tool.list_connection_calls_impl(scene.runtime, scene.member, mine, None)
+    for change in changes[:3] + changes[4:]:
+        await tool.change_connection_impl(
+            scene.runtime, await scene.carded(scene.member), connection=mine, **change
+        )
+    async with scene.runtime.session_factory() as session:
+        (row,) = [
+            t for c in await store.list_connections(session, tenant_id=scene.tenant_id)
+            if c.key == mine
+            for t in await store.list_tools(session, tenant_id=scene.tenant_id, connection_id=c.id)
+        ]  # fmt: skip
+        conn = next(
+            c for c in await store.list_connections(session, tenant_id=scene.tenant_id)
+            if c.key == mine
+        )  # fmt: skip
+    assert row.level == "full" and conn.preapproved and conn.outside
+    assert conn.only_in is None, "anywhere, the last of them"
 
 
 async def test_sharing_reaches_a_member_who_has_not_used_daimon_but_no_one_else(

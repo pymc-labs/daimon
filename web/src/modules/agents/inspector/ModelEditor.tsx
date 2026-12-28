@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils"
 import { EFFORT_LABEL, priceLine } from "../lib"
 import { ModelPreviewPanel } from "../ModelPreviewPanel"
 import type { Backend, CatalogModel, Effort } from "../types"
+import { HostsField } from "./HostsField"
 import { usePendingPreview } from "../usePendingPreview"
 import { Field, Section, type Props } from "./parts"
 
@@ -84,6 +85,7 @@ export function ModelEditor({ agent, config, catalog, ro, update }: Props) {
               </ToggleGroup>
             </Reason>
           </Field>
+          <HostsField rule={m.hosts} hosts={cur?.hosts ?? []} ro={ro} onChange={(rule) => update((c) => { c.model.hosts = rule }, 0)} />
           <Field label="Fast mode">
             <Reason reason={noFast}>
               <span className="flex items-center gap-3">

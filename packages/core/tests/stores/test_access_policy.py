@@ -790,10 +790,6 @@ WRITERS: dict[str, str] = {
         "a connection shared with a Space: that Space's `mcp_servers` alone, by design "
         "(`core/tests/connections/test_declared.py`)"
     ),
-    "core/daimon/core/channel_backend.py": (
-        "a backend allow-list: `model_validate` of the loaded policy's dump with the new list, "
-        "as `invokers` writes"
-    ),
     "adapters/cli/daimon/adapters/cli/commands/tenants.py": (
         "`daimon tenants access-policy set`: `model_validate` of the loaded policy's dump with "
         "the changes, as `invokers` writes"
@@ -801,10 +797,6 @@ WRITERS: dict[str, str] = {
     "adapters/cli/daimon/adapters/cli/commands/spaces.py": (
         "the Spaces file's apply, which writes the Spaces anew by design "
         "(`adapters/cli/tests/commands/test_spaces.py`)"
-    ),
-    "core/daimon/core/evals/runner/turns.py": (
-        "the eval workspace enables the backend an arm names: `model_copy` of the loaded policy "
-        "with one more backend, as `approval_gate` writes"
     ),
     "adapters/discord/daimon/adapters/discord/agent_setup/permissions_view.py": (
         "the setup roles: `model_copy` of the loaded policy with new role lists, as "

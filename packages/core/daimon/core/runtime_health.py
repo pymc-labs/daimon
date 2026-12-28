@@ -166,6 +166,8 @@ async def log_health_once(
     turns: Callable[[], tuple[int, int | None]],
     interval_s: float = 30,
 ) -> None:
+    from daimon.core.selfhosted_setup import harness_status
+
     counts, remaining = take_anthropic_window()
     global_turns, per_tenant_max = turns()
     pool = cast(QueuePool, engine.sync_engine.pool)
@@ -183,6 +185,7 @@ async def log_health_once(
         turns_in_flight={"global": global_turns, "per_tenant_max": per_tenant_max},
         # Depth now plus the waits of turns started this window (p50/p95/max).
         turn_queue=take_queue_window(),
+        selfhosted_harness=harness_status(),
     )
     if process == "discord":
         fields["discord_ratelimits"] = take_discord_ratelimit_window()
@@ -253,8 +256,14 @@ async def stall_watch(stall_s: float = 1.0) -> AsyncIterator[None]:
 
 
 def log_runtime_started(process: str) -> None:
-    """Once per process start: which process, and which build."""
-    structlog.get_logger().info("runtime.started", process=process, release=current_release())
+    """Once per process start: which process and build, and a half-configured harness."""
+    from daimon.core.selfhosted_setup import harness_on, harness_problem
+
+    log = structlog.get_logger()
+    log.info("runtime.started", process=process, release=current_release())
+    problem = harness_problem()
+    if problem is not None and harness_on(None):
+        log.warning("selfhosted.harness_misconfigured", process=process, problem=problem)
 
 
 @asynccontextmanager

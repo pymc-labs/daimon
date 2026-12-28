@@ -164,7 +164,7 @@ class WorkflowSnapshot:
     made_in: dict[str, Any] | None
     converted_from: dict[str, Any] | None
     spec: dict[str, Any]
-    published_by: uuid.UUID | None
+    maker: uuid.UUID | None
     next_fire_at: datetime | None
     last_fired_slot: datetime | None
     seeded_after: datetime | None
@@ -403,6 +403,7 @@ def translate(snap: RoutineSnapshot, *, now: datetime, stuck_after: timedelta) -
                 "note": NOTE,
                 "source": "routine",
                 "published_by_account_id": owner,
+                "maker_account_id": owner,
                 "published_at": now,
             },
         ),
@@ -534,7 +535,7 @@ def untranslate(snap: WorkflowSnapshot, *, now: datetime) -> Move | Refusal:
         not isinstance(prompt, str)
         or not _same_shape(snap, cf, prompt)
         or str(snap.owner_account_id) != str(owner)
-        or str(snap.published_by) != str(owner)
+        or str(snap.maker) != str(owner)
     ):
         return Refusal("changed")
     if snap.active_runs or any(d.status == "claimed" for d in snap.deliveries):

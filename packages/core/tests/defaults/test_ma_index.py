@@ -15,11 +15,17 @@ from daimon.core.defaults.ma_index import (
     list_skills_lenient,
     list_skills_strict,
 )
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.errors import SkillsListTruncatedError
+from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.builders import skill_listed
+from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
+from mux.contracts.ids import ModelRef
+from mux.contracts.resources import AgentSpec
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic as build_fake_anthropic_http
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _TENANT = uuid.UUID("70121a77-33ce-566b-a2ee-47d93bc422ae")
 _OTHER_TENANT = uuid.UUID("00000000-0000-0000-0000-000000000002")
@@ -416,3 +422,19 @@ async def test_agent_id_in_tenant_when_named_by_id_or_name_then_only_the_tenants
     assert await resolve("agent_theirs") is None, "another tenant's agent"
     assert await resolve("daimon") == "agent_mine", "a name resolves to its id"
     assert await resolve("ghost") is None, "an unknown name"
+
+
+async def test_agent_id_in_tenant_when_given_a_daimon_records_id_then_its_own_team_resolves(
+    db_session: AsyncSession,
+) -> None:
+    tenant, other = await make_tenant(db_session), await make_tenant(db_session)
+    await db_session.commit()
+    records = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+    spec = AgentSpec(name="aria", model=ModelRef(provider="selfhosted", id="m"))
+    made = await SelfHostedAgents(records).create(owned_scope(tenant.id, None), spec, key="a")
+
+    async def resolve(tenant_id: uuid.UUID) -> str | None:
+        return await agent_id_in_tenant(None, tenant_id=tenant_id, ref=made.ref.id, records=records)
+
+    assert await resolve(tenant.id) == made.ref.id
+    assert await resolve(other.id) is None, "another team's agent"

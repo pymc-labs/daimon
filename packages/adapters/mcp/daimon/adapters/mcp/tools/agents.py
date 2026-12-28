@@ -73,6 +73,7 @@ from daimon.core.agent_ownership import (
 from daimon.core.agent_servers import definition_servers
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.authz import Surface
+from daimon.core.backend_refusals import refusal_card
 from daimon.core.confirmation import agent_loss_word
 from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER
@@ -182,6 +183,8 @@ class AgentInfo(BaseModel):
     # ``model`` stays its own (Claude) model, the one update_agent changes.
     provider: Provider | None = Field(default=None, exclude_if=lambda value: value is None)
     active_model: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    hosts: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    """Who may run its model, in plain words, when the agent is held to some hosts."""
 
     @classmethod
     def from_ma(
@@ -240,6 +243,8 @@ async def _with_providers(
 ) -> list[AgentInfo]:
     """Each agent's own provider setting, as the next conversation with it uses it."""
     from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.model_hosts import hosts_words
+    from daimon.core.selfhosted_models import load_model_offer, model_hosts_of
     from daimon.core.stores import agent_backends
     from mux.profiles import fixed_default_model
 
@@ -250,6 +255,17 @@ async def _with_providers(
     }
     async with runtime.session_factory() as session:
         settings = await agent_backends.current_many(session, auth.tenant_id, set(ids.values()))
+        held = any(setting.hosts is not None for setting in settings.values())
+        offer = (
+            await load_model_offer(
+                session,
+                auth.tenant_id,
+                settings=runtime.settings,
+                now=datetime.datetime.now(datetime.UTC),
+            )
+            if held
+            else None
+        )
     placed: list[AgentInfo] = []
     for info in infos:
         setting = settings.get(ids[info.id])
@@ -258,7 +274,14 @@ async def _with_providers(
             placed.append(info.model_copy(update={"provider": DEFAULT_BACKEND}))
             continue
         active = setting.model or fixed_default_model(backend)
-        placed.append(info.model_copy(update={"provider": backend, "active_model": active}))
+        hosts = (
+            hosts_words(setting.hosts, model_hosts_of(offer, backend, setting.model))
+            if setting.hosts is not None
+            else None
+        )
+        placed.append(
+            info.model_copy(update={"provider": backend, "active_model": active, "hosts": hosts})
+        )
     return placed
 
 
@@ -1619,6 +1642,10 @@ def _backend_switch_refusal(
             + (provider_name(current) if current is not None else "its current provider")
             + "."
         )
+    elif isinstance(refused, channel_backend.AgentBackendRefused) and (
+        reason in channel_backend.HOST_REFUSALS
+    ):
+        text = refusal_card(refused)[0]
     elif reason == "source_context_unavailable":
         text = _CARD_GAP_WORDS.get(
             getattr(refused, "detail", None) or reason,
@@ -1644,10 +1671,11 @@ def _backend_switch_refusal(
                 "I couldn't match you to an account here. Send a message first, then retry."
             ),
             "admin_required_for_shared_threads": f"Sharing threads in every channel needs {admin}.",
-            "feature_disabled": f"Choosing a model provider is turned off. Ask {admin}.",
-            "backend_not_allowed": (
-                f"{provider} isn't allowed in this {space}. Ask {admin} to allow it."
+            "admin_required_for_hosts": (
+                f"Changing who runs the model of '{agent_name}' needs {admin}."
             ),
+            "feature_disabled": f"Choosing a model provider is turned off. Ask {admin}.",
+            "provider_not_configured": f"{provider} isn't set up on this Daimon install yet.",
             "model_not_selectable": f"That model isn't available on {provider}. Pick another.",
             "profile_not_selectable": f"That model isn't available on {provider}. Pick another.",
             "effort_not_offered": f"Models on {provider} have no effort setting here.",
@@ -1927,6 +1955,8 @@ async def _request_agent_backend_switch_impl(
     unsaved_work: Literal["copy", "leave"] | None = None,
     handoff_summary: str | None = None,
     effort: Effort | None = None,
+    hosts: tuple[str, ...] | None = None,
+    hosts_keep_no_data: bool | None = None,
 ) -> AgentBackendSwitchInfo:
     """Switch `agent_name` to `target_backend` at once, like a model change.
 
@@ -1953,6 +1983,7 @@ async def _request_agent_backend_switch_impl(
     )
     from daimon.core.channel_backend import BackendActor, load_backend_agent, make_backend_service
     from daimon.core.confirmation import settings_line, stated_settings
+    from daimon.core.model_hosts import hosts_words, named_rule
     from daimon.core.switch_card import switch_lines
     from daimon.core.turn.notices import conversations_follow_line, uses_phrase
     from pydantic import ValidationError
@@ -2030,10 +2061,17 @@ async def _request_agent_backend_switch_impl(
             thread_mode is not None or required_capabilities is not None or effort is not None
         )
         profile: str | None = None
+        now = await service.current(agent)
+        known_hosts = await service.hosts(auth.tenant_id, target_backend, model)
+        try:
+            rule = named_rule(hosts, hosts_keep_no_data, known_hosts, now.hosts if now else None)
+        except ValueError as exc:
+            raise ToolError(f"{exc} Nothing changed.") from exc
+        settings_stated = settings_stated or rule is not None
         if settings_stated:
             # Stating settings replaces the agent's own, so what the call leaves out stays
             # as the agent has it: an effort set earlier survives a thread-mode change.
-            kept = channel_backend.AgentSettings.of(await service.current(agent))
+            kept = channel_backend.AgentSettings.of(now)
             if target_backend != DEFAULT_BACKEND:
                 offered = await service.efforts(auth.tenant_id, target_backend, model)
                 effort = effort or (kept.effort if kept.effort in offered else None)
@@ -2045,13 +2083,14 @@ async def _request_agent_backend_switch_impl(
             if thread_mode is None and required_capabilities is None:
                 thread_mode = kept.thread_mode
                 required_capabilities = tuple(kept.requires or ()) or None
-        settings = stated_settings(thread_mode, required_capabilities, effort, profile)
+        settings = stated_settings(thread_mode, required_capabilities, effort, profile, rule)
         preview = await service.preview(agent, target_backend, model, settings)
         if not preview.allowed:
             raise ToolError("That model provider isn't turned on here. Nothing changed.")
         if awaiting is None and (current := await service.current(agent)) is not None:
-            same_settings = settings is None or settings == channel_backend.AgentSettings.of(
-                current
+            same_settings = settings is None or (
+                settings.keeping_hosts(current).facts()
+                == channel_backend.AgentSettings.of(current).facts()
             )
             if (
                 same_settings
@@ -2169,6 +2208,7 @@ async def _request_agent_backend_switch_impl(
         summary = " ".join(
             (
                 f"{agent_name} now uses {uses_phrase(target_backend, model)}.",
+                *((f"Who may run it: {hosts_words(rule, known_hosts)}.",) if rule else ()),
                 f"New conversations with {agent_name} use it.",
                 conversations_follow_line(agent_name, target_backend, on_now),
                 moved,
@@ -2526,6 +2566,8 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             unsaved_work: Literal["copy", "leave"] | None = None,
             handoff_summary: Annotated[str | None, Field(max_length=2000)] = None,
             effort: Effort | None = None,
+            hosts: tuple[str, ...] | None = None,
+            hosts_keep_no_data: bool | None = None,
         ) -> AgentBackendSwitchInfo:
             """Change an agent's model to another provider's.
 
@@ -2571,7 +2613,12 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             ``required_capabilities`` (a channel that can't give one refuses the turn).
             Pass both together; an omitted one returns to the default. ``effort``
             (low, medium or high) sets the reasoning effort on OpenAI and Gemini; the
-            agent keeps its own effort unless you pass one. To change only
+            agent keeps its own effort unless you pass one. ``hosts`` names the companies
+            that may run a self-hosted model ("only Cerebras": ["Cerebras"]; "any host":
+            ["any"]) and ``hosts_keep_no_data`` holds it to hosts that keep no data, by the
+            gateway's own word. Every reply of the agent then obeys, and a model they don't
+            run is refused; an unknown name returns the choices. Loosen it only when the
+            person asks. Say "host", never "provider routing" or "ZDR". To change only
             settings, pass the agent's current target_backend and model.
             """
             del preview_digest, accepted_drops  # An older caller's second call; ignored.
@@ -2589,4 +2636,6 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 unsaved_work=unsaved_work,
                 handoff_summary=handoff_summary,
                 effort=effort,
+                hosts=hosts,
+                hosts_keep_no_data=hosts_keep_no_data,
             )

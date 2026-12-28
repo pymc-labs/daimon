@@ -659,11 +659,16 @@ def normalize_error(error: Exception) -> ProviderError:
             retry_after_s=None if code == "quota_zero" else bounded_retry_after(retry_delay(error)),
         )
     category = categories.get(status or 0, "upstream")
+    body = getattr(error, "body", None) or getattr(error, "details", None)
+    explicit_error = isinstance(body, dict) and isinstance(
+        cast(dict[str, object], body).get("error"), dict
+    )
     return ProviderError(
         category,
         retryable=status == 429 or (status is not None and status >= 500),
         native_code="503" if status == 503 else None,
         native_error_code=http,
+        native_param="error_body" if status == 503 and explicit_error else None,
         retry_after_s=bounded_retry_after(retry_delay(error)) if status == 429 else None,
     )
 

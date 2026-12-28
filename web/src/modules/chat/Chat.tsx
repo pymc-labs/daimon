@@ -12,7 +12,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { QueryState } from "@/components/QueryState"
 import { Skeleton } from "@/components/ui/skeleton"
 import { api, ApiError } from "@/lib/api"
-import { usd } from "@/lib/format"
+import { modelLabel, usd } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { useCan, useChatAgents, useMe, useSessions } from "@/lib/hooks"
 import type { AgentRef, ChatSession, CreditMeter } from "@/lib/types"
@@ -76,7 +76,7 @@ export function NewChat() {
                 <h1 className="mt-3 text-2xl font-semibold tracking-tight">{agent.name}</h1>
                 <div className="mt-1 flex flex-wrap justify-center gap-x-2 text-sm text-muted-foreground">
                   {agent.description && <span>{agent.description}</span>}
-                  {agent.model && <span>{agent.model}</span>}
+                  {agent.model && <span>{modelLabel(agent.model)}</span>}
                 </div>
               </div>
               {out && <div className="mb-3">{card}</div>}

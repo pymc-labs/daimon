@@ -276,7 +276,9 @@ async def _agent_text(
         records=sm,
     )
     model = agent.model.id
-    async with open_side_calls(sm, row.tenant_id, provider, settings=settings) as side_calls:
+    async with open_side_calls(
+        sm, row.tenant_id, provider, agent_id=row.agent_id, settings=settings
+    ) as side_calls:
         done = await auxiliary_complete(
             anthropic,
             provider=provider,

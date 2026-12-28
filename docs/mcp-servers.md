@@ -140,7 +140,7 @@ The token carries these claims:
 | `routine` | the routine whose run posts to `channel` |
 | `wake` | why a call with no new message runs |
 | `rev`, `routine_name` | with `routine`: a hash of its prompt, owner, agent name and destination (none while paused), and its name |
-| `owner` | with a channel or thread `routine`, or a workflow's agent step: the routine's owner or the person the run is for, not an asker |
+| `owner` | with a channel or thread `routine`, or a workflow's agent step: the routine's owner or whoever published the workflow, not an asker |
 | `chat` | `agent`, in [an agent chat](unattended.md#an-agent-chat) |
 
 A call from a coding tool signs the person as `sub`, their workspace as `ws`, an all-zero `agent` and no place. A call from an agent also signs that agent and its place.
@@ -186,8 +186,8 @@ Set `channel_scoped: false` when the server checks the asker and place on every 
 When all their relays set it, agents keep normal memory and sessions and can recall information in other channels.
 Existing conversations keep their limits until `/new`. Remove the key before rolling back to a release that rejects it.
 
-[Stricter rules](outside-people.md#signed-servers-on-openai-and-gemini) apply on OpenAI
-and Gemini.
+[Stricter rules](outside-people.md#signed-servers-on-other-providers) apply to agents
+off Claude.
 
 ### Prepare and check a signed receiver
 

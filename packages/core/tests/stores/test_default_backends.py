@@ -1,18 +1,19 @@
-"""A deployment key makes a provider available to every tenant that never chose a list."""
+"""A provider is on in every team exactly when the deployment has it configured."""
 
 from __future__ import annotations
 
 import json
+import re
+import uuid
 from pathlib import Path
 
 import pytest
-from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.provider_keys import (
-    DEFAULT_KEY_ENV,
-    default_enabled_backends,
-    deployment_keyed_providers,
+from daimon.core.provider_keys import DEFAULT_KEY_ENV, deployment_keyed_providers
+from daimon.core.stores.access_policy import (
+    configured_providers,
+    load_backend_policy,
+    set_access_policy,
 )
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.testing.factories import make_tenant
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,14 +28,11 @@ def no_deployment_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", raising=False)
 
 
-def test_without_deployment_keys_only_anthropic_is_keyed() -> None:
-    assert deployment_keyed_providers() == {"anthropic"}
-
-
 @pytest.mark.parametrize("blank", ["", "   "])
 def test_a_provider_counts_as_keyed_only_when_its_deployment_key_is_set(
     monkeypatch: pytest.MonkeyPatch, blank: str
 ) -> None:
+    assert deployment_keyed_providers() == {"anthropic"}
     monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", blank)
     assert deployment_keyed_providers() == {"anthropic"}, "a blank key is no key"
     monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "set")
@@ -42,117 +40,86 @@ def test_a_provider_counts_as_keyed_only_when_its_deployment_key_is_set(
     assert deployment_keyed_providers() == {"anthropic", "openai", "gemini"}
 
 
-async def test_another_tenants_runtime_row_never_turns_a_provider_on(
+async def test_a_runtime_row_turns_a_provider_on_for_its_own_team_only(
     db_session: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Tenant A's own Gemini row and key must leave unconfigured tenant B unchanged."""
-    tenant_a = await make_tenant(db_session)
-    tenant_b = await make_tenant(db_session)
+    mine = await make_tenant(db_session)
+    other = await make_tenant(db_session)
     manifest = tmp_path / "runtime.json"
-    manifest.write_text(
-        json.dumps(
-            [
-                {
-                    "tenant_id": str(tenant_a.id),
-                    "profile": "gemini.inline_reuse",
-                    "api_key_env": "TENANT_A_GEMINI_KEY",
-                }
-            ]
-        )
-    )
+    row = {
+        "tenant_id": str(mine.id),
+        "profile": "gemini.inline_reuse",
+        "api_key_env": "TENANT_A_GEMINI_KEY",
+    }
+    manifest.write_text(json.dumps([row]))
     monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(manifest))
     monkeypatch.setenv("TENANT_A_GEMINI_KEY", "set")
 
-    policy = await load_access_policy(db_session, tenant_id=tenant_b.id)
+    assert await configured_providers(db_session, tenant_id=mine.id) == ("anthropic", "gemini")
+    assert await configured_providers(db_session, tenant_id=other.id) == ("anthropic",)
 
-    assert policy.enabled_backends == ("anthropic",)
 
-
-@pytest.mark.parametrize("anthropic_key", ["set", ""])
-async def test_a_fresh_tenant_uses_every_keyed_provider_and_a_saved_list_wins(
-    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, anthropic_key: str
-) -> None:
-    """Keys alone make providers available to a tenant, with or without an Anthropic key."""
-    monkeypatch.setenv(ANTHROPIC_KEY, anthropic_key)
-    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "set")
-    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "set")
-    fresh = await make_tenant(db_session)
-    chose = await make_tenant(db_session)
-    await set_access_policy(
-        db_session,
-        tenant_id=chose.id,
-        policy=TenantAccessPolicy(enabled_backends=("anthropic", "gemini")),
+async def _narrow(session: AsyncSession, tenant_id: uuid.UUID) -> None:
+    """A list an admin narrowed on the release that had one."""
+    await session.execute(
+        text(
+            "INSERT INTO tenant_access_policies "
+            "(tenant_id, policy, enabled_backends, enabled_backends_explicit) "
+            "VALUES (:t, '{}', '[\"anthropic\"]', true)"
+        ),
+        {"t": tenant_id},
     )
-    db_session.expire_all()
-
-    policy = await load_access_policy(db_session, tenant_id=fresh.id)
-    assert default_enabled_backends() == ("anthropic", "openai", "gemini")
-    assert policy.enabled_backends == ("anthropic", "openai", "gemini")
-    assert not policy.backends_explicit
-    saved = await load_access_policy(db_session, tenant_id=chose.id)
-    assert saved.enabled_backends == ("anthropic", "gemini") and saved.backends_explicit
 
 
-async def test_an_admin_list_is_kept_and_unchosen_tenants_follow_the_keys(
+async def test_a_team_with_a_narrowed_list_gets_every_configured_provider(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv(ANTHROPIC_KEY, "set")
-    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "set")
-    narrowed = await make_tenant(db_session)
-    other = await make_tenant(db_session)
-    chosen = TenantAccessPolicy(enabled_backends=("anthropic",))
-    assert chosen.backends_explicit is True, "a given list is an admin choice"
+    for env in DEFAULT_KEY_ENV.values():
+        monkeypatch.setenv(env, "set")
+    narrowed, fresh = await make_tenant(db_session), await make_tenant(db_session)
+    await _narrow(db_session, narrowed.id)
 
-    await set_access_policy(db_session, tenant_id=narrowed.id, policy=chosen)
-    db_session.expire_all()
-
-    policy = await load_access_policy(db_session, tenant_id=narrowed.id)
-    assert policy.enabled_backends == ("anthropic",)
-    assert policy.backends_explicit is True
-    unchosen = await load_access_policy(db_session, tenant_id=other.id)
-    assert unchosen.enabled_backends == ("anthropic", "gemini"), "another tenant's list is its own"
+    for tenant in (narrowed, fresh):
+        policy = await load_backend_policy(db_session, tenant_id=tenant.id)
+        assert policy.providers == ("anthropic", "openai", "gemini")
 
 
-async def test_editing_other_rules_never_freezes_the_default_into_the_row(
-    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """No silent backfill: a defaulted tenant stays on the default after any policy edit."""
-    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "set")
-    tenant = await make_tenant(db_session)
-    loaded = await load_access_policy(db_session, tenant_id=tenant.id)
-    edited = TenantAccessPolicy.model_validate({**loaded.model_dump(), "invoker_user_ids": ("u1",)})
-
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=edited)
-    stored = (
-        await db_session.execute(
-            text(
-                "SELECT enabled_backends, enabled_backends_explicit FROM tenant_access_policies "
-                "WHERE tenant_id = :t"
-            ),
-            {"t": tenant.id},
-        )
-    ).one()
-    assert stored.enabled_backends == ["anthropic"], "the row keeps Anthropic only for older builds"
-    assert stored.enabled_backends_explicit is False
-
-    db_session.expire_all()
-    later = await load_access_policy(db_session, tenant_id=tenant.id)
-    assert later.backends_explicit is False, "it still follows the default"
-    assert later.invoker_user_ids == ("u1",)
-
-
-async def test_a_rebuilt_policy_with_a_new_list_is_saved_as_a_choice(
+async def test_saving_the_policy_leaves_the_stored_list_to_the_previous_release(
     db_session: AsyncSession,
 ) -> None:
-    """Callers often rebuild from model_dump(); a changed list must not be dropped."""
+    from daimon.core.access_policy import TenantAccessPolicy
+
     tenant = await make_tenant(db_session)
-    loaded = await load_access_policy(db_session, tenant_id=tenant.id)
-    widened = TenantAccessPolicy.model_validate(
-        {**loaded.model_dump(), "enabled_backends": ("anthropic", "gemini")}
+    await _narrow(db_session, tenant.id)
+    await set_access_policy(
+        db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(invoker_user_ids=("u1",))
     )
+    stored = await db_session.execute(
+        text(
+            "SELECT enabled_backends, enabled_backends_explicit FROM tenant_access_policies "
+            "WHERE tenant_id = :t"
+        ),
+        {"t": tenant.id},
+    )
+    assert stored.one() == (["anthropic"], True)
 
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=widened)
-    db_session.expire_all()
 
-    policy = await load_access_policy(db_session, tenant_id=tenant.id)
-    assert policy.enabled_backends == ("anthropic", "gemini") and policy.backends_explicit
+def test_nothing_reads_the_stored_provider_list() -> None:
+    """The columns stay for the previous release; only the model that maps them, and the
+    migrations, name them. The CLI names the key once, to drop it from an older snapshot."""
+    root = Path(__file__).parents[4]
+    named = re.compile(r"enabled_backends|backends_explicit")
+    sources = (
+        path
+        for tree in ("packages", "web/src", "scripts")
+        for suffix in ("*.py", "*.ts", "*.tsx")
+        for path in (root / tree).rglob(suffix)
+        if not {"tests", "alembic", "node_modules", ".venv"} & set(path.parts)
+    )
+    dropped = '_RETIRED_SNAPSHOT_KEYS = frozenset({"enabled_backends", "explicit"})'
+    found = {
+        str(p.relative_to(root))
+        for p in sources
+        if named.search(p.read_text("utf-8").replace(dropped, ""))
+    }
+    assert found == {"packages/core/daimon/core/_models.py"}

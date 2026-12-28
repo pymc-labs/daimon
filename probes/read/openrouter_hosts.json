@@ -1,0 +1,11 @@
+{
+  "a tag starts with the slug a request names": true,
+  "each host has a tag, a name and prices": true,
+  "each host states its parameters and tier": true,
+  "each no-data row names its model and says if prompts are kept for safety": true,
+  "hosts status": 200,
+  "names status": 200,
+  "no-data status": 200,
+  "some no-data rows keep prompts for safety": true,
+  "unknown model status": 404
+}

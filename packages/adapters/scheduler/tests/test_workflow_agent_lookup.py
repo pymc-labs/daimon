@@ -12,17 +12,20 @@ import httpx
 import pytest
 from daimon.adapters.scheduler.workflows import HeadlessLaneTurn, lane_turn
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.defaults.owned import owned_scope
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
+from daimon.core.workflows.code_step import CodeWorkerFailed
 from daimon.core.workflows.spec import parse_spec
 from daimon.testing.factories import make_tenant, make_tenant_config
+from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.workflows import make_settings
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import Agent, AgentSpec, Environment, EnvironmentSpec
-from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -177,3 +180,54 @@ async def test_a_step_before_any_chat_on_an_install_with_no_anthropic_key_seeds_
 
     agent, environment = seeded[0]
     assert targets == (agent.ref.id, environment.ref.id), "the step runs the seeded records"
+
+
+@pytest.mark.parametrize("agents", [("agent_own", "agent_seeded"), ("agent_own",), ()])
+async def test_a_code_step_runs_on_a_claude_agent_where_the_teams_default_is_a_daimon_record(
+    db_session: AsyncSession, agents: tuple[str, ...]
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    sm = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+    await make_records(sm, tenant.id, "default", "default")
+    router = MARouter()
+    listed = [
+        ma_agent(
+            id=each,
+            name=each,
+            tenant_id=tenant.id,
+            metadata={MA_METADATA_KEY_MANAGED: "true"} if each == "agent_seeded" else {},
+        ).model_dump(mode="json")
+        for each in agents
+    ]
+    environment = ma_environment(id="env_1", name="default", tenant_id=tenant.id)
+    router.add("GET", r"/v1/agents", lambda _r, _m: list_response(listed))
+    router.add(
+        "GET",
+        r"/v1/environments",
+        lambda _r, _m: list_response([environment.model_dump(mode="json")]),
+    )
+    spec = parse_spec(
+        {
+            "schema": "daimon.workflow/v1",
+            "name": "code",
+            "start": "c",
+            "nodes": {"c": {"kind": "code", "source": "print(1)"}},
+        }
+    )
+    turn = HeadlessLaneTurn(
+        build_fake_anthropic(router.dispatch),
+        sm,
+        make_settings(),
+        DeploymentDefault(),
+        new_resolver_cache(),
+    )
+    work = SimpleNamespace(
+        node=spec.nodes["c"], run=SimpleNamespace(tenant_id=tenant.id), spec=spec, place=None
+    )
+
+    if not agents:
+        with pytest.raises(CodeWorkerFailed, match="needs an agent on Claude"):
+            await turn.targets(work)  # type: ignore[arg-type]
+        return
+    assert await turn.targets(work) == (agents[-1], "env_1")  # type: ignore[arg-type]

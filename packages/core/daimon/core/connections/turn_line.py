@@ -94,7 +94,9 @@ async def connections_line(
                 return ""
         use = await agent_use(sessions, settings, turn, now=datetime.now(UTC))
         if private and isinstance(use, AgentUse):
-            use = private_use(use, attached_reads(settings))
+            use = private_use(
+                use, attached_reads(settings, proven_private_run=turn.place.private_run)
+            )
         if isinstance(use, AgentUse) and (observed := current_outcome.get()) is not None:
             observed.tool_titles = {
                 **observed.tool_titles,

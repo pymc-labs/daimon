@@ -1,6 +1,6 @@
-"""A signed server, asked for a turn that runs on OpenAI or Gemini.
+"""A signed server, asked for a turn that runs on OpenAI, Gemini or a self-hosted harness.
 
-A Claude session holds its own credential for each signed server. A provider holds one
+A Claude session holds its own credential for each signed server. Such a host holds one
 credential, its turn's own, and never gets another: `connector_relay` checks that one, and
 this module says who it names, in the terms Claude's route uses. `SignedServers` then takes
 the same decision and signs, inside Daimon, for every request of the connection. The
@@ -30,7 +30,7 @@ from daimon.adapters.mcp.identity_relay import (
 )
 from daimon.core.caller import Attributed, SessionTurn
 from daimon.core.config import DoorServer, SignedIdentityServer
-from daimon.core.mcp_auth import TEMPLATE_TURN_LABELS
+from daimon.core.mcp_auth import TEMPLATE_TURN_LABELS, chat_token_label
 from daimon.core.mcp_hold import HOLD_CLAIM
 from daimon.core.mcp_identity import RelayBinding, relay_server_name, routine_destination_key
 from daimon.core.mcp_tool_call import INTERACTIVE_LIMITS, McpToolSession
@@ -49,10 +49,6 @@ if TYPE_CHECKING:
 NOT_LISTED_TEXT: Final = (
     "This agent isn't allowed to use this server. Signing in again won't change that. "
     "An admin can check which agents the server allows."
-)
-SELF_HOSTED_TEXT: Final = (
-    "This server can't be used by an agent that runs on your own machine. "
-    "Signing in again won't change that."
 )
 BUSY_TEXT: Final = "This server isn't available right now. Try again later."
 
@@ -88,11 +84,9 @@ async def provider_caller(
     grant). A routine's run or a workflow's step is named by its mark, never by its record:
     `caller.verify` proves the live fire or step, as on Claude. A pressed card's one-shot
     credential is named by its card (`pressed_call.pressed_turn`), read again each time;
-    `pressed` is the call it is about to make. `RelayTurn` must be a provider's. Raises
-    `SignedRefused` for a turn that no Claude session could have.
+    `pressed` is the call it is about to make. Raises `SignedRefused` for a turn that no
+    Claude session could have.
     """
-    if not turn.carded:
-        raise SignedRefused("self_hosted_agent", text=SELF_HOSTED_TEXT)
     if turn.shared:
         # On Claude a shared thread's session gets no credential of any one person's.
         raise SignedRefused("shared_turn")
@@ -114,7 +108,7 @@ async def provider_caller(
         if asked is None:
             raise SignedRefused("call_not_approved")
         binding, found = RelayBinding(origin.responder_name), asked
-    elif claims.get(TOKEN_LABEL_CLAIM) not in TEMPLATE_TURN_LABELS:
+    elif not _is_turns_own(turn, claims.get(TOKEN_LABEL_CLAIM)):
         raise SignedRefused("not_a_template_turn", text=NOT_LISTED_TEXT)
     elif claims.get("routine_id") is not None:
         binding = await _routine_binding(sessions, turn, origin, claims, owner=owner)
@@ -136,6 +130,15 @@ async def provider_caller(
         binding=binding,
     )
     return SignedCaller(source, hold=claims.get(HOLD_CLAIM), provider_turn=found)
+
+
+def _is_turns_own(turn: RelayTurn, label: object) -> bool:
+    """Whether the registry holds the credential as one an agent's own turn minted. A
+    self-hosted turn's is a chat credential, and `relay_turn` tells it from a Claude session's
+    by the claim only `selfhosted_tools.mint_turn_mcp_authorization` has signed."""
+    if turn.carded:
+        return label in TEMPLATE_TURN_LABELS
+    return turn.token_jti is not None and label == chat_token_label(turn.token_jti)
 
 
 async def _routine_binding(
@@ -174,7 +177,7 @@ async def _routine_binding(
 
 @dataclass(frozen=True)
 class SignedReach:
-    """One provider turn's way to one signed server. `caller` reads the turn again for every
+    """One turn's way to one signed server. `caller` reads the turn again for every
     request, so an ended turn or a changed room stops the next one."""
 
     signed: SignedServers
@@ -268,7 +271,6 @@ def signed_server(
 __all__ = [
     "BUSY_TEXT",
     "NOT_LISTED_TEXT",
-    "SELF_HOSTED_TEXT",
     "SignedReach",
     "SignedRefused",
     "provider_caller",

@@ -76,6 +76,17 @@ def _settings(**extra: object) -> Settings:
     )
 
 
+def test_github_reviews_exist_only_in_the_paying_workspace() -> None:
+    paying = uuid.uuid4()
+    other = uuid.uuid4()
+    settings = _settings(github_reviews={"workspace_id": paying, "owners": ["acme"]})
+    spec = FEATURES["github_reviews"]
+    assert resolve_one(spec, settings, FeaturePlace(paying, "github"), []).on
+    assert resolve_one(spec, settings, FeaturePlace(other, "github"), []).unavailable
+    assert resolve_one(spec, _settings(), FeaturePlace(paying, "github"), []).unavailable
+    assert "Whoever runs Daimon must set the paying team" in spec.doc
+
+
 @pytest.mark.parametrize("spec", FEATURES.values(), ids=list(FEATURES))
 def test_every_feature_is_well_formed(spec: FeatureSpec) -> None:
     assert spec is FEATURES[spec.key]
@@ -159,6 +170,7 @@ _NARROWED: dict[str, str] = {
     "routine_sandbox_tools": "an admin's opt-in for routine runs, so a workspace, agent or routine",
     "routine_result_header": "read when a routine posts, which has no thread; the routine sets its own",
     "github_follow_org": "an admin's choice for one agent, read by the GitHub repo refresh",
+    "github_reviews": "a deployment or workspace choice; a GitHub ask has no agent or chat thread",
     "github_user_access": _STAGED,
     "model_reactions": "a workspace or agent display choice, read when the turn starts",
     "tool_server_names": "a workspace or agent display choice, read when the turn starts",
@@ -256,14 +268,11 @@ def test_dynamic_combines_as_a_third_value() -> None:
 
 
 @pytest.mark.parametrize("key", DYNAMIC_KEYS)
-@pytest.mark.parametrize("backend", ["anthropic", "gemini", "openai"])
+@pytest.mark.parametrize("backend", ["anthropic", "gemini", "openai", "selfhosted"])
 @pytest.mark.parametrize("value", ["on", DYNAMIC, "off"])
-def test_each_skill_value_holds_on_claude_gemini_and_openai(
-    key: str, backend: str, value: str
-) -> None:
-    """A Gemini or OpenAI template conversation carries every kind of skill per conversation
-    (`session_channel_skills`), so Off and Dynamic hold there as on Claude, with no "runs as
-    On" note (`fallback`)."""
+def test_each_skill_value_holds_on_every_backend(key: str, backend: str, value: str) -> None:
+    """Every backend carries each kind of skill per conversation (`session_channel_skills`,
+    `switched_skills`), so Off and Dynamic hold there as on Claude."""
     place = FeaturePlace(uuid.uuid4(), "discord", "c1", agent_id="a", backend=backend)
     row = FeatureValueRow(
         tenant_id=place.tenant_id,
@@ -280,7 +289,7 @@ def test_each_skill_value_holds_on_claude_gemini_and_openai(
         revision=1,
     )
     found = resolve_one(FEATURES[key], None, place, [row])
-    assert (found.value, found.fallback) == (value, None), f"{key} {value} on {backend}"
+    assert found.value == value, f"{key} {value} on {backend}"
 
 
 def test_a_lock_is_final_below() -> None:
@@ -858,6 +867,7 @@ _CONFIG_SWITCHES: dict[str, str] = {
     "SignedIdentityServer.connection": _OPS,  # whether this server is a connection, a per-server trust setting
     "SignedIdentityServer.answers_per_person": _SHAPE,
     "SelfHostedSettings.single_tenant": _OPS,
+    "SelfHostedSettings.allow_insecure_http": _OPS,  # plain http to the harness, a network trust setting
     "NotebookSettings.allow_editable": _OPS,
     "TurnSettings.channel_backends": _ROLLOUT,
     "TurnSettings.agent_backends": _ROLLOUT,

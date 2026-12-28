@@ -1545,6 +1545,8 @@ class BackendAgent(_Facts):
     mcps: tuple[CompatibilityItem, ...] = ()
     required_capabilities: tuple[Capability, ...] = ()
     shared_threads: bool = False
+    # A member's copy whose inherited setup its owner may not read, so may not loosen.
+    setup_hidden: bool = Field(default=False, exclude=True)
     # Owner-loaded preparation inputs are kept in memory, never in settings or logs.
     source: Agent | None = Field(default=None, exclude=True, repr=False)
     effective_spec: AgentSpec | None = Field(default=None, exclude=True, repr=False)
@@ -1571,10 +1573,8 @@ class BackendAgent(_Facts):
 class TenantBackendPolicy(_Facts):
     tenant_id: uuid.UUID
     revision: str
-    enabled_backends: tuple[Provider, ...] = ("anthropic",)
-    # False: the tenant follows the deployment default (`default_enabled_backends`). A snapshot from
-    # before this field reads as an admin's choice, as it was then.
-    explicit: bool = True
+    # What this deployment has configured for the tenant (`provider_keys.team_providers`).
+    providers: tuple[Provider, ...] = ("anthropic",)
     # The self-hosted model globs an admin allows, in order; None allows every offered model.
     selfhosted_models: tuple[str, ...] | None = None
 
@@ -1595,6 +1595,38 @@ class SelfHostedSetupRow(_Facts):
     infrastructure_usd: Decimal = Decimal(0)
     reply_limit_cents: int = 50
     max_tool_calls: int = 100
+
+
+class ModelHost(_Facts):
+    """One company a gateway may pass a model's requests to, by its own word."""
+
+    slug: str
+    name: str
+    no_retention: bool = False
+    # At most this many times the model's listed rates.
+    input_multiplier: Decimal = Decimal(1)
+    output_multiplier: Decimal = Decimal(1)
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+
+
+class HostRule(_Facts):
+    """Who may run an agent's model: only the hosts in `only` (empty: any), and with
+    `no_retention` only those that keep no data. Neither: any host."""
+
+    no_retention: bool = False
+    only: tuple[Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,79}$")], ...] = Field(
+        default=(), max_length=100
+    )
+
+    @field_validator("only")
+    @classmethod
+    def _in_order(cls, only: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(sorted(set(only)))
+
+    @property
+    def any_host(self) -> bool:
+        return not self.no_retention and not self.only
 
 
 class SelfHostedModelRow(_Facts):
@@ -1621,6 +1653,8 @@ class SelfHostedModelRow(_Facts):
     price_source: PriceSource
     price_as_of: date
     fetched_at: datetime
+    # Who runs it; None when the harness can't say or can't hold a request to them.
+    hosts: tuple[ModelHost, ...] | None = None
 
 
 class AgentBackendRevision(_Facts):
@@ -1635,6 +1669,8 @@ class AgentBackendRevision(_Facts):
     thread_mode: ThreadMode | None = None
     effort: Effort | None = None
     environment: str | None = Field(default=None, pattern=r"^sh_env_")
+    # Who may run its model; None is any host.
+    hosts: HostRule | None = None
     agent_name: str
     preview_digest: str
     digest: str

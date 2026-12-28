@@ -485,7 +485,9 @@ async def _reach(deps: CallDeps, caller: Caller, key: str) -> Reach | None:
     if isinstance(use, Refused):
         raise Stop("not_here", use.text)
     if caller.private:
-        use = private_use(use, attached_reads(deps.settings))
+        use = private_use(
+            use, attached_reads(deps.settings, proven_private_run=caller.turn.place.private_run)
+        )
         found = use.find(key)
     else:
         found = await find_here(sessions, caller.turn, use, key)
@@ -690,17 +692,17 @@ async def _ready(
     rows = await _tool_rows(deps, reach.connection, listed)
     offered = review.tool_standing(listed, rows, tool)
     rule: Rule = "allow"
-    attended, app = True, isinstance(caller, Person)
+    attended, step, app = True, False, isinstance(caller, Person)
     if via == "attached":
         reads = offered is not None and offered.reads
         via, app = ("use_tool" if reads else "make_change"), False
     if placed:
         _check_place(deps, caller, reach.connection, offered)
     if isinstance(caller, ByAgent) and arguments is not None:
-        attended = caller.turn.asks or caller.approved
+        attended, step = caller.turn.asks or caller.approved, caller.turn.where == "step"
         if offered is not None:
             rule = await caller.verdict(reach, offered, arguments)
-    decision = decide_call(reach, offered, via, app=app, rule=rule, attended=attended)
+    decision = decide_call(reach, offered, via, app=app, rule=rule, attended=attended, step=step)
     if decision.verdict == "refuse":
         raise Stop(decision.code, decision.text)
     assert offered is not None, "a missing tool was refused above"

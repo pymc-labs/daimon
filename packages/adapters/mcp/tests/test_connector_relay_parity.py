@@ -53,7 +53,6 @@ from daimon.adapters.mcp.connector_relay import (
 )
 from daimon.adapters.mcp.door_relay import SessionRequest
 from daimon.adapters.mcp.identity_relay import MAX_BODY_BYTES, SignedServers
-from daimon.adapters.mcp.provider_signing import SELF_HOSTED_TEXT
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.discord import _switch_card
 from daimon.adapters.mcp.tools.slack import _credential_button
@@ -87,6 +86,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     NO_CONFIRMATION_LABEL,
     OPENAI_PINNED_MCP_LABEL,
+    ROUTINE_STARTED_PRIVATE_CLAIM,
     mint_agent_mcp_token,
     token_jti,
 )
@@ -1384,22 +1384,6 @@ async def test_a_self_hosted_harness_runs_its_own_asks_without_a_card(rig: Rig) 
     assert (await rig.send("tools/list", claims=confirmed)).status_code == 403, "no pressed call"
 
 
-@pytest.mark.parametrize("held", [False, True])
-async def test_a_self_hosted_agent_is_told_in_words_that_a_signed_server_is_not_for_it(
-    rig: Rig, held: bool
-) -> None:
-    """The harness asks its person itself and Daimon cannot check that, so nothing is signed
-    for it. The refusal is the same whether or not this deployment has the server."""
-    rig.connectors["records"] = Connector(
-        "records", "https://daimon.example.com/mcp-identity/records", "auto"
-    )
-    claims = _harness(rig, **({HOLD_CLAIM: "h"} if held else {}))
-    for method, params in (("tools/list", {}), ("tools/call", {"name": "read"})):
-        answer = await rig.send(method, params, key="records", claims=claims)
-        assert answer.json()["error"]["message"] == SELF_HOSTED_TEXT
-    assert rig.upstream.raw_requests == [], "nothing was sent"
-
-
 async def test_a_self_hosted_harness_ask_is_refused_unattended(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -1445,6 +1429,8 @@ async def test_a_self_hosted_record_serves_only_its_daimon_signed_connectors(rig
     assert served[_KEY].permission("write") == "ask", "the harness's own permission applies"
     carded = replace(turn, carded=True)
     assert await record_connectors(rig.sessions, carded, origin) == {}, "a card turn is not its own"
+    pressed = replace(carded, confirmed_call_id=uuid.uuid4())
+    assert set(await record_connectors(rig.sessions, pressed, origin)) == {_KEY}, "a pressed card"
     other = replace(turn, agent_id=rig.agent_id)
     assert await record_connectors(rig.sessions, other, origin) == {}, "another identity gets none"
 
@@ -2654,10 +2640,16 @@ def test_session_credential_keeps_only_a_complete_routine_claim() -> None:
         assert ordinary is not None and ordinary.routine_execution is None
     credential = session_credential(claims | complete)
     assert credential is not None and credential.routine_execution == (routine, execution)
+    assert credential.routine_started_private is None
+    for kind in (True, False):
+        credential = session_credential(claims | complete | {ROUTINE_STARTED_PRIVATE_CLAIM: kind})
+        assert credential is not None and credential.routine_started_private is kind
     for partial in (
         {"routine_id": str(routine)},
         {"execution_id": str(execution)},
         complete | {"workflow_run_id": str(uuid.uuid4())},
         complete | {"routine_id": "invalid"},
+        *(complete | {ROUTINE_STARTED_PRIVATE_CLAIM: kind} for kind in ("true", 1, None)),
+        {"execution_id": str(execution), ROUTINE_STARTED_PRIVATE_CLAIM: True},
     ):
         assert session_credential(claims | partial) is None

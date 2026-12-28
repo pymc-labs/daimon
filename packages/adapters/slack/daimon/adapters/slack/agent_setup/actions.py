@@ -152,6 +152,7 @@ from daimon.core.model_switch import (
     pick_or_refusal,
     read_picker,
     set_effort,
+    set_hosts,
 )
 from daimon.core.models_catalog import claude_model_choices
 from daimon.core.observability import capture_exception_with_scope
@@ -446,6 +447,7 @@ PANEL_ACTION_IDS: frozenset[str] = frozenset(
         panel_views.ACTION_ADD_SKILL,
         panel_views.ACTION_BACKEND_SELECT,
         panel_views.ACTION_EFFORT_SELECT,
+        panel_views.ACTION_HOST_SELECT,
         panel_views.ACTION_BACKEND_CONFIRM,
         panel_views.ACTION_BACKEND_CANCEL,
         panel_views.ACTION_REVOKE_TOKEN,
@@ -949,6 +951,23 @@ async def _model_action(
         await show_details()
         return
 
+    if action_id == panel_views.ACTION_HOST_SELECT:
+        option = cast("Mapping[str, object]", action.get("selected_option") or {})
+        refusal = await set_hosts(
+            service,
+            edit,
+            actor=actor,
+            agent_name=name,
+            value=str(option.get("value") or ""),
+            admin=is_admin,
+        )
+        if refusal is not None:
+            await refuse(refusal, None)
+            return
+        await audit("allowed", "hosts_set")
+        await show_details()
+        return
+
     if action_id == panel_views.ACTION_BACKEND_SELECT:
         option = cast("Mapping[str, object]", action.get("selected_option") or {})
         value = str(option.get("value") or "")
@@ -1075,6 +1094,7 @@ async def _dispatch_panel_action(
     if action_id in {
         panel_views.ACTION_BACKEND_SELECT,
         panel_views.ACTION_EFFORT_SELECT,
+        panel_views.ACTION_HOST_SELECT,
         panel_views.ACTION_BACKEND_CONFIRM,
         panel_views.ACTION_BACKEND_CANCEL,
         panel_views.ACTION_BACKEND_BACK,

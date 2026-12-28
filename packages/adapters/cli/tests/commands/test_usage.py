@@ -13,11 +13,13 @@ from uuid import uuid4
 import pytest
 from daimon.adapters.cli.commands import usage
 from daimon.adapters.cli.main import app
+from daimon.core.stores import github_asks
 from daimon.core.stores.company_data_calls import Call, add_calls
 from daimon.core.stores.turn_usage import ChannelUsageRow, TurnUsageRow
 from daimon.core.usage_sweep import BacklogReceipt, BacklogTotal
 from daimon.testing.db import preflight_test_database
 from daimon.testing.factories import make_account, make_tenant
+from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from typer.testing import CliRunner
@@ -367,3 +369,47 @@ def test_pending_billing_command_exposes_unknown_usage_without_anthropic(monkeyp
         assert "next_cursor: next-page" in result.output
     query.assert_awaited_once_with(session, tenant_id=tenant, limit=10, cursor="previous-page")
     engine.dispose.assert_awaited_once()
+
+
+async def test_github_spend_adds_up_by_person(
+    monkeypatch: pytest.MonkeyPatch,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    db_schema: str,
+) -> None:
+    url = make_url(preflight_test_database(db_schema).url).update_query_dict(
+        {"dsn": f"postgresql:///?search_path={db_schema},public"}
+    )
+    monkeypatch.setenv("DAIMON_DATABASE__URL", url.render_as_string(hide_password=False))
+    monkeypatch.delenv("DAIMON_GITHUB_REVIEWS__WORKSPACE_ID", raising=False)
+    off = await asyncio.to_thread(CliRunner().invoke, app, ["github", "spend"])
+    assert off.exit_code == 1 and "GitHub reviews are off" in off.output, off.output
+
+    async with committing_sessionmaker.begin() as session:
+        tenant, other = await make_tenant(session), await make_tenant(session)
+        for number, (workspace, login) in enumerate([(tenant, "ana"), (other, "eve")]):
+            await github_asks.add(
+                session,
+                tenant_id=workspace.id,
+                values={
+                    "kind": "review",
+                    "comment_key": f"issue_comment:{number}",
+                    "installation_id": 9,
+                    "repo_id": 3,
+                    "repo_full_name": "acme/model",
+                    "pr_number": 12,
+                    "asker_id": 5,
+                    "asker_login": login,
+                    "question": "",
+                    "comment_path": "issues/comments/1",
+                    "reply_to": None,
+                },
+            )
+        await session.execute(text("UPDATE github_asks SET cost_usd = 1.25, started_at = now()"))
+    monkeypatch.setenv("DAIMON_GITHUB_REVIEWS__WORKSPACE_ID", str(tenant.id))
+    result = await asyncio.to_thread(
+        CliRunner().invoke, app, ["github", "spend", "--by", "person", "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == [
+        {"name": "ana", "asks": 1, "cost_usd": "1.25", "estimated": False}
+    ], "the paying workspace's asks only"

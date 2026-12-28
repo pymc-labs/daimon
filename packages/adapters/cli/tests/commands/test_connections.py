@@ -7,8 +7,13 @@ from io import StringIO
 
 import pytest
 import typer
-from daimon.adapters.cli.commands.connections import connections_app, move_servers
+from daimon.adapters.cli.commands.connections import (
+    _plan_lines,  # pyright: ignore[reportPrivateUsage]
+    connections_app,
+    move_servers,
+)
 from daimon.core.config import McpSettings
+from daimon.core.connections.move_sweep import Planned
 from daimon.core.errors import ConfigError
 from daimon.core.stores import connection_moves
 from daimon.testing.factories import make_routine, make_tenant
@@ -113,3 +118,16 @@ async def test_move_shows_then_moves_then_puts_back(
 def test_move_refuses_both_flags() -> None:
     result = CliRunner().invoke(connections_app, ["move", "--dry-run", "--undo"])
     assert result.exit_code == 2, result.output
+
+
+@pytest.mark.parametrize(("people", "outsiders"), [(None, True), (frozenset({"101"}), False)])
+def test_the_dry_run_tells_of_people_from_outside_only_where_they_can_use_it(
+    people: frozenset[str] | None, outsiders: bool
+) -> None:
+    plan = Planned(
+        uuid.uuid4(), "agent_acme", "docs", _URL, "key", False, (), people, ("7001",), (),
+        False, (), None, (),
+    )  # fmt: skip
+    said = "\n".join(_plan_lines([plan]))
+    assert ("people from outside can use it in those channels" in said) is outsiders
+    assert "not people from outside" in said or outsiders

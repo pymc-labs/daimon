@@ -1629,6 +1629,68 @@ class GithubAppSettings(BaseModel):
         return validate_github_app_slug(value)
 
 
+class GithubReviewsSettings(BaseModel):
+    """Reviews and questions asked on GitHub with the App's tag (`core.github_reviews`)."""
+
+    workspace_id: uuid.UUID | None = Field(
+        default=None,
+        description=(
+            "Daimon workspace that pays for reviews and questions asked on GitHub. Reviews are "
+            "off while this or `owners` is empty. The GitHub App must send comment events."
+        ),
+    )
+    owners: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(),
+        description=(
+            "GitHub organizations or users, comma-separated, whose repositories may ask Daimon "
+            "for a review. Anyone who can push to the repository may ask."
+        ),
+    )
+    excluded_repos: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(),
+        description="Repositories (owner/name, comma-separated) where Daimon ignores its tag.",
+    )
+    max_usd: Decimal = Field(
+        default=Decimal("5"),
+        gt=0,
+        allow_inf_nan=False,
+        description="Most one review or question may spend in USD.",
+    )
+    monthly_usd: Decimal = Field(
+        default=Decimal("150"),
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            "Most all GitHub reviews and questions together may spend in one UTC calendar "
+            "month, in USD. A new one is refused when it could pass this."
+        ),
+    )
+    max_running: int = Field(
+        default=6, gt=0, description="Most GitHub reviews and questions running at once."
+    )
+    max_minutes: int = Field(
+        default=90, gt=0, description="Longest one GitHub review or question may run, in minutes."
+    )
+
+    @field_validator("owners", "excluded_repos", mode="before")
+    @classmethod
+    def _split(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        names = json.loads(text) if text.startswith("[") else text.split(",")
+        return tuple(name.strip().lower() for name in names if name.strip())
+
+    @property
+    def on(self) -> bool:
+        return self.workspace_id is not None and bool(self.owners)
+
+    def takes(self, repo_full_name: str) -> bool:
+        """Whether a repository may ask, by its owner."""
+        name = repo_full_name.lower()
+        return self.on and name.partition("/")[0] in self.owners and name not in self.excluded_repos
+
+
 class CryptoSettings(BaseModel):
     """MultiFernet keys for at-rest token encryption.
 
@@ -1829,8 +1891,53 @@ class McpCredentialBinding(BaseModel):
 
 
 class SelfHostedSettings(BaseModel):
-    """Operator settings for self-hosted MCP connections; each tenant's harness is its
-    `daimon selfhosted init` setup."""
+    """The deployment's harness, which every team uses unless `daimon selfhosted init` gave it
+    its own, and operator settings for self-hosted MCP connections."""
+
+    harness_url: str | None = Field(
+        default=None,
+        description=(
+            "Address of the deployment's self-hosted harness. With "
+            "DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY set too, every team can use its models. "
+            "DAIMON_FEATURES__SELFHOSTED_HARNESS=off turns them off everywhere."
+        ),
+    )
+    allow_insecure_http: bool = Field(
+        default=False,
+        description=(
+            "Allow a plain http DAIMON_SELFHOSTED__HARNESS_URL on a private network. "
+            "Docker Compose sets it for its own harness."
+        ),
+    )
+    default_model: str | None = Field(
+        default=None,
+        description=(
+            "Model a self-hosted agent gets when nobody chose one, as <provider>/<model>. "
+            "Unset, Daimon picks one the harness offers."
+        ),
+    )
+    side_call_model: str | None = Field(
+        default=None,
+        description=(
+            "Self-hosted model for thread titles, reply checks and owner notices. "
+            "Unset, the default model."
+        ),
+    )
+    infrastructure_usd: Decimal = Field(
+        default=Decimal(0),
+        ge=0,
+        lt=10**6,
+        max_digits=12,
+        decimal_places=6,
+        description="What the harness's own hosting costs per model request, in USD, billed too.",
+    )
+    reply_limit_usd: Decimal = Field(
+        default=Decimal("0.50"),
+        gt=0,
+        lt=10**7,
+        decimal_places=2,
+        description="Most one self-hosted reply may spend, in USD.",
+    )
 
     single_tenant: bool = Field(
         default=False,
@@ -1858,6 +1965,26 @@ class SelfHostedSettings(BaseModel):
             "harness HARNESS_MCP_CRED_BINDINGS from the same operator source."
         ),
     )
+
+    @field_validator("harness_url", "default_model", "side_call_model", mode="before")
+    @classmethod
+    def _blank_is_unset(cls, value: object) -> object:
+        """Compose passes a variable nobody set as an empty string."""
+        return (value.strip() or None) if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _harness_url_is_usable(self) -> SelfHostedSettings:
+        from daimon.core.selfhosted_setup import harness_config
+
+        if self.harness_url is not None:
+            try:
+                harness_config(self)
+            except ValidationError:
+                raise ValueError(
+                    "harness_url must be an https address, or http on a private network with "
+                    "allow_insecure_http, without credentials or a query"
+                ) from None
+        return self
 
     @field_validator("mcp_credential_bindings")
     @classmethod
@@ -4436,6 +4563,7 @@ class Settings(BaseSettings):
     web: WebSettings | None = None
     github: GithubSettings = Field(default_factory=GithubSettings)
     github_app: GithubAppSettings = Field(default_factory=GithubAppSettings)
+    github_reviews: GithubReviewsSettings = Field(default_factory=GithubReviewsSettings)
     repo_memory: RepoMemorySettings = Field(default_factory=RepoMemorySettings)
     self_knowledge: SelfKnowledgeSettings = Field(default_factory=SelfKnowledgeSettings)
     microsoft_accounts: MicrosoftAccountsSettings = Field(default_factory=MicrosoftAccountsSettings)
@@ -4698,6 +4826,35 @@ class ArtifactPagesEnvSettings(BaseSettings):
     """Only `DAIMON_ARTIFACT_PAGES__*`, for a reader handed no `Settings`."""
 
     artifact_pages: ArtifactPagesSettings = Field(default_factory=ArtifactPagesSettings)
+
+    model_config = SettingsConfigDict(
+        env_prefix="DAIMON_",
+        env_nested_delimiter="__",
+        env_file=".env",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+
+class GithubReviewsEnvSettings(BaseSettings):
+    """Only `DAIMON_GITHUB_REVIEWS__*`, for a reader handed no `Settings`."""
+
+    github_reviews: GithubReviewsSettings = Field(default_factory=GithubReviewsSettings)
+
+    model_config = SettingsConfigDict(
+        env_prefix="DAIMON_",
+        env_nested_delimiter="__",
+        env_file=".env",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+
+class SelfHostedEnvSettings(BaseSettings):
+    """Only `DAIMON_SELFHOSTED__*`: a team's harness is looked up where no `Settings` is, and
+    its token is read from the process environment too."""
+
+    selfhosted: SelfHostedSettings = Field(default_factory=SelfHostedSettings)
 
     model_config = SettingsConfigDict(
         env_prefix="DAIMON_",

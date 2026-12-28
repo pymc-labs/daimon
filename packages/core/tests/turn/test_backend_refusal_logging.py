@@ -59,12 +59,12 @@ def test_missing_admission_origin_logs_before_raising():
 
 def test_workspace_policy_refusal_has_a_structured_reason():
     with capture_logs() as logs, pytest.raises(BackendUnsupported):
-        check_backend(REVISION, enabled_backends=("anthropic",))
+        check_backend(REVISION, providers=("anthropic",))
     assert logs == [
         {
             "event": "turn.backend_unsupported",
             "stage": "workspace_policy",
-            "reason": "backend_not_enabled",
+            "reason": "provider_not_configured",
             "causes": [],
             "channel_id": REVISION.channel.channel_id,
             "profile": REVISION.profile,
@@ -131,7 +131,7 @@ def test_unregistered_profile_is_redacted_before_and_after_production_scrubbing(
         ResolvedBackend(backend="openai", profile="openai." + private, model="gpt-6-luna"),
     )
     with capture_logs() as logs, pytest.raises(BackendUnsupported) as refused:
-        check_backend(revision, enabled_backends=enabled)
+        check_backend(revision, providers=enabled)
     assert len(logs) == 1
     assert logs[0]["profile"] == "redacted"
     assert logs[0]["stage"] == ("workspace_policy" if enabled else "backend_configuration")
@@ -140,7 +140,7 @@ def test_unregistered_profile_is_redacted_before_and_after_production_scrubbing(
     # Diagnostic redaction does not rewrite the original exception or its chain.
     if enabled:
         assert refused.value.__cause__ is None
-        assert str(refused.value) == "That model provider isn't turned on here. Pick another."
+        assert str(refused.value) == "That model provider isn't set up here. Pick another."
     else:
         assert isinstance(refused.value.__cause__, InvalidConfig)
         assert private in str(refused.value.__cause__)

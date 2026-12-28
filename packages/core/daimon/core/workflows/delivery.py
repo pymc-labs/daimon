@@ -94,7 +94,14 @@ from daimon.core.workflows.engine import (
     file_refs,
 )
 from daimon.core.workflows.expressions import ExpressionError, expressions_in, render
-from daimon.core.workflows.spec import Deliver, FinishNode, MentionTrigger, PostNode, Spec
+from daimon.core.workflows.spec import (
+    Deliver,
+    FinishNode,
+    MentionTrigger,
+    PostNode,
+    Spec,
+    private_steps,
+)
 from pydantic import JsonValue, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -175,6 +182,15 @@ def target_for(
         "thread_id": thread,
         "home": channel is not None and channel == home,
     }
+
+
+def recipient(run: RunRow, spec: Spec) -> uuid.UUID | None:
+    """Whom `run_as` addresses: who started the run by hand, else its maker. Always the maker
+    when it is sealed or reads their personal memory."""
+    by_hand = run.mode == "live" and run.trigger_kind in ("manual", "mention", "call")
+    if by_hand and not spec.sealed and not private_steps(spec):
+        return run.started_by or run.run_as_account_id
+    return run.run_as_account_id
 
 
 def dm_target(account: uuid.UUID | str | None, *, home: str | None) -> dict[str, Any]:
@@ -362,7 +378,8 @@ async def queue_deliver(
         title = (asked or run.label or f"Run {run.number}")[:TITLE_CAP]
         cuts.append(_cut(run, "title", len(asked), TITLE_CAP))
     to = " ".join(rendered(deliver.to))
-    common: dict[str, Any] = {"home": home, "mode": run.mode, "run_as": run.run_as_account_id}
+    run_as = recipient(run, spec)
+    common: dict[str, Any] = {"home": home, "mode": run.mode, "run_as": run_as}
     also: list[dict[str, Any]] = []
     mention: list[str] = []
     live = run.mode == "live"
@@ -399,7 +416,7 @@ async def queue_deliver(
     if live:
         for raw, values in named:
             for value in linked(values):
-                person = {"owner": owner, "run_as": run.run_as_account_id}.get(value, value)
+                person = {"owner": owner, "run_as": run_as}.get(value, value)
                 to_person = value if value.startswith("person:") else f"person:{person}"
                 templated = bool(expressions_in(raw)) and value not in ("owner", "run_as")
                 also.append(
@@ -756,9 +773,8 @@ class DestinationProblems:
     unchecked: list[str] = field(default_factory=list[str])
 
 
-#: Notes that depend on who speaks: a run that posts as whoever starts it checks them then.
-_SPEAKER_NOTES: Final = frozenset({"speaker_not_on_platform", "invoker_not_allowed"})
-EACH_RUN: Final = "Each run checks this again for whoever starts it."
+#: Ends a warning about what each run finds out again.
+EACH_RUN: Final = "Each run checks this again."
 #: One bound for asking the surface about every place at once.
 PROBE_BUDGET_S: Final = 10.0
 #: A channel or thread id each platform can have: Slack's thread `<channel>:<ts>`, Teams's
@@ -810,18 +826,16 @@ async def destination_problems(
     tenant_id: uuid.UUID,
     publisher_id: uuid.UUID,
     resolve: DestinationCheck | None = None,
-    speaks_as_publisher: bool = True,
 ) -> DestinationProblems:
     """What would stop the spec's literal places taking a post, in plain words.
 
     The checks every post makes before it goes (`clear_post`), run as the publisher the
     posts speak for; direct messages switched off; and, where the surface has one, its
     `DestinationResolver` (it raises for a channel that is gone or closed to the bot). A
-    run that speaks as whoever starts it (`speaks_as_publisher` False) only warns about
-    what depends on the speaker. A channel Daimon has not seen yet (a new one) is a warning,
-    an error only when the resolver says so; one the resolver could not be asked about just
-    now is `unchecked`. Mention channels are asked about too, as warnings: who may post
-    there is each author's. Places a run chooses by template are not checked."""
+    channel Daimon has not seen yet (a new one) is a warning, an error only when the resolver
+    says so; one the resolver could not be asked about just now is `unchecked`. Mention
+    channels are asked about too, as warnings: who may post there is each author's. Places a
+    run chooses by template are not checked."""
     found = DestinationProblems([], [], [])
     places, dms = _literal_places(spec)
     probe: list[tuple[str, bool]] = []
@@ -849,10 +863,8 @@ async def destination_problems(
                 cleared in ("invoker_not_allowed", CREATOR_ACCESS_UNAVAILABLE)
                 and tenant.platform == "discord"
             ):
-                if speaks_as_publisher or cleared not in _SPEAKER_NOTES:
-                    found.errors.append(f"{place}: {note_words(cleared)}")
-                    continue
-                found.warnings.append(f"{place}: {note_words(cleared)} {EACH_RUN}")
+                found.errors.append(f"{place}: {note_words(cleared)}")
+                continue
             probe.append((place, False))
         probe += [
             (c, True)

@@ -34,7 +34,7 @@ from daimon.core.errors import UserFacingError
 from daimon.core.ma import delete_skill_and_versions, update_agent_with_version_retry
 from daimon.core.mux_compat import update_agent
 from daimon.core.skill_listing import reads_catalog
-from daimon.core.skills.selfhosted import is_selfhosted_agent
+from daimon.core.skills.selfhosted import is_record_agent
 from daimon.core.stores.channel_skills import (
     list_skill_channel_rules,
     remove_skill_from_every_channel,
@@ -231,7 +231,7 @@ async def _detach_agents(
     """Remove `skill_id` from every agent in `attachments`.
 
     Each agent is re-read before its update (`update_agent_with_version_retry`),
-    and keeps its other skills at the versions it pins. A self-hosted agent's record
+    and keeps its other skills at the versions it pins. An agent Daimon keeps
     is written as the account that owns it, or as the operator when no one does. Every
     agent's team is checked before the first is changed; a later failure (an owner
     erased, a version conflict) leaves the agents before it detached, and a rerun
@@ -244,7 +244,7 @@ async def _detach_agents(
     )
     writes: list[tuple[AgentAttachment, Scope, async_sessionmaker[AsyncSession] | None]] = []
     for attachment in attachments.agents:
-        held = records if is_selfhosted_agent(attachment.agent_id) else None
+        held = records if is_record_agent(attachment.agent_id) else None
         scope = backend_scope
         if held is not None:
             if attachment.tenant is None:

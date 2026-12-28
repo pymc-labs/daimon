@@ -6,8 +6,7 @@ import uuid
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from types import EllipsisType
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 import httpx
 import structlog
@@ -71,8 +70,7 @@ from daimon.core.stores.tenants import (
 )
 from daimon.core.workspace_admission import AllowedWorkspaces
 from daimon.core.workspace_settings import SettingRefused, parse_invokers
-from mux.contracts.ids import Provider
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
@@ -86,12 +84,28 @@ access_policy_app = typer.Typer(
 tenants_app.add_typer(access_policy_app, name="access-policy")
 
 
+_RETIRED_SNAPSHOT_KEYS = frozenset({"enabled_backends", "explicit"})
+
+
 class TenantPolicySnapshot(TenantBackendPolicy):
     """Policy data for an explicit compare-and-set; never saved authorization."""
 
     platform: str
     external_id: str
     revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_retired_keys(cls, data: object) -> object:
+        """A snapshot saved by the previous release holds two keys the policy no longer has;
+        every other unknown key is still refused."""
+        if isinstance(data, dict):
+            return {
+                k: v
+                for k, v in cast("dict[str, object]", data).items()
+                if k not in _RETIRED_SNAPSHOT_KEYS
+            }
+        return data
 
 
 @tenants_app.command("backend-policy")
@@ -104,16 +118,6 @@ def tenants_backend_policy_command(
     ],
     snapshot: Annotated[Path | None, typer.Option("--snapshot")] = None,
     output: Annotated[Path | None, typer.Option("--output")] = None,
-    backends: Annotated[
-        str | None,
-        typer.Option(
-            "--backends",
-            help=(
-                "Comma-separated providers, or 'default' for the deployment default "
-                "(Anthropic and the keyed providers)."
-            ),
-        ),
-    ] = None,
     selfhosted_models: Annotated[
         str | None,
         typer.Option(
@@ -125,7 +129,7 @@ def tenants_backend_policy_command(
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
     yes: Annotated[bool, YES_OPTION] = False,
 ) -> None:
-    """Snapshot, apply or revert a tenant backend allowlist with fresh admin verification."""
+    """Snapshot, apply or revert the self-hosted models a team offers, as a verified admin."""
     settings, console = load_settings(), Console(highlight=False)
 
     async def run() -> None:
@@ -139,7 +143,6 @@ def tenants_backend_policy_command(
                 actor_user=actor_user,
                 snapshot=snapshot,
                 output=output,
-                backends=backends,
                 selfhosted_models=selfhosted_models,
                 expected_revision=expected_revision,
                 dry_run=dry_run,
@@ -159,7 +162,6 @@ async def tenants_backend_policy(
     actor_user: str,
     snapshot: Path | None = None,
     output: Path | None = None,
-    backends: str | None = None,
     selfhosted_models: str | None = None,
     expected_revision: str | None = None,
     dry_run: bool = False,
@@ -173,7 +175,6 @@ async def tenants_backend_policy(
         if (
             output is None
             or snapshot is not None
-            or backends is not None
             or selfhosted_models is not None
             or expected_revision is not None
         ):
@@ -181,14 +182,10 @@ async def tenants_backend_policy(
     elif snapshot is None or output is not None:
         raise typer.BadParameter("apply/revert require --snapshot; --output is snapshot-only")
     elif (
-        operation == "apply"
-        and (backends is None and selfhosted_models is None or expected_revision is not None)
-    ) or (
-        operation == "revert"
-        and (backends is not None or selfhosted_models is not None or not expected_revision)
-    ):
+        operation == "apply" and (selfhosted_models is None or expected_revision is not None)
+    ) or (operation == "revert" and (selfhosted_models is not None or not expected_revision)):
         raise typer.BadParameter(
-            "apply requires --backends or --selfhosted-models; revert requires --expected-revision"
+            "apply requires --selfhosted-models; revert requires --expected-revision"
         )
     tenant_id = await _existing_tenant_id(rt, platform=platform, external_id=external_id)
     saved = None
@@ -242,44 +239,21 @@ async def tenants_backend_policy(
     revision = saved.revision if operation == "apply" else expected_revision
     assert revision is not None
     try:
-        # `--backends default` and a snapshot taken while defaulted both go back to
-        # following the deployment default.
-        proposed: tuple[Provider, ...] | None = None
-        change_backends = operation == "revert" or backends is not None
-        if operation == "apply" and change_backends:
-            proposed = (
-                None
-                if (backends or "").strip() == "default"
-                else TypeAdapter(tuple[Provider, ...]).validate_python(
-                    tuple((backends or "").split(","))
-                )
-            )
-        elif operation == "revert":
-            proposed = saved.enabled_backends if saved.explicit else None
         # `--selfhosted-models all` offers every model; a revert restores the snapshot's list.
-        # Both lists are saved in one write, so a refusal keeps both as they were.
-        listed: tuple[str, ...] | None | EllipsisType = ...
-        if operation == "revert" and saved.selfhosted_models != before.selfhosted_models:
-            listed = saved.selfhosted_models
-        elif operation == "apply" and selfhosted_models is not None:
-            text = selfhosted_models.strip()
+        listed = saved.selfhosted_models
+        if operation == "apply":
+            text = (selfhosted_models or "").strip()
             listed = None if text == "all" else tuple(text.split(","))
         if not dry_run:
             confirm_or_abort(
                 console, f"{operation} backend policy for {platform}:{external_id}?", yes=yes
             )
             verified = await actor()
-        result = before
-        if change_backends:
-            result = await service.set_tenant_allowlist(
-                tenant_id, proposed, revision, verified, selfhosted_models=listed, dry_run=dry_run
-            )
-        elif listed is not ...:
-            result = await service.set_selfhosted_models(
-                tenant_id, listed, revision, verified, dry_run=dry_run
-            )
+        result = await service.set_selfhosted_models(
+            tenant_id, listed, revision, verified, dry_run=dry_run
+        )
     except ValidationError as exc:
-        raise typer.BadParameter("invalid backend allowlist") from exc
+        raise typer.BadParameter("invalid self-hosted model list") from exc
     readback = None
     try:
         readback = await service.tenant_policy(tenant_id)
@@ -948,12 +922,7 @@ def _print_policy(
     console: Console, *, label: str, policy: TenantAccessPolicy, as_json: bool
 ) -> None:
     if as_json:
-        exclude = (
-            {"enabled_backends"}
-            if policy.enabled_backends == OPEN_ACCESS_POLICY.enabled_backends
-            else None
-        )
-        console.print_json(policy.model_dump_json(exclude=exclude))
+        console.print_json(policy.model_dump_json())
         return
     if policy == OPEN_ACCESS_POLICY:
         console.print(f"{label} access policy: open (anyone may invoke; no rules)")
@@ -1400,7 +1369,6 @@ async def tenants_access_policy_set(
     label = f"{platform}:{external_id}"
     tenant_id = await _existing_tenant_id(rt, platform=platform, external_id=external_id)
     dropped: list[str] = []
-    lifted = False
     async with policy_write_transaction(rt.sessionmaker, tenant_id=tenant_id) as session:
         await lock_policy_writes_exclusive(session, tenant_id=tenant_id)
         await lock_access_policy(session, tenant_id=tenant_id)
@@ -1446,10 +1414,6 @@ async def tenants_access_policy_set(
                     f"({', '.join(allowlist) or 'no models'}) and allow every model. Pass "
                     "--drop-selfhosted-models to clear it too. Nothing was changed."
                 )
-            try:
-                lifted = (await load_access_policy(session, tenant_id=tenant_id)).backends_explicit
-            except AccessPolicyUnreadable:
-                lifted = False  # --clear is the way out of an unreadable row
             await clear_access_policy(session, tenant_id=tenant_id)
             policy = OPEN_ACCESS_POLICY
         else:
@@ -1464,10 +1428,5 @@ async def tenants_access_policy_set(
             await set_access_policy(session, tenant_id=tenant_id, policy=policy)
     _print_policy(console, label=label, policy=policy, as_json=as_json)
     if not as_json:
-        if lifted:
-            console.print(
-                "  its saved provider list was cleared too: it now uses every provider "
-                "this install has a key for"
-            )
         for name in dropped:
             console.print(f"  {name} has no rule now (runs anywhere)")

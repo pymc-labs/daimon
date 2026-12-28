@@ -197,7 +197,7 @@ async def _server_wide(db_session: AsyncSession, world: World, repo_id: int) -> 
 async def _live_ids(db_session: AsyncSession, world: World, agent_id: uuid.UUID) -> set[int]:
     return {
         repo.repo_id
-        for _, repo in await github_access.list_live_grant_repositories(
+        for _, repo in await github_access.agent_repository_inventory(
             db_session, tenant_id=world.tenant_id, agent_id=agent_id
         )
     }

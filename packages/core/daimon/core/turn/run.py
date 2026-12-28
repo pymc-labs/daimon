@@ -100,6 +100,7 @@ from daimon.core.stores.pending_carry_overs import (
     get_pending_carry_over,
     record_pending_carry_over,
 )
+from daimon.core.stores.selfhosted_resources import OWNED_PROVIDERS
 from daimon.core.stores.thread_session_lineage import link_replacement
 from daimon.core.stores.thread_sessions import (
     get_live_thread_session,
@@ -271,7 +272,7 @@ from mux.contracts.ports import ManagedAgents
 from mux.contracts.profile import SUPPORTED
 from mux.drivers.anthropic import SESSION_READS_NAMESPACE, SessionReads
 from mux.errors import ScopeViolation, UnsupportedCapability
-from mux.profiles import DAIMON_RECORD_PROVIDERS, MANAGED_AGENTS, get_profile
+from mux.profiles import MANAGED_AGENTS, get_profile
 from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from mux.state.lease import Lease, lease_instant
 from sqlalchemy.exc import SQLAlchemyError
@@ -808,6 +809,7 @@ async def _connections(
                     session, settings, tenant_id=tenant_id, routine_id=relay.routine_id,
                     execution_id=relay.execution, platform=platform,
                     held=admission.hold and admission.hold.channel_id,
+                    started_private=private,
                 )  # fmt: skip
                 if not place.known or not place.private_job:
                     return "", None
@@ -2936,7 +2938,7 @@ async def run_prepared_turn_impl(
                             and session_id == prepared.ma_session_id
                             and not unattended
                             and revision is not None
-                            and revision.backend in DAIMON_RECORD_PROVIDERS
+                            and revision.backend in OWNED_PROVIDERS
                             and platform == "discord"
                             and admission.shared_owner is None
                             and admission.hold is None

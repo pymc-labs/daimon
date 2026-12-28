@@ -45,6 +45,7 @@ Requirement = Literal[
     "support_credits",
     "web_public_url",
     "artifact_workspace",
+    "github_reviews_workspace",
 ]
 """``platform_adapter``: the chat platform's adapter is set up in this deployment.
 ``memory_store``: the place's backend has a memory store (`snapshot._memory_store_set_up`).
@@ -52,6 +53,7 @@ Requirement = Literal[
 ``support_credits``: people have credits to ask (Everyone above 0, or any limit).
 ``artifact_workspace``: the workspace has artifacts (`DAIMON_ARTIFACT_PAGES__WORKSPACES`); outside
 it the feature does not exist (`in_workspace`).
+``github_reviews_workspace``: the deployment's paying workspace, with reviews configured on.
 The rest name one integration's setup: its operator switch or host address, credentials and keys."""
 DEFAULT: Final = "default"
 """The value a control writes to drop its own setting and inherit."""
@@ -1578,6 +1580,18 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "its working repository. Off removes those tools here.",
         page="github.md#connect-github",
     ),
+    _capability(
+        "github_reviews",
+        "Pull request reviews",
+        "People who can push may ask for a review or answer on a pull request. Off stops new asks "
+        "and queued asks. Whoever runs Daimon must set the paying team and allowed GitHub "
+        "accounts first.",
+        page="github.md#review-pull-requests",
+        tiers=("deployment", "workspace"),
+        binds="turn",
+        authority=_SERVER_ADMIN,
+        requires=("github_reviews_workspace",),
+    ),
     _staged(
         "github_user_access",
         "Personal GitHub access",
@@ -1639,7 +1653,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "workflow_scoped_writes",
         "Workflow scoped writes",
         "Limited unattended writes.",
-        page="workflows-advanced.md#writes-inside-a-scope",
+        page="workflow-access.md#writes-inside-a-scope",
         tiers=("deployment", "workspace"),
         binds="turn",
         authority=_SERVER_ADMIN,
@@ -2035,15 +2049,6 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
 )
 FEATURE_KEYS: Final[tuple[str, ...]] = tuple(FEATURES)
 DYNAMIC_KEYS: Final[tuple[str, ...]] = tuple(k for k, s in FEATURES.items() if DYNAMIC in s.values)
-
-
-_LOADS_SKILLS: Final = frozenset({_ANTHROPIC, _GEMINI, _OPENAI})
-"""The backends whose conversations can load skills, for every skill feature."""
-
-
-def loads_skills_on(backend: str | None) -> bool:
-    """Whether Dynamic holds on `backend` (unknown: it may); elsewhere it runs as On."""
-    return backend is None or backend in _LOADS_SKILLS
 
 
 def depends_on_at(spec: FeatureSpec, backend: str | None) -> tuple[str, ...]:

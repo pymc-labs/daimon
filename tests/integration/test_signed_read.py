@@ -316,6 +316,7 @@ class World:
         writes=(),
         cards=None,
         file_edits=(),
+        needs_a_person=(),
         other_servers=(),
         dm=False,
         guest=False,
@@ -326,6 +327,7 @@ class World:
             *((name, "read") for name in reads),
             *((name, "write") for name in writes),
             *((name, "file_edit") for name in file_edits),
+            *((name, "needs_a_person") for name in needs_a_person),
         ]
         from_apps = dict.fromkeys(writes, "chat_only") | dict.fromkeys(
             ("read", *file_edits), "file"
@@ -773,7 +775,7 @@ class World:
         else:
             assert content == relay.PROJECTED
 
-    async def _turn(self, prepared, message_id):
+    async def _turn(self, prepared, message_id, **options):
         admission = prepared.admission
 
         async def card(prompt):
@@ -819,6 +821,7 @@ class World:
                 confirm_write=card,
                 attended=True,
                 **mention,
+                **options,
             )
 
     async def bind(self, admission=None, *, deps=None, thread_id=THREAD, **options):

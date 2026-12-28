@@ -184,8 +184,8 @@ hub.
 ### Read a whole period
 
 A Discord run whose agent can read rooms can read all they said between two times, with
-[`read_window`](workflows-advanced.md#read-a-chat-window). Chats, held routines and
-self-hosted agents can't. Ask for a week or two: a huge answer fails, or needs file
+[`read_window`](workflows-advanced.md#read-a-chat-window). Chats and held routines
+can't. Ask for a week or two: a huge answer fails, or needs file
 tools to open.
 
 A run into its owner's private messages also reads narrow rooms they can open.

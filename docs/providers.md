@@ -80,8 +80,8 @@ A channel's own pin outranks the agent's provider there. An admin can clear it
 from chat by asking Daimon to clear the channel's pin and confirming the card.
 Existing threads keep their model.
 
-A refused reply names the cause in chat: the channel's pin, a tenant allowlist
-that does not enable the provider ([enable it](#enable-providers-for-a-tenant)), or an agent whose provider cannot serve the
+A refused reply names the cause in chat: the channel's pin, a provider this
+install has no key for ([turn it on](#turn-a-provider-on)), or an agent whose provider cannot serve the
 channel. Backend selection is on by default
 ([`DAIMON_TURN__CHANNEL_BACKENDS`](configuration.md#daimon_turn__channel_backends)).
 Setting it to `false` sends every reply back to Anthropic, as an emergency
@@ -134,7 +134,7 @@ queued wakes, pending approvals or running jobs.
 
 Set only an OpenAI or Gemini key. `init` seeds the default agents on the first
 keyed provider at its default model, and agents you create later live there
-too; `daimon selfhosted init` does the same on a harness. Each is pinned and
+too. With only a [self-hosted harness](self-hosted-harness.md) they live there. Each is pinned and
 replies with no Anthropic request. Thread titles and
 participation checks use a small model from that provider. An agent still on Anthropic gets a card offering a copy on
 another provider, or asking whoever runs Daimon to add the Anthropic key.
@@ -150,7 +150,7 @@ OpenAI and Gemini memory shows as needing setup.
 - **Web fetch.** Daimon opens public https pages for the agent, checks every
   redirect and cuts long text. The place's Open web pages setting decides. Self-hosted
   agents get it too.
-- **Servers.** [Connections](connections.md) work as on Claude, except that company data is only read. A server in the
+- **Servers.** [Connections](connections.md) work as on Claude, but only a [workflow step](workflow-access.md#company-data-in-a-step) changes company data. A server in the
   agent's definition, such as `github` or an operator's, runs through Daimon with a
   credential for that reply only; the provider never sees a sign-in. Each tool keeps the
   agent's permission. `github` reaches the agent's repositories with App tokens for
@@ -167,7 +167,7 @@ OpenAI and Gemini memory shows as needing setup.
   `ask` and channel tool rules, and its [connections'](connections.md) first
   question and changes, use the same card, and a built-in tool a channel or thread switches off
   leaves the reply. Turn the card off with the `host_call_gate` feature; OpenAI and Gemini then refuse those calls.
-  Self-hosted still asks.
+  Self-hosted refuses only a [signed server's](outside-people.md#signed-servers-on-other-providers).
 - **Copies of itself.** `ask_helper` with `self` starts a copy per ask; a
   self-hosted reply runs them as its [workers](helpers.md#run-helpers-in-parallel).
 - **Effort.** OpenAI takes low, medium or high, kept with the model or set for one
@@ -230,28 +230,22 @@ file mounts work), and fixed container defaults.
    The smoke test provisions its own agent, runs one billed turn that must call
    one tool, and exits non-zero unless it completes.
 
-## Enable providers for a tenant
+## Turn a provider on
 
-Every key you set turns its provider on: a tenant whose admin never chose may
-use Anthropic and every provider whose deployment key is set, such as
-`DAIMON_CHANNEL_OPENAI_KEY` or `DAIMON_CHANNEL_GEMINI_KEY`, with or without an
-Anthropic key. A key under another name through `--api-key-env` does not count.
-Self-hosted models are on for a tenant once `daimon selfhosted init` set it up,
-and an admin [chooses which](self-hosted-harness.md#choose-the-models-a-workspace-offers).
-An admin's own list wins: it narrows to Anthropic or adds what is missing.
+A provider is on for every team as soon as the deployment has it configured.
+There is nothing to enable per team.
 
-An admin changes the list in chat by asking Daimon and confirming the card.
-On Discord, an operator can do the same from the CLI. Each call checks that
-the named user is a current server admin, and other platforms refuse it.
+| Provider | On when |
+| --- | --- |
+| Anthropic | Always listed. |
+| OpenAI | `DAIMON_CHANNEL_OPENAI_KEY` is set. |
+| Gemini | `DAIMON_CHANNEL_GEMINI_KEY` is set. |
+| Self-hosted | The [harness address and token](self-hosted-harness.md#connect-daimon-to-a-harness) are set. |
 
-```bash
-daimon tenants backend-policy snapshot discord <guild-id> --actor-user <admin-user-id> --output before.json
-daimon tenants backend-policy apply discord <guild-id> --actor-user <admin-user-id> --snapshot before.json --backends anthropic,openai,gemini --yes
-```
-
-`--dry-run` previews a change, and `--backends default` returns to following
-the keyed providers. To undo, run `revert` with `--snapshot` and
-`--expected-revision <applied-revision>`.
+A key under another name through `--api-key-env` counts only for the team whose
+row in the runtime file names it. An admin
+[chooses which self-hosted models](self-hosted-harness.md#choose-the-models-a-workspace-offers)
+a team offers.
 
 ## Edit the runtime file
 

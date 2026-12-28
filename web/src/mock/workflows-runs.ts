@@ -523,11 +523,11 @@ export function stepDetail(run: Run, key: string, attempt: number | null, now = 
     status: e.type === "proposal.recorded" ? "would_send" : "sent",
   }))
   const t0 = a ? ms(a.started_at) : null, t1 = a?.duration_ms != null ? t0! + a.duration_ms : now
-  const lines: [number, ActivityLine["kind"], string, string?][] = agent ? [
-    [0.05, "message", "Reading the brief and inputs"], [0.2, "tool", "Searching", TOOLS[agent]?.[0]], [0.42, "tool", "Looking up the record", TOOLS[agent]?.[1] ?? TOOLS[agent]?.[0]],
-    [0.6, "message", "Comparing what I found with the instructions"], [0.8, "tool", "Checking a detail", TOOLS[agent]?.[2] ?? TOOLS[agent]?.[0]], [0.95, "note", "Recording the output"],
+  const lines: Row[] = agent ? [
+    [0.05, "message", "Reading the brief and inputs"], ...agentCalls(agent, run.owner, key === "list" ? 9 : 0, a?.status === "running"),
+    [0.6, "message", "Comparing what I found with the instructions"], [0.95, "note", "Recording the output"],
   ] : n.tool ? [[0.1, "tool", `Calling ${n.tool}`, n.tool], [0.9, "note", "Response recorded"]] : []
-  const activity = t0 == null ? [] : lines.map(([f, kind, text, tool]) => ({ at: iso(t0 + f * (a?.duration_ms ?? DUR.agent)), kind, text, tool }))
+  const activity: ActivityLine[] = t0 == null ? [] : lines.sort((x, y) => x[0] - y[0]).map(([f, kind, text, tool, more]) => ({ at: iso(t0 + f * (a?.duration_ms ?? DUR.agent)), kind, text, tool, ...more }))
     .filter((l) => ms(l.at) <= t1 && ms(l.at) <= now)
   const prog = t0 == null ? 0 : a?.status === "running" ? (now - t0) / DUR.agent : 1
   const plan = agent ? ["Read the inputs", "Gather facts with tools", "Check against the instructions", "Write the output"].map((text, i) => ({
@@ -541,6 +541,23 @@ export function stepDetail(run: Run, key: string, attempt: number | null, now = 
     rejections: mine.filter((e) => e.type === "step.contract_rejected").map((e) => ({ attempt: st.attempts.findLastIndex((x) => ms(x.started_at) <= ms(e.at)) + 1, errors: e.data.errors as string[] })),
     proposals, activity, plan,
   }
+}
+/** Tool calls as a step's agent made them: allowed at publish, once, always, then refused and failed, and one waiting while it runs; `more` adds plain ones. */
+type Row = [number, ActivityLine["kind"], string, string?, Partial<ActivityLine>?]
+function agentCalls(agent: string, by: Person, more: number, running: boolean): Row[] {
+  const [search, lookup, detail] = [TOOLS[agent]?.[0] ?? "web/search", TOOLS[agent]?.[1] ?? "web/search", TOOLS[agent]?.[2] ?? "web/search"]
+  const call = (f: number, tool: string, args: object, outcome: ActivityLine["outcome"], how?: ActivityLine["approved_how"]): Row =>
+    [f, "tool", tool.split("/")[1]!, tool, { arguments: JSON.stringify(args), outcome, approved_how: how ?? null, approved_by: how ? by : null }]
+  return [
+    call(0.2, search, { query: "retail promotion forecasting" }, "done", "publish"),
+    call(0.3, lookup, { query: "Brightwave Telecom", limit: 5 }, "done", "publish"),
+    ...Array.from({ length: more }, (_, i) => call(0.31 + i * 0.01, search, { query: `store count ${i + 1}` }, "done", "publish")),
+    call(0.42, "calendar/find_slots", { attendees: ["ana@brightwave.example"], minutes: 30, week: "next" }, "done", "once"),
+    call(0.5, "calendar/create_event", { title: "Intro call", start: "2026-12-01T10:00:00Z", guests: ["ana@brightwave.example"], repeat_id: "intro-1" }, "done", "always"),
+    call(0.52, "calendar/delete_event", { event_id: "evt_7731" }, "refused"),
+    call(0.8, detail, { id: "deal_204" }, "failed", "publish"),
+    ...(running ? [call(0.85, "docs/create_page", { title: "Call notes", body: "Agenda, two example readouts, next steps." }, "waiting")] : []),
+  ]
 }
 function describe(n: Node, input: Record<string, unknown>) {
   if (n.tool?.startsWith("gmail")) return `Email to ${String(input.to ?? "")}: ${String(input.subject ?? "")}`

@@ -17,6 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 #: Proposals one step may record; more are refused to the agent.
 MAX_PER_STEP: Final = 20
+#: `server_url` of a call Daimon never sends: once approved, the agent makes it itself.
+BY_AGENT: Final = ""
 _TICK: Final = timedelta(microseconds=1)
 
 Status = Literal["proposed", "approved", "rejected", "sent", "failed", "unknown"]
@@ -39,6 +41,16 @@ class Proposal(BaseModel):
     #: Set when the send starts: an approved proposal with it went out, or may have.
     sent_at: datetime | None = None
     created_at: datetime
+
+    @property
+    def by_agent(self) -> bool:
+        return self.server_url == BY_AGENT
+
+    @property
+    def let_through(self) -> bool:
+        """The agent made its approved call: a person said yes to exactly it."""
+        yes = self.status == "approved" and self.decided_by_account_id is not None
+        return self.by_agent and yes and self.sent_at is not None
 
 
 def arguments_hash(arguments: dict[str, Any]) -> str:
@@ -111,8 +123,12 @@ async def decide_proposals(
     approved: Collection[uuid.UUID],
     by: uuid.UUID | None,
     now: datetime,
+    by_agent: bool = False,
 ) -> None:
-    """Approve the listed proposals of the step and reject its other open ones."""
+    """Approve the listed proposals of the step and reject its other open ones of that kind:
+    those Daimon sends, or those the agent makes itself (`by_agent`)."""
+    url = WorkflowProposal.server_url
+    kind = url == BY_AGENT if by_agent else url != BY_AGENT
     for status, chosen in (("approved", True), ("rejected", False)):
         picked = WorkflowProposal.id.in_(list(approved))
         await session.execute(
@@ -120,6 +136,7 @@ async def decide_proposals(
             .where(
                 WorkflowProposal.step_id == step_id,
                 WorkflowProposal.status == "proposed",
+                kind,
                 picked if chosen else ~picked,
             )
             .values(status=status, decided_by_account_id=by, decided_at=now)

@@ -69,7 +69,11 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.errors import DaimonError
-from daimon.core.github_panel import load_grants_panel
+from daimon.core.github_panel import (
+    load_grants_panel,
+    load_request_grants_panel,
+    may_read_grant_inventory,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     authorize_coding_token,
@@ -86,6 +90,7 @@ from daimon.core.model_switch import (
     pick_or_refusal,
     read_picker,
     set_effort,
+    set_hosts,
 )
 from daimon.core.models_catalog import (
     ModelChoice,
@@ -109,6 +114,8 @@ from daimon.core.rule_views import load_rule_viewer
 from daimon.core.skills.ingest import SkillIngestError, bundle_from_markdown
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.domain import is_personal_read_row
+from daimon.core.stores.github_access import AskerNotKnown
+from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.mcp_tokens import get_mcp_token, revoke_mcp_token
 from daimon.core.stores.platform_names import get_channel_names
 from daimon.core.stores.teams_installations import list_teams_installations
@@ -182,6 +189,7 @@ _MODEL_OPS = frozenset(
         "backend_back",
         "backend_again",
         "effort_set",
+        "hosts_set",
     }
 )
 
@@ -592,6 +600,7 @@ class SetupPanel:
                 ),
                 public_mcp_url=str(mcp.public_url) if mcp.public_url is not None else None,
                 is_admin=actor.admin_for(DelegatedAction.AGENT_SETTINGS),
+                asker=AskerNotKnown.AGENT_DETAILS,
                 channel_label=None,
                 web=await web_links(
                     self._runtime,
@@ -613,14 +622,30 @@ class SetupPanel:
                 platform="teams",
                 platform_user_id=actor.user_id,
             )
-            github_panel = await load_grants_panel(
-                session,
-                tenant_id=actor.tenant_id,
-                agent_id=derive_agent_uuid(
-                    tenant_id=actor.tenant_id, ma_agent_id=match.ma_agent_id
-                ),
-                agent_name=match.name,
-            )
+            agent_id = derive_agent_uuid(tenant_id=actor.tenant_id, ma_agent_id=match.ma_agent_id)
+            if may_read_grant_inventory(
+                manages=actor.admin_for(DelegatedAction.AGENT_SETTINGS) or owned
+            ):
+                github_panel = await load_grants_panel(
+                    session,
+                    tenant_id=actor.tenant_id,
+                    agent_id=agent_id,
+                    agent_name=match.name,
+                )
+            else:
+                principal = await find_platform_principal(
+                    session,
+                    tenant_id=actor.tenant_id,
+                    platform="teams",
+                    external_id=actor.user_id,
+                )
+                github_panel = await load_request_grants_panel(
+                    session,
+                    tenant_id=actor.tenant_id,
+                    agent_id=agent_id,
+                    asker=principal.account_id if principal else AskerNotKnown.AGENT_DETAILS,
+                    agent_name=match.name,
+                )
         coding_tools = mcp.public_url is not None and mcp.jwt_secret is not None
         channel_names = await self._channel_names(
             actor.tenant_id, cards.place_channel_ids(details, here=actor.conversation_id)
@@ -783,6 +808,20 @@ class SetupPanel:
                 await audit("denied", done.reason)
                 return refused(done)
             await audit("allowed", "effort_set")
+            return await details()
+        if op == "hosts_set":
+            refusal = await set_hosts(
+                service,
+                edit,
+                actor=who,
+                agent_name=name,
+                value=str(data.get("hosts_pick") or ""),
+                admin=admin,
+            )
+            if refusal is not None:
+                await audit("denied", refusal.reason)
+                return refused(refusal)
+            await audit("allowed", "hosts_set")
             return await details()
         if not value:
             return toast("That pick is no longer on the card.\nChoose a model again.")

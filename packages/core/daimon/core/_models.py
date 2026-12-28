@@ -270,9 +270,8 @@ class TenantAccessPolicyRecord(Base):
         JSONB, server_default=text("'[\"anthropic\"]'::jsonb")
     )
     updated_at: Mapped[TsNow]
-    # False: an admin never chose; the tenant follows the deployment default
-    # (`default_enabled_backends`) and `enabled_backends` keeps Anthropic only,
-    # which older builds still read safely.
+    # Unread, like `enabled_backends`: a provider is on wherever the deployment has it
+    # configured. Kept because the release before still reads both; never written.
     enabled_backends_explicit: Mapped[FalseFlag]
     # The self-hosted model globs an admin allows, in order; NULL allows every offered model.
     selfhosted_models: Mapped[list[str] | None] = mapped_column(JSONB)
@@ -1893,6 +1892,99 @@ class GitHubInstallationDelivery(Base):
     installation_id: Mapped[int] = mapped_column(BigInteger)
     event: Mapped[str]
     received_at: Mapped[TsNow]
+
+
+class GithubAsk(Base):
+    """One review, question or stop asked in a pull request comment (`core.github_reviews`).
+
+    The scheduler process holding `lease_owner` runs it. While `state` is `running`,
+    `reserved_usd` counts against the month; afterwards `cost_usd` does."""
+
+    __tablename__ = "github_asks"
+    __table_args__ = (
+        UniqueConstraint("comment_key", name="uq_github_asks_comment_key"),
+        CheckConstraint("kind IN ('review', 'question', 'stop')", name="ck_github_asks_kind"),
+        CheckConstraint(
+            "state IN ('queued', 'running', 'delivering', 'done', 'stopped', 'failed', "
+            "'over_budget', 'timed_out', 'refused', 'ignored')",
+            name="ck_github_asks_state",
+        ),
+        Index("ix_github_asks_state_created", "state", "created_at"),
+        Index("ix_github_asks_repo_pr", "repo_id", "pr_number", "created_at"),
+        Index("ix_github_asks_tenant_created", "tenant_id", "created_at"),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    comment_key: Mapped[str]
+    installation_id: Mapped[int] = mapped_column(BigInteger)
+    repo_id: Mapped[int] = mapped_column(BigInteger)
+    repo_full_name: Mapped[str]
+    pr_number: Mapped[int]
+    asker_id: Mapped[int] = mapped_column(BigInteger)
+    asker_login: Mapped[str]
+    kind: Mapped[str]
+    question: Mapped[str]
+    comment_path: Mapped[str]
+    reply_to: Mapped[int | None] = mapped_column(BigInteger)
+    state: Mapped[str] = mapped_column(server_default=text("'queued'"))
+    # Why it ended as it did, for an operator; never shown on GitHub.
+    note: Mapped[str | None]
+    head_sha: Mapped[str | None]
+    ran_code: Mapped[bool | None]
+    reserved_usd: Mapped[Decimal] = mapped_column(Numeric(), server_default=text("0"))
+    cost_usd: Mapped[Decimal] = mapped_column(Numeric(), server_default=text("0"))
+    cost_estimated: Mapped[FalseFlag]
+    # The provider's sandbox and model run, for whoever cleans up after a dead process.
+    environment_id: Mapped[str | None]
+    run_id: Mapped[str | None]
+    run_context: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    plain_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    cleanup_pending: Mapped[FalseFlag]
+    cleanup_owner: Mapped[uuid.UUID | None]
+    cleanup_expires_at: Mapped[datetime | None]
+    status_comment_id: Mapped[int | None] = mapped_column(BigInteger)
+    result_url: Mapped[str | None]
+    # A finished model result or terminal notice is kept until GitHub accepts it.
+    delivery_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    delivery_kind: Mapped[str | None]
+    delivery_result_state: Mapped[str | None]
+    delivery_expires_at: Mapped[datetime | None]
+    # What the review said, so the next one can say what was fixed.
+    findings: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB(none_as_null=True))
+    stop_requested: Mapped[bool] = mapped_column(server_default=text("false"))
+    lease_owner: Mapped[uuid.UUID | None]
+    lease_expires_at: Mapped[datetime | None]
+    created_at: Mapped[TsNow]
+    started_at: Mapped[datetime | None]
+    finished_at: Mapped[datetime | None]
+
+
+class GithubAskRun(Base):
+    """One model run an ask paid for: a review or an answer."""
+
+    __tablename__ = "github_ask_runs"
+    __table_args__ = (
+        UniqueConstraint("ask_id", "native_id", name="uq_github_ask_runs_ask_native"),
+        CheckConstraint("step IN ('review', 'answer')", name="ck_github_ask_runs_step"),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    ask_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("github_asks.id", ondelete="CASCADE"))
+    step: Mapped[str]
+    provider: Mapped[str]
+    model: Mapped[str]
+    # The provider's own id for the run, to find it in the provider's console.
+    native_id: Mapped[str]
+    outcome: Mapped[str]
+    input_tokens: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    cached_tokens: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    output_tokens: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    cost_usd: Mapped[Decimal] = mapped_column(Numeric(), server_default=text("0"))
+    cost_estimated: Mapped[FalseFlag]
+    seconds: Mapped[float] = mapped_column(server_default=text("0"))
+    created_at: Mapped[TsNow]
 
 
 class GitHubPushResync(Base):
@@ -4086,7 +4178,7 @@ class AccountGitHubLink(Base):
 
 class AccountExternalId(Base):
     """One of a person's accounts elsewhere, tied to their Daimon account: a company email,
-    a GitHub account (its numeric id, login and sealed tokens), and so on, one per kind.
+    a personal GitHub sign-in or an admin pairing, and so on, one per kind.
 
     `how` says how the tie was made (the person's own sign-in, an admin, an import).
     `status`, `token_generation` and `link_generation` carry a GitHub link's state as
@@ -5630,6 +5722,8 @@ class AgentBackendRevisionRecord(Base):
     effort: Mapped[str | None]
     # Set only by revisions from before 0276; the setup and catalog now pick the model.
     environment: Mapped[str | None]
+    # Who may run the agent's model, as a `HostRule`; null for any host.
+    hosts: Mapped[Any | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class AgentOwner(Base):
@@ -6206,7 +6300,8 @@ class SelfHostedEnvironmentRecord(Base):
 
 
 class SelfHostedSetup(Base):
-    """A tenant's one harness: where it is, how it is reached and its defaults.
+    """A tenant's own harness: where it is, how it is reached and its defaults. A tenant with
+    no row uses the deployment's (`selfhosted_setup.deployment_setup`).
 
     Written only by the operator's setup command. `harness_origin` is the trust anchor:
     the environment record's harness URL must have this origin before `auth_ref` (the
@@ -6235,8 +6330,8 @@ class SelfHostedSetup(Base):
     updated_at: Mapped[TsNow]
 
 
-class SelfHostedModel(Base):
-    """One model a tenant's harness offers, from its `GET /v0/models`.
+class _HarnessModelColumns:
+    """What a harness's `GET /v0/models` says of one model.
 
     Prices are USD per million tokens, `price_web_search` per search and `price_request`
     per request. A NULL cache-write rate means no cache-write stage. The long-context
@@ -6244,23 +6339,6 @@ class SelfHostedModel(Base):
     times the multipliers.
     """
 
-    __tablename__ = "selfhosted_models"
-    __table_args__ = (
-        CheckConstraint("length(model_id) <= 200", name="ck_selfhosted_models_id_length"),
-        CheckConstraint(
-            "price_source IN ('reported', 'table', 'free')", name="ck_selfhosted_models_source"
-        ),
-        CheckConstraint(
-            "(long_context_above_tokens IS NULL) = (long_context_input_multiplier IS NULL)"
-            " AND (long_context_above_tokens IS NULL) = (long_context_output_multiplier IS NULL)",
-            name="ck_selfhosted_models_long_context",
-        ),
-        Index("ix_selfhosted_models_fetched_at", "tenant_id", "environment_id", "fetched_at"),
-    )
-
-    tenant_id: Mapped[TenantPk]
-    environment_id: Mapped[str] = mapped_column(primary_key=True)
-    model_id: Mapped[str] = mapped_column(primary_key=True)
     name: Mapped[str]
     provider: Mapped[str]
     context_window: Mapped[int | None]
@@ -6279,6 +6357,47 @@ class SelfHostedModel(Base):
     price_source: Mapped[str]
     price_as_of: Mapped[date]
     fetched_at: Mapped[datetime]
+
+
+def _harness_model_checks(table: str) -> tuple[CheckConstraint, ...]:
+    return (
+        CheckConstraint("length(model_id) <= 200", name=f"ck_{table}_id_length"),
+        CheckConstraint("price_source IN ('reported', 'table', 'free')", name=f"ck_{table}_source"),
+        CheckConstraint(
+            "(long_context_above_tokens IS NULL) = (long_context_input_multiplier IS NULL)"
+            " AND (long_context_above_tokens IS NULL) = (long_context_output_multiplier IS NULL)",
+            name=f"ck_{table}_long_context",
+        ),
+    )
+
+
+class SelfHostedHarnessModel(_HarnessModelColumns, Base):
+    """One model a harness offers, stored once for every team on that harness: the same
+    address reached with the same token."""
+
+    __tablename__ = "selfhosted_harness_models"
+    __table_args__ = _harness_model_checks("selfhosted_harness_models")
+
+    harness_origin: Mapped[str] = mapped_column(primary_key=True)
+    auth_ref: Mapped[str] = mapped_column(primary_key=True)
+    model_id: Mapped[str] = mapped_column(primary_key=True)
+    # Who runs it, as `ModelHost`s; null when the harness can't say or can't hold it to them.
+    hosts: Mapped[Any | None] = mapped_column(JSONB(none_as_null=True))
+
+
+class SelfHostedModel(_HarnessModelColumns, Base):
+    """Unread: `SelfHostedHarnessModel` replaced it. Only the release before that one reads
+    and writes these per-team rows."""
+
+    __tablename__ = "selfhosted_models"
+    __table_args__ = (
+        *_harness_model_checks("selfhosted_models"),
+        Index("ix_selfhosted_models_fetched_at", "tenant_id", "environment_id", "fetched_at"),
+    )
+
+    tenant_id: Mapped[TenantPk]
+    environment_id: Mapped[str] = mapped_column(primary_key=True)
+    model_id: Mapped[str] = mapped_column(primary_key=True)
 
 
 class SelfHostedMemoryStore(Base):
@@ -7771,12 +7890,13 @@ class Workflow(Base):
 
 
 class WorkflowVersion(Base):
-    """A published spec. Runs pin one; the publisher is the run-as person of its unattended runs."""
+    """A published spec. Runs pin one, and its live runs act as its maker."""
 
     __tablename__ = "workflow_versions"
     __table_args__ = (
         PrimaryKeyConstraint("workflow_id", "number", name="pk_workflow_versions"),
         Index("ix_workflow_versions_publisher", "published_by_account_id"),
+        Index("ix_workflow_versions_maker", "maker_account_id"),
         _one_of("source", ("web", "chat", "import", "routine"), "workflow_versions"),
     )
 
@@ -7794,6 +7914,8 @@ class WorkflowVersion(Base):
     #: Library skills its steps load, by name, at the version published (`SkillPin`).
     skills: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     published_at: Mapped[TsNow]
+    #: Whose publish made its steps; someone else's edit of only its data keeps them.
+    maker_account_id: Mapped[AccountSetNull]
 
 
 class WorkflowAccess(Base):
@@ -7823,7 +7945,7 @@ class WorkflowAccess(Base):
 
 
 class WorkflowGrant(Base):
-    """An admin's approval of what a version needs at run time, pinned to the node's hash."""
+    """Its maker's approval of what a version needs at run time, pinned to the node's hash."""
 
     __tablename__ = "workflow_grants"
     __table_args__ = (
@@ -7860,7 +7982,7 @@ class WorkflowGrant(Base):
 
 
 class WorkflowPublishRequest(Base):
-    """A publish that waits for an admin to approve its grants. One pending per workflow."""
+    """A publish asked for by a caller that may not publish. One pending per workflow."""
 
     __tablename__ = "workflow_publish_requests"
     __table_args__ = (
@@ -7890,9 +8012,9 @@ class WorkflowPublishRequest(Base):
     decided_by_account_id: Mapped[AccountSetNull]
     decided_at: Mapped[datetime | None]
     comment: Mapped[str | None]
-    #: The member's card where they asked, each admin's request card, and when the
-    #: decision reached them (`publish_cards`).
+    #: Unused: the card a member pressed Publish on, from when an admin approved those.
     origin: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    #: Each request card sent, and when the decision reached them (`chat_cards`).
     cards: Mapped[list[Any] | None] = mapped_column(JSONB(none_as_null=True))
     told_at: Mapped[datetime | None]
 
@@ -8353,6 +8475,18 @@ class WorkflowStepActivity(Base):
     __table_args__ = (
         Index("ix_workflow_step_activity_step", "step_id", "id"),
         _one_of("kind", ("message", "tool", "note"), "workflow_step_activity"),
+        _one_of(
+            "outcome",
+            ("done", "failed", "refused", "waiting"),
+            "workflow_step_activity",
+            nullable=True,
+        ),
+        _one_of(
+            "approved_how",
+            ("publish", "once", "always"),
+            "workflow_step_activity",
+            nullable=True,
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
@@ -8362,6 +8496,13 @@ class WorkflowStepActivity(Base):
     kind: Mapped[str]
     text: Mapped[str]
     tool: Mapped[str | None]
+    #: A tool call: its id in the agent's session, what it sent (cut and redacted), how it went
+    #: (NULL while it runs), how it was approved and by whom.
+    call_id: Mapped[str | None]
+    arguments: Mapped[str | None]
+    outcome: Mapped[str | None]
+    approved_how: Mapped[str | None]
+    approved_by_account_id: Mapped[AccountSetNull]
 
 
 class WorkflowEventBuffer(Base):
@@ -8883,7 +9024,8 @@ class Connection(Base):
     are the Spaces whose policy entry lists it) and `withdrawn` (the settings name it no
     more, so nobody reaches it). `preapproved` leaves out the question at a person's first use.
     `paused_by` is whoever paused it, who may resume it. `outside` lets it be used where people
-    from outside read. `approve_until` is set on one made from a server agents already had,
+    from outside read. `only_in` keeps it to these channels and their threads: null is anywhere,
+    and an empty list nowhere. `approve_until` is set on one made from a server agents already had,
     until its first good listing: its tools keep what they could do up to that time. Erasure only
     clears who added and who paused it."""
 
@@ -8911,6 +9053,7 @@ class Connection(Base):
     paused_by: Mapped[AccountSetNull]
     preapproved: Mapped[FalseFlag]
     outside: Mapped[FalseFlag]
+    only_in: Mapped[list[str] | None]
     answers_per_person: Mapped[FalseFlag]
     kept_to_spaces: Mapped[FalseFlag]
     withdrawn: Mapped[FalseFlag]

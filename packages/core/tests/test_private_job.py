@@ -238,4 +238,13 @@ async def test_only_a_contained_run_of_the_job_as_it_started_reads_as_its_owner(
             db, row.id, tenant_id=tenant.id, trigger_message="Other", edited_by=OWNER
         )
     asked = uuid.uuid4() if case == "another run" else execution
-    assert await private_run(db, settings, await now(), asked) is proven
+    assert (
+        await private_run(
+            db,
+            settings,
+            await now(),
+            asked,
+            started_private=case not in ("shared job", "made private during the run"),
+        )
+        is proven
+    )

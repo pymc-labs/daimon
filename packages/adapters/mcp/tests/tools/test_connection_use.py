@@ -624,6 +624,54 @@ async def test_a_private_job_uses_only_the_declared_reads_of_the_attached_server
     assert scene.server.called == (["list_issues", "fetch_docket"] if private else [])
 
 
+@pytest.mark.parametrize("start_kind", [False, None], ids=["started shared", "old credential"])
+async def test_a_private_row_without_a_private_start_claim_lists_no_personal_reads(
+    scene: Scene, start_kind: bool | None
+) -> None:
+    tenant = scene.turns.tenant
+    async with scene.sessions.begin() as session:
+        await session.execute(
+            text("UPDATE connections SET signed_server = 'records' WHERE key = 'tracker'")
+        )
+        made = await new_routine(
+            session, tenant.id, created_by_user_id="u-ana", agent_id=AGENT,
+            agent_name="Analyst",
+        )  # fmt: skip
+        await session.execute(
+            text(
+                "UPDATE routines SET destination_kind = 'dm', destination_id = created_by_user_id WHERE id = :id"
+            ),
+            {"id": made.id},
+        )
+        await set_routine_private(session, made.id)
+    [door] = door_settings("records").mcp_identity.doors
+    entry = door.model_dump(mode="json")
+    entry["channel_scoped"] = False
+    entry["door"]["tools"] = [["list_issues", "read"], ["google_mail_find", "read"]]
+    entry["door"]["personal_claims"] = True
+    identity = McpIdentitySettings.model_validate({"servers": [entry]})
+    scene.configure(_settings().model_copy(update={"mcp_identity": identity}))
+    scene.server.names.append("google_mail_find")
+    await scene.allow()
+
+    async with _routine_run(scene, made.id) as run:
+        assert run.execution_id is not None
+        async with scene.sessions.begin() as session:
+            assert await record_tools_digest(
+                session,
+                tenant.id,
+                made.id,
+                run.execution_id,
+                tools_digest(scene.turns.runtime.settings),
+            )
+        proven = await scene.call("what_can_i_use", identity=run)
+        assert "google_mail_find" in proven, proven
+        listed = await scene.call(
+            "what_can_i_use", identity=replace(run, routine_started_private=start_kind)
+        )
+        assert "google_mail_find" not in listed, listed
+
+
 @pytest.mark.parametrize("destination", ["dm", "channel"])
 async def test_a_private_job_does_not_ask_for_first_use_or_run_unasked(
     scene: Scene, destination: str
@@ -1143,20 +1191,45 @@ async def test_one_press_makes_a_whole_change(scene: Scene, provider: Provider) 
     }, "every tool on the card, with one press"
 
 
-async def test_an_admin_opens_what_everyone_has_to_rooms_people_from_outside_read(
+async def test_whoever_rules_it_opens_it_to_rooms_people_from_outside_read(
     scene: Scene,
 ) -> None:
-    """`change_connection` with `outside`: its card says so, and a member's press is refused."""
+    """`change_connection` with `outside`: its card says so, and a press by a member who did not
+    add it is refused."""
     await scene.share()
     await scene.turns.turn()
     opened = {"connection": "Tracker", "outside": True}
-    told = "It also works in rooms that people from outside read, and anyone there can use it."
+    told = (
+        "It also works in rooms that people from outside read, for the people who have it. "
+        "Everyone here has it, so people from outside can use it there too."
+    )
     assert told in await _card(scene, "change_connection", opened)
-    with pytest.raises(ToolError, match="or an admin, can do this"):
+    with pytest.raises(ToolError, match="or an admin can do this"):
         await _approved(scene, "hosted", "change_connection", opened)
     assert not (await scene.connection()).outside
     await _approved(scene, "hosted", "change_connection", opened, **ADMIN)
     assert (await scene.connection()).outside
+
+
+async def test_a_card_says_where_a_connection_will_work_and_a_member_is_refused(
+    scene: Scene,
+) -> None:
+    await scene.share()
+    await scene.turns.turn()
+    anywhere = {"connection": "Tracker", "anywhere": True}
+    assert "It works in every channel again." in await _card(scene, "change_connection", anywhere)
+    nowhere = {"connection": "Tracker", "channels": []}
+    assert "It works in no channel." in await _card(scene, "change_connection", nowhere)
+    with pytest.raises(ToolError, match="or an admin can do this"):
+        await _approved(scene, "hosted", "change_connection", nowhere)
+    assert (await scene.connection()).only_in is None
+    await _approved(scene, "hosted", "change_connection", nowhere, **ADMIN)
+    assert (await scene.connection()).only_in == (), "no channel, not anywhere"
+    await _approved(scene, "hosted", "change_connection", anywhere, **ADMIN)
+    assert (await scene.connection()).only_in is None
+    both = {"connection": "Tracker", "anywhere": True, "channels": []}
+    with pytest.raises(ToolError, match="not both"):
+        await _card(scene, "change_connection", both)
 
 
 async def test_a_card_says_all_that_managing_a_connection_sets_off(scene: Scene) -> None:

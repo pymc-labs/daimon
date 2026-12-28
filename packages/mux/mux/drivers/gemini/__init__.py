@@ -41,6 +41,7 @@ from mux.drivers.gemini.flash import (
     FlashTransport,
 )
 from mux.drivers.gemini.mcp_auth import GCSSecretResolver, MCPSecretResolver, native_server_name
+from mux.drivers.gemini.normalize import OUTCOMES
 from mux.drivers.gemini.packages import inline_bytes, package_sources
 from mux.drivers.gemini.resources import GeminiArtifacts, GeminiSkills
 from mux.drivers.gemini.skill_deployment import (
@@ -187,6 +188,7 @@ __all__ = [
     "GeminiCompletions",
     "NO_TOOLS_FUNCTION",
     "NO_TOOLS_TOOL",
+    "OUTCOMES",
     "ATTEMPT_MODELS",
     "CATALOG_MODE",
     "AgentCatalogTransport",

@@ -92,6 +92,7 @@ from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import Provider, Scope
 from mux.errors import ScopeViolation
 from mux.profiles import MANAGED_AGENTS, neutral_catalog_profile_for
+from mux.profiles.selfhosted import LOOP
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -620,6 +621,10 @@ def _row_skill(row: ChannelSkillRow) -> MaSkill:
     return BetaManagedAgentsCustomSkill(type="custom", skill_id=row.skill_id, version=row.version)
 
 
+def _leaves_all(_skill: MaSkill, _key: str) -> bool:
+    return True
+
+
 async def channel_skill_leaves(
     session: AsyncSession,
     settings: Settings | None,
@@ -636,9 +641,12 @@ async def channel_skill_leaves(
     talk there, so it assumes a person's own conversation on the agent's own choice of
     backend: a person no runtime row names by account, no conversation's own model choice,
     and, on OpenAI, the hosted environment a first turn sets up. A shared thread, a routine
-    or a workflow step attaches them as On, and `fit_attached` and its notice cover that."""
-    if agent is None or not agent_reaches_loader(agent):
+    or a workflow step attaches them as On, and `fit_attached` and its notice cover that.
+    A self-hosted agent opens every skill only when it needs it, so it leaves them all."""
+    if agent is None:
         return None
+    if is_selfhosted_agent(agent.id):
+        return _leaves_all
 
     @asynccontextmanager
     async def same() -> AsyncIterator[AsyncSession]:
@@ -670,6 +678,10 @@ async def channel_skill_leaves(
         if revision is None or revision.backend == MANAGED_AGENTS.provider
         else revision.backend
     )
+    if backend == LOOP.provider:
+        return _leaves_all
+    if not agent_reaches_loader(agent):
+        return None
     if revision is not None and backend is not None:
         project = settings.channel_openai_project if settings is not None else None
         # This process may lack the provider's key the turn's host has: a host without it

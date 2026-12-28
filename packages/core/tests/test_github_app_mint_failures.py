@@ -1160,10 +1160,16 @@ async def test_contraction_of_501_repo_installation_enters_legacy_mode_once(
         repos=((771, 900, False), *((772, repo_id, False) for repo_id in (501, *range(1, 501)))),
     )
     monkeypatch.setattr(github_app_session, "build_app_jwt", _fake_jwt)
-    original_list = github_access.list_live_grant_repositories
+    original_list = github_access.request_repositories
 
-    async def ordered_grants(session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID):
-        rows = await original_list(session, tenant_id=tenant_id, agent_id=agent_id)
+    async def ordered_grants(
+        session: AsyncSession,
+        *,
+        tenant_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        asker: github_access.Asker,
+    ):
+        rows = await original_list(session, tenant_id=tenant_id, agent_id=agent_id, asker=asker)
         return sorted(
             rows,
             key=lambda item: (
@@ -1173,7 +1179,7 @@ async def test_contraction_of_501_repo_installation_enters_legacy_mode_once(
             ),
         )
 
-    monkeypatch.setattr(github_app_session, "list_live_grant_repositories", ordered_grants)
+    monkeypatch.setattr(github_app_session, "request_repositories", ordered_grants)
     minted: list[list[int]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:

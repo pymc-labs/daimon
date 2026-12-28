@@ -292,7 +292,7 @@ async def agent_id_in_tenant(
     records: async_sessionmaker[AsyncSession] | None = None,
 ) -> str | None:
     """The id of the tenant's agent `ref` names (its id or its name), or None when it has none."""
-    if ref.startswith("agent_"):
+    if ref.startswith(("agent_", *DAIMON_ID_PREFIXES)):
         known = await list_agents_by_tenant(client, tenant_id=tenant_id, records=records)
         return ref if any(a.id == ref for a in known) else None
     agent = await find_agent_by_daimon_tag(client, tenant_id=tenant_id, name=ref, records=records)

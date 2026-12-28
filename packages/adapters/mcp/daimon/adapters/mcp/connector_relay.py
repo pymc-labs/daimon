@@ -54,6 +54,8 @@ from daimon.core import host_calls
 from daimon.core.caller_proof import (
     REFUSE_NO_ELIGIBLE_SPACE,
     REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
+    REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
+    REFUSE_UNVERIFIED_STEP_PLACE,
     REFUSE_WRITE_NEEDS_PERSON,
 )
 from daimon.core.company_data_calls import CallLog, OpenCall, called_tool, note, open_call
@@ -69,15 +71,18 @@ from daimon.core.connector_relay import (
 )
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.door_hosted import HostedCredential
+from daimon.core.door_selection import tool_fit
 from daimon.core.door_send import may_send_write
 from daimon.core.evals.eval_tenant import EVAL_TENANT_ID, is_eval_tenant
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.features.snapshot import deployment_on
+from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     OPENAI_PINNED_MCP_LABEL,
     OPENAI_TEMPLATE_MCP_LABEL,
     ROUTINE_STARTED_PRIVATE_CLAIM,
+    TEMPLATE_TURN_PROVIDERS,
     SessionCredential,
 )
 from daimon.core.mcp_hold import HOLD_CLAIM, held_connectors, parse_hold_claim
@@ -100,6 +105,7 @@ from daimon.core.mcp_tool_call import (
 from daimon.core.ops_catalog import OpsCode
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.pressed_call import ASKED, PressedCall, asked_by
+from daimon.core.provider_routine import routine_scope_thread
 from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.stores import host_call_cards as cards
 from daimon.core.stores.accounts import get_account_with_tenant
@@ -170,8 +176,8 @@ class RelayTurn:
     confirmed_call_id: uuid.UUID | None
     token_jti: uuid.UUID | None
     carded: bool = True
-    """A provider turn's credential, whose asks become cards; else a self-hosted
-    harness's, which asks the person itself (`host_calls.gate_path`)."""
+    """A provider turn's credential, whose asks become cards; else a self-hosted harness's,
+    which asks the person itself (`host_calls.gate_path`), except at a signed server."""
     expires_at: datetime | None = None
     #: The workflow run whose agent step this turn is (`workflow_execution`), if any.
     workflow_run_id: uuid.UUID | None = None
@@ -308,7 +314,7 @@ def session_credential(claims: Mapping[str, object]) -> SessionCredential | None
         routine is None or turn.execution_id is None or turn.workflow_run_id is not None
     ):
         return None
-    if raw_routine is None and turn.execution_id is not None and turn.workflow_run_id is None:
+    if raw_routine is None and (turn.execution_id is None) != (turn.workflow_run_id is None):
         return None
     try:
         return SessionCredential(
@@ -329,9 +335,52 @@ def session_credential(claims: Mapping[str, object]) -> SessionCredential | None
             routine_started_private=raw_started_private
             if type(raw_started_private) is bool
             else None,
+            workflow_execution=(
+                WorkflowExecution(turn.workflow_run_id, turn.execution_id)
+                if turn.workflow_run_id is not None and turn.execution_id is not None
+                else None
+            ),
         )
     except ValueError:
         return None
+
+
+def _run_credential(
+    claims: Mapping[str, object], turn: RelayTurn | None, scope: str | None
+) -> SessionCredential | None:
+    """What a routine's or workflow step's turn on OpenAI or Gemini calls a data server with, as
+    a Claude one's session does. Its label, which only an agent template's own turn gets, names
+    the provider. None for any other turn, and for a routine outside its own `scope`, as one
+    that posts to a DM is; the signed handler proves the run itself."""
+    provider = TEMPLATE_TURN_PROVIDERS.get(str(claims.get(TOKEN_LABEL_CLAIM)))
+    if (
+        turn is None
+        or provider is None
+        or turn.execution_id is None
+        or turn.token_jti is None
+        or turn.expires_at is None
+    ):
+        return None
+    routine, run_id = _uuid(claims.get("routine_id")), turn.workflow_run_id
+    if (routine is None) == (run_id is None):
+        return None
+    if routine is not None and scope != routine_scope_thread(routine):
+        return None
+    asker = claims.get("platform_user_id")
+    return SessionCredential(
+        turn.tenant_id,
+        turn.account_id,
+        turn.agent_id,
+        turn.chat_session_id,
+        None,
+        turn.token_jti,
+        turn.expires_at,
+        asker if isinstance(asker, str) else None,
+        session_kind="room",
+        routine_execution=None if routine is None else (routine, turn.execution_id),
+        workflow_execution=None if run_id is None else WorkflowExecution(run_id, turn.execution_id),
+        provider=provider,
+    )
 
 
 def _awaits_turn(
@@ -455,7 +504,7 @@ class ConnectorRelay:
         self._tools = tools or ToolsCache(clock=monotonic)
         self._world, self._signed_door, self._signed = world, signed_door, signed
         self._connectors: dict[
-            tuple[uuid.UUID, uuid.UUID, bool], tuple[float, Mapping[str, Connector]]
+            tuple[uuid.UUID, uuid.UUID, bool, bool], tuple[float, Mapping[str, Connector]]
         ]
         self._connectors = {}
 
@@ -562,7 +611,10 @@ class ConnectorRelay:
         if connection and credential is not None:
             credential = replace(credential, connection=True, by_rule=by_rule)
         declared = any(door.name == key for door in self._settings.mcp_identity.doors)
-        hosted_request = claims.get("no_confirmation_surface") is True and "id" in message
+        hosted_request = "id" in message and (
+            claims.get("no_confirmation_surface") is True
+            or (declared and connection and claims.get("anthropic_disabled") is True)
+        )
         # Unsupported probes are protocol answers and need no discovery or alert.
         if (
             hosted_request
@@ -733,7 +785,10 @@ class ConnectorRelay:
         method = str(message["method"])
         request_id = message.get("id")
         provider_turn = claims.get("no_confirmation_surface") is True
-        hosted_receiver = declared and provider_turn
+        # A harness has no address of a data server: its turn reads one by connection alone.
+        hosted_receiver = declared and (
+            provider_turn or (connection and claims.get("anthropic_disabled") is True)
+        )
         unbound = turn is None and credential is None
         # Provider reconnects can negotiate MCP without accessing the turn or its tools.
         if provider_turn and _uuid(claims.get("tenant_id")) != EVAL_TENANT_ID:
@@ -774,7 +829,7 @@ class ConnectorRelay:
             return answer
         saved = None
         ready_by = asyncio.get_running_loop().time() + FACTS_WAIT_S
-        async with asyncio.timeout_at(ready_by if provider_turn else None):
+        async with asyncio.timeout_at(ready_by if provider_turn or hosted_receiver else None):
             if hosted_receiver:
                 progress.lookup = "origin_lookup"
             origin = (
@@ -806,6 +861,8 @@ class ConnectorRelay:
             write_call = (
                 method == "tools/call" and params.get("name") == PRIVATE_DRAFT
             ) or self._calls_declared_write(key, message, claims)
+            run = _run_credential(claims, turn, origin.thread_id if origin is not None else None)
+            run = None if run is None else replace(run, connection=connection)
             # Keep the admission checks in order so the log names the first refusal.
             if turn is None:
                 refusal = "turn_unbound"
@@ -814,7 +871,7 @@ class ConnectorRelay:
                     (turn.platform == "discord", "unsupported_platform"),
                     (not turn.shared, "shared_turn"),
                     (not turn.held, "held_turn"),
-                    (SEAL_CLAIM not in claims, "sealed_turn"),
+                    (run is not None or SEAL_CLAIM not in claims, "sealed_turn"),
                     (turn.token_jti is not None, "credential_unregistered"),
                     (turn.expires_at is not None, "credential_expiry_missing"),
                     (turn.confirmed_call_id is None, "confirmed_call"),
@@ -823,7 +880,10 @@ class ConnectorRelay:
                         origin is not None and str(origin.id) == turn.chat_session_id,
                         "origin_grant_mismatch",
                     ),
-                    (origin is not None and origin.attended, "unattended_origin"),
+                    (
+                        origin is not None and origin.attended == (run is None),
+                        "unattended_origin" if run is None else "attended_run",
+                    ),
                     (served is not None, "receiver_unavailable"),
                     (saved is not None, "saved_agent_unavailable"),
                     (
@@ -832,13 +892,17 @@ class ConnectorRelay:
                     ),
                     (isinstance(asker, str) and bool(asker.strip()), "asker_missing"),
                     (self._signed_door is not None, "signed_handler_unavailable"),
-                    (not write_call, "hosted_write"),
+                    (run is not None or not write_call, "hosted_write"),
                 )
                 refusal = next((reason for passed, reason in checks if not passed), None)
             if refusal is None:
                 assert turn is not None and turn.token_jti is not None
                 assert turn.expires_at is not None and isinstance(asker, str)
                 assert served is not None and saved is not None and self._signed_door is not None
+                if run is not None:
+                    return await self._session_request(
+                        key, run, claims, message, raw_body, saved_agent=saved
+                    )
                 hosted = HostedCredential(
                     turn.tenant_id,
                     turn.account_id,
@@ -853,7 +917,11 @@ class ConnectorRelay:
                     SessionRequest(hosted, *served, message, saved_agent=saved, ready_by=ready_by)
                 )
             message_text = (
-                "I can read company data, but I can’t make changes or save Gmail drafts here."
+                REFUSE_UNVERIFIED_STEP_PLACE
+                if run is not None and run.workflow_execution is not None
+                else REFUSE_UNVERIFIED_ROUTINE_DESTINATION
+                if run is not None
+                else "I can read company data, but I can’t make changes or save Gmail drafts here."
                 if write_call
                 else REFUSE_NO_ELIGIBLE_SPACE
             )
@@ -865,15 +933,16 @@ class ConnectorRelay:
             call.counted = False  # The agent's own connector of the same name takes it.
         if (answer := _handshake(request_id, method, key)) is not None:
             return answer
-        if identity_relay_urls((connector.url,), public_url=self._public_url):
-            return await self._signed_request(
-                turn, origin, connector, claims, request_id, method, params, progress
-            )
-        if turn.held and key not in held_connectors((key,)):
+        signed = bool(identity_relay_urls((connector.url,), public_url=self._public_url))
+        if not signed and turn.held and key not in held_connectors((key,)):
             return _error(request_id, -32001, REFUSED_TEXT)
         progress.failure_kind = "refresh"
         without_key = False
         try:
+            if signed:
+                return await self._signed_request(
+                    turn, origin, connector, claims, request_id, method, params, progress
+                )
             token = await self._token_for(turn, connector)
             progress.failure_kind = "transport"
             without_key = token is None
@@ -903,7 +972,8 @@ class ConnectorRelay:
             self._report(turn, "connector.call_failed", key, kind)
             if method == "tools/list":
                 return _error(request_id, -32002, FAILED_TEXT)
-            return _reply(request_id, _tool_text(FAILED_TEXT))
+            text = UNKNOWN_RESULT_TEXT if progress.dispatched else FAILED_TEXT
+            return _reply(request_id, _tool_text(text))
 
     async def _needs_sign_in(self, turn: RelayTurn, connector: Connector) -> bool:
         """Whether Daimon knows that this server takes a sign-in. Any other server without a
@@ -999,8 +1069,6 @@ class ConnectorRelay:
                 request_id, await self._call(turn, origin, connector, reach, params, progress)
             )
         except SignedRefused as refused:
-            if not turn.carded:
-                return _error(request_id, -32001, refused.text)
             return _hosted_refusal(
                 connector.key, request_id, method, refused.reason, text=refused.text
             )
@@ -1042,8 +1110,11 @@ class ConnectorRelay:
         claims: Mapping[str, object],
         message: dict[str, JsonValue],
         raw_body: bytes,
+        *,
+        saved_agent: BetaManagedAgentsAgent | None = None,
     ) -> Response:
-        """A Managed Agents session's request. It calls its connectors itself, so the only
+        """A Managed Agents session's request, or an unattended run's on another provider, whose
+        `saved_agent` the relay read. It calls its connectors itself, so the only
         thing here for it is a declared signed receiver of its own workspace. The signed
         handler reads the agent's connectors afresh for each call, and refuses a shared name.
 
@@ -1057,14 +1128,24 @@ class ConnectorRelay:
         workspace = f"{claims.get('platform')}:{claims.get('external_id')}"
         if served is not None and not is_eval_tenant(credential.tenant_id):
             if served[1].workspaces == frozenset({workspace}):
-                if self._calls_declared_write(
-                    key, message, claims, room_only=credential.routine_execution is None
-                ) and (self._signed_door is None or not may_send_write(credential)):
+                params = message.get("params")
+                tool = params.get("name") if isinstance(params, dict) else None
+                if (
+                    self._calls_declared_write(
+                        key, message, claims, room_only=not credential.unattended
+                    )
+                    and (self._signed_door is None or not may_send_write(credential))
+                    and not (
+                        # The signed handler decides a workflow step's own writes.
+                        self._signed_door is not None
+                        and credential.workflow_execution is not None
+                        and isinstance(tool, str)
+                        and tool_fit(served[1].door, tool, "step") == "runs"
+                    )
+                ):
                     note("refused", "needs_person")
-                    params = message.get("params")
-                    tool = params.get("name") if isinstance(params, dict) else None
                     if (
-                        credential.routine_execution is not None
+                        credential.unattended
                         and isinstance(tool, str)
                         and may_run_under_sitting(dict(served[1].door.tools).get(tool))
                     ):
@@ -1074,7 +1155,9 @@ class ConnectorRelay:
                     return receiver_tool_error(request_id, REFUSE_WRITE_NEEDS_PERSON)
                 if self._signed_door is not None:
                     return await self._signed_door(
-                        SessionRequest(credential, *served, message, raw_body)
+                        SessionRequest(
+                            credential, *served, message, raw_body, saved_agent=saved_agent
+                        )
                     )
             if method == "tools/call":
                 note("refused", "other_workspace")
@@ -1125,7 +1208,8 @@ class ConnectorRelay:
     async def _turn_connectors(
         self, turn: RelayTurn, origin: TurnOriginRow
     ) -> Mapping[str, Connector]:
-        owner = (turn.tenant_id, turn.agent_id, turn.carded)
+        pressed = turn.confirmed_call_id is not None
+        owner = (turn.tenant_id, turn.agent_id, turn.carded, pressed)
         cached = self._connectors.get(owner)
         if cached is not None and self._monotonic() - cached[0] <= CACHE_TTL_S:
             found = cached[1]
@@ -1232,12 +1316,13 @@ class ConnectorRelay:
         if verdict == "refuse":
             log.info("connector_relay.call_refused", server_key=connector.key, tool=name)
             return _tool_text(decision.text or REFUSED_TEXT)
-        if verdict == "ask" and turn.carded:
+        if verdict == "ask" and (turn.carded or reach.signed):
             if reach.signed and reach.asked is None:
                 # The pressed call could name nobody: refused now, not after the press.
                 return _tool_text(REFUSED_TEXT)
             return await self._ask(turn, origin, connector, name, args, asked=reach.asked)
-        # Uncarded, the harness asked the person in-process before calling (its tool policy).
+        # Uncarded, the harness asked the person in-process before calling (its tool policy),
+        # but not at a signed server (`selfhosted_deployment.merge_tool_policy`).
         # Daimon cannot verify that: it trusts the operator who runs the harness.
         async with reach.open() as upstream:
             progress.dispatched = True
@@ -1458,8 +1543,9 @@ async def record_connectors(
 ) -> Mapping[str, Connector]:
     """A Daimon-record agent's connectors, when the credential fits where it runs.
 
-    A self-hosted harness asks in-process, so only its uncarded credential is
-    served, and only connectors without the operator's own harness credential.
+    A self-hosted harness asks in-process, so only its uncarded credential is served, or
+    a pressed card's (a signed server's write), and only connectors without the operator's
+    own harness credential.
     An uncarded credential naming another record is an agent-origin harness turn
     (`mint_turn_mcp_authorization`), which reaches that agent's connectors the same way.
     """
@@ -1475,10 +1561,11 @@ async def record_connectors(
         return {}
     in_process = host_calls.gate_path(agent.spec.model.provider) == "in_process"
     if derive_agent_uuid(tenant_id=turn.tenant_id, ma_agent_id=agent.ref.id) != turn.agent_id or (
-        turn.carded and in_process
+        turn.carded and in_process and turn.confirmed_call_id is None
     ):
         return {}
-    return connectors_of(agent.spec) if turn.carded else harness_connectors(agent.spec)
+    carded = turn.carded and not in_process
+    return connectors_of(agent.spec) if carded else harness_connectors(agent.spec)
 
 
 async def post_connector_card(
