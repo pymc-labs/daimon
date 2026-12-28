@@ -3629,3 +3629,39 @@ async def test_stop_before_start_keeps_its_specific_notice(world: World) -> None
     await world.drain(world.runner(Model([])))
     assert (await world.row(ask_id)).state == "stopped"
     assert "Stopped before it started." in world.github.comments[100]
+
+
+@pytest.mark.parametrize("stage", ["push", "delete"])
+async def test_permanent_preclaim_refusal_ends_the_ask(world: World, stage: str) -> None:
+    ask_id = await world.ask()
+    if stage == "delete":
+        world.now += timedelta(hours=25)
+        world.github.comments[100] = "Waiting for a free place to run. It starts by itself."
+        async with world.sm.begin() as db:
+            assert await store.note(db, ask_id, status_comment_id=100)
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if stage == "push" and path.endswith("/collaborators/ana/permission"):
+            return httpx.Response(403)
+        if (
+            stage == "delete"
+            and request.method == "DELETE"
+            and path.endswith("/issues/comments/100")
+        ):
+            return httpx.Response(403)
+        return world.github(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as http:
+        runner = world.runner(Model([]))
+        runner.http = http
+        await world.drain(runner)
+    assert (await world.row(ask_id)).state == "failed"
+    assert not world.github.reviews
+
+
+async def test_excluded_stop_ask_does_not_read_github(world: World) -> None:
+    ask_id = await world.ask("stop")
+    await world.drain(world.runner(Model([]), excluded_repos=("acme/model",)))
+    assert (await world.row(ask_id)).state == "ignored"
+    assert not world.github.token_bodies and not world.github.reactions

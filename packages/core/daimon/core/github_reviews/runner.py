@@ -20,6 +20,7 @@ from typing import Final, cast
 import httpx
 import structlog
 from daimon.core.config import Settings
+from daimon.core.github_rate_limit import GitHubRateLimitError
 from daimon.core.github_reviews import prompts, publish
 from daimon.core.github_reviews.access import reviews_on
 from daimon.core.github_reviews.client import (
@@ -534,15 +535,21 @@ class ReviewRunner:
             return await self._drive(resumed, self._client(resumed), stop, resume=True)
         async with self.sm() as db:
             enabled = await reviews_on(db, self.settings, ask.tenant_id)
+        if not self.settings.github_reviews.takes(ask.repo_full_name):
+            return await self._ignore_stale(ask, "repository is not allowed")
         if not enabled and ask.kind != "stop":
             return await self._finish(ask, "ignored", note="reviews are off")
         if self.clock() - ask.created_at > _QUEUED_MAX_AGE:
             return await self._ignore_stale(ask, "ask expired in the queue")
-        if ask.kind != "stop" and not self.settings.github_reviews.takes(ask.repo_full_name):
-            return await self._ignore_stale(ask, "repository is not allowed")
         client = self._client(ask)
         # Asked of GitHub each time: the right to push may be gone since the comment.
-        if not await client.can_push(user_id=ask.asker_id, login=ask.asker_login):
+        try:
+            can_push = await client.can_push(user_id=ask.asker_id, login=ask.asker_login)
+        except httpx.HTTPStatusError as error:
+            if passing(error):
+                raise
+            return await self._finish(ask, "failed", note="GitHub refused the push check")
+        if not can_push:
             return await self._finish(ask, "ignored", note="cannot push to the repository")
         await self._quietly(ask, client.react(ask.comment_path))
         if ask.kind == "stop":
@@ -567,15 +574,18 @@ class ReviewRunner:
         await self._drive(claimed, client, asyncio.Event(), resume=False)
 
     async def _ignore_stale(self, ask: GithubAskRow, note: str) -> None:
+        state: State = "ignored"
         async with self.sm() as db:
             current = await store.get(db, ask.id)
         if current is not None and current.status_comment_id is not None:
             try:
                 await self._client(ask).delete_comment(current.status_comment_id)
             except httpx.HTTPStatusError as error:
-                if error.response.status_code != 404:
-                    raise
-        await self._finish(ask, "ignored", note=note)
+                if error.response.status_code != 404 and not passing(error):
+                    state = "failed"
+            except (httpx.TransportError, GitHubRateLimitError):
+                pass  # The waiting comment is best-effort; the ask still ends.
+        await self._finish(ask, state, note=note)
 
     async def _block_reason(self, ask: GithubAskRow, stop: asyncio.Event) -> str | None:
         async with self.sm() as db:
