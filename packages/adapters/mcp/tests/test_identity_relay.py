@@ -760,7 +760,12 @@ async def test_a_room_routine_calls_its_packs_beside_a_data_server_it_does_not_m
     packs = settings.mcp_identity.ordinary_servers
     try:
         async with bind_routine_execution(
-            db_session_factory, tenant_id, routine_id, execution, lifetime_s=600
+            db_session_factory,
+            tenant_id,
+            routine_id,
+            execution,
+            lifetime_s=600,
+            started_private=False,
         ):
             result = await run_turn(
                 anthropic=deps.anthropic,

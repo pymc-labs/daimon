@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -50,6 +51,7 @@ from daimon.core.hub_identity import HubTenant
 from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.posted_controls import PostedCard
+from daimon.core.private_job import NEEDS_OWNER_YES
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores import connection_approvals, mux_state
 from daimon.core.stores import connections as store
@@ -73,9 +75,10 @@ from daimon.core.tool_safety import (
 from daimon.core.turn.invocation import human_invocation
 from daimon.core.turn.selfhosted_state import decision_event
 from daimon.core.turn_hold import TurnHold
-from daimon.testing.builders import revision_of
+from daimon.testing.builders import new_routine, revision_of, set_routine_private
 from daimon.testing.connection_server import run_asks
 from daimon.testing.factories import make_account
+from daimon.testing.shared_helpers import door_settings
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
@@ -87,8 +90,8 @@ from mux.drivers.selfhosted import wire
 from mux.testing.drivers.anthropic.ma import list_response
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from pydantic import HttpUrl, PostgresDsn, SecretStr
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..hub.test_connections import FERNET, Hub, Server
 from .agent_turns import AGENT, DM, GRANT, Turns, agent_turns
@@ -454,13 +457,22 @@ async def test_the_first_yes_and_a_change_run_once_a_person_approved_them(
     assert "create_issue (changes things, ask first)" in shown, "with what each tool does"
 
 
-async def _routine(scene: Scene, owner: str, name: str = "Weekly report") -> uuid.UUID:
+async def _routine(
+    scene: Scene, owner: str, name: str = "Weekly report", *, destination: str = "channel"
+) -> uuid.UUID:
     async with scene.sessions.begin() as session:
         made = await create_routine(
             session, tenant_id=scene.turns.tenant.id, created_by_user_id=owner, agent_id=AGENT,
             agent_name="Analyst", cron_expr="0 9 * * 1", timezone_="UTC", trigger_message="Check",
             name=name, destination_kind="channel", destination_id="C1", channel_id="C1",
         )  # fmt: skip
+        if destination == "dm":
+            await session.execute(
+                text(
+                    "UPDATE routines SET destination_kind = 'dm', destination_id = created_by_user_id WHERE id = :id"
+                ),
+                {"id": made.id},
+            )
     return made.id
 
 
@@ -473,11 +485,21 @@ async def _routine_run(scene: Scene, routine: uuid.UUID) -> AsyncIterator[AuthId
         assert row is not None
         began = await revision_now(session, row)
     async with routine_execution(
-        scene.sessions, tenant.id, routine, lifetime_s=60, revision=revision_of(began)
+        scene.sessions,
+        tenant.id,
+        routine,
+        lifetime_s=60,
+        revision=revision_of(began),
+        started_private=row.private,
     ):
         grant = current_intake_execution.get()
         assert grant is not None
-        yield scene.turns.auth(routine_id=routine, execution_id=grant[1], is_chat_execution=True)
+        yield scene.turns.auth(
+            routine_id=routine,
+            execution_id=grant[1],
+            is_chat_execution=True,
+            routine_started_private=row.private,
+        )
 
 
 async def test_a_run_asks_its_owner_only_for_the_connection_it_named_in_a_call(
@@ -509,6 +531,246 @@ async def test_a_run_asks_its_owner_only_for_the_connection_it_named_in_a_call(
             with pytest.raises(ToolError):
                 await scene.call("use_tool", READ | {"connection": connection}, identity=run)
         assert await asked(routine) == [("pending", conn.id)], "the one it named, once"
+
+
+@pytest.mark.parametrize("private", [True, False], ids=["private", "shared"])
+async def test_a_private_job_uses_only_the_declared_reads_of_the_attached_server(
+    scene: Scene, private: bool
+) -> None:
+    """By the job itself, so also for a run whose session never took the list. The server is
+    known by its registered name: here its handle is another."""
+    tenant = scene.turns.tenant
+    async with scene.sessions.begin() as session:
+        await store.create_connection(
+            session, tenant_id=tenant.id, key="library", name="Library", sign_in="none",
+            url="https://library.example.com/mcp", signed_server=None,
+            added_by=scene.turns.ana.id,
+        )  # fmt: skip
+        await session.execute(
+            text("UPDATE connections SET signed_server = 'records' WHERE key = 'tracker'")
+        )
+        made = await new_routine(
+            session, tenant.id, created_by_user_id="u-ana", agent_id=AGENT, agent_name="Analyst"
+        )
+        await session.execute(
+            text("UPDATE routines SET destination_kind = 'dm', destination_id = created_by_user_id")
+        )
+        if private:
+            await set_routine_private(session, made.id)
+    [door] = door_settings("records").mcp_identity.doors
+    entry = door.model_dump(mode="json")
+    entry["channel_scoped"] = False
+    entry["door"]["tools"] = [["list_issues", "read"], ["create_issue", "write"]]
+    identity = McpIdentitySettings.model_validate({"servers": [entry]})
+    scene.configure(_settings().model_copy(update={"mcp_identity": identity}))
+    await scene.allow()
+
+    async with _routine_run(scene, made.id) as run:
+        found = await connection_use.look(scene.turns.runtime, run)
+        used = {source.handle: source.only for source in found.sources}
+        if not private:
+            assert used.get("library", "not limited") is None, used
+            return
+        assert used == {"tracker": frozenset({"list_issues"})}
+        for call in (CHANGE, READ | {"connection": "library"}):
+            with pytest.raises(ToolError, match="This is a private job"):
+                await scene.call("use_tool", call, identity=run)
+    assert scene.server.called == []
+
+
+@pytest.mark.parametrize("destination", ["dm", "channel"])
+async def test_a_private_job_does_not_ask_for_first_use_or_run_unasked(
+    scene: Scene, destination: str
+) -> None:
+    """An unattended job names no waiting connection, whether alone or in a room."""
+    routine = await _routine(scene, "u-ana", destination=destination)
+    async with scene.sessions.begin() as session:
+        await set_routine_private(session, routine)
+        await session.execute(
+            text("UPDATE connections SET signed_server = 'records' WHERE key = 'tracker'")
+        )
+    [door] = door_settings("records").mcp_identity.doors
+    entry = door.model_dump(mode="json")
+    entry["channel_scoped"] = False
+    entry["door"]["tools"] = [["list_issues", "read"]]
+    identity = McpIdentitySettings.model_validate({"servers": [entry]})
+    scene.configure(_settings().model_copy(update={"mcp_identity": identity}))
+
+    async with _routine_run(scene, routine) as run:
+        found = await connection_use.look(scene.turns.runtime, run)
+        assert found.sources == []
+        shown = await scene.call("what_can_i_use", identity=run)
+        assert "tracker" not in shown.lower() and "wait" not in shown.lower(), shown
+        with pytest.raises(ToolError) as refused:
+            await scene.call("use_tool", READ, identity=run)
+        assert str(refused.value) == (
+            NEEDS_OWNER_YES if destination == "dm" else connection_use.ONLY_TO_OWNER
+        )
+    async with scene.sessions() as session:
+        assert await run_asks(session, kind="routine", place_id=str(routine)) == []
+    assert scene.server.called == []
+
+
+async def test_a_private_job_without_a_resolved_owner_never_opens_an_admin_ask(
+    scene: Scene,
+) -> None:
+    """A missing owner cannot turn a refused private call into an admin request."""
+    routine = await _routine(scene, "u-unlinked", destination="dm")
+    async with scene.sessions.begin() as session:
+        await set_routine_private(session, routine)
+        await session.execute(
+            text("UPDATE connections SET signed_server = 'records' WHERE key = 'tracker'")
+        )
+    [door] = door_settings("records").mcp_identity.doors
+    entry = door.model_dump(mode="json")
+    entry["channel_scoped"] = False
+    entry["door"]["tools"] = [["list_issues", "read"]]
+    identity = McpIdentitySettings.model_validate({"servers": [entry]})
+    scene.configure(_settings().model_copy(update={"mcp_identity": identity}))
+
+    async with _routine_run(scene, routine) as run:
+        with pytest.raises(ToolError, match="This is a private job"):
+            await scene.call("use_tool", READ, identity=run)
+    async with scene.sessions() as session:
+        assert await run_asks(session, kind="routine", place_id=str(routine)) == []
+    assert await _told(scene) == [], "no request is sent to an admin"
+    assert scene.server.called == []
+
+
+@pytest.mark.parametrize("change", ["consent", "shared", "deleted"])
+async def test_a_private_job_does_not_ask_if_its_permission_changes_mid_call(
+    scene: Scene,
+    change: str,
+) -> None:
+    """A returned connection rechecks both its yes and the run's verified revision."""
+    routine = await _routine(scene, "u-ana", destination="dm")
+    async with scene.sessions.begin() as session:
+        await set_routine_private(session, routine)
+        await session.execute(
+            text("UPDATE connections SET signed_server = 'records' WHERE key = 'tracker'")
+        )
+    [door] = door_settings("records").mcp_identity.doors
+    entry = door.model_dump(mode="json")
+    entry["channel_scoped"] = False
+    entry["door"]["tools"] = [["list_issues", "read"]]
+    identity = McpIdentitySettings.model_validate({"servers": [entry]})
+    scene.configure(_settings().model_copy(update={"mcp_identity": identity}))
+    await scene.allow()
+
+    async with _routine_run(scene, routine) as run:
+        found = await connection_use.look(scene.turns.runtime, run)
+        [source] = found.sources
+        if change == "consent":
+            await scene.disallow()
+        else:
+            async with scene.sessions.begin() as session:
+                if change == "shared":
+                    await set_routine_private(session, routine, private=False)
+                else:
+                    await session.execute(
+                        text("DELETE FROM routines WHERE id = :id"), {"id": routine}
+                    )
+        with pytest.raises(ToolError):
+            await source.call("list_issues", {}, "use_tool")
+    async with scene.sessions() as session:
+        assert await run_asks(session, kind="routine", place_id=str(routine)) == []
+    assert scene.server.called == []
+
+
+@pytest.mark.parametrize("change", ["shared", "deleted"])
+async def test_a_private_run_cannot_widen_when_its_routine_changes_after_placement(
+    scene: Scene, change: str
+) -> None:
+    """The next session read must not turn a placed private fire into a shared one."""
+    routine = await _routine(scene, "u-ana", destination="dm")
+    async with scene.sessions.begin() as session:
+        await set_routine_private(session, routine)
+    await scene.allow()
+    [door] = door_settings("records").mcp_identity.doors
+    identity = McpIdentitySettings.model_validate({"servers": [door.model_dump(mode="json")]})
+    scene.configure(_settings().model_copy(update={"mcp_identity": identity}))
+    original = scene.sessions
+
+    class AfterPlacement(AsyncSession):
+        changed = False
+
+        async def __aexit__(self, kind: object, value: object, traceback: object) -> None:
+            await super().__aexit__(kind, value, traceback)
+            if not AfterPlacement.changed:
+                AfterPlacement.changed = True
+                async with original.begin() as session:
+                    if change == "shared":
+                        await set_routine_private(session, routine, private=False)
+                    else:
+                        await session.execute(
+                            text("DELETE FROM routines WHERE id = :id"), {"id": routine}
+                        )
+
+    raced = async_sessionmaker(original.kw["bind"], class_=AfterPlacement, expire_on_commit=False)
+    runtime = replace(scene.turns.runtime, session_factory=raced)
+    posted_before = len(scene.posted)
+
+    async with _routine_run(scene, routine) as run:
+        try:
+            source = await (await connection_use.look(runtime, run)).find("tracker")
+            await source.call("list_issues", {}, "use_tool")
+        except ToolError:
+            pass
+        assert AfterPlacement.changed, "the routine changed after its verified place read"
+        assert scene.server.called == [], "an off-list connection was never called"
+        assert len(scene.posted) == posted_before, "the run sent no first-use ask"
+        with pytest.raises(ToolError):
+            await connection_use.look(runtime, run)
+    async with original() as session:
+        assert await run_asks(session, kind="routine", place_id=str(routine)) == []
+
+
+@pytest.mark.parametrize("change", ["edited", "deleted", "kind"])
+async def test_a_changed_shared_run_gets_the_same_connection_answer_as_main(
+    scene: Scene, change: str
+) -> None:
+    routine = await _routine(scene, "u-ana", destination="dm" if change == "kind" else "channel")
+    if change == "kind":
+        await scene.allow()
+        async with scene.sessions.begin() as session:
+            await session.execute(
+                text("UPDATE connections SET signed_server = 'records' WHERE key = 'tracker'")
+            )
+            await store.create_connection(
+                session, tenant_id=scene.turns.tenant.id, key="library", name="Library",
+                sign_in="none", url="https://library.example.com/mcp", signed_server=None,
+                added_by=scene.turns.ana.id,
+            )  # fmt: skip
+        [door] = door_settings("records").mcp_identity.doors
+        entry = door.model_dump(mode="json")
+        entry["channel_scoped"] = False
+        entry["door"]["tools"] = [["list_issues", "read"]]
+        identity = McpIdentitySettings.model_validate({"servers": [entry]})
+        scene.configure(_settings().model_copy(update={"mcp_identity": identity}))
+    async with _routine_run(scene, routine) as run:
+        async with scene.sessions.begin() as session:
+            if change == "edited":
+                await session.execute(
+                    text("UPDATE routines SET trigger_message = 'Edited' WHERE id = :id"),
+                    {"id": routine},
+                )
+            elif change == "deleted":
+                await session.execute(text("DELETE FROM routines WHERE id = :id"), {"id": routine})
+            else:
+                await set_routine_private(session, routine)
+        if change == "kind":
+            found = await connection_use.look(scene.turns.runtime, run)
+            assert found.sources == [], "neither the attached nor the owner's room read is gained"
+        assert await scene.call("what_can_i_use", identity=run) == rule.TRY_AGAIN
+        assert await scene.call("find_tools", {"query": "tracker"}, identity=run) == (
+            "No tool matches. Try other words.\n\n" + rule.TRY_AGAIN
+        )
+        with pytest.raises(ToolError) as refused:
+            await scene.call("use_tool", READ, identity=run)
+        assert str(refused.value) == rule.TRY_AGAIN
+        assert scene.server.called == []
+    async with scene.sessions() as session:
+        assert await run_asks(session, kind="routine", place_id=str(routine)) == []
 
 
 async def _owned_by_ben(scene: Scene) -> tuple[uuid.UUID, store.ConnectionRow]:
@@ -1493,6 +1755,45 @@ async def test_a_skill_is_copied_only_from_a_connection_everyone_has(scene: Scen
     assert "Ask that agent" in await refusal("agent_other")
     await scene.share()
     assert await refusal() != connection_use.NOT_SHARED, "the server has no such skill"
+
+
+async def test_a_private_job_cannot_copy_an_off_list_connection_skill(scene: Scene) -> None:
+    """The direct helper refuses before looking up a connection, even without the MCP gate."""
+    await scene.share()
+    await scene.allow()
+    conn = await scene.connection()
+    assert conn.signed_server is None, "the shared connection is outside a private job's list"
+    routine = await _routine(scene, "u-ana", destination="dm")
+    async with scene.sessions.begin() as session:
+        await set_routine_private(session, routine)
+
+    engine = cast(AsyncEngine, scene.sessions.kw["bind"])
+    looked_up: list[str] = []
+
+    def observe(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _many: bool,
+    ) -> None:
+        if re.search(r"\b(?:FROM|JOIN)\s+connections\b", statement, re.IGNORECASE):
+            looked_up.append(statement)
+
+    async with _routine_run(scene, routine) as run:
+        before = len(scene.server.called)
+        event.listen(engine.sync_engine, "before_cursor_execute", observe)
+        try:
+            with pytest.raises(ToolError, match="This is a private job"):
+                await connection_use.copy_connection_skill(
+                    scene.turns.runtime, run, agent_id=AGENT,
+                    connection="tracker", skill="notes",
+                )  # fmt: skip
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", observe)
+        assert looked_up == [], "the refused call never looked up a connection"
+        assert len(scene.server.called) == before, "the connection server was never called"
 
 
 async def test_a_connections_error_answer_stays_an_error_in_the_result_daimon_audits() -> None:

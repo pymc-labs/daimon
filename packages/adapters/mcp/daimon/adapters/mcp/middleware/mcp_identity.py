@@ -64,7 +64,12 @@ from daimon.core.channel_backend import is_selfhosted_channel
 from daimon.core.config import Settings
 from daimon.core.host_memory import HOST_MEMORY_TAG, HOST_MEMORY_TOOLS
 from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG
-from daimon.core.mcp_auth import ACTION_STEP_CLAIM, HOST_BUILTINS_CLAIM, ISOLATED_CLAIM
+from daimon.core.mcp_auth import (
+    ACTION_STEP_CLAIM,
+    HOST_BUILTINS_CLAIM,
+    ISOLATED_CLAIM,
+    ROUTINE_STARTED_PRIVATE_CLAIM,
+)
 from daimon.core.mcp_hold import HOLD_CLAIM, parse_hold_claim
 from daimon.core.monitoring import (
     capture_tool_call,
@@ -479,6 +484,12 @@ class IdentityMiddleware(Middleware):
                 raise AuthorizationError("malformed chat session binding")
             if parse_seal_claim(_token.claims.get(SEAL_CLAIM)) is None:
                 raise AuthorizationError("malformed seal binding")
+            if ROUTINE_STARTED_PRIVATE_CLAIM in _token.claims and (
+                type(_token.claims[ROUTINE_STARTED_PRIVATE_CLAIM]) is not bool
+                or signed_uuid("routine_id") is None
+                or signed_uuid("execution_id") is None
+            ):
+                raise AuthorizationError("malformed routine start kind")
 
         # Keep chat execution identity separate from external agent credentials:
         # agent_id controls tool visibility and several authorization gates.
@@ -571,6 +582,12 @@ class IdentityMiddleware(Middleware):
 
         identity = AuthIdentity(
             routine_id=signed_uuid("routine_id"),
+            routine_started_private=(
+                _token.claims.get(ROUTINE_STARTED_PRIVATE_CLAIM)
+                if _token is not None
+                and type(_token.claims.get(ROUTINE_STARTED_PRIVATE_CLAIM)) is bool
+                else None
+            ),
             workflow_run_id=signed_uuid("workflow_run_id"),
             execution_id=signed_uuid("execution_id"),
             account_id=account_id,

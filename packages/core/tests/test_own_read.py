@@ -51,12 +51,12 @@ class Row:
     policy: TenantAccessPolicy = BY_HAND
     place: Place = field(default_factory=lambda: Place(channel_id=ROOM))
     subject: Subject = PERSON
-    evidence: OwnDmRead | None = OwnDmRead("discord", frozenset({ROOM}), attended=True)
+    evidence: OwnDmRead | None = OwnDmRead("discord", frozenset({ROOM}), whole=True)
     hold: TurnHold | None = None
 
 
-def _seen(*ids: str, platform: str = "discord", attended: bool = True) -> OwnDmRead:
-    return OwnDmRead(platform, frozenset(ids), attended)
+def _seen(*ids: str, platform: str = "discord", whole: bool = True) -> OwnDmRead:
+    return OwnDmRead(platform, frozenset(ids), whole)
 
 
 HELD = TurnHold(platform="discord", channel_id="9999", client=False)
@@ -105,13 +105,13 @@ ROWS = [
         "a job, an excluded room the facts limited: read live today",
         True,
         policy=AUTOMATIC_EXCLUDED,
-        evidence=_seen(ROOM, attended=False),
+        evidence=_seen(ROOM, whole=False),
     ),
     Row(
         "a job, an excluded room limited by hand",
         False,
         policy=EXCLUDED,
-        evidence=_seen(ROOM, attended=False),
+        evidence=_seen(ROOM, whole=False),
     ),
     Row(
         "a thread under an excluded room",
@@ -133,26 +133,26 @@ ROWS = [
         "a job, a room the facts limited",
         True,
         policy=AUTOMATIC,
-        evidence=_seen(ROOM, attended=False),
+        evidence=_seen(ROOM, whole=False),
     ),
-    Row("a job, a room limited by hand", False, evidence=_seen(ROOM, attended=False)),
+    Row("a job, a room limited by hand", False, evidence=_seen(ROOM, whole=False)),
     Row(
         "a job, a room limited by hand and by the facts",
         False,
         policy=BY_HAND_AND_AUTOMATIC,
-        evidence=_seen(ROOM, attended=False),
+        evidence=_seen(ROOM, whole=False),
     ),
     Row(
         "a job, a thread under a room limited by hand",
         False,
         place=Place(channel_id=THREAD, parent_channel_id=ROOM),
-        evidence=_seen(THREAD, attended=False),
+        evidence=_seen(THREAD, whole=False),
     ),
     Row(
         "a job, a room kept to its own agents",
         False,
         policy=OWN,
-        evidence=_seen(ROOM, attended=False),
+        evidence=_seen(ROOM, whole=False),
     ),
 ]
 

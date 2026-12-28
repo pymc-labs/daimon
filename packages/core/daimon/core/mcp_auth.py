@@ -29,7 +29,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 
 import jwt as pyjwt
 from daimon.core.access_policy import TenantAccessPolicy
@@ -45,7 +45,11 @@ from daimon.core.authz import (
     build_subject,
     build_turn_place,
 )
-from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+from daimon.core.lead_intake_execution import (
+    WorkflowExecution,
+    current_intake_execution,
+    routine_start_private,
+)
 from daimon.core.mcp_hold import HOLD_CLAIM, hold_claim, parse_hold_claim
 from daimon.core.mcp_identity import (
     RECEIVER_SESSION_CLAIM,
@@ -251,6 +255,7 @@ def mint_jwt(
     slack_turn_context_id: uuid.UUID | None = None,
     routine_id: uuid.UUID | None = None,
     execution_id: uuid.UUID | None = None,
+    routine_started_private: bool | None = None,
     chat_session_id: str | None = None,
     session_kind: SessionKind | None = None,
     receiver_name: str | None = None,
@@ -314,9 +319,13 @@ def mint_jwt(
         claims["chat_agent_id"] = str(chat_agent_id)
     if slack_turn_context_id is not None:
         claims["slack_turn_context_id"] = str(slack_turn_context_id)
+    if routine_started_private is not None and (routine_id is None or execution_id is None):
+        raise ValueError("a routine start kind needs a routine execution")
     if routine_id is not None and execution_id is not None:
         claims["routine_id"] = str(routine_id)
         claims["execution_id"] = str(execution_id)
+        if routine_started_private is not None:
+            claims[ROUTINE_STARTED_PRIVATE_CLAIM] = routine_started_private
     elif workflow_run_id is not None and execution_id is not None:
         claims["workflow_run_id"] = str(workflow_run_id)
         claims["execution_id"] = str(execution_id)
@@ -615,6 +624,7 @@ async def mint_chat_mcp_token(
     session_kind: SessionKind | None = None,
     receiver_name: str | None = None,
     routine_execution: tuple[uuid.UUID, uuid.UUID] | None = None,
+    routine_started_private: bool | None | Literal["from_fire"] = "from_fire",
     hold: TurnHold | None = None,
     relay: RelayBinding | None = None,
     ttl: dt.timedelta = CHAT_TOKEN_TTL,
@@ -674,8 +684,15 @@ async def mint_chat_mcp_token(
         (routine_execution or current_intake_execution.get()) if chat_session_id else None
     )
     run = isinstance(execution, WorkflowExecution)
+    # Explicit None keeps an older vault's credential claim-free during refresh.
+    started_private = (
+        (routine_start_private(execution) if not run else None)
+        if routine_started_private == "from_fire"
+        else routine_started_private
+    )
     token = mint_jwt(
         routine_id=execution[0] if execution and not run else None,
+        routine_started_private=started_private,
         workflow_run_id=execution[0] if execution and run else None,
         execution_id=execution[1] if execution else None,
         account_id=account_id,
@@ -871,6 +888,8 @@ async def mint_agent_mcp_token(
             claims[ACTION_STEP_CLAIM] = True
     if routine_fire is not None:
         claims["routine_id"], claims["execution_id"] = map(str, routine_fire)
+        if (private := routine_start_private(routine_fire)) is not None:
+            claims[ROUTINE_STARTED_PRIVATE_CLAIM] = private
     return pyjwt.encode(claims, secret, algorithm="HS256")
 
 

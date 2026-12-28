@@ -134,7 +134,8 @@ ENTRY_POINT_POLICY: Final[Mapping[UnattendedEntryPoint, CapabilityPolicy]] = {
 
 @dataclass(frozen=True)
 class StepTools:
-    """A workflow step's own limits inside the `workflow_step` entry point."""
+    """A workflow step's own limits inside the `workflow_step` entry point, and a private
+    job's inside `routine` (`private_job.private_tools`)."""
 
     #: The reviewed built-ins this step may use (`builtins: read` or `all`).
     builtins: frozenset[str] = frozenset()
@@ -142,6 +143,8 @@ class StepTools:
     tool_allowlist: frozenset[ServerTool] | None = None
     #: Daimon's own tools that stay under an allowlist: the step tools and the proxy.
     own_tools: frozenset[str] = frozenset()
+    #: What a call outside these limits is told, in place of the usual words.
+    refusal: str | None = None
 
     def allowlist(self, daimon_server: str) -> frozenset[ServerTool] | None:
         if self.tool_allowlist is None:
@@ -983,6 +986,7 @@ def capability_posture(
     """
     decide = posture.decide
     builtins = BUILTIN_TOOL_NAMES
+    refusal = step_tools.refusal if step_tools is not None else None
     if step_tools is not None:
         builtins = step_tools.builtins & BUILTIN_TOOL_NAMES
         allow_builtins = bool(builtins)
@@ -992,7 +996,8 @@ def capability_posture(
         if call.server_name is None and (not allow_builtins or call.tool_name not in builtins):
             return ToolConfirmationResult(
                 allow=False,
-                deny_message=(
+                deny_message=refusal
+                or (
                     f"Refused {call.tool_name}: built-in sandbox tools are off for this "
                     "unattended reply. The tool call did not run."
                 ),
@@ -1004,7 +1009,8 @@ def capability_posture(
         ):
             return ToolConfirmationResult(
                 allow=False,
-                deny_message=(
+                deny_message=refusal
+                or (
                     f"Refused {call.key}: this unattended reply may only use its listed "
                     "tools. The tool call did not run."
                 ),

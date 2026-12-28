@@ -23,7 +23,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 import structlog
 from anthropic import AsyncAnthropic
@@ -42,6 +42,8 @@ from daimon.core.lead_intake_execution import (
     current_intake_execution,
     execution_from_metadata,
     execution_metadata,
+    routine_start_kind_from_metadata,
+    routine_start_private,
 )
 from daimon.core.mcp_auth import (
     CHAT_TOKEN_REFRESH_MARGIN,
@@ -295,6 +297,7 @@ async def chat_mcp_credential(
     session_kind: SessionKind | None = None,
     receiver_name: str | None = None,
     routine_execution: tuple[uuid.UUID, uuid.UUID] | None = None,
+    routine_started_private: bool | None | Literal["from_fire"] = "from_fire",
     hold: TurnHold | None = None,
     relay: RelayBinding | None = None,
     seal_ids: Collection[str] = (),
@@ -307,6 +310,11 @@ async def chat_mcp_credential(
     recorded in the credential's metadata, where a refresh finds it again.
     """
     execution = (routine_execution or current_intake_execution.get()) if chat_session_id else None
+    started_private = (
+        routine_start_private(execution)
+        if routine_started_private == "from_fire"
+        else routine_started_private
+    )
     token, jti, expires_at = await mint_chat_mcp_token(
         session,
         account_id=account_id,
@@ -318,6 +326,7 @@ async def chat_mcp_credential(
         session_kind=session_kind,
         receiver_name=receiver_name,
         routine_execution=execution,
+        routine_started_private=started_private,
         hold=hold,
         relay=relay,
         seal_ids=seal_ids,
@@ -329,7 +338,7 @@ async def chat_mcp_credential(
         "daimon_chat_expires_at": expires_at.isoformat(),
     }
     if execution is not None:
-        metadata.update(execution_metadata(execution))
+        metadata.update(execution_metadata(execution, started_private=started_private))
     if receiver_name is not None:
         metadata[_SESSION_RECEIVER] = receiver_name
     if chat_session_id is not None:
@@ -376,6 +385,26 @@ async def chat_mcp_credential(
     }
 
 
+def _restored_start_kind(
+    execution: tuple[uuid.UUID, uuid.UUID] | None,
+    saved_execution: tuple[uuid.UUID, uuid.UUID],
+    started_private: bool | None,
+    metadata: Mapping[str, str],
+) -> bool | None:
+    if execution is not None and (
+        execution != saved_execution
+        or isinstance(execution, WorkflowExecution)
+        != isinstance(saved_execution, WorkflowExecution)
+    ):
+        raise ValueError("routine_execution_grant_mismatch")
+    saved_kind = routine_start_kind_from_metadata(metadata)
+    if isinstance(saved_execution, WorkflowExecution) and saved_kind is not None:
+        raise ValueError("workflow credential has routine start kind")
+    if started_private is not None and saved_kind is not None and started_private != saved_kind:
+        raise ValueError("routine_execution_grant_mismatch")
+    return saved_kind
+
+
 async def _refresh_chat_credential_locked(
     client: AsyncAnthropic,
     *,
@@ -391,6 +420,7 @@ async def _refresh_chat_credential_locked(
     chat_session_id: str | None = None,
     session_kind: SessionKind | None = None,
     routine_execution: tuple[uuid.UUID, uuid.UUID] | None = None,
+    routine_started_private: bool | None | Literal["from_fire"] = "from_fire",
     hold: TurnHold | None = None,
     seal_ids: Collection[str] = (),
     preserve_context: bool = False,
@@ -401,6 +431,11 @@ async def _refresh_chat_credential_locked(
     add_primary: bool = False,
 ) -> None:
     execution = (routine_execution or current_intake_execution.get()) if chat_session_id else None
+    started_private = (
+        routine_start_private(execution)
+        if routine_started_private == "from_fire"
+        else routine_started_private
+    )
     target = None
     metadata: dict[str, str] = {}
     fresh = False
@@ -450,12 +485,9 @@ async def _refresh_chat_credential_locked(
                 session_kind if chat_session_id else None
             )
         if chat_session_id and (saved_execution := execution_from_metadata(metadata)):
-            if execution is not None and (
-                execution != saved_execution
-                or isinstance(execution, WorkflowExecution)
-                != isinstance(saved_execution, WorkflowExecution)
-            ):
-                raise ValueError("routine_execution_grant_mismatch")
+            started_private = _restored_start_kind(
+                execution, saved_execution, started_private, metadata
+            )
             execution = saved_execution
         if chat_session_id is None:
             execution = None
@@ -535,12 +567,22 @@ async def _refresh_chat_credential_locked(
         # it already carries even when none of its old receivers is still attached.
         if not previous_receivers:
             raise ValueError("missing receiver credential context")
+        agreed_kind = started_private
+        missing_kind = False
         for saved in previous_receivers:
             session_kind = session_kind or parse_session_kind(saved.get("daimon_session_kind"))
+            if chat_session_id and (saved_execution := execution_from_metadata(saved)):
+                saved_kind = _restored_start_kind(execution, saved_execution, agreed_kind, saved)
+                execution = saved_execution
+                if saved_kind is None:
+                    missing_kind = True
+                else:
+                    agreed_kind = saved_kind
             if (saved_hold := saved.get(HOLD_METADATA_KEY)) is not None:
                 hold = hold or hold_from_metadata(saved_hold)
             if (saved_seals := saved.get(SEAL_METADATA_KEY)) is not None:
                 seal_ids = frozenset(seal_ids) | seal_ids_from_value(saved_seals)
+        started_private = None if missing_kind else agreed_kind
     if registered_payload is None:
         payload = await chat_mcp_credential(
             session,
@@ -554,6 +596,7 @@ async def _refresh_chat_credential_locked(
             session_kind=session_kind,
             receiver_name=receiver_name,
             routine_execution=execution,
+            routine_started_private=started_private,
             hold=hold,
             seal_ids=seal_ids,
             isolated=ISOLATED_METADATA_KEY in metadata,
@@ -577,6 +620,7 @@ async def _refresh_chat_credential_locked(
             chat_session_id=chat_session_id,
             session_kind=session_kind,
             routine_execution=execution,
+            routine_started_private=started_private,
             hold=hold,
             seal_ids=seal_ids,
             registered_payload=payload,

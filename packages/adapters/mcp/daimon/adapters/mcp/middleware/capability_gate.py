@@ -57,6 +57,8 @@ from daimon.core.features.tool_gate import (
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
 from daimon.core.own_tools import ACTION_STEP_TOOLS, candidate_old_names
 from daimon.core.personal_tools import COMPANY_DATA_TOOLS
+from daimon.core.private_job import ONLY_TO_OWNER, PRIVATE_DAIMON_TOOLS
+from daimon.core.routine_place import RUN_UNAVAILABLE
 from daimon.core.rule_views import routine_feature_place
 from daimon.core.security_audit import record_denial
 from daimon.core.skill_loading import SKILL_LOADER_TOOLS
@@ -489,6 +491,15 @@ class CapabilityGateMiddleware(Middleware):
             refused := await step_refusal(self._runtime, auth, tool, context.message.arguments)
         ):
             raise ToolError(refused)
+        # A changed or deleted routine has no place. Its previous private run cannot widen.
+        if isinstance(auth, AuthIdentity) and auth.routine_id is not None:
+            from daimon.adapters.mcp.tools._call_place import routine_privacy
+
+            private = await routine_privacy(self._runtime, auth)
+            if private is None:
+                raise ToolError(RUN_UNAVAILABLE)
+            if private and tool not in PRIVATE_DAIMON_TOOLS:
+                raise ToolError(ONLY_TO_OWNER)
         if tool == _SEARCH_TOOL:
             token = _SEARCHING.set(True)
             try:
@@ -542,6 +553,14 @@ class CapabilityGateMiddleware(Middleware):
         auth = await ctx.get_state("auth") if ctx is not None else None
         if not isinstance(auth, AuthIdentity):
             return tools
+        private = False
+        if auth.routine_id is not None:
+            from daimon.adapters.mcp.tools._call_place import routine_privacy
+
+            verified = await routine_privacy(self._runtime, auth)
+            if verified is None:
+                return []
+            private = verified
         settings = self._runtime.settings
         unset = gated_tools(
             k
@@ -561,8 +580,11 @@ class CapabilityGateMiddleware(Middleware):
         if _watchless(settings, auth):
             tools = [t for t in tools if t.name not in WATCH_TOOLS]
         if _lists_everything(auth) and not _SEARCHING.get():
-            # The skill loader is found by search only, so the catalogue stays as it was.
-            absent = SKILL_LOADER_TOOLS | await _connection_cards_off(self._runtime, auth)
+            # The skill loader is found by search only, so the catalogue stays as it was. A
+            # private job has no search: it lists the loader where it has skills to load.
+            absent = await _connection_cards_off(self._runtime, auth)
+            if not (private and await _loads_skills(self._runtime, auth)):
+                absent |= SKILL_LOADER_TOOLS
             tools = [t for t in tools if t.name not in absent]
             return [without_pages(t) for t in tools] if pageless else tools
         try:
