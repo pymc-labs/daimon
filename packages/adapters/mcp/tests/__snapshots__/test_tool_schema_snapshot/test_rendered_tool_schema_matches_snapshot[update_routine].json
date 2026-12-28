@@ -6,8 +6,13 @@
     "",
     "Only provided fields are changed.",
     "",
-    "If an edit gives a private job a new owner, tell the person:",
-    "\"This job became shared because its owner changed.\"",
+    "Where supported, the owner can say \"make it a private job\" or \"make it a shared job\"",
+    "in a turn they started. Set `private` accordingly. For a private job,",
+    "confirm: \"This is a private job: it reads what you can read and reports only to you. It cannot message other people or use the web.\"",
+    "Its reads are mail, calendar, tasks, named document outlines, sheets,",
+    "slide outlines and closed rooms; it reports only to the owner.",
+    "If an edit transfers a private job to another owner, it becomes shared.",
+    "Tell the person: \"This job became shared because its owner changed.\"",
     "",
     "``destination_kind`` + ``destination_id`` set where results go (see",
     "``create_routine``); ``clear_destination=true`` removes it, and the",
@@ -93,6 +98,17 @@
         "default": null
       },
       "enabled": {
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "private": {
         "anyOf": [
           {
             "type": "boolean"

@@ -51,6 +51,7 @@ from daimon.core.door_approval import (
     WRITE_CHECK_FIRST,
 )
 from daimon.core.own_tools import candidate_old_names
+from daimon.core.private_job_words import PRIVATE_JOB_WEB_REFUSAL
 from daimon.core.stores import agent_tool_rules, server_skills
 from daimon.core.tool_safety import (
     CONNECTION_CARD_TOOLS,
@@ -79,6 +80,7 @@ from daimon.core.tool_safety import (
 )
 from daimon.core.tool_titles import refusal_tool_name
 from daimon.core.turn.invocation import person_refusal
+from daimon.core.turn.person_calls import CONDITIONAL_PERSON_CALL_TOOLS, needs_person_for_call
 from daimon.core.turn.posture import (
     PolicyApproval,
     RequireApproval,
@@ -200,6 +202,18 @@ async def admitted_page_publish(
             slug=slug,
             args=call.input,
         )
+
+
+def admitted_person_change(
+    call: ToolCall, *, platform: str, human_invocation: bool | None, helper: bool
+) -> str | None:
+    """Refuse a private switch before a card can turn a non-person call into their call."""
+    if call.tool_name not in CONDITIONAL_PERSON_CALL_TOOLS or not needs_person_for_call(
+        call.tool_name, call.input
+    ):
+        return None
+    refusal = person_refusal(human_invocation, helper=helper)
+    return refusal or (PRIVATE_JOB_WEB_REFUSAL if platform == "web" else None)
 
 
 async def _page_change_refusal(
@@ -1068,6 +1082,7 @@ def interactive_decider(
     connection_card_for: ConnectionCardFor | None = None,
     own_card_for: OwnCardFor | None = None,
     page_publish_for: PagePublishLookup | None = None,
+    person_call_for: Callable[[ToolCall], str | None] | None = None,
 ) -> ToolCallDecider:
     """Decider for chat: reads run, writes wait for `confirm`.
 
@@ -1086,6 +1101,12 @@ def interactive_decider(
         call = unwrap_daimon_call(call, trusted_servers)
         if (refusal := _proxied_approval_refusal(call, sent_as, attended=True)) is not None:
             return refusal
+        if (
+            call.server_name in trusted_servers
+            and person_call_for is not None
+            and (person_refused := person_call_for(call))
+        ):
+            return ToolConfirmationResult(allow=False, deny_message=person_refused)
         rule, read_error = await rule_for(
             policy, call, rules_for, skip=_skips_daimon_rules(call, trusted_servers, daimon_rules)
         )
@@ -1299,6 +1320,7 @@ def chat_tool_confirmation(
     connection_card_for: ConnectionCardFor | None = None,
     own_card_for: OwnCardFor | None = None,
     page_publish_for: PagePublishLookup | None = None,
+    person_call_for: Callable[[ToolCall], str | None] | None = None,
 ) -> ToolConfirmation:
     """Posture for a chat turn.
 
@@ -1331,6 +1353,7 @@ def chat_tool_confirmation(
             connection_card_for=connection_card_for,
             own_card_for=own_card_for,
             page_publish_for=page_publish_for,
+            person_call_for=person_call_for,
         )
         if attended
         else unattended_decider(

@@ -642,6 +642,90 @@ async def _refused(setup, api, reason, **changes):
     assert str(refused.value) == reason
 
 
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+async def test_shared_dm_job_file_refusal_precedes_database_failure(
+    api, read_setup, db_preflight, db_schema
+):
+    from daimon.core.caller_proof import REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE
+    from daimon.core.routine_approval import revision_now
+    from daimon.core.stores.routines import create_routine
+    from daimon.testing.builders import new_routine_execution
+
+    setup = read_setup
+    (server,) = setup.request["settings"].mcp_identity.doors
+    data = server.model_dump(mode="json")
+    data["door"]["from_apps"] = {"read": "file", "revise": "everyday"}
+    settings = setup.request["settings"].model_copy(
+        update={
+            "mcp_identity": McpIdentitySettings(
+                servers=[data], signing_key=setup.request["settings"].mcp_identity.signing_key
+            )
+        }
+    )
+    (registration,) = eligible_door_registrations(settings)
+    async with setup.sessions.begin() as db:
+        routine = await create_routine(
+            db,
+            tenant_id=setup.room.tenant_id,
+            created_by_user_id=ASKER,
+            agent_id=AGENT,
+            agent_name="reader",
+            cron_expr="0 9 * * *",
+            timezone_="UTC",
+            trigger_message="Summarize",
+            destination_kind="dm",
+            destination_id=ASKER,
+            channel_id=ASKER,
+        )
+        execution = await new_routine_execution(
+            db,
+            tenant_id=routine.tenant_id,
+            routine_id=routine.id,
+            expires_at=_at(90),
+            revision=await revision_now(db, routine),
+        )
+    token = replace(setup.issued.credential, routine_execution=(routine.id, execution))
+    with pytest.raises(api.ReadRefused) as refused:
+        await setup.read(api, settings=settings, registration=registration, token=token)
+    assert refused.value.message == REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE
+
+    from daimon.core.door_routine import decide_private_read
+
+    with pytest.raises(api.ReadRefused) as refused:
+        await decide_private_read(
+            setup.sessions,
+            settings=settings,
+            discord=setup.request["discord"],
+            client=setup.request["client"],
+            credential=token,
+            registration=registration,
+            tool_name="read",
+            arguments={},
+            arguments_json=b"{}",
+            ready_by=asyncio.get_running_loop().time() + 10,
+            utc_now=lambda: _at(3),
+        )
+    assert refused.value.message == REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE
+
+    async def broken_connect(*args, **kwargs):
+        raise ConnectionRefusedError("synthetic database outage")
+
+    engine = build_test_engine(db_preflight.url, db_schema, poolclass=NullPool)
+    _connecting(engine, broken_connect)
+    try:
+        with pytest.raises(api.ReadRefused) as refused:
+            await api.decide_read(
+                async_sessionmaker(engine),
+                **(
+                    setup.request
+                    | {"settings": settings, "registration": registration, "token": token}
+                ),
+            )
+        assert refused.value.reason == "access"
+    finally:
+        await engine.dispose()
+
+
 def _document_bytes(setup, *, email="null", how="null", settings="{}"):
     return (
         f'{{"caller":{{"kind":"live","person":{{"account":"{setup.room.caller.person}",'

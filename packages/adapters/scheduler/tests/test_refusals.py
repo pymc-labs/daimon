@@ -11,6 +11,8 @@ import structlog
 from daimon.core import scheduler
 from daimon.core.fire import admit, run
 from daimon.core.ops_events import OpsEvent
+from daimon.core.private_job_words import PRIVATE_PROVIDER_REFUSAL, private_destination_refusal
+from daimon.core.routine_owner_notice import owner_notice_card, owner_notice_facts
 from daimon.core.scheduler import drain_owner_notices, record_refusal
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.routines import create_routine, get_routine
@@ -50,7 +52,14 @@ def test_no_fire_records_an_error_without_the_refusal_helper() -> None:
 
 
 # Every refusal site in the fire, by the reason it records; a new one fails until listed.
-REFUSALS = {"verdict.reason", "'routine_changed'", "'source_provenance_unknown'", "error.reason"}
+REFUSALS = {
+    "verdict.reason",
+    "'routine_changed'",
+    "'source_provenance_unknown'",
+    "'private_job_reports_elsewhere'",
+    "'private_job_agent_elsewhere'",
+    "error.reason",
+}
 # Every refusal admission decides, recorded through `verdict.reason` above.
 ADMIT_REFUSALS = {
     "'no_owner'",
@@ -71,6 +80,68 @@ def test_every_refusal_site_is_listed() -> None:
     assert {_reason(call) for call in _calls("Refused", _ADMIT)} == ADMIT_REFUSALS
     # Every refusal goes through the store (`FireStore.refuse`), never around it.
     assert _calls("record_refusal") == [], "record_refusal called outside the store"
+
+
+@pytest.mark.parametrize(
+    ("reason", "words", "label"),
+    [
+        (
+            "private_job_reports_elsewhere",
+            private_destination_refusal("another-room"),
+            "private job reports to another room",
+        ),
+        (
+            "private_job_agent_elsewhere",
+            PRIVATE_PROVIDER_REFUSAL,
+            "private job needs a different agent",
+        ),
+    ],
+)
+async def test_private_job_refusals_keep_panel_words_and_tell_the_owner(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    reason: str,
+    words: str,
+    label: str,
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="424244")
+    row = await create_routine(
+        db_session,
+        tenant_id=tenant.id,
+        created_by_user_id="123",
+        agent_id="ag_1",
+        agent_name="analyst",
+        name="Weekly readout",
+        cron_expr="0 9 * * 1",
+        timezone_="UTC",
+        trigger_message="summarise",
+        next_fire_at=datetime.now(UTC),
+        destination_kind="dm",
+        destination_id="123",
+    )
+    await db_session.commit()
+    told: list[str] = []
+
+    async def notify(_row: RoutineRow, refusal: str, _channel_told: bool) -> None:
+        told.append(refusal)
+
+    async with db_session_factory() as session, session.begin():
+        await record_refusal(
+            session, db_session_factory, row, reason, error=words,
+            notify_owner=notify, expected_row=row,
+        )  # fmt: skip
+    await drain_owner_notices(timeout_s=5)
+
+    async with db_session_factory() as session:
+        saved = await get_routine(session, row.id, tenant_id=tenant.id)
+    assert saved is not None and saved.last_error == words
+    assert told == [reason]
+    facts = owner_notice_facts(
+        row, reason, platform="discord", agent_name="Analyst", channel_told=False,
+        now=datetime.now(UTC), link=None,
+    )  # fmt: skip
+    assert facts.what_failed.lower() == label
+    assert label in owner_notice_card(facts)[1]
 
 
 @pytest.mark.parametrize(

@@ -79,6 +79,7 @@ class Found:
     empty: str = NONE
     notes: tuple[str, ...] = ()
     by_name: Callable[[str], Awaitable[Connection | Refused]] | None = None
+    describe_listed: bool = False
 
     async def find(self, wanted: str) -> Connection:
         if self.by_name is not None:
@@ -143,7 +144,7 @@ class Connection:
         key = self.reach.handle
         return _ran(await skills_knowledge.read_knowledge(self.deps, self.caller, key, uri))
 
-    async def overview(self) -> str:
+    async def overview(self, *, describe: bool = False) -> str:
         """What it holds. A part that could not be read never hides the others."""
         use, conn = (self.deps, self.caller, self.reach), self.reach.connection
         head = f"- {conn.name} ({self.handle})"
@@ -160,9 +161,12 @@ class Connection:
         lines: list[str] = []
         if isinstance(tools, list):
             if tools:
-                shown = (f"{t.name} ({_kind(t)})" for t in tools)
-                lines.append(f"  Tools: {', '.join(shown)}")
-            if chat_only := await calls.only_in_chat(*use):
+                if describe:
+                    lines.extend(f"  {_described(self, t)}" for t in tools)
+                else:
+                    shown = (f"{t.name} ({_kind(t)})" for t in tools)
+                    lines.append(f"  Tools: {', '.join(shown)}")
+            if not describe and (chat_only := await calls.only_in_chat(*use)):
                 lines.append(f"  Only in a Daimon chat: {', '.join(chat_only)}")
             if self.only is None and (said := await calls.instructions(*use)):
                 lines.append(f"  {INSTRUCTIONS}: {said}")
@@ -236,9 +240,14 @@ async def overview(found: Found, *, app: bool) -> str:
     parts: list[str] = []
     for workspace in dict.fromkeys(s.workspace for s in found.sources):
         mine = [s for s in found.sources if s.workspace == workspace]
-        blocks = await asyncio.gather(*(s.overview() for s in mine))
+        blocks = await asyncio.gather(*(s.overview(describe=found.describe_listed) for s in mine))
         parts.append("\n".join(filter(None, [workspace, *blocks])))
-    return "\n\n".join([*parts, f"{_HOW_APP if app else _HOW_AGENT} {_FIND}", *found.notes])
+    how = (
+        "Run a listed connection tool with use_tool."
+        if found.describe_listed
+        else f"{_HOW_APP if app else _HOW_AGENT} {_FIND}"
+    )
+    return "\n\n".join([*parts, how, *found.notes])
 
 
 def register_connection_tools(mcp: FastMCP, look: Look, *, app: bool) -> None:

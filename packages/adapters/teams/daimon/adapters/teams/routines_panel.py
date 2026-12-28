@@ -48,6 +48,7 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import build_subject
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
+from daimon.core.errors import StoreError
 from daimon.core.posted_controls.routines import apply_routine_action
 from daimon.core.routine_service import (
     InvalidSchedule,
@@ -232,17 +233,20 @@ class RoutinesPanel:
                                 is_admin=actor.admin_for(DelegatedAction.ROUTINES),
                             )
 
-                        result = await apply_routine_action(
-                            session,
-                            routine_id,
-                            tenant_id=tenant_id,
-                            op=op,
-                            allowed=allowed,
-                            load=store.get_routine,
-                            pause=store.pause_routine,
-                            resume=store.resume_routine,
-                            now=lambda: datetime.now(UTC),
-                        )
+                        try:
+                            result = await apply_routine_action(
+                                session,
+                                routine_id,
+                                tenant_id=tenant_id,
+                                op=op,
+                                allowed=allowed,
+                                load=store.get_routine,
+                                pause=store.pause_routine,
+                                resume=store.resume_routine,
+                                now=lambda: datetime.now(UTC),
+                            )
+                        except StoreError as exc:
+                            return toast(str(exc))
                         if result != "changed":
                             if result == "already_running":
                                 return toast("This routine is already on.")

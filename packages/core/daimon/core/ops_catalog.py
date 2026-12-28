@@ -161,6 +161,8 @@ _REASON_WORDS: Final[Mapping[str, str]] = {
     "source_unavailable": "Source unavailable",
     "partial_result": "Partial result",
     "fly_job": "Model run",
+    "private_job_reports_elsewhere": "Private job reports to another room",
+    "private_job_agent_elsewhere": "Private job needs a different agent",
 }
 
 

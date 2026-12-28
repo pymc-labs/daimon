@@ -64,7 +64,11 @@ from daimon.core.mcp_vault import (
 from daimon.core.membership import Membership
 from daimon.core.mux_backend import resource_scope
 from daimon.core.native_admins import AdminCaller
-from daimon.core.private_job import ONLY_TO_OWNER
+from daimon.core.private_job_words import (
+    PRIVATE_CONNECTION_PROOF_REFUSAL,
+    PRIVATE_CONNECTION_TOOL_REFUSAL,
+    SHARED_JOB_HINT,
+)
 from daimon.core.routine_service import RoutineCaller, RoutineEnv, run_now
 from daimon.core.scheduler import RoutineDispatcher, run_one_tick
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ResolvedConfig
@@ -3230,13 +3234,31 @@ async def test_an_owners_private_routine_reads_through_the_connection(world, sce
 async def _private_job_reads(world):
     """A real fire, whose session took the list: it reads its owner's things and sends nothing."""
 
-    async def listed():
-        said = json.dumps(
-            await call_mcp_tool(world.app, token=world.ordinary[-1], name="what_can_i_use")
-        )
-        return set(said.partition("Tools: ")[2].partition("\\n")[0].split(", "))
+    async def listed() -> tuple[set[str], str]:
+        response = await call_mcp_tool(world.app, token=world.ordinary[-1], name="what_can_i_use")
+        result = response["result"]
+        assert isinstance(result, dict)
+        content = result["content"]
+        assert isinstance(content, list) and content
+        first = content[0]
+        assert isinstance(first, dict)
+        said = first["text"]
+        assert isinstance(said, str)
+        names = {
+            line.split(" on ", 1)[0].strip()
+            for line in said.splitlines()
+            if line.startswith("  ") and " on " in line and line.endswith(": reads")
+        }
+        if "Tools: " in said:
+            names.update(
+                tool.removesuffix(" (reads)")
+                for tool in said.partition("Tools: ")[2].partition("\n")[0].split(", ")
+            )
+        return names, said
 
-    assert await listed() == {f"{name} (reads)" for name in ("read", *PERSONAL)}
+    names, said = await listed()
+    assert names == {"read", *PERSONAL}
+    assert "Takes:" in said and "find_tools" not in said
     for tool in PERSONAL:
         await world.read(tool=tool)
         document = read_document(_audience(world, tool))
@@ -3247,15 +3269,16 @@ async def _private_job_reads(world):
         assert (person.email, person.email_how) == ("reader@example.test", "imported")
         assert (document.place.kind, document.operation) == ("private", Read())
     for tool in (DRAFT, "another_write"):
-        await world.read(tool=tool, refused=ONLY_TO_OWNER)
+        await world.read(tool=tool, refused=PRIVATE_CONNECTION_TOOL_REFUSAL)
 
     credential = await _verified_dm_credential(world)
     fire = (credential.tenant_id, *credential.routine_execution)
     async with world.sessions.begin() as db:
         assert await record_tools_digest(db, *fire, "another list")
-    assert await listed() == {"read (reads)"}
+    names, said = await listed()
+    assert names == {"read"}, said
     for tool in PERSONAL:
-        await world.read(tool=tool, refused=ONLY_TO_OWNER)
+        await world.read(tool=tool, refused=PRIVATE_CONNECTION_PROOF_REFUSAL)
     await world.read()
 
 
@@ -3330,7 +3353,7 @@ async def _routine_read_refusals(world):
         REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
         token=replace(credential, routine_execution=(routine_id, other_execution)),
     )
-    await refused("access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE, tool="google_mail_find")
+    await refused("access", SHARED_JOB_HINT, tool="google_mail_find")
     await refused("access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE, tool="google_mail_draft")
 
     provider = world.transport.state.sessions[mapping.ma_session_id]

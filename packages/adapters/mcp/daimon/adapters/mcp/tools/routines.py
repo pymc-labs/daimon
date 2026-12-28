@@ -17,20 +17,24 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
-from typing import cast
+from typing import Annotated, cast
 from uuid import UUID
 
 import discord
 import httpx
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.confirmed_call import attended_owner_call
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._authz_facts import mcp_subject
+from daimon.adapters.mcp.tools._call_place import web_origin
 from daimon.adapters.mcp.tools._channel_policy import (
+    get_session_turn_origin,
     get_verified_origin,
     require_schedulable,
     turn_origin_place,
 )
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._private_argument import private_boolean, private_switch
 from daimon.adapters.mcp.tools._rule_view import load_isolation_view
 from daimon.adapters.mcp.tools._web_url import WebUrl, tenant_links
 from daimon.adapters.mcp.tools._words import admin_noun
@@ -73,6 +77,8 @@ from daimon.core.features.service import FeatureActor
 from daimon.core.features.snapshot import FeaturePlace, place_guardrail
 from daimon.core.membership_subject import resolve_subject
 from daimon.core.permissions import dm_source_limited
+from daimon.core.private_job import PRIVATE_JOB_CONFIRMATION
+from daimon.core.private_job_words import PRIVATE_JOB_WEB_REFUSAL
 from daimon.core.routine_delivery import discord_creator_may_post
 from daimon.core.routine_destinations import slack_may_deliver
 from daimon.core.routine_sandbox import (
@@ -111,7 +117,7 @@ from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.teams_graph import GraphUnavailable
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator
 from slack_sdk.errors import SlackApiError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -333,6 +339,15 @@ def _saving_caller(runtime: McpRuntime, auth: AuthIdentity) -> RoutineCaller:
         )
 
     return replace(caller, fresh_subject=fresh)
+
+
+async def _private_caller(runtime: McpRuntime, auth: AuthIdentity) -> RoutineCaller:
+    caller = _saving_caller(runtime, auth)
+    origin = await get_session_turn_origin(runtime, auth)
+    web = await web_origin(runtime, auth)
+    if web is not None and web.human_invocation:
+        raise ToolError(PRIVATE_JOB_WEB_REFUSAL)
+    return replace(caller, attended_owner=attended_owner_call(auth, origin))
 
 
 def _caller(auth: AuthIdentity) -> RoutineCaller:
@@ -579,6 +594,7 @@ async def _create_routine_impl(
     destination_kind: RoutineDestinationKind | None = None,
     destination_id: str | None = None,
     origin_context_id: str | None = None,
+    private: bool = False,
 ) -> RoutineRow:
     with _tool_errors():
         return await routine_service.create_routine(
@@ -589,7 +605,7 @@ async def _create_routine_impl(
                 verified_origin=True,
                 saving=True,
             ),
-            _saving_caller(runtime, auth),
+            await _private_caller(runtime, auth) if private else _saving_caller(runtime, auth),
             NewRoutine(
                 agent_name=agent_name,
                 cron_expr=cron_expr,
@@ -599,6 +615,7 @@ async def _create_routine_impl(
                 catch_up_policy=catch_up_policy,
                 destination_kind=destination_kind,
                 destination_id=destination_id,
+                private=private,
             ),
         )
 
@@ -635,11 +652,14 @@ async def _update_routine_impl(
     destination_kind: RoutineDestinationKind | None = None,
     destination_id: str | None = None,
     clear_destination: bool = False,
+    private: bool | None = None,
 ) -> RoutineRow:
     with _tool_errors():
         return await routine_service.update_routine(
             _env(runtime, auth, saving=True),
-            _saving_caller(runtime, auth),
+            await _private_caller(runtime, auth)
+            if private is not None
+            else _saving_caller(runtime, auth),
             routine_id,
             RoutineChange(
                 agent_name=agent_name,
@@ -651,6 +671,7 @@ async def _update_routine_impl(
                 destination_kind=destination_kind,
                 destination_id=destination_id,
                 clear_destination=clear_destination,
+                private=private,
             ),
         )
 
@@ -781,10 +802,11 @@ class RoutineView(RoutineRow):
     """A routine as the tools return it: its page on the web when there is one, and whether
     it is opted in to built-in sandbox tools, by its own setting or its agent's."""
 
-    private: bool = Field(default=False, exclude=True)
+    private: bool = False
     web_url: WebUrl = None
     sandbox_tools: bool = False
     moved_to: MovedTo | None = None
+    became_shared_because_owner_changed: bool = False
 
 
 async def _views(
@@ -815,7 +837,6 @@ async def _viewed(runtime: McpRuntime, auth: AuthIdentity, row: RoutineRow) -> R
 
 
 def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
-    @mcp.tool
     async def create_routine(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         agent_name: str,
@@ -827,8 +848,15 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         destination_kind: RoutineDestinationKind | None = None,
         destination_id: str | None = None,
         origin_context_id: str | None = None,
+        private: Annotated[bool, BeforeValidator(private_boolean)] = False,
     ) -> RoutineView:
         """Create a recurring routine; owner DMs run as unattended live-DM turns.
+
+        Where private jobs are supported, set `private=true` for a job that reads the owner's mail,
+        calendar and tasks,
+        named document outlines, sheets, slide outlines or closed rooms. It reports
+        only to the owner.
+        Confirm: "{PRIVATE_JOB_CONFIRMATION}"
 
         Legacy: prefer the workflow tools (list_workflows, run_workflow).
 
@@ -898,8 +926,14 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             destination_kind=destination_kind,
             destination_id=destination_id,
             origin_context_id=origin_context_id,
+            private=private,
         )
         return await _viewed(runtime, auth, row)
+
+    create_routine.__doc__ = (create_routine.__doc__ or "").replace(
+        "{PRIVATE_JOB_CONFIRMATION}", PRIVATE_JOB_CONFIRMATION
+    )
+    mcp.tool(create_routine)
 
     @mcp.tool
     async def list_routines(ctx: Context) -> list[RoutineView]:  # pyright: ignore[reportUnusedFunction]
@@ -922,7 +956,6 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             runtime, auth, await _get_routine_impl(runtime, auth, routine_id=routine_id)
         )
 
-    @mcp.tool
     async def update_routine(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         routine_id: UUID,
@@ -935,6 +968,7 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         destination_kind: RoutineDestinationKind | None = None,
         destination_id: str | None = None,
         clear_destination: bool = False,
+        private: Annotated[bool | None, BeforeValidator(private_switch)] = None,
     ) -> RoutineView:
         """PATCH-update a routine, including owner-only DM delivery where supported.
 
@@ -942,8 +976,13 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
         Only provided fields are changed.
 
-        If an edit gives a private job a new owner, tell the person:
-        "This job became shared because its owner changed."
+        Where supported, the owner can say "make it a private job" or "make it a shared job"
+        in a turn they started. Set `private` accordingly. For a private job,
+        confirm: "{PRIVATE_JOB_CONFIRMATION}"
+        Its reads are mail, calendar, tasks, named document outlines, sheets,
+        slide outlines and closed rooms; it reports only to the owner.
+        If an edit transfers a private job to another owner, it becomes shared.
+        Tell the person: "This job became shared because its owner changed."
 
         ``destination_kind`` + ``destination_id`` set where results go (see
         ``create_routine``); ``clear_destination=true`` removes it, and the
@@ -971,8 +1010,14 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             destination_kind=destination_kind,
             destination_id=destination_id,
             clear_destination=clear_destination,
+            private=private,
         )
         return await _viewed(runtime, auth, row)
+
+    update_routine.__doc__ = (update_routine.__doc__ or "").replace(
+        "{PRIVATE_JOB_CONFIRMATION}", PRIVATE_JOB_CONFIRMATION
+    )
+    mcp.tool(update_routine)
 
     @mcp.tool
     async def delete_routine(ctx: Context, routine_id: UUID) -> DeleteResult:  # pyright: ignore[reportUnusedFunction]

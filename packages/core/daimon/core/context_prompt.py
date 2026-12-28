@@ -37,6 +37,11 @@ DEFAULT_FRAGMENTS: dict[TurnContext, str] = {
 }
 FRAGMENT_MARKER = "\n\nDaimon context fragment configuration (selected per turn):\n"
 _MARKER = FRAGMENT_MARKER
+_ROUTINE_MESSAGING = (
+    " Use messaging tools only to post what your instructions ask you to post. Do not use "
+    "them to post a run summary or status note of your own, and do not copy earlier ones "
+    "you find in a channel."
+)
 
 
 class ContextFragment(BaseModel):
@@ -62,13 +67,23 @@ def encode_fragments(system: str, fragments: dict[TurnContext, ContextFragment])
 
 
 def context_prompt(
-    origin: TurnContext, *, fragments: bool = True, system: str | None = None
+    origin: TurnContext,
+    *,
+    fragments: bool = True,
+    system: str | None = None,
+    private: bool = False,
 ) -> str:
     """Return a turn block; ordinary chat is byte-for-byte unchanged by default.
     `fragments` is `origin_fragments`: False sends none."""
     if not fragments:
         return ""
     text = DEFAULT_FRAGMENTS[origin]
+    if private and origin == "routine":
+        text = text.replace(_ROUTINE_MESSAGING, "").replace(
+            " If something kept you from doing the task, call report_routine_problem once.",
+            " If something kept you from doing the task, explain it in your final reply "
+            "to the owner.",
+        )
     if system and _MARKER in system:
         try:
             raw, _ = json.JSONDecoder().raw_decode(system.rsplit(_MARKER, 1)[1])

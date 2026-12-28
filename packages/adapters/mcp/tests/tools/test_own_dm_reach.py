@@ -41,7 +41,7 @@ from daimon.core.config import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token, mint_panel_mcp_token
 from daimon.core.mcp_identity import RelayBinding
-from daimon.core.private_job import tools_digest
+from daimon.core.private_job import SHARED_JOB_HINT, tools_digest
 from daimon.core.routine_approval import revision_now
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import access_policy as policy_store
@@ -791,7 +791,7 @@ async def test_a_room_sealed_by_hand_is_refused_to_a_dm_run(
     patch_discord_http(monkeypatch, room.handler)
 
     for refused in await _both_ways(_app(sessionmaker), who, _window(_LIMITED)):
-        assert refused.get("isError") and "limited to conversations inside it" in _text(refused)
+        assert refused.get("isError") and SHARED_JOB_HINT in _text(refused)
     assert room.fetched == [] and not await _latched(sessionmaker, who)
 
 
@@ -820,6 +820,8 @@ async def test_only_a_proven_private_job_reads_a_room_limited_by_hand(
     for tool, arguments in _READS:
         payload = await _call(app, who, tool, arguments)
         assert bool(payload.get("isError")) is not reads, f"{tool}: {payload!r}"
+        if private == "list not noted":
+            assert SHARED_JOB_HINT not in _text(payload), f"{tool}: {payload!r}"
     direct, proxied = await _both_ways(app, who, _window(_LIMITED))
     assert bool(direct.get("isError")) is not reads, f"got {direct!r}"
     assert proxied.get("isError"), "a private job has no proxy, and a shared one no reach"
