@@ -1,9 +1,8 @@
 """Tests for EnvCredentialModal / RepoBindModal -- atomic
 consume then the existing write paths, with secret-hygiene assertions.
 
-`_admin_interaction` / `_member_interaction` are copied verbatim from
-`tests/agent_setup/test_authz.py` (same rationale as
-`test_credential_repo_bind.py`'s copy: `tests/` carries no `__init__.py`, so
+`_admin_interaction` / `_member_interaction` are the same builders as in
+`test_credential_repo_bind.py` (`tests/` carries no `__init__.py`, so
 importing across sibling test files does not resolve when a file is run
 alone). `_GUILD_ID` matches those builders' own default `guild_id=111` so
 every seeded tenant and every interaction agree on the tenant a repo-bind
@@ -72,8 +71,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _SECRET_VALUE = "super-secret-env-value-do-not-leak"
 
-# See the module docstring: matches tests/agent_setup/test_authz.py's
-# _admin_interaction / _member_interaction default guild_id.
+# See the module docstring: matches the default guild_id of
+# _admin_interaction / _member_interaction.
 _GUILD_ID = 111
 
 
