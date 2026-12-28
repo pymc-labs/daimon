@@ -1,4 +1,4 @@
-"""Handover and queued follow-ups honor the provider retained by a thread."""
+"""Queued follow-ups honor the provider retained by a thread."""
 
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -18,14 +18,12 @@ from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.continuity.continuation import ContinuationRequest, decide_continuation
 from daimon.core.continuity.dispatch import dispatch_pending_continuations
 from daimon.core.continuity.wakes import enqueue_wake
-from daimon.core.native_admins import AdminCaller
-from daimon.core.scope import ChannelScopeRef, DeploymentDefault
+from daimon.core.scope import ChannelScopeRef
 from daimon.core.stores import mux_state
 from daimon.core.stores.domain import TaskContinuationRow
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.thread_agent_bindings import create_binding, get_binding
-from daimon.core.thread_handoff import switch_thread_on_request
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.contracts.config import BackendConfig
@@ -39,7 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
 @pytest.mark.parametrize("shared", [False, True], ids=["caller", "shared"])
 @pytest.mark.parametrize("retained", ["selfhosted", "anthropic"])
-async def test_handover_and_timer_use_retained_backend_after_channel_switch(
+async def test_timer_uses_retained_backend_after_room_agent_changes(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     platform: Literal["discord", "slack", "teams"],
@@ -53,7 +51,7 @@ async def test_handover_and_timer_use_retained_backend_after_channel_switch(
     )
     await set_fields(
         db_session,
-        scope=ChannelScopeRef(tenant_id=tenant.id, channel_id="other-channel"),
+        scope=ChannelScopeRef(tenant_id=tenant.id, channel_id="channel"),
         tenant_id=tenant.id,
         agent_name="research",
     )
@@ -104,21 +102,6 @@ async def test_handover_and_timer_use_retained_backend_after_channel_switch(
 
     client = build_fake_anthropic(handle)
     try:
-        outcome = await switch_thread_on_request(
-            client,
-            db_session_factory,
-            tenant_id=tenant.id,
-            platform=platform,
-            parent_channel_id="channel",
-            thread_id="thread",
-            ma_agent_id="agt_research",
-            caller=AdminCaller(platform_user_id="caller", is_server_admin=True),
-            default=DeploymentDefault(agent_name="original"),
-            channel="this channel",
-            now=datetime.now(UTC),
-        )
-        # A Claude agent is read where it lives, whichever provider the thread ran on.
-        assert outcome.switched, outcome.text
         async with db_session_factory() as session:
             responder = await get_binding(
                 session,
@@ -128,8 +111,8 @@ async def test_handover_and_timer_use_retained_backend_after_channel_switch(
                 thread_id="thread",
             )
             assert responder is not None
-            assert responder.responder_ma_agent_id == "agt_research"
-            # A stale button must never leave a responder inconsistent with its provider binding.
+            assert responder.responder_ma_agent_id != "agt_research"
+            # The old binding and retained provider stay recorded while the room rule changes.
             assert (
                 await mux_state.get_binding(
                     session, Slot(thread=binding.thread, account_id=binding.legacy_account_id)
@@ -174,10 +157,8 @@ async def test_handover_and_timer_use_retained_backend_after_channel_switch(
         assert after.status == "delivered"
         assert after.skip_reason is None
         assert len(seeds) == 1 and "Check build" in seeds[0]
-        # Handover and timer read the agent's record; a self-hosted thread opens no session.
-        assert [(r.method, r.url.path) for r in requests] == [
-            ("GET", "/v1/agents/agt_research")
-        ] * 2
+        # The timer reads the agent's record; a self-hosted thread opens no session.
+        assert [(r.method, r.url.path) for r in requests] == [("GET", "/v1/agents/agt_research")]
         # A refusal (here: no Anthropic key) is never evidence that a destination was deleted.
         if retained == "selfhosted":
             keyless = AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER, max_retries=0)
