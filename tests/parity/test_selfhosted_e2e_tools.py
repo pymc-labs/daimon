@@ -14,11 +14,10 @@ from typing import Any
 
 import pytest
 from daimon.core.authz import Surface
-from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.provider_routine import run_provider_routine
 from daimon.core.stores import selfhosted_catalog, workflow_runs
 from daimon.core.stores.domain import Role, TurnOriginRow
-from daimon.core.stores.lead_intake import workflow_execution
+from daimon.core.stores.lead_intake import routine_execution, workflow_execution
 from daimon.core.stores.routines import create_routine
 from daimon.core.turn.admission import admit
 from daimon.core.turn_hold import RequesterOrg
@@ -96,6 +95,17 @@ def results(e2e: E2E) -> list[tuple[bool, str]]:
     return [(answer["is_error"], json.dumps(answer)) for answer in answers]
 
 
+async def due_routine(e2e: E2E) -> uuid.UUID:
+    async with e2e.sessionmaker.begin() as db:
+        row = await create_routine(
+            db, tenant_id=e2e.tenant_id, created_by_user_id=PERSON, agent_id=e2e.agent_id,
+            agent_name="e2e", cron_expr="0 9 * * *", timezone_="UTC", trigger_message="Digest",
+            next_fire_at=datetime.now(UTC) - timedelta(minutes=1),
+            destination_kind="channel", destination_id=CHANNEL,
+        )  # fmt: skip
+    return row.id
+
+
 async def unattended(e2e: E2E, *, builtins: bool) -> None:
     """A routine's fire on the team's agent with nobody in the conversation; `builtins` is
     what its sandbox opt-in decided (`with_routine_sandbox`)."""
@@ -104,15 +114,14 @@ async def unattended(e2e: E2E, *, builtins: bool) -> None:
         tenant_id=e2e.tenant_id, requester_org=RequesterOrg.HOST, platform=PLATFORM,
         external_user_id=PERSON, channel_id=CHANNEL, now=datetime.now(UTC),
     )  # fmt: skip
-    routine_id = uuid.uuid4()
-    fire = current_intake_execution.set((routine_id, uuid.uuid4()))
-    try:
+    routine_id = await due_routine(e2e)
+    async with routine_execution(
+        e2e.sessionmaker, e2e.tenant_id, routine_id, lifetime_s=60, started_private=False
+    ):
         await run_provider_routine(
             e2e.deps, replace(admission, routine_sandbox_tools=builtins), routine_id=routine_id,
             tenant_id=e2e.tenant_id, platform=PLATFORM, owner=PERSON, prompt="Note it",
         )  # fmt: skip
-    finally:
-        current_intake_execution.reset(fire)
 
 
 async def test_a_selfhosted_reply_opens_a_page_through_daimon(e2e: E2E, fetched: list[str]) -> None:
@@ -146,13 +155,7 @@ async def test_a_selfhosted_routine_run_reports_its_own_problem(
     e2e: E2E, instant_routine_file_settle: None
 ) -> None:
     """Its credential names the fire, so tools only a run has work, as on every provider."""
-    async with e2e.sessionmaker.begin() as db:
-        await create_routine(
-            db, tenant_id=e2e.tenant_id, created_by_user_id=PERSON, agent_id=e2e.agent_id,
-            agent_name="e2e", cron_expr="0 9 * * *", timezone_="UTC", trigger_message="Digest",
-            next_fire_at=datetime.now(UTC) - timedelta(minutes=1),
-            destination_kind="channel", destination_id=CHANNEL,
-        )  # fmt: skip
+    await due_routine(e2e)
     problem = {"category": "source_unavailable", "note": "x"}
     calling(e2e, None, ("call_tool", {"name": "report_routine_problem", "arguments": problem}))
     await fire_due_routines(e2e)
