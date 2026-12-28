@@ -41,7 +41,6 @@ from daimon.core.stores.github_access import (
     AdmissibleGrantRows,
     Asker,
     admissible_grant_rows,
-    grant_profile,
     request_repositories,
 )
 from daimon.core.stores.github_issued_tokens import (
@@ -693,14 +692,16 @@ async def load_grant_view(
     session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, asker: Asker
 ) -> GrantView:
     """The agent's current admissible grants, read without taking the grant lock."""
-    live = await request_repositories(session, tenant_id=tenant_id, agent_id=agent_id, asker=asker)
+    live = (
+        await request_repositories(session, tenant_id=tenant_id, agent_id=agent_id, asker=asker)
+    ).rows
     rows: AdmissibleGrantRows = tuple(
         (
             grant,
             repo,
-            grant_profile(grant, repo),
+            profile,
         )
-        for grant, repo in live
+        for grant, repo, profile in live
     )
     accepted, _ = admissible_grant_rows(rows)
     return grant_view_from_rows(accepted)

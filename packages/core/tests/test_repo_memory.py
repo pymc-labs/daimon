@@ -11,6 +11,8 @@ from daimon.core.repo_memory import (
     render_memory,
     slugify,
 )
+from daimon.testing.factories import make_tenant
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 @pytest.mark.parametrize(
@@ -99,13 +101,16 @@ def test_hard_byte_budget_with_huge_unicode_imports() -> None:
 
 async def test_turn_prefix_reads_fresh_state_and_can_skip_entirely(
     monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
 
     import daimon.core.repo_memory as memory
 
-    factory = MagicMock()
-    key = dict(tenant_id=uuid.uuid4(), agent_id=uuid.uuid4(), account_id=uuid.uuid4())
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session)
+    factory = db_session_factory
+    key = dict(tenant_id=tenant.id, agent_id=uuid.uuid4(), account_id=uuid.uuid4())
     query = AsyncMock(
         return_value=("owner/repo", [("rule", "Rule", "directive", "repo", "Use uv")], None)
     )
@@ -142,15 +147,18 @@ def test_oversized_directive_is_a_pointer_instead_of_a_partial_rule() -> None:
 
 async def test_turn_prefix_is_sent_on_first_turn_and_only_after_a_render_change(
     monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     import hashlib
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
 
     import daimon.core.repo_memory as memory
 
-    factory = MagicMock()
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session)
+    factory = db_session_factory
     key = dict(
-        tenant_id=uuid.uuid4(),
+        tenant_id=tenant.id,
         agent_id=uuid.uuid4(),
         account_id=uuid.uuid4(),
         session_id="session",

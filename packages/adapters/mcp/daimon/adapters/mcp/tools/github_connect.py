@@ -81,9 +81,9 @@ async def _agent_has_repo(
 ) -> str | None:
     """Return the repo's name when this agent's own live grants include it."""
     wanted = repo_name.strip().casefold()
-    for _grant, repo in await request_repositories(
-        session, tenant_id=tenant_id, agent_id=agent_id, asker=asker
-    ):
+    for _grant, repo, _profile in (
+        await request_repositories(session, tenant_id=tenant_id, agent_id=agent_id, asker=asker)
+    ).rows:
         if repo.repo_full_name.casefold() == wanted:
             return repo.repo_full_name
     return None

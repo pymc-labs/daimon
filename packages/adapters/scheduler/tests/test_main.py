@@ -51,7 +51,7 @@ from daimon.adapters.scheduler.main import (
 )
 from daimon.core import erasure_fanout
 from daimon.core.config import Settings
-from daimon.core.github_app_session import AppSessionAccess, GitHubTokenMintUnavailable
+from daimon.core.github_app_session import AppSessionAccess, GitHubTokenMintUnavailable, RepoState
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
@@ -202,7 +202,7 @@ async def test_mcp_app_session_refreshes_before_token_expiry(
     )
     await db_session.commit()
     desired = unittest.mock.AsyncMock(
-        return_value=(("https://github.com/acme/repo",), {11: {"contents": "read"}})
+        return_value=RepoState(("https://github.com/acme/repo",), {11: {"contents": "read"}}, True)
     )
     rotate = unittest.mock.AsyncMock(return_value=AppSessionAccess((), (), None))
     monkeypatch.setattr("daimon.adapters.scheduler.main.effective_repo_state", desired)
@@ -306,7 +306,7 @@ async def _refresh_mcp_session_that_fails(
     await db_session.commit()
     monkeypatch.setattr(
         "daimon.adapters.scheduler.main.effective_repo_state",
-        unittest.mock.AsyncMock(return_value=((url,), {11: {"contents": "read"}})),
+        unittest.mock.AsyncMock(return_value=RepoState((url,), {11: {"contents": "read"}}, True)),
     )
     monkeypatch.setattr(
         "daimon.adapters.scheduler.main.rotate_live_app_tokens",
@@ -462,7 +462,7 @@ async def test_mcp_coverage_refusal_backs_off_next_tick_during_active_turn(
     await db_session.commit()
     monkeypatch.setattr(
         "daimon.adapters.scheduler.main.effective_repo_state",
-        unittest.mock.AsyncMock(return_value=((url,), {11: {"contents": "read"}})),
+        unittest.mock.AsyncMock(return_value=RepoState((url,), {11: {"contents": "read"}}, True)),
     )
     rotate = unittest.mock.AsyncMock(return_value=SimpleNamespace(excluded_repo_urls=(url,)))
     monkeypatch.setattr("daimon.adapters.scheduler.main.rotate_live_app_tokens", rotate)
@@ -545,7 +545,9 @@ async def test_running_mcp_turn_refreshes_across_three_token_expiries(
     monkeypatch.setattr(
         "daimon.adapters.scheduler.main.effective_repo_state",
         unittest.mock.AsyncMock(
-            return_value=(("https://github.com/acme/repo",), {11: {"contents": "read"}})
+            return_value=RepoState(
+                ("https://github.com/acme/repo",), {11: {"contents": "read"}}, True
+            )
         ),
     )
     rotations: list[datetime] = []
@@ -643,7 +645,7 @@ async def _refresh_mapped(
     )
     monkeypatch.setattr(
         "daimon.adapters.scheduler.main.effective_repo_state",
-        unittest.mock.AsyncMock(return_value=desired),
+        unittest.mock.AsyncMock(return_value=RepoState(*desired, True)),
     )
     monkeypatch.setattr("daimon.adapters.scheduler.main.mark_dead", unittest.mock.AsyncMock())
     monkeypatch.setattr(
@@ -832,7 +834,7 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
     monkeypatch.setattr("daimon.adapters.scheduler.main.rotate_live_app_tokens", rotate)
     monkeypatch.setattr(
         "daimon.adapters.scheduler.main.effective_repo_state",
-        unittest.mock.AsyncMock(return_value=((url,), {11: {"contents": "write"}})),
+        unittest.mock.AsyncMock(return_value=RepoState((url,), {11: {"contents": "write"}}, True)),
     )
     anthropic = SimpleNamespace(beta=SimpleNamespace(sessions=SimpleNamespace()))
     settings = Settings.model_validate(
@@ -905,7 +907,7 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
     validate.reset_mock()
     monkeypatch.setattr(
         "daimon.adapters.scheduler.main.effective_repo_state",
-        unittest.mock.AsyncMock(return_value=((url,), {12: {"contents": "read"}})),
+        unittest.mock.AsyncMock(return_value=RepoState((url,), {12: {"contents": "read"}}, True)),
     )
     await _refresh_github_app_sessions(
         anthropic, db_session_factory, settings=settings, fernet=fernet
@@ -997,7 +999,7 @@ async def test_mapped_refresh_reads_the_clock_per_session(
 
     async def slow_access_check(*_args: object, **_kwargs: object) -> object:
         clock["now"] += timedelta(minutes=10)
-        return _SAME_ACCESS
+        return RepoState(*_SAME_ACCESS, True)
 
     monkeypatch.setattr("daimon.adapters.scheduler.main.datetime", Clock)
     monkeypatch.setattr(
@@ -1558,7 +1560,7 @@ async def test_mcp_refresh_cap_counts_continuous_running_not_session_age(
         {"created": datetime.now(UTC) - timedelta(hours=13), "id": session_id},
     )
     await db_session.commit()
-    desired = unittest.mock.AsyncMock(return_value=((), {}))
+    desired = unittest.mock.AsyncMock(return_value=RepoState((), {}, True))
     monkeypatch.setattr("daimon.adapters.scheduler.main.effective_repo_state", desired)
     archive = unittest.mock.AsyncMock()
     retrieve = unittest.mock.AsyncMock(return_value=SimpleNamespace(status="running"))

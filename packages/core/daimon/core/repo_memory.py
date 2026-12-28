@@ -165,13 +165,15 @@ async def turn_memory_state(
     if not allowed:
         return MemoryState()
     async with session_factory() as session:
-        grants = await request_repositories(
-            session,
-            tenant_id=tenant_id,
-            agent_id=agent_id,
-            asker=asker_or_unknown(account_id, AskerNotKnown.REPOSITORY_MEMORY),
-            working_only=True,
-        )
+        grants = (
+            await request_repositories(
+                session,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                asker=asker_or_unknown(account_id, AskerNotKnown.REPOSITORY_MEMORY),
+                working_only=True,
+            )
+        ).rows
         working = (grants[0][0].repo_id, grants[0][1].repo_full_name) if grants else None
         repo, rows, previous_sha256 = await turn_entries(
             session,

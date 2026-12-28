@@ -1283,7 +1283,7 @@ async def _refresh_github_app_sessions(
                 if active_turn and (started is None or started <= now - _ACTIVE_TURN_REFRESH_CAP):
                     # An abandoned running turn cannot renew its tokens indefinitely.
                     continue
-                desired_urls, desired_permissions = await effective_repo_state(
+                desired_state = await effective_repo_state(
                     sm,
                     tenant_id=item.mapping.tenant_id,
                     agent_id=item.agent_id,
@@ -1293,6 +1293,7 @@ async def _refresh_github_app_sessions(
                     mounted_only=True,
                 )
                 valid_exclusions = valid_unavailable_repo_urls(snapshot, now=now)
+                desired_urls, desired_permissions = desired_state.urls, desired_state.permissions
                 comparable_urls = tuple(url for url in desired_urls if url not in valid_exclusions)
                 # A session that ever had a refused repo, or still owes a notice, is
                 # replaced at the turn boundary instead, which carries notice history.
@@ -1460,7 +1461,7 @@ async def _refresh_github_app_sessions(
                     continue
                 if _refresh_backing_off(current.session_id, now):
                     continue
-                desired_urls, desired_permissions = await effective_repo_state(
+                desired_state = await effective_repo_state(
                     sm,
                     tenant_id=current.tenant_id,
                     agent_id=current.agent_id,
@@ -1469,6 +1470,7 @@ async def _refresh_github_app_sessions(
                     fernet=fernet,
                     mounted_only=True,
                 )
+                desired_urls, desired_permissions = desired_state.urls, desired_state.permissions
                 if desired_urls != current.repo_urls and not active_turn:
                     await _retire_mcp_app_session(anthropic_client, sm, current, fernet=fernet)
                     continue

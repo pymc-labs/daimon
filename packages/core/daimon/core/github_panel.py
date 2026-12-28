@@ -13,6 +13,7 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.github_access import (
     SERVER_WIDE_GRANT_MESSAGE,
+    AdmissibleGrantRows,
     Asker,
     InstallationLimitError,
     ReadOnlyMultiInstallationError,
@@ -71,25 +72,30 @@ async def load_request_grants_panel(
     agent_name: str | None = None,
 ) -> GrantsPanel:
     """Show a member only repositories available to that request."""
-    rows = await request_repositories(session, tenant_id=tenant_id, agent_id=agent_id, asker=asker)
+    reach = await request_repositories(session, tenant_id=tenant_id, agent_id=agent_id, asker=asker)
+    rows: AdmissibleGrantRows = reach.rows
     if agent_name is not None:
         policy = await load_access_policy(session, tenant_id=tenant_id)
         rule = policy.agent_rules.get(agent_name)
         if rule is not None and rule.runs_in is not None:
-            rows = [(grant, repo) for grant, repo in rows if repo.scope_agent_id == agent_id]
+            rows = tuple(
+                (grant, repo, profile)
+                for grant, repo, profile in rows
+                if repo.scope_agent_id == agent_id
+            )
     repos = tuple(
         RepoChoice(
             repo_id=repo.repo_id,
             full_name=repo.repo_full_name,
-            max_access=repo.max_access,
+            max_access=profile if reach.mode == "on" else repo.max_access,
             baseline=grant.baseline_access,
-            ceiling=grant.ceiling_access,
+            ceiling=profile if reach.mode == "on" else grant.ceiling_access,
             staged=False,
             working=grant.is_working_repo,
             live_baseline=grant.baseline_access,
-            live_ceiling=grant.ceiling_access,
+            live_ceiling=profile if reach.mode == "on" else grant.ceiling_access,
         )
-        for grant, repo in sorted(rows, key=lambda row: row[1].repo_id)
+        for grant, repo, profile in sorted(rows, key=lambda row: row[1].repo_id)
     )
     return GrantsPanel(
         repos=repos,

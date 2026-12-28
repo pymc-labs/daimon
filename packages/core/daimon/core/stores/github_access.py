@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Literal, overload
 
@@ -15,12 +16,16 @@ from daimon.core._models import (
     GitHubAppInstallation,
     TenantGitHubRepo,
 )
+from daimon.core.features.staged import github_person_mode
 from daimon.core.github_app_auth import PermissionProfile
-from daimon.core.github_requester_access import effective_access
+from daimon.core.github_requester_access import Access, person_level
 from daimon.core.stores.github_installation_coverage import (
     installation_covers_repo,
     installation_covers_repo_sql,
 )
+from daimon.core.stores.github_person_identity import GitHubIdentity
+from daimon.core.stores.github_person_identity import resolve as resolve_identity
+from daimon.core.stores.github_user_access import load as load_person_access
 from daimon.core.stores.security_audit import append_event
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import ColumnElement, delete, or_, select, text, true
@@ -307,38 +312,45 @@ async def list_staged_grant_ids(session: AsyncSession) -> list[tuple[uuid.UUID, 
     return [(row.tenant_id, row.agent_id, row.repo_id) for row in rows]
 
 
-class AskerNotKnown(Enum):
+class NoPerson(Enum):
     """A request path that cannot identify its asker at this boundary yet."""
 
-    HEADLESS_SESSION = "background request or shared conversation"
-    DECLARED_REPOSITORIES = "repository declaration before requester resolution"
-    TOKEN_ROTATION = "token rotation has no recorded original asker"
-    ROUTER_SESSION = "GitHub request without a person"
-    SKILL_TOKEN = "skill import before a request"
-    AGENT_DETAILS = "details reader has no account at this boundary"
-    REPOSITORY_MEMORY = "saved repository details before requester is known"
+    SHARED_CONVERSATION = "shared conversation"
+    NO_ACCOUNT = "no account"
+    HEADLESS_SESSION = "shared conversation"
+    DECLARED_REPOSITORIES = "no account"
+    TOKEN_ROTATION = "no account"
+    ROUTER_SESSION = "no account"
+    SKILL_TOKEN = "no account"
+    AGENT_DETAILS = "no account"
+    REPOSITORY_MEMORY = "no account"
 
 
-type Asker = uuid.UUID | AskerNotKnown
+AskerNotKnown = NoPerson
+type Asker = uuid.UUID | NoPerson
 
 
-def asker_or_unknown(account_id: uuid.UUID | None, reason: AskerNotKnown) -> Asker:
+def asker_or_unknown(account_id: uuid.UUID | None, reason: NoPerson) -> Asker:
     return account_id if account_id is not None else reason
 
 
-def grant_profile(grant: AgentGrant, repo: AuthorizedRepo) -> PermissionProfile:
-    """Current grant level through the shared cap/floor/ceiling/person rule.
-
-    Person access is not fetched at this stage, so the ceiling stands in for it.
-    This preserves the current level until requester access is connected.
-    """
-    level = effective_access(
-        {repo.repo_id: grant.ceiling_access},
-        {repo.repo_id: grant.ceiling_access},
-        {repo.repo_id: grant.baseline_access},
-        caps={repo.repo_id: repo.max_access},
-    )[repo.repo_id]
+def _grant_profile(grant: AgentGrant, repo: AuthorizedRepo) -> PermissionProfile:
+    """The level of a grant before the person's access is applied."""
+    level = person_level(repo.max_access, grant.ceiling_access, "none", False, False, "off")
+    assert level != "none"
     return level
+
+
+@dataclass(frozen=True)
+class RequestReach:
+    rows: tuple[tuple[AgentGrant, AuthorizedRepo, PermissionProfile], ...]
+    mode: Literal["off", "shadow", "on"]
+    state: Literal["known", "no_tie", "broken_sign_in", "waiting"]
+    settled: bool
+    epoch: str | None
+    identity: GitHubIdentity | None
+    withheld: int
+    would: tuple[tuple[AgentGrant, AuthorizedRepo, PermissionProfile], ...] | None = None
 
 
 @overload
@@ -417,12 +429,89 @@ async def request_repositories(
     agent_id: uuid.UUID,
     asker: Asker,
     working_only: bool = False,
-) -> list[tuple[AgentGrant, AuthorizedRepo]]:
-    """The request's live repositories; requester levels are not fetched yet."""
-    rows = await agent_repository_inventory(
-        session, tenant_id=tenant_id, agent_id=agent_id, working_only=working_only
+    evaluate: Literal["live", "on"] = "live",
+) -> RequestReach:
+    """Read the request's repository levels from grants and held GitHub answers."""
+    rows = await agent_repository_inventory(session, tenant_id=tenant_id, agent_id=agent_id)
+    mode = await github_person_mode(session, tenant_id, agent_id)
+    if mode == "off" and evaluate == "live":
+        return RequestReach(
+            tuple(
+                (grant, repo, _grant_profile(grant, repo))
+                for grant, repo in rows
+                if not working_only or grant.is_working_repo
+            ),
+            mode,
+            "known",
+            True,
+            None,
+            None,
+            0,
+        )
+    identity = None
+    if isinstance(asker, uuid.UUID):
+        identity = await resolve_identity(session, account_id=asker)
+    active = identity is not None and identity.status == "active"
+    accounts = (
+        {asker: identity.github_user_id}
+        if active and identity is not None and isinstance(asker, uuid.UUID)
+        else {}
     )
-    return rows
+    answers, facts = await load_person_access(
+        session,
+        tenant_id=tenant_id,
+        accounts=accounts,
+        repo_ids={repo.repo_id for _, repo in rows},
+    )
+    now = datetime.now(UTC)
+    oldest = now - timedelta(minutes=75)
+    multi = len({repo.installation_id for _, repo in rows}) > 1
+    settled = True
+    missing_answer = False
+    withheld = 0
+    on_rows: list[tuple[AgentGrant, AuthorizedRepo, PermissionProfile]] = []
+    for grant, repo in rows:
+        fact = facts.get(repo.repo_id)
+        fact_fresh = fact is not None and fact.fresh_until > now and fact.checked_at >= oldest
+        if not fact_fresh:
+            settled = False
+        public = fact_fresh and fact is not None and fact.visibility == "public"
+        answer = answers.get((asker, repo.repo_id)) if isinstance(asker, uuid.UUID) else None
+        answer_fresh = (
+            answer is not None and answer.fresh_until > now and answer.checked_at >= oldest
+        )
+        if active and not answer_fresh:
+            settled = False
+            missing_answer = True
+        person: Access = answer.level if active and answer_fresh and answer is not None else "none"
+        level = person_level(repo.max_access, grant.ceiling_access, person, public, multi, "on")
+        if level == "none":
+            withheld += 1
+        if level in ("read", "write") and (not working_only or grant.is_working_repo):
+            on_rows.append((grant, repo, level))
+    state: Literal["known", "no_tie", "broken_sign_in", "waiting"] = "known"
+    if identity is None:
+        state = "no_tie"
+    elif identity.status == "broken":
+        state = "broken_sign_in"
+    elif missing_answer:
+        state = "waiting"
+    current: tuple[tuple[AgentGrant, AuthorizedRepo, PermissionProfile], ...] = tuple(
+        (grant, repo, _grant_profile(grant, repo))
+        for grant, repo in rows
+        if not working_only or grant.is_working_repo
+    )
+    on: tuple[tuple[AgentGrant, AuthorizedRepo, PermissionProfile], ...] = tuple(on_rows)
+    return RequestReach(
+        on if mode == "on" or evaluate == "on" else current,
+        mode,
+        state,
+        settled,
+        None,
+        identity,
+        withheld,
+        on if mode == "shadow" else None,
+    )
 
 
 async def active_grant_for_repo(

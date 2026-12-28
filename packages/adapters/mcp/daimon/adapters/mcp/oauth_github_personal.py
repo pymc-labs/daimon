@@ -93,7 +93,7 @@ async def _resume_linked_requests(
     ready: set[uuid.UUID] = set()
     for request in pending:
         try:
-            names, permissions = await effective_repo_state(
+            state = await effective_repo_state(
                 sessionmaker,
                 tenant_id=tenant_id,
                 agent_id=request.agent_id,
@@ -103,11 +103,11 @@ async def _resume_linked_requests(
             )
         except (ValueError, httpx.HTTPError):
             continue
-        available = {name.removeprefix("https://github.com/").casefold() for name in names}
+        available = {name.removeprefix("https://github.com/").casefold() for name in state.urls}
         if not all(name.casefold() in available for name in request.repo_names):
             continue
         if request.required_ability == "write" and not all(
-            permissions.get(by_name.get(name.casefold(), -1), {}).get("contents") == "write"
+            state.permissions.get(by_name.get(name.casefold(), -1), {}).get("contents") == "write"
             for name in request.repo_names
         ):
             continue

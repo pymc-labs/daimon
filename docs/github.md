@@ -52,8 +52,8 @@ signed-in person can see, and says how many it hides. Each selection is checked
 again against GitHub at confirmation, and the grants go live then. A repository
 the installation does not cover needs a GitHub org owner to add it first.
 
-Every connected repository is read and write for the agent, within the App's
-permissions. The person's own GitHub role does not lower that.
+By default, every connected repository is read and write for the agent, within
+the App's permissions. An admin can [limit access by person](github-person-access.md#limit-each-person-to-their-own-github-access).
 
 The agent's working repo is checked out in its workspace. The `CLAUDE.md` in the
 root of its default branch is added to the agent's instructions, up to 32,000

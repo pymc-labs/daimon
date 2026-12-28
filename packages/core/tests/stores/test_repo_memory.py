@@ -231,7 +231,7 @@ async def test_turn_query_is_single_bounded_read(db_session: AsyncSession) -> No
         )
     finally:
         event.remove(connection.sync_connection, "before_cursor_execute", capture)
-    assert len(queries) == 2, "the whole memory read is bounded across 25 grants"
+    assert len(queries) == 3, "the whole memory read is bounded across 25 grants"
     assert 'repo="owner/repo"' in state.rendered
     assert "Alice only" in state.rendered
     _, routine, _ = await turn_entries(
@@ -241,8 +241,7 @@ async def test_turn_query_is_single_bounded_read(db_session: AsyncSession) -> No
     await db_session.execute(update(GitHubAppInstallation).values(suspended_at=now))
     assert (
         await request_repositories(db_session, tenant_id=tenant.id, agent_id=agent, asker=alice.id)
-        == []
-    )
+    ).rows == ()
     assert await turn_entries(
         db_session, tenant_id=tenant.id, working_repo=None, account_id=alice.id
     ) == ("", [], None)
