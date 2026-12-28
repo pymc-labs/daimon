@@ -98,7 +98,14 @@ class GitHubUsers:
             login = parts[3]
             if repo_id not in repositories:
                 return httpx.Response(403, headers=self._headers())
-            number = next((value for value, name in self.logins.items() if name == login), None)
+            number = next(
+                (
+                    value
+                    for value, name in self.logins.items()
+                    if name.casefold() == login.casefold()
+                ),
+                None,
+            )
             if number is None:
                 return httpx.Response(404, headers=self._headers())
             level = self.permissions.get((repo_id, number), "none")

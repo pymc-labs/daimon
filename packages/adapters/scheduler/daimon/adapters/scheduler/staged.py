@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Final
 
+import httpx
 import structlog
 from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.core import github_person_answers
@@ -19,10 +20,9 @@ from daimon.core._models import (
     ThreadSession,
 )
 from daimon.core.config import Settings
-from daimon.core.features import staged as feature_staged
 from daimon.core.features.deployment import deployment_value
 from daimon.core.features.registry import FEATURES
-from daimon.core.features.staged import StagedSwitch, switch_on
+from daimon.core.features.staged import StagedSwitch, github_person_mode, switch_on
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import github_access, staged_switches
 from sqlalchemy import and_, func, select
@@ -44,7 +44,11 @@ def registered(declared: Iterable[tuple[StagedSwitch, str, Step | None]]) -> tup
 
 
 async def keep_warm(
-    sessions: async_sessionmaker[AsyncSession], settings: Settings, tenant_id: uuid.UUID
+    sessions: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    tenant_id: uuid.UUID,
+    *,
+    http: httpx.AsyncClient | None = None,
 ) -> None:
     """Fill active people's answers; each HTTP response lands in its own transaction."""
     since = datetime.now(UTC) - timedelta(hours=24)
@@ -61,7 +65,10 @@ async def keep_warm(
         recent = list(
             await session.execute(
                 select(
-                    ThreadSession.ma_agent_id, ThreadSession.account_id, ThreadSession.last_turn_at
+                    ThreadSession.ma_agent_id,
+                    ThreadSession.account_id,
+                    ThreadSession.last_turn_at,
+                    ThreadSession.ma_session_id,
                 ).where(
                     ThreadSession.tenant_id == tenant_id,
                     ThreadSession.status == "live",
@@ -72,7 +79,11 @@ async def keep_warm(
         )
         routers = list(
             await session.execute(
-                select(GitHubRouterSession.agent_id, GitHubRouterSession.account_id).where(
+                select(
+                    GitHubRouterSession.agent_id,
+                    GitHubRouterSession.account_id,
+                    GitHubRouterSession.id,
+                ).where(
                     GitHubRouterSession.tenant_id == tenant_id,
                     GitHubRouterSession.closed_at.is_(None),
                     GitHubRouterSession.expires_at > datetime.now(UTC),
@@ -108,18 +119,21 @@ async def keep_warm(
                 .group_by(AgentGitHubGrant.agent_id, GitHubAccountAccess.account_id)
             )
         }
-        mode_for = getattr(feature_staged, "github_person_mode", None)
-        if mode_for is None:  # The switch and reader land in the preceding change.
-            return
-        modes = {agent_id: await mode_for(session, tenant_id, agent_id) for agent_id in agent_ids}
+        modes = {
+            agent_id: await github_person_mode(session, tenant_id, agent_id)
+            for agent_id in agent_ids
+        }
     people: dict[tuple[uuid.UUID, uuid.UUID | None], bool] = {}
-    for ma_agent_id, account_id, _ in recent:
+    session_ids: dict[tuple[uuid.UUID, uuid.UUID | None], set[str]] = {}
+    for ma_agent_id, account_id, _, session_id in recent:
         agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id)
         if agent_id in agent_ids:
             people[(agent_id, account_id)] = True
-    for agent_id, account_id in routers:
+            session_ids.setdefault((agent_id, account_id), set()).add(session_id)
+    for agent_id, account_id, router_id in routers:
         if agent_id in agent_ids:
             people[(agent_id, account_id)] = True
+            session_ids.setdefault((agent_id, account_id), set()).add(str(router_id))
     for agent_id, account_id in requests:
         if agent_id in agent_ids:
             people.setdefault((agent_id, account_id), False)
@@ -142,6 +156,7 @@ async def keep_warm(
                 mode=mode,
                 wait=None,
                 background=True,
+                http=http,
             )
             if mode == "shadow":
                 async with sessions.begin() as session:
@@ -151,21 +166,18 @@ async def keep_warm(
                         agent_id=agent_id,
                         asker=github_access.asker_or_unknown(
                             account_id,
-                            getattr(
-                                github_access.AskerNotKnown,
-                                "NO_ACCOUNT",
-                                github_access.AskerNotKnown.AGENT_DETAILS,
-                            ),
+                            github_access.NoPerson.NO_ACCOUNT,
                         ),
                     )
-                would = getattr(reach, "would", None)
-                if would is not None:
-                    _log.info(
-                        "github_user_access.would",
-                        tenant_id=str(tenant_id),
-                        agent_id=str(agent_id),
-                        withheld=getattr(reach, "withheld", 0),
-                    )
+                if reach.would is not None:
+                    for session_id in sorted(session_ids.get((agent_id, account_id), ())):
+                        _log.info(
+                            "github_user_access.would",
+                            tenant_id=str(tenant_id),
+                            agent_id=str(agent_id),
+                            session_id=session_id,
+                            withheld=reach.withheld,
+                        )
             _log.info(
                 "github_user_access.keep_warm", tenant_id=str(tenant_id), agent_id=str(agent_id)
             )

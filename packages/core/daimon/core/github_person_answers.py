@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final, Literal, cast
@@ -16,7 +16,7 @@ from daimon.core.github_app_auth import build_app_jwt
 from daimon.core.github_person_epoch import person_access_epoch
 from daimon.core.github_rate_limit import is_rate_limit_response
 from daimon.core.stores import github_access, github_installation_budget, github_user_access
-from daimon.core.stores.github_person_identity import GitHubIdentity, resolve
+from daimon.core.stores.github_person_identity import resolve
 from daimon.core.stores.github_user_access import DueAnswer, Level, Visibility
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -55,29 +55,6 @@ class Reply:
     status: int
     etag: str | None
     body: Mapping[str, object]
-
-
-@dataclass(frozen=True)
-class _RequestReach:
-    """The reader's agreed return shape until the switch and reader change lands."""
-
-    rows: tuple[
-        tuple[github_access.AgentGrant, github_access.AuthorizedRepo, Literal["read", "write"]],
-        ...,
-    ]
-    mode: Literal["off", "shadow", "on"]
-    state: Literal["known", "no_tie", "broken_sign_in", "waiting"]
-    settled: bool
-    epoch: str | None
-    identity: GitHubIdentity | None
-    withheld: int
-    would: (
-        tuple[
-            tuple[github_access.AgentGrant, github_access.AuthorizedRepo, Literal["read", "write"]],
-            ...,
-        ]
-        | None
-    ) = None
 
 
 def access_level(body: Mapping[str, object]) -> Level:
@@ -408,6 +385,7 @@ async def ensure(
     if task is None and (ended := _finished.get(key)) is not None and instant - ended < _PAIR_PAUSE:
         return
     if task is None:
+        started = asyncio.get_running_loop().time()
         task = asyncio.create_task(
             _fill(
                 sessions,
@@ -425,7 +403,9 @@ async def ensure(
         def finished(done: asyncio.Task[None]) -> None:
             if _fills.get(key) is done:
                 _fills.pop(key, None)
-                _finished[key] = instant
+                _finished[key] = instant + timedelta(
+                    seconds=asyncio.get_running_loop().time() - started
+                )
             if not done.cancelled() and (error := done.exception()) is not None:
                 _log.warning("github_person.fill_failed", error=str(error))
 
@@ -437,10 +417,6 @@ async def ensure(
             await asyncio.wait_for(asyncio.shield(task), wait)
     except TimeoutError:
         return
-    finally:
-        if task.done() and _fills.get(key) is task:
-            _fills.pop(key, None)
-            _finished[key] = instant
 
 
 async def reach_for_request(
@@ -453,17 +429,10 @@ async def reach_for_request(
     wait: float | None = PERSON_WAIT,
     *,
     evaluate: Literal["live", "on"] = "live",
-) -> _RequestReach:
+) -> github_access.RequestReach:
     """Mark the real switch, ask GitHub, then read the access held for this request."""
-    mode_for = cast(
-        Callable[[AsyncSession, uuid.UUID, uuid.UUID], Awaitable[Literal["off", "shadow", "on"]]]
-        | None,
-        getattr(staged, "github_person_mode", None),
-    )
-    if mode_for is None:
-        raise RuntimeError("personal GitHub access reader is not installed")
     async with sessions.begin() as session:
-        mode = await mode_for(session, tenant_id, agent_id)
+        mode = await staged.github_person_mode(session, tenant_id, agent_id)
     epoch = await person_access_epoch(sessions, tenant_id, agent_id, mode)
     await ensure(
         sessions,
@@ -476,8 +445,7 @@ async def reach_for_request(
         wait=wait,
     )
     async with sessions.begin() as session:
-        reader = cast(Callable[..., Awaitable[_RequestReach]], github_access.request_repositories)
-        reach = await reader(
+        reach = await github_access.request_repositories(
             session, tenant_id=tenant_id, agent_id=agent_id, asker=asker, evaluate=evaluate
         )
     return replace(reach, epoch=epoch)

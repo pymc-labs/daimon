@@ -12,9 +12,12 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from daimon.core._models import Account, AgentGitHubGrant
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
-from daimon.core.github_person_answers import ensure
-from daimon.core.stores import external_ids, github_user_access
+from daimon.core.github_person_answers import ensure, reach_for_request
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores import external_ids, github_access, github_user_access
+from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.external_ids import ExternalId
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing.eventually import eventually
 from daimon.testing.factories import (
     make_account,
@@ -54,7 +57,7 @@ async def _world(
     async with sessions.begin() as session:
         tenant = await make_tenant(session)
         person = await make_account(session, tenant=tenant)
-        agent_id = uuid.uuid4()
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-example")
         if linked:
             await external_ids.link(
                 session,
@@ -93,17 +96,21 @@ async def _world(
 
 
 @pytest.mark.asyncio
-async def test_switch_off_does_not_ask_github() -> None:
-    await ensure(
-        None,
-        None,
-        None,
-        uuid.uuid4(),
-        uuid.uuid4(),
-        None,
-        mode="off",
-        wait=0,
+async def test_switch_off_keeps_the_existing_grants_without_asking_github(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+    async with committing_sessionmaker.begin() as session:
+        inventory = await github_access.agent_repository_inventory(
+            session, tenant_id=tenant, agent_id=agent
+        )
+    reach = await reach_for_request(
+        committing_sessionmaker, _settings(), None, tenant, agent, person
     )
+    assert reach.mode == "off" and reach.epoch is None
+    assert [(repo.repo_id, level) for _, repo, level in reach.rows] == [
+        (repo.repo_id, "write") for _, repo in inventory
+    ]
 
 
 async def test_a_fill_keeps_permissions_and_visibility(
@@ -141,6 +148,115 @@ async def test_a_fill_keeps_permissions_and_visibility(
         6102: "public",
     }
     assert len(api.seen) == 4, "one token, one listing page, two permission calls"
+
+
+async def test_reach_uses_held_answers_and_marks_each_switch_on(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+    api = GitHubUsers(
+        logins={9001: "account-one"},
+        installations={INSTALLATION: {6101: "private", 6102: "public"}},
+        permissions={(6101, 9001): "write", (6102, 9001): "read"},
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=NOW,
+        )
+
+    async def set_mode(value: str) -> None:
+        async with committing_sessionmaker.begin() as session:
+            await set_feature_value(
+                session,
+                tenant_id=tenant,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value=value,
+                set_by=None,
+                surface="cli",
+            )
+
+    await set_mode("on")
+    first = await reach_for_request(
+        committing_sessionmaker,
+        _settings(GithubAppSettings()),
+        None,
+        tenant,
+        agent,
+        person,
+    )
+    assert first.mode == "on" and first.settled and first.epoch is not None
+    assert [(repo.repo_id, level) for _, repo, level in first.rows] == [
+        (6101, "write"),
+        (6102, "read"),
+    ]
+    async with committing_sessionmaker.begin() as session:
+        unlinked = Account(tenant_id=tenant)
+        session.add(unlinked)
+        await session.flush()
+        unlinked_id = unlinked.id
+    no_tie = await reach_for_request(
+        committing_sessionmaker,
+        _settings(GithubAppSettings()),
+        None,
+        tenant,
+        agent,
+        unlinked_id,
+    )
+    assert no_tie.state == "no_tie"
+    assert [(repo.repo_id, level) for _, repo, level in no_tie.rows] == [(6102, "read")]
+    again = await reach_for_request(
+        committing_sessionmaker,
+        _settings(GithubAppSettings()),
+        None,
+        tenant,
+        agent,
+        person,
+    )
+    assert again.epoch == first.epoch
+    await set_mode("off")
+    off = await reach_for_request(
+        committing_sessionmaker,
+        _settings(GithubAppSettings()),
+        None,
+        tenant,
+        agent,
+        person,
+    )
+    assert off.mode == "off" and off.epoch is None
+    evaluated = await reach_for_request(
+        committing_sessionmaker,
+        _settings(GithubAppSettings()),
+        None,
+        tenant,
+        agent,
+        person,
+        evaluate="on",
+    )
+    assert evaluated.mode == "off" and evaluated.epoch is None
+    assert [(repo.repo_id, level) for _, repo, level in evaluated.rows] == [
+        (6101, "write"),
+        (6102, "read"),
+    ]
+    await set_mode("on")
+    later = await reach_for_request(
+        committing_sessionmaker,
+        _settings(GithubAppSettings()),
+        None,
+        tenant,
+        agent,
+        person,
+    )
+    assert later.epoch is not None and later.epoch != first.epoch
 
 
 async def test_unchanged_answer_uses_etag_and_a_renamed_account_is_rechecked(
@@ -402,3 +518,64 @@ async def test_a_person_without_a_github_account_gets_visibility_without_permiss
             session, tenant_id=tenant, accounts={}, repo_ids=REPOS
         )
     assert facts[6102].visibility == "public"
+
+
+async def test_a_rate_limited_token_mint_stops_the_fill_before_any_answer(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+    api = GitHubUsers(
+        logins={9001: "account-one"},
+        installations={INSTALLATION: {6101: "private", 6102: "public"}},
+        permissions={},
+        retry_after="60",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=NOW,
+        )
+    assert len(api.seen) == 1 and "/access_tokens" in api.seen[0][1]
+    async with committing_sessionmaker() as session:
+        answers, _ = await github_user_access.load(
+            session, tenant_id=tenant, accounts={person: 9001}, repo_ids=REPOS
+        )
+    assert answers == {}
+
+
+async def test_an_account_github_no_longer_knows_gets_no_access(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+    api = GitHubUsers(
+        logins={},
+        installations={INSTALLATION: {6101: "private", 6102: "public"}},
+        permissions={},
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=NOW,
+        )
+    async with committing_sessionmaker() as session:
+        answers, _ = await github_user_access.load(
+            session, tenant_id=tenant, accounts={person: 9001}, repo_ids=REPOS
+        )
+    assert {answer.level for answer in answers.values()} == {"none"}
+    assert any("/user/9001" in path for _, path, _ in api.seen)

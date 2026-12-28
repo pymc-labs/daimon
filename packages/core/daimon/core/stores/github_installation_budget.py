@@ -92,9 +92,8 @@ async def next_admission(
     deadlines = [instant]
     if row.blocked_until is not None and row.blocked_until > instant:
         deadlines.append(row.blocked_until)
-    if (
-        row.minute_start + timedelta(seconds=60) > instant
-        and row.minute_sent >= (300 if background else 600)
+    if row.minute_start + timedelta(seconds=60) > instant and row.minute_sent >= (
+        300 if background else 600
     ):
         deadlines.append(row.minute_start + timedelta(seconds=60))
     floor = 0.2 if conditional or not background else 0.5

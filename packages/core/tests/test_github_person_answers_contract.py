@@ -52,4 +52,5 @@ def test_access_answer_endpoints_have_one_owner() -> None:
         "github_person_answers.py",
         "github_app_auth.py",  # installation inventory, not a person's access
         "github_reviews/client.py",  # a pull request review asks about its commenter
+        "github_reviews/runner.py",  # checks the review call path when cancellation is requested
     }
