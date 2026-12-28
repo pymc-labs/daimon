@@ -17,6 +17,8 @@ from daimon.core.tool_safety import (
     decide_tool_call,
 )
 
+pytestmark = pytest.mark.usefixtures("provider_keys")
+
 #: A backend control the admin card still confirms.
 _GATED = "request_channel_pin_clear"
 
@@ -148,10 +150,7 @@ async def owned_preview(db_preflight, db_committing_engine, monkeypatch):
         service = AgentBackendService(sessions, enabled=True)
         monkeypatch.setattr(channel_backend, "make_backend_service", lambda *_, **__: service)
         actor = BackendActor(tenant.id, account.id, Subject(is_admin=True))
-        policy = await service.tenant_policy(tenant.id)
-        await service.set_tenant_allowlist(
-            tenant.id, ("anthropic", "openai"), policy.revision, actor
-        )
+        await service.tenant_policy(tenant.id)
         yield service, agent, actor, sessions, client, trace, payload, reply
 
 

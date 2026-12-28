@@ -17,7 +17,7 @@ import signal
 import tempfile
 import time
 from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
-from contextlib import AsyncExitStack, contextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -137,9 +137,14 @@ async def check_pi_version(binary: str = "pi") -> None:
 
 
 def pi_argv(
-    directory: Path, provider_id: str, upstream: str, effort: Effort | None, bridge: Path = BRIDGE
+    directory: Path,
+    provider_id: str,
+    upstream: str,
+    effort: Effort | Literal["off"] | None,
+    bridge: Path = BRIDGE,
 ) -> list[str]:
-    """pi's arguments: RPC mode, offline, one session file, every discovery off, one extension."""
+    """pi's arguments: RPC mode, offline, one session file, every discovery off, one extension.
+    With no `effort`, pi asks for its own default, medium."""
     thinking = ["--thinking", effort] if effort is not None else []
     return [
         "--mode",
@@ -166,8 +171,9 @@ def pi_argv(
     ]
 
 
-def pi_env(directory: Path) -> dict[str, str]:
-    """pi's whole environment; nothing is inherited from the harness."""
+def pi_env(directory: Path, told: int) -> dict[str, str]:
+    """pi's whole environment; nothing is inherited from the harness. `told` is the pipe whose
+    end says that `told_files` are written."""
     return {
         "PATH": "/usr/bin:/bin",
         "HOME": str(directory),
@@ -176,6 +182,7 @@ def pi_env(directory: Path) -> dict[str, str]:
         "PI_OFFLINE": "1",
         "PI_CODING_AGENT_DIR": str(directory / "agent"),
         "DAIMON_BRIDGE_MANIFEST": str(directory / "bridge.json"),
+        "DAIMON_BRIDGE_TOLD": str(told),
     }
 
 
@@ -220,6 +227,8 @@ def pi_models(
         "contextWindow": window_of(provider, entry),
         "maxTokens": output_limit(provider, entry),
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+        # Without it pi leaves the field out for some gateways, and the model may think.
+        "thinkingLevelMap": {"off": "none"},
     }
     return {
         "providers": {
@@ -252,20 +261,36 @@ def bridge_manifest(cwd: Path, tools: Iterable[HarnessTool], resume: str) -> dic
 
 
 def pi_files(
-    models: dict[str, JsonValue],
-    manifest: dict[str, JsonValue],
-    system: str,
-    window: int = DEFAULT_CONTEXT_WINDOW,
+    models: dict[str, JsonValue], window: int = DEFAULT_CONTEXT_WINDOW
 ) -> dict[str, bytes]:
-    """The harness-written files of a process directory, by relative path."""
+    """The files pi reads as it starts, by their path in the process directory."""
     return {
         "agent/settings.json": json.dumps(
             {**PI_SETTINGS, "compaction": compaction(window)}
         ).encode(),
         "agent/models.json": json.dumps(models).encode(),
-        "bridge.json": json.dumps(manifest).encode(),
-        "system.md": system.encode(),
     }
+
+
+def told_files(manifest: dict[str, JsonValue], system: str) -> dict[str, bytes]:
+    """The files pi waits for (`PiProcess.tell`), so it can start before they are known."""
+    return {"bridge.json": json.dumps(manifest).encode(), "system.md": system.encode()}
+
+
+def share(path: Path, uid: int | None) -> None:
+    """Private to the harness, or with a pi UID owned by pi with the harness group, so both read
+    what the other writes."""
+    path.chmod(0o700 if path.is_dir() else 0o600)
+    if uid is not None:
+        # Mode first: the harness cannot chmod once pi owns the path.
+        path.chmod(0o2770 if path.is_dir() else 0o660)
+        os.chown(path, uid, os.getegid())
+
+
+def write_files(directory: Path, files: Mapping[str, bytes], uid: int | None) -> None:
+    for name, content in files.items():
+        (directory / name).write_bytes(content)
+        share(directory / name, uid)
 
 
 @contextmanager
@@ -275,10 +300,7 @@ def process_directory(
     """One fresh directory per pi process, removed on exit.
 
     A non-empty `history` becomes `session.jsonl`, its header naming this directory (pi
-    refuses a session whose directory is gone). With a pi UID, the directories are setgid
-    2770 and the files 0660, owned by pi with the harness group, so pi (run with umask 007)
-    and the harness can both read what the other writes. Without one (test mode, no UID
-    switching) everything is the harness's, private.
+    refuses a session whose directory is gone). Each path is as `share` leaves it.
     """
     root.mkdir(parents=True, exist_ok=True)
     root.chmod(0o711)  # pi may enter its own directory, and list none
@@ -287,20 +309,11 @@ def process_directory(
     if history:
         files = {**files, "session.jsonl": to_jsonl(history, str(directory))}
     try:
-        paths = [directory / "agent", directory / "tmp"]
-        for path in paths:
-            path.mkdir(mode=0o700)
-        for name, content in files.items():
-            path = directory / name
-            path.write_bytes(content)
-            path.chmod(0o600)
-            paths.append(path)
-        if uid is not None:
-            group = os.getegid()
-            for path in (*paths, directory):
-                # Mode first: the harness cannot chmod once pi owns the path.
-                path.chmod(0o2770 if path.is_dir() else 0o660)
-                os.chown(path, uid, group)
+        for path in (directory / "agent", directory / "tmp"):
+            path.mkdir()
+        write_files(directory, files, uid)
+        for path in (directory / "agent", directory / "tmp", directory):
+            share(path, uid)
         yield directory
     finally:
         shutil.rmtree(directory, ignore_errors=True)
@@ -309,8 +322,12 @@ def process_directory(
 class PiProcess:
     """One `pi --mode rpc` process: commands answered by id, an event stream, dialog replies."""
 
-    def __init__(self, process: asyncio.subprocess.Process) -> None:
-        self.process = process
+    def __init__(
+        self, process: asyncio.subprocess.Process, directory: Path, uid: int | None, told: int
+    ) -> None:
+        self.process, self.directory, self.uid = process, directory, uid
+        self.told: int | None = told
+        self.closed = False
         self.pending: dict[str, asyncio.Future[Message]] = {}
         self.queue: asyncio.Queue[Message | None] = asyncio.Queue()
         self.ended: HarnessError | None = None
@@ -321,13 +338,16 @@ class PiProcess:
     async def start(
         cls, binary: str, directory: Path, argv: list[str], uid: int | None
     ) -> PiProcess:
-        """Spawn pi in `directory` with `pi_env` only, in a new session, as `uid` if given."""
+        """Spawn pi in `directory` with `pi_env` only, in a new session, as `uid` if given. It
+        loads itself, then waits for `tell`."""
+        waits, told = os.pipe()
         try:
             process = await asyncio.create_subprocess_exec(
                 binary,
                 *argv,
                 cwd=directory,
-                env=pi_env(directory),
+                env=pi_env(directory, waits),
+                pass_fds=(waits,),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -338,9 +358,24 @@ class PiProcess:
                 group=uid,
                 extra_groups=None if uid is None else [],
             )
-        except OSError as error:
+        except BaseException as error:
+            os.close(told)
+            if not isinstance(error, OSError):
+                raise
             raise HarnessError("pi_start", f"cannot start pi {PI_VERSION}: {error}") from error
-        return cls(process)
+        finally:
+            os.close(waits)
+        return cls(process, directory, uid, told)
+
+    def tell(self, files: Mapping[str, bytes]) -> None:
+        """Write what pi waits for, and let it go on."""
+        write_files(self.directory, files, self.uid)
+        self.let_go()
+
+    def let_go(self) -> None:
+        if self.told is not None:
+            os.close(self.told)
+            self.told = None
 
     async def read(self) -> None:
         """Route responses to their command by id; queue everything else as an event."""
@@ -417,6 +452,10 @@ class PiProcess:
 
     async def close(self, eof_wait: float = 5.0, term_wait: float = 2.0) -> int | None:
         """EOF on stdin, then SIGTERM to the process group, then SIGKILL; returns the exit code."""
+        if self.closed:
+            return self.process.returncode
+        self.closed = True
+        self.let_go()
         try:
             if self.process.stdin is not None and not self.process.stdin.is_closing():
                 self.process.stdin.close()
@@ -561,11 +600,16 @@ class PiModelAdapter:
             raise HarnessError("unknown_model", "The model's provider is not configured") from None
         provider, upstream = resolved.provider, resolved.upstream_id
         entry = await self.model_entry(resolved)
+        if (hosts := request.hosts) is not None:
+            taken = hosts.model_dump(include={"context_window", "max_output_tokens"})
+            entry = entry.model_copy(update={k: v for k, v in taken.items() if v is not None})
+        # A model that can answer without thinking does, unless somebody asked for an effort.
+        quiet = self.catalog.quiet_effort(resolved.qualified_id) if self.catalog else None
+        effort = request.effort or ("off" if quiet == "none" else None)
         if history and not is_pi_history(history):
             model = ModelRef(PI_API[provider.api], provider.id, upstream)
             history = from_responses_items(history, request.session_id, model, datetime.now(UTC))
         async with AsyncExitStack() as stack:
-            tools = {tool.name: tool for tool in await harness_tools(context, stack)}
             client = await stack.enter_async_context(
                 httpx.AsyncClient(
                     transport=upstream_transport(),
@@ -575,6 +619,45 @@ class PiModelAdapter:
             )
             relay = ModelRelay(client, self.auth)
             await stack.enter_async_context(relay.serve())
+
+            @asynccontextmanager
+            async def started(
+                thread_id: str | None, history: list[JsonValue]
+            ) -> AsyncIterator[tuple[PiProcess, str]]:
+                """One pi process on the turn's model, with its own capability, good for this
+                model and thread only."""
+                capability = relay.grant(
+                    provider,
+                    upstream,
+                    thread_emit(context.emit, thread_id),  # the relay runs in its own tasks
+                    request.model,
+                    web_search=request.web_search,
+                    hosts=request.hosts,
+                    conversation=request.session_id,
+                    videos=context.videos if thread_id is None and "video" in entry.input else None,
+                    named=context.named,
+                    min_output=min(MIN_OUTPUT_TOKENS, output_limit(provider, entry)),
+                )
+                files = pi_files(
+                    pi_models(provider, entry, relay.base_url(provider), capability),
+                    window_of(provider, entry),
+                )
+                with process_directory(self.root, files, self.uid, history) as directory:
+                    argv = pi_argv(directory, provider.id, upstream, effort)
+                    pi = await PiProcess.start(self.binary, directory, argv, self.uid)
+                    try:
+                        yield pi, capability
+                    finally:
+                        await settle(self.close(pi))
+
+            # pi loads itself while the tools are listed. A turn that goes on after an approval
+            # first runs the parked calls, whose results its session file must hold.
+            early = (
+                await stack.enter_async_context(started(None, history))
+                if context.resumed is None
+                else None
+            )
+            tools = {tool.name: tool for tool in await harness_tools(context, stack)}
             system = await system_prompt(context)
 
             async def launch(
@@ -582,31 +665,20 @@ class PiModelAdapter:
                 prompt: Message,
                 granted: Mapping[str, HarnessTool],
                 history: list[JsonValue],
+                early: tuple[PiProcess, str] | None = None,
             ) -> tuple[Message, list[JsonValue]]:
-                """One pi process on the turn's model and prompt with its own grant, good for
-                this model and thread only: its last message and, for the main thread, its
-                session. Only the main thread's grant shows the turn's clips: a worker's task is
-                text the model wrote."""
-                capability = relay.grant(
-                    provider,
-                    upstream,
-                    thread_emit(context.emit, thread_id),  # the relay runs in its own tasks
-                    request.model,
-                    web_search=request.web_search,
-                    videos=context.videos if thread_id is None and "video" in entry.input else None,
-                    named=context.named,
-                    min_output=min(MIN_OUTPUT_TOKENS, output_limit(provider, entry)),
-                )
-                files = pi_files(
-                    pi_models(provider, entry, relay.base_url(provider), capability),
-                    bridge_manifest(context.work, granted.values(), resume),
-                    system,
-                    window_of(provider, entry),
-                )
+                """One pi process, `early` if it runs already, on the turn's prompt with its own
+                grant: its last message and, for the main thread, its session. Only the main
+                thread's grant shows the turn's clips: a worker's task is text the model wrote."""
                 nonlocal session
-                with process_directory(self.root, files, self.uid, history) as directory:
-                    argv = pi_argv(directory, provider.id, upstream, request.effort)
-                    pi = await PiProcess.start(self.binary, directory, argv, self.uid)
+                async with AsyncExitStack() as own:
+                    pi, capability = early or await own.enter_async_context(
+                        started(thread_id, history)
+                    )
+                    directory = pi.directory
+                    pi.tell(
+                        told_files(bridge_manifest(context.work, granted.values(), resume), system)
+                    )
                     if thread_id is None:
                         session = directory / "session.jsonl"
                     try:
@@ -704,12 +776,12 @@ class PiModelAdapter:
                 parts = [part for item in held for part in item.parts]
                 initial = pi_message(parts) if held else cast(Message, {"message": f"/{resume}"})
             try:
-                last, entries = await launch(None, initial, tools, history)
+                last, entries = await launch(None, initial, tools, history, early)
             except HarnessError as error:
                 # Older messages no summary could shorten must not fail every later one. A reply
                 # that has done something already is never started over.
-                started = context.resumed or context.tool_calls or context.steered
-                if error.kind != THREAD_TOO_LONG or not history or started:
+                acted = context.resumed or context.tool_calls or context.steered
+                if error.kind != THREAD_TOO_LONG or not history or acted:
                     raise
                 await context.emit(
                     "error",

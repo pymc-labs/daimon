@@ -550,6 +550,22 @@ async def test_pi_capabilities_reach_pi_and_the_request(tmp_path, monkeypatch):
     assert set(health) >= {"effort", "web_search", "search_tools", "providers"}
 
 
+async def test_a_model_that_can_skip_thinking_does_unless_asked(tmp_path, monkeypatch):
+    extras = 'quiet_efforts = { up-model = "none", must = "low" }\n'
+    asked = [("up-model", None), ("up-model", "high"), ("must", None)]
+    async with pi_loop(tmp_path, monkeypatch, extras=extras) as (client, server, fake):
+        for number, (model, effort) in enumerate(asked):
+            server.script([say("Ok")])
+            fake.script([{"expect": "prompt"}, REQUEST, *reply("Ok"), session("hi"), SETTLED])
+            fields = {"model": f"proof/{model}", "turn_id": f"turn-{number}"}
+            fields |= {"idempotency_key": f"key-{number}"} | ({"effort": effort} if effort else {})
+            body = pi_turn(**fields)
+            await client.post("/v0/turns", json=body)
+        argvs = [start["argv"] for start in fake.records("start")]
+    levels = [a[a.index("--thinking") + 1] if "--thinking" in a else None for a in argvs]  # type: ignore[union-attr,operator,index]
+    assert levels == ["off", "high", None]
+
+
 async def test_a_refused_search_answers_422_before_the_turn(tmp_path, monkeypatch):
     async with pi_loop(tmp_path, monkeypatch) as (client, _, fake):
         response = await client.post("/v0/turns", json=pi_turn(web_search=True))

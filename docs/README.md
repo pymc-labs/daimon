@@ -32,6 +32,8 @@ Daimon is a governance layer for enterprise agent workflows. Define who can use 
 
 [Limit which workspaces may install](allowed-workspaces.md).
 
+[Choose who runs an agent's model](model-hosts.md).
+
 ## Reference
 
 - [Configuration](https://pymc-labs.github.io/daimon/configuration/)

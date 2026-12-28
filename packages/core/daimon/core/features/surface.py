@@ -10,14 +10,13 @@ Lock, and ``@<agent>`` after the agent tier's choice (the agent it applies to).
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Final, cast
 
 from daimon.core.config import Settings
 from daimon.core.features.registry import (
     BACKEND_NAMES,
     DEFAULT,
-    DYNAMIC,
     FEATURES,
     LOCKABLE,
     TIERS,
@@ -46,9 +45,6 @@ _UNAVAILABLE: Final[Mapping[str, str]] = {
     "platform": "Not available here",
     "backend": "Not available for this agent's model provider",
     "requires": "Not set up",
-}
-_FALLBACK: Final[Mapping[str, str]] = {
-    "backend": "runs as On, since this agent's model provider can't load skills on demand",
 }
 LOCK_FLAG: Final = "lock"
 PAGE_MARK: Final = "~"
@@ -116,9 +112,6 @@ def source_text(spec: FeatureSpec, resolved: ResolvedFeature, platform: str | No
     """What is in effect and where it comes from, as one phrase."""
     if resolved.unavailable is not None:
         return unavailable_text(spec, resolved.unavailable)
-    if resolved.fallback is not None:
-        text = source_text(spec, replace(resolved, value=DYNAMIC, fallback=None), platform)
-        return f"{text}; {_FALLBACK[resolved.fallback]}"
     text = spec.label(resolved.value)
     if resolved.tier == "default":
         return f"{text}, the default"
@@ -140,7 +133,7 @@ def change_note(change: FeatureChange, platform: str | None) -> str:
         note = f"{spec.name} is back to the default for {where_}."
     else:
         note = f"{spec.name} is now {value_text(spec, after.value, after.locked)} for {where_}."
-    if resolved.tier != change.tier or resolved.fallback is not None:
+    if resolved.tier != change.tier:
         note += f" In effect: {source_text(spec, resolved, platform)}."
     return note
 
@@ -275,8 +268,7 @@ def feature_schema() -> list[dict[str, Any]]:
 
 def view_json(view: FeatureView, platform: str | None) -> dict[str, Any]:
     """One feature at a place for a surface that draws its own controls: each tier's own
-    value (with its `expected` text), what is in effect, where from, why it cannot apply,
-    and (`fallback`) why Dynamic runs as On."""
+    value (with its `expected` text), what is in effect, where from, and why it cannot apply."""
     resolved = view.resolved
     return {
         "key": view.spec.key,
@@ -290,6 +282,4 @@ def view_json(view: FeatureView, platform: str | None) -> dict[str, Any]:
         "locked": resolved.locked,
         "unavailable": resolved.unavailable,
         "summary": source_text(view.spec, resolved, platform),
-        # Only when Dynamic runs as On, so every other feature's document is unchanged.
-        **({"fallback": resolved.fallback} if resolved.fallback is not None else {}),
     }

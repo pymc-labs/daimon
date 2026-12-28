@@ -59,18 +59,6 @@ class NoKeyedProvider(DaimonError):
     """No Anthropic key and no other provider key: nothing can run an agent."""
 
 
-async def owned_defaults_possible(
-    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
-) -> bool:
-    """Whether a provider other than Anthropic has a deployment key, or the tenant a setup."""
-    from daimon.core.stores.selfhosted_catalog import get_setup
-
-    if any(provider_key_present(provider) for provider in DEFAULT_KEY_ENV):
-        return True
-    async with sessions() as session:
-        return await get_setup(session, tenant_id=tenant_id) is not None
-
-
 async def keyless_model(
     sessions: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
@@ -90,8 +78,8 @@ async def keyless_model(
     model = default_model(offer, target)
     if model is None:
         raise NoKeyedProvider(
-            "Set an Anthropic, OpenAI or Gemini key, or run `daimon selfhosted init`, "
-            "before creating agents on this install."
+            "No provider can run an agent yet. Set an Anthropic, OpenAI or Gemini key, or "
+            "check that the self-hosted harness is running and offers a model."
         )
     return ModelRef(provider=target, id=model)
 

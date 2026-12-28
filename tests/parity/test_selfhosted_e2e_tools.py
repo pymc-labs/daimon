@@ -17,7 +17,8 @@ from daimon.core.authz import Surface
 from daimon.core.provider_routine import run_provider_routine
 from daimon.core.stores import selfhosted_catalog, workflow_runs
 from daimon.core.stores.domain import Role, TurnOriginRow
-from daimon.core.stores.lead_intake import workflow_execution
+from daimon.core.stores.lead_intake import routine_execution, workflow_execution
+from daimon.core.stores.routines import create_routine
 from daimon.core.turn.admission import admit
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_origin import turn_origin
@@ -28,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .selfhosted_e2e import ASK, CHANNEL, E2E, PERSON, PLATFORM, PROMPT, THREAD, replying
 from .selfhosted_e2e import selfhosted_e2e as start_kit
+from .test_selfhosted_e2e_paths import fire_due_routines
 
 
 @pytest.fixture
@@ -70,14 +72,14 @@ async def origin(e2e: E2E, *, attended: bool) -> AsyncIterator[TurnOriginRow]:
         yield row
 
 
-def calling(e2e: E2E, row: TurnOriginRow, *calls: tuple[str, dict[str, Any]]) -> None:
+def calling(e2e: E2E, row: TurnOriginRow | None, *calls: tuple[str, dict[str, Any]]) -> None:
     """pi calls Daimon's `calls` in turn, naming this origin, then answers."""
     tools = [
         {
             "tool": {
                 "call_id": f"c{n}",
                 "name": f"daimon-mcp__{name}",
-                "arguments": {**arguments, "origin_context_id": str(row.id)},
+                "arguments": {**arguments, **({"origin_context_id": str(row.id)} if row else {})},
             }
         }
         for n, (name, arguments) in enumerate(calls, 1)
@@ -93,6 +95,17 @@ def results(e2e: E2E) -> list[tuple[bool, str]]:
     return [(answer["is_error"], json.dumps(answer)) for answer in answers]
 
 
+async def due_routine(e2e: E2E) -> uuid.UUID:
+    async with e2e.sessionmaker.begin() as db:
+        row = await create_routine(
+            db, tenant_id=e2e.tenant_id, created_by_user_id=PERSON, agent_id=e2e.agent_id,
+            agent_name="e2e", cron_expr="0 9 * * *", timezone_="UTC", trigger_message="Digest",
+            next_fire_at=datetime.now(UTC) - timedelta(minutes=1),
+            destination_kind="channel", destination_id=CHANNEL,
+        )  # fmt: skip
+    return row.id
+
+
 async def unattended(e2e: E2E, *, builtins: bool) -> None:
     """A routine's fire on the team's agent with nobody in the conversation; `builtins` is
     what its sandbox opt-in decided (`with_routine_sandbox`)."""
@@ -101,10 +114,14 @@ async def unattended(e2e: E2E, *, builtins: bool) -> None:
         tenant_id=e2e.tenant_id, requester_org=RequesterOrg.HOST, platform=PLATFORM,
         external_user_id=PERSON, channel_id=CHANNEL, now=datetime.now(UTC),
     )  # fmt: skip
-    await run_provider_routine(
-        e2e.deps, replace(admission, routine_sandbox_tools=builtins), routine_id=uuid.uuid4(),
-        tenant_id=e2e.tenant_id, platform=PLATFORM, owner=PERSON, prompt="Note it",
-    )  # fmt: skip
+    routine_id = await due_routine(e2e)
+    async with routine_execution(
+        e2e.sessionmaker, e2e.tenant_id, routine_id, lifetime_s=60, started_private=False
+    ):
+        await run_provider_routine(
+            e2e.deps, replace(admission, routine_sandbox_tools=builtins), routine_id=routine_id,
+            tenant_id=e2e.tenant_id, platform=PLATFORM, owner=PERSON, prompt="Note it",
+        )  # fmt: skip
 
 
 async def test_a_selfhosted_reply_opens_a_page_through_daimon(e2e: E2E, fetched: list[str]) -> None:
@@ -132,6 +149,19 @@ async def test_an_unattended_selfhosted_reply_reads_memory_as_its_builtins_rule_
         assert not failed and "No memories" in text, text
     else:
         assert failed and "off when nobody is in the conversation" in text, text
+
+
+async def test_a_selfhosted_routine_run_reports_its_own_problem(
+    e2e: E2E, instant_routine_file_settle: None
+) -> None:
+    """Its credential names the fire, so tools only a run has work, as on every provider."""
+    await due_routine(e2e)
+    problem = {"category": "source_unavailable", "note": "x"}
+    calling(e2e, None, ("call_tool", {"name": "report_routine_problem", "arguments": problem}))
+    await fire_due_routines(e2e)
+
+    [(failed, text)] = results(e2e)
+    assert not failed and "routine_id" in text, text
 
 
 async def test_a_persons_selfhosted_reply_writes_memory_as_a_claude_reply_does(e2e: E2E) -> None:

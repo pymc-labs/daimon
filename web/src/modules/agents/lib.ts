@@ -1,6 +1,6 @@
 // Pure helpers shared by the agents module.
 import { channelLabel } from "@/lib/format"
-import type { Effect, Place, ToolRule } from "./types"
+import type { Effect, HostRule, ModelHost, Place, ToolRule } from "./types"
 
 /** The feature that says how an agent uses connections. */
 export const CONNECTIONS_KEY = "agent_connections"
@@ -20,6 +20,20 @@ export { PROVIDER } from "@/lib/providers"
 /** A model's price line; a model that costs nothing is Free. */
 export const priceLine = (m: { in_usd: number; out_usd: number; web_search?: boolean }) =>
   (m.in_usd === 0 && m.out_usd === 0 ? "Free" : `$${m.in_usd} / $${m.out_usd} per M`) + (m.web_search ? ", with web search" : "")
+
+/** Whether a rule holds the agent to some hosts. */
+export const held = (rule?: HostRule): rule is HostRule => !!rule && (rule.no_retention || rule.only.length > 0)
+
+/** A host's name; one that doesn't run this model has only its short id to read from. */
+export const hostName = (slug: string, hosts: ModelHost[] = []) =>
+  hosts.find((h) => h.slug === slug)?.name ?? slug.split("-").map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ")
+
+/** Who may run the model: "only Acme and Zeta". */
+export const hostsWords = (rule: HostRule, hosts: ModelHost[] = []) => {
+  if (!rule.only.length) return "only hosts that keep no data"
+  const names = new Intl.ListFormat("en").format(rule.only.map((slug) => hostName(slug, hosts)).sort())
+  return `only ${names}${rule.no_retention ? ", while they keep no data" : ""}`
+}
 
 export const EFFORT_LABEL = { low: "Low", medium: "Medium", high: "High", xhigh: "X-high", max: "Max" } as const
 

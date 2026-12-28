@@ -1829,8 +1829,53 @@ class McpCredentialBinding(BaseModel):
 
 
 class SelfHostedSettings(BaseModel):
-    """Operator settings for self-hosted MCP connections; each tenant's harness is its
-    `daimon selfhosted init` setup."""
+    """The deployment's harness, which every team uses unless `daimon selfhosted init` gave it
+    its own, and operator settings for self-hosted MCP connections."""
+
+    harness_url: str | None = Field(
+        default=None,
+        description=(
+            "Address of the deployment's self-hosted harness. With "
+            "DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY set too, every team can use its models. "
+            "DAIMON_FEATURES__SELFHOSTED_HARNESS=off turns them off everywhere."
+        ),
+    )
+    allow_insecure_http: bool = Field(
+        default=False,
+        description=(
+            "Allow a plain http DAIMON_SELFHOSTED__HARNESS_URL on a private network. "
+            "Docker Compose sets it for its own harness."
+        ),
+    )
+    default_model: str | None = Field(
+        default=None,
+        description=(
+            "Model a self-hosted agent gets when nobody chose one, as <provider>/<model>. "
+            "Unset, Daimon picks one the harness offers."
+        ),
+    )
+    side_call_model: str | None = Field(
+        default=None,
+        description=(
+            "Self-hosted model for thread titles, reply checks and owner notices. "
+            "Unset, the default model."
+        ),
+    )
+    infrastructure_usd: Decimal = Field(
+        default=Decimal(0),
+        ge=0,
+        lt=10**6,
+        max_digits=12,
+        decimal_places=6,
+        description="What the harness's own hosting costs per model request, in USD, billed too.",
+    )
+    reply_limit_usd: Decimal = Field(
+        default=Decimal("0.50"),
+        gt=0,
+        lt=10**7,
+        decimal_places=2,
+        description="Most one self-hosted reply may spend, in USD.",
+    )
 
     single_tenant: bool = Field(
         default=False,
@@ -1858,6 +1903,26 @@ class SelfHostedSettings(BaseModel):
             "harness HARNESS_MCP_CRED_BINDINGS from the same operator source."
         ),
     )
+
+    @field_validator("harness_url", "default_model", "side_call_model", mode="before")
+    @classmethod
+    def _blank_is_unset(cls, value: object) -> object:
+        """Compose passes a variable nobody set as an empty string."""
+        return (value.strip() or None) if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _harness_url_is_usable(self) -> SelfHostedSettings:
+        from daimon.core.selfhosted_setup import harness_config
+
+        if self.harness_url is not None:
+            try:
+                harness_config(self)
+            except ValidationError:
+                raise ValueError(
+                    "harness_url must be an https address, or http on a private network with "
+                    "allow_insecure_http, without credentials or a query"
+                ) from None
+        return self
 
     @field_validator("mcp_credential_bindings")
     @classmethod
@@ -4698,6 +4763,21 @@ class ArtifactPagesEnvSettings(BaseSettings):
     """Only `DAIMON_ARTIFACT_PAGES__*`, for a reader handed no `Settings`."""
 
     artifact_pages: ArtifactPagesSettings = Field(default_factory=ArtifactPagesSettings)
+
+    model_config = SettingsConfigDict(
+        env_prefix="DAIMON_",
+        env_nested_delimiter="__",
+        env_file=".env",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+
+class SelfHostedEnvSettings(BaseSettings):
+    """Only `DAIMON_SELFHOSTED__*`: a team's harness is looked up where no `Settings` is, and
+    its token is read from the process environment too."""
+
+    selfhosted: SelfHostedSettings = Field(default_factory=SelfHostedSettings)
 
     model_config = SettingsConfigDict(
         env_prefix="DAIMON_",

@@ -46,6 +46,10 @@ WRAPPER_ALLOWED = {
     "defaults rename helpers; a Daimon-owned agent is not renamed",
     "core/daimon/core/agent_convert.py": "converting back creates the Anthropic agent by tag",
     "core/daimon/core/ma_resolver.py": "resolves Anthropic agents by name; dm_ ids use records",
+    "core/daimon/core/turn/selfhosted_records.py": "a record was already missed; its Anthropic "
+    "environment is what it is made from",
+    "adapters/scheduler/daimon/adapters/scheduler/workflows/lane_turn.py": "a code step's worker "
+    "opens only on an Anthropic agent",
     "adapters/web/": "web adapter sweep is separate",
     "core/daimon/core/tenant_retirement.py": RETIRED,
 }

@@ -1050,7 +1050,7 @@ async def test_the_answer_of_an_external_members_turn_offers_no_ask_a_human_butt
     assert len(block["elements"]) == 2, "no Ask a human button for an external member"
 
 
-@pytest.mark.parametrize("cause", ["channel_pin", "provider_not_allowed", "agent_backend"])
+@pytest.mark.parametrize("cause", ["channel_pin", "agent_backend"])
 def test_an_external_members_provider_refusal_keeps_its_cause_and_fix_together(cause: Any) -> None:
     from daimon.adapters.slack.runtime import SLACK_FOREIGN_REFUSAL_NOUNS, admission_refusal_message
     from daimon.core.turn.notices import admission_refusal_text

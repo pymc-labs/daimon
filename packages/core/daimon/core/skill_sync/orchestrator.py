@@ -91,7 +91,7 @@ from daimon.core.skill_sync.selfhosted import SelfHostedSkillSync, sync_writer
 from daimon.core.skill_zip import canonical_zip_bytes
 from daimon.core.skills.attachments import delete_skill_unless_attached
 from daimon.core.skills.plan import digest
-from daimon.core.skills.selfhosted import is_selfhosted_agent
+from daimon.core.skills.selfhosted import is_record_agent
 from daimon.core.specs import SkillRepo, merge_default_agent_toolset
 from daimon.core.stores.user_skills import (
     delete_user_skill,
@@ -577,9 +577,9 @@ async def sync_agent_skills(
     A repo without a grant is fetched anonymously, allowing public skills.
     Private repos need a grant on this agent before their tarball can be read.
 
-    A self-hosted agent (a Daimon record, by id or name) keeps its skills in Daimon's
-    catalog and never reaches Managed Agents; `account_id` is the person its skills are
-    written as when the agent has none synced yet.
+    An agent Daimon keeps (self-hosted, OpenAI or Gemini, by id or name) keeps its skills in
+    Daimon's catalog and never reaches Managed Agents; `account_id` is the person its
+    skills are written as when the agent has none synced yet.
     """
     report = SyncReport()
     report_lock = asyncio.Lock()
@@ -614,7 +614,7 @@ async def sync_agent_skills(
     # principal_id so the ledger key stays non-null.
     ledger_principal_id = resolved_agent_id if resolved_agent_id is not None else principal_id
     selfhosted: SelfHostedSkillSync | None = None
-    if ma_agent is not None and is_selfhosted_agent(ma_agent.id):
+    if ma_agent is not None and is_record_agent(ma_agent.id):
         async with sessionmaker() as session:
             ledger = await list_user_skills_for_agent(
                 session,

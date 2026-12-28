@@ -15,6 +15,8 @@ from fastmcp.exceptions import ToolError
 
 from ..harness import auth_identity
 
+pytestmark = pytest.mark.usefixtures("provider_keys")
+
 
 async def test_a_missing_active_origin_never_resolves_or_switches(
     monkeypatch: pytest.MonkeyPatch,
@@ -43,8 +45,7 @@ async def active_chat(db_preflight, db_nullpool_engine):  # noqa: F811
     from datetime import UTC, datetime, timedelta
 
     import httpx
-    from daimon.core.authz import Subject
-    from daimon.core.channel_backend import NO_CAPTURE, BackendActor, make_backend_service
+    from daimon.core.channel_backend import NO_CAPTURE, make_backend_service
     from daimon.core.config import McpSettings, Settings, TurnSettings
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.scope import DeploymentDefault
@@ -185,13 +186,7 @@ async def active_chat(db_preflight, db_nullpool_engine):  # noqa: F811
             chat_session_id="test-session",
         )
         service = make_backend_service(sessions, settings.turn, capture_source=NO_CAPTURE)
-        policy = await service.tenant_policy(tenant.id)
-        await service.set_tenant_allowlist(
-            tenant.id,
-            ("anthropic", "openai", "gemini"),
-            policy.revision,
-            BackendActor(tenant.id, account.id, Subject(is_admin=True)),
-        )
+        await service.tenant_policy(tenant.id)
 
         def queue_gate():
             trace.queue(
@@ -658,6 +653,45 @@ async def test_a_switch_states_an_effort_and_a_later_settings_change_keeps_it(ac
     assert "Nothing changed" in str(refused.value), "a Gemini agent takes no effort"
 
 
+async def test_a_person_names_who_may_run_the_model_in_chat(active_chat):
+    """The names become the agent's rule, and a provider with no such hosts is refused."""
+    from daimon.core.channel_backend import load_backend_agent
+    from daimon.core.stores.domain import HostRule
+    from daimon.testing.selfhosted_offer import offer_hosted_models
+
+    runtime, auth, origin, service, _trace, payload, _, _, agent, _ = active_chat
+    _without_own_tools(payload)
+    async with runtime.session_factory.begin() as session:
+        acme = {"slug": "acme-ai", "name": "Acme", "no_retention": True}
+        await offer_hosted_models(session, auth.tenant_id, {"gateway/a": [acme]})
+
+    async def ask(target, **stated):
+        agent()
+        return await _request_agent_backend_switch_impl(
+            runtime,
+            auth,
+            agent_name="Researcher",
+            target_backend=target,
+            origin_context_id=str(origin.id),
+            **stated,
+        )
+
+    done = await ask("selfhosted", expected_revision=0, hosts=("acme",), hosts_keep_no_data=True)
+    assert "Who may run it: only Acme, while they keep no data." in done.summary
+    agent()
+    source = await load_backend_agent(
+        runtime.client, runtime.session_factory, tenant_id=auth.tenant_id, agent_name="Researcher"
+    )
+    current = await service.current(source)
+    assert current.hosts == HostRule(no_retention=True, only=("acme-ai",))
+    again = await ask("selfhosted", hosts=("acme",))
+    assert "Nothing changed" in again.summary, "the same rule writes nothing"
+    with pytest.raises(ToolError, match=r"Pick from: Acme"):
+        await ask("selfhosted", hosts=("nobody",))
+    with pytest.raises(ToolError, match="only runs on the hosts chosen for it"):
+        await ask("openai", expected_revision=current.local)
+
+
 @pytest.mark.parametrize(
     ("backend", "model"),
     [("gemini", "gemini-3.8-pro"), ("gemini", "gemini-4-argon"), ("openai", "x")],
@@ -862,7 +896,7 @@ def _admin_auth():
     ("refusal", "says"),
     [
         ({"reason": "agent_not_found"}, "no agent named 'X'"),
-        ({"reason": "backend_not_allowed"}, "OpenAI isn't allowed in this server"),
+        ({"reason": "provider_not_configured"}, "OpenAI isn't set up on this Daimon install yet"),
         ({"reason": "source_context_unavailable"}, "Ask this agent in a server channel or thread"),
         (
             {"reason": "source_context_unavailable", "detail": "no_live_session"},

@@ -117,6 +117,8 @@ READY_TIMEOUT_S: Final = 5.0
 IDLE_CHECK_S: Final = 30.0
 SWEEP_S: Final = 3600.0
 RETAIN_S: Final = 86400.0
+REFILL_S: Final = 5.0
+SPARE_KEEP_S: Final = 3600.0  # a container reads its model list once, when it starts
 RETRY_AFTER_S: Final = "3"  # a caller's few retries then answer its person in seconds
 PROXY: Final = f"http://127.0.0.1:{EGRESS_PORT}"
 REQUEST_HEADERS: Final = ("accept", "content-type", "x-daimon-mcp-authorization")
@@ -132,14 +134,20 @@ State = Literal["idle", "busy", "broken"]
 
 
 def _setting(
-    environ: Mapping[str, str], name: str, default: float, *, whole: bool = False
+    environ: Mapping[str, str],
+    name: str,
+    default: float,
+    *,
+    whole: bool = False,
+    zero: bool = False,
 ) -> float:
     try:
         value = float(environ.get(name) or default)
     except ValueError:
         raise RuntimeError(f"{name} must be a number") from None
-    if value <= 0 or (whole and not value.is_integer()):
-        raise RuntimeError(f"{name} must be a positive {'whole ' if whole else ''}number")
+    if value < 0 or (value == 0 and not zero) or (whole and not value.is_integer()):
+        kind = f"{'0 or ' if zero else ''}a positive {'whole ' if whole else ''}number"
+        raise RuntimeError(f"{name} must be {kind}")
     return value
 
 
@@ -147,6 +155,7 @@ def _setting(
 class PoolConfig:
     idle_s: float = 900
     max_running: int = 4
+    spare: int = 0  # containers kept started for the next new conversations
     memory_mb: int = 2048
     cpus: float = 1.0
     pids: int = 512
@@ -154,8 +163,13 @@ class PoolConfig:
     run_root: Path = Path(RUN_MOUNT)
     checkpoint_root: Path = Path(CHECKPOINT_MOUNT)
     start_timeout_s: float = 60.0
-    poll_s: float = 0.2
+    poll_s: float = 0.05
     egress_allow: frozenset[Destination] = frozenset()
+
+    @property
+    def homes(self) -> tuple[Path, Path]:
+        """Where `Pool.home` is kept: twice, so losing one volume loses no conversation."""
+        return self.run_root / "homes", self.checkpoint_root / "homes"
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str]) -> PoolConfig:
@@ -166,6 +180,7 @@ class PoolConfig:
         return cls(
             idle_s=_setting(environ, "HARNESS_POOL_IDLE_S", 900),
             max_running=int(_setting(environ, "HARNESS_POOL_MAX_RUNNING", 4, whole=True)),
+            spare=int(_setting(environ, "HARNESS_POOL_SPARE", 1, whole=True, zero=True)),
             memory_mb=int(_setting(environ, "HARNESS_POOL_MEMORY_MB", 2048, whole=True)),
             cpus=_setting(environ, "HARNESS_POOL_CPUS", 1.0),
             pids=int(_setting(environ, "HARNESS_POOL_PIDS", 512, whole=True)),
@@ -220,19 +235,21 @@ def upstream_base(provider: Provider) -> str:
     return upstream.netloc.rpartition("@")[2] + upstream.path.rstrip("/")
 
 
-def derived_provider(provider: Provider, models: list[ModelEntry], key: str) -> JsonValue:
+def derived_provider(
+    provider: Provider, models: list[ModelEntry], key: str, quiet: Callable[[str], str | None]
+) -> JsonValue:
     """`provider` as a conversation sees it: the manager's pass-through for its base URL, the
     conversation's pool token for its key, the manager's model list, no headers."""
+    own = [entry for entry in models if entry.provider == provider.id]
     listed: list[JsonValue] = [
-        entry.model_dump(mode="json", exclude={"provider", "price"}, exclude_none=True)
+        entry.model_dump(mode="json", exclude={"provider", "price", "hosts"}, exclude_none=True)
         | {
             "id": entry.id.partition("/")[2],
             "price": None
             if entry.price is None
             else entry.price.model_dump(mode="json", exclude={"source"}, exclude_none=True),
         }
-        for entry in models
-        if entry.provider == provider.id
+        for entry in own
     ]
     return {
         "id": provider.id,
@@ -246,17 +263,25 @@ def derived_provider(provider: Provider, models: list[ModelEntry], key: str) -> 
         "defaults": provider.defaults.model_dump(mode="json", exclude_none=True),
         "web_search_tool": dict(provider.web_search_tool) if provider.web_search_tool else None,
         "web_search_price": provider.web_search_price,
+        "host_choice": provider.host_choice,
+        "quiet_efforts": {
+            entry.id.partition("/")[2]: effort for entry in own if (effort := quiet(entry.id))
+        },
     }
 
 
 def write_registry(
-    directory: Path, key: str, registry: ProviderRegistry, models: list[ModelEntry]
+    directory: Path,
+    key: str,
+    registry: ProviderRegistry,
+    models: list[ModelEntry],
+    quiet: Callable[[str], str | None],
 ) -> dict[str, str]:
     """Write the conversation's provider file into `directory` (a directory its container can
     write, so never through a link it may have left there) and return the variable naming it."""
     document = {
         "default": registry.default,
-        "provider": [derived_provider(p, models, key) for p in registry.providers.values()],
+        "provider": [derived_provider(p, models, key, quiet) for p in registry.providers.values()],
     }
     path = directory / REGISTRY_NAME
     path.unlink(missing_ok=True)
@@ -264,6 +289,16 @@ def write_registry(
     with os.fdopen(descriptor, "w", encoding="utf-8") as file:
         json.dump(document, file)
     return {"HARNESS_PROVIDERS_FILE": f"{CONV_TARGET}/{REGISTRY_NAME}"}
+
+
+def _write(path: Path, text: str) -> None:
+    """Write a manager-only file whole and on the disk, or not at all."""
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w") as file:
+        file.write(text)
+        file.flush()
+        os.fsync(file.fileno())
+    temporary.replace(path)
 
 
 def _keys(directory: Path) -> set[str]:
@@ -358,7 +393,11 @@ class _Relayed(StreamingResponse):
 
 
 class Pool:
-    """The conversations and their containers. A key's lock covers its start and removal."""
+    """The conversations and their containers. A key's lock covers its start and removal.
+
+    A spare is a container started under a random key before anyone needs it, so it holds nobody's
+    data. A new conversation takes one for good: `home` maps the conversation's key to the
+    spare's, which names its container, volume and directories from then on."""
 
     def __init__(
         self,
@@ -385,6 +424,9 @@ class Pool:
         self.starting: set[str] = set()
         self.reread: asyncio.Task[Response] | None = None  # the last read nobody waits for
         self.capacity = asyncio.Lock()
+        self.homes: dict[str, str] = {}  # conversation key -> the key of what serves it
+        self.spares: set[str] = set()  # started, or starting, and nobody's yet
+        self.refilling: asyncio.Task[None] | None = None  # the start of a spare
 
     def completions(self, root: Path, client: httpx.AsyncClient) -> Completions:
         """The side-call engine, on the service's rules: the pi loop's capabilities, and the
@@ -406,9 +448,16 @@ class Pool:
     def running(self) -> list[Conversation]:
         return [c for c in self.conversations.values() if c.nonce is not None]
 
-    def used(self) -> int:
+    def slots(self) -> set[str]:
         """Slots taken: containers running or being started."""
-        return len({c.key for c in self.running()} | self.starting)
+        return {c.key for c in self.running()} | self.starting
+
+    def used(self) -> int:
+        return len(self.slots())
+
+    def wanted_spares(self) -> int:
+        """Spares to keep: never the only slot."""
+        return min(self.config.spare, self.config.max_running - 1)
 
     def active_keys(self) -> set[str]:
         """Keys with a tracked container, or being started or removed now."""
@@ -416,6 +465,79 @@ class Pool:
 
     def directories(self, key: str) -> tuple[Path, Path]:
         return self.config.run_root / "conv" / key, self.config.checkpoint_root / key
+
+    def home(self, key: str, *, claim: bool = False) -> str:
+        """The key of the container, volume and directories that serve conversation `key`. With
+        `claim`, one that has none yet takes a spare, or keeps its own key for good. Never
+        yields, so two requests cannot settle it differently."""
+        if (found := self.homes.get(key)) is not None:
+            return found
+        if not claim:
+            return key
+        home = key
+        if self.spares and not any(path.exists() for path in self.directories(key)):
+            # A started one first; a request waits for one still starting on its lock.
+            home = min(self.spares, key=lambda k: self.conversation(k).lock.locked())
+            self.spares.remove(home)
+            written: list[Path] = []
+            try:
+                for homes in self.config.homes:
+                    _write(homes / key, home)
+                    written.append(homes / key)
+            except BaseException:  # no half-written record, and the spare is still nobody's
+                for path in written:
+                    path.unlink(missing_ok=True)
+                self.spares.add(home)
+                raise
+            logger.info("pool.spare_taken key=%s home=%s", key, home)
+        self.homes[key] = home
+        return home
+
+    async def refill(self) -> None:
+        """Start the spares that are missing, in free slots only."""
+        while len(self.spares) < self.wanted_spares() and self.used() < self.config.max_running:
+            key = f"sh-{secrets.token_hex(20)}"
+            self.spares.add(key)
+            self.refilling = asyncio.create_task(self.start_spare(self.conversation(key)))
+            try:
+                await asyncio.wait({self.refilling})
+            finally:
+                self.refilling.cancel()
+            if self.refilling.cancelled() or self.refilling.exception() is not None:
+                return  # `start` logged why; the next pass tries again
+
+    async def start_spare(self, spare: Conversation) -> None:
+        try:
+            async with spare.lock:
+                await self.start(spare, if_room=True)
+        except BaseException:
+            if spare.key in self.spares:  # else a conversation took it, and starts it itself
+                self.spares.remove(spare.key)
+                await self.discard(spare)
+            raise
+
+    async def discard(self, spare: Conversation) -> None:
+        """Remove a spare nobody took, with its volume and directories."""
+        self.spares.discard(spare.key)
+        async with spare.lock:
+            try:
+                await self.drop(spare)
+                await self.runtime.drop_volume(spare.key)
+            except (PoolRuntimeError, httpx.HTTPError) as exc:  # `sweep` and `retain` finish it
+                logger.warning("pool.discard_failed key=%s error=%s", spare.key, exc)
+                return
+            for directory in self.directories(spare.key):
+                shutil.rmtree(directory, ignore_errors=True)
+        self.conversations.pop(spare.key, None)
+
+    async def yield_spare(self, key: str) -> None:
+        """Give the slot of spare `key` to a conversation. The caller holds the capacity lock."""
+        spare = self.conversation(key)
+        self.spares.remove(key)
+        if spare.lock.locked() and self.refilling is not None:
+            self.refilling.cancel()
+            await asyncio.wait({self.refilling})
+        await self.discard(spare)
 
     def named(self, conversation: Conversation) -> Named:
         if conversation.named is None:
@@ -524,14 +646,19 @@ class Pool:
 
     async def start(self, conversation: Conversation, *, if_room: bool = False) -> None:
         """Start a container and wait until it is ready, removing another one from a full pool.
-        With `if_room` it removes none and leaves the pool's last free slot to a person, if the
-        pool has more than one. The caller holds the key's lock."""
-        key = conversation.key
+        With `if_room` it removes no conversation's and leaves the pool's last free slot to a
+        person, if the pool has more than one; spares are not counted, for they give way. A spare
+        itself takes any free slot. The caller holds the key's lock."""
+        key, most = conversation.key, self.config.max_running
         async with self.capacity:
-            if if_room and self.used() >= max(1, self.config.max_running - 1):
+            spares = self.spares & self.slots()
+            if key in self.spares:
+                if self.used() >= most:
+                    raise self.full(key)
+            elif if_room and self.used() - len(spares) >= max(1, most - 1):
                 raise self.full(key)
-            if self.used() >= self.config.max_running:
-                await self.evict(key)
+            elif self.used() >= most:
+                await (self.yield_spare(spares.pop()) if spares else self.evict(key))
             self.starting.add(key)
         try:
             for directory in self.directories(key):
@@ -543,7 +670,9 @@ class Pool:
                 models = (await self.catalog.get()).models
             except ModelsUnavailableError:
                 models = []  # the container then uses each provider's defaults
-            env |= write_registry(self.directories(key)[0], key, self.registry, models)
+            env |= write_registry(
+                self.directories(key)[0], key, self.registry, models, self.catalog.quiet_effort
+            )
             try:
                 await self.runtime.remove(key)  # one a failed removal left holds the name
                 await settle(self.runtime.start(key, nonce, env, self.limits))
@@ -643,23 +772,33 @@ class Pool:
                 await self.drop(conversation)
 
     async def reap(self) -> None:
-        """Remove containers idle, or overdue, for `idle_s`, and any that stopped answering or
-        need replacing."""
-        for conversation in self.running():
+        """Remove containers idle, or overdue, for `idle_s` (a third of it while no slot is free
+        for a missing spare), any that stopped answering or need replacing, and old spares."""
+        for conversation in sorted(self.running(), key=lambda c: c.last_seen):
+            spare = conversation.key in self.spares
+            starved = len(self.spares) < self.wanted_spares() and (
+                self.used() >= self.config.max_running
+            )
+            idle_s = self.config.idle_s / 3 if starved else self.config.idle_s
             if conversation.lock.locked():
                 continue
             async with conversation.lock:
                 if conversation.nonce is None:
                     continue
                 state = await self.state(conversation)
-                quiet = self.clock() - conversation.last_seen > self.config.idle_s
+                quiet = self.clock() - conversation.last_seen > (SPARE_KEEP_S if spare else idle_s)
                 done = state == "idle" or self.overdue(conversation)
-                if state == "broken" or (done and quiet and not conversation.in_flight):
+                gone = state == "broken" or (done and quiet and not conversation.in_flight)
+                spare = conversation.key in self.spares  # it may have been taken meanwhile
+                if gone and not spare:
                     await self.drop(conversation)
+            if gone and spare:
+                await self.discard(conversation)
 
     async def adopt(self) -> None:
         """After a manager restart: keep running containers of the manager's own image, remove
-        the rest, so an upgrade replaces every container."""
+        the rest, so an upgrade replaces every container. Then read which conversations a spare
+        serves, forgetting those whose data `retain` deleted."""
         image = (await self.runtime.self_info()).image
         for instance in await self.runtime.list():
             if instance.running and instance.nonce and instance.image == image:
@@ -670,6 +809,15 @@ class Pool:
             except (PoolRuntimeError, httpx.HTTPError) as exc:
                 # A start or the hourly sweep removes it later; the manager must come up.
                 logger.warning("pool.adopt_failed key=%s error=%s", instance.key, exc)
+        for key in await self.runtime.volumes():  # a directory is how `home` knows a conversation
+            self.directories(key)[0].mkdir(mode=0o700, parents=True, exist_ok=True)
+        for homes in self.config.homes:
+            for key in _keys(homes):
+                home = (homes / key).read_text()
+                if any(path.exists() for path in self.directories(home)):
+                    self.homes[key] = home
+                else:
+                    (homes / key).unlink()
 
     async def sweep(self) -> None:
         """Remove what no conversation owns: labelled containers that stopped or that the manager
@@ -724,6 +872,7 @@ class Pool:
                     conversation.named = None
 
     async def stop(self) -> None:
+        await asyncio.gather(*(self.discard(self.conversation(key)) for key in set(self.spares)))
         await asyncio.gather(*(self.remove(c.key) for c in self.running()))
 
     async def restart(
@@ -922,6 +1071,7 @@ class Pool:
                     emit,
                     query=request.url.query,
                     headers={n: v for n in LOOP_HEADERS if (v := request.headers.get(n))},
+                    conversation=key,  # the relay hashes it; nothing the container sends is used
                     request_id=request_id,
                 )
             )
@@ -986,7 +1136,7 @@ def create_pool_apps(
         """A running conversation answers for itself; otherwise the manager answers as a fresh
         container would, without starting one."""
         if "session_id" in request.query_params:
-            conversation = await pool.acquire(key_of(request), start=False)
+            conversation = await pool.acquire(pool.home(key_of(request)), start=False)
             if conversation is not None:
                 return await pool.forward(conversation, request)
         body = HealthResponse(version=version, capabilities=listed)
@@ -1014,7 +1164,7 @@ def create_pool_apps(
         return known
 
     async def conversation_route(request: Request) -> Response:
-        key = key_of(request)
+        key = pool.home(key_of(request), claim=True)
         if request.method == "POST" and request.url.path == "/v0/turns":
             pool.name_turn(key, await request.body())  # before any model request of the turn
         if request.query_params.get(IF_ROOM) == "true":
@@ -1094,7 +1244,8 @@ def become_service(config: PoolConfig, home: Path, docker_socket: Path | None) -
     groups = socket_groups(docker_socket)
     secret = load_secret(home / "pool" / "secret")
     shared, conv = config.run_root / "shared", config.run_root / "conv"
-    for directory in (home, shared, conv, config.run_root / "named", config.checkpoint_root):
+    named = config.run_root / "named"
+    for directory in (home, shared, conv, named, config.checkpoint_root, *config.homes):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chown(directory, SERVICE_UID, SERVICE_UID)
         directory.chmod(0o700)
@@ -1157,6 +1308,7 @@ async def serve(
     for number in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(number, stop)
     jobs = [
+        asyncio.create_task(_every(REFILL_S, "refill", pool.refill)),
         asyncio.create_task(_every(IDLE_CHECK_S, "reap", pool.reap)),
         asyncio.create_task(_every(SWEEP_S, "sweep", pool.sweep)),
         asyncio.create_task(_every(RETAIN_S, "retain", pool.retain)),

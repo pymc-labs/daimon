@@ -83,14 +83,9 @@ def test_every_refusal_detail_has_a_line() -> None:
     ("err", "kwargs", "expected"),
     [
         (
-            AgentBackendRefused("backend_not_allowed", provider="openai"),
-            {"admin": True},
-            ("OpenAI isn't turned on here.", "allowlist"),
-        ),
-        (
-            AgentBackendRefused("backend_not_allowed", provider="openai"),
+            AgentBackendRefused("provider_not_configured", provider="openai"),
             {},
-            ("OpenAI isn't turned on here. Ask an admin.", None),
+            ("OpenAI isn't set up on this Daimon install yet.", None),
         ),
         (
             AgentBackendRefused("feature_disabled", provider="selfhosted"),

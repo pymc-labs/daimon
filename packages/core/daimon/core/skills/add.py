@@ -64,7 +64,7 @@ from daimon.core.skills.ingest import (
     bundle_from_upload,
     require_upload_suffix,
 )
-from daimon.core.skills.selfhosted import add_selfhosted_skill, is_selfhosted_agent
+from daimon.core.skills.selfhosted import add_selfhosted_skill, is_record_agent
 from daimon.core.skills.service import (
     AddedSkill,
     SkillHolder,
@@ -326,7 +326,7 @@ async def _add_agent_skill_unlocked(
     attach: bool,
     dry: bool,
 ) -> SkillAddResult:
-    if is_selfhosted_agent(agent.id):
+    if is_record_agent(agent.id):
         stored = await _add_selfhosted(
             sessionmaker,
             tenant_id=tenant_id,
@@ -390,7 +390,7 @@ async def _add_selfhosted(
     attach: bool,
     dry: bool = False,
 ) -> AddedSkill:
-    """A self-hosted agent's skill goes to Daimon's own catalog; no provider is called."""
+    """A record agent's skill goes to Daimon's own catalog; no provider is called."""
 
     async def gate(fresh: Agent) -> None:
         await recheck(agent_facts(fresh, tenant_id=str(tenant_id)))

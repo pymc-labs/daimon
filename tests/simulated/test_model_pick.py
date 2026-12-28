@@ -6,7 +6,7 @@ from daimon.testing.sim.script import Turn
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from .discord import CHANNEL, PERSON, Discord, answer_of
-from .world import enable_backend, pick_model, world
+from .world import pick_model, world
 
 
 async def test_a_thread_picks_openai_and_keeps_replying(
@@ -20,7 +20,6 @@ async def test_a_thread_picks_openai_and_keeps_replying(
     async with world(sessions) as w:
         d = Discord(w)
         await d.install()
-        await enable_backend(w, d.tenant_id, "openai")
         w.script.add(Turn("Hello from Claude."))
         first = await d.say("hello")
         assert "Hello from Claude." in answer_of(first), f"the thread starts on Claude: {first}"

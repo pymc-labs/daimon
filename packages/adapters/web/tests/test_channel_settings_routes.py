@@ -250,14 +250,16 @@ _PINNING = Settings(
 )
 
 
+@pytest.mark.usefixtures("provider_keys")
 async def test_an_admin_pins_a_channel_to_another_providers_model(
     web_client: WebClientFactory,
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The settings list the pinnable models, a pin is set, and a stale or unallowed one is refused."""
     async with _channels(web_client, db_session_factory, tmp_path, settings=_PINNING) as admin:
-        await provider_choice(db_session_factory, admin.ws.person, ("anthropic", "openai"))
+        provider_choice(monkeypatch, "openai")
         before = (await admin.client.get("/api/channels/c1/settings")).json()
         value = "openai:gpt-6-astra"
         pinned = await admin.client.post(

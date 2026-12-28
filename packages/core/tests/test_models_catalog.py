@@ -104,7 +104,7 @@ def _offer(*enabled: str, models: tuple[str, ...] = ()) -> ModelOffer:
     policy = TenantBackendPolicy(
         tenant_id=tenant_id,
         revision="1",
-        enabled_backends=("anthropic", *enabled, *(("selfhosted",) if models else ())),  # type: ignore[arg-type]
+        providers=("anthropic", *enabled, *(("selfhosted",) if models else ())),  # type: ignore[arg-type]
     )
     return ModelOffer(policy, SelfhostedOffer(setup, offered) if models else None)
 

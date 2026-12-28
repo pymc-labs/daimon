@@ -30,7 +30,7 @@ from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_ownership import record_agent_creator
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.authz import Action, Subject, authorize, build_agent_ref
-from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.channel_backend import backend_refusal_causes, copy_host_rule
 from daimon.core.config import Settings
 from daimon.core.defaults.ma_index import (
     download_skill_version,
@@ -494,7 +494,8 @@ async def _copy_rules(
     copy_id: str,
     new_name: str,
 ) -> None:
-    """Copy rules before ownership. Failure goes through the create's cleanup guard."""
+    """Copy its tool rules and its hosts, in one step, before ownership. Failure goes
+    through the create's cleanup guard."""
     try:
         async with sessionmaker.begin() as session:
             await agent_tool_rules.copy_rules(
@@ -504,6 +505,13 @@ async def _copy_rules(
                 agent_id=copy_id,
                 agent_name=new_name,
                 set_by=f"copy-of:{source_id}",
+            )
+            await copy_host_rule(
+                session,
+                tenant_id=tenant_id,
+                source_id=source_id,
+                copy_id=copy_id,
+                copy_name=new_name,
             )
     except Exception as exc:
         _log.warning(
@@ -727,6 +735,14 @@ async def fork_host_agent(
         extra_metadata=extra_metadata,
         on_provider_create=on_provider_create,
     )
+    async with sessionmaker.begin() as session:
+        await copy_host_rule(
+            session,
+            tenant_id=tenant_id,
+            source_id=source.id,
+            copy_id=made.agent.id,
+            copy_name=new_name,
+        )
     if on_provider_create is None:
         queue_agent_face(
             sessionmaker,

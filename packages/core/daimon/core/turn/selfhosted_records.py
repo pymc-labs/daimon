@@ -10,9 +10,14 @@ from __future__ import annotations
 
 from uuid import UUID
 
+from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
 from daimon.core.agent_record_facts import agent_facts, environment_facts
+from daimon.core.channel_environments import has_unrestricted_network
+from daimon.core.defaults.ma_index import find_environments_by_daimon_tag
+from daimon.core.defaults.owned import reconcile_owned_environment
 from daimon.core.ma_resolver import MAResolverMissError, named_record
+from daimon.core.specs import EnvironmentSpec
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.turn.errors import AdmissionDenied
 from mux.contracts.ids import ResourceRef, Scope
@@ -71,3 +76,30 @@ async def names_a_record(
 ) -> bool:
     """A Daimon record answers to `agent_name`, as one a convert moved off Managed Agents does."""
     return await named_record(sessionmaker, scope, "agent", agent_name) is not None
+
+
+async def add_environment_record(
+    client: AsyncAnthropic,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: UUID,
+    name: str,
+) -> bool:
+    """The record of an environment that so far exists only at Anthropic, for the first of
+    Daimon's own agents to run in it. False when there is none, or it limits the network: a
+    record can't hold that rule."""
+    at_anthropic = await find_environments_by_daimon_tag(client, tenant_id=tenant_id, name=name)
+    if not at_anthropic or not has_unrestricted_network(at_anthropic[0]):
+        return False
+    try:
+        await reconcile_owned_environment(
+            sessionmaker,
+            EnvironmentSpec(name=name),
+            tenant_id=tenant_id,
+            dry_run=False,
+            account_id=None,
+        )
+    except ProviderError as error:
+        if error.category != "conflict":  # another turn just made it
+            raise
+    return True

@@ -247,6 +247,10 @@ _SERVER_SKILL_TOOLS = frozenset({"add_server_skill", "approve_server_skill_updat
 _SKILL_IMPORT_TOOLS = frozenset(
     {"sync_skills", "save_agent_skill_files", "resync_agent_skills", "save_library_skill_files"}
 )
+_SELFHOSTED_MODELS_TOOL = "request_selfhosted_models"
+_RETIRED_ALLOWLIST_TOOL = "request_provider_allowlist"  # its name before this release
+
+
 #: What a bind may predate: the connection tools (hidden or gated), then the server skill
 #: tools too, and, apart from those, the skill import tools. It proves only a call to some
 #: other tool.
@@ -399,7 +403,7 @@ async def _recorded_as_gated_for(
     # that one more gated tool; it still proves every card it gated.
     legacy = confirmed | ({"request_channel_backend_switch"} if selection else set[str]())
     before_config = confirmed - {
-        "request_provider_allowlist",
+        "request_selfhosted_models",
         "request_channel_pin",
         "request_channel_pin_clear",
     }
@@ -415,6 +419,15 @@ async def _recorded_as_gated_for(
         before_config_legacy,
         before_pin_set,
         before_pin_clear,
+    )
+    # A bind from the release that called the self-hosted models tool
+    # `request_provider_allowlist` holds that name gated instead. It still proves every
+    # card it gated, but never this tool's, which it did not offer. Only a hash is tried:
+    # the old name is neither offered nor served.
+    candidates += tuple(
+        (candidate - {_SELFHOSTED_MODELS_TOOL}) | {_RETIRED_ALLOWLIST_TOOL}
+        for candidate in candidates
+        if _SELFHOSTED_MODELS_TOOL in candidate
     )
     # A bind from before the approvable writes asked holds none of them gated; it proves
     # only a call to some other tool.

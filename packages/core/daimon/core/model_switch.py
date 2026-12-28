@@ -26,8 +26,9 @@ from daimon.core.channel_backend import (
     load_backend_agent,
 )
 from daimon.core.constants import DEFAULT_AGENT_MODEL
+from daimon.core.model_hosts import HostOption, host_options, hosts_words, option_rule
 from daimon.core.models_catalog import ModelChoice, catalog_model, list_model_choices
-from daimon.core.selfhosted_models import pickable_efforts
+from daimon.core.selfhosted_models import model_hosts_of, pickable_efforts
 from daimon.core.switch_card import switch_lines
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef, Provider
@@ -62,6 +63,10 @@ class ModelPicker:
     efforts: tuple[Effort, ...] = ()
     #: The effort the agent states now, None for the provider's default.
     effort: Effort | None = None
+    #: Who may run the model, as one select; empty where that can't be chosen.
+    hosts: tuple[HostOption, ...] = ()
+    #: The agent's rule now, in plain words.
+    hosts_now: str = "any host"
 
     def limited(self, limit: int = SELECT_LIMIT, query: str = "") -> tuple[ModelChoice, ...]:
         """At most `limit` choices. A `query` keeps those whose label or id contains it
@@ -159,11 +164,15 @@ async def read_picker(
         revision.model if revision is not None else None,
     )
     offer = await service.model_offer(tenant_id) if service.enabled else None
+    known = model_hosts_of(offer, current.provider, current.id)
+    rule = revision.hosts if revision is not None else None
     return ModelPicker(
         choices=list_model_choices(offer=offer, default=current),
         current=current,
         efforts=(pickable_efforts(offer, current.provider, current.id) if service.enabled else ()),
         effort=revision.effort if revision is not None else None,
+        hosts=host_options(known, rule),
+        hosts_now=hosts_words(rule, known),
     )
 
 
@@ -287,14 +296,51 @@ async def set_effort(
         level = offered.get(effort)
         if level is None:
             raise AgentEditError("That effort isn't available for this model.", kind="invalid")
-        settings = replace(AgentSettings.of(revision), effort=level)
-        preview = await service.preview_settings(agent, settings)
-        if not preview.allowed:
-            raise AgentBackendRefused("backend_not_allowed", provider=provider)
-        await service.set_settings(agent, settings, preview.setting_revision, backend)
+        await _state(service, agent, backend, replace(AgentSettings.of(revision), effort=level))
     except (AgentBackendRefused, BackendUnsupported, AgentEditError) as error:
         return refusal_of(error, admin=admin)
     return level
+
+
+async def set_hosts(
+    service: AgentBackendService,
+    edit: AgentEditDeps,
+    *,
+    actor: AgentActor,
+    agent_name: str,
+    value: str,
+    admin: bool,
+) -> SwitchRefusal | None:
+    """The host select's one write: who may run the agent's model from now on, or why not."""
+    try:
+        agent, backend = await _load(service, edit, actor, agent_name)
+        if not await service.may_edit(agent, backend):
+            raise AgentBackendRefused("owner_or_admin_required")
+        revision = await service.current(agent)
+        known = await service.hosts(
+            agent.tenant_id,
+            (revision.backend if revision else None) or DEFAULT_BACKEND,
+            revision.model if revision else None,
+        )
+        rule = option_rule(value, known)
+        if rule is None:
+            raise AgentEditError("That host isn't available for this model.", kind="invalid")
+        await _state(service, agent, backend, replace(AgentSettings.of(revision), hosts=rule))
+    except (AgentBackendRefused, BackendUnsupported, AgentEditError) as error:
+        return refusal_of(error, admin=admin)
+    return None
+
+
+async def _state(
+    service: AgentBackendService,
+    agent: BackendAgent,
+    backend: BackendActor,
+    settings: AgentSettings,
+) -> None:
+    preview = await service.preview_settings(agent, settings)
+    if not preview.allowed:
+        raise AgentBackendRefused("provider_not_configured", provider=preview.target_backend)
+    await service.set_settings(agent, settings, preview.setting_revision, backend)
 
 
 async def back_to_claude(

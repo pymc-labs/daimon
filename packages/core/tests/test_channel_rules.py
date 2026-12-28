@@ -1186,7 +1186,7 @@ def _on_gpt(monkeypatch: pytest.MonkeyPatch, *ma_agent_ids: str) -> None:
         if any(
             agent_id == derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=i) for i in ma_agent_ids
         ):
-            return SimpleNamespace(backend="openai", model="gpt-6-luna")
+            return SimpleNamespace(backend="openai", model="gpt-6-luna", hosts=None)
         return await real(session, tenant_id, agent_id, **kw)
 
     monkeypatch.setattr(agent_backends, "current", current)
