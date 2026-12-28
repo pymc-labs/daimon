@@ -70,6 +70,10 @@ class _UnknownProviderRead(Exception):
     """The saved run may have completed; a later owner must read it again."""
 
 
+class _Blocked(Exception):
+    """A block arrived before publication could read GitHub again."""
+
+
 class _MovingHead(Exception):
     """The pull request changed on every attempt to collect one commit."""
 
@@ -782,6 +786,11 @@ class ReviewRunner:
                 result_state=delivery.state,
                 findings=delivery.findings,
             )
+        except _Blocked:
+            reason = await self._block_reason(ask, stop)
+            if reason is not None:
+                await settle_block(reason)
+            return
         except _LostLease:
             raise
         except Exception as error:
@@ -878,7 +887,7 @@ class ReviewRunner:
                     if not work.done():
                         log.warning("github_reviews.lease_lost", ask_id=str(ask.id))
                         return
-                elif asked:
+                elif asked or await self._block_reason(ask, stop) is not None:
                     stop.set()
             await work
         finally:
@@ -1247,6 +1256,8 @@ class ReviewRunner:
         if review is None:
             notice = f"No review for `{sha[:8]}`: I could not read the result. Ask again to retry."
             return _Delivery("notice", {"body": notice}, "failed")
+        if await self._block_reason(ask, stop) is not None:
+            raise _Blocked
         try:
             moved = (await client.pull_request(ask.pr_number)).head_sha != sha
         except httpx.HTTPError:

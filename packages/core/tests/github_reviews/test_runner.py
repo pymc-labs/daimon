@@ -3788,3 +3788,74 @@ async def test_stop_waits_for_an_unknown_provider_read_before_settlement(world: 
     settled = await world.row(ask_id)
     assert settled.state == "stopped" and settled.reserved_usd == 0
     assert "Stopped" in world.github.comments[100]
+
+
+async def test_switching_reviews_off_during_a_run_stops_it_without_another_github_read(
+    world: World,
+) -> None:
+    ask_id = await world.ask()
+    model = Model([], wait_for_stop=True)
+    runner = world.runner(model)
+    with stopped_clock() as clock:
+        try:
+            await clock.finish(runner.sweep())
+            await clock.finish(model.held.wait())
+            reads_before = len(world.github.token_bodies)
+            async with world.sm.begin() as db:
+                await feature_values.set_feature_value(
+                    db,
+                    tenant_id=world.tenant_id,
+                    target=FeatureTarget("workspace"),
+                    key="github_reviews",
+                    value="off",
+                    set_by=None,
+                    surface="system",
+                )
+            await clock.advance(0.1)
+            await clock.finish(model.orders[0].stop.wait())
+            await clock.finish(runner.wait())
+        finally:
+            await clock.finish(runner.close())
+    row = await world.row(ask_id)
+    assert row.state == "stopped" and row.reserved_usd == 0
+    assert len(world.github.token_bodies) == reads_before
+    assert not world.github.reviews
+
+
+async def test_switch_off_after_provider_result_prevents_the_next_github_read(
+    world: World,
+) -> None:
+    ask_id = await world.ask()
+    blocked = False
+    late_reads = 0
+
+    class Switching(Model):
+        async def run(self, order: Order) -> Answer:
+            nonlocal blocked
+            answer = await super().run(order)
+            async with world.sm.begin() as db:
+                await feature_values.set_feature_value(
+                    db,
+                    tenant_id=world.tenant_id,
+                    target=FeatureTarget("workspace"),
+                    key="github_reviews",
+                    value="off",
+                    set_by=None,
+                    surface="system",
+                )
+            blocked = True
+            return answer
+
+    def observe(request: httpx.Request) -> httpx.Response:
+        nonlocal late_reads
+        if blocked and request.method == "GET" and request.url.path.endswith("/pulls/12"):
+            late_reads += 1
+        return world.github(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(observe)) as http:
+        runner = world.runner(Switching([review_text()]))
+        runner.http = http
+        await world.drain(runner)
+    row = await world.row(ask_id)
+    assert row.state == "stopped" and row.cost_usd == Decimal("1.20")
+    assert late_reads == 0 and not world.github.reviews
