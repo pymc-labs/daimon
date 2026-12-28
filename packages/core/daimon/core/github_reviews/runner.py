@@ -646,7 +646,7 @@ class ReviewRunner:
                         drop_delivery=True,
                     )
                 return None
-            if reason == "stopped":
+            if reason == "stopped" and saved_delivery.delivery_result_state != "stopped":
                 async with self.sm.begin() as db:
                     saved_delivery = await store.stop_delivery(db, ask.id, owner=self.owner)
                 if saved_delivery is None:

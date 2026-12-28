@@ -3620,3 +3620,12 @@ async def test_saved_result_recovers_when_new_run_slots_are_full(world: World) -
     await world.drain(runner)
     assert (await world.row(ask_id)).state == "done"
     assert len(world.github.reviews) == 1
+
+
+async def test_stop_before_start_keeps_its_specific_notice(world: World) -> None:
+    ask_id = await world.ask()
+    async with world.sm.begin() as db:
+        assert await store.request_stop(db, repo_id=3, pr_number=12) == 1
+    await world.drain(world.runner(Model([])))
+    assert (await world.row(ask_id)).state == "stopped"
+    assert "Stopped before it started." in world.github.comments[100]
