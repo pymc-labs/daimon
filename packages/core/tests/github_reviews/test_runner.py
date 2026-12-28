@@ -3509,3 +3509,47 @@ async def test_one_leased_resolution_rule_for_recovery(world: World, case: Resol
             await set_provision_status(world.sm, tenant_id=world.tenant_id, archive=False)
         await world.drain(runner)
         assert not world.github.reviews and not world.github.comments
+
+
+async def test_shutdown_at_plain_result_commit_keeps_the_paid_answer(world: World) -> None:
+    ask_id = await world.ask()
+    runner = world.runner(Model([]))
+    async with world.sm.begin() as db:
+        claimed = await store.claim(
+            db,
+            ask_id,
+            owner=runner.owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        assert isinstance(claimed, GithubAskRow)
+        assert await store.record_run(
+            db,
+            ask_id,
+            tenant_id=world.tenant_id,
+            owner=runner.owner,
+            run=RunCost(
+                step="review",
+                provider="p",
+                model="m",
+                native_id="plain:commit",
+                outcome="done",
+                cost_usd=Decimal("0.30"),
+            ),
+            plain_result={"outcome": "done", "text": review_text()},
+        )
+    # The committed row is visible while the old in-memory create flag has not cleared.
+    runner._spending.add(ask_id)  # pyright: ignore[reportPrivateUsage]
+    await runner._resolve(  # pyright: ignore[reportPrivateUsage]
+        claimed,
+        runner._client(claimed),
+        asyncio.Event(),
+        resume=False,
+        shutdown=True,  # pyright: ignore[reportPrivateUsage]
+    )
+    row = await world.row(ask_id)
+    assert row.state == "queued" and row.plain_result is not None
+    assert row.cost_usd == Decimal("0.30") and row.reserved_usd == 0
+    assert row.delivery_payload is None and not world.github.reviews

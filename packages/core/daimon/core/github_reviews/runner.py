@@ -610,7 +610,12 @@ class ReviewRunner:
                 current = await store.get(db, ask.id)
                 if current is None or current.state != "running":
                     return None
-                if current.run_id is None and ask.id in self._spending:
+                if (
+                    current.run_id is None
+                    and current.plain_result is None
+                    and current.run_context is not None
+                    and current.run_context.get("create_sent") is True
+                ):
                     await store.charge_reserve(
                         db, ask.id, owner=self.owner, markup=self.settings.billing.markup
                     )
