@@ -8,6 +8,7 @@ from typing import Literal
 
 import httpx
 from daimon.core.github_app_auth import build_app_jwt, mint_installation_token
+from daimon.core.stores.github_access import Asker
 from pydantic import BaseModel, ConfigDict, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,6 +44,7 @@ async def mint_granted_skill_token(
     *,
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID | None,
+    asker: Asker,
     repo_url: str,
     app_id: str | None,
     app_private_key: SecretStr | None,
@@ -51,13 +53,20 @@ async def mint_granted_skill_token(
     """Mint a read token only for this agent's active App grant."""
     if agent_id is None or app_id is None or app_private_key is None:
         return None
-    from daimon.core.stores.github_access import active_grant_for_repo
+    from daimon.core.stores.github_access import request_repositories
 
-    grant = await active_grant_for_repo(
-        session,
-        tenant_id=tenant_id,
-        agent_id=agent_id,
-        repo_name=normalize_owner_repo(repo_url),
+    grant = next(
+        (
+            repo
+            for _, repo in await request_repositories(
+                session,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                asker=asker,
+            )
+            if repo.repo_full_name.casefold() == normalize_owner_repo(repo_url).casefold()
+        ),
+        None,
     )
     if grant is None:
         return None

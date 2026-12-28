@@ -68,6 +68,7 @@ from daimon.core.github_turn_router import close_turn_router, open_turn_router
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url
 from daimon.core.session_snapshot import session_mcp_servers
 from daimon.core.stores import github_app_installations, github_router_sessions
+from daimon.core.stores.github_access import AskerNotKnown
 from daimon.core.stores.mcp_tokens import create_mcp_token_row
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, OPEN_TOOL_SAFETY
 from daimon.core.turn.runtime_manifest import relayed_connectors
@@ -485,7 +486,12 @@ async def _router_token(
     owner, name = repo.split("/", 1)
     async with factory() as session:
         rows = await load_usable_rows(session, router_session_id, fernet=fernet)
-        grants = await load_grant_view(session, tenant_id=tenant_id, agent_id=agent_id)
+        grants = await load_grant_view(
+            session,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            asker=AskerNotKnown.ROUTER_SESSION,
+        )
     decision = choose_token(
         resolve_call("get_file_contents", {"owner": owner, "repo": name, "path": "README.md"}),
         rows,

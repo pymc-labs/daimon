@@ -10,21 +10,30 @@ import discord
 import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.discord.agent_setup import github_repos as repos_module
+from daimon.adapters.discord.agent_setup.github_home import load_home
 from daimon.adapters.discord.agent_setup.github_repos import (
     GitHubReposView,
     mint_agent_connect_url,
 )
 from daimon.adapters.discord.agent_setup.state import PanelState
+from daimon.core.discord_card import component_text
 from daimon.core.github_panel import GrantsPanel
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.native_admins import AdminCaller
 from daimon.core.roster import RosterAgent
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import agent_owners
+from daimon.core.stores import agent_owners, github_access
 from daimon.core.stores.domain import Role
-from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.factories import (
+    make_account,
+    make_github_app_installation,
+    make_platform_principal,
+    make_tenant,
+    make_tenant_github_repo,
+)
 from daimon.testing.shared_helpers import role_and_invitations as _role_and_invitations
 from pydantic import SecretStr
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _GUILD = 9100
@@ -112,6 +121,54 @@ def _state(account_id: uuid.UUID) -> PanelState:
         channel_id=456,
         selected_agent=_AGENT,
     )
+
+
+@pytest.mark.asyncio
+async def test_home_keeps_suspended_repo_count_for_managers_only(
+    world, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant_id, accounts, runtime = world
+    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=_AGENT.ma_agent_id)
+    async with db_session_factory.begin() as session:
+        await make_github_app_installation(
+            session,
+            installation_id=901,
+            account_login="owner",
+            repo_full_names=["owner/work"],
+            github_repo_full_names=None,
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant_id,
+            repo_id=17,
+            full_name="owner/work",
+            installation_id=901,
+            scope_agent_id=agent_id,
+        )
+        await github_access.stage_grant(
+            session,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            repo_id=17,
+            baseline_access="read",
+            ceiling_access="read",
+            granted_by_account_id=accounts[1],
+        )
+        await session.execute(
+            text(
+                "UPDATE github_app_installations SET suspended_at = now() WHERE installation_id = 901"
+            )
+        )
+    for user, admin, owned in ((1, False, True), (2, True, False), (3, False, False)):
+        state = _state(accounts[user])
+        state.roster_agents = (_AGENT,)
+        state.is_admin = admin
+        state.owned_agent_ids = {_AGENT.ma_agent_id} if owned else set()
+        home = await load_home(state, runtime=runtime, user_id=user)
+        rendered = "\n".join(component_text(home.to_components()))
+        manages = admin or owned
+        assert ("helper: 1 repo" in rendered) == manages
+        assert ("helper: no repos yet" in rendered) != manages
 
 
 @pytest.mark.asyncio

@@ -100,8 +100,11 @@ async def test_import_replay_conflict_and_erasure(db_session: AsyncSession) -> N
 
 async def test_turn_query_is_single_bounded_read(db_session: AsyncSession) -> None:
     from daimon.core._models import AgentGitHubGrant, GitHubAppInstallation, TenantGitHubRepo
+    from daimon.core.repo_memory import turn_memory_state
+    from daimon.core.stores.github_access import request_repositories
     from daimon.core.stores.repo_memory import turn_entries
     from sqlalchemy import event, update
+    from sqlalchemy.ext.asyncio import async_sessionmaker
 
     tenant = await make_tenant(db_session)
     alice = await make_account(db_session, tenant=tenant)
@@ -171,6 +174,35 @@ async def test_turn_query_is_single_bounded_read(db_session: AsyncSession) -> No
             }
         ),
     )
+    installation = await db_session.get(GitHubAppInstallation, 901)
+    assert installation is not None
+    installation.repo_full_names = ["owner/repo", *(f"owner/extra-{n}" for n in range(24))]
+    for n in range(24):
+        repo_id = 18 + n
+        db_session.add(
+            TenantGitHubRepo(
+                tenant_id=tenant.id,
+                repo_id=repo_id,
+                owner_id=9,
+                installation_id=901,
+                repo_full_name=f"owner/extra-{n}",
+                max_access="read",
+                authorized_by_github_user_id=9,
+                authorized_by_account_id=alice.id,
+                status="active",
+            )
+        )
+        db_session.add(
+            AgentGitHubGrant(
+                tenant_id=tenant.id,
+                agent_id=agent,
+                repo_id=repo_id,
+                baseline_access="read",
+                ceiling_access="read",
+            )
+        )
+    await db_session.flush()
+    working_repo = (17, "owner/repo")
     connection = await db_session.connection()
     queries: list[str] = []
 
@@ -180,24 +212,45 @@ async def test_turn_query_is_single_bounded_read(db_session: AsyncSession) -> No
     event.listen(connection.sync_connection, "before_cursor_execute", capture)
     try:
         repo, rows, previous = await turn_entries(
-            db_session, tenant_id=tenant.id, agent_id=agent, account_id=alice.id
+            db_session, tenant_id=tenant.id, working_repo=working_repo, account_id=alice.id
         )
     finally:
         event.remove(connection.sync_connection, "before_cursor_execute", capture)
-    assert len(queries) == 1, "grant resolution and catalog injection share one SQL round trip"
+    assert len(queries) == 1, "catalog injection remains one bounded SQL round trip"
     assert previous is None
     assert repo == "owner/repo"
     assert {row[0] for row in rows} == {"alice", "fact"}
     assert next(row for row in rows if row[0] == "fact")[-1] == ""
     assert "Bob only" not in str(rows)
+    sessions = async_sessionmaker(bind=connection, expire_on_commit=False)
+    queries.clear()
+    event.listen(connection.sync_connection, "before_cursor_execute", capture)
+    try:
+        state = await turn_memory_state(
+            sessions, tenant_id=tenant.id, agent_id=agent, account_id=alice.id, allowed=True
+        )
+    finally:
+        event.remove(connection.sync_connection, "before_cursor_execute", capture)
+    assert len(queries) == 2, "the whole memory read is bounded across 25 grants"
+    assert 'repo="owner/repo"' in state.rendered
+    assert "Alice only" in state.rendered
     _, routine, _ = await turn_entries(
-        db_session, tenant_id=tenant.id, agent_id=agent, account_id=None
+        db_session, tenant_id=tenant.id, working_repo=working_repo, account_id=None
     )
     assert [row[0] for row in routine] == ["fact"]
     await db_session.execute(update(GitHubAppInstallation).values(suspended_at=now))
+    assert (
+        await request_repositories(db_session, tenant_id=tenant.id, agent_id=agent, asker=alice.id)
+        == []
+    )
     assert await turn_entries(
-        db_session, tenant_id=tenant.id, agent_id=agent, account_id=alice.id
+        db_session, tenant_id=tenant.id, working_repo=None, account_id=alice.id
     ) == ("", [], None)
+    cleared = await turn_memory_state(
+        sessions, tenant_id=tenant.id, agent_id=agent, account_id=alice.id, allowed=True
+    )
+    assert "No authorized working repo" in cleared.rendered
+    assert "Alice only" not in cleared.rendered
 
 
 async def test_verified_origin_keeps_memory_restriction(db_session: AsyncSession) -> None:
@@ -313,12 +366,11 @@ async def test_render_hash_is_scoped_to_tenant_provider_and_session(
 
     tenant = await make_tenant(db_session)
     other_tenant = await make_tenant(db_session)
-    agent_id = uuid.uuid4()
     # Native sessions have no ThreadSession mapping; they still retain state.
     key = dict(tenant_id=tenant.id, session_id="native-session", session_provider="openai")
     await record_turn_state(db_session, **key, sha256="delivered-state")
     # Even an absent working repo carries the previous hash in the same state query.
-    assert await turn_entries(db_session, **key, agent_id=agent_id, account_id=None) == (
+    assert await turn_entries(db_session, **key, working_repo=None, account_id=None) == (
         "",
         [],
         "delivered-state",
@@ -332,15 +384,15 @@ async def test_render_hash_is_scoped_to_tenant_provider_and_session(
             await turn_entries(
                 db_session,
                 **{**key, **different},
-                agent_id=agent_id,
+                working_repo=None,
                 account_id=None,
             )
         )[-1] is None
         await record_turn_state(db_session, **{**key, **different}, sha256="other-session")
-    assert (await turn_entries(db_session, **key, agent_id=agent_id, account_id=None))[
+    assert (await turn_entries(db_session, **key, working_repo=None, account_id=None))[
         -1
     ] == "delivered-state"
     await record_turn_state(db_session, **key, sha256="updated-state")
-    assert (await turn_entries(db_session, **key, agent_id=agent_id, account_id=None))[
+    assert (await turn_entries(db_session, **key, working_repo=None, account_id=None))[
         -1
     ] == "updated-state"

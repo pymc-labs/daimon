@@ -43,7 +43,8 @@ from daimon.core.stores import github_person_identity
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import Role
 from daimon.core.stores.github_access import (
-    list_agent_grants,
+    agent_repository_inventory,
+    list_staged_grant_ids,
     remove_grant,
     stage_grant,
 )
@@ -109,14 +110,7 @@ async def preview_legacy_retirement(session: AsyncSession, console: Console) -> 
         for agent in sorted(unresolved):
             console.print(f"STOP: retired GitHub credential tenant unresolved for agent {agent}")
         raise RuntimeError("GitHub retirement has unresolved credential owners")
-    staged = (
-        await session.execute(
-            text("""
-            SELECT tenant_id, agent_id, repo_id FROM agent_github_grants
-            WHERE staged ORDER BY tenant_id, agent_id, repo_id
-        """)
-        )
-    ).all()
+    staged = await list_staged_grant_ids(session)
     counts: dict[tuple[uuid.UUID, uuid.UUID], int] = {}
     for tenant_id, agent_id, repo_id in staged:
         key = (tenant_id, agent_id)
@@ -422,7 +416,9 @@ def _run_grant_command(
                     )
                     console.print("removed" if removed else "no grant found")
                 else:
-                    rows = await list_agent_grants(session, tenant_id=tenant, agent_id=agent)
+                    rows = await agent_repository_inventory(
+                        session, tenant_id=tenant, agent_id=agent, raw_grants=True
+                    )
                     for row in rows:
                         console.print(f"{row.repo_id} live")
             if action in ("add", "remove"):

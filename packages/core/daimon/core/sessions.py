@@ -136,7 +136,11 @@ from daimon.core.stores import agent_mcp_credentials as credential_store
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.channel_skills import list_skill_channel_rules
 from daimon.core.stores.domain import BackendAgent
-from daimon.core.stores.github_access import MAX_SESSION_VAULT_CREDENTIALS
+from daimon.core.stores.github_access import (
+    MAX_SESSION_VAULT_CREDENTIALS,
+    AskerNotKnown,
+    asker_or_unknown,
+)
 from daimon.core.stores.github_issued_tokens import register_app_session_vault
 from daimon.core.thread_models import sent_effort
 from daimon.core.tool_safety import ToolSafetyPolicy
@@ -543,7 +547,10 @@ async def project_session_resources(
         # Capture its locally declared intent; remote effective access remains unproven.
         repos.extend(
             await declared_app_repositories(
-                session_factory, tenant_id=tenant_id, agent_id=agent_uuid
+                session_factory,
+                tenant_id=tenant_id,
+                agent_id=agent_uuid,
+                asker=asker_or_unknown(account_id, AskerNotKnown.DECLARED_REPOSITORIES),
             )
         )
     if app_mode and repos:
@@ -937,6 +944,7 @@ async def create_session(
             tenant_id=tenant_id,
             agent_id=agent_uuid,
             fernet=fernet,
+            asker=asker_or_unknown(account_id, AskerNotKnown.HEADLESS_SESSION),
         )
     caller_vault = _caller_mcp_vault_required(
         app_mode=app_mode,
