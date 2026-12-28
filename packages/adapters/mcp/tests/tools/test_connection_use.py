@@ -1652,6 +1652,7 @@ async def test_a_room_tells_only_the_asker_of_what_only_they_have(scene: Scene) 
         assert waits in shown and "issue" not in shown.lower(), (
             f"{name} names it, no tools: {shown}"
         )
+        assert rule.BY_NAME not in shown, "it does not say it lists only what everyone has"
     for connection in ("Tracker", "nothing"):
         assert await _refusal(scene, "use_tool", READ | {"connection": connection}) == ROOM_MISSING
         change = CHANGE | {"connection": connection}

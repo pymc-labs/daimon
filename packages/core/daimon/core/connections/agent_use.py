@@ -605,7 +605,7 @@ class AgentUse:
             kept = KEPT_TO_OTHERS.format(names=_names(self.kept)) if _names(self.kept) else None
             held = _names(self.theirs_waiting)
             theirs = WAITING_THEIRS.format(names=held) if held else None
-            some = SOME_HAVE if self.theirs else BY_NAME
+            some = SOME_HAVE if self.theirs or held else BY_NAME
             return _said(self.waits, theirs, kept, self.closed or some)
         some = self.usable or self.waiting or self.elsewhere or self.spaces_unread
         return _said(self.waits, self.away) or (
