@@ -86,12 +86,12 @@ from daimon.core.slack_mrkdwn import notification_text, prose_mentions, seal_mar
 from daimon.core.stores.agent_posts import PostRole
 from daimon.core.stores.reach_tallies import approved_people
 from daimon.core.tenant_balance import debit_amount
+from daimon.core.thread_models import model_label
 from daimon.core.turn.card_state import CardState as State
 from daimon.core.turn.lifecycle import Acknowledgment, InterruptSource, ReconnectReason
 from daimon.core.turn.notices import RefusalNouns, fit_notice, render_termination_notice
 from daimon.core.turn.output import OutputGate
 from daimon.core.turn.provider_events import ProviderDraft
-from daimon.core.turn.shown_model import card_label
 from daimon.core.turn.slots import QUEUE_TIMED_OUT_TEXT
 from daimon.core.turn.state import (
     ToolUseBlock,
@@ -241,7 +241,7 @@ class SlackTurnLifecycle(OutputGate):
             agent_name=agent_name,
             header_customized=header_customized,
             started_at=self._clock(),
-            model_label=card_label(model_id) if model_id else "",
+            model_label=model_label(model_id) if model_id else "",
             timed=card_timer,
         )
         # Seeded only by dead-session recovery, which hands over the card the

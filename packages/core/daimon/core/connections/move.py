@@ -97,6 +97,7 @@ log = structlog.get_logger(__name__)
 #: How long a server that does not answer has until its tools take the defaults.
 APPROVE_FOR: Final = timedelta(days=7)
 _ASK: Final = ResolvedAgentToolRule(rule="ask")
+_OWN: Final = " (own sign-in)"
 
 
 class NotYet(Exception):
@@ -263,6 +264,8 @@ class Askers:
     channels: Mapping[str, frozenset[uuid.UUID] | None]
     guest_channels: frozenset[str]
     outside: bool
+    only_in: frozenset[str] | None
+    """The channels it is kept to where people from outside read; None is anywhere."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,7 +286,7 @@ class Place:
     rules: Sequence[agent_tool_rules.AgentToolRule]
     fernet: MultiFernet | None
     now: datetime
-    askers: Askers = Askers(frozenset(), {}, frozenset(), False)
+    askers: Askers = Askers(frozenset(), {}, frozenset(), False, None)
 
     @property
     def tenant_id(self) -> uuid.UUID:
@@ -362,6 +365,7 @@ class Place:
                 {channel: accounts(readers) for channel, readers in asked.channels.items()},
                 asked.guest_channels if self.on_claude else frozenset(),
                 asked.outside and self.on_claude,
+                asked.only_in if self.on_claude else None,
             ),
         )
 
@@ -410,7 +414,7 @@ class Place:
         if mine is None and saved.holders and conn.sign_in not in ("person", "signed"):
             url = over_https(server.url)
             mine = await self._twin(url, "person", None, says, frozenset()) or await self._add(
-                f"{server.name} (own sign-in)", url, "person", None
+                f"{server.name}{_OWN}", url, "person", None
             )
         now = says.model_copy(
             update={"connection_id": conn.id, "own_connection_id": mine and mine.id}
@@ -501,10 +505,13 @@ class Place:
         self, name: str, url: str, sign_in: SignIn, key: AgentMcpCredentialRow | None
     ) -> ConnectionRow:
         """A new connection, called as the server was; with the agent's name where agents had
-        several servers of that name."""
+        several servers of that name, and then the one before it gets its agent's too."""
         taken = await moved.taken_keys(self.session, self.tenant_id)
         rows = await store.list_connections(self.session, tenant_id=self.tenant_id)
         if free_key(name, ()) in {row.key for row in rows}:
+            for row in rows:
+                if free_key(row.name, ()) == free_key(name, ()):
+                    await self._tell_apart(row)
             name = f"{name} ({self.agent_name})"
         else:
             taken.discard(free_key(name, ()))
@@ -530,6 +537,18 @@ class Place:
                 await self._copy_key(conn, key)
             return conn
 
+    async def _tell_apart(self, conn: ConnectionRow) -> None:
+        """Add the name of another agent that had it, while it is called as the move called it."""
+        rows = await moves.list_moves(self.session, tenant_id=self.tenant_id, connection_id=conn.id)
+        first = next((row for row in rows if row.agent_id != self.agent_id), None)
+        if first is not None and conn.name in (first.name, f"{first.name}{_OWN}"):
+            await store.rename(
+                self.session,
+                tenant_id=self.tenant_id,
+                connection_id=conn.id,
+                name=f"{conn.name} ({first.agent_name})",
+            )
+
     async def _copy_key(self, conn: ConnectionRow, key: AgentMcpCredentialRow) -> None:
         await store.set_key(
             self.session,
@@ -547,8 +566,9 @@ class Place:
         held: Collection[uuid.UUID | None],
     ) -> ConnectionRow | None:
         """A connection an earlier move made that is this one too: the same server and key, for
-        the same people, with every tool the same, and as the move left it. Where people sign in
-        themselves only the server has to be the same. Two managers leave it to the admins."""
+        the same people, with every tool the same, used where people from outside read and kept to
+        the channels the same, and as the move left it. Where people sign in themselves only the
+        server has to be the same, as it is open nowhere. Two managers leave it to the admins."""
         session, tenant_id = self.session, self.tenant_id
         if self.late:
             return None
@@ -558,6 +578,13 @@ class Place:
             if conn.id in held or conn.paused or not conn.preapproved:
                 continue
             if (conn.url, conn.sign_in) != (url, sign_in):
+                continue
+            # One key may be each client's: what works in one client's channel stays out of the
+            # next one's.
+            if not own_account(conn) and (conn.outside, _channels(conn.only_in)) != (
+                self.askers.outside,
+                self.askers.only_in,
+            ):
                 continue
             rows = await moves.list_moves(session, tenant_id=tenant_id, connection_id=conn.id)
             tools = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
@@ -675,6 +702,12 @@ class Place:
             await store.set_outside(
                 self.session, tenant_id=self.tenant_id, connection_id=conn.id, outside=True
             )
+            await store.set_only_in(
+                self.session,
+                tenant_id=self.tenant_id,
+                connection_id=conn.id,
+                channels=self.askers.only_in,
+            )
 
     async def _keep_open(self, conn: ConnectionRow, signed_in: Collection[uuid.UUID]) -> None:
         """The connection stays open in the channels an agent was kept to: for its people, and
@@ -697,6 +730,10 @@ class Place:
         if not own_account(conn):
             for channel in sorted(askers.guest_channels):
                 await allow(channel, None)
+
+
+def _channels(only_in: Collection[str] | None) -> frozenset[str] | None:
+    return None if only_in is None else frozenset(only_in)
 
 
 def _set_since(rows: Sequence[MoveRow], tool: ConnectionToolRow) -> bool:
@@ -805,7 +842,7 @@ async def _mark_undone(
 
 
 async def _take_back(session: AsyncSession, tenant_id: uuid.UUID, connection_id: uuid.UUID) -> None:
-    """End what the move shared, once every agent has the server back. What a person
+    """End what the move shared and opened, once every agent has the server back. What a person
     shared stays."""
     rows = await moves.list_moves(session, tenant_id=tenant_id, connection_id=connection_id)
     if any(row.undone_at is None for row in rows):
@@ -816,6 +853,9 @@ async def _take_back(session: AsyncSession, tenant_id: uuid.UUID, connection_id:
     await connection_consents.end_for_connection(session, connection_id=connection_id)
     await store.set_outside(
         session, tenant_id=tenant_id, connection_id=connection_id, outside=False
+    )
+    await store.set_only_in(
+        session, tenant_id=tenant_id, connection_id=connection_id, channels=None
     )
 
 

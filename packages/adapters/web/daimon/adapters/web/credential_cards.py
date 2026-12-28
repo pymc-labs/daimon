@@ -187,7 +187,10 @@ class WebCredentialCards:
             if not agent_env_writes_allowed(session):
                 raise CredentialRefused(str(AgentEnvEncryptionRequiredError()))
         agent = await find_agent_by_derived_uuid(
-            self._anthropic, tenant_id=row.tenant_id, agent_id=row.agent_id
+            self._anthropic,
+            tenant_id=row.tenant_id,
+            agent_id=row.agent_id,
+            records=self._sessionmaker,
         )
         if agent is None:
             raise CredentialRefused(_AGENT_GONE)

@@ -275,8 +275,7 @@ export function validate(spec: Spec): Validation {
   }
   const { classes, grants } = safety(spec)
   for (const [id, c] of Object.entries(classes)) {
-    // Scoped writes pin their destination, so only unscoped ones break the Rule of Two.
-    if (c.includes("U") && writes(nodes[id]!) && !boundBy(spec, id) && !nodes[id]!.untrusted_waiver && !spec.untrusted_waiver) err("rule_of_two", "Untrusted input reaches a write", id)
+    if (steered(spec, id, c)) warn("rule_of_two", "Untrusted input reaches a write", id)
   }
   return { errors, warnings, grants, classes }
 }
@@ -351,6 +350,9 @@ export const scopeText = (s: WriteScope) =>
 
 const scopesOf = (n: Node) => (n.kind === "for_each" && n.do ? n.do : n).writes_to ?? []
 
+/** Untrusted input can steer a write with no waiver. Scoped writes pin their destination, so only unscoped ones count. */
+const steered = (spec: Spec, id: string, c: RuleClass[]) => c.includes("U") && writes(spec.nodes[id]!) && !boundBy(spec, id) && !spec.nodes[id]!.untrusted_waiver && !spec.untrusted_waiver
+
 /** Rule of Two classes per step and the grants the spec needs. */
 export function safety(spec: Spec) {
   const classes: Record<string, RuleClass[]> = {}
@@ -386,6 +388,7 @@ export function safety(spec: Spec) {
     if (b && b !== "none") grants.push({ kind: "builtins", node: id, detail: b === "all" ? "All built-ins" : "Read built-ins" })
     if (n.kind === "code" && n.network === "on") grants.push({ kind: "code_network", node: id, detail: "Network on" })
     if (n.untrusted_waiver) grants.push({ kind: "untrusted_waiver", node: id, detail: n.untrusted_waiver })
+    if (steered(spec, id, c)) grants.push({ kind: "untrusted_waiver", node: id, detail: "Outside input can steer what it writes" })
   }
   if (spec.untrusted_waiver) grants.push({ kind: "untrusted_waiver", detail: spec.untrusted_waiver })
   for (const t of spec.triggers ?? []) if (t.kind === "webhook" && !t.verify) grants.push({ kind: "unverified_webhook", detail: t.id })

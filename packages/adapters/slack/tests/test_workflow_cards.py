@@ -104,7 +104,7 @@ class _Dms(OfflineSlackClient):
         self.opened.append(view)
 
     def shown(self, user: str) -> PlatformMessageCapture:
-        [message] = self.dms[user].recorder.surviving_messages()
+        *_, message = self.dms[user].recorder.surviving_messages()  # the latest
         return message
 
 
@@ -161,7 +161,7 @@ async def _asked(
         ),
     )
     asked = _Asked(world, client, runtime, request)
-    assert await asked.follow() == 1, "the admin's card is sent"
+    assert await asked.follow() == 2, "the admin and whose agent asked get a card"
     asked.card = client.shown("UA")
     return asked
 
@@ -171,7 +171,7 @@ async def test_a_request_card_is_sent_declined_with_a_comment_and_shows_the_outc
 ) -> None:
     """An admin's DM gets the request card; Decline opens its comment box, whose submit
     declines with what was typed, reading admin standing at the submit. The card shows the
-    outcome, and the member who asked outside chat gets it with the comment in their own DM."""
+    outcome, and so does the card of the member whose agent asked, with the comment."""
     standing = AsyncMock(return_value=True)
     asked = await _asked(db_session, monkeypatch, standing)
     assert asked.card.control_labels == ("Decline", "Approve", "Stop these"), asked.card
@@ -182,7 +182,7 @@ async def test_a_request_card_is_sent_declined_with_a_comment_and_shows_the_outc
     await asked.submit("Sign the webhook first.")
     assert standing.await_count == 1, "the submit reads admin standing now"
     assert "not published" in asked.client.shown("UA").payload_json, "the submit edits the card"
-    assert await asked.follow() == 2, "the admin's card shows the outcome, the member gets a DM"
+    assert await asked.follow() == 3, "both cards show the outcome, and the member gets a DM"
     assert await asked.follow() == 0, "each hears once"
     for user in ("UA", "UM"):
         shown = asked.client.shown(user).payload_json
@@ -200,7 +200,7 @@ async def test_a_decline_submitted_by_someone_who_is_not_an_admin_now_is_refused
     await asked.click_decline()
     await asked.submit("No")
     [said] = asked.client.said
-    assert "Only an admin can approve this. Ask an admin." in said, said
+    assert "This workflow is gone, or it is not shared with you." in said, said
     assert "asks to publish" in asked.client.shown("UA").payload_json, "the request stays open"
 
 

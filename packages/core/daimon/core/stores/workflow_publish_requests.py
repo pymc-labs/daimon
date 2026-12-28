@@ -1,4 +1,4 @@
-"""Store for publish requests: a publish that waits for an admin to approve its grants.
+"""Store for publish requests: a publish an agent asked for, that waits for a person.
 
 One request is pending per workflow; a new one marks it `replaced`.
 """
@@ -13,6 +13,7 @@ from typing import Any, Literal
 from daimon.core._models import (
     Account,
     PlatformPrincipal,
+    Workflow,
     WorkflowGrant,
     WorkflowPublishRequest,
     WorkspaceAdmin,
@@ -21,11 +22,11 @@ from daimon.core._models import (
 from daimon.core.stores import locked_batch_ids
 from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import ColumnElement, func, literal, or_, select, update
+from sqlalchemy import ColumnElement, func, literal, or_, select, true, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
-#: How long after its decision a requester who asked outside chat is still told it.
+#: How long after its decision a requester is still told it.
 TELL_FOR = timedelta(days=1)
 
 
@@ -46,7 +47,6 @@ class PublishRequestRow(BaseModel):
     decided_by_account_id: uuid.UUID | None
     decided_at: datetime | None
     comment: str | None
-    origin: dict[str, Any] | None = None
     cards: list[Any] | None = None
     told_at: datetime | None = None
 
@@ -120,10 +120,18 @@ async def latest_request(
 
 
 async def get_request(
-    session: AsyncSession, *, tenant_id: uuid.UUID, request_id: uuid.UUID, lock: bool = False
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    request_id: uuid.UUID,
+    decider: uuid.UUID | None = None,
+    lock: bool = False,
 ) -> PublishRequestRow | None:
+    """One request; with `decider`, only one they decide (`_decided_by`)."""
     stmt = select(WorkflowPublishRequest).where(
-        WorkflowPublishRequest.tenant_id == tenant_id, WorkflowPublishRequest.id == request_id
+        WorkflowPublishRequest.tenant_id == tenant_id,
+        WorkflowPublishRequest.id == request_id,
+        _decided_by(decider),
     )
     if lock:
         stmt = stmt.with_for_update().execution_options(populate_existing=True)
@@ -138,14 +146,32 @@ async def tenant_of(session: AsyncSession, request_id: uuid.UUID) -> uuid.UUID |
     )
 
 
+def _decided_by(account_id: uuid.UUID | None) -> ColumnElement[bool]:
+    """The requests a person decides: all for an admin (None), else those their agent asked
+    for and those on workflows they own (`service.request_of`)."""
+    if account_id is None:
+        return true()
+    owned = select(Workflow.id).where(Workflow.owner_account_id == account_id)
+    return or_(
+        WorkflowPublishRequest.requested_by_account_id == account_id,
+        WorkflowPublishRequest.workflow_id.in_(owned),
+    )
+
+
 async def inbox_requests(
-    session: AsyncSession, *, tenant_id: uuid.UUID, decided_since: datetime
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    decider: uuid.UUID | None,
+    decided_since: datetime,
 ) -> list[PublishRequestRow]:
-    """Pending requests, and those decided since `decided_since`, newest first."""
+    """A person's pending requests (`_decided_by`), and those decided since `decided_since`,
+    newest first."""
     rows = await session.scalars(
         select(WorkflowPublishRequest)
         .where(
             WorkflowPublishRequest.tenant_id == tenant_id,
+            _decided_by(decider),
             or_(
                 WorkflowPublishRequest.status == "pending",
                 WorkflowPublishRequest.decided_at >= decided_since,
@@ -157,13 +183,16 @@ async def inbox_requests(
     return [PublishRequestRow.model_validate(r) for r in rows]
 
 
-async def count_pending(session: AsyncSession, *, tenant_id: uuid.UUID) -> int:
+async def count_pending(
+    session: AsyncSession, *, tenant_id: uuid.UUID, decider: uuid.UUID | None
+) -> int:
     return (
         await session.scalar(
             select(func.count())
             .select_from(WorkflowPublishRequest)
             .where(
                 WorkflowPublishRequest.tenant_id == tenant_id,
+                _decided_by(decider),
                 WorkflowPublishRequest.status == "pending",
             )
         )
@@ -194,20 +223,15 @@ async def decide_request(
     )
 
 
-async def set_places(
-    session: AsyncSession,
-    request_id: uuid.UUID,
-    *,
-    origin: dict[str, Any] | None = None,
-    cards: list[dict[str, Any]] | None = None,
+async def add_cards(
+    session: AsyncSession, request_id: uuid.UUID, cards: list[dict[str, Any]]
 ) -> None:
-    """Record the member's card (`origin`), or add admins' request cards to those it has."""
-    values: dict[str, Any] = {"origin": origin} if origin is not None else {}
-    if cards is not None:
-        held = func.coalesce(WorkflowPublishRequest.cards, literal([], JSONB))
-        values["cards"] = held.op("||")(literal(cards, JSONB))
+    """Add the request cards just sent to those it has."""
+    held = func.coalesce(WorkflowPublishRequest.cards, literal([], JSONB))
     await session.execute(
-        update(WorkflowPublishRequest).where(WorkflowPublishRequest.id == request_id).values(values)
+        update(WorkflowPublishRequest)
+        .where(WorkflowPublishRequest.id == request_id)
+        .values(cards=held.op("||")(literal(cards, JSONB)))
     )
 
 
@@ -229,7 +253,7 @@ def _on(platform: str) -> ColumnElement[bool]:
 async def claim_uncarded(
     session: AsyncSession, *, platform: str, limit: int = 20
 ) -> list[PublishRequestRow]:
-    """Pending requests on `platform` whose admins have no card yet, claimed (`cards` = [])."""
+    """Pending requests on `platform` nobody has a card for yet, claimed (`cards` = [])."""
     ids = locked_batch_ids(
         select(WorkflowPublishRequest.id)
         .where(
@@ -253,7 +277,7 @@ async def claim_untold(
     session: AsyncSession, *, platform: str, now: datetime, limit: int = 20
 ) -> list[PublishRequestRow]:
     """Decided requests on `platform` whose chat cards don't show the decision yet, or
-    whose requester asked outside chat and was not told, claimed. Only those decided since
+    whose requester was not told, claimed. Only those decided since
     `TELL_FOR` reach a requester by private message, so older ones never do."""
     ids = locked_batch_ids(
         select(WorkflowPublishRequest.id)
@@ -261,7 +285,6 @@ async def claim_untold(
             WorkflowPublishRequest.status != "pending",
             WorkflowPublishRequest.told_at.is_(None),
             or_(
-                WorkflowPublishRequest.origin.is_not(None),
                 func.jsonb_array_length(WorkflowPublishRequest.cards) > 0,
                 WorkflowPublishRequest.decided_at >= now - TELL_FOR,
             ),
@@ -284,7 +307,7 @@ async def list_admin_candidates(
 ) -> list[tuple[uuid.UUID, str]]:
     """`(account, chat user id)` of each account linked on `platform` that holds some admin
     standing: a stored admin role, a web owner or admin grant, or the member list's admin.
-    The caller keeps those the decide rule admits (`access.may_decide_publish`)."""
+    The caller keeps those who are one now (`access.admin_now`)."""
     granted = select(WorkspaceAdmin.account_id).where(WorkspaceAdmin.tenant_id == tenant_id)
     listed = select(WorkspaceMember.platform_user_id).where(
         WorkspaceMember.tenant_id == tenant_id, WorkspaceMember.is_admin
@@ -318,7 +341,7 @@ async def add_grants(
     approved_by: uuid.UUID,
     now: datetime,
 ) -> None:
-    """The grants an admin approved for one version: kind, node and pins."""
+    """The grants `approved_by` gave one version: kind, node and pins."""
     for g in grants:
         session.add(
             WorkflowGrant(

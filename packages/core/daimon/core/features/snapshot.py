@@ -11,7 +11,7 @@ from __future__ import annotations
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import cache
 from typing import Final, cast
@@ -21,13 +21,11 @@ from daimon.core.access_policy import place_thread_id
 from daimon.core.config import Settings, get_repo_memory_settings
 from daimon.core.features.deployment import deployment_value, in_workspace
 from daimon.core.features.registry import (
-    DYNAMIC,
     FEATURES,
     FeatureSpec,
     Requirement,
     Tier,
     depends_on_at,
-    loads_skills_on,
     resolution_order,
 )
 from daimon.core.features.resolver import (
@@ -323,12 +321,9 @@ def resolve_one(
         reason = "depends_on"
     fixed = spec.backend_fixed.get(place.backend) if reason == "backend" and place.backend else None
     values = tier_values(spec, settings, place, rows, agent_builtins)
-    found = resolve_feature(
+    return resolve_feature(
         spec, values, unavailable=reason, fixed=fixed, default=spec.default_for(place.platform)
     )
-    if found.value == DYNAMIC and not loads_skills_on(place.backend):
-        return replace(found, value="on", fallback="backend")
-    return found
 
 
 def may_turn_on(settings: Settings, key: str, platform: str) -> bool:

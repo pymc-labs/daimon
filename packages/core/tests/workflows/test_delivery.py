@@ -35,7 +35,6 @@ from daimon.core.web_links import WebLinks
 from daimon.core.workflows import delivery, run_views
 from daimon.core.workflows.delivery import (
     DM_OFF,
-    EACH_RUN,
     DestinationProblems,
     WorkflowPost,
     clear_post,
@@ -46,7 +45,7 @@ from daimon.core.workflows.delivery import (
 )
 from daimon.core.workflows.engine import RunFacts
 from daimon.core.workflows.spec import parse_spec
-from daimon.testing.factories import make_platform_principal
+from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.workflows import NOW, World, make_world
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -226,6 +225,31 @@ async def test_the_owner_is_told_once_per_streak_of_failures(db_session: AsyncSe
         assert (last.payload["run_number"], last.target["channel_id"]) == (number, "555"), case
         await case(True)
         await db_session.commit()
+
+
+async def test_a_run_by_hand_sends_its_result_to_who_started_it_unless_it_is_the_publishers_own(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, _digest("run_as"), "t", platform="slack", home="C0HOME")
+    async with world.sm.begin() as s:
+        tenant = await tenants.get_tenant(s, world.tenant_id)
+        starter = (await make_account(s, tenant=tenant)).id
+    by_hand = await world.run_by(starter, inputs={"n": 1})
+    scheduled = await world.run_by(starter, trigger_kind="schedule", inputs={"n": 2})
+    told = [row.target["account_id"] for row in await _rows(world)]
+    assert told == [str(starter), str(world.owner)], "a hand start answers its starter"
+    private = parse_spec(
+        {"schema": "daimon.workflow/v1", "name": "T"}
+        | {
+            "start": "a",
+            "nodes": {
+                "a": {"kind": "agent", "instructions": "x", "memory": "personal", "next": "f"},
+                "f": {"kind": "finish"},
+            },
+        }
+    )
+    assert delivery.recipient(by_hand, private) == world.owner, "their memory reaches them alone"
+    assert scheduled.run_as_account_id == world.owner
 
 
 async def test_post_time_rules_and_dms(db_session: AsyncSession) -> None:
@@ -539,18 +563,6 @@ async def test_threads_and_mention_channels_are_asked_about_as_they_run(
     assert found.warnings == [
         "Mentions in C0LISTEN may not reach Daimon: Daimon isn't in C0LISTEN."
     ]
-
-
-async def test_a_post_speaking_as_whoever_starts_the_run_only_warns_about_the_speaker(
-    db_session: AsyncSession,
-) -> None:
-    """X06: the publisher with no Slack account is an error only when posts speak as them."""
-    world = await make_world(db_session, _digest("home"), "t", platform="slack", home="C0HOME")
-    as_publisher = await _problems(world, db_session)
-    as_starter = await _problems(world, db_session, speaks_as_publisher=False)
-    assert as_publisher.errors and as_publisher.errors[0].startswith("C0HOME:"), as_publisher
-    assert as_starter.errors == [], as_starter
-    assert any(w.endswith(EACH_RUN) for w in as_starter.warnings), as_starter
 
 
 async def test_discord_publisher_membership_is_left_to_the_run(db_session: AsyncSession) -> None:

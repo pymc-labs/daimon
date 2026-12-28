@@ -57,7 +57,7 @@ async def world(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> Wo
         clock=lambda: NOW,
     )
     admin, other_admin, member, other_member = (
-        Actor(person, admin=n < 2) for n, person in enumerate(people)
+        Actor(person, admin=n < 2, team=True) for n, person in enumerate(people)
     )
     return World(deps, state, tenant.id, admin, other_admin, member, other_member)
 

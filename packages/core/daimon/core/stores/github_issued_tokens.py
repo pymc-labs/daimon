@@ -13,7 +13,12 @@ from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.session_snapshot import SessionSnapshot, token_scope_parts
 from daimon.core.stores.domain import SessionPlace, ThreadSessionRow
-from daimon.core.stores.github_access import admissible_grant_rows, list_live_grant_repositories
+from daimon.core.stores.github_access import (
+    AskerNotKnown,
+    admissible_grant_rows,
+    grant_profile,
+    request_repositories,
+)
 from daimon.core.stores.github_installation_coverage import installation_covers_repo_sql
 from daimon.core.stores.github_router_sessions import (
     GITHUB_ROUTER_SESSION_TTL,
@@ -446,10 +451,11 @@ async def session_installations_needing_rotation(
         .limit(1)
     )
     live_grants = (
-        await list_live_grant_repositories(
+        await request_repositories(
             session,
             tenant_id=session_token.tenant_id,
             agent_id=session_token.agent_id,
+            asker=AskerNotKnown.TOKEN_ROTATION,
         )
         if session_token is not None
         else []
@@ -459,9 +465,7 @@ async def session_installations_needing_rotation(
             (
                 grant,
                 repo,
-                "write"
-                if grant.ceiling_access == "write" and repo.max_access == "write"
-                else "read",
+                grant_profile(grant, repo),
             )
             for grant, repo in live_grants
         )

@@ -53,17 +53,27 @@ from functools import partial
 from pathlib import Path
 from typing import Final, Literal
 
+import structlog
 from daimon.adapters.cli.commands.cutover import source
 from daimon.adapters.cli.commands.cutover.source import ExportError, Identity
 from daimon.core.errors import StoreError
 from daimon.core.stores import external_ids
 from daimon.core.stores.domain import CHAT_PLATFORMS, TenantRow
-from daimon.core.stores.external_ids import EMAIL, GITHUB, IMPORTED, ExternalId, normal_value
+from daimon.core.stores.external_ids import (
+    EMAIL,
+    GITHUB,
+    GITHUB_PAIRING,
+    IMPORTED,
+    ExternalId,
+    normal_value,
+)
+from daimon.core.stores.github_person_identity import GitHubNumberHeld, require_available
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.tenants import get_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 __all__ = ["ExportError", "Export", "Person", "load_export", "parse_export", "run_import"]
+_log = structlog.get_logger(__name__)
 
 IMPORTABLE: Final = frozenset({"active", "invited"})
 """The source's person statuses whose links are carried."""
@@ -116,6 +126,10 @@ def parse_export(doc: object) -> Export:
         )
     found = source.identities(doc)
     for identity in found:
+        if identity.provider == GITHUB_PAIRING:
+            raise ExportError(
+                f"identities[{identity.position}]: provider: imported GitHub accounts use github."
+            )
         if identity.person not in first:
             raise ExportError(f"identities[{identity.position}]: person: not in people.")
     return Export(people, found)
@@ -318,6 +332,30 @@ async def _write(
     account = next(iter(accounts), None)
     if target.account is None and account in others:
         return await refuse(_TWO_PEOPLE)
+    if link.kind == GITHUB:
+        if (
+            account is not None
+            and await external_ids.get(session, account_id=account, kind=GITHUB_PAIRING) is not None
+        ):
+            return await refuse("this person already has a GitHub pairing; kept")
+        for user in target.users:
+            held = await external_ids.held(
+                session, tenant_id=tenant.id, platform=tenant.platform, platform_user_id=user
+            )
+            if any(tie.kind == GITHUB_PAIRING for tie in held):
+                return await refuse("this person already has a GitHub pairing; kept")
+        try:
+            await require_available(
+                session,
+                tenant_id=tenant.id,
+                github_user_id=int(link.value),
+                account_id=account,
+                platform=tenant.platform,
+                platform_user_ids=target.users,
+            )
+        except GitHubNumberHeld:
+            _log.warning("identity.import_github_held_elsewhere", tenant_id=str(tenant.id))
+            return await refuse("another person here has this GitHub account; kept")
     holders = await external_ids.accounts_with(
         session, tenant_id=tenant.id, kind=link.kind, value=link.value
     )

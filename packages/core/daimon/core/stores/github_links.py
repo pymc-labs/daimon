@@ -14,9 +14,11 @@ from daimon.core._models import (
     GitHubPersonalLinkIntent,
     GitHubUserLink,
     PlatformPrincipal,
+    Tenant,
 )
-from daimon.core.stores.external_ids import GITHUB, remove_github_ties
-from daimon.core.stores.external_ids import unlink as unlink_tie
+from daimon.core.stores.external_ids import copy_github_links, remove_github_ties
+from daimon.core.stores.github_person_identity import GitHubNumberHeld, require_available
+from daimon.core.stores.github_person_identity import resolve as resolve_identity
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import BigInteger, any_, delete, literal, or_, select, text, update
 from sqlalchemy.dialects.postgresql import ARRAY
@@ -50,27 +52,17 @@ class AccountLink(BaseModel):
 
 async def account_link_status(session: AsyncSession, *, account_id: uuid.UUID) -> str | None:
     """Return the linked GitHub login, or None when no working link exists."""
-    row = await session.scalar(
-        select(GitHubUserLink.login)
-        .join(AccountGitHubLink, AccountGitHubLink.github_user_id == GitHubUserLink.github_user_id)
-        .where(
-            AccountGitHubLink.account_id == account_id,
-            GitHubUserLink.status == "active",
-        )
+    identity = await resolve_identity(session, account_id=account_id)
+    return (
+        identity.login
+        if identity and identity.route == "own_sign_in" and identity.status == "active"
+        else None
     )
-    return row
 
 
 async def account_link_is_broken(session: AsyncSession, *, account_id: uuid.UUID) -> bool:
-    row = await session.scalar(
-        select(GitHubUserLink.github_user_id)
-        .join(AccountGitHubLink, AccountGitHubLink.github_user_id == GitHubUserLink.github_user_id)
-        .where(
-            AccountGitHubLink.account_id == account_id,
-            GitHubUserLink.status == "broken",
-        )
-    )
-    return row is not None
+    identity = await resolve_identity(session, account_id=account_id)
+    return identity is not None and identity.personal_broken
 
 
 async def verified_platform_account(
@@ -123,6 +115,32 @@ async def save_verified_link(
             )
         )
         account_ids = sorted({p.account_id for p in principals})
+    accounts = [
+        account
+        for account_id in account_ids
+        if (account := await session.get(Account, account_id)) is not None
+    ]
+    eligible_ids: list[uuid.UUID] = []
+    for account in sorted(accounts, key=lambda a: (str(a.tenant_id), str(a.id))):
+        if account.id != intent_account_id:
+            tenant = await session.get(Tenant, account.tenant_id)
+            if tenant is None or tenant.archived_at is not None or tenant.retired_at is not None:
+                continue
+        try:
+            await require_available(
+                session,
+                tenant_id=account.tenant_id,
+                github_user_id=github_user_id,
+                account_id=account.id,
+                platform=platform,
+                platform_user_ids=(platform_user_id,),
+            )
+        except GitHubNumberHeld:
+            if account.id == intent_account_id:
+                raise
+            continue
+        eligible_ids.append(account.id)
+    account_ids = eligible_ids
     now = datetime.now(UTC)
     user = await session.get(GitHubUserLink, github_user_id, with_for_update=True)
     if user is None:
@@ -165,6 +183,7 @@ async def save_verified_link(
                 )
             )
     await session.flush()
+    await copy_github_links(session, account_ids=account_ids)
 
 
 async def get_user(session: AsyncSession, *, github_user_id: int) -> GitHubUser | None:
@@ -202,7 +221,10 @@ async def rotate_user_tokens(
             token_generation=GitHubUserLink.token_generation + 1,
         )
     )
-    return cast(CursorResult[Any], result).rowcount == 1
+    updated = cast(CursorResult[Any], result).rowcount == 1
+    if updated:
+        await copy_github_links(session, github_user_id=github_user_id)
+    return updated
 
 
 async def bump_link_generation(
@@ -230,23 +252,26 @@ async def bump_link_generation(
         )
         .returning(GitHubUserLink)
     )
+    if row is not None:
+        await copy_github_links(session, github_user_id=github_user_id)
     return GitHubUser.model_validate(row) if row is not None else None
 
 
 async def get_account_link(session: AsyncSession, *, account_id: uuid.UUID) -> AccountLink | None:
+    identity = await resolve_identity(session, account_id=account_id)
+    if identity is None or identity.route != "own_sign_in":
+        return None
     row = await session.get(AccountGitHubLink, account_id)
     return AccountLink.model_validate(row) if row is not None else None
 
 
 async def unlink_account(session: AsyncSession, *, account_id: uuid.UUID) -> int | None:
     """Remove an account link and invalidate tokens minted from the user's old generation;
-    the GitHub account's number, or None when nothing was linked. With no sign-in, its
-    `github` tie alone is removed: an imported one (`external_ids.IMPORTED`), a number
-    without tokens, which `copy_github_links` would otherwise keep."""
+    the GitHub account's number, or None when nothing was linked. An admin pairing
+    remains in force."""
     row = await session.get(AccountGitHubLink, account_id, with_for_update=True)
     if row is None:
-        imported = await unlink_tie(session, account_id=account_id, kind=GITHUB)
-        return int(imported) if imported is not None and imported.isdigit() else None
+        return None
     user_id = row.github_user_id
     await bump_link_generation(session, github_user_id=user_id)
     await session.delete(row)

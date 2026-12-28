@@ -19,9 +19,9 @@ from daimon.core._models import (
     JournalSession,
     MuxOperation,
     ProviderBinding,
+    Tenant,
     UsageObservation,
 )
-from daimon.core.stores.selfhosted_catalog import setup_tenant_ids
 from mux.contracts.ids import ModelRef, ResourceRef
 from mux.contracts.receipts import Operation
 from mux.contracts.usage import UsageObservation as ObservedUsage
@@ -634,7 +634,7 @@ async def awaited_usage(
     tails = await session.scalars(
         select(MuxOperation.record)
         .where(
-            MuxOperation.tenant_id.in_(setup_tenant_ids()),
+            MuxOperation.tenant_id.in_(select(Tenant.id)),
             MuxOperation.account_id.in_((UNREAD_TAILS, UNMEASURED_EXEMPT)),
             MuxOperation.updated_at >= seen_since,
             or_(

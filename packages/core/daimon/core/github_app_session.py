@@ -55,13 +55,17 @@ from daimon.core.stores.github_access import (
     RESERVED_CHAT_MCP_CREDENTIALS,
     AdmissibleGrantRows,
     AgentGrant,
+    Asker,
+    AskerNotKnown,
     AuthorizedRepo,
     admissible_grant_rows,
-    list_agent_grants,
+    agent_repository_inventory,
+    asker_or_unknown,
+    grant_profile,
     list_authorized_repos,
-    list_live_grant_repositories,
     lock_agent_grants,
     projected_session_credential_count,
+    request_repositories,
 )
 from daimon.core.stores.github_app_installations import get as get_installation
 from daimon.core.stores.github_installation_reconciliation import enqueue as enqueue_reconciliation
@@ -355,6 +359,7 @@ async def effective_repo_plan(
         tenant_id=tenant_id,
         agent_id=agent_id,
         fernet=fernet,
+        asker=asker_or_unknown(account_id, AskerNotKnown.HEADLESS_SESSION),
     )
     if not rows:
         return (), (), (), ()
@@ -427,6 +432,7 @@ async def effective_repo_state(
         tenant_id=tenant_id,
         agent_id=agent_id,
         fernet=fernet,
+        asker=asker_or_unknown(account_id, AskerNotKnown.HEADLESS_SESSION),
     )
     mounted = _mounted_repo_ids(
         [repo.repo_id for _, repo, _ in rows],
@@ -491,19 +497,20 @@ async def effective_app_grant_view(
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
     fernet: MultiFernet | None,
+    asker: Asker,
 ) -> EffectiveAppGrantView:
     async with sessionmaker.begin() as session:
         await lock_agent_grants(session, tenant_id=tenant_id, agent_id=agent_id)
-        live = await list_live_grant_repositories(session, tenant_id=tenant_id, agent_id=agent_id)
+        live = await request_repositories(
+            session, tenant_id=tenant_id, agent_id=agent_id, asker=asker
+        )
     if not live:
         return (), None, None, ()
     if fernet is None:
         raise ValueError("GitHub App mode requires encryption")
     rows: list[tuple[AgentGrant, AuthorizedRepo, PermissionProfile]] = []
     for grant, repo in live:
-        profile: PermissionProfile = (
-            "write" if grant.ceiling_access == "write" and repo.max_access == "write" else "read"
-        )
+        profile: PermissionProfile = grant_profile(grant, repo)
         rows.append((grant, repo, profile))
     # Existing single-installation read grants remain valid in M1. The #1005
     # multi-installation path is write-only.
@@ -521,15 +528,21 @@ async def revoke_token(client: httpx.AsyncClient, token: str) -> None:
 
 
 async def _declared_repositories(
-    sessionmaker: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, agent_id: uuid.UUID
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    asker: Asker,
 ) -> list[tuple[AgentGrant, AuthorizedRepo]]:
     async with sessionmaker() as session:
-        live = await list_live_grant_repositories(session, tenant_id=tenant_id, agent_id=agent_id)
+        live = await request_repositories(
+            session, tenant_id=tenant_id, agent_id=agent_id, asker=asker
+        )
     rows: EffectiveAppRows = tuple(
         (
             grant,
             repo,
-            "write" if grant.ceiling_access == "write" and repo.max_access == "write" else "read",
+            grant_profile(grant, repo),
         )
         for grant, repo in live
     )
@@ -558,10 +571,16 @@ async def _enqueue_mint_failure_reconciliation(
 
 
 async def declared_app_repositories(
-    sessionmaker: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, agent_id: uuid.UUID
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    asker: Asker,
 ) -> tuple[WorkspaceSource, ...]:
     """Local declared access only; requester authorization/materialization stays unresolved."""
-    rows = await _declared_repositories(sessionmaker, tenant_id=tenant_id, agent_id=agent_id)
+    rows = await _declared_repositories(
+        sessionmaker, tenant_id=tenant_id, agent_id=agent_id, asker=asker
+    )
     return tuple(
         WorkspaceSource(
             kind="repository",
@@ -603,6 +622,7 @@ async def prepare_app_access(
             tenant_id=tenant_id,
             agent_id=agent_id,
             fernet=fernet,
+            asker=asker_or_unknown(account_id, AskerNotKnown.HEADLESS_SESSION),
         )
     )
     if not rows:
@@ -1206,7 +1226,9 @@ async def _current_app_access(
         current_grants = (
             [grant for grant, _, _ in grant_rows]
             if grant_rows is not None
-            else await list_agent_grants(session, tenant_id=tenant_id, agent_id=agent_id)
+            else await agent_repository_inventory(
+                session, tenant_id=tenant_id, agent_id=agent_id, raw_grants=True
+            )
         )
         repos = {repo.repo_id: repo for repo in repo_rows}
         grants = {grant.repo_id: grant for grant in current_grants}
@@ -1473,6 +1495,7 @@ async def _rotate_live_app_tokens_unlocked(
             tenant_id=tenant_id,
             agent_id=agent_id,
             fernet=fernet,
+            asker=asker_or_unknown(account_id, AskerNotKnown.TOKEN_ROTATION),
         )
         old_access: AppSessionAccess | None = None
         if active_turn or installation_ids:

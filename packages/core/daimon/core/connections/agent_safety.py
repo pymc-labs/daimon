@@ -20,7 +20,7 @@ from anthropic import AsyncAnthropic
 from daimon.core.admin_authority import resolve_authority
 from daimon.core.config import Settings
 from daimon.core.confirmation import CHANGE_VALUES_LIMIT, ConnectionCard, card_words, exact_json
-from daimon.core.connections.access import Sessions
+from daimon.core.connections.access import Sessions, on_the_team
 from daimon.core.connections.agent_use import (
     UNCHECKED,
     AgentTurn,
@@ -91,12 +91,12 @@ def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn)
 def runs_alone(policy: ToolSafetyPolicy, turn: AgentTurn, reach: Reach, tool: Offered) -> bool:
     """Whether a change that asks first may run in this turn because nobody is there to ask and
     the operator lets it (`unattended_writes`), by the agent's name for the connection or its
-    key. A change to what is kept to Spaces is always a person's."""
+    key. A change to what is kept to Spaces is a person's, but in a workflow's live step."""
     conn = reach.connection
     return (
         not tool.reads
         and not turn.place.attended
-        and not conn.kept_to_spaces
+        and (not conn.kept_to_spaces or turn.where == "step")
         and any(
             unattended_write_listed(policy, server_name=name, tool_name=tool.name)
             for name in (reach.handle, conn.key)
@@ -230,8 +230,9 @@ async def connection_card(
     if call.tool_name in CONNECTION_MANAGE_TOOLS:
         if turn.person is None or not turn.asks:
             return Refused(ask_in_person(settings, turn))
+        team = admin or await on_the_team(sessions, turn.person)
         return await manage_card(
-            sessions, settings.mcp_identity, client, Actor(turn.person, admin), call
+            sessions, settings.mcp_identity, client, Actor(turn.person, admin, team), call
         )
     use = await agent_use(sessions, settings, turn, now=datetime.now(UTC))
     if isinstance(use, Refused):

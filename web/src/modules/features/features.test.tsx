@@ -131,13 +131,6 @@ describe("FeatureSettings", () => {
     expect(run).toHaveBeenCalledWith({ key: "agent_skills", tier: "channel", value: "dynamic", locked: false, expected: "default" })
   })
 
-  it("says Dynamic runs as On when the server falls back", () => {
-    const summary = "Dynamic, set for this agent; runs as On, since this agent's model provider can't load skills on demand"
-    features = [view("progress_plans", { value: "on", source: "channel", fallback: "backend", summary, tiers: [{ tier: "channel", value: "dynamic", locked: false, text: "dynamic" }] })]
-    render(<FeatureSettings place={{ channel: "c1" }} tier="channel" edit />)
-    expect(screen.getByText(summary)).toBeInTheDocument()
-  })
-
   it("keeps a two-value feature as On and Off", async () => {
     render(<FeatureSettings place={{ channel: "c1" }} tier="channel" edit />)
     await userEvent.click(screen.getByRole("combobox", { name: "Progress plans" }))

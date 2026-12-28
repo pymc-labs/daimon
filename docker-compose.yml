@@ -3,6 +3,13 @@ x-worker-probe: &worker-probe >-
   port = os.getenv(sys.argv[1], sys.argv[2]);
   urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz')
 
+# A gateway key in .env connects every service to the harness service below. Set
+# DAIMON_SELFHOSTED__HARNESS_URL to use another harness; plain http only ever
+# reaches internal names and private addresses.
+x-harness-connection: &harness-connection
+  DAIMON_SELFHOSTED__HARNESS_URL: ${DAIMON_SELFHOSTED__HARNESS_URL:-${OPENROUTER_API_KEY:+http://harness:8088}}
+  DAIMON_SELFHOSTED__ALLOW_INSECURE_HTTP: ${DAIMON_SELFHOSTED__ALLOW_INSECURE_HTTP:-true}
+
 x-worker-healthcheck: &worker-healthcheck
   interval: 10s
   timeout: 5s
@@ -56,6 +63,7 @@ services:
       - path: .env
         required: false
     environment:
+      <<: *harness-connection
       DAIMON_DATABASE__URL: postgresql+asyncpg://${POSTGRES_USER:-daimon}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (see .env.example)}@postgres:5432/${POSTGRES_DB:-daimon}
     volumes:
       - ./defaults:/app/defaults:ro
@@ -78,6 +86,7 @@ services:
       - path: .env
         required: false
     environment:
+      <<: *harness-connection
       DAIMON_DATABASE__URL: postgresql+asyncpg://${POSTGRES_USER:-daimon}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (see .env.example)}@postgres:5432/${POSTGRES_DB:-daimon}
       DAIMON_MCP__JWT_SECRET: ${DAIMON_MCP__JWT_SECRET:?DAIMON_MCP__JWT_SECRET is required}
       DAIMON_MCP__PUBLIC_URL: ${DAIMON_MCP__PUBLIC_URL:?DAIMON_MCP__PUBLIC_URL is required}
@@ -105,6 +114,7 @@ services:
       - path: .env
         required: false
     environment:
+      <<: *harness-connection
       DAIMON_DATABASE__URL: postgresql+asyncpg://${POSTGRES_USER:-daimon}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (see .env.example)}@postgres:5432/${POSTGRES_DB:-daimon}
     volumes:
       - ./runtime:/app/runtime:ro
@@ -130,6 +140,7 @@ services:
       - path: .env
         required: false
     environment:
+      <<: *harness-connection
       DAIMON_DATABASE__URL: postgresql+asyncpg://${POSTGRES_USER:-daimon}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (see .env.example)}@postgres:5432/${POSTGRES_DB:-daimon}
       DAIMON_MCP__PUBLIC_URL: ${DAIMON_MCP__PUBLIC_URL:?DAIMON_MCP__PUBLIC_URL is required}
     volumes:
@@ -156,6 +167,7 @@ services:
       - path: .env
         required: false
     environment:
+      <<: *harness-connection
       DAIMON_DATABASE__URL: postgresql+asyncpg://${POSTGRES_USER:-daimon}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (see .env.example)}@postgres:5432/${POSTGRES_DB:-daimon}
     ports:
       - "127.0.0.1:${DAIMON_TEAMS__PORT:-3978}:${DAIMON_TEAMS__PORT:-3978}"
@@ -180,6 +192,7 @@ services:
       - path: .env
         required: false
     environment:
+      <<: *harness-connection
       DAIMON_DATABASE__URL: postgresql+asyncpg://${POSTGRES_USER:-daimon}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (see .env.example)}@postgres:5432/${POSTGRES_DB:-daimon}
     ports:
       - "127.0.0.1:${DAIMON_WEB__PORT:-8780}:${DAIMON_WEB__PORT:-8780}"
@@ -205,6 +218,7 @@ services:
       - path: .env
         required: false
     environment:
+      <<: *harness-connection
       DAIMON_DATABASE__URL: postgresql+asyncpg://${POSTGRES_USER:-daimon}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (see .env.example)}@postgres:5432/${POSTGRES_DB:-daimon}
       DAIMON_MCP__JWT_SECRET: ${DAIMON_MCP__JWT_SECRET:?DAIMON_MCP__JWT_SECRET is required}
       DAIMON_MCP__PUBLIC_URL: ${DAIMON_MCP__PUBLIC_URL:?DAIMON_MCP__PUBLIC_URL is required}
@@ -216,11 +230,11 @@ services:
       test: ["CMD", "python", "-c", *worker-probe, "DAIMON_SCHEDULER__HEALTH_PORT", "8082"]
     restart: unless-stopped
 
-  # Opt-in: `docker compose --profile harness up -d`. The pool manager of the
-  # self-hosted harness (docs/self-hosted-harness.md): it starts one container
-  # per conversation through the Docker socket, so it is root on this host. It
-  # holds the provider keys, publishes no port and takes no env_file. Add
-  # OPENROUTER_API_KEY and DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY to .env.
+  # The pool manager of the self-hosted harness (docs/self-hosted-harness.md). It
+  # starts one container per conversation through the Docker socket, so it is root on
+  # this host: the profile keeps it off until COMPOSE_PROFILES in .env names it, which
+  # the line in .env.example does once OPENROUTER_API_KEY is set. It holds the
+  # provider keys, publishes no port and takes no env_file.
   harness:
     build:
       context: .
@@ -236,6 +250,7 @@ services:
       AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
       HARNESS_DEFAULT_PROVIDER: ${HARNESS_DEFAULT_PROVIDER:-}
       HARNESS_POOL_MAX_RUNNING: ${HARNESS_POOL_MAX_RUNNING:-4}
+      HARNESS_POOL_SPARE: ${HARNESS_POOL_SPARE:-1}
       # Comma-separated host:port pairs a conversation may reach beyond public addresses.
       HARNESS_POOL_EGRESS_ALLOW: ${HARNESS_POOL_EGRESS_ALLOW:-}
     volumes:

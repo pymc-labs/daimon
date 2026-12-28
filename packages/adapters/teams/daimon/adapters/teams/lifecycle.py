@@ -48,11 +48,11 @@ from daimon.core.stores.agent_posts import PostRole
 from daimon.core.teams_markdown import has_math
 from daimon.core.teams_threads import conversation_of
 from daimon.core.tenant_balance import debit_amount
+from daimon.core.thread_models import model_label
 from daimon.core.turn.lifecycle import Acknowledgment, InterruptSource, ReconnectReason
 from daimon.core.turn.notices import RefusalNouns, render_termination_notice
 from daimon.core.turn.output import OutputGate
 from daimon.core.turn.provider_events import ProviderDraft
-from daimon.core.turn.shown_model import card_label
 from daimon.core.turn.state import (
     ToolUseBlock,
     TurnState,
@@ -257,7 +257,7 @@ class TeamsTurnLifecycle(OutputGate):
         self._state = card.CardState(
             started_at=clock(),
             timed=card_timer,
-            model_label=card_label(model_id) if model_id else "",
+            model_label=model_label(model_id) if model_id else "",
         )
         # Seeded by dead-session recovery so the retry edits the card the
         # person is already watching instead of posting a second one.

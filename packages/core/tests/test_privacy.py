@@ -28,7 +28,6 @@ from daimon.core._models import (
     Tenant,
     UserConfig,
 )
-from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.channel_environments import (
     build_limited_channels_confirm,
     build_limited_network_confirm,
@@ -53,6 +52,7 @@ from daimon.core.privacy import (
     privacy_lines,
     summary_line,
 )
+from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.purge import PurgeReport, purge_account
 from daimon.core.stores import accounts, erasure_capture, erasure_work
 from daimon.core.stores import connector_tokens as connector_tokens_store
@@ -65,7 +65,6 @@ from daimon.core.stores import routines as routines_store
 from daimon.core.stores import slack_turn_contexts as slack_turn_contexts_store
 from daimon.core.stores import slack_user_tokens as slack_user_tokens_store
 from daimon.core.stores import workflows as workflows_store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.testing.factories import (
     link_principals,
     make_account,
@@ -230,24 +229,22 @@ async def test_account_purge_deletes_github_user_after_last_link(
         assert await session.get(GitHubUserLink, 101) is None
 
 
-async def test_privacy_copy_names_a_provider_only_for_a_tenant_that_enabled_it(
+async def test_privacy_copy_names_a_provider_only_where_it_is_configured(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    opted_in = await make_account(db_session, tenant=await make_tenant(db_session))
-    await set_access_policy(
-        db_session,
-        tenant_id=opted_in.tenant_id,
-        policy=TenantAccessPolicy(enabled_backends=("anthropic", "openai", "gemini")),
-    )
-    default = await make_account(db_session, tenant=await make_tenant(db_session))
+    account = await make_account(db_session, tenant=await make_tenant(db_session))
     await db_session.commit()
 
-    chosen = await account_other_providers(db_session_factory, account_id=opted_in.id)
-    unchosen = await account_other_providers(db_session_factory, account_id=default.id)
+    for env in DEFAULT_KEY_ENV.values():
+        monkeypatch.delenv(env, raising=False)
+    assert await account_other_providers(db_session_factory, account_id=account.id) == ()
+    for env in DEFAULT_KEY_ENV.values():
+        monkeypatch.setenv(env, "test-key")
+    chosen = await account_other_providers(db_session_factory, account_id=account.id)
 
     assert chosen == ("openai", "gemini")
-    assert unchosen == (), "a tenant that never opted in names only Anthropic"
     stored = " ".join(privacy_lines("daimon", chosen))
     assert "OpenAI" in stored and "Gemini" in stored
     removed = " ".join(delete_scope_lines("daimon", chosen))
@@ -1262,6 +1259,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
                 "workflow_wait_answers",
                 "workflow_proposals",
                 "workflow_wait_posts",
+                "workflow_step_activity",
             ),
             "accounts.id FKs; workflows.erase_for_account",
         ),

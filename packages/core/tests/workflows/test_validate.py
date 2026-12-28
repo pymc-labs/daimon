@@ -196,10 +196,8 @@ async def test_every_validation_classes_the_agents_tools(db_session: AsyncSessio
     blind = Env(world.sm, world.settings, who, NOW)
     env = Env(world.sm, world.settings, who, NOW, agents_with(tools))
     draft = await service.get_draft(env, world.workflow_id)
-    codes = [p.code for p in (await service.validate(env, world.workflow_id, draft.spec)).errors]
+    codes = [p.code for p in (await service.validate(env, world.workflow_id, draft.spec)).warnings]
     assert "rule_of_two" in codes, f"the agent's own mail reads taint its sends: {codes}"
-    with pytest.raises(service.Invalid, match="before publishing"):
-        await service.publish(env, world.workflow_id, "")
     unknown = [
         p.code for p in (await service.validate(blind, world.workflow_id, draft.spec)).errors
     ]
@@ -322,8 +320,8 @@ async def test_a_toolset_on_by_default_offers_its_unlisted_tools() -> None:
     # A spec that names no skills never lists them, so a skills outage blocks nothing.
     catalog = await tool_catalog(OPEN_TOOL_SAFETY, agents, down, spec=raw)
     spec = parse_spec(raw)
-    codes = [p.code for p in validate_spec(spec, catalog).errors]
-    assert "rule_of_two" in codes and "unknown_tool" not in codes, codes
+    checked = validate_spec(spec, catalog)
+    assert "rule_of_two" in {p.code for p in checked.warnings} and not checked.errors, checked
     stored = catalog_of(OPEN_TOOL_SAFETY, spec_agent_tools(spec, catalog))
     assert exposed_at_run(spec, "read", untrusted_inputs=False, catalog=stored), "at run"
 

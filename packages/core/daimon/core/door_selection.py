@@ -42,11 +42,13 @@ from daimon.core.relay_scope import scoped_relay_names
 from daimon.core.session_snapshot import MaTool
 from daimon.core.stores import agent_mcp_credentials, connector_tokens, mcp_oauth_flows
 from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
+from daimon.core.stores.selfhosted_resources import OWNED_PROVIDERS
 from daimon.core.stores.thread_sessions import read_execution_mapping, thread_id_for_chat_grant
 from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
 from daimon_door import ToolKind, may_run_under_sitting, needs_exact_card
-from mux.profiles import DAIMON_RECORD_PROVIDERS, MANAGED_AGENTS
+from mux.profiles import MANAGED_AGENTS
+from mux.profiles.selfhosted import LOOP
 from pydantic import BaseModel, TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -56,10 +58,13 @@ _SERVER: TypeAdapter[BetaManagedAgentsMCPServerURLDefinition] = TypeAdapter(
 _TOOL: TypeAdapter[MaTool] = TypeAdapter(MaTool)
 
 
-CallWhere = Literal["private", "hosted", "room", "hosted_room", "run", "app", "own_app", "nowhere"]
+CallWhere = Literal[
+    "private", "hosted", "room", "hosted_room", "run", "step", "app", "own_app", "nowhere"
+]
 """Where a connection is used: a private chat or a room (`hosted`, `hosted_room`: with an agent
-another provider runs, which changes nothing there), a routine's run, a conversation with an
-agent asked from an app, or a person's own app."""
+another provider runs, which changes nothing there), a routine's run or a workflow's test run,
+an agent step of a workflow's live run, a conversation with an agent asked from an app, or a
+person's own app."""
 ToolFit = Literal["runs", "prepared", "in_chat", "no"]
 """`prepared`: listed, for its inputs, though only the tools that prepare a change start it.
 `in_chat`: a change that is made only in a chat, never from an app."""
@@ -147,6 +152,9 @@ def tool_fit(door: DoorSettings, tool: str, where: CallWhere) -> ToolFit:
         return "prepared" if where == "app" and kind != "read" else "runs"
     if app and use is not None:
         return "no"
+    if where == "step" and kind != "read":
+        # Nobody is there for a card or an exact yes: the step's published scope allows it.
+        return "runs" if kind == "write" and not personal_google(door, tool) else "no"
     if kind != "read":
         private = where == "private"
         shown = where in ("room", "private") and _write_shown(door, tool, kind, private=private)
@@ -448,14 +456,15 @@ def _receiver_declared_for(declaration: DoorServer, workspace: str | None) -> bo
 
 
 def receiver_record_allowed(agent: BetaManagedAgentsAgent, *, provider: str) -> bool:
-    """Keep local records off Claude's lookup and allow hosted agent records on hosted turns."""
+    """Keep Daimon's records off Claude's lookup and allow them on the hosts that run them,
+    when the record's id is the kind its own provider gets."""
     if not agent.id.startswith(DAIMON_ID_PREFIXES):
         return True
-    return (
-        provider in DAIMON_RECORD_PROVIDERS
-        and agent.id.startswith("dm_agent_")
-        and "model" in agent.model_fields_set
-        and (agent.model.model_extra or {}).get("provider") in DAIMON_RECORD_PROVIDERS
+    if provider not in OWNED_PROVIDERS or "model" not in agent.model_fields_set:
+        return False
+    saved = (agent.model.model_extra or {}).get("provider")
+    return saved in OWNED_PROVIDERS and agent.id.startswith(
+        "sh_agent_" if saved == LOOP.provider else "dm_agent_"
     )
 
 

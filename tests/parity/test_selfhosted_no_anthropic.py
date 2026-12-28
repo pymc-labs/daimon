@@ -44,6 +44,8 @@ from mux.contracts.ids import ThreadRef
 from mux.contracts.resources import ProviderBinding
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+pytestmark = pytest.mark.usefixtures("provider_keys")
+
 
 class NoAnthropic:
     def __getattribute__(self, name: str) -> object:
@@ -401,10 +403,8 @@ async def _selfhosted_tenant(
     from datetime import UTC, datetime
 
     from daimon.core import selfhosted_models
-    from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.defaults.owned import owned_scope
     from daimon.core.stores import selfhosted_catalog, tenant_ledger
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.domain import SelfHostedSetupRow
     from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
     from mux.contracts.extensions import ExtensionConfig
@@ -432,11 +432,6 @@ async def _selfhosted_tenant(
         key="test-environment",
     )
     environment_id = environment.ref.id
-    await set_access_policy(
-        session,
-        tenant_id=tenant.id,
-        policy=TenantAccessPolicy(enabled_backends=("anthropic", "selfhosted")),
-    )
     setup = SelfHostedSetupRow(
         tenant_id=tenant.id,
         environment_id=environment_id,
@@ -452,9 +447,7 @@ async def _selfhosted_tenant(
         environment_id=environment_id,
         now=datetime.now(UTC),
     )
-    await selfhosted_catalog.replace_models(
-        session, tenant_id=tenant.id, environment_id=environment_id, rows=[row]
-    )
+    await selfhosted_catalog.replace_models(session, setup, [row])
     await set_channel_backend(
         session,
         channel_ref(tenant.id, "discord", "4200"),
@@ -539,7 +532,9 @@ async def test_selfhosted_thread_title_runs_on_the_tenants_harness_only(
 
     harness = SideHarness(mode, "")
     tenant = await _selfhosted_tenant(db_session, monkeypatch, harness, funded=True)
-    async with open_side_calls(db_session_factory, tenant.id, "selfhosted", settings=None) as calls:
+    async with open_side_calls(
+        db_session_factory, tenant.id, "selfhosted", agent_id=None, settings=None
+    ) as calls:
         title = await generate_thread_name(
             fallback="Opening words",
             message_text="please look at the build",

@@ -5,6 +5,6 @@
   and an approval left unable to reach enough people fails and names them, while
   `tolerate_failures` keeps a For each going without that item. An ask posted in a
   thread now tags the people it asks, and workflow pages and cards name a member who never
-  signed in to the web app as their chat does. A spec's `untrusted_waiver: <reason>` lets every step trust outside input
-  once an admin approves it; writes keep their grants, and each write sent under a waiver
-  is recorded on the run with its reason.
+  signed in to the web app as their chat does. A spec's `untrusted_waiver: <reason>` lets
+  every step trust outside input once published; writes keep their grants, and each write
+  sent under a waiver is recorded on the run with its reason.

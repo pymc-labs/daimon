@@ -18,8 +18,6 @@ from daimon.core.features.registry import TIER_ORDER, FeatureSpec, Tier
 Decider = Tier | Literal["default"]
 Unavailable = Literal["workspace", "platform", "backend", "requires", "depends_on"]
 """Why a feature cannot apply. ``workspace``: it does not exist in this workspace at all."""
-Fallback = Literal["backend"]
-"""Why Dynamic runs as On: ``backend``, the agent's model provider cannot load skills."""
 
 
 @dataclass(frozen=True)
@@ -34,15 +32,13 @@ class TierValue:
 @dataclass(frozen=True)
 class ResolvedFeature:
     """`value` is what applies; `tier` decided it ("default" when nothing was set).
-    `unavailable` names why the feature cannot apply here, and then `value` is Off.
-    `fallback` names why Dynamic was decided but `value` is On."""
+    `unavailable` names why the feature cannot apply here, and then `value` is Off."""
 
     key: str
     value: str
     tier: Decider
     locked: bool = False
     unavailable: Unavailable | None = None
-    fallback: Fallback | None = None
 
     @property
     def on(self) -> bool:

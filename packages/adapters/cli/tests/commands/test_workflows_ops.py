@@ -80,15 +80,11 @@ async def test_a_draft_is_filled_updated_validated_and_published_from_a_file(
     assert "Places not checked" in out.getvalue(), "X22: no resolver, so it says so"
     with pytest.raises(UserFacingError, match="Fix 1 problem"):
         await ops.update_draft(rt, console, world.tenant_id, world.workflow_id, flow, [], **kw)
-        await ops.publish_draft(
-            rt, console, world.tenant_id, world.workflow_id, "", request=False, **kw
-        )
+        await ops.publish_draft(rt, console, world.tenant_id, world.workflow_id, "", **kw)
 
     flow.write_text("name: Edited\nstart: f\nnodes:\n  f: {kind: finish}\n")
     await ops.update_draft(rt, console, world.tenant_id, world.workflow_id, flow, [], **kw)
-    await ops.publish_draft(
-        rt, console, world.tenant_id, world.workflow_id, "ship", request=False, **kw
-    )
+    await ops.publish_draft(rt, console, world.tenant_id, world.workflow_id, "ship", **kw)
     assert "Published version 2." in out.getvalue(), out.getvalue()
 
 
@@ -144,11 +140,13 @@ async def test_a_publish_request_is_approved_or_denied_with_a_comment(
     )
     assert str(first) in out.getvalue(), "an admin sees the open request"
     await ops.decide_publish(
-        rt, console, world.tenant_id, first, approve=False, comment="No", as_json=False
-    )
+        rt, console, world.tenant_id, first, approve=False, comment="No",
+        as_account=None, as_json=False,
+    )  # fmt: skip
     await ops.decide_publish(
-        rt, console, world.tenant_id, await request("b"), approve=True, comment=None, as_json=False
-    )
+        rt, console, world.tenant_id, await request("b"), approve=True, comment=None,
+        as_account=None, as_json=False,
+    )  # fmt: skip
     assert "The request is rejected." in out.getvalue(), out.getvalue()
     assert "The request is approved." in out.getvalue(), out.getvalue()
 
@@ -199,7 +197,7 @@ async def test_a_run_starts_with_typed_inputs_is_shown_followed_and_forked(
     assert after.number == 2, "a fork is a new run"
 
 
-async def test_a_member_asks_an_admin_to_publish_what_needs_approval(
+async def test_publishing_approves_what_it_needs_and_an_agents_request_is_decided_as_a_person(
     db_session: AsyncSession,
 ) -> None:
     world = await make_world(
@@ -208,7 +206,7 @@ async def test_a_member_asks_an_admin_to_publish_what_needs_approval(
         "f",
         spec_fields={"triggers": [{"id": "hook", "kind": "webhook"}]},
     )
-    # Its trigger runs as the publisher, who needs a chat account.
+    # Its runs act as the publisher, who needs a chat account.
     tenant = await tenants.get_tenant(db_session, world.tenant_id)
     owner = await accounts.get_account(db_session, world.owner)
     await make_platform_principal(
@@ -217,21 +215,25 @@ async def test_a_member_asks_an_admin_to_publish_what_needs_approval(
     await db_session.commit()
     rt, out, console = _rig(world)
     kw: dict[str, Any] = {"as_account": world.owner, "as_json": False}
-    with pytest.raises(UserFacingError, match="Request approval"):
-        await ops.publish_draft(
-            rt, console, world.tenant_id, world.workflow_id, "ship", request=False, **kw
-        )
-    await ops.publish_draft(
-        rt, console, world.tenant_id, world.workflow_id, "ship", request=True, **kw
+    await ops.publish_draft(rt, console, world.tenant_id, world.workflow_id, "ship", **kw)
+    assert "2" in out.getvalue(), out.getvalue()
+    agent = service.Env(
+        world.sm, world.settings, Who(world.tenant_id, world.owner, external=True), NOW
     )
-    assert "Asked an admin to approve it." in out.getvalue(), out.getvalue()
+    await service.request_publish(agent, world.workflow_id, "")
     async with world.sm() as s:
         pending = await publish_requests.pending_request(
             s, tenant_id=world.tenant_id, workflow_id=world.workflow_id
         )
-    assert pending is not None and pending.requested_by_account_id == world.owner, (
-        "the member's request"
+    assert pending is not None
+    await ops.decide_publish(
+        rt, console, world.tenant_id, pending.id, approve=True, comment=None, **kw
     )
+    async with world.sm() as s:
+        live = await workflows.get_version(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, number=3
+        )
+    assert live is not None and live.maker_account_id == world.owner, "as the person named"
 
 
 async def test_a_test_run_starts_on_the_draft(db_session: AsyncSession) -> None:
@@ -471,7 +473,7 @@ async def test_a_sealed_runs_step_outputs_show_only_to_the_person_it_ran_as(
     sealed = {**INPUTS, "sealed": True, "visibility": "private"}
     world = await make_world(db_session, nodes, "t", spec_fields=sealed)
     await world.grant_all()
-    run = await world.run(inputs={"n": 3})
+    run = await world.run_by(world.owner, inputs={"n": 3})
     rt, out, console = _rig(world)
     shown: dict[str, list[dict[str, Any]]] = {}
     for who, account in (("run_as", world.owner), ("operator", None)):

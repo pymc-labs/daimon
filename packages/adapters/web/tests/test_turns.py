@@ -93,6 +93,8 @@ from .chat_support import (
     visitor_of,
 )
 
+pytestmark = pytest.mark.usefixtures("provider_keys")
+
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
@@ -589,11 +591,6 @@ async def test_a_turn_whose_publishing_hold_is_unavailable_says_what_to_do(
     await _exhaust(db_session_factory, ws, str(ws.person.id), spent=False)
     thread, message = await new_thread(db_session_factory, ws)
     async with db_session_factory.begin() as session:
-        await set_access_policy(
-            session,
-            tenant_id=ws.tenant_id,
-            policy=TenantAccessPolicy(enabled_backends=("anthropic", "openai")),
-        )
         setting = await agent_backends.put_revision(
             session,
             tenant_id=ws.tenant_id,

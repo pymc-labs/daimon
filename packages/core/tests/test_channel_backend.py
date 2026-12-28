@@ -10,7 +10,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.channel_backend import (
     BackendUnsupported,
     channel_ref,
@@ -20,7 +19,7 @@ from daimon.core.channel_backend import (
     set_channel_backend,
 )
 from daimon.core.config import TurnSettings
-from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.stores.domain import TenantRow
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.deps import TurnDeps
@@ -314,15 +313,12 @@ async def test_with_the_flag_on_an_unrunnable_configuration_is_refused_before_an
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     provider_enabled: bool,
 ) -> None:
     tenant = await _tenant(db_session)
     if provider_enabled:
-        await set_access_policy(
-            db_session,
-            tenant_id=tenant.id,
-            policy=TenantAccessPolicy(enabled_backends=("anthropic", "openai")),
-        )
+        monkeypatch.setenv(DEFAULT_KEY_ENV[_UNRUNNABLE.backend], "test-key")
     await set_channel_backend(db_session, channel_ref(tenant.id, "discord", "chan-1"), _UNRUNNABLE)
     await db_session.commit()
     calls: list[httpx.Request] = []
@@ -332,9 +328,8 @@ async def test_with_the_flag_on_an_unrunnable_configuration_is_refused_before_an
         await _admit(on, tenant)
 
     assert raised.value.reason == "backend_unsupported"
-    # The refusal names the real cause (#1319): the workspace's provider
-    # allowlist comes before the pin.
-    expected = "channel_pin" if provider_enabled else "provider_not_allowed"
+    # The refusal names the real cause: a provider with no key comes before the pin.
+    expected = "channel_pin" if provider_enabled else "provider_not_configured"
     assert raised.value.cause == expected
     assert raised.value.provider == _UNRUNNABLE.backend
     assert calls == []

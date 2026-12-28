@@ -1,0 +1,255 @@
+"""Guard the two repository views across production call sites."""
+
+from __future__ import annotations
+
+import ast
+from collections import Counter
+from functools import cache
+from pathlib import Path
+
+from daimon.core.github_panel import may_read_grant_inventory
+
+ROOT = Path(__file__).resolve().parents[3]
+PRODUCTION = (ROOT / "packages/core/daimon", ROOT / "packages/adapters")
+STORE = "packages/core/daimon/core/stores/"
+DIRECT_GRANT_STORES = {
+    f"{STORE}github_access.py": "canonical grant reader and writer",
+    f"{STORE}github_connect.py": "grant setup and confirmation",
+    f"{STORE}github_connected_repos.py": "operator inventory",
+    f"{STORE}github_follow_org.py": "organization follow management",
+    f"{STORE}github_issued_tokens.py": "issued-token cleanup and rotation inventory",
+    f"{STORE}github_panel_grants.py": "setup panel grant management",
+    f"{STORE}github_request_actions.py": "grant request decisions",
+    f"{STORE}github_retirement_queries.py": "retirement inventory and guard",
+    f"{STORE}integration_reads.py": "integration audit inventory",
+    f"{STORE}spaces.py": "space administration projection",
+    f"{STORE}tenants.py": "operator tenant counts",
+}
+INVENTORY_PROJECTION_CALLERS = {
+    "packages/core/daimon/core/agent_github.py": "manager-only agent GitHub endpoint",
+    "packages/core/daimon/core/github_connect_flow.py": "grant setup and confirmation",
+    "packages/adapters/discord/daimon/adapters/discord/agent_setup/github_home.py": (
+        "manager repository counts"
+    ),
+}
+PLATFORM_INVENTORY_GATES = {
+    "packages/adapters/discord/daimon/adapters/discord/agent_setup/details_view.py",
+    "packages/adapters/discord/daimon/adapters/discord/agent_setup/github_home.py",
+    "packages/adapters/slack/daimon/adapters/slack/agent_setup/github_repos_actions.py",
+    "packages/adapters/teams/daimon/adapters/teams/setup_panel.py",
+}
+UNKNOWN_ASKERS = {
+    ("packages/core/daimon/core/sessions.py", "DECLARED_REPOSITORIES"): (
+        1,
+        "session declaration must retain its asker",
+    ),
+    ("packages/core/daimon/core/sessions.py", "HEADLESS_SESSION"): (
+        1,
+        "routine owner or shared-thread identity must reach session creation",
+    ),
+    ("packages/core/daimon/core/github_app_session.py", "HEADLESS_SESSION"): (
+        3,
+        "nullable session account must become a typed requester identity",
+    ),
+    ("packages/core/daimon/core/github_app_session.py", "TOKEN_ROTATION"): (
+        1,
+        "rotation must read the original asker from the session",
+    ),
+    ("packages/core/daimon/core/stores/github_issued_tokens.py", "TOKEN_ROTATION"): (
+        1,
+        "rotation check must read the original asker from the session",
+    ),
+    ("packages/adapters/mcp/daimon/adapters/mcp/github_router.py", "ROUTER_SESSION"): (
+        1,
+        "router record must retain its original asker",
+    ),
+    ("packages/core/daimon/core/here_card.py", "AGENT_DETAILS"): (
+        1,
+        "details must carry the viewing account",
+    ),
+    ("packages/core/daimon/core/skill_sync/orchestrator.py", "SKILL_TOKEN"): (
+        1,
+        "skill import must identify the request or stay agent inventory",
+    ),
+    ("packages/core/daimon/core/repo_memory.py", "REPOSITORY_MEMORY"): (
+        1,
+        "routine or shared conversation may not identify a requester",
+    ),
+    ("packages/adapters/slack/daimon/adapters/slack/agent_setup/read.py", "AGENT_DETAILS"): (
+        1,
+        "Slack details loader must carry the viewing account",
+    ),
+    (
+        "packages/adapters/slack/daimon/adapters/slack/agent_setup/github_repos_actions.py",
+        "AGENT_DETAILS",
+    ): (1, "read-only panel click has no account when no principal exists"),
+    ("packages/adapters/teams/daimon/adapters/teams/setup_panel.py", "AGENT_DETAILS"): (
+        2,
+        "Teams details and member panel use a known account or typed unknown",
+    ),
+}
+
+
+@cache
+def _modules() -> list[tuple[str, ast.Module]]:
+    result: list[tuple[str, ast.Module]] = []
+    for folder in PRODUCTION:
+        for path in folder.rglob("*.py"):
+            if "tests" in path.parts:
+                continue
+            source = path.read_text()
+            if not any(
+                name in source
+                for name in (
+                    "AgentGitHubGrant",
+                    "agent_github_grants",
+                    "list_live_grant_repositories",
+                    "list_agent_grants",
+                    "list_agent_repos",
+                    "request_repositories",
+                    "may_read_grant_inventory",
+                    "AskerNotKnown",
+                )
+            ):
+                continue
+            result.append((str(path.relative_to(ROOT)), ast.parse(source)))
+    return result
+
+
+def test_grant_table_reads_stay_in_stores() -> None:
+    violations: list[tuple[str, int, str]] = []
+    for path, tree in _modules():
+        if path.endswith("/_models.py"):
+            continue
+        if path in DIRECT_GRANT_STORES:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and any(
+                imported.name
+                in {"AgentGitHubGrant", "list_live_grant_repositories", "list_agent_grants"}
+                for imported in node.names
+            ):
+                violations.append((path, node.lineno, "direct grant import"))
+            if isinstance(node, ast.Name) and node.id in {
+                "AgentGitHubGrant",
+                "list_live_grant_repositories",
+                "list_agent_grants",
+            }:
+                violations.append((path, node.lineno, node.id))
+            if isinstance(node, ast.Attribute) and node.attr in {
+                "list_live_grant_repositories",
+                "list_agent_grants",
+            }:
+                violations.append((path, node.lineno, node.attr))
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                sql = " ".join(node.value.lower().split())
+                if "from agent_github_grants" in sql or "join agent_github_grants" in sql:
+                    violations.append((path, node.lineno, "direct grant SQL"))
+    assert violations == []
+
+
+def test_request_reader_calls_supply_an_asker() -> None:
+    calls: list[tuple[str, int]] = []
+    missing: list[tuple[str, int]] = []
+    for path, tree in _modules():
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else None
+            )
+            if name != "request_repositories":
+                continue
+            calls.append((path, node.lineno))
+            if not any(keyword.arg == "asker" for keyword in node.keywords):
+                missing.append((path, node.lineno))
+    assert len(calls) >= 3, "the request reader must be used by each GitHub reach path"
+    assert missing == []
+
+
+def test_inventory_projection_callers_are_reviewed() -> None:
+    observed: set[str] = set()
+    for path, tree in _modules():
+        if path in DIRECT_GRANT_STORES:
+            continue
+        if any(
+            isinstance(node, ast.Call)
+            and (
+                (isinstance(node.func, ast.Name) and node.func.id == "list_agent_repos")
+                or (isinstance(node.func, ast.Attribute) and node.func.attr == "list_agent_repos")
+            )
+            for node in ast.walk(tree)
+        ):
+            observed.add(path)
+    assert observed == set(INVENTORY_PROJECTION_CALLERS)
+
+
+def test_platforms_share_the_manager_inventory_gate() -> None:
+    observed = {
+        path
+        for path, tree in _modules()
+        if any(
+            isinstance(node, ast.Call)
+            and (
+                (isinstance(node.func, ast.Name) and node.func.id == "may_read_grant_inventory")
+                or (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "may_read_grant_inventory"
+                )
+            )
+            for node in ast.walk(tree)
+        )
+    }
+    assert observed == PLATFORM_INVENTORY_GATES
+
+
+def test_inventory_gate_requires_a_manager_when_a_person_is_present() -> None:
+    assert may_read_grant_inventory(manages=True)
+    assert not may_read_grant_inventory(manages=False)
+    assert may_read_grant_inventory(manages=False, has_person=False)
+
+
+def test_unknown_askers_have_one_reviewed_allow_list() -> None:
+    observed: Counter[tuple[str, str]] = Counter()
+    aliases: list[tuple[str, str]] = []
+    for path, tree in _modules():
+        observed.update({(path, name): count for name, count in _unknown_asker_uses(tree).items()})
+        aliases.extend((path, alias) for alias in _aliased_unknown_asker_imports(tree))
+    assert aliases == []
+    assert observed == {key: count for key, (count, _reason) in UNKNOWN_ASKERS.items()}
+
+
+def _unknown_asker_uses(tree: ast.Module) -> Counter[str]:
+    return Counter(
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and (
+            (isinstance(node.value, ast.Name) and node.value.id == "AskerNotKnown")
+            or (isinstance(node.value, ast.Attribute) and node.value.attr == "AskerNotKnown")
+        )
+    )
+
+
+def _aliased_unknown_asker_imports(tree: ast.Module) -> list[str]:
+    return [
+        imported.asname
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        for imported in node.names
+        if imported.name == "AskerNotKnown" and imported.asname is not None
+    ]
+
+
+def test_unknown_asker_contract_catches_module_attribute() -> None:
+    tree = ast.parse("asker=github_access.AskerNotKnown.HEADLESS_SESSION")
+    assert _unknown_asker_uses(tree) == {"HEADLESS_SESSION": 1}
+
+
+def test_unknown_asker_contract_rejects_aliased_import() -> None:
+    tree = ast.parse("from daimon.core.stores.github_access import AskerNotKnown as U")
+    assert _aliased_unknown_asker_imports(tree) == ["U"]

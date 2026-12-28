@@ -1,4 +1,4 @@
-"""`daimon mcp signed-pairs`: which agents reach which signed server on OpenAI or Gemini."""
+"""`daimon mcp signed-pairs`: which agents reach which signed server off Claude."""
 
 from __future__ import annotations
 

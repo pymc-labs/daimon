@@ -20,7 +20,7 @@ import pytest
 from daimon.core._models import LeadIntakeConfig, WorkflowRun, WorkflowWait
 from daimon.core.stores import connection_run_asks as run_asks
 from daimon.core.stores import connections as connection_store
-from daimon.core.stores import lead_intake_notices, workflow_runs, workflow_waits
+from daimon.core.stores import github_asks, lead_intake_notices, workflow_runs, workflow_waits
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores.tenants import set_provision_status
 from daimon.testing.factories import make_account, make_tenant
@@ -95,6 +95,47 @@ async def _ready_step(session: AsyncSession) -> tuple[uuid.UUID, Claim]:
     return world.tenant_id, claim
 
 
+async def _github_ask(session: AsyncSession, *, delivering: bool) -> tuple[uuid.UUID, Claim]:
+    tenant = await make_tenant(session)
+    await github_asks.add(
+        session,
+        tenant_id=tenant.id,
+        values={
+            "comment_key": f"issue_comment:{uuid.uuid4()}",
+            "installation_id": 9,
+            "repo_id": 3,
+            "repo_full_name": "acme/model",
+            "pr_number": 12,
+            "asker_id": 5,
+            "asker_login": "ana",
+            "kind": "review",
+            "question": "review",
+            "comment_path": "issues/comments/1",
+            "reply_to": None,
+            "state": "delivering" if delivering else "queued",
+            "delivery_payload": {"body": "Done."} if delivering else None,
+            "delivery_kind": "notice" if delivering else None,
+        },
+    )
+    await session.commit()
+
+    async def claim(s: AsyncSession) -> set[uuid.UUID]:
+        rows = await (
+            github_asks.deliveries(s, limit=20) if delivering else github_asks.queued(s, limit=20)
+        )
+        return {r.tenant_id for r in rows}
+
+    return tenant.id, claim
+
+
+async def _github_queued(session: AsyncSession) -> tuple[uuid.UUID, Claim]:
+    return await _github_ask(session, delivering=False)
+
+
+async def _github_delivery(session: AsyncSession) -> tuple[uuid.UUID, Claim]:
+    return await _github_ask(session, delivering=True)
+
+
 class _Later:
     """Each look is later than the last, past the lapse of a claim the one before made."""
 
@@ -114,11 +155,22 @@ async def _docs_connection(session: AsyncSession, tenant_id: uuid.UUID) -> Any:
 
 
 CASES: dict[str, Setup] = {
+    "github queued ask": _github_queued,
     "connection run ask": _run_ask,
     "publish request card": _publish_request,
     "lead intake notices": _lead_intake,
     "ready workflow step": _ready_step,
 }
+
+
+async def test_archived_github_delivery_is_taken_only_for_terminal_resolution(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    archived, claim = await _github_delivery(db_session)
+    await set_provision_status(db_session_factory, tenant_id=archived, archive=True)
+    db_session.expire_all()
+    assert archived in await claim(db_session), "the resolver must discard the saved post"
+    # The real-row runner table checks that this claim stops the ask without a GitHub read or post.
 
 
 @pytest.mark.parametrize("case", list(CASES))
@@ -213,6 +265,7 @@ _CORE = Path(__file__).parents[1] / "daimon" / "core"
 # decides. A query that is given an argument to narrow it is not found; the explicit names in
 # _FILTERED cover the claims whose arguments still let them reach across workspaces.
 _FILTERED = {
+    "stores/github_asks.py": ["queued"],
     "stores/github_access_requests.py": ["claim_due_expiry_group"],
     "stores/github_connect_notices.py": ["claim_next"],
     "stores/channel_budgets.py": ["list_alert_budgets"],
@@ -235,6 +288,7 @@ _FILTERED = {
     ],
     "stores/workflow_waits.py": ["open_event_waits"],
     "stores/workflow_deliveries.py": ["claim_deliveries"],
+    "stores/selfhosted_catalog.py": ["list_own_setups"],
     "stores/routines.py": ["claim_routine_deliveries", "take_owner_notices", "claim_due_fireable"],
     "stores/watches.py": ["claim_import_notice"],
 }
@@ -242,6 +296,26 @@ _FILTERED = {
 _NO_POST = "closes, counts or deletes old rows; posts and runs nothing"
 _FINISHES = "finishes work already running or posted (a lease, a budget, a child run); a run that is not advanced stays as it is, and a finished one leaves the batch"
 _EXEMPT: dict[tuple[str, str], str] = {
+    (
+        "stores/github_asks.py",
+        "archived_queued",
+    ): "the leased resolver stops archived queued asks without a GitHub read or post",
+    (
+        "stores/github_asks.py",
+        "deliveries",
+    ): "the leased resolver discards archived saved posts before any GitHub read or post",
+    (
+        "stores/github_asks.py",
+        "take_lost",
+    ): "recovers existing work into the leased resolver, which stops archived asks without a post",
+    (
+        "stores/github_asks.py",
+        "pending_cleanup",
+    ): "deletes provider resources already created; starts and posts nothing",
+    (
+        "stores/github_asks.py",
+        "month_spent",
+    ): "counts recorded and reserved money across workspaces; starts and posts nothing",
     (
         "stores/task_continuations.py",
         "list_due_wake_rows",

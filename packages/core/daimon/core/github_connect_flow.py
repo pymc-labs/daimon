@@ -1461,8 +1461,11 @@ class GitHubConnectFlow:
                         )
                         existing_grants = {
                             grant.repo_id: grant
-                            for grant in await github_access.list_agent_grants(
-                                session, tenant_id=invitation.tenant_id, agent_id=agent_id
+                            for grant in await github_access.agent_repository_inventory(
+                                session,
+                                tenant_id=invitation.tenant_id,
+                                agent_id=agent_id,
+                                raw_grants=True,
                             )
                         }
                         for repo in repos:

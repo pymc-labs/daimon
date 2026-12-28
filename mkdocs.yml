@@ -19,6 +19,7 @@ nav:
       - Self-hosting: self-hosting.md
       - Model providers: providers.md
       - Self-hosted harness: self-hosted-harness.md
+      - Who runs a model: model-hosts.md
       - Operations: operations.md
       - Switch day: switch-day.md
       - Operator tokens: operator-tokens.md
@@ -40,6 +41,7 @@ nav:
       - Routines: routines.md
       - Workflows: workflows.md
       - Advanced workflows: workflows-advanced.md
+      - Workflow access and approvals: workflow-access.md
       - Import people and routines: imports.md
       - Watches: watches.md
       - Artifacts: artifacts.md

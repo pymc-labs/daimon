@@ -26,7 +26,7 @@ ALLOWED: dict[str, tuple[int, str]] = {
     "packages/core/daimon/core/channel_backend.py": (1, "fixed backends only, after open ones"),
     "packages/core/daimon/core/mux_compat.py": (1, "names a record's OpenAI or Gemini model"),
     "packages/core/daimon/core/defaults/owned.py": (1, "a fixed backend's default"),
-    "packages/core/daimon/core/turn/shown_model.py": (1, "a card label, no pick"),
+    "packages/core/daimon/core/thread_models.py": (1, "a model's label, no pick"),
     "packages/core/daimon/core/turn/openai_deployment.py": (2, "OpenAI's own turn"),
     "packages/core/daimon/core/turn/gemini_deployment.py": (3, "Gemini's own turn"),
     "packages/core/daimon/core/turn/runtime_defaults.py": (2, "OpenAI and Gemini defaults"),

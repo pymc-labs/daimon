@@ -13,14 +13,12 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.channel_backend import channel_ref
 from daimon.core.config import Settings
 from daimon.core.defaults.owned import owned_scope
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.selfhosted_models import catalog_row
 from daimon.core.stores import mux_state, selfhosted_catalog
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import SelfHostedSetupRow
 from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
 from daimon.core.thread_models import step_revision
@@ -72,9 +70,7 @@ async def _offered_models(session: AsyncSession, tenant_id: uuid.UUID, provider:
                     environment_id=environment, now=datetime.now(UTC))
         for e in entries
     ]  # fmt: skip
-    await selfhosted_catalog.replace_models(
-        session, tenant_id=tenant_id, environment_id=environment, rows=rows
-    )
+    await selfhosted_catalog.replace_models(session, setup, rows)
     return GATEWAY
 
 
@@ -99,11 +95,6 @@ async def test_publish_and_the_run_take_any_offered_model_and_refuse_the_rest(
     for key in DEFAULT_KEY_ENV.values():
         monkeypatch.setenv(key, "set")
     tenant = await make_tenant(db_session)
-    await set_access_policy(
-        db_session,
-        tenant_id=tenant.id,
-        policy=TenantAccessPolicy(enabled_backends=("anthropic", provider)),
-    )
     own, other = await _offered_models(db_session, tenant.id, provider)
     selection = BackendConfig(backend=provider, profile=backend_profile(provider), model=own)
     lane = await mux_state.put_config_revision(

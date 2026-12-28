@@ -9,8 +9,12 @@ export type ToolRule = "allow" | "ask" | "deny"
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max"
 
 /** `effort` null runs the model's own default. */
-export type ModelChoice = { id: string; backend: Backend; speed: "standard" | "fast"; effort: Effort | null }
-export type CatalogModel = { id: string; label: string; backend: Backend; group: string; in_usd: number; out_usd: number; fast?: boolean; efforts?: Effort[]; web_search?: boolean }
+export type ModelChoice = { id: string; backend: Backend; speed: "standard" | "fast"; effort: Effort | null; hosts?: HostRule }
+/** Who may run a self-hosted model: `only` these slugs (empty: any), and with `no_retention` those that keep no data. */
+export type HostRule = { no_retention: boolean; only: string[] }
+/** Someone who runs a self-hosted model. */
+export type ModelHost = { slug: string; name: string; no_retention: boolean }
+export type CatalogModel = { id: string; label: string; backend: Backend; group: string; in_usd: number; out_usd: number; fast?: boolean; efforts?: Effort[]; web_search?: boolean; hosts?: ModelHost[] }
 
 /** `agent_toolset_20260401` configs. */
 export type BuiltinTool = { name: string; enabled: boolean }

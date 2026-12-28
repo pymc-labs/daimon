@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
-import json
 import sys
 import uuid
 from collections.abc import Mapping
@@ -18,8 +17,10 @@ import httpx
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from daimon.core._models import Account
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.agent_configuration import configuration_refusal
+from daimon.core.agent_fork import copy_agent
 from daimon.core.authz import Subject
 from daimon.core.backend_refusals import refusal_card
 from daimon.core.channel_backend import (
@@ -36,27 +37,46 @@ from daimon.core.channel_backend import (
     check_backend,
     clear_channel_backend,
     compatibility_preview,
+    copy_host_rule,
     current_agent_backend,
     current_backend,
+    load_backend_agent,
     make_backend_service,
     resolve_turn_backend,
     set_channel_backend,
 )
 from daimon.core.config import TurnSettings
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.selfhosted_models import allowlist_patterns
-from daimon.core.stores import access_policy, mux_state, security_audit, thread_models
+from daimon.core.stores import (
+    access_policy,
+    agent_backends,
+    agent_owners,
+    mux_state,
+    security_audit,
+    thread_models,
+)
+from daimon.core.stores.domain import HostRule
 from daimon.testing.db import DatabasePreflight, require_owned_sessionmaker
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.ma_models import ma_agent
+from daimon.testing.migrations import load_migration
 from mux.contracts.config import BackendConfig
 from mux.contracts.ids import ChannelRef
 from mux.state.store import ConfigRevisionConflict
+from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
+    build_fake_anthropic,
+    make_fake_ma_handler,
+)
 from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
 @pytest.fixture
 async def owned(
-    db_preflight: DatabasePreflight, db_committing_engine: AsyncEngine
+    db_preflight: DatabasePreflight, db_committing_engine: AsyncEngine, provider_keys: None
 ) -> tuple[AgentBackendService, BackendAgent, BackendActor, async_sessionmaker[AsyncSession]]:
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     require_owned_sessionmaker(sessions)
@@ -80,13 +100,6 @@ async def _accept_origin(*_args: Any, **_kwargs: Any) -> None:
 
 # Production resolves a switch only with an origin validator (the guard refuses without one).
 resolve_validated = partial(resolve_turn_backend, validate_origin=_accept_origin)
-
-
-async def enable(service: AgentBackendService, agent: BackendAgent, actor: BackendActor) -> None:
-    policy = await service.tenant_policy(agent.tenant_id)
-    await service.set_tenant_allowlist(
-        agent.tenant_id, ("anthropic", "openai", "gemini"), policy.revision, actor
-    )
 
 
 def test_preview_reports_unknown_and_unsupported_from_profile_metadata() -> None:
@@ -175,11 +188,6 @@ async def test_default_and_disabled_resolution_perform_no_reads() -> None:
 async def test_set_clear_revert_and_independent_audit_readback(owned) -> None:
     service, agent, actor, sessions = owned
     assert await service.current(agent) is None
-    policy = await service.tenant_policy(agent.tenant_id)
-    assert policy.enabled_backends == ("anthropic",)
-    with pytest.raises(AgentBackendRefused, match="backend not allowed"):
-        await service.set_backend(agent, "openai", 0, actor)
-    await enable(service, agent, actor)
     await service.preview(agent, "openai")
     first = await service.set_backend(
         agent,
@@ -194,21 +202,19 @@ async def test_set_clear_revert_and_independent_audit_readback(owned) -> None:
     assert await service.revision(agent, 1) == first
     async with sessions() as session:
         rows = await security_audit.list_events(session, tenant_id=agent.tenant_id)
-    assert [r.operation for r in rows] == ["allowlist", "set", "clear", "revert"]
-    assert [r.scope for r in rows[1:]] == [f"agent_backend:{agent.agent_id}:{n}" for n in (1, 2, 3)]
+    assert [r.operation for r in rows] == ["set", "clear", "revert"]
+    assert [r.scope for r in rows] == [f"agent_backend:{agent.agent_id}:{n}" for n in (1, 2, 3)]
     assert all(r.account_id == actor.account_id for r in rows)
 
 
-async def test_a_switch_holds_no_preview_and_checks_the_allowlist_when_saved(owned) -> None:
+async def test_a_switch_holds_no_preview_and_checks_the_provider_when_saved(
+    owned, monkeypatch
+) -> None:
     service, agent, actor, sessions = owned
-    await enable(service, agent, actor)
     await service.preview(agent, "openai")
     changed = agent.model_copy(update={"configuration_digest": "changed"})
-    policy = await service.tenant_policy(agent.tenant_id)
-    await service.set_tenant_allowlist(
-        agent.tenant_id, ("anthropic", "gemini"), policy.revision, actor
-    )
-    with pytest.raises(AgentBackendRefused, match="backend not allowed"):
+    monkeypatch.delenv(DEFAULT_KEY_ENV["openai"])
+    with pytest.raises(AgentBackendRefused, match="provider not configured"):
         await service.set_backend(changed, "openai", 0, actor)
     priced = AgentBackendService(sessions, enabled=True, cost_line=lambda a, b: "changed rate")
     assert (await priced.set_backend(changed, "gemini", 0, actor)).backend == "gemini"
@@ -256,7 +262,6 @@ async def test_audit_failure_rolls_back_setting(owned, monkeypatch) -> None:
 
 async def test_agent_effective_revisions_do_not_become_channel_overrides(owned) -> None:
     service, agent, actor, sessions = owned
-    await enable(service, agent, actor)
     held = await service.set_backend(agent, "openai", 0, actor)
     channel = ChannelRef(tenant_id=str(agent.tenant_id), platform="discord", channel_id="chan")
     async with sessions.begin() as session:
@@ -296,7 +301,6 @@ async def test_a_conversation_revision_is_re_put_under_its_own_thread(owned) -> 
     """A conversation's model choice is stored as `thread` and admitted as the agent's
     own; a host re-puts it under that thread, never as the agent's `[agent, local]`."""
     service, agent, actor, sessions = owned
-    await enable(service, agent, actor)
     consent = await service.set_backend(agent, "openai", 0, actor)
     channel = ChannelRef(tenant_id=str(agent.tenant_id), platform="discord", channel_id="chan")
     async with sessions.begin() as session:
@@ -322,16 +326,15 @@ async def test_a_conversation_revision_is_re_put_under_its_own_thread(owned) -> 
             )
 
 
-async def test_disallowed_retained_backend_is_refused_by_same_admission_gate(owned) -> None:
+async def test_an_unconfigured_retained_backend_is_refused_by_same_admission_gate(owned) -> None:
     service, agent, actor, sessions = owned
-    await enable(service, agent, actor)
     await service.set_backend(agent, "openai", 0, actor)
     channel = ChannelRef(tenant_id=str(agent.tenant_id), platform="discord", channel_id="chan")
     async with sessions.begin() as session:
         revision, _, _ = await resolve_validated(session, channel, agent, enabled=True)
     assert revision is not None
     with pytest.raises(BackendUnsupported):
-        check_backend(revision, enabled_backends=("anthropic",))
+        check_backend(revision, providers=("anthropic",))
 
 
 def test_factory_uses_existing_flags() -> None:
@@ -347,7 +350,6 @@ def test_factory_uses_existing_flags() -> None:
 
 
 async def test_public_loader_uses_actual_scoped_sdk_projection_and_never_updates(owned) -> None:
-    from daimon.core.channel_backend import load_backend_agent
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.testing.ma_models import ma_agent
     from mux.testing.drivers.anthropic.ma import list_response
@@ -400,7 +402,6 @@ async def test_default_revision_reput_does_not_become_override_or_hide_agent_set
     from mux.contracts.config import ConfigRevision, resolve_default
 
     service, agent, actor, sessions = owned
-    await enable(service, agent, actor)
     await service.set_backend(agent, "openai", 0, actor)
     channel = ChannelRef(
         tenant_id=str(agent.tenant_id), platform="discord", channel_id="default-pin"
@@ -446,10 +447,6 @@ async def configure_nondefault(owned):
             text("SELECT policy::text FROM tenant_access_policies WHERE tenant_id=:tenant"),
             {"tenant": agent.tenant_id},
         )
-    policy = await service.tenant_policy(agent.tenant_id)
-    await service.set_tenant_allowlist(
-        agent.tenant_id, ("anthropic", "openai", "gemini"), policy.revision, actor
-    )
     return restrictive, before
 
 
@@ -472,21 +469,17 @@ async def assert_prior_read(sessions, tenant_id, prior_reader, restrictive, befo
     return payload
 
 
-async def test_rolling_prior_reader_accepts_real_nondefault_allowlist_write(owned, prior_reader):
+async def test_rolling_prior_reader_accepts_real_nondefault_write(owned, prior_reader):
     service, agent, _, sessions = owned
     restrictive, before = await configure_nondefault(owned)
     await assert_prior_read(sessions, agent.tenant_id, prior_reader, restrictive, before)
     async with sessions() as session:
         actual = await access_policy.load_access_policy(session, tenant_id=agent.tenant_id)
-    assert actual.enabled_backends == ("anthropic", "openai", "gemini")
     assert actual.channel_rules == restrictive.channel_rules
-    assert (
-        await service.tenant_policy(agent.tenant_id)
-    ).enabled_backends == actual.enabled_backends
 
 
 @pytest.mark.fresh_schema
-async def test_downgrade_prior_reader_accepts_real_nondefault_allowlist_write(owned, prior_reader):
+async def test_downgrade_prior_reader_accepts_real_nondefault_write(owned, prior_reader):
     _, agent, _, sessions = owned
     restrictive, before = await configure_nondefault(owned)
     await assert_prior_read(sessions, agent.tenant_id, prior_reader, restrictive, before)
@@ -528,11 +521,13 @@ async def test_downgrade_prior_reader_accepts_real_nondefault_allowlist_write(ow
     assert no_environment_spec is not None and no_environment_spec.loader is not None
     no_environment_module = importlib.util.module_from_spec(no_environment_spec)
     no_environment_spec.loader.exec_module(no_environment_module)
+    hosts_module = load_migration("agent_hosts")
     async with sessions.begin() as session:
         connection = await session.connection()
 
         def downgrade(sync):
             with Operations.context(MigrationContext.configure(sync)):
+                hosts_module.downgrade()
                 no_environment_module.downgrade()
                 environment_module.downgrade()
                 effort_module.downgrade()
@@ -562,36 +557,17 @@ async def test_downgrade_prior_reader_accepts_real_nondefault_allowlist_write(ow
                     effort_module.upgrade()
                     environment_module.upgrade()
                     no_environment_module.upgrade()
+                    hosts_module.upgrade()
 
             await connection.run_sync(upgrade)
     async with sessions() as session:
         restored = await access_policy.load_access_policy(session, tenant_id=agent.tenant_id)
-    assert restored.enabled_backends == ("anthropic",)
     assert restored.channel_rules == restrictive.channel_rules
     assert restored.agent_rules == restrictive.agent_rules
 
 
-@pytest.mark.parametrize(
-    "stored", [[], ["openai"], ["anthropic", "bogus"], ["anthropic", "anthropic"]]
-)
-async def test_invalid_allowlist_column_refuses_without_policy_fallback(owned, stored):
-    _, agent, _, sessions = owned
-    await configure_nondefault(owned)
-    async with sessions.begin() as session:
-        await session.execute(
-            text(
-                "UPDATE tenant_access_policies SET enabled_backends=CAST(:backends AS jsonb) WHERE tenant_id=:tenant"
-            ),
-            {"tenant": agent.tenant_id, "backends": json.dumps(stored)},
-        )
-    async with sessions() as session:
-        with pytest.raises(access_policy.AccessPolicyUnreadable):
-            await access_policy.load_access_policy(session, tenant_id=agent.tenant_id)
-
-
 async def test_recreated_agent_resolves_by_scoped_identity_without_old_name_inheritance(owned):
     service, old, actor, sessions = owned
-    await enable(service, old, actor)
     await service.set_backend(old, "openai", 0, actor)
     replacement = old.model_copy(update={"agent_id": uuid.uuid4()})
     channel = ChannelRef(tenant_id=str(old.tenant_id), platform="discord", channel_id="recreated")
@@ -617,7 +593,6 @@ async def test_recreated_agent_resolves_by_scoped_identity_without_old_name_inhe
 
 async def test_identity_lookup_retains_renamed_clear_and_ignores_same_name_replacement(owned):
     service, old, actor, sessions = owned
-    await enable(service, old, actor)
     await service.set_backend(old, "openai", 0, actor)
     renamed = old.model_copy(update={"name": "renamed"})
     cleared = await service.clear_backend(renamed, 1, actor)
@@ -633,7 +608,6 @@ async def test_identity_lookup_retains_renamed_clear_and_ignores_same_name_repla
 
 async def test_channel_clear_inherits_agent_without_losing_explicit_or_retained_overrides(owned):
     service, agent, actor, sessions = owned
-    await enable(service, agent, actor)
     await service.set_backend(agent, "openai", 0, actor)
     channel = ChannelRef(tenant_id=str(agent.tenant_id), platform="discord", channel_id="clear")
     async with sessions.begin() as session:
@@ -733,7 +707,6 @@ async def test_concurrent_materialization_settles_actual_postgres_conflict(
     owned, monkeypatch, replacement_backend
 ):
     service, first_agent, actor, sessions = owned
-    await enable(service, first_agent, actor)
     await service.set_backend(first_agent, "openai", 0, actor)
     second_agent = first_agent.model_copy(update={"agent_id": uuid.uuid4(), "name": "other"})
     await service.set_backend(second_agent, replacement_backend, 0, actor)
@@ -800,7 +773,6 @@ async def test_clear_preview_uses_the_same_default_and_digest(owned):
 
 
 async def test_scoped_source_reuse_projects_actual_sdk_retrieve_without_extra_request(owned):
-    from daimon.core.channel_backend import load_backend_agent
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.testing.ma_models import ma_agent
     from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
@@ -828,7 +800,6 @@ async def test_scoped_source_reuse_projects_actual_sdk_retrieve_without_extra_re
 async def test_scoped_source_reuse_refuses_unbound_or_inactive_source_without_extra_request(
     owned, invalid
 ):
-    from daimon.core.channel_backend import load_backend_agent
     from daimon.testing.ma_models import ma_agent
     from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 
@@ -884,7 +855,6 @@ async def test_retained_and_disabled_resolution_need_no_fabricated_source(owned)
 
 
 async def test_source_loader_retains_full_sdk_intent_without_serializing_it(owned):
-    from daimon.core.channel_backend import load_backend_agent
     from daimon.testing.ma_models import ma_agent
     from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 
@@ -932,7 +902,6 @@ async def test_source_loader_retains_full_sdk_intent_without_serializing_it(owne
 
 
 async def test_source_projection_missing_unused_sdk_date_keeps_existing_preview(owned):
-    from daimon.core.channel_backend import load_backend_agent
     from daimon.testing.ma_models import ma_agent
     from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 
@@ -979,9 +948,10 @@ async def _selfhosted_offer(
     environment_id: str | None = None,
     effort: tuple[str, ...] = (),
     price: Mapping[str, object] | None = None,
+    hosts: Mapping[str, object] | None = None,
 ) -> str:
     """The tenant's harness setup offering `models` (fresh, with tools, free without a `price`;
-    `effort` names the ones that take an effort); its environment."""
+    `effort` names the ones that take an effort, `hosts` lists who runs each); its environment."""
     from daimon.core._models import SelfHostedEnvironmentRecord
     from daimon.core.selfhosted_models import catalog_row
     from daimon.core.stores import selfhosted_catalog
@@ -1003,7 +973,7 @@ async def _selfhosted_offer(
                     tenant_id=tenant_id,
                     environment_id=environment_id,
                     agent_id="sh_agent_a",
-                    harness_origin="https://harness.example",
+                    harness_origin=f"https://{environment_id.replace('_', '-')}.example",
                     auth_ref="TOKEN",
                     default_model=default or models[0],
                 ),
@@ -1016,15 +986,17 @@ async def _selfhosted_offer(
                     "name": model,
                     "supports": ["tools", "effort"] if model in effort else ["tools"],
                     "price": price or {"source": "free", "as_of": "2026-01-01T00:00:00Z"},
+                    "hosts": (hosts or {}).get(model),
                 }
             )
             for model in models
         )
+        setup = await selfhosted_catalog.own_setup(session, tenant_id=tenant_id)
+        assert setup is not None
         await selfhosted_catalog.replace_models(
             session,
-            tenant_id=tenant_id,
-            environment_id=environment_id,
-            rows=[
+            setup,
+            [
                 catalog_row(e, tenant_id=tenant_id, environment_id=environment_id, now=now)
                 for e in entries
             ],
@@ -1039,10 +1011,7 @@ async def test_selfhosted_agent_selection_comes_from_the_tenants_offer(owned):
     from daimon.core.turn.errors import AdmissionDenied
 
     service, agent, actor, sessions = owned
-    policy = await service.tenant_policy(agent.tenant_id)
-    await service.set_tenant_allowlist(
-        agent.tenant_id, ("anthropic", "selfhosted"), policy.revision, actor
-    )
+    await service.tenant_policy(agent.tenant_id)
     with pytest.raises(AgentBackendRefused) as refused:
         await service.preview(agent, "selfhosted")
     assert refused.value.reason == "model_not_selectable", "no setup offers nothing"
@@ -1077,7 +1046,12 @@ async def test_selfhosted_agent_selection_comes_from_the_tenants_offer(owned):
     async with sessions() as session:
         with pytest.raises(AdmissionDenied) as denied:
             await load_turn_setup(
-                session, agent.tenant_id, "gateway/a", settings=None, now=datetime.now(UTC)
+                session,
+                agent.tenant_id,
+                "gateway/a",
+                agent_id=None,
+                settings=None,
+                now=datetime.now(UTC),
             )
     assert denied.value.cause == "model_unavailable"
 
@@ -1086,10 +1060,7 @@ async def test_a_selfhosted_models_efforts_follow_its_catalog_entry(owned):
     """The three levels are offered only for a model that lists effort: a stated one is
     refused otherwise, a carried one is dropped, and another tenant's entry never counts."""
     service, agent, actor, sessions = owned
-    policy = await service.tenant_policy(agent.tenant_id)
-    await service.set_tenant_allowlist(
-        agent.tenant_id, ("anthropic", "selfhosted"), policy.revision, actor
-    )
+    await service.tenant_policy(agent.tenant_id)
     async with sessions.begin() as session:
         other = await make_tenant(session)
     await _selfhosted_offer(sessions, other.id, "gateway/a", "gateway/b", effort=("gateway/a",))
@@ -1126,10 +1097,7 @@ async def test_a_conversation_effort_on_a_selfhosted_agent_follows_its_model(own
     from daimon.core.thread_models import ThreadModelRefused, choose_thread_model, thread_backend
 
     service, agent, actor, sessions = owned
-    policy = await service.tenant_policy(agent.tenant_id)
-    await service.set_tenant_allowlist(
-        agent.tenant_id, ("anthropic", "selfhosted"), policy.revision, actor
-    )
+    await service.tenant_policy(agent.tenant_id)
     await _selfhosted_offer(
         sessions, agent.tenant_id, "gateway/a", "gateway/b", effort=("gateway/b",)
     )
@@ -1214,7 +1182,6 @@ async def test_a_picked_model_is_stored_previewed_reverted_and_resolved(owned) -
     from daimon.core.channel_backend import agent_selection, picked_model, resolve_agent_backend
 
     service, agent, actor, sessions = owned
-    await enable(service, agent, actor)
     default = await service.preview(agent, "gemini")
     argon = await service.preview(agent, "gemini", "gemini-4-argon")
     assert default.target_model is None and argon.target_model == "gemini-4-argon"
@@ -1249,7 +1216,6 @@ async def test_a_picked_model_is_stored_previewed_reverted_and_resolved(owned) -
 async def test_saving_the_current_provider_and_model_again_writes_nothing(owned) -> None:
     """A repeat pick adds no revision and no audit row; a different model still does."""
     service, agent, actor, sessions = owned
-    await enable(service, agent, actor)
     first = await service.set_backend(agent, "gemini", 0, actor, model="gemini-4-argon")
     again = await service.set_backend(agent, "gemini", first.local, actor, model="gemini-4-argon")
     assert again == first, "the saved revision comes back unchanged"
@@ -1265,7 +1231,6 @@ async def test_saving_the_current_provider_and_model_again_writes_nothing(owned)
 async def test_a_switch_without_an_origin_check_is_refused_as_source_unavailable(owned) -> None:
     """A turn runs a switch's target from the agent's source, so no validator means no run."""
     service, agent, actor, sessions = owned
-    await enable(service, agent, actor)
     await service.set_backend(agent, "openai", 0, actor)
     channel = ChannelRef(tenant_id=str(agent.tenant_id), platform="discord", channel_id="any")
     async with sessions.begin() as session:
@@ -1284,39 +1249,11 @@ async def test_a_switch_without_an_origin_check_is_refused_as_source_unavailable
 )
 async def test_an_unselectable_model_is_refused_before_any_write(owned, backend, model) -> None:
     service, agent, actor, _ = owned
-    await enable(service, agent, actor)
     with pytest.raises(AgentBackendRefused, match="model not selectable"):
         await service.preview(agent, backend, model)
     with pytest.raises(AgentBackendRefused, match="model not selectable"):
         await service.set_backend(agent, backend, 0, actor, model=model)
     assert await service.current(agent) is None
-
-
-async def test_an_admin_allowlist_save_is_a_choice_the_keyed_default_never_overrides(
-    owned, monkeypatch
-) -> None:
-    service, agent, actor, sessions = owned
-    monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "set")
-    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "set")
-    monkeypatch.delenv("DAIMON_CHANNEL_GEMINI_KEY", raising=False)
-    default = await service.tenant_policy(agent.tenant_id)
-    assert default.enabled_backends == ("anthropic", "openai"), "a key opts every tenant in"
-
-    chosen_list = ("anthropic",)
-    await service.set_tenant_allowlist(agent.tenant_id, chosen_list, default.revision, actor)
-
-    async with sessions() as session:
-        stored = await access_policy.load_access_policy(session, tenant_id=agent.tenant_id)
-    assert stored.enabled_backends == chosen_list and stored.backends_explicit is True
-    chosen = await service.tenant_policy(agent.tenant_id)
-    assert chosen.enabled_backends == chosen_list
-
-    await service.set_tenant_allowlist(agent.tenant_id, None, chosen.revision, actor)
-
-    async with sessions() as session:
-        followed = await access_policy.load_access_policy(session, tenant_id=agent.tenant_id)
-    assert followed.backends_explicit is False, "None goes back to the deployment default"
-    assert followed.enabled_backends == ("anthropic", "openai")
 
 
 async def test_the_selfhosted_model_list_decides_the_offer_and_the_turn(owned):
@@ -1327,8 +1264,7 @@ async def test_the_selfhosted_model_list_decides_the_offer_and_the_turn(owned):
 
     service, agent, actor, sessions = owned
     tenant = agent.tenant_id
-    policy = await service.tenant_policy(tenant)
-    await service.set_tenant_allowlist(tenant, ("anthropic", "selfhosted"), policy.revision, actor)
+    await service.tenant_policy(tenant)
     await _selfhosted_offer(sessions, tenant, "gateway/a", "gateway/b", "other/c")
     assert [r.model_id for r in await service.selfhosted_catalog(tenant)] == [
         "gateway/a",
@@ -1373,7 +1309,9 @@ async def test_the_selfhosted_model_list_decides_the_offer_and_the_turn(owned):
         await service.selection_model(tenant, "selfhosted", "other/c")
     async with sessions() as session:
         with pytest.raises(AdmissionDenied) as denied:
-            await load_turn_setup(session, tenant, "other/c", settings=None, now=datetime.now(UTC))
+            await load_turn_setup(
+                session, tenant, "other/c", agent_id=None, settings=None, now=datetime.now(UTC)
+            )
     assert denied.value.cause == "model_unavailable"
 
     async with sessions.begin() as session:
@@ -1384,18 +1322,9 @@ async def test_the_selfhosted_model_list_decides_the_offer_and_the_turn(owned):
     with pytest.raises(AgentBackendRefused) as refused:
         await service.set_selfhosted_models(tenant, (" ",), saved.revision, actor)
     assert refused.value.reason == "model_list_empty", "only None offers every model"
-    with pytest.raises(AgentBackendRefused):
-        await service.set_tenant_allowlist(
-            tenant, ("anthropic",), saved.revision, actor, selfhosted_models=()
-        )
     kept = await service.tenant_policy(tenant)
-    assert (kept.enabled_backends, kept.revision) == (
-        ("anthropic", "selfhosted"),
-        saved.revision,
-    ), "a refused model list keeps the provider list saved with it"
-    both = await service.set_tenant_allowlist(
-        tenant, ("anthropic", "selfhosted"), saved.revision, actor, selfhosted_models=("gateway/b",)
-    )
+    assert kept.revision == saved.revision, "a refused list changes nothing"
+    both = await service.set_selfhosted_models(tenant, ("gateway/b",), saved.revision, actor)
     assert both.selfhosted_models == ("gateway/b",)
     cleared = await service.set_selfhosted_models(tenant, None, both.revision, actor)
     assert cleared.selfhosted_models is None
@@ -1405,8 +1334,7 @@ async def test_the_selfhosted_model_list_decides_the_offer_and_the_turn(owned):
 async def test_a_selfhosted_preview_says_the_catalogs_price_and_the_reply_limit(owned):
     service, agent, actor, sessions = owned
     tenant = agent.tenant_id
-    policy = await service.tenant_policy(tenant)
-    await service.set_tenant_allowlist(tenant, ("anthropic", "selfhosted"), policy.revision, actor)
+    await service.tenant_policy(tenant)
     price = {
         "input": "0.25",
         "output": "1.5",
@@ -1436,8 +1364,7 @@ async def test_a_selfhosted_pick_is_refused_where_the_feature_is_off(owned):
 
     service, agent, actor, sessions = owned
     tenant = agent.tenant_id
-    policy = await service.tenant_policy(tenant)
-    await service.set_tenant_allowlist(tenant, ("anthropic", "selfhosted"), policy.revision, actor)
+    await service.tenant_policy(tenant)
     await _selfhosted_offer(sessions, tenant, "gateway/a")
     assert (await service.preview(agent, "selfhosted", "gateway/a")).allowed
     off = Settings(
@@ -1462,3 +1389,221 @@ def test_a_model_list_naming_all_is_refused_as_plain_words(patterns: tuple[str, 
     assert allowlist_patterns(("gateway/all", "all*")) == ("gateway/all", "all*"), (
         "a name may hold it"
     )
+
+
+_CHEAP = {"slug": "cheap", "name": "Cheap"}
+_PRIVATE = {
+    "slug": "private",
+    "name": "Private",
+    "no_retention": True,
+    "input_multiplier": "2",
+    "output_multiplier": "4",
+    "context_window": 1000,
+}
+_PRICED = {
+    "input": "1",
+    "output": "1",
+    "cache_read": "0.5",
+    "source": "reported",
+    "as_of": "2026-01-01T00:00:00Z",
+}
+
+
+async def _held(owned) -> tuple[BackendAgent, HostRule]:
+    """`owned`'s agent on gateway/a, held to hosts that keep no data."""
+    service, agent, actor, sessions = owned
+    await _selfhosted_offer(
+        sessions,
+        agent.tenant_id,
+        *("gateway/a", "gateway/b", "gateway/c", "gateway/old"),
+        effort=("gateway/a", "gateway/b"),
+        price=_PRICED,
+        hosts={
+            "gateway/a": [_CHEAP, _PRIVATE],
+            "gateway/b": [_PRIVATE],
+            "gateway/c": [_CHEAP],
+        },
+    )
+    rule = HostRule(no_retention=True)
+    # Its id is the one its record derives, as a turn names it.
+    agent_id = derive_agent_uuid(tenant_id=agent.tenant_id, ma_agent_id="sh_agent_a")
+    agent = agent.model_copy(update={"agent_id": agent_id})
+    saved = await service.set_backend(
+        agent, "selfhosted", 0, actor, model="gateway/a", settings=AgentSettings(hosts=rule)
+    )
+    assert saved.hosts == rule
+    return agent, rule
+
+
+async def test_an_agents_host_rule_outlives_every_change_but_its_own(owned):
+    """A switch, an effort and cleared settings keep it; only a rule for any host lifts it."""
+    service, _, actor, _ = owned
+    agent, rule = await _held(owned)
+
+    switched = await service.set_backend(agent, "selfhosted", 1, actor, model="gateway/b")
+    assert (switched.model, switched.hosts) == ("gateway/b", rule), "a switch keeps the rule"
+    high = AgentSettings(effort="high")
+    effort = await service.set_settings(agent, high, switched.local, actor)
+    assert (effort.effort, effort.hosts) == ("high", rule), "other settings keep the rule"
+    cleared = await service.set_settings(agent, AgentSettings(), effort.local, actor)
+    assert (cleared.effort, cleared.hosts) == (None, rule), "cleared settings keep the rule"
+
+    lifted = await service.set_settings(
+        agent, AgentSettings(hosts=HostRule()), cleared.local, actor
+    )
+    assert lifted.hosts is None, "any host is stored as no rule"
+    assert (await service.set_backend(agent, "openai", lifted.local, actor)).backend == "openai"
+
+
+async def test_an_agent_held_to_hosts_refuses_what_they_cannot_run(owned):
+    """Another provider, a model none of them runs, and one whose hosts nobody can name
+    (a gateway or a harness without the ability) are refused, and nothing changes."""
+    service, _, actor, _ = owned
+    agent, rule = await _held(owned)
+    for backend, model, reason in (
+        ("anthropic", None, "hosts_other_provider"),
+        ("openai", None, "hosts_other_provider"),
+        ("selfhosted", "gateway/c", "hosts_not_offered"),
+        ("selfhosted", "gateway/old", "hosts_unknown"),
+    ):
+        for refused_by in (
+            service.preview(agent, backend, model),
+            service.set_backend(agent, backend, 1, actor, model=model),
+        ):
+            with pytest.raises(AgentBackendRefused) as refused:
+                await refused_by
+            assert refused.value.reason == reason, f"{backend} {model}"
+        assert "host" in refusal_card(refused.value)[0], "the refusal says why"
+    with pytest.raises(AgentBackendRefused) as refused:
+        await service.clear_backend(agent, 1, actor)
+    assert refused.value.reason == "hosts_other_provider", "clearing goes back to Claude"
+    current = await service.current(agent)
+    assert current is not None and (current.local, current.hosts) == (1, rule)
+
+
+async def test_a_held_agents_turns_go_out_held(owned):
+    """Whatever model a turn runs, it is held to the allowed hosts at their dearest price
+    and limits, or refused."""
+    from daimon.core.selfhosted_models import load_turn_setup
+    from daimon.core.turn.errors import AdmissionDenied
+
+    _, _, _, sessions = owned
+    agent, _ = await _held(owned)
+    tenant, now = agent.tenant_id, datetime.now(UTC)
+
+    async def turn(model: str, agent_id: str | None):
+        async with sessions() as session:
+            return await load_turn_setup(
+                session, tenant, model, agent_id=agent_id, settings=None, now=now
+            )
+
+    held = await turn("gateway/a", "sh_agent_a")
+    assert held.hosts is not None
+    assert (held.hosts.only, held.hosts.no_retention) == (["private"], True)
+    assert (held.model.price.input, held.model.price.output) == (2, 4), "the host's own price"
+    assert held.model.context_window == held.hosts.context_window == 1000
+    assert (await turn("gateway/a", None)).hosts is None, "no agent, no rule"
+    for model in ("gateway/c", "gateway/old"):
+        with pytest.raises(AdmissionDenied) as denied:
+            await turn(model, "sh_agent_a")
+        assert denied.value.cause == "host_rule", model
+
+
+async def test_a_copy_of_a_held_agent_is_held_too(owned):
+    """The copy starts on its source's model and rule, whatever it was born on."""
+    service, _, actor, sessions = owned
+    agent, rule = await _held(owned)
+    async with sessions.begin() as session:
+        await copy_host_rule(
+            session,
+            tenant_id=agent.tenant_id,
+            source_id="sh_agent_a",
+            copy_id="sh_agent_copy",
+            copy_name="copy",
+        )
+    copy_id = derive_agent_uuid(tenant_id=agent.tenant_id, ma_agent_id="sh_agent_copy")
+    copied = agent.model_copy(update={"name": "copy", "agent_id": copy_id})
+    current = await service.current(copied)
+    assert current is not None
+    assert (current.backend, current.model, current.hosts) == ("selfhosted", "gateway/a", rule)
+    same = await service.set_backend(copied, "selfhosted", current.local, actor, model="gateway/a")
+    assert same.hosts == rule, "starting it on the source's model keeps the rule"
+
+
+async def test_copying_a_held_agent_at_anthropic_holds_the_copy(owned):
+    """The whole copy, not only its rule's step: what it makes there is held here, and
+    says when its owner may not read its setup."""
+    _, _, _, sessions = owned
+    agent, rule = await _held(owned)
+    source = ma_agent(id="agent_src", name="shared", tenant_id=agent.tenant_id)
+    state = FakeMAState()
+    state.agents[source.id] = source.model_dump(mode="json")
+    async with sessions.begin() as session:
+        await copy_host_rule(
+            session,
+            tenant_id=agent.tenant_id,
+            source_id="sh_agent_a",
+            copy_id=source.id,
+            copy_name="shared",
+        )
+    client = build_fake_anthropic(make_fake_ma_handler(state))
+    made = await copy_agent(
+        client,
+        sessions,
+        tenant_id=agent.tenant_id,
+        source=source,
+        new_name="copy",
+        settings=None,
+        subject=Subject(is_admin=True),
+        default_agent_name="daimon",
+        hide_setup=True,
+        queue_face=False,
+    )
+    for name, hidden in (("shared", False), ("copy", True)):
+        loaded = await load_backend_agent(
+            client, sessions, tenant_id=agent.tenant_id, agent_name=name
+        )
+        assert loaded.setup_hidden is hidden, name
+    copy_id = derive_agent_uuid(tenant_id=agent.tenant_id, ma_agent_id=made.agent.id)
+    async with sessions() as session:
+        current = await agent_backends.current(session, agent.tenant_id, copy_id)
+    assert made.agent.id != source.id
+    assert current is not None
+    assert (current.model, current.hosts) == ("gateway/a", rule)
+
+
+@pytest.mark.parametrize("hidden", [True, False], ids=["hidden-setup", "own-setup"])
+async def test_only_an_admin_changes_the_hosts_of_a_copy_with_a_hidden_setup(owned, hidden):
+    """The hosts read the instructions its owner may not, so its owner can't let more in.
+    The owner of an agent with an open setup still can."""
+    service, _, admin, sessions = owned
+    agent, rule = await _held(owned)
+    agent = agent.model_copy(update={"setup_hidden": hidden})
+    async with sessions.begin() as session:
+        account = Account(tenant_id=agent.tenant_id)
+        session.add(account)
+        await session.flush()
+        member = BackendActor(agent.tenant_id, account.id, Subject(is_admin=False))
+        assert await agent_owners.record_creator(
+            session, tenant_id=agent.tenant_id, agent_id=agent.agent_id, account_id=account.id
+        )
+
+    high = await service.set_settings(agent, AgentSettings(effort="high"), 1, member)
+    assert (high.effort, high.hosts) == ("high", rule), "its other settings stay its owner's"
+    for hosts in (HostRule(), HostRule(only=("private",))):
+        change = AgentSettings(effort="high", hosts=hosts)
+        current = await service.current(agent)
+        assert current is not None
+        if hidden:
+            with pytest.raises(AgentBackendRefused) as refused:
+                await service.set_settings(agent, change, current.local, member)
+            assert refused.value.reason == "admin_required_for_hosts"
+            assert await service.current(agent) == current, "a refusal changes nothing"
+        else:
+            await service.set_settings(agent, change, current.local, member)
+    current = await service.current(agent)
+    assert current is not None
+    lifted = await service.set_settings(
+        agent, AgentSettings(hosts=HostRule()), current.local, admin
+    )
+    assert lifted.hosts is None, "an admin can"

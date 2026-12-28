@@ -9,7 +9,14 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core._models import PlatformPrincipal, Tenant, WorkflowDelivery, WorkflowRun
+from daimon.core._models import (
+    PlatformPrincipal,
+    Tenant,
+    Workflow,
+    WorkflowDelivery,
+    WorkflowRun,
+    WorkflowVersion,
+)
 from daimon.core.config import AnthropicSettings, DatabaseSettings, DiscordSettings, Settings
 from daimon.core.stores import message_choices, workflow_runs, workflows
 from daimon.core.stores import workflow_publish_requests as publish_requests
@@ -25,6 +32,7 @@ from daimon.core.workflows.ledger import verify
 from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.runs import Start, StepWork
 from daimon.core.workflows.spec import parse_spec
+from daimon.core.workflows.taint import catalog_of
 from daimon.core.workflows.validate import grant_pins, validate_spec
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -102,6 +110,37 @@ class World:
         kw.setdefault("run_as_account_id", self.owner)
         kw.setdefault("triggered_by", {"kind": "person"})
         return Start(self.workflow_id, **kw)
+
+    async def run_by(self, account_id: uuid.UUID, **kw: Any) -> workflow_runs.RunRow:  # noqa: ANN401 - Start fields
+        """A run `account_id` starts by hand."""
+        started = {"kind": "person", "account_id": str(account_id)}
+        return await self.run(run_as_account_id=account_id, triggered_by=started, **kw)
+
+    async def add_editor(self, account_id: uuid.UUID) -> None:
+        """Share the workflow with `account_id` as an editor."""
+        async with self.sm.begin() as s:
+            await s.execute(
+                update(Workflow).where(Workflow.id == self.workflow_id).values(visibility="shared")
+            )
+            await workflows.set_access(
+                s,
+                tenant_id=self.tenant_id,
+                workflow_id=self.workflow_id,
+                role="editor",
+                granted_by=self.owner,
+                account_id=account_id,
+            )
+
+    async def made_by(self, account_id: uuid.UUID | None) -> None:
+        """Make `account_id`, an editor, the one whose publish made the live steps."""
+        async with self.sm.begin() as s:
+            await s.execute(
+                update(WorkflowVersion)
+                .where(WorkflowVersion.workflow_id == self.workflow_id)
+                .values(maker_account_id=account_id)
+            )
+        if account_id not in (None, self.owner):
+            await self.add_editor(account_id)
 
     async def run(self, **kw: Any) -> workflow_runs.RunRow:  # noqa: ANN401 - Start fields
         run = await runs.start_run(
@@ -221,7 +260,8 @@ class World:
             )
             assert live is not None
             spec = parse_spec(live.spec)
-            needed = validate_spec(spec).grants
+            catalog = catalog_of(self.settings.tool_safety, live.agent_tools or {})
+            needed = validate_spec(spec, catalog).grants
             rows = [
                 {
                     "kind": g.kind,
@@ -284,9 +324,9 @@ async def make_publish_request(
     member_user: str,
     admin_user: str,
 ) -> tuple[World, publish_requests.PublishRequestRow]:
-    """A request filed outside chat by `member_user` to publish an unsigned webhook, waiting
-    on `admin_user`, an admin picked for such requests, both linked on `platform` in a workspace
-    that allows private messages."""
+    """A request filed by `member_user`'s agent to publish an unsigned webhook, waiting on
+    them or `admin_user`, an admin picked for such requests, both linked on `platform` in a
+    workspace that allows private messages."""
     hook = {"triggers": [{"id": "hook", "kind": "webhook"}]}
     world = await make_world(
         db_session, {"f": {"kind": "finish"}}, "f", platform=platform,
@@ -305,13 +345,14 @@ async def make_publish_request(
         db_session, tenant_id=world.tenant_id, account_id=admin.id, kind="publish", picked=True
     )
     await db_session.commit()
-    env = service.Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
+    key = Who(world.tenant_id, world.owner, external=True)
+    env = service.Env(world.sm, world.settings, key, NOW)
     await service.request_publish(env, world.workflow_id, "")
     async with world.sm() as session:
         request = await publish_requests.pending_request(
             session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
         )
-    assert request is not None, "the member's publish waits on an admin"
+    assert request is not None, "the agent's publish waits on a person"
     return world, request
 
 

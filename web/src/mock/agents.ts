@@ -34,6 +34,9 @@ const MODELS: CatalogModel[] = [
   { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", backend: "gemini", group: "Google", in_usd: 1.5, out_usd: 7.5, efforts: LEVELS },
   { id: "gemini-4-neon", label: "Gemini 4 Neon", backend: "gemini", group: "Google", in_usd: 3, out_usd: 15, efforts: LEVELS },
   { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", backend: "gemini", group: "Google", in_usd: 0.75, out_usd: 3.75, efforts: LEVELS },
+  { id: "openrouter/acme/open-1", label: "Open 1", backend: "selfhosted", group: "Self-hosted", in_usd: 0.4, out_usd: 1.6, efforts: LEVELS, hosts: [
+    { slug: "acme", name: "Acme", no_retention: true }, { slug: "bolt", name: "Bolt", no_retention: false }, { slug: "zeta-cloud", name: "Zeta Cloud", no_retention: true },
+  ] },
 ]
 const modelLabel = (m: ModelChoice) => {
   const c = MODELS.find((x) => x.id === m.id)
