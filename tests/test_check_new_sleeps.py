@@ -166,6 +166,78 @@ def test_multiline_changed_argument_keeps_existing_wait(repo: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("inserted", ["        # keep waiting\n", "\n"])
+def test_inserted_line_inside_multiline_wait_is_not_new(repo: Path, inserted: str) -> None:
+    old = HEADER + "    await asyncio.wait_for(\n        work(a=1),\n        5,\n    )\n"
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(repo, {TEST: old.replace("        work(a=1),\n", "        work(a=1),\n" + inserted)})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_inserted_work_argument_inside_multiline_wait_keeps_limit(repo: Path) -> None:
+    old = (
+        HEADER
+        + "    await asyncio.wait_for(\n        work(\n            a=1,\n        ),\n        5,\n    )\n"
+    )
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(repo, {TEST: old.replace("            a=1,\n", "            a=1,\n            b=2,\n")})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_deleted_comment_inside_wait_does_not_pay_new_wait_elsewhere(repo: Path) -> None:
+    other = "packages/core/tests/test_other_clock.py"
+    wait = "    await asyncio.wait_for(\n        work(a=1),\n        5,\n    )\n"
+    old = HEADER + wait.replace("        5,\n", "        # old comment\n        5,\n")
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(repo, {TEST: HEADER + wait, other: HEADER + wait})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "1 finding(s)" in result.stdout
+
+
+def test_deleted_argument_inside_wait_does_not_pay_new_wait(repo: Path) -> None:
+    old = (
+        HEADER + "    await asyncio.wait_for(\n        work(\n            a=1,\n"
+        "            b=2,\n        ),\n        5,\n    )\n"
+    )
+    commit(repo, {TEST: old})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    new = old.replace("            b=2,\n", "") + "    await asyncio.wait_for(brand_new(), 5)\n"
+    commit(repo, {TEST: new})
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "1 finding(s)" in result.stdout
+    assert f"{TEST}:11:" in result.stdout
+
+
+def test_deleted_and_changed_multiline_limits_are_new(repo: Path) -> None:
+    other = "packages/core/tests/test_other_clock.py"
+    deleted = (
+        HEADER
+        + "    await asyncio.wait_for(\n        work(),\n        timeout=(\n            -\n            5\n        ),\n    )\n"
+    )
+    changed = HEADER + "    await asyncio.wait_for(\n        other_work(),\n        5,\n    )\n"
+    commit(repo, {TEST: deleted, other: changed})
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    commit(
+        repo,
+        {
+            TEST: deleted.replace("            -\n", ""),
+            other: changed.replace("        5,\n", "        6,\n"),
+        },
+    )
+    result = check(repo, base, blocking=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "2 finding(s)" in result.stdout
+    assert f"{TEST}:5:" in result.stdout
+    assert f"{other}:7:" in result.stdout
+
+
 def test_changed_wait_limit_is_new(repo: Path) -> None:
     commit(repo, {TEST: HEADER + "    await asyncio.wait_for(work(a=1), 3)\n"})
     base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()

@@ -1,8 +1,8 @@
-"""Advise on new test waits: only a wait on a removed line can pay for one on an added line.
-A removed wait pays when its exact call matches anywhere, or its API and timing
-match in the same file and function.
-Findings name unpaid added waits; when identical waits share changed lines,
-which one is named is not promised.
+"""Advise on new test waits: base and head calls participate only when a diff hunk
+touches them through changed lines or a gap strictly inside a multiline call.
+A base call pays for a head call with the same API and exact text anywhere, or
+the same API and timing in the same file and function.
+Unpaid head calls are findings; a gap-only finding uses the call's first line.
 """
 
 from __future__ import annotations
@@ -218,9 +218,9 @@ def read(root: Path, rev: str, path: str) -> str:
 
 def diff_ranges(
     root: Path, base: str, head: str, paths: list[str]
-) -> tuple[dict[str, list[range]], dict[str, list[range]]]:
-    removed: dict[str, list[range]] = {}
-    added: dict[str, list[range]] = {}
+) -> tuple[dict[str, list[range | int]], dict[str, list[range | int]]]:
+    removed: dict[str, list[range | int]] = {}
+    added: dict[str, list[range | int]] = {}
     for path in paths:
         diff = git(
             root,
@@ -248,14 +248,21 @@ def diff_ranges(
                 count = int(count_text) if count_text is not None else 1
                 if count:
                     ranges.setdefault(path, []).append(range(start, start + count))
+                else:
+                    # A zero-count side names the gap after start.
+                    ranges.setdefault(path, []).append(start)
     return removed, added
 
 
-def overlap_line(item: Call, ranges: list[range]) -> int | None:
-    for lines in ranges:
+def touched_line(item: Call, changes: list[range | int]) -> int | None:
+    for lines in changes:
+        if not isinstance(lines, range):
+            continue
         first = max(item.line, lines.start)
         if first <= item.end_line and first < lines.stop:
             return first
+    if any(item.line <= gap < item.end_line for gap in changes if isinstance(gap, int)):
+        return item.line
     return None
 
 
@@ -339,13 +346,13 @@ def added(root: Path, base: str, head: str) -> list[Call]:
         item
         for path in paths
         for item in scan(path, read(root, base, path))
-        if overlap_line(item, removed.get(path, [])) is not None
+        if touched_line(item, removed.get(path, [])) is not None
     ]
     new = [
         replace(item, line=line)
         for path in paths
         for item in scan(path, read(root, head, path))
-        if (line := overlap_line(item, added_lines.get(path, []))) is not None
+        if (line := touched_line(item, added_lines.get(path, []))) is not None
     ]
     found = [new[index] for index in unpaid(old, new)]
     return sorted(found, key=lambda item: (item.path, item.line, item.kind))
