@@ -20,6 +20,7 @@ import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.agent_servers import AgentServer, reached_by, usable_by
 from daimon.core.config import Settings
+from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.declared import declared_policy
 from daimon.core.cursor import Cursor, Page
 from daimon.core.routine_files import RoutineFile
@@ -151,6 +152,9 @@ class Env:
     environments: tool_catalogs.EnvironmentLister | None = None
     #: The surface's check that a channel or thread takes posts (`DestinationResolver`).
     destinations: DestinationCheck | None = None
+    #: How to ask a server that lists tools per person for the caller's; none means a step's
+    #: tool on one is checked only when it runs.
+    connections: CallDeps | None = None
 
 
 class Patch(BaseModel):
@@ -256,10 +260,14 @@ def _rule_channels(spec: object) -> list[str | None]:
 async def _servers(
     env: Env, agents: Sequence[BetaManagedAgentsAgent], account_id: uuid.UUID
 ) -> dict[str, list[AgentServer]]:
-    """What each agent has for the person its runs act as, by agent id."""
+    """What each agent has for the person its runs act as, by agent id. What a server lists for
+    that person alone is read only where they are the caller."""
     if not agents:
         return {}
-    reached = await reached_by(env.sm, tenant_id=env.who.tenant_id, account_id=account_id)
+    calls = env.connections if account_id == env.who.account_id else None
+    reached = await reached_by(
+        env.sm, tenant_id=env.who.tenant_id, account_id=account_id, calls=calls
+    )
     return {agent.id: usable_by(agent, reached) for agent in agents}
 
 

@@ -13,6 +13,9 @@ from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.agent_target import ChangeRecorder, load_target, require_setup
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.channel_settings import connection_urls, rule_counts, tool_server_url
+from daimon.core.connections.calls import CallDeps, own_tools
+from daimon.core.connections.model import lists_per_person
+from daimon.core.connections.people import person_of
 from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.stores import agent_tool_rules as store
 from daimon.core.stores import connections as connection_store
@@ -64,20 +67,33 @@ async def list_agent_rules(
         ]
 
 
-async def connection_choices(deps: AgentEditDeps, *, actor: AgentActor) -> list[RuleChoice]:
-    """The tools of the workspace's connections a rule can name: those an admin did not turn off."""
+async def connection_choices(
+    deps: AgentEditDeps, *, actor: AgentActor, calls: CallDeps
+) -> list[RuleChoice]:
+    """The tools of the workspace's connections a rule can name: those an admin did not turn off.
+    Of a server that lists tools per person (`lists_per_person`), those it lists for `actor`."""
     require_admin(actor, "Tool rules")
+    found: list[RuleChoice] = []
     async with deps.session_factory() as session:
-        found: list[RuleChoice] = []
-        for conn in await connection_store.list_connections(session, tenant_id=actor.tenant_id):
-            if conn.withdrawn:
-                continue
-            tools = await connection_store.list_tools(
+        person = await person_of(session, actor.tenant_id, actor.account_id)
+        conns = await connection_store.list_connections(session, tenant_id=actor.tenant_id)
+        noted = {
+            conn.id: await connection_store.list_tools(
                 session, tenant_id=actor.tenant_id, connection_id=conn.id
             )
-            names = sorted({t.name for t in tools if t.level != "none" and t.name != INSTRUCTIONS})
-            found += [RuleChoice(tool=f"{conn.key}/{n}", label=f"{conn.name} / {n}") for n in names]
-        return found
+            for conn in conns
+            if not (conn.withdrawn or lists_per_person(conn))
+        }
+    for conn in conns:
+        if conn.withdrawn:
+            continue
+        if lists_per_person(conn):
+            tools = [] if person is None else await own_tools(calls, person, conn)
+        else:
+            tools = noted[conn.id]
+        names = sorted({t.name for t in tools if t.level != "none" and t.name != INSTRUCTIONS})
+        found += [RuleChoice(tool=f"{conn.key}/{n}", label=f"{conn.name} / {n}") for n in names]
+    return found
 
 
 async def set_agent_rule(

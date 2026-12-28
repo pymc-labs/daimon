@@ -81,6 +81,7 @@ def _env(runtime: McpRuntime, auth: AuthIdentity) -> Env:
         skills=tenant_skills(runtime.client, auth.tenant_id),
         environments=tenant_environments(runtime.client, auth.tenant_id, runtime.session_factory),
         destinations=_destinations(runtime, auth),
+        connections=runtime.connections,
     )
 
 

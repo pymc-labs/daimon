@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 import httpx
@@ -22,6 +23,7 @@ from daimon.core.agent_github import VersionTimeCache
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.channel_budget_notice import drain_budget_notices
 from daimon.core.config import Settings, WebSettings
+from daimon.core.connections import deps as connection_deps
 from daimon.core.connections.calls import CallDeps
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory, ensure_database_migrated
@@ -100,6 +102,19 @@ class WebRuntime:
     )
     # Artifact page calls, on a small pool of their own so a busy page never starves chat.
     page_sessionmaker: async_sessionmaker[AsyncSession] | None = None
+
+    @cached_property
+    def call_deps(self) -> CallDeps | None:
+        """How connections reach their servers, one for the whole process as its listing cache is
+        shared; None where this process reads no agents."""
+        if self.connections is not None or self.anthropic is None:
+            return self.connections
+        return connection_deps.build(
+            sessions=self.sessionmaker,
+            client=self.anthropic,
+            fernet=self.fernet,
+            settings=self.settings,
+        )
 
     def __post_init__(self) -> None:
         if self.identity_signer is not None and (

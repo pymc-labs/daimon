@@ -14,7 +14,18 @@ from daimon.core._models import Account, SecurityAuditEvent, Tenant
 from daimon.core.cursor import Cursor
 from daimon.core.security_audit import GitHubTokenAuditKind
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, delete, func, literal, literal_column, select, text, tuple_, update
+from sqlalchemy import (
+    and_,
+    case,
+    delete,
+    func,
+    literal,
+    literal_column,
+    select,
+    text,
+    tuple_,
+    update,
+)
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnClause
@@ -272,16 +283,19 @@ async def list_recent(
 
 async def list_tool_names(
     session: AsyncSession, *, tenant_id: uuid.UUID, limit: int = 200
-) -> list[str]:
-    """The distinct tools the workspace's events name, alphabetically."""
-    rows = await session.scalars(
-        select(SecurityAuditEvent.tool_name)
+) -> list[tuple[str, str | None]]:
+    """The distinct tools the workspace's events name, alphabetically, each with the connection it
+    was used on (`connection:<id>`), if any."""
+    scope = SecurityAuditEvent.scope
+    connection = case((scope.startswith("connection:"), scope))
+    rows = await session.execute(
+        select(SecurityAuditEvent.tool_name, connection)
         .where(SecurityAuditEvent.tenant_id == tenant_id)
         .distinct()
-        .order_by(SecurityAuditEvent.tool_name)
+        .order_by(SecurityAuditEvent.tool_name, connection)
         .limit(limit)
     )
-    return list(rows)
+    return [(name, found) for name, found in rows]
 
 
 async def count_tidy_events(

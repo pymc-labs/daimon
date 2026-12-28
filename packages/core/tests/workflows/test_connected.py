@@ -30,13 +30,15 @@ from daimon.core.workflows.agent_step import LISTED_ONLY, AgentStepExecutor, pro
 from daimon.core.workflows.polls import PollFailed
 from daimon.core.workflows.tool_client import McpPollClient, McpToolClient
 from daimon.testing.connection_server import run_asks
-from daimon.testing.factories import make_platform_principal
+from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_connections import (
     FakeServer,
+    PeopleServer,
     SharedConnection,
     moved_row,
     share_connection,
+    share_people_server,
     tool,
 )
 from daimon.testing.workflows import NOW, World, make_world
@@ -330,7 +332,7 @@ async def _decide(
 
         propose = proposer(world.sm, work, url_of)
         policy, wrap = await work_decider(
-            world.sm, world.settings, work, work.step.id, propose, agent_id
+            world.sm, world.settings, work, work.step.id, propose, agent_id, calls=tools.connections
         )
         base = unattended_decider(policy, trusted_servers=frozenset({DAIMON_SERVER_NAME}))
         decider = wrap(PolicyApproval(decide=base))
@@ -468,3 +470,83 @@ async def test_publishing_checks_an_action_against_the_tools_it_can_use(
     found = [p.code for p in checked.errors if p.node == "a"]
     assert found == codes, checked.errors
     assert docs.server.calls == [], "nothing is sent to check it"
+
+
+async def _of_people(
+    db_session: AsyncSession, nodes: dict[str, Any], **only: str
+) -> tuple[World, SharedConnection, McpToolClient, uuid.UUID]:
+    """The flow of `_scene` with a signed server that answers per person instead: the owner is
+    `u1` to it, and there is another member, `u2`."""
+    world, _, tools = await _scene(db_session, nodes)
+    async with world.sm.begin() as session:
+        tenant = await get_tenant(session, world.tenant_id)
+        other = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, platform="discord", external_id="u2", tenant=tenant, account=other
+        )
+    server = PeopleServer(TOOLS, only=only)
+    records = await share_people_server(
+        world.sm, world.settings, tenant_id=world.tenant_id, server=server
+    )
+    world = replace(world, settings=records.deps.settings)
+    tools = McpToolClient(tools.client, world.sm, world.settings, tools.targets, records.deps)
+    return world, records, tools, other.id
+
+
+@pytest.mark.parametrize(
+    ("caller", "publisher", "down", "codes"),
+    [
+        ("owner", "owner", False, []),
+        ("other", "other", False, ["unknown_tool"]),
+        ("other", "other", True, []),
+        ("other", "owner", False, []),
+    ],
+    ids=["listed for them", "not listed for them", "no answer", "published by somebody else"],
+)
+async def test_publishing_tells_nobody_what_a_server_lists_for_another(
+    db_session: AsyncSession, caller: str, publisher: str, down: bool, codes: list[str]
+) -> None:
+    """Where the caller may not read it, the step says so when it runs."""
+    nodes = _action("records/search", {"q": "x"})
+    nodes["a"]["next"] = "f"
+    flow_nodes = nodes | {"f": {"kind": "finish"}}
+    world, records, _, other = await _of_people(db_session, flow_nodes, search="u1")
+    who = {"owner": world.owner, "other": other}
+    assert isinstance(records.server, PeopleServer)
+    records.server.down = down
+
+    async def agents() -> list[Any]:
+        return [ma_agent(id=AGENT, name="helper", tenant_id=world.tenant_id)]
+
+    env = service.Env(
+        world.sm, world.settings, Who(world.tenant_id, who[caller]), NOW, agents=agents,
+        connections=records.deps,
+    )  # fmt: skip
+    async with world.sm() as session:
+        flow = await workflows.get_workflow(
+            session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+    assert flow is not None
+
+    document = dict(flow.draft_spec) | {"defaults": {"agent": "helper"}}
+    checked = await service.publish_checks(
+        env, flow, document, probe=True, publisher=who[publisher]
+    )
+
+    assert [p.code for p in checked.errors if p.node == "a"] == codes, checked.errors
+
+
+@pytest.mark.parametrize(("only", "runs_"), [("u1", True), ("u2", False)])
+async def test_a_step_runs_what_the_server_lists_for_its_person_and_signs_its_workflow(
+    db_session: AsyncSession, only: str, runs_: bool
+) -> None:
+    nodes = _step(tools=["records/search"])
+    world, records, tools, _ = await _of_people(db_session, nodes, search=only)
+    use = _use("search", q="x")
+    use = use.model_copy(update={"input": use.input | {"connection": "records"}})
+
+    (said,), _ = await _decide(world, tools, use)
+
+    assert said.allow is runs_, said
+    assert isinstance(records.server, PeopleServer)
+    assert records.server.workflows == {str(world.workflow_id)}, "no call passes for a private chat"

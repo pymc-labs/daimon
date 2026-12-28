@@ -20,7 +20,7 @@ import asyncio
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -53,6 +53,7 @@ from daimon.core.connections.model import (
     Person,
     Reach,
     Refused,
+    lists_per_person,
 )
 from daimon.core.connections.sign_in import how_to_sign_in
 from daimon.core.connections.upstream import (
@@ -324,9 +325,45 @@ class Call:
     why: str | None
 
 
+#: What a record says for a tool that its reader is not shown.
+UNNAMED: Final = "tool not shown"
+#: What a record says for a read that is of no tool (`skills_knowledge`).
+_NO_TOOL: Final = frozenset({"read_skill", "read_knowledge"})
+
+
+@dataclass(frozen=True, slots=True)
+class ToolNames:
+    """How a reader is shown the tools that records name. `seen` holds, for each connection that
+    lists tools per person, the names this reader may read, by its scope and by its key."""
+
+    seen: Mapping[str, Collection[str]]
+
+    def shown(self, name: str, scope: str | None) -> str:
+        """A record's `connection/tool`, with `UNNAMED` for a tool the reader is not shown."""
+        key, _, tool = name.partition("/")
+        seen = self.seen.get(key if scope is None else scope)
+        named = seen is None or tool in seen or tool in _NO_TOOL
+        return name if named else f"{key}/{UNNAMED}"
+
+
+async def tool_names(
+    conns: Sequence[ConnectionRow], *, reader: tuple[CallDeps, Caller] | None = None
+) -> ToolNames:
+    """`ToolNames` for a `reader`, who reads the names their own listing has, or for a record that
+    is read without one, which then names none of them."""
+    theirs = [conn for conn in conns if lists_per_person(conn)]
+    listed: Sequence[Sequence[review.Listed]] = [()] * len(theirs)
+    if reader is not None:
+        listed = await asyncio.gather(*(own_listing(*reader, conn) for conn in theirs))
+    seen: dict[str, Collection[str]] = {}
+    for conn, tools in zip(theirs, listed, strict=True):
+        seen[_scope(conn.id)] = seen[conn.key] = {note.name for note in review.tool_notes(tools)}
+    return ToolNames(seen)
+
+
 async def recent(
-    sessions: async_sessionmaker[AsyncSession],
-    tenant_id: uuid.UUID,
+    deps: CallDeps,
+    reader: Caller,
     *,
     connection: ConnectionRow | None = None,
     account_id: uuid.UUID | None = None,
@@ -334,8 +371,15 @@ async def recent(
 ) -> list[Call]:
     """The latest recorded uses in a workspace, newest first, of one connection, by whatever name
     it was used, and one person where given. A use that reached none counts by its key,
-    only since the connection was added, as one removed before may have had the key."""
-    async with sessions() as session:
+    only since the connection was added, as one removed before may have had the key. A tool is
+    named as the `reader` may read it (`tool_names`)."""
+    tenant_id = reader.tenant_id if isinstance(reader, Person) else reader.turn.place.tenant_id
+    async with deps.upstream.sessions() as session:
+        conns = (
+            await store.list_connections(session, tenant_id=tenant_id)
+            if connection is None
+            else [connection]
+        )
         rows = await list_recent(
             session,
             tenant_id=tenant_id,
@@ -345,9 +389,10 @@ async def recent(
             since=None if connection is None else connection.created_at,
             account_id=account_id,
         )
+    names = await tool_names(conns, reader=(deps, reader))
     found: list[Call] = []
     for row in rows:
-        key, _, tool = row.tool_name.partition("/")
+        key, _, tool = names.shown(row.tool_name, row.scope).partition("/")
         ran = row.outcome == "allowed"
         why = None if ran else _WHY.get(row.reason, "It did not run")
         found.append(
@@ -620,10 +665,33 @@ async def _listed(
 async def _tool_rows(
     deps: CallDeps, conn: ConnectionRow, listed: Sequence[review.Listed] = ()
 ) -> list[store.ConnectionToolRow]:
-    """The connection's tools with the level each has, of the kind `listed` says."""
+    """The connection's tools for the caller the server `listed` them for, each with its level
+    (`review.as_listed`)."""
     async with deps.upstream.sessions() as session:
         rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-    return within(deps.upstream.identity, conn, review.as_listed(rows, listed))
+    return within(deps.upstream.identity, conn, review.as_listed(conn, rows, listed))
+
+
+async def own_listing(
+    deps: CallDeps, caller: Caller, conn: ConnectionRow
+) -> tuple[review.Listed, ...]:
+    """What a server that lists tools per person (`lists_per_person`) lists for the caller here
+    and now, its instructions too. Nothing where they may not have it asked or it does not answer:
+    then nobody can say which tools are theirs. Nothing for any other server either, whose tools
+    are the same for everyone and stored. Nothing is recorded."""
+    if not lists_per_person(conn):
+        return ()
+    try:
+        return await _listed(deps, caller, let_in(await _reach(deps, caller, conn.key)))
+    except Stop:
+        return ()
+
+
+async def own_tools(
+    deps: CallDeps, caller: Caller, conn: ConnectionRow
+) -> list[store.ConnectionToolRow]:
+    """`own_listing` as tools with their levels, those an admin turned off included."""
+    return await _tool_rows(deps, conn, await own_listing(deps, caller, conn))
 
 
 async def list_tools(
@@ -813,15 +881,20 @@ __all__ = [
     "CallReason",
     "Caller",
     "ListingFailures",
+    "UNNAMED",
+    "ToolNames",
     "Result",
     "Verdict",
     "call",
     "find_here",
     "instructions",
     "list_tools",
+    "own_listing",
+    "own_tools",
     "readable",
     "recent",
     "record",
+    "tool_names",
 ]
 
 

@@ -11,7 +11,7 @@ people from outside may and which channels it works in.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Final, Literal, cast
 
@@ -41,13 +41,14 @@ from daimon.core.connections.model import (
     SignIn,
     free_key,
     keys_missing,
+    lists_per_person,
     manages,
     may_resume,
     power_refusal,
 )
 from daimon.core.connections.moved import taken_keys
 from daimon.core.connections.people import NO_SPACE_MEMBERS, SPACE_MEMBERS
-from daimon.core.connections.review import INSTRUCTIONS
+from daimon.core.connections.review import INSTRUCTIONS, Listed, tool_notes
 from daimon.core.continuity.continuation import record_input_continuation
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.ma_identity import derive_agent_uuid
@@ -460,12 +461,21 @@ async def set_only_in(
     return Done(f"{conn.name} works only in the channels you named.")
 
 
+_NOT_LISTED: Final = "This connection does not list that tool. Check its tools again."
+
+
 async def set_tools(
-    deps: Deps, actor: Actor, connection_id: uuid.UUID, levels: Mapping[str, Level]
+    deps: Deps,
+    actor: Actor,
+    connection_id: uuid.UUID,
+    levels: Mapping[str, Level],
+    *,
+    listed: Sequence[Listed] = (),
 ) -> Outcome:
     """Whoever has an admin's power over the connection says what tools may do, by name: all of
     them, or nothing where one is refused. It holds for the name, whatever its server says of the
-    tool later. Nobody else changes a level, not even to tighten it."""
+    tool later. Nobody else changes a level, not even to tighten it. `listed` is what a server that
+    lists tools per person (`lists_per_person`) lists for them, the only tools they can name."""
     async with deps.sessions.begin() as session:
         conn = await _connection(session, actor, connection_id)
         if conn is None:
@@ -474,6 +484,13 @@ async def set_tools(
             return refusal
         if (refusal := await tools_refusal(session, deps.identity, conn, levels)) is not None:
             return refusal
+        if lists_per_person(conn):
+            found = [note for note in tool_notes(listed) if note.name in levels]
+            if levels.keys() - {note.name for note in found}:
+                return Refused(_NOT_LISTED)
+            await store.note_tools(
+                session, tenant_id=conn.tenant_id, connection_id=conn.id, listed=found
+            )
         for name, level in levels.items():
             await store.set_level(
                 session, tenant_id=conn.tenant_id, connection_id=conn.id, name=name, level=level
@@ -487,15 +504,19 @@ async def tools_refusal(
     conn: ConnectionRow,
     levels: Mapping[str, Level],
 ) -> Refused | None:
-    """Why these tools cannot have these levels, for the change and the card that asks for it."""
+    """Why these tools cannot have these levels, for the change and the card that asks for it.
+    Whether a server that lists tools per person lists them is for the change alone to say: the
+    card is made where the server cannot be asked."""
     if not levels:
         return Refused("Name the tools with the level each gets.")
     if levels.get(INSTRUCTIONS) == "ask":
         return Refused(f"{INSTRUCTIONS} run nothing. Give them full access or no access.")
+    if lists_per_person(conn):
+        return None
     rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
     wanted = [r.model_copy(update={"level": levels[r.name]}) for r in rows if r.name in levels]
     if levels.keys() - {row.name for row in wanted}:
-        return Refused("This connection does not list that tool. Check its tools again.")
+        return Refused(_NOT_LISTED)
     capped = within(identity, conn, wanted)
     if over := [a.name for a, b in zip(wanted, capped, strict=True) if a.level != b.level]:
         always = "always ask" if len(over) > 1 else "always asks"

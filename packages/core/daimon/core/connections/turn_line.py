@@ -22,6 +22,7 @@ from daimon.core.connections.agent_use import (
     agent_use,
     owner_turn,
 )
+from daimon.core.connections.model import lists_per_person
 from daimon.core.fire.subject import RoutineFacts
 from daimon.core.private_job import attached_reads, private_use
 from daimon.core.stores import connections as store
@@ -64,11 +65,13 @@ async def _titles(
     sessions: Sessions, settings: Settings, use: AgentUse, *, tenant_id: uuid.UUID
 ) -> dict[str, Mapping[str, str]]:
     """What a person reads for a connection's tool while it runs, by the names a call may give
-    the connection: the operator's title, or the server's."""
+    the connection: the operator's title, or the server's. Of a server that lists tools per person
+    (`lists_per_person`) only the operator's: what it told one person is not kept for another."""
     conns = {reach.connection.id: reach.connection for reach in use.usable}
+    noted = [found for found, conn in conns.items() if not lists_per_person(conn)]
     titles: dict[uuid.UUID, dict[str, str]] = {found: {} for found in conns}
     async with sessions() as session:
-        rows = await store.titles(session, tenant_id=tenant_id, connection_ids=conns)
+        rows = await store.titles(session, tenant_id=tenant_id, connection_ids=noted)
     for found, tool, title in rows:
         titles[found][tool] = title
     for found, conn in conns.items():

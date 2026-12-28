@@ -11,13 +11,15 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx
+import jwt
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.config import Settings
+from daimon.core.config import McpIdentitySettings, Settings, SignedIdentityServer
 from daimon.core.connections import review
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.deps import build
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.github_credentials import encrypt_token
+from daimon.core.mcp_identity import encode_seed, generate_signing_key
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import connection_moves
 from daimon.core.stores import connections as store
@@ -30,6 +32,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 Sessions = async_sessionmaker[AsyncSession]
@@ -136,6 +139,33 @@ class FakeServer:
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
 
 
+@dataclass
+class PeopleServer(FakeServer):
+    """An operator's signed server that answers per person: a tool named in `only` is listed for
+    that user id alone, and the instructions name who they are for. `down` answers nothing."""
+
+    only: dict[str, str] = field(default_factory=dict[str, str])
+    down: bool = False
+    workflows: set[str | None] = field(default_factory=set[str | None])
+    """The `workflow` claim of each request."""
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            return httpx.Response(503)
+        token = request.headers["authorization"].removeprefix("Bearer ")
+        claims = jwt.decode(token, options={"verify_signature": False})
+        user = claims["sub"].partition(":")[2]
+        self.workflows.add(claims.get("workflow"))
+        message = json.loads(request.content)
+        if message["method"] == "initialize":
+            result: dict[str, Any] = {"instructions": f"instructions for {user}"}
+        elif message["method"] == "tools/list":
+            result = {"tools": [t for t in self.tools if self.only.get(t["name"], user) == user]}
+        else:
+            return await super().__call__(request)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+
 async def _public(_host: str, _port: int) -> str:
     return "93.184.216.34"
 
@@ -222,3 +252,47 @@ async def share_connection(
         found = await store.get_connection(session, **ids)
     assert found is not None, "it was just made"
     return SharedConnection(sessions, deps, found, server, admin)
+
+
+async def share_people_server(
+    sessions: Sessions, settings: Settings, *, tenant_id: uuid.UUID, server: PeopleServer
+) -> SharedConnection:
+    """The operator's `records` on `server`, as a connection everyone in the workspace has, with
+    the rows an earlier release stored of whatever it listed for whom."""
+    async with sessions() as session:
+        tenant = await get_tenant(session, tenant_id)
+    assert tenant is not None, "the workspace is made first"
+    entry = SignedIdentityServer(
+        name="records", url="https://records.example.com/mcp", issuer="daimon-test",
+        audience="records", connection=True,
+        workspaces=frozenset({f"{tenant.platform}:{tenant.external_id}"}),
+    )  # fmt: skip
+    key = SecretStr(encode_seed(generate_signing_key()))
+    identity = McpIdentitySettings(signing_key=key, servers=[entry])
+    settings = settings.model_copy(update={"mcp_identity": identity})
+    client = build_fake_anthropic(make_fake_ma_handler(FakeMAState()))
+    deps = build(sessions=sessions, client=client, fernet=make_fernet(), settings=settings)
+    wire = httpx.MockTransport(server)
+    deps = replace(deps, upstream=replace(deps.upstream, wire=wire), tools=ToolsCache(ttl_s=0))
+    async with sessions.begin() as session:
+        await set_feature_value(
+            session, tenant_id=tenant_id, target=FeatureTarget("workspace"), key="connections",
+            value="on", set_by=None, surface="cli",
+        )  # fmt: skip
+        await store.upsert_signed(
+            session, tenant_id=tenant_id, server=entry.name, url=entry.url,
+            answers_per_person=True, kept_to_spaces=False,
+        )  # fmt: skip
+        found = await store.list_connections(session, tenant_id=tenant_id)
+        [conn] = [each for each in found if each.key == entry.name]
+        await store.add_share(
+            session, tenant_id=tenant_id, connection_id=conn.id, audience="everyone",
+            requested_by=None,
+        )  # fmt: skip
+        them = next(iter(server.only.values()), "nobody")
+        stored = review.with_instructions(server.tools, f"instructions for {them}")
+        await store.note_tools(
+            session, tenant_id=tenant_id, connection_id=conn.id, listed=review.tool_notes(stored)
+        )
+        admin = (await make_account(session, tenant=tenant)).id
+    return SharedConnection(sessions, deps, conn, server, admin)

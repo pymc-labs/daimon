@@ -512,7 +512,7 @@ async def test_a_routine_uses_what_everyone_has_with_the_connection_s_own_key(
     assert isinstance(read, dict) and isinstance(changed, dict), (read, changed)
     assert for_nobody == Refused(NOBODY), "claim 3: with nobody known nothing runs"
     assert scene.server.keys and set(scene.server.keys) == {"Bearer shared-key"}, "nobody's own"
-    calls_ = await recent(scene.sessions, scene.conn.tenant_id)
+    calls_ = await recent(scene.deps, scene.adder)
     agent_id = derive_agent_uuid(tenant_id=scene.conn.tenant_id, ma_agent_id=AGENT)
     owner = scene.colleague.account_id
     assert [(c.agent_id, c.account_id, c.tool, c.ran, c.why) for c in calls_] == [
@@ -587,7 +587,7 @@ async def test_an_agent_with_a_person_s_access_is_recorded_with_both(scene: Scen
     ran = await call(scene.deps, scene.agent(scene.adder), "docs", "search", {}, via="use_tool")
 
     assert isinstance(ran, dict), ran
-    (made,) = await recent(scene.sessions, scene.conn.tenant_id)
+    (made,) = await recent(scene.deps, scene.adder)
     agent_id = derive_agent_uuid(tenant_id=scene.conn.tenant_id, ma_agent_id=AGENT)
     assert (made.agent_id, made.account_id) == (agent_id, scene.adder.account_id)
 
@@ -704,8 +704,8 @@ async def test_the_call_record_reads_back_newest_first_with_plain_reasons(scene:
             outcome="allowed", reason="x",
         )  # fmt: skip
 
-    docs = await recent(scene.sessions, person.tenant_id, connection=scene.conn)
-    mine = await recent(scene.sessions, person.tenant_id, account_id=scene.colleague.account_id)
+    docs = await recent(scene.deps, person, connection=scene.conn)
+    mine = await recent(scene.deps, person, account_id=scene.colleague.account_id)
 
     assert [c.tool for c in docs] == [f"t{n}" for n in reversed(range(len(reasons)))]
     assert {c.connection_key for c in docs} == {"docs"}, "another connection and operation drop out"
@@ -734,19 +734,19 @@ async def test_the_record_keeps_only_plain_names_and_only_this_connections_calls
     await record(scene.sessions, person, connection_key="docs", tool="a-b_c.d", reason="ran")
     ours = {"connection_id": scene.conn.id, "tool": "t", "reason": "ran"}
     await record(scene.sessions, person, connection_key="wiki", **ours)
-    found = await recent(scene.sessions, person.tenant_id)
+    found = await recent(scene.deps, person)
     assert [(c.connection_key, c.tool) for c in found] == [
         ("wiki", "t"),
         ("docs", "a-b_c.d"),
         ("unknown", "unknown"),
         ("docs", "unknown"),
     ]
-    by_connection = await recent(scene.sessions, person.tenant_id, connection=scene.conn)
+    by_connection = await recent(scene.deps, person, connection=scene.conn)
     assert [c.connection_key for c in by_connection] == ["wiki", "docs", "docs"], (
         "a call under an agent's own name for it is this connection's too"
     )
     earlier = scene.conn.model_copy(update={"created_at": found[0].at + timedelta(seconds=1)})
-    assert await recent(scene.sessions, person.tenant_id, connection=earlier) == []
+    assert await recent(scene.deps, person, connection=earlier) == []
 
 
 @pytest.mark.parametrize(

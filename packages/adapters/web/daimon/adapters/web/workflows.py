@@ -155,6 +155,7 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
             agents=lambda: usable_agents(caller),
             skills=tenant_skills(client(), person.tenant_id),
             environments=tenant_environments(client(), person.tenant_id, runtime.sessionmaker),
+            connections=runtime.call_deps,
         )
         try:
             await service.ensure_on(env)
@@ -194,7 +195,10 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
         tools: dict[str, catalog.ToolOption] = {}
         usable = sorted(await usable_agents(caller), key=lambda a: a.name.lower())
         reached = await reached_by(
-            runtime.sessionmaker, tenant_id=tenant_id, account_id=caller.person.account_id
+            runtime.sessionmaker,
+            tenant_id=tenant_id,
+            account_id=caller.person.account_id,
+            calls=runtime.call_deps,
         )
         for agent in usable:
             # `server/*` names no tool to pick; a spec may still name one under it.

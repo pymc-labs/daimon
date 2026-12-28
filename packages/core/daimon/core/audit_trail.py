@@ -5,6 +5,9 @@ Each source keeps its own table and its own fields; this module only merges them
 writes. A new source is one `AuditSourceSpec` in `_SOURCES` plus its name in
 `AuditSource`; filters, paging and the merge need no other change.
 
+A connection's tool that its server lists for some people only is not named: nobody here is known
+to have it. An operator's own export has the name.
+
 Every source pages by `(time, id)` keyset, so a merged page is the newest rows of each
 source cut at the page size, and a cursor from one page works for all sources.
 """
@@ -17,8 +20,9 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Final, Literal
 
+from daimon.core.connections.calls import UNNAMED, ToolNames, tool_names
 from daimon.core.cursor import Cursor
-from daimon.core.stores import security_audit, web_audit
+from daimon.core.stores import connections, security_audit, web_audit
 from daimon.core.stores.domain import WebAuditRow
 from daimon.core.stores.security_audit import SecurityAuditRow
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -110,7 +114,25 @@ async def _read_security(
         since=query.since,
         until=query.until,
     )
-    return [AuditEntry("security", r.id, r.occurred_at, r.account_id, r.tool_name, r) for r in rows]
+    names = await _names(session, tenant_id)
+    shown = [r.model_copy(update={"tool_name": names.shown(r.tool_name, r.scope)}) for r in rows]
+    return [
+        AuditEntry("security", r.id, r.occurred_at, r.account_id, r.tool_name, r)
+        for r in shown
+        # Asked for by a name that is not shown, it is not there.
+        if query.kind in (None, r.tool_name)
+    ]
+
+
+async def _names(session: AsyncSession, tenant_id: uuid.UUID) -> ToolNames:
+    return await tool_names(await connections.list_connections(session, tenant_id=tenant_id))
+
+
+async def _security_kinds(session: AsyncSession, tenant_id: uuid.UUID) -> list[str]:
+    names = await _names(session, tenant_id)
+    found = await security_audit.list_tool_names(session, tenant_id=tenant_id)
+    shown = dict.fromkeys(names.shown(name, scope) for name, scope in found)
+    return [name for name in shown if not name.endswith(f"/{UNNAMED}")]
 
 
 _SOURCES: Final[dict[AuditSource, AuditSourceSpec]] = {
@@ -120,9 +142,7 @@ _SOURCES: Final[dict[AuditSource, AuditSourceSpec]] = {
     ),
     "security": AuditSourceSpec(
         read=_read_security,
-        kinds=lambda session, tenant_id: security_audit.list_tool_names(
-            session, tenant_id=tenant_id
-        ),
+        kinds=_security_kinds,
     ),
 }
 

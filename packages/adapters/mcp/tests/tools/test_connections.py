@@ -20,6 +20,7 @@ from daimon.core.connections import calls
 from daimon.core.connections.agent_use import SPACES_UNREAD
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Deps
+from daimon.core.connections.people import person_of
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.ma_identity import derive_agent_uuid
@@ -35,7 +36,12 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.ma_models import ma_agent
-from daimon.testing.shared_connections import share_with_an_unread_space
+from daimon.testing.shared_connections import (
+    PeopleServer,
+    share_people_server,
+    share_with_an_unread_space,
+)
+from daimon.testing.shared_connections import tool as listed_tool
 from daimon.testing.shared_helpers import settings as make_settings
 from daimon.testing.sim.teams import BotFrameworkAPI, roster_member
 from fastmcp.exceptions import ToolError
@@ -360,6 +366,42 @@ async def test_on_teams_a_person_is_shared_with_by_name(scene: Scene) -> None:
     with pytest.raises(ToolError, match="did not say who is here"):
         await share("Ada Lovelace")
     assert teams.violations == []
+
+
+async def test_an_admin_is_told_of_no_tool_a_server_lists_for_another_person(scene: Scene) -> None:
+    server = PeopleServer(
+        [listed_tool("find_page", reads=True), listed_tool("read_pay", reads=True)],
+        only={"read_pay": "u-ben"},
+    )
+    records = await share_people_server(
+        scene.runtime.session_factory, make_settings(), tenant_id=scene.tenant_id, server=server
+    )
+    scene.set_up(connections=records.deps)
+    runtime, here = scene.runtime, scene.turns.tenant.external_id
+    member, admin = [replace(who, external_id=here) for who in (scene.member, scene.admin)]
+    async with runtime.session_factory.begin() as session:
+        ben = await person_of(session, scene.tenant_id, member.account_id)
+    assert ben is not None
+    await calls.record(
+        runtime.session_factory, ben, connection_key="records", connection_id=records.conn.id,
+        tool="read_pay", reason="ran",
+    )  # fmt: skip
+
+    async def set_level(name: str) -> object:
+        return await tool.change_connection_impl(
+            runtime, await scene.carded(admin), connection="records", tools={name: "none"}
+        )
+
+    his = await tool.show_connection_impl(runtime, member, "records")
+    shown = await tool.show_connection_impl(runtime, admin, "records")
+    used = await tool.list_connection_calls_impl(runtime, admin, "records", None)
+    with pytest.raises(ToolError, match="does not list that tool"):
+        await set_level("read_pay")
+    await set_level("find_page")
+
+    assert "read_pay" in repr(his), "his own tool is his to read"
+    assert "find_page" in repr(shown) and "tool not shown" in repr(used)
+    assert "read_pay" not in repr((shown, used)) and "u-ben" not in repr(shown)
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack"])
