@@ -27,6 +27,13 @@ describe("modelLabel", () => {
     expect(modelLabel("claude-opus-4-1-20250805")).toBe("Claude Opus 4.1")
     expect(modelLabel("gpt-5", "GPT 5")).toBe("GPT 5")
   })
+
+  // The same names as packages/core/tests/test_agent_model_names.py.
+  it("names a self-hosted model without its path", () => {
+    expect(modelLabel("openrouter/deepseek/deepseek-v4.1-flash-1214")).toBe("DeepSeek V4.1 Flash 1214")
+    expect(modelLabel("openrouter/z-ai/glm-5.3-flash")).toBe("GLM 5.3 Flash")
+    expect(modelLabel("openrouter/qwen/qwen3-30b-a3b:free")).toBe("Qwen3 30B A3B (free)")
+  })
 })
 
 describe("toolLabel", () => {

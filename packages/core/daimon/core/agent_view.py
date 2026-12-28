@@ -74,11 +74,11 @@ from daimon.core.stores.agent_avatars import AvatarLink, get_agent_avatars, norm
 from daimon.core.stores.agent_tool_rules import AgentToolRule
 from daimon.core.stores.agent_tool_rules import Rule as RuleChoice
 from daimon.core.stores.direct_messages import DmOrigin, list_dm_origins
-from daimon.core.stores.domain import AgentBackendRevision
+from daimon.core.stores.domain import AgentBackendRevision, HostRule
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.thread_models import agent_effort
+from daimon.core.thread_models import agent_effort, model_label
 from daimon.core.tool_safety import ToolAnnotations, ToolSafetyPolicy, classify_tool
 from daimon.core.turn.mcp_context import ContextServer, context_servers
 from mux.contracts.config import DEFAULT_BACKEND
@@ -117,6 +117,9 @@ class ModelChoice(_Doc):
     speed: Literal["standard", "fast"]
     #: None runs the model's own default; any level shown was chosen and is stored.
     effort: Effort | None
+    #: Who may run a self-hosted model. In an edit, None leaves the agent's own rule as it
+    #: is and a rule for any host lifts it.
+    hosts: HostRule | None = Field(default=None, exclude_if=_omit_none)
 
 
 class BuiltinTool(_Doc):
@@ -283,6 +286,7 @@ def _model(agent: BetaManagedAgentsAgent, backend: AgentBackendRevision | None) 
             backend=backend.backend,
             speed="standard",
             effort=backend.effort,
+            hosts=backend.hosts,
         )
     choice = model_choice_id(agent.model)
     return ModelChoice(
@@ -473,7 +477,7 @@ def summary_of(view: AgentView, *, draft_changes: int, runs_in: Sequence[str]) -
         spend_estimated=view.spend_estimated,
         can_edit=view.can_edit,
         draft_changes=draft_changes,
-        model_label=model_choice_id({"id": view.model.id, "speed": view.model.speed}),
+        model_label=model_label(model_choice_id({"id": view.model.id, "speed": view.model.speed})),
         backend=view.model.backend,
         runs_in=[kind for kind in _RUNS_IN if kind in runs_in],
     )

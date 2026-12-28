@@ -1,8 +1,8 @@
-"""One list of cases for who reaches a signed server, on Claude, OpenAI and Gemini.
+"""One list of cases for who reaches a signed server, on Claude and on every other host.
 
-A Claude session brings its own relay credential to `/mcp-identity/{name}`. An OpenAI or
-Gemini turn brings the turn's one credential to `/connectors/{key}`, and Daimon signs for it.
-Each case runs over the three with real credentials on real Postgres. A refusal must send the
+A Claude session brings its own relay credential to `/mcp-identity/{name}`. An OpenAI, Gemini
+or self-hosted turn brings the turn's one credential to `/connectors/{key}`, and Daimon signs
+for it. Each case runs over them all with real credentials on real Postgres. A refusal must send the
 server nothing at all, and no case may show the credential, the signature or the person's
 email in a log line or in an answer.
 """
@@ -59,6 +59,7 @@ from daimon.core.mcp_auth import (
     OPENAI_PINNED_MCP_LABEL,
     OPENAI_TEMPLATE_MCP_LABEL,
     mint_agent_mcp_token,
+    mint_chat_mcp_token,
 )
 from daimon.core.mcp_identity import (
     IdentitySigner,
@@ -102,7 +103,7 @@ from .test_identity_relay_workflow import _person as _workflow_person
 from .test_identity_relay_workflow import _running
 
 type Sessions = async_sessionmaker[AsyncSession]
-type Provider = Literal["claude", "openai", "gemini"]
+type Provider = Literal["claude", "openai", "gemini", "selfhosted"]
 
 PUBLIC: Final = "https://daimon.example.com/mcp"
 ROOM: Final = "chan-1"
@@ -118,10 +119,15 @@ LISTED = SERVER.model_copy(
         "workspaces": frozenset({f"{app}:guild-1" for app in ("discord", "slack", "teams", "web")}),
     }
 )
-PROVIDERS: Final[tuple[Provider, ...]] = ("claude", "openai", "gemini")
+HOSTS: Final[tuple[Provider, ...]] = ("openai", "gemini", "selfhosted")
+PROVIDERS: Final[tuple[Provider, ...]] = ("claude", *HOSTS)
 _LABELS = {"openai": OPENAI_TEMPLATE_MCP_LABEL, "gemini": NO_CONFIRMATION_LABEL}
 #: `test_a_pinned_deployments_own_turn_is_never_labelled_a_templates` holds both to it.
-_PINNED = {"openai": OPENAI_PINNED_MCP_LABEL, "gemini": GEMINI_PINNED_MCP_LABEL}
+_PINNED = {
+    "openai": OPENAI_PINNED_MCP_LABEL,
+    "gemini": GEMINI_PINNED_MCP_LABEL,
+    "selfhosted": "operator-key",
+}
 
 
 @dataclass(frozen=True)
@@ -362,15 +368,33 @@ async def _provider_token(
     seal_ids: Collection[str] = (),
     **claims: Any,
 ) -> str:
-    """What the turn mints and binds (`TemplateMCPCredential.mint`), with `claims` added."""
+    """What the turn mints and binds (`TemplateMCPCredential.mint`, or for a harness
+    `mint_turn_mcp_authorization`), with `claims` added. A `pinned` harness credential is an
+    agent key whose claims say it is a harness turn's."""
+    if provider == "selfhosted":
+        claims["anthropic_disabled"] = True
+    if provider == "selfhosted" and not pinned:
+        async with sessions.begin() as db:
+            token, _, _ = await mint_chat_mcp_token(
+                db, account_id=person.account_id, agent_id=person.agent_id, secret=SECRET,
+                now=dt.datetime.now(dt.UTC), ttl=dt.timedelta(minutes=10), hold=hold,
+                seal_ids=seal_ids, anthropic_disabled=True,
+            )  # fmt: skip
+        return _bound(token, grant, claims)
     async with sessions.begin() as db:
         token = await mint_agent_mcp_token(
             db, account_id=person.account_id, tenant_id=person.tenant_id,
             agent_id=person.agent_id, label=(_PINNED if pinned else _LABELS)[provider],
-            secret=SECRET, template_turn=not pinned, seal_ids=seal_ids,
+            secret=SECRET, template_turn=not pinned,
+            seal_ids=() if provider == "selfhosted" else seal_ids,
             now=dt.datetime.now(dt.UTC), ttl_days=600 / 86400,  # pyright: ignore[reportArgumentType]
-            chat_execution=True, surface="provider_turn", hold=hold,
+            chat_execution=True, hold=hold,
+            surface=None if provider == "selfhosted" else "provider_turn",
         )  # fmt: skip
+    return _bound(token, grant, claims)
+
+
+def _bound(token: str, grant: str, claims: Mapping[str, Any]) -> str:
     signed = pyjwt.decode(token, SECRET, algorithms=["HS256"], options={"verify_exp": False})
     return pyjwt.encode({**signed, "chat_session_id": grant, **claims}, SECRET, algorithm="HS256")
 
@@ -685,7 +709,7 @@ PROVIDER_REFUSALS = {
 }
 
 
-@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize("provider", HOSTS)
 @pytest.mark.parametrize("refusal", PROVIDER_REFUSALS)
 async def test_a_provider_turn_daimon_cannot_vouch_for_sends_nothing(
     db_session_factory: Sessions, provider: Provider, refusal: str
@@ -706,10 +730,11 @@ async def test_a_claude_session_still_uses_a_server_that_names_no_agents(
         assert await case.ask()
 
 
+@pytest.mark.parametrize("provider", ["gemini", "selfhosted"])
 async def test_a_provider_turns_credential_is_refused_at_claudes_route(
-    db_session_factory: Sessions,
+    db_session_factory: Sessions, provider: Provider
 ) -> None:
-    async with _case(db_session_factory, "gemini") as case:
+    async with _case(db_session_factory, provider) as case:
         case.app = case.build()
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=case.app), base_url="https://daimon.example.com"
@@ -803,7 +828,7 @@ async def _woken(
 
 
 @pytest.mark.parametrize("where", PLACES)
-@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize("provider", HOSTS)
 async def test_an_approved_write_is_signed_as_claude_signs_it_for_that_person_there(
     db_session_factory: Sessions, provider: Provider, where: str
 ) -> None:
@@ -827,7 +852,7 @@ async def test_an_approved_write_is_signed_as_claude_signs_it_for_that_person_th
         assert case.upstream.methods().count("tools/call") == 1, "one press runs one call"
 
 
-@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize("provider", HOSTS)
 async def test_a_write_a_queued_turn_asked_for_keeps_that_turns_reason(
     db_session_factory: Sessions, provider: Provider
 ) -> None:
@@ -912,11 +937,12 @@ STOPPED: Final[dict[str, Callable[[Case], Awaitable[None]]]] = {
 }
 
 
+@pytest.mark.parametrize("provider", ["gemini", "selfhosted"])
 @pytest.mark.parametrize("why", STOPPED)
 async def test_a_pressed_call_that_no_longer_matches_its_card_sends_nothing(
-    db_session_factory: Sessions, why: str
+    db_session_factory: Sessions, provider: Provider, why: str
 ) -> None:
-    async with _case(db_session_factory, "gemini") as case:
+    async with _case(db_session_factory, provider) as case:
         card = await _press_write(case)
         await _woken(case, card, meanwhile=STOPPED[why])
         assert case.upstream.requests == [], f"nothing was sent: {case.upstream.methods()}"
@@ -940,7 +966,7 @@ async def test_a_pressed_call_in_a_held_turn_sends_nothing(db_session_factory: S
         assert case.upstream.requests == [] and "held_session" in case.refusals()
 
 
-@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize("provider", HOSTS)
 async def test_a_room_that_closes_after_the_check_is_sent_no_handshake(
     db_session_factory: Sessions, provider: Provider
 ) -> None:
@@ -980,7 +1006,7 @@ async def test_a_room_that_closes_after_the_check_is_sent_no_handshake(
         assert await case.ask()
 
 
-@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize("provider", HOSTS)
 async def test_a_server_that_takes_a_fixed_key_gets_it_from_daimon_alone(
     db_session_factory: Sessions, provider: Provider
 ) -> None:
@@ -1043,7 +1069,7 @@ async def _fires(case: Case, **destination: str) -> tuple[uuid.UUID, uuid.UUID]:
     return routine, execution
 
 
-@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize("provider", HOSTS)
 async def test_a_routines_run_is_signed_as_that_routine_while_it_stays_as_it_began(
     db_session_factory: Sessions, provider: Provider
 ) -> None:
@@ -1063,7 +1089,7 @@ async def test_a_routines_run_is_signed_as_that_routine_while_it_stays_as_it_beg
         assert not await case.ask() and len(case.upstream.requests) == sent, "edited since"
 
 
-@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize("provider", HOSTS)
 async def test_a_queued_turn_in_its_own_thread_is_signed_with_its_reason_and_no_person(
     db_session_factory: Sessions, provider: Provider
 ) -> None:
@@ -1110,7 +1136,7 @@ ROUTINE_REFUSALS = {
 }
 
 
-@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize("provider", HOSTS)
 @pytest.mark.parametrize("refusal", ROUTINE_REFUSALS)
 async def test_a_routines_run_daimon_cannot_prove_sends_nothing(
     db_session_factory: Sessions, provider: Provider, refusal: str
@@ -1121,7 +1147,7 @@ async def test_a_routines_run_daimon_cannot_prove_sends_nothing(
         assert case.upstream.requests == []
 
 
-@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize("provider", HOSTS)
 async def test_a_workflows_step_is_signed_as_that_workflow_until_it_ends(
     db_session: AsyncSession, provider: Provider
 ) -> None:
@@ -1146,7 +1172,7 @@ async def test_a_workflows_step_is_signed_as_that_workflow_until_it_ends(
     case.assert_nothing_leaks()
 
 
-@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize("provider", HOSTS)
 async def test_a_private_workflow_step_sends_the_server_nothing(
     db_session: AsyncSession, provider: Provider
 ) -> None:

@@ -40,6 +40,7 @@ from .relay import (
     Emit,
     EventStream,
     Usage,
+    check_extras,
     fields,
     forward,
     input_estimate,
@@ -305,6 +306,10 @@ class Completions:
             resolved = self.registry.resolve(request.model)
         except UnknownModelError:
             raise CompleteRefused(422, "unknown_model") from None
+        try:
+            check_extras(resolved.provider, False, request.hosts)
+        except HarnessError as exc:
+            raise CompleteRefused(422, exc.kind) from None
         quiet = self.quiet_effort(resolved.qualified_id)
         answer_body = request_body(resolved.provider, resolved.upstream_id, request, quiet)
         body = json.dumps(answer_body).encode()
@@ -381,6 +386,7 @@ class Completions:
             body,
             emit,
             headers=headers,
+            hosts=request.hosts,
             request_id=request.request_id,
             named=named,
         ) as reply:

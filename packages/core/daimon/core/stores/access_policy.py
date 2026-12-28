@@ -37,7 +37,8 @@ from daimon.core.access_policy import (
     tells_people_apart,
 )
 from daimon.core.errors import DaimonError, UserFacingError
-from daimon.core.provider_keys import default_enabled_backends
+from daimon.core.provider_keys import team_providers
+from daimon.core.selfhosted_setup import harness_on
 from daimon.core.session_fence_retry import (
     FenceUnavailable,
     retry_fences,
@@ -53,7 +54,6 @@ from daimon.core.stores.audience_facts import (
 )
 from daimon.core.stores.domain import TenantBackendPolicy
 from mux.contracts.ids import Provider
-from mux.profiles import MANAGED_AGENTS
 from pydantic import ValidationError
 from sqlalchemy import CursorResult, delete, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -301,22 +301,6 @@ async def _roles_supported(
     )
 
 
-async def tenant_default_backends(
-    session: AsyncSession, tenant_id: uuid.UUID
-) -> tuple[Provider, ...]:
-    """The deployment default for this tenant: self-hosted joins it once the tenant has a setup."""
-    setup = await selfhosted_catalog.get_setup(session, tenant_id=tenant_id)
-    return default_enabled_backends(selfhosted_ready=setup is not None)
-
-
-def _with_default_backends(
-    policy: TenantAccessPolicy, default: tuple[Provider, ...]
-) -> TenantAccessPolicy:
-    if policy.enabled_backends == default:
-        return policy
-    return policy.model_copy(update={"enabled_backends": default})
-
-
 async def load_access_policy(
     session: AsyncSession, *, tenant_id: uuid.UUID, report_shadow: bool = True
 ) -> TenantAccessPolicy:
@@ -332,20 +316,14 @@ async def load_access_policy(
     )
 
 
-async def allowed_providers(session: AsyncSession, *, tenant_id: uuid.UUID) -> tuple[Provider, ...]:
-    """The providers the team's agents may run on. Read apart from the policy, so a caller
-    that needs no more never fails on an unreadable policy or feature."""
-    stored = (
-        await session.execute(
-            select(
-                TenantAccessPolicyRecord.enabled_backends,
-                TenantAccessPolicyRecord.enabled_backends_explicit,
-            ).where(TenantAccessPolicyRecord.tenant_id == tenant_id)
-        )
-    ).one_or_none()
-    if stored is None or not stored.enabled_backends_explicit:
-        return await tenant_default_backends(session, tenant_id)
-    return tuple(cast("list[Provider]", stored.enabled_backends))
+async def configured_providers(
+    session: AsyncSession, *, tenant_id: uuid.UUID
+) -> tuple[Provider, ...]:
+    """The providers the team's agents may run on: every one the deployment has configured.
+    Read apart from the policy, so a caller that needs no more never fails on an unreadable
+    one."""
+    setup = await selfhosted_catalog.get_setup(session, tenant_id=tenant_id)
+    return team_providers(tenant_id, selfhosted=setup is not None and harness_on(None))
 
 
 async def selfhosted_allowlist(
@@ -364,12 +342,14 @@ async def selfhosted_allowlist(
 async def load_backend_policy(
     session: AsyncSession, *, tenant_id: uuid.UUID
 ) -> TenantBackendPolicy:
-    """The tenant's provider choices: enabled providers and the self-hosted model allowlist.
+    """The tenant's providers and the self-hosted model list its admin chose.
 
-    `revision` changes whenever either changes, so an editor can refuse a stale write.
+    `revision` changes whenever the policy or that list does, so an editor can refuse a
+    stale write; the providers are the deployment's, never written.
     """
     policy = await load_access_policy(session, tenant_id=tenant_id)
     models = await selfhosted_allowlist(session, tenant_id=tenant_id)
+    providers = await configured_providers(session, tenant_id=tenant_id)
     facts = policy.model_dump(mode="json")
     if models is not None:
         facts["selfhosted_models"] = list(models)
@@ -377,8 +357,7 @@ async def load_backend_policy(
     return TenantBackendPolicy(
         tenant_id=tenant_id,
         revision=hashlib.sha256(digest.encode()).hexdigest(),
-        enabled_backends=policy.enabled_backends,
-        explicit=policy.backends_explicit,
+        providers=providers,
         selfhosted_models=models,
     )
 
@@ -528,21 +507,10 @@ async def _stored_policy_of(
     session: AsyncSession, tenant_id: uuid.UUID, record: TenantAccessPolicyRecord | None
 ) -> TenantAccessPolicy:
     """The stored row as the model reads it; no row is the open default."""
-    default = await tenant_default_backends(session, tenant_id)
     if record is None:
-        return _with_default_backends(OPEN_ACCESS_POLICY, default)
-    payload = cast(object, record.policy)
-    if isinstance(payload, dict):
-        if "enabled_backends" in payload or "backends_explicit" in payload:
-            raise AccessPolicyUnreadable(tenant_id=tenant_id)
-        explicit = record.enabled_backends_explicit
-        payload = {
-            **cast("dict[str, Any]", payload),
-            "enabled_backends": record.enabled_backends if explicit else list(default),
-            "backends_explicit": explicit,
-        }
+        return OPEN_ACCESS_POLICY
     try:
-        policy = TenantAccessPolicy.model_validate(payload)
+        policy = TenantAccessPolicy.model_validate(record.policy)
         _check_spaces(policy)
     except (ValidationError, ValueError) as exc:
         raise AccessPolicyUnreadable(tenant_id=tenant_id) from exc
@@ -559,8 +527,7 @@ def _row_digest(record: TenantAccessPolicyRecord | None) -> str:
     """A digest of the stored row's content; no row is its own value."""
     if record is None:
         return "none"
-    content = [record.policy, record.enabled_backends, record.enabled_backends_explicit]
-    raw = json.dumps(content, sort_keys=True, separators=(",", ":"), default=str)
+    raw = json.dumps(record.policy, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
@@ -673,15 +640,6 @@ async def set_access_policy(
         if "mcp_servers" in stored_space:
             stored_space["mcp_servers"] = spec.to_json()["mcp_servers"]
     await _role_lists_changed(session, tenant_id, policy)
-    # A list that differs from the deployment default is a choice even when the
-    # caller rebuilt the policy from a defaulted one (a model_dump round trip).
-    explicit = payload.pop("backends_explicit") or tuple(policy.enabled_backends) != (
-        await tenant_default_backends(session, tenant_id)
-    )
-    # A tenant on the deployment default keeps following it: its loaded default is
-    # never written back as a choice, and older builds read Anthropic only.
-    chosen = payload.pop("enabled_backends")
-    backends = chosen if explicit else [MANAGED_AGENTS.provider]
     # Older readers already imply the default admin bypass and forbid unknown keys.
     if policy.invoker_admin_bypass:
         payload.pop("invoker_admin_bypass")
@@ -703,15 +661,11 @@ async def set_access_policy(
         .values(
             tenant_id=tenant_id,
             policy=payload,
-            enabled_backends=backends,
-            enabled_backends_explicit=explicit,
         )
         .on_conflict_do_update(
             index_elements=[TenantAccessPolicyRecord.tenant_id],
             set_={
                 "policy": payload,
-                "enabled_backends": backends,
-                "enabled_backends_explicit": explicit,
                 "updated_at": func.now(),
             },
         )

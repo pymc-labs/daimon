@@ -17,8 +17,17 @@ from daimon.core.defaults.skills import resolve_custom_skill_titles
 from daimon.core.mux_backend import resource_scope
 from daimon.core.skills import selfhosted
 from daimon.core.skills.add import add_agent_skill
-from daimon.core.skills.ingest import SkillBundle, SkillIngestError, bundle_from_files
-from daimon.core.skills.selfhosted import add_selfhosted_skill
+from daimon.core.skills.ingest import (
+    SkillBundle,
+    SkillIngestError,
+    bundle_from_files,
+    bundle_from_stored,
+)
+from daimon.core.skills.selfhosted import (
+    add_library_skill,
+    add_library_version,
+    add_selfhosted_skill,
+)
 from daimon.core.stores.domain import ChannelSkillRow
 from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
@@ -56,7 +65,7 @@ async def allow(_agent: Agent) -> None:
     return None
 
 
-async def world(factory: Factory, pins: tuple[SkillRef, ...] = ()):
+async def world(factory: Factory, pins: tuple[SkillRef, ...] = (), *, provider: str = "selfhosted"):
     async with factory() as db, db.begin():
         tenant = await make_tenant(db)
         account = await make_account(db, tenant=tenant)
@@ -65,7 +74,7 @@ async def world(factory: Factory, pins: tuple[SkillRef, ...] = ()):
         scope,
         AgentSpec(
             name="helper",
-            model=ModelRef(provider="selfhosted", id="gpt-6-luna"),
+            model=ModelRef(provider=provider, id="gpt-6-luna"),
             skills=pins,
         ),
         key="create",
@@ -229,6 +238,66 @@ async def test_every_surface_reaches_the_catalog_through_add_agent_skill(
 
     assert result.action == "created"
     assert (await pins(db_session_factory, scope, agent))[0].id == result.skill_id
+
+
+@pytest.mark.parametrize("provider", ["selfhosted", "openai", "gemini"])
+async def test_every_record_agent_takes_a_skill_with_no_anthropic_call(
+    db_session_factory: Factory, provider: str
+) -> None:
+    tenant, account, scope, agent = await world(db_session_factory, provider=provider)
+
+    async def recheck(_facts: object) -> None:
+        return None
+
+    added = await add_agent_skill(
+        build_fake_anthropic(MARouter().dispatch),
+        db_session_factory,
+        tenant_id=tenant,
+        agent=ma_agent(id=agent.ref.id, name="helper"),
+        agent_name="helper",
+        bundle=bundle(),
+        origin="pasted",
+        added_by_account_id=account,
+        recheck=recheck,
+    )
+
+    assert added.newly_attached
+    pin = SkillRef(id=added.skill_id, version="1")
+    assert await pins(db_session_factory, scope, agent) == (pin,)
+    record = await SelfHostedAgents(db_session_factory).retrieve(scope, agent.ref)
+    archive = await session_skills.source_skill_archive(
+        db_session_factory,
+        build_fake_anthropic(MARouter().dispatch),
+        scope=scope,
+        record=record,
+        skill_id=pin.id,
+        version="1",
+    )
+    assert bundle_from_stored(archive).preview.name == "notes", "its turn reads the same bytes"
+
+
+@pytest.mark.parametrize("provider", ["selfhosted", "openai"])
+async def test_a_catalog_skill_attached_without_a_version_gets_its_newest(
+    db_session_factory: Factory, provider: str
+) -> None:
+    """As importing a repository to the library and an agent does with no Anthropic key."""
+    tenant, _, scope, agent = await world(db_session_factory, provider=provider)
+    created = await add_library_skill(db_session_factory, scope, bundle())
+    await add_library_version(db_session_factory, scope, created.id, bundle(body="Changed."))
+
+    await mux_compat.update_agent(
+        None,
+        agent.ref.id,
+        version=1,
+        payload={"skills": [{"type": "custom", "skill_id": created.id}]},
+        scope=scope,
+        records=db_session_factory,
+    )
+
+    pinned = await pins(db_session_factory, scope, agent)
+    assert [(pin.id, pin.version) for pin in pinned] == [(created.id, "2")], (
+        "a turn loads only a concrete version"
+    )
 
 
 async def test_a_channel_adds_a_stored_skill_within_the_caps(

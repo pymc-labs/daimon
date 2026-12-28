@@ -33,11 +33,6 @@ from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.stores import usage_events
-from daimon.core.stores.access_policy import (
-    load_access_policy,
-    policy_write_transaction,
-    set_access_policy,
-)
 from daimon.core.stores.domain import Platform
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.thread_model_flow import thread_pick_result
@@ -115,20 +110,6 @@ class World:
         self.start()
 
 
-async def enable_backend(world: World, tenant_id: UUID, backend: str) -> None:
-    """An owner turning another model provider on for the workspace."""
-    async with policy_write_transaction(world.sessions, tenant_id=tenant_id) as session:
-        policy = await load_access_policy(session, tenant_id=tenant_id)
-        if backend not in policy.enabled_backends:
-            enabled = {
-                **policy.model_dump(),
-                "enabled_backends": (*policy.enabled_backends, backend),
-            }
-            await set_access_policy(
-                session, tenant_id=tenant_id, policy=type(policy).model_validate(enabled)
-            )
-
-
 async def _backends(
     world: World, tenant_id: UUID, platform: Platform, user_id: str
 ) -> tuple[AgentBackendService, BackendActor]:
@@ -166,9 +147,8 @@ async def set_agent_backend(
 async def switch_to(
     world: World, tenant_id: UUID, provider: Provider, *, platform: Platform, user_id: str
 ) -> None:
-    """Turn `provider` on and move the default agent onto it; Anthropic needs neither."""
+    """Move the default agent onto `provider`; Anthropic needs no move."""
     if provider != "anthropic":
-        await enable_backend(world, tenant_id, provider)
         await set_agent_backend(
             world, tenant_id, platform=platform, user_id=user_id, backend=provider
         )

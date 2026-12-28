@@ -119,7 +119,7 @@ def test_picks_and_turn_options_all_follow_the_catalog_entry(
     )
     offer = ModelOffer(
         TenantBackendPolicy(
-            tenant_id=setup.tenant_id, revision="1", enabled_backends=("anthropic", "selfhosted")
+            tenant_id=setup.tenant_id, revision="1", providers=("anthropic", "selfhosted")
         ),
         SelfhostedOffer(setup, (model,)),
     )

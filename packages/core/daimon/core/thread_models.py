@@ -47,8 +47,9 @@ from daimon.core.stores.thread_models import (
     set_thread_model,
 )
 from mux.contracts.config import DEFAULT_BACKEND, ConfigRevision, ResolvedBackend
-from mux.contracts.ids import ModelRef, Provider
-from mux.profiles import fixed_default_model, open_models
+from mux.contracts.ids import PROVIDERS, ModelRef, Provider
+from mux.profiles import fixed_default_model, open_models, selectable_models
+from mux.profiles.selfhosted import LOOP
 from mux.state.store import ConfigRevisionConflict
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -155,7 +156,17 @@ class ThreadModelRefused(UserFacingError):
 
 
 def model_label(model_id: str) -> str:
-    return MODEL_DISPLAY_NAMES.get(model_id, model_id)
+    """A model id as cards and lists name it: Claude's short name ("Opus 5.5"), another
+    provider's full one ("GPT-6 Luna"), a self-hosted model's own ("GLM 5.3 Flash"), and an
+    id nobody knows as it is."""
+    if model_id in MODEL_DISPLAY_NAMES:
+        return MODEL_DISPLAY_NAMES[model_id]
+    if "/" in model_id:
+        return model_name(ModelRef(provider=LOOP.provider, id=model_id))
+    for provider in PROVIDERS:
+        if provider != DEFAULT_BACKEND and model_id in selectable_models(provider):
+            return model_name(ModelRef(provider=provider, id=model_id))
+    return model_id
 
 
 def resolve_choice(choice: str) -> str | None:

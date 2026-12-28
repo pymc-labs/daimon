@@ -479,7 +479,7 @@ EXEMPT: dict[str, str] = {
     "report_routine_problem": _SCHEDULED,
     "request_agent_key": _CARD,
     "request_github_access": _CARD,
-    "request_provider_allowlist": _TENANT,
+    "request_selfhosted_models": _TENANT,
     "restore_library_skill_version": _NEW,
     "resume_watch": _SCHEDULED,
     "revoke_admin": _TENANT,

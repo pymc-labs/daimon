@@ -270,9 +270,8 @@ class TenantAccessPolicyRecord(Base):
         JSONB, server_default=text("'[\"anthropic\"]'::jsonb")
     )
     updated_at: Mapped[TsNow]
-    # False: an admin never chose; the tenant follows the deployment default
-    # (`default_enabled_backends`) and `enabled_backends` keeps Anthropic only,
-    # which older builds still read safely.
+    # Unread, like `enabled_backends`: a provider is on wherever the deployment has it
+    # configured. Kept because the release before still reads both; never written.
     enabled_backends_explicit: Mapped[FalseFlag]
     # The self-hosted model globs an admin allows, in order; NULL allows every offered model.
     selfhosted_models: Mapped[list[str] | None] = mapped_column(JSONB)
@@ -5630,6 +5629,8 @@ class AgentBackendRevisionRecord(Base):
     effort: Mapped[str | None]
     # Set only by revisions from before 0276; the setup and catalog now pick the model.
     environment: Mapped[str | None]
+    # Who may run the agent's model, as a `HostRule`; null for any host.
+    hosts: Mapped[Any | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class AgentOwner(Base):
@@ -6206,7 +6207,8 @@ class SelfHostedEnvironmentRecord(Base):
 
 
 class SelfHostedSetup(Base):
-    """A tenant's one harness: where it is, how it is reached and its defaults.
+    """A tenant's own harness: where it is, how it is reached and its defaults. A tenant with
+    no row uses the deployment's (`selfhosted_setup.deployment_setup`).
 
     Written only by the operator's setup command. `harness_origin` is the trust anchor:
     the environment record's harness URL must have this origin before `auth_ref` (the
@@ -6235,8 +6237,8 @@ class SelfHostedSetup(Base):
     updated_at: Mapped[TsNow]
 
 
-class SelfHostedModel(Base):
-    """One model a tenant's harness offers, from its `GET /v0/models`.
+class _HarnessModelColumns:
+    """What a harness's `GET /v0/models` says of one model.
 
     Prices are USD per million tokens, `price_web_search` per search and `price_request`
     per request. A NULL cache-write rate means no cache-write stage. The long-context
@@ -6244,23 +6246,6 @@ class SelfHostedModel(Base):
     times the multipliers.
     """
 
-    __tablename__ = "selfhosted_models"
-    __table_args__ = (
-        CheckConstraint("length(model_id) <= 200", name="ck_selfhosted_models_id_length"),
-        CheckConstraint(
-            "price_source IN ('reported', 'table', 'free')", name="ck_selfhosted_models_source"
-        ),
-        CheckConstraint(
-            "(long_context_above_tokens IS NULL) = (long_context_input_multiplier IS NULL)"
-            " AND (long_context_above_tokens IS NULL) = (long_context_output_multiplier IS NULL)",
-            name="ck_selfhosted_models_long_context",
-        ),
-        Index("ix_selfhosted_models_fetched_at", "tenant_id", "environment_id", "fetched_at"),
-    )
-
-    tenant_id: Mapped[TenantPk]
-    environment_id: Mapped[str] = mapped_column(primary_key=True)
-    model_id: Mapped[str] = mapped_column(primary_key=True)
     name: Mapped[str]
     provider: Mapped[str]
     context_window: Mapped[int | None]
@@ -6279,6 +6264,47 @@ class SelfHostedModel(Base):
     price_source: Mapped[str]
     price_as_of: Mapped[date]
     fetched_at: Mapped[datetime]
+
+
+def _harness_model_checks(table: str) -> tuple[CheckConstraint, ...]:
+    return (
+        CheckConstraint("length(model_id) <= 200", name=f"ck_{table}_id_length"),
+        CheckConstraint("price_source IN ('reported', 'table', 'free')", name=f"ck_{table}_source"),
+        CheckConstraint(
+            "(long_context_above_tokens IS NULL) = (long_context_input_multiplier IS NULL)"
+            " AND (long_context_above_tokens IS NULL) = (long_context_output_multiplier IS NULL)",
+            name=f"ck_{table}_long_context",
+        ),
+    )
+
+
+class SelfHostedHarnessModel(_HarnessModelColumns, Base):
+    """One model a harness offers, stored once for every team on that harness: the same
+    address reached with the same token."""
+
+    __tablename__ = "selfhosted_harness_models"
+    __table_args__ = _harness_model_checks("selfhosted_harness_models")
+
+    harness_origin: Mapped[str] = mapped_column(primary_key=True)
+    auth_ref: Mapped[str] = mapped_column(primary_key=True)
+    model_id: Mapped[str] = mapped_column(primary_key=True)
+    # Who runs it, as `ModelHost`s; null when the harness can't say or can't hold it to them.
+    hosts: Mapped[Any | None] = mapped_column(JSONB(none_as_null=True))
+
+
+class SelfHostedModel(_HarnessModelColumns, Base):
+    """Unread: `SelfHostedHarnessModel` replaced it. Only the release before that one reads
+    and writes these per-team rows."""
+
+    __tablename__ = "selfhosted_models"
+    __table_args__ = (
+        *_harness_model_checks("selfhosted_models"),
+        Index("ix_selfhosted_models_fetched_at", "tenant_id", "environment_id", "fetched_at"),
+    )
+
+    tenant_id: Mapped[TenantPk]
+    environment_id: Mapped[str] = mapped_column(primary_key=True)
+    model_id: Mapped[str] = mapped_column(primary_key=True)
 
 
 class SelfHostedMemoryStore(Base):

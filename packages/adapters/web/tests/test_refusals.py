@@ -38,14 +38,14 @@ def test_a_spent_daily_budget_card_says_what_chat_says(
     assert "midnight UTC" in card.help, "the card says when it resets"
 
 
-def test_a_team_without_self_hosted_setup_card_says_to_run_init() -> None:
+def test_a_team_without_self_hosted_setup_card_says_what_to_connect() -> None:
     card = refusal_for(
         AdmissionDenied(
             reason="backend_unsupported", cause="provider_not_configured", provider="selfhosted"
         )
     )
-    assert card.title == "Self-hosted models aren't set up for this workspace."
-    assert "daimon selfhosted init" in card.help, "the card tells the operator what to run"
+    assert card.title == "Self-hosted models aren't set up on this Daimon install yet."
+    assert "harness" in card.help, "the card names what the operator connects"
 
 
 def test_a_busy_or_missing_agent_server_card_reads_the_same_in_a_new_and_an_old_chat() -> None:

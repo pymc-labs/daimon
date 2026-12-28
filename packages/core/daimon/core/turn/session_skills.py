@@ -301,7 +301,8 @@ async def source_skill_archive(
         catalog = PostgresNeutralCatalog(
             sessionmaker, provider="selfhosted", account_scope_id=scope.tenant_id
         )
-        pin = SkillRef(id=skill_id, version=version, source="custom")
+        pins = (p for p in record.spec.skills or () if (p.id, p.version) == (skill_id, version))
+        pin = next(pins, SkillRef(id=skill_id, version=version, source="custom"))
         try:
             stored = await catalog.get_agent_skill(scope, record, pin)
         except (MuxError, SQLAlchemyError) as error:

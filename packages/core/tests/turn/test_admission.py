@@ -34,7 +34,7 @@ from daimon.core.scope import ChannelScopeRef
 from daimon.core.stores import connection_moves, connections, external_ids
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, set_access_policy
 from daimon.core.stores.accounts import set_role
-from daimon.core.stores.domain import FeatureTarget, FundingMode, Role, TenantRow
+from daimon.core.stores.domain import FeatureTarget, FundingMode, HostRule, Role, TenantRow
 from daimon.core.stores.external_ids import EMAIL, IMPORTED, ExternalId
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.scoped_config_read import get_scope
@@ -1515,6 +1515,38 @@ def _admittable_router(tenant: TenantRow) -> MARouter:
     )
 
 
+async def test_a_turn_of_an_agent_held_to_hosts_never_starts_on_another_provider(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """Wherever the turn's provider came from: here the agent's own choice is not read at all."""
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.stores import agent_backends
+
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    await agent_backends.put_revision(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_1"),
+        local=1,
+        backend="selfhosted",
+        digest="d",
+        previous_local=None,
+        agent_name="daimon",
+        preview_digest="p",
+        model="gateway/a",
+        hosts=HostRule(no_retention=True),
+    )
+    await db_session.commit()
+    deps = _deps(
+        sessionmaker=db_session_factory, defaults_root=tmp_path, router=_admittable_router(tenant)
+    )
+    with pytest.raises(AdmissionDenied) as refused:
+        await admit_chat(deps, tenant, now=_NOW)
+    assert (refused.value.reason, refused.value.cause) == ("backend_unsupported", "host_rule")
+
+
 async def test_a_channel_deployment_is_refused_where_a_channel_switched_a_tool_off(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -2409,7 +2441,7 @@ async def test_hub_admin_can_admit_a_pinned_gemini_agent(
 
     tenant = await _seed_admittable_tenant(
         db_session,
-        policy=_PIN_DAIMON.model_copy(update={"enabled_backends": ("anthropic", "gemini")}),
+        policy=_PIN_DAIMON,
     )
     await agent_backends.put_revision(
         db_session,

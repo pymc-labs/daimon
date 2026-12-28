@@ -24,6 +24,7 @@ from daimon.core.channel_backend import answering_agent, effective_thread_backen
 from daimon.core.config import Settings, ThreadParticipationSettings
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.snapshot import FeaturePlace, place_feature
+from daimon.core.model_hosts import agent_host_rule
 from daimon.core.rule_views import is_thread_turn_refused
 from daimon.core.scope import DeploymentDefault
 from daimon.core.selfhosted_models import SelfhostedSideCalls, open_side_calls
@@ -155,6 +156,9 @@ class ParticipationGates:
                 daimon_record=agent is not None and agent.daimon_record,
             )
             selfhosted = backend == "selfhosted"
+            held = agent is not None and (
+                await agent_host_rule(session, tenant_id, agent.agent_id) is not None
+            )
             in_window = await count_auto_responses_since(
                 session,
                 tenant_id=tenant_id,
@@ -204,9 +208,16 @@ class ParticipationGates:
         ):
             log.info("thread_participation.skipped", reason="agent_refused", thread_id=thread_id)
             return False
+        if held and not selfhosted:
+            log.info("thread_participation.skipped", reason="hosts", thread_id=thread_id)
+            return False
         provider = backend if selfhosted else None
         async with open_side_calls(
-            self._sessionmaker, tenant_id, provider, settings=self._deployment
+            self._sessionmaker,
+            tenant_id,
+            provider,
+            agent_id=agent.agent_id if agent is not None else None,
+            settings=self._deployment,
         ) as side_calls:
             if selfhosted and side_calls is None:
                 log.info("thread_participation.skipped", reason="selfhosted", thread_id=thread_id)

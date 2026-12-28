@@ -78,9 +78,7 @@ def test_a_skill_loss_shows_its_name_on_every_surface() -> None:
     )
     drops = ("skill:skill_01a", "skill:skill_01b")
     assert switch_losses(drops, agent)[0] == ("pdf-tools", "skill_01b"), "named, else its id"
-    policy = TenantBackendPolicy(
-        tenant_id=agent.tenant_id, enabled_backends=("gemini",), revision="r"
-    )
+    policy = TenantBackendPolicy(tenant_id=agent.tenant_id, providers=("gemini",), revision="r")
     preview = compatibility_preview(agent, "gemini", policy, declared_drops=drops)
     assert preview.unsupported_skills == ("pdf-tools", "skill_01b"), "the card shows the name"
     assert drop_words(drops, preview.skill_names) == (

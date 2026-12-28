@@ -107,8 +107,8 @@ a destination sends its files with its result, through the same uploader (see
 [routines](routines.md#generated-files)).
 
 Files over 200 MB are not uploaded. The thread gets a notice naming
-the file and offering a smaller version. Self-hosted turns skip this sweep, and
-agents deliver files through the MCP message tools instead. A watch report
+the file and offering a smaller version. A self-hosted reply sends its own files, up to
+[32 MB each](self-hosted-harness.md#know-the-limits). A watch report
 rechecks access before every post, edit and upload, and stops at the first
 refusal.
 

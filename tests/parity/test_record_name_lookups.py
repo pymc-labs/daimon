@@ -31,6 +31,9 @@ ALL_NAMED_ENVIRONMENTS: dict[str, str] = {
         "a channel's pick serves Claude's agents and Daimon's own, so its network is open "
         "when either environment of the name is"
     ),
+    "core/daimon/core/turn/selfhosted_records.py": (
+        "the first of Daimon's own agents in an environment gets a record of Anthropic's one"
+    ),
     "core/daimon/core/environment_admin.py": "a create asks whether the name is taken",
     "core/daimon/core/defaults/reconcile_environments.py": (
         "the defaults apply reconciles Anthropic's environments, with no records"

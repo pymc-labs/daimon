@@ -148,6 +148,10 @@ def test_family_shorthand_never_means_the_pricier_fast_preset():
         ("gemini", "gemini-4-hydrogen", "Gemini 4 Hydrogen"),
         ("gemini", "gemini-4-neon", "Gemini 4 Neon"),
         ("gemini", "gemini-3.8-flash", "Gemini 3.8 Flash"),
+        ("selfhosted", "openrouter/z-ai/glm-5.3-flash", "GLM 5.3 Flash"),
+        ("selfhosted", "openrouter/qwen/qwen3-30b-a3b", "Qwen3 30B A3B"),
+        ("selfhosted", "openrouter/google/gemma-4-9b:free", "Gemma 4 9B (free)"),
+        ("selfhosted", "openrouter/moonshotai/kimi-k3-0905", "Kimi K3 0905"),
     ],
 )
 def test_model_names_are_the_ones_people_say(provider, model_id, name):

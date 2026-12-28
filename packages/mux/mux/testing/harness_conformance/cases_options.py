@@ -16,6 +16,7 @@ from mux.drivers.selfhosted.wire import (
     ActionRequest,
     CompleteRequest,
     FilePart,
+    HostRule,
     Repository,
     SteerRequest,
     TextPart,
@@ -26,7 +27,7 @@ from ..fake_model_server import RecordedRequest, Usage, call_tool, say
 from ..fake_model_server.script import as_dict, as_list
 from .target import CaseContext, check
 
-NEW_TURN_FIELDS = {"effort", "repositories", "secrets", "web_search", "workers"}
+NEW_TURN_FIELDS = {"effort", "hosts", "repositories", "secrets", "web_search", "workers"}
 
 
 def refused_as_unsupported(response: httpx.Response) -> bool:
@@ -77,6 +78,7 @@ async def capabilities(ctx: CaseContext) -> None:
         "command_limit": ctx.turn_request(command_s=30),
         "search_tools": ctx.turn_request(tool_policy={"glob": "auto"}),
         "providers": ctx.turn_request(model=unknown_model),
+        "hosts": ctx.turn_request(model=unknown_model, hosts=HostRule(only=["probe"])),
     }
     probes: dict[str, Callable[[], Awaitable[httpx.Response]]] = {
         name: partial(_turn_probe, ctx, request) for name, request in turns.items()
@@ -106,7 +108,7 @@ async def capabilities(ctx: CaseContext) -> None:
         "deny_message": (404, None),
         "providers": (422, "unknown_model"),
     }
-    served["complete"] = served["providers"]
+    served["complete"] = served["hosts"] = served["providers"]
     served["workspace"] = (200, None)
     for name, send in probes.items():
         response = await send()

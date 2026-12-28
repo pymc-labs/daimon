@@ -29,10 +29,12 @@ class SelfHostedCompletions:
     An effort the harness does not take is dropped, as on a turn.
 
     Each call sends a new request id, so a retry is a new, separately billed request. A send
-    cut off on the way is followed up by that id, so a call the harness ran is billed."""
+    cut off on the way is followed up by that id, so a call the harness ran is billed.
+    `hosts` are the only ones that may run any of its calls."""
 
-    def __init__(self, transport: DirectTransport) -> None:
+    def __init__(self, transport: DirectTransport, hosts: wire.HostRule | None = None) -> None:
         self._transport = transport
+        self._hosts = hosts
         self._capabilities: frozenset[str] | None = None
 
     async def complete(
@@ -63,6 +65,7 @@ class SelfHostedCompletions:
             prompt=prompt,
             max_tokens=max_tokens,
             effort=effort or "none",
+            hosts=self._hosts,
         )
         if missing := wire.required_capabilities(request) - self._capabilities:
             raise refusal((), missing)
