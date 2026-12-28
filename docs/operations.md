@@ -93,10 +93,6 @@ to 60 seconds for active turns, then cancel remaining deliveries. On restart
 Daimon recovers finished answers or marks interrupted cards. Allow extra
 time when recreating services.
 
-<!-- knowledge: web -->
-The web app stays reachable while its turns finish.
-<!-- /knowledge -->
-
 ```bash
 docker compose up -d --remove-orphans --timeout 95
 ```
@@ -305,10 +301,6 @@ including records from libraries. `event` is the message. Each line has
 `process`, `logger`, `level`, `severity`, `timestamp` and, for errors, a
 structured `exception` list. After SIGTERM or SIGINT, lines also carry
 `shutting_down: true`. Redaction applies to every line.
-
-<!-- knowledge: web -->
-The web app writes the same lines.
-<!-- /knowledge -->
 
 These events carry identifiers, counts and durations, never message text:
 
