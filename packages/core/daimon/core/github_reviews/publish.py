@@ -19,8 +19,9 @@ from daimon.core.github_reviews.diffs import diff_lines
 from daimon.core.github_reviews.findings import Finding, Review, storable_text
 
 _HIDDEN = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\U000e0000-\U000e007f]")
+_BOT_NAMES = r"(?:cursor|bugbot|codex|claude|coderabbit\w*|copilot|daimon|dependabot)"
 _BOT_COMMAND = re.compile(
-    r"^(\s*(?:[>*-]\s*)*)(/\w[\w-]*|(?:cursor|bugbot|codex|claude|coderabbit\w*|copilot|daimon)\b"
+    rf"^([ \t]*(?:[>*-][ \t]*)*)(/\w[\w-]*|@{_BOT_NAMES}\b|{_BOT_NAMES}\b"
     r"[ :]+(?:review|run|fix|resolve|approve|merge|apply)\b)",
     re.I | re.M,
 )
@@ -124,8 +125,8 @@ class ReviewRequest:
 def clean(text: str, limit: int = 6000) -> str:
     """Break live GitHub syntax in one piece, then cut it.
 
-    The command rule catches a line-start slash command or a named bot followed
-    by review, run, fix, resolve, approve, merge, or apply. It acts inside code
+    The command rule catches a line-start slash command, an @-named bot, or a
+    named bot followed by review, run, fix, resolve, approve, merge, or apply. It acts inside code
     too because bots can read the raw comment. Hidden controls and HTML comments
     are also removed inside code. Inline code may retain an invisible break after
     @, #, <, :, &, GH, www, or ] before ( or :. Full repository commit hashes
@@ -471,4 +472,4 @@ def without_lines(request: ReviewRequest, review: Review) -> ReviewRequest:
 
 
 def build_answer(text: str, ask_id: UUID, *, counts: MutableMapping[str, int] | None = None) -> str:
-    return finish_text(clean(text, 20_000), "\n\n" + mark(ask_id), counts=counts)
+    return finish_text(clean(text.lstrip(), 20_000), "\n\n" + mark(ask_id), counts=counts)

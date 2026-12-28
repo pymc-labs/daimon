@@ -222,11 +222,65 @@ def test_long_homogeneous_model_text_finishes_promptly(name: str, raw: str) -> N
 
 
 @pytest.mark.parametrize(
-    "command", ["/merge", "- /approve now", "> codex review", "Claude: fix it"]
+    "command",
+    [
+        "/merge",
+        "- /approve now",
+        "> codex review",
+        "Claude: fix it",
+        "@codex review",
+        "@claude fix the failing test",
+        "@copilot fix",
+        "@cursor review",
+        "@dependabot merge",
+        "@dependabot",
+    ],
 )
 def test_model_text_starts_no_other_bot(command: str) -> None:
     line = clean(command)
     assert "`" in line, f"{command!r} should be shown as code, got {line!r}"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "@codex review",
+        "@claude fix the failing test",
+        "@copilot fix",
+        "@cursor review",
+        "@dependabot merge",
+    ],
+)
+@pytest.mark.parametrize("block", ["```text\n{}\n```", "    {}"])
+def test_bot_mention_stays_broken_in_code_blocks(command: str, block: str) -> None:
+    posted = finish_text(clean(block.format(command)))
+    assert f"`{command.split()[0]}`" in posted
+    assert not re.search(r"(?m)^\s*@(?:codex|claude|copilot|cursor|dependabot)\b", posted)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "@codex review",
+        "@claude fix the failing test",
+        "@copilot fix",
+        "@cursor review",
+        "@dependabot merge",
+    ],
+)
+def test_bot_mention_stays_broken_in_review_line_comment(command: str) -> None:
+    review = Review(
+        findings=[Finding(path="a.py", line=1, title="Bot", body=f"```text\n{command}\n```")]
+    )
+    payload = build_review(
+        review, anchors={"a.py": {1}}, sha="a" * 40, ask_id=ASK_ID, ran_code=True, moved=False
+    ).payload()
+    comments = cast(list[dict[str, object]], payload["comments"])
+    assert f"`{command.split()[0]}`" in str(comments[0]["body"])
+
+
+def test_answer_leading_indentation_cannot_turn_into_a_mention() -> None:
+    assert not build_answer("    @victim", ASK_ID).lstrip().startswith("@victim")
 
 
 def test_cr_commands_and_suggestion_newline_are_not_misread() -> None:
