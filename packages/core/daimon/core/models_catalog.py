@@ -19,6 +19,7 @@ from daimon.core.agent_model_names import (
     agent_catalog,
     catalog_order,
     model_name,
+    name_key,
     resolve_model,
 )
 from daimon.core.channel_backend import (
@@ -264,14 +265,49 @@ def option_value(value: str) -> str:
     return "#" + hashlib.sha256(value.encode()).hexdigest()[:32]
 
 
+#: The most names a refusal lists when a word fits many self-hosted models.
+_NAMED_AT_MOST: Final = 8
+
+
+def named_selfhosted_model(value: str, *, offer: ModelOffer | None) -> ModelRef | None:
+    """The self-hosted model `value` names: its id or its name, or the only one with all its
+    words. None for no such model; raises `AmbiguousModel` when several fit.
+
+    There is no "latest of a family" here: a gateway lists many makers' models, and a word
+    they share ("flash") means none of them.
+    """
+    models = offer.selfhosted.models if offer is not None and offer.selfhosted else ()
+    said = value.strip().casefold()
+    key = name_key(value)
+    words = set(key.split())
+    if not words:
+        return None
+    # A gateway writes "Maker: Model" and "gateway/maker/model"; people say the last part.
+    exact = [m for m in models if said in (m.id.casefold(), m.name.casefold())] or [
+        m
+        for m in models
+        if key in (name_key(m.name.rpartition(": ")[2]), name_key(m.id.rpartition("/")[2]))
+    ]
+    fits = exact or [m for m in models if words <= set(name_key(f"{m.name} {m.id}").split())]
+    if len(fits) > 1:
+        rest = len(fits) - _NAMED_AT_MOST
+        raise AmbiguousModel(
+            f'"{value}" could mean '
+            + ", ".join(m.name for m in fits[:_NAMED_AT_MOST])
+            + (f" and {rest} more" if rest > 0 else "")
+            + ". Choose a model by name."
+        )
+    return ModelRef(provider=SELFHOSTED, id=fits[0].id) if fits else None
+
+
 def catalog_model(value: str, *, offer: ModelOffer | None) -> ModelRef:
     """The catalog model `value` names (`provider:id`, an `option_value` key, an id or a name).
 
-    Raises `AgentBackendRefused("model_not_selectable")` for anything else, or
-    `AmbiguousModel` when a name matches several.
+    A listed name or id means that model. Any other words mean a built-in model where one
+    fits, else a self-hosted one. Raises `AgentBackendRefused("model_not_selectable")` for
+    anything else, or `AmbiguousModel` when a name matches several.
     """
     choices = list_model_choices(offer=offer, default=None)
-    available = [choice.model for choice in choices]
     if value.startswith("#"):
         keyed = next((c.model for c in choices if option_value(c.value) == value), None)
         if keyed is None:
@@ -279,13 +315,22 @@ def catalog_model(value: str, *, offer: ModelOffer | None) -> ModelRef:
         return keyed
     provider, sep, model_id = _replaced(value.strip()).partition(":")
     if sep and provider in PROVIDERS:
-        ref = next((m for m in available if (m.provider, m.id) == (provider, model_id)), None)
+        wanted = (provider, model_id)
+        ref = next((c.model for c in choices if (c.provider, c.id) == wanted), None)
         if ref is None:
             raise AgentBackendRefused("model_not_selectable")
         return ref
+    said = value.strip().casefold()
+    listed = [c.model for c in choices if said in (c.id.casefold(), c.label.casefold())]
+    if len(listed) == 1:
+        return listed[0]
+    built_in = [c.model for c in choices if c.provider != SELFHOSTED]
     try:
-        return resolve_model(value, available=available)
+        return resolve_model(value, available=built_in)
     except AmbiguousModel:
         raise
     except ValueError as err:
-        raise AgentBackendRefused("model_not_selectable") from err
+        named = named_selfhosted_model(value, offer=offer)
+        if named is None:
+            raise AgentBackendRefused("model_not_selectable") from err
+        return named

@@ -84,6 +84,21 @@ async def keyless_model(
     return ModelRef(provider=target, id=model)
 
 
+async def _offered_model(
+    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, model_id: str
+) -> ModelRef | None:
+    """The tenant's self-hosted model with exactly this id. Never by name: a seeded spec's
+    built-in model must not become a gateway's paid copy of it."""
+    from daimon.core.models_catalog import SELFHOSTED
+    from daimon.core.selfhosted_models import load_model_offer
+
+    async with sessions() as session:
+        offer = await load_model_offer(session, tenant_id, settings=None, now=datetime.now(UTC))
+    if offer.selfhosted is None or offer.selfhosted.get(model_id) is None:
+        return None
+    return ModelRef(provider=SELFHOSTED, id=model_id)
+
+
 def owned_scope(tenant_id: uuid.UUID, account_id: uuid.UUID | None) -> Scope:
     """The record write scope: the owning account, or the deployment operator."""
     if account_id is not None:
@@ -242,7 +257,9 @@ async def reconcile_owned_agent(
         raise SpecError(refusal)
     if dry_run:
         return ResourceOutcome(kind="agent", name=spec.name, action=Action.CREATED)
-    default = await keyless_model(sessions, tenant_id)
+    default = await _offered_model(
+        sessions, tenant_id, model_choice_id(spec.model)
+    ) or await keyless_model(sessions, tenant_id)
     metadata = build_metadata(
         tenant_id=tenant_id,
         name=spec.name,

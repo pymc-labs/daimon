@@ -10,6 +10,7 @@ from decimal import Decimal
 
 import pytest
 from daimon.core import pricing
+from daimon.core.agent_model_names import AmbiguousModel
 from daimon.core.channel_backend import AgentBackendRefused
 from daimon.core.constants import ALLOWED_MODEL_IDS, MODEL_DISPLAY_NAMES
 from daimon.core.models_catalog import (
@@ -300,3 +301,60 @@ def test_a_long_name_is_shortened_before_its_price_is_cut():
     assert priced_label("Flash", price) == f"Flash ({price})"
     label = priced_label("Mistral: " + "Very Long Name " * 8, price)
     assert len(label) == 100 and label.endswith(f"… ({price})")
+
+
+def _gateway(
+    *named: tuple[str, str], enabled: tuple[str, ...] = ("gemini", "openai")
+) -> ModelOffer:
+    """An offer of these (id, name) gateway models beside the `enabled` providers."""
+    offer = _offer(*enabled, models=tuple(model_id for model_id, _ in named))
+    models = offer.selfhosted.models  # type: ignore[union-attr]
+    return _offer_of(offer, [replace(m, name=n) for m, (_, n) in zip(models, named, strict=True)])
+
+
+FLASH = ("openrouter/deepseek/deepseek-v4.1-flash-1214", "DeepSeek: DeepSeek V4.1 Flash 1214")
+FREE = ("openrouter/deepseek/deepseek-v4.1-flash-1214:free", f"{FLASH[1]} (free)")
+PLAIN = ("openrouter/deepseek/deepseek-v4.1", "DeepSeek: DeepSeek V4.1")
+LUNA = ("openrouter/openai/gpt-6-luna", "OpenAI: GPT-6 Luna")
+
+
+@pytest.mark.parametrize(
+    ("said", "meant"),
+    [
+        (FLASH[0], FLASH),
+        (FLASH[1], FLASH),
+        ("deepseek v4.1 flash 1214", FLASH),
+        ("deepseek-v4.1-flash-1214", FLASH),
+        (FREE[0], FREE),
+        ("deepseek flash free", FREE),
+        ("DeepSeek V4.1", PLAIN),
+        (LUNA[1], LUNA),
+    ],
+)
+def test_a_self_hosted_model_is_found_by_its_id_its_name_or_its_words(said, meant) -> None:
+    offer = _gateway(FLASH, FREE, PLAIN, LUNA)
+    assert catalog_model(said, offer=offer) == ModelRef(provider="selfhosted", id=meant[0])
+
+
+def test_every_listed_name_means_the_model_it_is_listed_with() -> None:
+    offer = _gateway(FLASH, FREE, PLAIN, LUNA)
+    for choice in list_model_choices(offer=offer, default=None):
+        assert catalog_model(choice.label, offer=offer) == choice.model, choice.label
+        assert catalog_model(choice.id, offer=offer) == choice.model, choice.id
+
+
+def test_words_a_built_in_model_fits_never_mean_a_self_hosted_one() -> None:
+    offer = _gateway(FLASH, PLAIN, LUNA)
+    assert catalog_model("flash", offer=offer).provider == "gemini"
+    assert catalog_model("luna", offer=offer) == ModelRef(provider="openai", id="gpt-6-luna")
+
+
+def test_a_word_several_self_hosted_models_share_names_them_and_picks_none() -> None:
+    with pytest.raises(AmbiguousModel) as asked:
+        catalog_model("deepseek", offer=_gateway(FLASH, PLAIN, LUNA))
+    assert FLASH[1] in str(asked.value) and PLAIN[1] in str(asked.value)
+    assert LUNA[1] not in str(asked.value)
+    # With Gemini off, "flash" is no maker's latest: it asks instead of picking the highest number.
+    many = tuple((f"gw/maker{n}/m{n}-flash", f"Maker {n}: M{n} Flash") for n in range(11))
+    with pytest.raises(AmbiguousModel, match="and 3 more"):
+        catalog_model("flash", offer=_gateway(*many, enabled=()))

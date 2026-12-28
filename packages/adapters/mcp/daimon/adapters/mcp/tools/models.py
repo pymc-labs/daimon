@@ -29,11 +29,11 @@ def _list_models_impl(
 ) -> dict[str, JsonValue]:
     from daimon.core.models_catalog import list_model_choices
 
-    needle = query.strip().casefold()
+    words = query.casefold().split()
     found = [
         choice
         for choice in list_model_choices(offer=offer, default=None)
-        if not needle or needle in f"{choice.label} {choice.id} {choice.provider}".casefold()
+        if all(w in f"{choice.label} {choice.id} {choice.provider}".casefold() for w in words)
     ]
     shown = found[: max(1, min(limit, _MAX_LIMIT))]
     rows: list[JsonValue] = [
@@ -54,8 +54,8 @@ def register_model_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         on are listed, and every listed name (e.g. "Opus 5.5", "Astra", "Carbon")
         is accepted wherever a model is named. Prices are list prices per million
         tokens, before this server's markup; a model that can search says so.
-        There can be hundreds: `query` keeps those whose name, id or provider contains it,
-        `limit` (at most 100) caps the rows, and `more` counts the matches left out, so
+        There can be hundreds: `query` keeps those whose name, id or provider has all its
+        words, `limit` (at most 100) caps the rows, and `more` counts the matches left out, so
         narrow with `query` when it is not 0.
         """
         from daimon.core.channel_backend import NO_CAPTURE, make_backend_service
@@ -67,4 +67,4 @@ def register_model_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             capture_source=NO_CAPTURE,
             deployment=runtime.settings,
         )
-        return _list_models_impl(await service.model_offer(auth.tenant_id))
+        return _list_models_impl(await service.model_offer(auth.tenant_id), query, limit)
