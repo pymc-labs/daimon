@@ -16,6 +16,8 @@ from daimon.core.caller import SessionTurn
 from daimon.core.caller_proof import (
     REFUSE_DISCORD_ACCESS_UNAVAILABLE,
     REFUSE_NO_ELIGIBLE_SPACE,
+    REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
+    REFUSE_UNVERIFIED_COMPANY_EMAIL,
     REFUSE_UNVERIFIED_PRIVATE_CHAT,
     REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
     CallerProof,
@@ -26,13 +28,16 @@ from daimon.core.channel_visibility import DiscordOverwrite
 from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.discord_rest import GuildSnapshot
 from daimon.core.door_private import PrivateReadScope, private_read_document, private_read_scope
+from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_routine import gather_routine_evidence
+from daimon.core.door_selection import PERSONAL_GOOGLE_READS, PERSONAL_GOOGLE_TOOLS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.private_job import tools_digest
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Role, TurnOriginRow
+from daimon.core.stores.external_ids import unlink
 from daimon.core.stores.lead_intake import read_routine_execution, record_tools_digest
 from daimon.core.stores.routines import create_routine, get_routine, update_routine
 from daimon.core.stores.tenants import get_tenant
@@ -336,6 +341,11 @@ async def _evidence(
         execution_routine_id = routine_id
         if state == "other routine":
             execution_routine_id = (await make_routine(writer, tenant=tenant)).id
+        credential = replace(
+            credential,
+            routine_execution=(execution_routine_id, execution_id),
+            routine_started_private=private,
+        )
         revision = await revision_now(writer, routine)
         writer.add(
             LeadIntakeExecution(
@@ -600,39 +610,50 @@ async def test_only_a_proven_private_job_reads_the_copy_of_a_room_limited_by_han
     assert (f"discord:{GUILD}:{GENERAL}" in scope.history.rooms) is whole
 
 
+async def start_fire(setup, *, digest, private=True, now=None, minutes=5):
+    """A routine of the chat's person, reporting there, whose run is this session's turn."""
+    from daimon.testing.builders import new_routine, new_routine_execution
+
+    async with setup.sessions.begin() as db:
+        made = await new_routine(
+            db, setup.room.tenant_id, created_by_user_id=ASKER,
+            agent_id=setup.origin.responder_ma_agent_id, agent_name="reader", destination_kind="dm",
+        )  # fmt: skip
+        if private:
+            await set_routine_private(db, made.id)
+        routine = await get_routine(db, made.id, tenant_id=made.tenant_id)
+        assert routine is not None
+        execution = await new_routine_execution(
+            db, tenant_id=routine.tenant_id, routine_id=routine.id,
+            expires_at=(now or datetime.now(UTC)) + timedelta(minutes=minutes),
+            revision=await revision_now(db, routine), tools_digest=digest,
+        )  # fmt: skip
+    await setup.change_origin(
+        human_invocation=False, attended=False, parent_channel_id=setup.origin.thread_id,
+        platform_channel_id=None, platform_message_id=None,
+    )  # fmt: skip
+    claim = (routine.id, execution)
+    return routine, replace(
+        setup.issued.credential,
+        routine_execution=claim,
+        routine_started_private=private,
+        connection=True,
+    )
+
+
 @pytest.mark.parametrize("change", ["nothing", "email", "list"])
 @pytest.mark.parametrize("read_setup", ["private"], indirect=True)
 async def test_a_private_jobs_answer_is_checked_again_before_it_is_released(
     read_setup, monkeypatch, change: str
 ):
     from daimon.core import door_decision, door_routine
-    from daimon.testing.builders import new_routine, new_routine_execution
 
     setup = read_setup
     monkeypatch.setattr(door_routine, "database_clock", setup.clock.read)
-    settings = setup.request["settings"]
-    async with setup.sessions.begin() as db:
-        made = await new_routine(
-            db, setup.room.tenant_id, created_by_user_id=ASKER,
-            agent_id=setup.origin.responder_ma_agent_id, agent_name="reader", destination_kind="dm",
-        )  # fmt: skip
-        await set_routine_private(db, made.id)
-        routine = await get_routine(db, made.id, tenant_id=made.tenant_id)
-        assert routine is not None
-        execution = await new_routine_execution(
-            db, tenant_id=routine.tenant_id, routine_id=routine.id,
-            expires_at=datetime.now(UTC) + timedelta(minutes=5),
-            revision=await revision_now(db, routine), tools_digest=tools_digest(settings),
-        )  # fmt: skip
-    await setup.change_origin(
-        human_invocation=False, attended=False, parent_channel_id=setup.origin.thread_id,
-        platform_channel_id=None, platform_message_id=None,
-    )  # fmt: skip
+    digest = tools_digest(setup.request["settings"])
+    routine, credential = await start_fire(setup, digest=digest)
     setup.queue(agent_only=False)
-    decision = await setup.read(
-        door_decision,
-        token=replace(setup.issued.credential, routine_execution=(routine.id, execution)),
-    )
+    decision = await setup.read(door_decision, token=replace(credential, connection=False))
     assert decision.confirm_release is not None, "a shared job's answer is not checked again"
     by = asyncio.get_running_loop().time() + 30
     if change == "nothing":
@@ -642,10 +663,140 @@ async def test_a_private_jobs_answer_is_checked_again_before_it_is_released(
         await _tie_address(setup.room)
     else:
         async with setup.sessions.begin() as db:
-            await record_tools_digest(db, routine.tenant_id, routine.id, execution, "other")
+            claim = credential.routine_execution
+            await record_tools_digest(db, routine.tenant_id, *claim, "other")
     with pytest.raises(door_decision.ReadRefused) as refused:
         await decision.confirm_release(by)
     assert refused.value.reason == "changed"
+
+
+def _with_own_google(settings):
+    """The attached server, declaring every personal tool as the one it is."""
+    from .test_door_decision import changed_declaration
+
+    kinds = dict.fromkeys(PERSONAL_GOOGLE_TOOLS, "write")
+    kinds |= dict.fromkeys((*PERSONAL_GOOGLE_READS, "google_file_facts", "new_file_read"), "read")
+    kinds |= dict.fromkeys((n for n in kinds if n.endswith("_edit")), "file_edit")
+    files = {"google_doc_outline", "google_sheet_read", "google_slides_outline", "new_file_read"}
+    files |= {name for name, kind in kinds.items() if kind == "file_edit"}
+    writes = [name for name, kind in kinds.items() if kind == "write"]
+    door = {
+        "tools": [["read", "read"], *([name, kind] for name, kind in sorted(kinds.items()))],
+        "from_apps": dict.fromkeys(files, "file")
+        | dict.fromkeys(writes, "chat_only")
+        | {"google_file_facts": "facts"},
+        "personal_claims": True,
+    }
+    return changed_declaration(settings, door=door)
+
+
+async def _ask(setup, monkeypatch, tool, credential):
+    from daimon.core import door_decision, door_routine
+
+    monkeypatch.setattr(door_routine, "database_clock", setup.clock.read)
+    settings = _with_own_google(setup.request["settings"])
+    (registration,) = eligible_door_registrations(settings)
+    return await setup.read(
+        door_decision, settings=settings, registration=registration, tool_name=tool,
+        token=credential,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("tool", sorted(PERSONAL_GOOGLE_READS))
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+async def test_a_proven_private_run_is_signed_for_each_personal_read(read_setup, monkeypatch, tool):
+    from daimon.core.door_decision import ReadRefused
+
+    setup = read_setup
+    await _tie_address(setup.room)
+    digest = tools_digest(_with_own_google(setup.request["settings"]))
+    _, credential = await start_fire(setup, digest=digest)
+    setup.queue()
+    decision = await _ask(setup, monkeypatch, tool, credential)
+    account = str(credential.account_id)
+    document = decision.document
+    assert document.caller == UnattendedCaller(
+        "routine", Person(account, "reader@example.test", "imported")
+    )
+    assert document.operation == Read()
+    assert (document.place.kind, document.place.room, document.place.thread) == (
+        "private",
+        None,
+        None,
+    )
+    assert decision.asked is None, "nobody goes on from a run"
+
+    assert decision.confirm_release is not None
+    by = asyncio.get_running_loop().time() + 30
+    assert await decision.confirm_release(by) <= by
+    async with setup.sessions.begin() as db:
+        await unlink(db, account_id=credential.account_id, kind="email")
+    with pytest.raises(ReadRefused) as refused:
+        await decision.confirm_release(by)
+    assert refused.value.message == REFUSE_UNVERIFIED_COMPANY_EMAIL
+
+
+@pytest.mark.parametrize(
+    ("case", "tool", "message"),
+    [
+        ("shared", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("shared", "google_doc_outline", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("shared, list noted", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("list not noted", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("list not noted", "google_doc_outline", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("started shared", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("older credential", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("edited", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("expired", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("held", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("no private session", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("a watch or a timer", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("proven", "google_mail_draft", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("proven", "google_calendar_create", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("proven", "google_doc_edit", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("proven", "new_file_read", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("proven", "google_file_facts", None),
+        ("no company email", "google_mail_find", REFUSE_UNVERIFIED_COMPANY_EMAIL),
+        ("own email", "google_doc_outline", REFUSE_UNVERIFIED_COMPANY_EMAIL),
+    ],
+)
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+async def test_every_other_run_is_refused_personal_tools(
+    read_setup, monkeypatch, case: str, tool: str, message: str | None
+):
+    from daimon.core.door_decision import ReadRefused
+
+    setup, emails = read_setup, ("no company email", "own email")
+    if case != "no company email":
+        await _tie_address(setup.room, how="self" if case == "own email" else "imported")
+    digest = tools_digest(_with_own_google(setup.request["settings"]))
+    routine, credential = await start_fire(
+        setup,
+        digest=None if case in ("shared", "list not noted") else digest,
+        private=not case.startswith("shared"),
+        minutes=-1 if case == "expired" else 5,
+    )
+    if case == "edited":
+        async with setup.sessions.begin() as db:
+            await update_routine(
+                db, routine.id, tenant_id=routine.tenant_id, trigger_message="Other",
+                edited_by=ASKER,
+            )  # fmt: skip
+    elif case == "held":
+        credential = replace(credential, hold=TurnHold("discord", GENERAL, client=False))
+    elif case == "no private session":
+        credential = replace(credential, session_kind=None)
+    elif case == "a watch or a timer":
+        credential = replace(credential, routine_execution=None)
+    elif case == "started shared":
+        credential = replace(credential, routine_started_private=False)
+    elif case == "older credential":
+        credential = replace(credential, routine_started_private=None)
+    if case in emails:
+        setup.queue()
+    with pytest.raises(ReadRefused) as refused:
+        await _ask(setup, monkeypatch, tool, credential)
+    assert (refused.value.reason, refused.value.message) == ("access", message)
 
 
 @pytest.mark.parametrize("read_setup", [True, "private"], ids=["room", "owner-dm"], indirect=True)

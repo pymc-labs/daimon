@@ -468,6 +468,7 @@ class SessionCredential:
     asker_user_id: str | None
     session_kind: SessionKind | None = None
     routine_execution: tuple[uuid.UUID, uuid.UUID] | None = None
+    routine_started_private: bool | None = None
     workflow_execution: WorkflowExecution | None = None
     provider: Provider = MANAGED_AGENTS.provider
     connection: bool = False

@@ -24,12 +24,13 @@ async def live_routine_place(
     routine_id: uuid.UUID,
     execution_id: uuid.UUID | None,
     platform: str | None,
+    started_private: bool | None,
     held: str | None = None,
 ) -> CallPlace:
     """Read the row and its fire revision together. An edit or deletion is nowhere.
 
-    `private_job` comes from this verified row. A later check may refuse the fire, but
-    must never reclassify this live fire as a shared routine.
+    The row establishes the revision; the signed starting kind decides whether its
+    containment proof can grant owner reads.
     """
     unknown = CallPlace.unknown(tenant_id, platform or "", held=held)
     if execution_id is None:
@@ -50,7 +51,14 @@ async def live_routine_place(
         if row.created_by_user_id
         else None
     )
-    proven = await private_run(session, settings, row, execution_id)
+    proven = await private_run(
+        session,
+        settings,
+        row,
+        execution_id,
+        started_private=started_private,
+        held=held,
+    )
     return of_routine(
         row, platform=platform, owner=owner.account_id if owner else None,
         held=held, private_run=proven,

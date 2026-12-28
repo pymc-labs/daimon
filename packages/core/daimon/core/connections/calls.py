@@ -485,7 +485,9 @@ async def _reach(deps: CallDeps, caller: Caller, key: str) -> Reach | None:
     if isinstance(use, Refused):
         raise Stop("not_here", use.text)
     if caller.private:
-        use = private_use(use, attached_reads(deps.settings))
+        use = private_use(
+            use, attached_reads(deps.settings, proven_private_run=caller.turn.place.private_run)
+        )
         found = use.find(key)
     else:
         found = await find_here(sessions, caller.turn, use, key)

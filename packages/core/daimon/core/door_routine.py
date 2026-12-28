@@ -85,6 +85,7 @@ from daimon.core.door_selection import (
     operator_permits_door_read,
     private_write_permitted,
     relays_allow_receivers,
+    run_may_read,
     saved_agent_matches,
     tool_fit,
 )
@@ -104,7 +105,7 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.place_decision import Operation
 from daimon.core.provider_routine import routine_scope_thread
-from daimon.core.routine_approval import private_run, revision_now
+from daimon.core.routine_approval import proven_private_run, revision_now
 from daimon.core.routine_provider import live_turn_ends
 from daimon.core.rule_views import routine_destination_channel
 from daimon.core.session_ports_compat import retrieve_session_record
@@ -232,7 +233,7 @@ async def gather_routine_evidence(
         unedited=unedited,
         thread_parent=thread_parent,
         held=credential.hold.channel_id if credential.hold else None,
-        private_run=await private_run(session, settings, routine, routine_execution[1]),
+        private_run=await proven_private_run(session, settings, credential),
     )
 
 
@@ -331,7 +332,15 @@ async def decide_private_read(
     unverified = (
         REFUSE_UNVERIFIED_PRIVATE_CHAT if claim is None else REFUSE_UNVERIFIED_ROUTINE_DESTINATION
     )
-    if credential.unattended and personal_google:
+    if (
+        credential.unattended
+        and personal_google
+        and not (
+            claim is not None
+            and credential.session_kind == "private"
+            and run_may_read(declaration.door, tool_name)
+        )
+    ):
         raise ReadRefused("access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)
     if credential.workflow_execution is not None or (
         credential.unattended and credential.session_kind == "room"
@@ -364,6 +373,12 @@ async def decide_private_read(
         raise ReadRefused("access")
 
     async with read_only_snapshot(sessions) as db:
+        if (
+            claim is not None
+            and personal_google
+            and not await proven_private_run(db, settings, credential)
+        ):
+            raise ReadRefused("access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)
         routine = await _dm_routine(db, credential, claim) if claim is not None else None
         try:
             pin, origin, mapping = await identify_private_read(db, credential=credential)
@@ -475,7 +490,12 @@ async def decide_private_read(
     ):
         raise ReadRefused("access")
     choice = replace(
-        declared_door_choice(registration, declaration, private=claim is None),
+        declared_door_choice(
+            registration,
+            declaration,
+            private=claim is None,
+            own_run=proof.call_place.private_run,
+        ),
         registration=installed,
     )
     if not ordinary_connections_clear(
@@ -622,7 +642,8 @@ async def decide_private_read(
                     guild_id=guild_id,
                 )
                 if owner != scope.person:
-                    raise ReadRefused("changed", unverified)
+                    message = REFUSE_UNVERIFIED_COMPANY_EMAIL if personal_google else unverified
+                    raise ReadRefused("changed", message)
             agent_name = current_routine.agent_name
         if proof != current_proof or (
             claim is None
@@ -684,7 +705,8 @@ async def decide_private_read(
             if isinstance(begun, str):
                 raise ReadRefused("access", EDIT_REFUSED[begun])
             recorded.append(begun)
-        keep_answer = claim is None if tool_name == CONNECTED_TEAMS else file_tool
+        # Kept for what the person asks for next. Nobody goes on from a run.
+        keep_answer = claim is None and (tool_name == CONNECTED_TEAMS or file_tool)
         if keep_answer and not asked:
             asked.append(now)
         return deadline

@@ -84,6 +84,7 @@ async def _routine_place(
         return await live_routine_place(
             db, runtime.settings, tenant_id=auth.tenant_id, routine_id=auth.routine_id,
             execution_id=auth.execution_id, platform=auth.platform, held=unknown.held,
+            started_private=auth.routine_started_private,
         )  # fmt: skip
 
 

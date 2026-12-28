@@ -86,6 +86,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     NO_CONFIRMATION_LABEL,
     OPENAI_PINNED_MCP_LABEL,
+    ROUTINE_STARTED_PRIVATE_CLAIM,
     mint_agent_mcp_token,
     token_jti,
 )
@@ -2639,10 +2640,16 @@ def test_session_credential_keeps_only_a_complete_routine_claim() -> None:
         assert ordinary is not None and ordinary.routine_execution is None
     credential = session_credential(claims | complete)
     assert credential is not None and credential.routine_execution == (routine, execution)
+    assert credential.routine_started_private is None
+    for kind in (True, False):
+        credential = session_credential(claims | complete | {ROUTINE_STARTED_PRIVATE_CLAIM: kind})
+        assert credential is not None and credential.routine_started_private is kind
     for partial in (
         {"routine_id": str(routine)},
         {"execution_id": str(execution)},
         complete | {"workflow_run_id": str(uuid.uuid4())},
         complete | {"routine_id": "invalid"},
+        *(complete | {ROUTINE_STARTED_PRIVATE_CLAIM: kind} for kind in ("true", 1, None)),
+        {"execution_id": str(execution), ROUTINE_STARTED_PRIVATE_CLAIM: True},
     ):
         assert session_credential(claims | partial) is None

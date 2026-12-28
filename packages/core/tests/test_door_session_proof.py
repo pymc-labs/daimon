@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
 from daimon.core._models import MuxOperation
 from daimon.core.config import Settings
 from daimon.core.door_registration import eligible_door_registrations
-from daimon.core.door_selection import PERSONAL_GOOGLE_TOOLS, listed_session_tools
+from daimon.core.door_selection import (
+    PERSONAL_GOOGLE_READS,
+    PERSONAL_GOOGLE_TOOLS,
+    listed_session_tools,
+)
 from daimon.core.mux_backend import resource_scope
 from daimon.core.stores import mux_state
 from daimon.core.turn_hold import TurnHold
@@ -247,6 +251,43 @@ async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
         == expected
     )
     assert not setup.script.requests and setup.discord.bot_reads == 0
+
+
+@pytest.mark.parametrize("proven", [True, False], ids=["proven", "list not noted"])
+@pytest.mark.parametrize(
+    "started_private", [True, False, None], ids=["private claim", "shared claim", "no claim"]
+)
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+async def test_a_private_job_is_listed_the_personal_reads_only_with_its_proof(
+    read_setup, proven, started_private
+):
+    from daimon.core.private_job import tools_digest
+
+    from .test_door_decision import changed_declaration
+    from .test_door_routine import start_fire
+
+    setup = read_setup
+    tools = [["read", "read"], ["revise", "write"]]
+    tools += [[t, "read"] for t in sorted(PERSONAL_GOOGLE_READS | {"google_file_facts"})]
+    tools += [["google_mail_draft", "write"]]
+    settings = changed_declaration(setup.request["settings"], door={"tools": tools})
+    _, credential = await start_fire(
+        setup, digest=tools_digest(settings) if proven else None, now=datetime.now(UTC)
+    )
+    credential = replace(credential, routine_started_private=started_private)
+    listed = await listed_session_tools(
+        setup.sessions,
+        settings=settings,
+        declaration=settings.mcp_identity.doors[0],
+        credential=credential,
+        registration=eligible_door_registrations(settings)[0],
+        policy=settings.tool_safety,
+        clock=setup.clock.now,
+    )
+    assert listed == (
+        "read",
+        *(sorted(PERSONAL_GOOGLE_READS) if proven and started_private is True else ()),
+    )
 
 
 @pytest.mark.parametrize("read_setup", ["private"], indirect=True)
