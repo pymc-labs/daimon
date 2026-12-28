@@ -49,6 +49,7 @@ from daimon.core.github_reviews.workers import (
 )
 from daimon.core.stores import github_asks as store
 from daimon.core.stores.github_asks import GithubAskRow, RunCost, State
+from mux.errors import ProviderError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -830,6 +831,32 @@ class ReviewRunner:
                 or not (passing(error) or isinstance(error, SQLAlchemyError))
             ):
                 await self._finish(current, "failed", note="saved result could not be published")
+                return
+            unreadable_run = current.run_id is not None and current.plain_result is None
+            retryable_read = (
+                isinstance(error, _UnknownProviderRead | SQLAlchemyError)
+                or passing(error)
+                or isinstance(error, ProviderError)
+                and error.retryable
+            )
+            if unreadable_run and (
+                not retryable_read
+                or self.clock()
+                >= (current.started_at or self.clock())
+                + timedelta(minutes=self.settings.github_reviews.max_minutes)
+                + store.LEASE
+            ):
+                async with self.sm.begin() as db:
+                    if not await store.has_recorded_run(db, ask.id, current.run_id):
+                        await store.charge_reserve(
+                            db, ask.id, owner=self.owner, markup=self.settings.billing.markup
+                        )
+                await self._save_and_deliver(
+                    ask,
+                    kind="notice",
+                    payload={"body": _failed(ask, error)},
+                    result_state="failed",
+                )
                 return
             paid = current.run_id is not None or current.plain_result is not None
             retry = (

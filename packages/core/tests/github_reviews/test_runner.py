@@ -626,7 +626,9 @@ async def test_unknown_provider_read_past_deadline_keeps_run_for_recovery(world:
             run_context={"sha": SHA, "changed": [], "unavailable": [], "anchors": {}},
         )
     world.now += timedelta(minutes=2)
-    runner.worker = Model([], error=RuntimeError("provider read failed"))
+    google = FakeTransport()
+    google.reads["run-1"] = [ProviderError("overloaded", retryable=True)]
+    runner.worker = NeonWorker(google, poll_s=0.001)
     await runner._resolve(
         await world.row(ask_id),
         runner._client(await world.row(ask_id)),
@@ -3912,3 +3914,54 @@ async def test_cleanup_corrects_an_estimated_charge_from_completed_provider_usag
             )
         ).all()
     assert sum(debits, Decimal(0)) == Decimal("-0.159")
+
+
+async def test_unknown_run_ends_after_deadline_grace_and_later_corrects_cost(world: World) -> None:
+    world.now = datetime.now(UTC)
+    ask_id = await world.ask()
+    owner = uuid.uuid4()
+    google = FakeTransport()
+    google.environment_files["environment-1"] = {}
+    google.saved["run-1"] = {
+        "id": "run-1",
+        "status": "completed",
+        "usage": {
+            "total_input_tokens": 100_000,
+            "total_cached_tokens": 60_000,
+            "total_output_tokens": 2_000,
+        },
+        "steps": [],
+    }
+    google.reads["run-1"] = [ProviderError("overloaded", retryable=True)]
+    async with world.sm.begin() as db:
+        started = world.now - timedelta(minutes=1) - store.LEASE - timedelta(seconds=1)
+        claimed = await store.claim(
+            db,
+            ask_id,
+            owner=owner,
+            now=started,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        assert isinstance(claimed, GithubAskRow)
+        assert await store.note(
+            db,
+            ask_id,
+            owner=owner,
+            environment_id="environment-1",
+            run_id="run-1",
+            run_context={"sha": SHA, "changed": ["a.py"], "unavailable": [], "anchors": {}},
+        )
+        assert await store.put_back(db, ask_id, owner=owner, keep_run=True)
+    runner = world.runner(Model([]), max_minutes=1)
+    runner.worker = NeonWorker(google, poll_s=0.001)
+    await world.drain(runner)
+    first = await world.row(ask_id)
+    assert first.state in ("delivering", "failed")
+    assert first.reserved_usd == 0 and first.cost_usd == Decimal(5)
+    await world.drain(runner)
+    row = await world.row(ask_id)
+    assert row.state == "failed" and row.cost_usd == Decimal("0.159")
+    assert not row.cost_estimated and not row.cleanup_pending
+    assert row.reserved_usd == 0 and not world.github.reviews
