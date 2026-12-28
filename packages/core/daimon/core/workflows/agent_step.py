@@ -788,7 +788,7 @@ def proposer(
     return propose
 
 
-def other_asker(sm: Sessions, work: StepWork) -> Propose:
+def other_asker(sm: Sessions, work: StepWork, attempt_id: uuid.UUID) -> Propose:
     """Ask whoever published the version about one call outside the step's approved tools, and
     once they said yes let exactly that call through, one time. The agent makes it itself, so
     it works for every tool the agent has."""
@@ -796,6 +796,10 @@ def other_asker(sm: Sessions, work: StepWork) -> Propose:
     async def ask(call: ToolCall, reason: str | None) -> ToolConfirmationResult:
         now = datetime.now(UTC)
         async with sm.begin() as s:
+            if await step_tools.recorded(
+                s, run_id=work.run.id, key=_key(work), attempt_id=attempt_id
+            ):  # a yes could no longer change it
+                return _deny(f"Refused {call.key}: this step already has a result.")
             if await maker_of(s, work.run) is None:
                 return _deny(f"Refused {call.key}: whoever published this workflow has left.")
             if call.key in (await waits.yeses(s, work.step.id)).always:
@@ -890,7 +894,7 @@ async def work_decider(
         behind=None if agent_id is None else behind_of(sm, settings, policy, work, agent_id, calls),
         keep_made=keep_made,
         other=other,
-        ask_other=other_asker(sm, work),
+        ask_other=other_asker(sm, work, attempt_id),
         stop=stop,
         stopped=ended is not None,
     )
