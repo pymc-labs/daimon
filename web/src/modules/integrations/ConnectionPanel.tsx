@@ -49,7 +49,7 @@ function Body({ c }: { c: Connection }) {
             {c.paused ? <><Play />Resume</> : <><Pause />Pause</>}
           </Button>
         )}
-        menu={c.can.edit ? [{
+        menu={c.can.remove ? [{
           label: "Remove", icon: <Trash2 />, destructive: true, disabled: remove.isPending,
           onSelect: async () => { if (await confirm({ title: `Remove ${c.name}?`, body: "People and agents can no longer use it.", action: "Remove", destructive: true })) remove.mutate() },
         }] : undefined}

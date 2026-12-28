@@ -20,7 +20,7 @@ from daimon.adapters.mcp.tools._admin import current_admin
 from daimon.adapters.mcp.tools._card import require_card_in, require_older_than_card
 from daimon.adapters.mcp.tools._channel_target import resolve_channel
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
-from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
+from daimon.adapters.mcp.tools._live_asker import Asking, live_asker, reader_of
 from daimon.adapters.mcp.tools._owner import may_own
 from daimon.adapters.mcp.tools.agents import require_agent_setup_change
 from daimon.adapters.mcp.tools.connection_use import NOT_SET_UP
@@ -40,7 +40,7 @@ from daimon.core.connections.agent_use import (
     ask_in_person,
     shown_in,
 )
-from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.calls import CallDeps, Caller
 from daimon.core.connections.manage_card import BOTH_WAYS, CHOOSE, NO_SPACE, NOTHING_NAMED
 from daimon.core.connections.model import (
     ADMIN_ONLY,
@@ -245,6 +245,11 @@ async def _shown(
         return None, None
     sessions, now = deps.upstream.sessions, deps.upstream.clock()
     return await shown_in(sessions, actor.person, asking.turn.place, now=now)
+
+
+def _reader(deps: CallDeps, actor: Actor, asking: Asking | None) -> Caller:
+    """The agent that shows the answer (`reader_of`), else the person."""
+    return reader_of(deps, asking) or actor.person
 
 
 async def _entry(
@@ -488,7 +493,9 @@ async def show_connection_impl(
             found = Refused(use.missing) if mine is None else use.find(mine.handle)
             unasked = found.text if isinstance(found, Refused) else None
     in_room = only is not None
-    detail = await views.detail(deps, actor, conn.id, in_room=in_room, unasked=unasked)
+    detail = await views.detail(
+        deps, actor, conn.id, in_room=in_room, unasked=unasked, caller=_reader(deps, actor, asking)
+    )
     if detail is None:
         raise ToolError(UNKNOWN)
     entry = detail.entry
@@ -519,7 +526,7 @@ async def show_connection_impl(
 async def list_connection_calls_impl(
     runtime: McpRuntime, auth: AuthIdentity, connection: str | None, person: str | None
 ) -> list[CallLine]:
-    deps, actor, _ = await _asker(runtime, auth, private=True)
+    deps, actor, asking = await _asker(runtime, auth, private=True)
     conn = None if connection is None else (await _entry(deps, actor, connection)).connection
     if conn is None and not actor.admin:
         raise ToolError(ADMIN_ONLY)
@@ -530,8 +537,9 @@ async def list_connection_calls_impl(
         (target,) = await _targets(runtime, auth, people=(person,), everyone=False, space=None)
         account_id = target.person_id
     recent = await calls.recent(
-        deps.upstream.sessions,
-        actor.person.tenant_id,
+        runtime.session_factory,
+        _reader(deps, actor, asking),
+        deps=deps,
         connection=conn,
         account_id=account_id,
         limit=_CALLS_SHOWN,
@@ -594,7 +602,7 @@ async def change_connection_impl(
     channels: Sequence[str] | None = None,
     anywhere: bool = False,
 ) -> str:
-    asked = deps, actor, _ = await _asker(runtime, auth, card="change_connection")
+    asked = deps, actor, asking = await _asker(runtime, auth, card="change_connection")
     if (tools, preapproved, paused, outside, channels, anywhere or None) == (None,) * 6:
         raise ToolError(NOTHING_NAMED)
     if anywhere and channels is not None:
@@ -602,7 +610,9 @@ async def change_connection_impl(
     conn = await _carded(runtime, auth, asked, connection, card="change_connection")
     changes, done = deps.changes, list[tuple[str, Outcome]]()
     if tools is not None:
-        done.append(("Tools", await manage.set_tools(changes, actor, conn.id, tools)))
+        listed = await calls.own_listing(deps, _reader(deps, actor, asking), conn)
+        let = await manage.set_tools(changes, actor, conn.id, tools, listed=listed)
+        done.append(("Tools", let))
     if preapproved is not None:
         let = await manage.set_preapproved(changes, actor, conn.id, preapproved=preapproved)
         done.append(("Approval", let))

@@ -20,7 +20,7 @@ const list: Connections = { connections: [row("docs", "Docs search"), { ...row("
 
 const open: Connection = {
   ...row("docs", "Docs search"), url: "https://docs.example.com/mcp", created_at: new Date().toISOString(), has_key: false,
-  signed_in: true, outside: false, only_in: null, tools: [], skill_list: [], knowledge: [], can: { edit: false, resume: false, stop: false, outside: false, admin: false }, note: null,
+  signed_in: true, outside: false, only_in: null, tools: [], skill_list: [], knowledge: [], can: { edit: false, resume: false, stop: false, outside: false, admin: false, remove: false }, note: null,
 }
 
 const people: AudienceOptions = { people: [{ id: "p1", name: "Ada" }, { id: "p2", name: "Bo" }], spaces: [], everyone: true }
@@ -129,7 +129,7 @@ describe("Connections", () => {
   const tool = (name: string, over: Partial<ConnectionTool>): ConnectionTool => ({ name, description: "", kind: "change", level: "ask", default: false, instructions: false, highest: "full", chat_only: false, ...over })
 
   const manage: Capability[] = ["integrations.view", "integrations.manage", "connections.use"]
-  const rights = { edit: true, resume: true, stop: false, outside: false, admin: true }
+  const rights = { edit: true, resume: true, stop: false, outside: false, admin: true, remove: true }
   const URL = "/api/integrations/connections/docs/tools"
   const pick = (panel: HTMLElement, name: string) => { within(panel).getByRole("combobox", { name }).focus(); return userEvent.keyboard("{Enter}") }
 
@@ -183,7 +183,7 @@ describe("Connections", () => {
   })
 
   it("only says a tool's level to someone who may not set it", async () => {
-    show(["connections.use"], list, "/integrations/connections?connection=docs", { ...open, can: { edit: true, resume: true, stop: false, outside: false, admin: false }, tools: [tool("add_page", { level: "ask" })] })
+    show(["connections.use"], list, "/integrations/connections?connection=docs", { ...open, can: { edit: true, resume: true, stop: false, outside: false, admin: false, remove: true }, tools: [tool("add_page", { level: "ask" })] })
     const panel = await screen.findByRole("dialog")
     expect(await within(panel).findByText("Ask first")).toBeInTheDocument()
     expect(within(panel).getByText("Changes things")).toBeInTheDocument()
@@ -250,6 +250,13 @@ describe("Connections", () => {
     expect(within(panel).getByRole("button", { name: "More" })).toBeInTheDocument()
   })
 
+  it("offers no Remove where the server would refuse it", async () => {
+    show(manage, list, "/integrations/connections?connection=docs", { ...open, status: "withdrawn", can: { ...rights, remove: false } })
+    const panel = await screen.findByRole("dialog")
+    expect(await within(panel).findByText("Docs search is not set up any more. Ask whoever runs Daimon.")).toBeInTheDocument()
+    expect(within(panel).queryByRole("button", { name: "More" })).not.toBeInTheDocument()
+  })
+
   it("gives a connection kept to Spaces no line about the operator", async () => {
     show(manage, list, "/integrations/connections?connection=docs", { ...open, spaces_only: true, can: rights, spaces: [{ id: "s1", name: "Finance" }], shares: [{ id: "x", audience: "space", person: null, space: { id: "s1", name: "Finance" }}] })
     expect(await screen.findByRole("dialog")).toBeInTheDocument()
@@ -270,18 +277,18 @@ describe("Connections", () => {
   })
 
   it("asks for the key at once, in the panel of a connection that wants one and has none", async () => {
-    show(["connections.use"], list, "/integrations/connections?connection=docs", { ...open, sign_in: "key", has_key: false, can: { edit: true, resume: true, stop: false, outside: false, admin: false } })
+    show(["connections.use"], list, "/integrations/connections?connection=docs", { ...open, sign_in: "key", has_key: false, can: { edit: true, resume: true, stop: false, outside: false, admin: false, remove: true } })
     const panel = await screen.findByRole("dialog")
     expect(await within(panel).findByLabelText("Key")).toBeInTheDocument()
     cleanup()
-    show(["connections.use"], list, "/integrations/connections?connection=docs", { ...open, sign_in: "key", has_key: true, can: { edit: true, resume: true, stop: false, outside: false, admin: false } })
+    show(["connections.use"], list, "/integrations/connections?connection=docs", { ...open, sign_in: "key", has_key: true, can: { edit: true, resume: true, stop: false, outside: false, admin: false, remove: true } })
     expect(await screen.findByRole("button", { name: "Replace" })).toBeInTheDocument()
     expect(screen.queryByLabelText("Key")).not.toBeInTheDocument()
   })
 
   it("titles the server's instructions once, whoever reads them", async () => {
     const notes = tool("Server instructions", { kind: "read", instructions: true, description: "Start here." })
-    show(["connections.use"], list, "/integrations/connections?connection=docs", { ...open, tools: [notes], can: { edit: true, resume: true, stop: false, outside: false, admin: false } })
+    show(["connections.use"], list, "/integrations/connections?connection=docs", { ...open, tools: [notes], can: { edit: true, resume: true, stop: false, outside: false, admin: false, remove: true } })
     const panel = await screen.findByRole("dialog")
     expect(await within(panel).findByText("Start here.")).toBeInTheDocument()
     expect(within(panel).getAllByText("Server instructions")).toHaveLength(1)
@@ -343,7 +350,7 @@ describe("Connections", () => {
 
   it("does not offer a share to the person who added the connection", async () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
-    show(["connections.use"], list, "/integrations/connections?connection=docs", { ...open, can: { edit: true, resume: true, stop: false, outside: false, admin: false } })
+    show(["connections.use"], list, "/integrations/connections?connection=docs", { ...open, can: { edit: true, resume: true, stop: false, outside: false, admin: false, remove: true } })
     const panel = await screen.findByRole("dialog")
     await userEvent.click(await within(panel).findByRole("button", { name: "Share" }))
     expect(await screen.findByText("Bo")).toBeInTheDocument()
@@ -353,7 +360,7 @@ describe("Connections", () => {
   it("offers a guest people alone, never everyone", async () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
     people.everyone = false
-    show(["connections.use"], list, "/integrations/connections?connection=docs", { ...open, can: { edit: true, resume: true, stop: false, outside: false, admin: false } })
+    show(["connections.use"], list, "/integrations/connections?connection=docs", { ...open, can: { edit: true, resume: true, stop: false, outside: false, admin: false, remove: true } })
     const panel = await screen.findByRole("dialog")
     await userEvent.click(await within(panel).findByRole("button", { name: "Share" }))
     expect(await screen.findByText("Bo")).toBeInTheDocument()
@@ -364,7 +371,7 @@ describe("Connections", () => {
   it("offers only Spaces for a connection that is shared with Spaces alone", async () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
     people.spaces = [{ id: "s1", name: "Finance" }]
-    show(["integrations.view", "integrations.manage", "connections.use"], list, "/integrations/connections?connection=docs", { ...open, spaces_only: true, can: { edit: true, resume: true, stop: false, outside: false, admin: true } })
+    show(["integrations.view", "integrations.manage", "connections.use"], list, "/integrations/connections?connection=docs", { ...open, spaces_only: true, can: { edit: true, resume: true, stop: false, outside: false, admin: true, remove: true } })
     const panel = await screen.findByRole("dialog")
     await userEvent.click(await within(panel).findByRole("button", { name: "Share" }))
     expect(await screen.findByText("Finance")).toBeInTheDocument()
@@ -379,7 +386,7 @@ describe("Connections", () => {
       id, at, tool: `tool_${id}`, outcome: "ran", reason: null,
       person: person ? { id: "p", name: person } : null, agent: agent ? { id: agent === "Deleted agent" ? "" : "ag1", name: agent, avatar: null } : null,
     })
-    show(["integrations.view", "integrations.manage", "connections.use"], list, "/integrations/connections?connection=docs", { ...open, can: { edit: true, resume: true, stop: false, outside: false, admin: true } },
+    show(["integrations.view", "integrations.manage", "connections.use"], list, "/integrations/connections?connection=docs", { ...open, can: { edit: true, resume: true, stop: false, outside: false, admin: true, remove: true } },
       [call("a", "Sam", "Analyst"), call("b", null, "Analyst"), call("c", "Sam", null), call("d", "Sam", "Deleted agent")])
     const panel = await screen.findByRole("dialog")
     expect(await within(panel).findAllByText("for")).toHaveLength(2)

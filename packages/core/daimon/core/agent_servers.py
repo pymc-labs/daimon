@@ -10,6 +10,7 @@ the workspace (`server_url`).
 from __future__ import annotations
 
 import uuid
+from asyncio import gather
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -17,6 +18,9 @@ from typing import TYPE_CHECKING
 
 from daimon.core.connections import moved, review
 from daimon.core.connections.access import Sessions, reachable
+from daimon.core.connections.calls import ByAgent, CallDeps, own_tools
+from daimon.core.connections.decide import decide_read
+from daimon.core.connections.model import lists_per_person
 from daimon.core.connections.people import person_of
 from daimon.core.stores import connection_moves
 from daimon.core.stores import connections as store
@@ -31,9 +35,10 @@ if TYPE_CHECKING:
 class AgentServer:
     """One server, under the agent's name for it. `connection` is the connection of the person
     it works for, None for a server in the agent's definition. `tools` says for each
-    tool known by name whether it is on, `others` whether the rest are. `listed` is each tool of
-    a connection that is on, as its server last listed it. Of one that `needs_yes` nothing is on
-    until the person allows it."""
+    tool known by name whether it is on, `others` whether the rest are: a connection's only
+    where its tools are not known here (`reached_by`), and the call itself then says. `listed` is
+    each tool of a connection that is on, as its server last listed it. Of one that `needs_yes`
+    nothing is on until the person allows it."""
 
     name: str
     address: str
@@ -78,10 +83,19 @@ def definition_servers(agent: BetaManagedAgentsAgent) -> list[AgentServer]:
 
 
 async def reached_by(
-    sessions: Sessions, *, tenant_id: uuid.UUID, account_id: uuid.UUID | None
+    sessions: Sessions,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID | None,
+    calls: CallDeps | None = None,
+    reader: ByAgent | None = None,
 ) -> list[AgentServer]:
     """The connections the person reaches, under their keys, paused ones too, as the gate refuses
-    those in words. None for nobody. What may run in one turn is `agent_use`'s to say."""
+    those in words. None for nobody. What may run in one turn is `agent_use`'s to say. A server
+    that lists tools per person (`lists_per_person`) is asked for theirs with `calls`, for a
+    caller that shows them to the person or checks their work: without, or where it does not
+    answer, it has `others` and names none. `reader` is the agent that shows them where it was
+    asked, for what the server lists there."""
     async with sessions() as session:
         person = await person_of(session, tenant_id, account_id)
     if person is None:
@@ -97,10 +111,22 @@ async def reached_by(
         theirs = [row for row in rows if row.agent_id == agent_id]
         for connection_id, word in moved.handles(theirs, keys, own).items():
             called[connection_id][agent_id] = word
+    asked = [] if calls is None else [r for r in reaches if lists_per_person(r.connection)]
+    if calls is None:
+        listed = []
+    elif reader is None:
+        listed = await gather(*(own_tools(calls, person, reach) for reach in asked))
+    else:
+        listed = await gather(*(own_tools(calls, reader, reach.connection) for reach in asked))
+    theirs_of = {r.connection.id: tools for r, tools in zip(asked, listed, strict=True)}
     for reach in reaches:
         conn = reach.connection
-        async with sessions() as session:
-            noted = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
+        own = lists_per_person(conn)
+        if own:
+            noted = theirs_of.get(conn.id, [])
+        else:
+            async with sessions() as session:
+                noted = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
         on = review.usable(reach, noted)
         found.append(
             AgentServer(
@@ -108,7 +134,7 @@ async def reached_by(
                 conn.url,
                 conn,
                 {row.name: True for row in on},
-                False,
+                own and not noted and decide_read(reach).verdict == "run",
                 tuple(row.snapshot for row in on),
                 frozenset(row.name for row in on if row.level == "ask"),
                 called[conn.id],

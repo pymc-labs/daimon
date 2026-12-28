@@ -97,7 +97,7 @@ def agent_tool_ids(agent: BetaManagedAgentsAgent, servers: Sequence[AgentServer]
     """The `server/tool` ids of the agent's enabled MCP tools, those of the connections among
     its `servers` included. A toolset on by default enables tools it does not list, as run time
     reads it (`tool_client._enabled`), and Managed Agents lists only the configured ones, so it adds
-    `server/*`."""
+    `server/*`, as a connection whose tools are not known here does (`AgentServer.others`)."""
     ids: list[str] = []
     for t in agent.tools:
         if t.type != "mcp_toolset":
@@ -109,7 +109,7 @@ def agent_tool_ids(agent: BetaManagedAgentsAgent, servers: Sequence[AgentServer]
         f"{s.name}/{name}"
         for s in servers
         if s.connection is not None
-        for name, on in s.tools.items()
+        for name, on in [*s.tools.items(), (ANY_TOOL, s.others)]
         if on
     ]
 
@@ -302,7 +302,8 @@ async def live_listing(
     `Catalog`: each server an Action calls, listed with its agent's credential as the call
     sends it (`tool_client.agent_token`). A server that can't be listed now leaves its
     Actions unchecked; one that refuses the credential needs a sign-in. A connection answers
-    with the tools the person has, as they were last listed: the call itself checks for a change."""
+    with the tools the person has, as they were last listed: the call itself checks for a change.
+    One whose tools are not known here is unchecked too."""
     from daimon.core.mcp_server_url import ascii_mcp_url
     from daimon.core.mcp_tool_call import McpCallError, mcp_tool_session
     from daimon.core.workflows.action_step import ToolFailed
@@ -329,7 +330,8 @@ async def live_listing(
             listing: tuple[dict[str, JsonValue], ...] | None = None
             try:
                 if conn is not None:
-                    listing = tuple(dict(tool) for tool in conn.listed)
+                    known = tuple(dict(tool) for tool in conn.listed)
+                    listing = None if conn.others else known
                 else:
                     token = await agent_token(sm, settings, tenant_id, agent.id, urls[0])
                     async with mcp_tool_session(ascii_mcp_url(urls[0]), token) as session:

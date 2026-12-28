@@ -3,7 +3,8 @@
 The web routes and the chat tools both read through here, so they show the same facts. These
 only read: every change goes through `manage`. Who sees what is decided here once. An admin
 sees every connection of the workspace, anyone else the ones they reach (`access.reachable`).
-Only someone who manages a connection sees its shares and every tool. Whoever still has to say
+Only someone who manages a connection sees its shares and every tool; of a server that lists tools
+per person (`lists_per_person`), they too see only what it lists for them. Whoever still has to say
 yes to it sees its name, who shared it and its server.
 """
 
@@ -25,7 +26,7 @@ from daimon.core.connections.access import (
     spaces_of,
 )
 from daimon.core.connections.agent_use import PRIVATE_ONLY, SPACES_UNREAD, UNKNOWN, pick
-from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.calls import CallDeps, Caller
 from daimon.core.connections.declared import within
 from daimon.core.connections.manage import ConnectionStatus, may_share_widely, status
 from daimon.core.connections.model import (
@@ -34,6 +35,7 @@ from daimon.core.connections.model import (
     Person,
     Reach,
     Refused,
+    lists_per_person,
     manages,
     may_resume,
     rules_over,
@@ -217,10 +219,13 @@ async def detail(
     *,
     in_room: bool = False,
     unasked: str | None = None,
+    caller: Caller | None = None,
 ) -> Detail | None:
     """One connection's screen, or None when there is none or the reader neither manages nor
     reaches it. Where the reader reaches it the server is asked first, so tools, skills and
-    knowledge are fresh; where it cannot answer, they stay as last noted and `note` says why.
+    knowledge are fresh; where it cannot answer, they stay as last noted and `note` says why. The
+    tools of a server that lists them per person are never shown as noted: with no answer for
+    `caller`, the agent's turn that shows the screen or else the reader, there are none.
     Whoever does not reach it, or has not said yes to it, has nothing asked for them: who manages
     it sees its tools as last noted, anyone else none. An agent is no manager: it sees none.
     A company data server is asked by the MCP service alone: any other process shows it as last
@@ -242,6 +247,9 @@ async def detail(
     if reach is None and not manage:
         return None
 
+    own = lists_per_person(conn)
+    asker = person if caller is None or not own else caller
+    theirs: list[ConnectionToolRow] = []
     offered: list[Offered] | NeedsSignIn | Refused = Refused("")
     visible: list[SkillEntry] | NeedsSignIn | Refused = Refused("")
     knowledge: list[tuple[str, str]] | NeedsSignIn | Refused = Refused("")
@@ -250,10 +258,11 @@ async def detail(
         pass
     elif reach is not None and not reach.needs_yes and unasked is None:
         offered, visible, knowledge = await asyncio.gather(
-            calls.list_tools(deps, person, reach),
-            skills_knowledge.list_skills(deps, person, reach),
-            skills_knowledge.list_knowledge(deps, person, reach),
+            calls.list_tools(deps, asker, reach),
+            skills_knowledge.list_skills(deps, asker, reach),
+            skills_knowledge.list_knowledge(deps, asker, reach),
         )
+        theirs = await calls.own_tools(deps, asker, reach) if own else []
         note = _asked_note(conn, offered, visible, knowledge)
     signed_in = await _signed_in(deps, person, conn, asked=unasked is None)
 
@@ -261,7 +270,7 @@ async def detail(
         tenant_id = conn.tenant_id
         shares = await list_shares(session, tenant_id=tenant_id)
         rows = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
-        tools = within(deps.upstream.identity, conn, rows)
+        tools = theirs if own else within(deps.upstream.identity, conn, rows)
     return Detail(
         entry=_entry(actor, conn, shares, manage, reach),
         signed_in=signed_in,

@@ -1308,10 +1308,10 @@ async def test_a_provider_steps_daimon_call_is_decided_by_its_lanes_step(
     its lane; a Managed Agents credential is decided in its session instead."""
     from daimon.adapters.mcp.middleware import capability_gate
 
-    asked: list[tuple[uuid.UUID, uuid.UUID | None]] = []
+    asked: list[tuple[uuid.UUID, object, object]] = []
 
     async def no_step(_sm: object, _s: object, *, run_id: uuid.UUID, **kw: object) -> None:
-        asked.append((run_id, kw["execution_id"]))  # type: ignore[arg-type]
+        asked.append((run_id, kw["execution_id"], kw["calls"]))
 
     monkeypatch.setattr(capability_gate, "running_step_decider", no_step)
     run, grant = uuid.uuid4(), uuid.uuid4()
@@ -1319,9 +1319,11 @@ async def test_a_provider_steps_daimon_call_is_decided_by_its_lanes_step(
         account_id=uuid.uuid4(), tenant_id=uuid.uuid4(), role=Role.USER,
         workflow_run_id=run, execution_id=grant, **surface,
     )  # fmt: skip
-    runtime = SimpleNamespace(session_factory=None, settings=None)
+    runtime = SimpleNamespace(session_factory=None, settings=None, connections="deps")
     refused = await capability_gate.step_refusal(runtime, auth, "remember", {})  # type: ignore[arg-type]
-    assert (refused is not None, asked) == ((True, [(run, grant)]) if decided else (False, []))
+    assert (refused is not None, asked) == (
+        (True, [(run, grant, "deps")]) if decided else (False, [])
+    )
 
 
 async def test_a_selfhosted_steps_daimon_call_is_decided_by_its_lanes_step(

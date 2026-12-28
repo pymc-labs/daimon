@@ -16,6 +16,7 @@ from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.agent_view import AgentViewDeps, AgentViewer, OwnMcpServer
 from daimon.core.authz import Subject, Surface
 from daimon.core.channel_backend import NO_CAPTURE, make_backend_service
+from daimon.core.connections.calls import CallDeps
 from fastapi import Depends, HTTPException
 
 Viewer = Annotated[WebCaller, Depends(requires("agents.view"))]
@@ -42,6 +43,13 @@ def agents_client(runtime: WebRuntime) -> AsyncAnthropic:
     if runtime.anthropic is None:
         raise HTTPException(status_code=503, detail="Agents are not available here.")
     return runtime.anthropic
+
+
+def call_deps(runtime: WebRuntime) -> CallDeps:
+    """How connections reach their servers; 503 where this process reads no agents."""
+    if runtime.call_deps is None:
+        raise HTTPException(status_code=503, detail="Agents are not available here.")
+    return runtime.call_deps
 
 
 def change_deps(runtime: WebRuntime, caller: WebCaller | None = None) -> AgentChangeDeps:

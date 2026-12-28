@@ -138,6 +138,7 @@ The token carries these claims:
 | `room`, where `spaces` is On | for a running Discord turn that a person's own message started, in a room, thread, DM or held session: the room's kind from Spaces, or `contained` where Spaces cannot place the call. A DM held to a room signs that room's kind. Any other DM is `dm` only for a member of a Space, or for anyone while the access policy names no Space |
 | `room`, when reading `spaces` fails | for that same turn: `contained`, without an admin's team mark. Other calls sign `room` as without Spaces |
 | `routine` | the routine whose run posts to `channel` |
+| `workflow` | the workflow whose run makes the call. Beside `sub` with no `channel`, others may read what the call returns |
 | `wake` | why a call with no new message runs |
 | `rev`, `routine_name` | with `routine`: a hash of its prompt, owner, agent name and destination (none while paused), and its name |
 | `owner` | with a channel or thread `routine`, or a workflow's agent step: the routine's owner or whoever published the workflow, not an asker |
