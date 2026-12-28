@@ -364,9 +364,11 @@ def render_routine_controls(
     links = None if held else web
     if links is not None:
         controls["web"] = {"url": links.root()}
-    if hint := controls_hint(on=knows, held=held, daimon_tools=daimon_tools):
+    if hint := controls_hint(on=knows, held=held, daimon_tools=daimon_tools, private=row.private):
         controls["self_knowledge"] = hint
-    if hint := connections_hint(connects, held=held, daimon_tools=daimon_tools, asked=False):
+    if hint := connections_hint(
+        connects, held=held, daimon_tools=daimon_tools, asked=False, private=row.private
+    ):
         controls["connections"] = hint
     if row.destination_kind == "dm":
         delivery = (

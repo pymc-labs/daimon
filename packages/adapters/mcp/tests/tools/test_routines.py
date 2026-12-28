@@ -182,6 +182,10 @@ async def test_create_routine_computes_next_fire_at_before_insert(
     )
     assert row.next_fire_at is not None, "next_fire_at must be computed before insert"
     assert row.next_fire_at > before, "next_fire_at must be in the future relative to creation time"
+    view = _routines_mod.RoutineView.model_validate(row, from_attributes=True)
+    assert "private" not in view.model_dump(mode="json"), (
+        "not exposed before private jobs can be saved"
+    )
 
 
 async def test_create_routine_raises_on_invalid_timezone(

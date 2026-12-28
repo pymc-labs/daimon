@@ -383,6 +383,7 @@ def render_turn_origin(
     workflow: WorkflowContext | None = None,
     daimon_tools: bool = True,
     room_readers: RoomReaders | None = None,
+    private: bool = False,
 ) -> str:
     """Render server-provided location and identity separately from user history.
 
@@ -494,7 +495,10 @@ def render_turn_origin(
     knows = None if features is None else features.features.get("self_knowledge")
     held = origin.sender_foreign or origin.shared_channel
     if hint := controls_hint(
-        on=knows is not None and knows.on, held=held, daimon_tools=daimon_tools
+        on=knows is not None and knows.on,
+        held=held,
+        daimon_tools=daimon_tools,
+        private=private,
     ):
         controls["self_knowledge"] = hint
     if hint := connections_hint(
@@ -502,6 +506,7 @@ def render_turn_origin(
         held=held,
         daimon_tools=daimon_tools,
         asked=origin.attended and origin.helper_of is None,
+        private=private,
     ):
         controls["connections"] = hint
     if handoff is not None:

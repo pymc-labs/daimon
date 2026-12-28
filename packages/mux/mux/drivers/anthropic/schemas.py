@@ -30,6 +30,15 @@ class AskPolicy(NativeConfig):
 type PermissionPolicy = Annotated[AllowPolicy | AskPolicy, Field(discriminator="type")]
 
 
+class AutoPolicy(NativeConfig):
+    type: Literal["auto"]
+
+
+type CustomPermissionPolicy = Annotated[
+    AllowPolicy | AskPolicy | AutoPolicy, Field(discriminator="type")
+]
+
+
 class ToolDefaults(NativeConfig):
     enabled: bool | None = None
     permission_policy: PermissionPolicy | None = None
@@ -82,6 +91,7 @@ class CustomTool(NativeConfig):
     name: str
     description: str
     input_schema: dict[str, JsonValue]
+    permission_policy: CustomPermissionPolicy | None = None
 
 
 type AgentTool = Annotated[AgentToolset | MCPToolset | CustomTool, Field(discriminator="type")]
@@ -137,6 +147,10 @@ def _toolset_intent(
     droppable loss: flag it as a declarable "tools" obligation, but never raise.
     """
     if isinstance(tool, CustomTool):
+        if tool.permission_policy is not None and not isinstance(
+            tool.permission_policy, AllowPolicy
+        ):
+            return None
         return (
             ToolSpec(
                 name=tool.name,

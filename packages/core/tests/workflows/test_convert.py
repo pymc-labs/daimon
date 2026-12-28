@@ -37,7 +37,7 @@ from daimon.core.workflows.catalog import AgentLister
 from daimon.core.workflows.routine_translation import STEP
 from daimon.core.workflows.service import Env, Forbidden, Invalid, Refused
 from daimon.core.workflows.spec import AgentNode, parse_spec
-from daimon.testing.builders import new_routine
+from daimon.testing.builders import new_routine, set_routine_private
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.workflows import NOW, agents_with, make_settings
 from mux.contracts.config import BackendConfig
@@ -143,6 +143,22 @@ async def test_routines_that_cannot_move_are_refused(db_session: AsyncSession) -
     member = Env(env.sm, env.settings, Who(env.who.tenant_id, env.who.account_id), NOW)
     with pytest.raises(Forbidden):
         await convert.from_routine(member, plain)
+
+
+async def test_a_private_job_stays_a_routine(db_session: AsyncSession) -> None:
+    """A workflow has no private kind, so a move would lose what its owner chose."""
+    env = await _env(db_session)
+    private = await _routine(
+        db_session, env, created_by_user_id="1001", destination_kind="dm", destination_id="1001"
+    )
+    await set_routine_private(db_session, private)
+    await db_session.commit()
+    for move in (convert.preview, convert.from_routine):
+        with pytest.raises(Refused, match="can make it a shared job first"):
+            await move(env, private)
+    async with env.sm() as s:
+        kept = await routines.get_routine(s, private, tenant_id=env.who.tenant_id)
+    assert kept is not None and kept.private
 
 
 async def test_a_dm_routine_becomes_a_private_step_that_posts_to_the_person_it_runs_as(

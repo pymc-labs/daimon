@@ -89,9 +89,7 @@ def _make_runtime(
 
 
 def _interaction(*, user_id: int = 100000000000000001, guild_id: int | None = None) -> MagicMock:
-    """A live guild-admin interaction by default -- every write below routes
-    through `refuse_if_shared_and_not_admin`, which admits a guild admin
-    without any tenant read."""
+    """A live guild-admin interaction for writes that need admin authority."""
     interaction = MagicMock()
     interaction.guild_id = guild_id
     interaction.user = MagicMock(spec=discord.Member)

@@ -457,9 +457,17 @@ async def _fire_dm(
     membership, the cold-DM agent rules and the creation source's seal.
     """
     sm, settings = deps.sm, deps.settings
-    if not subject.source_provenance_known or subject.destination_id != owner_user_id:
+    if (
+        not subject.source_provenance_known
+        or subject.destination_kind != "dm"
+        or subject.destination_id != owner_user_id
+    ):
         async with sm.begin() as session:
-            await store.refuse(session, "source_provenance_unknown", fence="private")
+            await store.refuse(
+                session,
+                "source_provenance_unknown",
+                fence="private" if subject.destination_kind == "dm" else "claim",
+            )
         return
     if await _refused_over_channel_budget(deps, subject, store, platform="discord"):
         return
@@ -510,6 +518,8 @@ async def _fire_dm(
             sandbox=await store.sandbox(settings, platform="discord"),
             relay=relay,
             open_dm=open_dm,
+            # Named only for a private job, so a shared one's call stays what it was.
+            **({"private": True} if subject.private else {}),
         )
     except (AdmissionDenied, DirectMessageAccessRevoked) as error:
         log.info(
@@ -611,7 +621,8 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
         store.tell_owner(reason, channel_told=told)
         return
 
-    if subject.destination_kind == "dm":
+    if subject.destination_kind == "dm" or subject.private:
+        # A private job that would report anywhere else is refused there, before it runs.
         await _fire_dm(
             deps, subject, store, subject.created_by_user_id, direct_post=verdict.direct_post
         )

@@ -50,6 +50,11 @@ FILES: dict[str, str] = {
     "scripts/ci/tests_changed.py": "repo",
     "scripts/check_probe_line.py": "repo",
     "scripts/ci/rules_check.py": "repo",
+    "scripts/ci/clock_ahead.py": "repo",
+    "scripts/dockerfile_lines.py": "repo",
+    # The core contract reads both mixed-clock test IDs from their real JUnit reports.
+    "apps/harness/tests/test_repository_git.py": "harness-clock-contract",
+    "packages/core/tests/artifacts/test_azurite.py": "core",
     "scripts/nightly_probes.py": "repo",
     "scripts/dev_setup.sh": "repo",
     # The workflow pytest-run parser, read only by the repo tests (tests/test_ci_*.py).
@@ -228,6 +233,8 @@ SUITES: dict[str, tuple[str, ...]] = {
     # Core settings import the receiver package when the image starts.
     "door-runtime": (*_DOOR, "discord", "image-daimon"),
 }
+# A change to this harness test also runs the core JUnit-ID contract that reads it.
+SUITES["harness-clock-contract"] = (*SUITES["harness"], "core")
 #: Suites every change runs, whatever its paths. Servers outside this repository are built against
 #: the door's contract and examples, so their replay and the cards' hash test run on every pull
 #: request and no route to changing them goes unseen. They take seconds.
@@ -341,6 +348,11 @@ COMPONENTS: dict[str, tuple[str, ...]] = {
 _JOURNEY = re.compile(r"(^|/)test_j[0-9]+_[^/]*\.py$")
 
 
+def is_dockerfile_name(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1].lower()
+    return name == "dockerfile" or name.startswith("dockerfile.") or name.endswith(".dockerfile")
+
+
 def area(path: str) -> str:
     if path in FILES:
         return FILES[path]
@@ -374,6 +386,8 @@ def plan_tests(paths: Iterable[str] | None) -> dict[str, str]:
         suites.update(ALL_SUITES if name == "all" else SUITES[name])
         if _JOURNEY.search(path):
             suites.add("journeys")
+        if is_dockerfile_name(path):
+            suites.add("core")
     if paths is None:
         suites.update(ALL_SUITES)
     suites.update(ALWAYS)

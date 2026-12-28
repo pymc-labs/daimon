@@ -200,6 +200,8 @@ MAIN_BRANCH_COLUMNS = {
 
 # Columns added after the continuation migration; heads below HEAD skip them.
 AFTER_MERGE_COLUMNS = {
+    ("routines", "private"),
+    ("lead_intake_executions", "tools_digest"),
     ("watches", "last_fired_at"),
     ("long_job", "cost_estimated"),
     ("direct_message_conversations", "updated_at"),

@@ -1,0 +1,1 @@
+- **Agents with custom tools can run on a schedule.** Custom tools are removed from every unattended run.

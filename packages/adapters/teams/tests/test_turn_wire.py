@@ -171,9 +171,15 @@ def _card(request: SentRequest) -> dict[str, Any]:
 
 
 def _elements(request: SentRequest) -> list[dict[str, Any]]:
-    """The card's body, with an error card's red container opened up."""
+    """The card's body, with an error card's red container and the status row's columns opened up."""
     body = cast(list[dict[str, Any]], _card(request)["body"])
-    return [e for b in body for e in (b["items"] if b["type"] == "Container" else [b])]
+    flat: list[dict[str, Any]] = []
+    for block in body:
+        if block["type"] == "ColumnSet":
+            flat.extend(item for column in block["columns"] for item in column["items"])
+        else:
+            flat.extend(block["items"] if block["type"] == "Container" else [block])
+    return flat
 
 
 def _texts(request: SentRequest) -> list[str]:

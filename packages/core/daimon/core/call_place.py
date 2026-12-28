@@ -62,6 +62,10 @@ class CallPlace:
     """The turn holds own-DM reach (`TurnOriginRow.own_dm_reach`)."""
     attended: bool = False
     """A person started the turn and can answer a card."""
+    private_run: bool = False
+    """A private job's run with its proof (`routine_approval.private_run`)."""
+    private_job: bool = False
+    """The routine was private at this verified place, proof or not."""
     routine_id: uuid.UUID | None = None
 
     @property
@@ -95,7 +99,7 @@ class CallPlace:
             reads=reads,
             held=self.held,
             reach=self.reach,
-            attended=self.attended,
+            whole=self.attended or self.private_run,
         )
 
     @classmethod
@@ -136,10 +140,16 @@ def of_turn(
 
 
 def of_routine(
-    row: RoutineFacts, *, platform: str, owner: uuid.UUID | None, held: str | None = None
+    row: RoutineFacts,
+    *,
+    platform: str,
+    owner: uuid.UUID | None,
+    held: str | None = None,
+    private_run: bool = False,
 ) -> CallPlace:
     """The place of a routine's run: where it posts, for its owner. With no destination
-    recorded it is a routine in no known place (`spaces.PATHS`)."""
+    recorded it is a routine in no known place (`spaces.PATHS`). A proven `private_run` reads
+    what its owner can read."""
     kind = row.destination_kind
     room = routine_destination_channel(row)
     thread = row.destination_id if kind == "thread" and row.destination_id != room else None
@@ -153,6 +163,9 @@ def of_routine(
         room,
         thread,
         held=held,
+        reach=private_run,
+        private_run=private_run,
+        private_job=row.private,
         routine_id=row.id,
     )
 

@@ -79,6 +79,7 @@ from daimon.adapters.mcp.tools import (
 from daimon.adapters.mcp.tools import (
     eval_world as eval_world_tools,
 )
+from daimon.adapters.mcp.tools._call_place import routine_privacy
 from daimon.adapters.mcp.tools.admins import register_admin_tools
 from daimon.adapters.mcp.tools.agent_coding_keys import register_agent_coding_key_tools
 from daimon.adapters.mcp.tools.agent_edits import register_agent_edit_tools
@@ -594,6 +595,7 @@ def create_mcp_app(
             search_result_serializer=serialize_tools_for_output_markdown,
             # A step's credential lists what its session enables (`step_daimon_names`).
             running_step=partial(running_step_tools, effective_sessionmaker),
+            private_routine=lambda auth: routine_privacy(runtime, auth),
         )
     )
     # Last, so the search tools the transform above adds get theirs too.

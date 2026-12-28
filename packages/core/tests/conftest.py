@@ -180,21 +180,25 @@ def origin_clock(
 async def wait_for_origin_lock(
     sessions: async_sessionmaker[AsyncSession], *, blocker: int, waiter: int
 ) -> None:
-    statement = text("SELECT :blocker = ANY(pg_blocking_pids(:waiter))")
-    async with sessions() as db, asyncio.timeout(2):
-        while not await db.scalar(statement, {"blocker": blocker, "waiter": waiter}):
-            await asyncio.sleep(0)
+    # Without the waiter's pid the shared helper would accept any backend the blocker holds up.
+    assert isinstance(waiter, int), "the waiting backend's pid is not known yet"
+    await wait_for_pg_blocker(
+        sessions,
+        blocker=blocker,
+        waiter=waiter,
+        boundary=f"backend {waiter} to wait for backend {blocker}",
+    )
 
 
 async def wait_for_pg_blocker[T](
     sessions: async_sessionmaker[AsyncSession],
     *,
     blocker: int,
-    work: asyncio.Future[T],
+    work: asyncio.Future[T] | None = None,
     boundary: str,
     waiter: int | None = None,
 ) -> None:
-    """See a live lock wait, or fail as soon as the worker ends without one."""
+    """See a live lock wait; fail if a supplied worker ends without one."""
     statement = (
         text("SELECT :blocker = ANY(pg_blocking_pids(:waiter))")
         if waiter is not None
@@ -205,7 +209,7 @@ async def wait_for_pg_blocker[T](
     params = {"blocker": blocker, "waiter": waiter}
     async with hang_limit(boundary):
         while True:
-            if work.done():
+            if work is not None and work.done():
                 if work.cancelled():
                     raise AssertionError(f"{boundary}: worker was cancelled")
                 raise AssertionError(f"{boundary}: worker ended without waiting: {work.result()!r}")

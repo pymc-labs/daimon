@@ -80,7 +80,9 @@ async def test_report_problem_in_a_live_fire_then_recorded_against_the_signed_ro
     )
     await db_session.commit()
     runtime = cast(McpRuntime, SimpleNamespace(session_factory=committing_sessionmaker))
-    async with routine_execution(committing_sessionmaker, tenant.id, routine.id, lifetime_s=60):
+    async with routine_execution(
+        committing_sessionmaker, tenant.id, routine.id, lifetime_s=60, started_private=False
+    ):
         grant = current_intake_execution.get()
         assert grant is not None, "every fire holds a grant"
         auth = replace(make_auth(), tenant_id=tenant.id, routine_id=grant[0], execution_id=grant[1])

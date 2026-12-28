@@ -292,6 +292,9 @@ async def test_update_tools_full_replacement_preserves_omitted_mcp_servers() -> 
     agent_id = await _make_agent(client, tools=[custom_tool])
     session = await client.beta.sessions.create(agent=agent_id, environment_id="env_test")
     assert len(session.agent.tools) == 1
+    assert session.agent.tools[0].model_dump(mode="json")["permission_policy"] == {
+        "type": "always_allow"
+    }
 
     # Replace tools with an empty list; omit mcp_servers entirely.
     await client.beta.sessions.update(session.id, agent={"tools": []})
@@ -301,6 +304,33 @@ async def test_update_tools_full_replacement_preserves_omitted_mcp_servers() -> 
     after = await client.beta.sessions.retrieve(session.id)
     assert after.agent.tools == [], "provided array fully replaces"
     assert after.agent.mcp_servers == [], "omitted field is preserved (was already empty)"
+
+
+async def test_custom_tool_policy_is_reported_after_session_update() -> None:
+    state = FakeSessionsState(ma=FakeMAState())
+    client = _client(state)
+    agent_id = await _make_agent(client)
+    session = await client.beta.sessions.create(agent=agent_id, environment_id="env_test")
+    await client.beta.sessions.update(
+        session.id,
+        agent={
+            "tools": [
+                {
+                    "type": "custom",
+                    "name": "lookup",
+                    "description": "look things up",
+                    "input_schema": {"type": "object"},
+                }
+            ]
+        },
+    )
+    await client.beta.sessions.events.send(
+        session.id, events=[{"type": "user.message", "content": [{"type": "text", "text": "hi"}]}]
+    )
+    after = await client.beta.sessions.retrieve(session.id)
+    assert after.agent.tools[0].model_dump(mode="json")["permission_policy"] == {
+        "type": "always_allow"
+    }
 
 
 # ---------------------------------------------------------------------------

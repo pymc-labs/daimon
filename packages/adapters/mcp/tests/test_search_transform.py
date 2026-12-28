@@ -20,6 +20,7 @@ from daimon.adapters.mcp.middleware.held_tools import (
 from daimon.adapters.mcp.search_transform import (
     APPROVAL_TOOLS,
     AgentChatAwareBM25SearchTransform,
+    PrivateRoutine,
     RunningStep,
 )
 from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
@@ -37,14 +38,24 @@ from .harness import McpError, auth_identity
 _GATED = sorted(APPROVAL_TOOLS)
 _PROXIES = {"search_tools", "call_tool"}
 #: Daimon tools beside the gated and step ones, some of which a step lists.
-_OTHERS = ["list_agents", "get_long_job", "update_plan", "lead_intake_get"]
+_OTHERS = [
+    "where_am_i",
+    "what_can_i_use",
+    "find_tools",
+    "list_agents",
+    "get_long_job",
+    "update_plan",
+    "lead_intake_get",
+]
 _DECIDE = StepTools(
     tool_allowlist=frozenset(ServerTool(*k.split("/", 1)) for k in DECIDE_STEP_TOOLS)
 )
 _DECIDE_NAMES = {k.split("/", 1)[1] for k in DECIDE_STEP_TOOLS}
 
 
-def _server(running_step: RunningStep | None = None) -> FastMCP:
+def _server(
+    running_step: RunningStep | None = None, private_routine: PrivateRoutine | None = None
+) -> FastMCP:
     mcp = FastMCP("test")
     calls: list[str] = []
 
@@ -57,7 +68,11 @@ def _server(running_step: RunningStep | None = None) -> FastMCP:
 
     for name in [*_GATED, *WORKFLOW_STEP_TOOLS, *_OTHERS, *_DECIDE_NAMES]:
         register(name)
-    mcp.add_transform(AgentChatAwareBM25SearchTransform(max_results=5, running_step=running_step))
+    mcp.add_transform(
+        AgentChatAwareBM25SearchTransform(
+            max_results=5, running_step=running_step, private_routine=private_routine
+        )
+    )
     mcp.calls = calls  # pyright: ignore[reportAttributeAccessIssue]
     return mcp
 
@@ -204,6 +219,83 @@ async def test_a_running_step_lists_exactly_what_its_session_enables(
     assert await _listed(_step(daimon_tools), inherit) == before | WORKFLOW_STEP_TOOLS, (
         "a step that keeps its agent's toolset lists as before"
     )
+
+
+@pytest.mark.parametrize(
+    ("daimon_tools", "private", "listed"),
+    [
+        (None, True, {"where_am_i", "what_can_i_use", "get_long_job"}),
+        (
+            frozenset({"where_am_i", "list_agents", "call_tool"}),
+            True,
+            {"where_am_i", "get_long_job"},
+        ),
+        (frozenset({"list_agents"}), True, {"get_long_job"}),
+        (None, False, {*_PROXIES, *_GATED}),
+    ],
+    ids=["default-on agent", "agent's own list", "agent without them", "shared job"],
+)
+async def test_a_private_jobs_run_lists_exactly_what_its_session_enables(
+    daimon_tools: frozenset[str] | None, private: bool, listed: set[str]
+) -> None:
+    """Its session enables these by name, so the proxies alone would leave it no tool at all."""
+    run = auth_identity(
+        uuid.uuid4(), uuid.uuid4(), role=Role.USER, chat_agent_id=uuid.uuid4(),
+        daimon_tools=daimon_tools, routine_id=uuid.uuid4(), execution_id=uuid.uuid4(),
+    )  # fmt: skip
+
+    async def is_private(auth: AuthIdentity) -> bool:
+        assert (auth.tenant_id, auth.routine_id) == (run.tenant_id, run.routine_id)
+        return private
+
+    mcp = _server(private_routine=is_private)
+    mcp.add_middleware(_SetAuth(run))
+    async with Client(mcp) as client:
+        assert {tool.name for tool in await client.list_tools()} == listed
+
+
+async def test_a_routine_whose_verified_place_is_gone_lists_nothing() -> None:
+    run = auth_identity(
+        uuid.uuid4(), uuid.uuid4(), role=Role.USER, chat_agent_id=uuid.uuid4(),
+        routine_id=uuid.uuid4(), execution_id=uuid.uuid4(),
+    )  # fmt: skip
+
+    async def unavailable(_auth: AuthIdentity) -> None:
+        return None
+
+    mcp = _server(private_routine=unavailable)
+    mcp.add_middleware(_SetAuth(run))
+    async with Client(mcp) as client:
+        assert await client.list_tools() == []
+
+
+async def test_a_private_jobs_run_on_an_isolated_agent_lists_only_what_its_session_enables() -> (
+    None
+):
+    async def is_private(auth: AuthIdentity) -> bool:
+        return auth.routine_id == private
+
+    private, shared = uuid.uuid4(), uuid.uuid4()
+    listed: dict[uuid.UUID, set[str]] = {}
+    for routine_id in (private, shared):
+        mcp = _server(private_routine=is_private)
+        mcp.add_middleware(
+            _SetAuth(
+                auth_identity(
+                    uuid.uuid4(),
+                    uuid.uuid4(),
+                    role=Role.USER,
+                    isolated=True,
+                    chat_agent_id=uuid.uuid4(),
+                    routine_id=routine_id,
+                    execution_id=uuid.uuid4(),
+                )  # fmt: skip
+            )
+        )
+        async with Client(mcp) as client:
+            listed[routine_id] = {tool.name for tool in await client.list_tools()}
+    assert "find_tools" in listed[shared], "a shared job's list stays"
+    assert "what_can_i_use" in listed[private] and "find_tools" not in listed[private]
 
 
 async def test_a_failed_step_lookup_fails_the_listing() -> None:

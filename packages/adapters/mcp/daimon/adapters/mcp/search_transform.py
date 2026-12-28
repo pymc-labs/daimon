@@ -45,7 +45,8 @@ decides its calls.
 
 A routine's run lists `read_window` by name too, also for an agent with a chosen tool list
 (`_run_tools`): its session switches the tool on (`session_reads_windows`), and a name this
-server left out would be dropped.
+server left out would be dropped. A private job's run lists the tools its session enables
+(`private_job.private_tools`), as a step does.
 """
 
 from __future__ import annotations
@@ -58,6 +59,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.own_tool_set import hidden_from
 from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
 from daimon.core.own_tools import ACTION_STEP_TOOLS, ROOM_WINDOW_TOOLS, list_reads_rooms
+from daimon.core.private_job import private_tools
 from daimon.core.tool_safety import APPROVAL_TOOLS, proxy_refusal
 from daimon.core.turn.unattended_capabilities import (
     StepTools,
@@ -74,6 +76,12 @@ if TYPE_CHECKING:
     from fastmcp.server.transforms.search.base import SearchResultSerializer
 
 __all__ = ["APPROVAL_TOOLS", "AgentChatAwareBM25SearchTransform", "RunningStep"]
+
+
+class PrivateRoutine(Protocol):
+    """A verified routine's private fact, or None when its place is gone."""
+
+    def __call__(self, auth: AuthIdentity) -> Awaitable[bool | None]: ...
 
 
 class RunningStep(Protocol):
@@ -118,6 +126,7 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
         always_visible: list[str] | None = None,
         search_result_serializer: SearchResultSerializer | None = None,
         running_step: RunningStep | None = None,
+        private_routine: PrivateRoutine | None = None,
     ) -> None:
         super().__init__(
             max_results=max_results,
@@ -125,6 +134,7 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
             search_result_serializer=search_result_serializer,
         )
         self._running_step = running_step
+        self._private_routine = private_routine
 
     async def _get_visible_tools(self, ctx: Context) -> Sequence[Tool]:
         """The catalog search ranks: the stock one, plus `APPROVAL_TOOLS`.
@@ -175,6 +185,8 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
             return await super().transform_tools(tools)
         if auth.action_step:
             return [tool for tool in tools if tool.name in ACTION_STEP_TOOLS]
+        if (private := await self._private_names(auth)) is not None:
+            return await self._enabled_by_name(tools, private)
         if auth.isolated:
             # The visibility filter leaves the few it has (`isolated_tools`): nothing to search.
             return tools
@@ -190,6 +202,20 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
             return tools
         listed = await super().transform_tools(tools)
         return [*listed, *(t for t in tools if t.name in _run_tools(auth))]
+
+    async def _private_names(self, auth: AuthIdentity) -> frozenset[str] | None:
+        """The Daimon tools the session of a private job's run enables; None for any other."""
+        if self._private_routine is None or auth.routine_id is None:
+            return None
+        private = await self._private_routine(auth)
+        if private is None:
+            return frozenset()
+        if not private:
+            return None
+        offered = auth.daimon_tools
+        if offered is not None:
+            offered |= _run_tools(auth)
+        return step_daimon_names(private_tools(builtins=False), recorded_offers(offered))
 
     async def _step_names(self, auth: AuthIdentity) -> frozenset[str] | None:
         """The Daimon tools the session of the step running in `auth`'s lane enables

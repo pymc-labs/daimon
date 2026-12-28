@@ -70,6 +70,8 @@ def _captured_routine(row: RoutineRow) -> ColumnElement[bool]:
         Routine.created_by_user_id.is_not_distinct_from(row.created_by_user_id),
         Routine.agent_name.is_not_distinct_from(row.agent_name),
         Routine.updated_at == row.updated_at,
+        # A private fire stays fenced; a shared fire keeps main's edit behavior.
+        Routine.private == row.private if row.private else true(),
         Routine.destination_kind.is_not_distinct_from(row.destination_kind),
         Routine.destination_id.is_not_distinct_from(row.destination_id),
     )
@@ -1008,6 +1010,7 @@ async def record_result(
             Routine.agent_id == expected_private.agent_id,
             Routine.agent_name == expected_private.agent_name,
             Routine.updated_at == expected_private.updated_at,
+            Routine.private == expected_private.private if expected_private.private else true(),
             Routine.destination_kind == "dm",
             Routine.destination_id == expected_private.destination_id,
         )
