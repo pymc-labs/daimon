@@ -54,6 +54,7 @@ from daimon_door import (
     GateOff,
     History,
     LiveCaller,
+    ObserverCaller,
     Person,
     Placed,
     Read,
@@ -422,14 +423,20 @@ _READ = Read()
 
 
 def private_read_document(
-    scope: PrivateReadScope, operation: Read | GateOff | CardWrite | FileGrantWrite = _READ
+    scope: PrivateReadScope,
+    operation: Read | GateOff | CardWrite | FileGrantWrite = _READ,
+    *,
+    test_run: bool = False,
 ) -> Document:
-    """Describe a private caller's call to the attached data server."""
-    caller = (
-        UnattendedCaller("routine", scope.person)
-        if scope.proof.caller_kind == "routine"
-        else LiveCaller(scope.person)
-    )
+    """Describe a private caller's call to the attached data server. A run names its person
+    only on a read, and a workflow's `test_run` is signed as one that only reads."""
+    kind, person = scope.proof.caller_kind, scope.person
+    if kind == "live":
+        caller = LiveCaller(person)
+    elif test_run:
+        caller = ObserverCaller("run", person)
+    else:
+        caller = UnattendedCaller(kind, person if isinstance(operation, Read) else None)
     return Document(
         scope.server,
         caller,

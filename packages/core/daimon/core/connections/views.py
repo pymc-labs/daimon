@@ -36,6 +36,7 @@ from daimon.core.connections.model import (
     Refused,
     manages,
     may_resume,
+    rules_over,
 )
 from daimon.core.connections.upstream import NeedsSignIn, asked_here, plan_upstream
 from daimon.core.ma_identity import derive_agent_uuid
@@ -87,7 +88,8 @@ class Entry:
 class Detail:
     """One connection's screen. `signed_in` is False only where the reader's own sign-in is missing.
     `skills` and `knowledge`, as (name, address) pairs, are empty where the server was not asked or
-    did not answer. `can_stop` is whether the reader's own yes is what lets it in (`approval.stop`).
+    did not answer. `can_set_tools` is whether they decide for everyone, as an admin does
+    (`rules_over`). `can_stop` is whether the reader's own yes is what lets it in (`approval.stop`).
     `note` says, in plain words, why what is shown may be out of date."""
 
     entry: Entry
@@ -270,7 +272,7 @@ async def detail(
         knowledge=tuple(knowledge) if isinstance(knowledge, list) else (),
         can_edit=manage,
         can_resume=conn.paused and may_resume(actor, conn),
-        can_set_tools=actor.admin,
+        can_set_tools=rules_over(actor, conn),
         can_stop=reach is not None
         and not (reach.needs_yes or conn.preapproved or conn.sign_in == "person")
         and conn.added_by != person.account_id,

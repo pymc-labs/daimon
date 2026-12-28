@@ -1281,6 +1281,7 @@ async def test_shared_app_repo_session_reuse_never_refreshes_a_caller_identity(
     from daimon.core.github_app_session import declared_app_repositories
     from daimon.core.stores import github_access, github_app_installations
     from daimon.core.stores.accounts import get_account
+    from daimon.core.stores.github_access import AskerNotKnown
     from pydantic import SecretStr
 
     tenant = await make_tenant(db_session)
@@ -1319,7 +1320,10 @@ async def test_shared_app_repo_session_reuse_never_refreshes_a_caller_identity(
     )
     await db_session.commit()
     assert await declared_app_repositories(
-        db_session_factory, tenant_id=tenant.id, agent_id=identity
+        db_session_factory,
+        tenant_id=tenant.id,
+        agent_id=identity,
+        asker=AskerNotKnown.DECLARED_REPOSITORIES,
     )
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa

@@ -18,7 +18,7 @@ import { useAgentKeys, useCodingKeys, useKnowledge } from "./setup/api"
 import { GithubFacts } from "./setup/GithubPanel"
 import { Dot, Locked, Pill, PlaceIcon, RuleChip } from "./bits"
 import { bounds, depLine, layoutNarrow, layoutRing, spine, spoke, type Box, type Group, type Pt, type Size } from "./layout"
-import { CONNECTIONS_KEY, EFFORT_LABEL, placeName, priceLine } from "./lib"
+import { CONNECTIONS_KEY, EFFORT_LABEL, held, hostsWords, placeName, priceLine } from "./lib"
 import { nodeId, nodeUi } from "./nodes/registry"
 import type { Agent, AgentConfig, AgentNode as ConnectionNode, Catalog } from "./types"
 import { useWheelZoom } from "./zoom"
@@ -203,6 +203,7 @@ function ModelNode() {
         <div className="text-xs text-muted-foreground">
           {PROVIDER[config.model.backend]}{c && <span className="text-faint">, {priceLine(c)}</span>}
         </div>
+        {held(config.model.hosts) && <div className="text-xs text-muted-foreground">Who may run it: {hostsWords(config.model.hosts, c?.hosts)}</div>}
       </div>
     </Card>
   )

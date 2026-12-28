@@ -846,7 +846,7 @@ async def test_a_bind_made_with_the_places_toolset_proves_the_card(
 
 
 @pytest.mark.parametrize("moves_asked", [False, True])
-@pytest.mark.parametrize("tool", ["request_channel_pin", "request_provider_allowlist", "add_skill"])
+@pytest.mark.parametrize("tool", ["request_channel_pin", "request_selfhosted_models", "add_skill"])
 async def test_a_bind_from_either_era_of_provider_moves_still_proves_every_other_card(
     monkeypatch, moves_asked, tool
 ):
@@ -880,6 +880,52 @@ async def test_a_bind_from_either_era_of_provider_moves_still_proves_every_other
         reported_tools_sha256=hash_tools(AGENT.tools),
     )
     assert proven, f"the old bind's {tool} card must still count"
+
+
+@pytest.mark.parametrize(
+    ("tool", "proven"),
+    [
+        ("add_skill", True),
+        ("request_channel_pin", True),
+        ("request_agent_backend_switch", True),
+        ("request_selfhosted_models", False),  # that bind asked for the old name, not this tool
+    ],
+)
+async def test_a_bind_that_named_the_retired_allowlist_tool_still_proves_its_other_cards(
+    monkeypatch, tool, proven
+):
+    """A session set up before `request_provider_allowlist` became `request_selfhosted_models`."""
+    from daimon.core.confirmation import backend_switch_tools
+    from daimon.core.tool_safety import CARDED_TOOLS, WATCH_CONFIRMED_TOOLS
+
+    policy = ToolSafetyPolicy(enabled=True)
+    runtime = _runtime()
+    runtime.settings.tool_safety = policy
+    monkeypatch.setattr(_session_gate, "backend_selection_enabled", lambda _: True)
+    monkeypatch.setattr(_session_gate, "daimon_rule_tools_for", AsyncMock(return_value=frozenset()))
+    today = WATCH_CONFIRMED_TOOLS | set(CARDED_TOOLS) | {"approve_reach"}
+    previous = backend_switch_tools(enabled=True) - {"request_selfhosted_models"}
+    recorded = session_tools(
+        AGENT,
+        frozenset(),
+        tool_safety=policy,
+        public_url="https://mcp.example/mcp",
+        confirmed_tools=today | previous | {"request_provider_allowlist"},
+    )
+    live = SimpleNamespace(
+        effective_config=SimpleNamespace(skills_sha256=NO_SKILLS, tools_sha256=hash_tools(recorded))
+    )
+    assert (
+        await _session_gate._recorded_as_gated(  # pyright: ignore[reportPrivateUsage]
+            runtime,
+            AUTH,
+            live,
+            tool_name=tool,
+            ma_agent_id=AGENT.id,
+            reported_tools_sha256=hash_tools(AGENT.tools),
+        )
+        is proven
+    )
 
 
 class _NoSession:

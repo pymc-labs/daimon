@@ -58,6 +58,7 @@ from daimon.core.stores import agent_drafts as drafts_store
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores import web_people as people_store
 from daimon.core.tenant_summary import load_tenant_summary
+from daimon.core.thread_models import model_label
 from fastapi import APIRouter, HTTPException
 from mux.contracts.ids import ModelRef
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
@@ -171,7 +172,7 @@ def _template_doc(spec: AgentSpec) -> Template:
         purpose=spec.description or "",
         icon="sparkles",
         skills=len(spec.skills),
-        model=MODEL_DISPLAY_NAMES.get(model, model),
+        model=model_label(model),
     )
 
 

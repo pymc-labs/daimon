@@ -18,7 +18,7 @@ def _models(offer, **kwargs):
 
 
 def _offer(*enabled):
-    policy = TenantBackendPolicy(tenant_id=uuid.uuid4(), revision="1", enabled_backends=enabled)
+    policy = TenantBackendPolicy(tenant_id=uuid.uuid4(), revision="1", providers=enabled)
     return ModelOffer(policy=policy, selfhosted=None)
 
 
@@ -80,7 +80,7 @@ def test_list_models_lists_the_gateway_models_its_harness_offers_with_their_pric
         fetched_at=datetime(2026, 12, 17, tzinfo=UTC),
     )
     policy = TenantBackendPolicy(
-        tenant_id=tenant_id, revision="1", enabled_backends=("anthropic", "selfhosted")
+        tenant_id=tenant_id, revision="1", providers=("anthropic", "selfhosted")
     )
 
     listed = _models(ModelOffer(policy, SelfhostedOffer(setup, (flash,))), limit=100)

@@ -583,12 +583,12 @@ nodes:
 `
 
 const ACCESS = `schema: daimon.workflow/v1
-name: Weekly access review
+name: Fortnightly access review
 goal: Ask each account's owner to keep or remove its access, and post the answers.
 home: {channel: C0DELIVERY}
 visibility: shared
 triggers:
-  - {id: weekly, kind: schedule, cron: "0 9 * * 1", timezone: Europe/London, catch_up: skip}
+  - {id: fortnightly, kind: schedule, cron: "0 9 * * 1", timezone: Europe/London, every_weeks: 2, anchor: "2026-11-02", catch_up: skip}
 defaults: {agent: daimon}
 start: list
 nodes:
@@ -596,6 +596,7 @@ nodes:
     kind: agent
     title: List accounts
     instructions: List every account with access, with its owner.
+    other_tools: ask
     output: {accounts: {type: array, items: {type: object}}}
     next: ask
   ask:

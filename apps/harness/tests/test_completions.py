@@ -115,6 +115,28 @@ async def test_each_style_answers_with_one_usage_and_the_effort_in_its_own_diale
     await completions.close()
 
 
+@pytest.mark.parametrize("style", ["chat_completions", "responses", "messages"])
+async def test_a_call_held_to_hosts_names_them_in_each_style_or_is_refused(
+    tmp_path: Path, style: ApiStyle
+) -> None:
+    fake = FakeModelServer()
+    fake.script([say("A title")])
+    transport = httpx.ASGITransport(app=fake)
+    held = request(hosts={"only": ["acme", "zeta"], "no_retention": True})
+    unable = store(tmp_path / "unable", transport, style, capabilities=ALL | {"hosts"})
+    with pytest.raises(CompleteRefused) as refused:
+        await unable.complete(held)
+    assert (refused.value.status, fake.requests) == (422, []), "never sent without its hosts"
+    chooses = {"fake": replace(provider(style), host_choice=True)}
+    able = store(tmp_path / "able", transport, style, capabilities=ALL | {"hosts"})
+    able.registry = ProviderRegistry(chooses, None)
+    await able.complete(held)
+    (recorded,) = fake.requests
+    assert recorded.body["provider"] == {"only": ["acme", "zeta"], "zdr": True}
+    await unable.close()
+    await able.close()
+
+
 async def test_no_effort_sends_no_reasoning_field(tmp_path: Path) -> None:
     fake = FakeModelServer()
     fake.script([say("x")])

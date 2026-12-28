@@ -500,6 +500,24 @@ def test_effective_access_properties() -> None:
     ) == {1: "read", 2: "read"}
 
 
+def test_effective_access_all_cap_floor_ceiling_and_person_levels() -> None:
+    levels = ("none", "read", "write")
+    for cap in levels:
+        for floor in levels:
+            for ceiling in levels:
+                for person in levels:
+                    result = effective_access(
+                        {1: ceiling}, {1: person}, {1: floor}, caps={1: cap}
+                    ).get(1, "none")
+                    expected = min(
+                        levels.index(cap),
+                        max(levels.index(floor), min(levels.index(ceiling), levels.index(person))),
+                    )
+                    assert levels.index(result) == expected
+                    if floor == ceiling:
+                        assert result == min((cap, floor), key=levels.index)
+
+
 def test_permission_cache_evicts_least_recently_used() -> None:
     cache = PermissionCache(max_entries=2)
     cache.put(1, 1, 1, {1: "read"})

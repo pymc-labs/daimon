@@ -1,4 +1,4 @@
-"""Provider and channel-pin configuration over the service owners."""
+"""Self-hosted model list and channel-pin configuration over the service owners."""
 
 from __future__ import annotations
 
@@ -15,10 +15,8 @@ from daimon.adapters.mcp.tools._ctx import (
 from daimon.adapters.mcp.tools._session_gate import CARD_UNVERIFIED, session_card_gap
 from daimon.adapters.mcp.tools.setup_target import get_chat_origin
 from daimon.core.agent_configuration import (
-    ConfigurationReference,
     configuration_refusal,
-    provider_preview_digest,
-    selfhosted_models_arg,
+    selfhosted_models_digest,
     selfhosted_models_line,
 )
 from daimon.core.channel_backend import (
@@ -29,8 +27,7 @@ from daimon.core.channel_backend import (
 )
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
-from mux.contracts.ids import Provider
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 log = structlog.get_logger(__name__)
 
@@ -43,10 +40,9 @@ class ChannelPinInfo(BaseModel):
     summary: str
 
 
-class ProviderAllowlistInfo(BaseModel):
+class SelfHostedModelsInfo(BaseModel):
     status: str
-    providers: tuple[Provider, ...]
-    selfhosted_models: tuple[str, ...] | Literal["all"] | None = None
+    models: tuple[str, ...] | Literal["all"]
     expected_revision: str
     preview_digest: str
     summary: str
@@ -55,7 +51,7 @@ class ProviderAllowlistInfo(BaseModel):
 async def _require_chat(
     runtime: McpRuntime, auth: AuthIdentity, origin_context_id: str | None, tool: str
 ) -> None:
-    if tool in ("request_provider_allowlist", "request_channel_pin", "request_channel_pin_clear"):
+    if tool in ("request_selfhosted_models", "request_channel_pin", "request_channel_pin_clear"):
         _require_admin(auth)  # pyright: ignore[reportPrivateUsage]
     if auth.agent_id is not None or auth.platform_user_id is None:
         raise ToolError("Request this change from your active chat conversation.")
@@ -74,89 +70,54 @@ def _actor(auth: AuthIdentity) -> BackendActor:
     )
 
 
-async def _request_provider_allowlist_impl(
+async def _request_selfhosted_models_impl(
     runtime: McpRuntime,
     auth: AuthIdentity,
     *,
-    providers: tuple[Provider, ...],
-    selfhosted_models: tuple[str, ...] | Literal["all"] | None = None,
+    models: tuple[str, ...] | Literal["all"],
     expected_revision: str | None = None,
     preview_digest: str | None = None,
     origin_context_id: str | None = None,
-) -> ProviderAllowlistInfo:
-    await _require_chat(runtime, auth, origin_context_id, "request_provider_allowlist")
+) -> SelfHostedModelsInfo:
+    await _require_chat(runtime, auth, origin_context_id, "request_selfhosted_models")
     service = make_backend_service(
         runtime.session_factory,
         runtime.settings.turn,
         capture_source=NO_CAPTURE,
         deployment=runtime.settings,
     )
+    patterns = None if models == "all" else models
+    line = selfhosted_models_line(models)
     try:
         policy = await service.tenant_policy(auth.tenant_id)
-        models_arg = selfhosted_models_arg(selfhosted_models)
-        # The existing service validates actor, policy and values without saving.
-        await service.set_tenant_allowlist(
-            auth.tenant_id,
-            providers,
-            policy.revision,
-            _actor(auth),
-            selfhosted_models=models_arg,
-            dry_run=True,
+        # The service checks actor, revision and values without saving.
+        await service.set_selfhosted_models(
+            auth.tenant_id, patterns, policy.revision, _actor(auth), dry_run=True
         )
-        digest = provider_preview_digest(policy, providers, selfhosted_models)
+        digest = selfhosted_models_digest(policy, models)
         status = "preview"
-        models = (
-            "" if selfhosted_models is None else selfhosted_models_line(selfhosted_models) + ". "
-        )
         summary = (
-            "Allowed providers will be: "
-            + (", ".join(providers) or "none")
-            + ". "
-            + models
-            + "This applies across this server. Saving makes this list the server's own choice; "
-            "until an admin saves one, the server uses Anthropic and this install's "
-            "keyed providers. "
-            "Enabling a provider sends this server's conversations, and the connector data "
-            "they use, to that provider. "
-            "Call request_provider_allowlist again with the same providers, expected_revision "
-            "and preview_digest; the admin must Confirm on the card. Nothing changed yet."
+            f"{line}. This applies across this server. Call request_selfhosted_models again with "
+            "the same models, expected_revision and preview_digest; the admin must Confirm on "
+            "the card. Nothing changed yet."
         )
         if preview_digest is not None:
-            reference = ConfigurationReference.model_validate(
-                {
-                    "operation": "provider_allowlist",
-                    "providers": providers,
-                    "selfhosted_models": selfhosted_models,
-                    "expected_revision": expected_revision,
-                    "preview_digest": preview_digest,
-                }
-            )
-            if reference.expected_revision != policy.revision or reference.preview_digest != digest:
+            if expected_revision != policy.revision or preview_digest != digest:
                 raise ToolError("This preview changed. Preview and confirm again. Nothing changed.")
-            await service.set_tenant_allowlist(
-                auth.tenant_id,
-                providers,
-                policy.revision,
-                _actor(auth),
-                selfhosted_models=models_arg,
+            await service.set_selfhosted_models(
+                auth.tenant_id, patterns, policy.revision, _actor(auth)
             )
             status = "changed"
-            saved = ", ".join(providers) or "none"
-            summary = f"Allowed providers saved: {saved}. {models}".rstrip()
-        return ProviderAllowlistInfo(
+            summary = f"Saved. {line}."
+        return SelfHostedModelsInfo(
             status=status,
-            providers=providers,
-            selfhosted_models=selfhosted_models,
+            models=models,
             expected_revision=policy.revision,
             preview_digest=digest,
             summary=summary,
         )
     except AgentBackendRefused as exc:
         raise ToolError(configuration_refusal(exc.reason) + " Nothing changed.") from exc
-    except ValidationError as exc:
-        raise ToolError(
-            "This preview is incomplete. Preview and confirm again. Nothing changed."
-        ) from exc
 
 
 async def _request_channel_pin_impl(
@@ -306,30 +267,25 @@ async def _request_channel_pin_clear_impl(
 def register_provider_config_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
     @mcp.tool(tags={"admin"})
-    async def request_provider_allowlist(  # pyright: ignore[reportUnusedFunction]
+    async def request_selfhosted_models(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
-        providers: tuple[Provider, ...],
-        selfhosted_models: tuple[str, ...] | Literal["all"] | None = None,
+        models: tuple[str, ...] | Literal["all"],
         expected_revision: str | None = None,
         preview_digest: str | None = None,
         origin_context_id: str | None = None,
-    ) -> ProviderAllowlistInfo:
-        """Preview and confirm the server's allowed model providers. Admin-only.
+    ) -> SelfHostedModelsInfo:
+        """Choose which self-hosted models this server offers. Admin-only.
 
-        providers is the complete replacement list, not an addition. selfhosted_models
-        lists the self-hosted model ids the server offers (* matches any part); "all"
-        offers every model, and leaving it out keeps the saved list. A server no
-        admin configured uses Anthropic and this install's keyed providers; saving a list
-        narrows or widens that, and decides which companies get this server's conversations.
-        Preview first, explain the server-wide scope and full list, then call with
-        the same providers and returned expected_revision and preview_digest for
-        the admin's Confirm card. Pass this active turn's origin_context_id.
+        models is the complete list of self-hosted model ids to offer (* matches any part),
+        not an addition; "all" offers every one. Other providers are always on when this
+        install has them set up. Preview first and show the full list, then call with the
+        same models and the returned expected_revision and preview_digest for the admin's
+        Confirm card. Pass this active turn's origin_context_id.
         """
-        return await _request_provider_allowlist_impl(
+        return await _request_selfhosted_models_impl(
             runtime,
             await _auth(ctx),
-            providers=providers,
-            selfhosted_models=selfhosted_models,
+            models=models,
             expected_revision=expected_revision,
             preview_digest=preview_digest,
             origin_context_id=origin_context_id,

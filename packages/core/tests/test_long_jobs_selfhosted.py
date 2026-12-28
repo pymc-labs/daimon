@@ -222,7 +222,9 @@ async def test_the_turn_is_capped_and_fenced_to_the_jobs_tenant(
         infrastructure_usd=Decimal("0"),
     )
     monkeypatch.setattr(
-        mod, "load_turn_setup", AsyncMock(return_value=SimpleNamespace(setup=setup, model="m"))
+        mod,
+        "load_turn_setup",
+        AsyncMock(return_value=SimpleNamespace(setup=setup, model="m", hosts="rule")),
     )
     approved = NOW - timedelta(days=1) if change == "environment" else NOW
     monkeypatch.setattr(mod, "approved_environment", AsyncMock(return_value=approved))
@@ -241,6 +243,7 @@ async def test_the_turn_is_capped_and_fenced_to_the_jobs_tenant(
     options = driver.kwargs["turn"]
     assert options.max_cost_usd <= job.max_usd and options.command_s == 3600
     assert driver.kwargs["deadline_s"] == 3600 and options.keys_file is None
+    assert options.hosts == "rule", "a job is held to its agent's hosts"
     assert not options.read_only and options.workers is None and not options.web_search
     allowed = driver.kwargs["authorization"]
     assert allowed(port.scope(job), "agent", "sh_agent_1")

@@ -31,7 +31,7 @@ A server they can already use needs no card. A server someone else added for the
 A signed-in coding tool adds one with `add_connection`, for the person alone, without a card, if the server answers.
 
 <!-- knowledge: web -->
-In the web app, open Integrations, then Connections, press **Add connection** and give a name and an address. If the server wants a key, the panel that opens asks for it. A server that does not answer is not added.
+In the web app, open Integrations, then Connections, press **Add connection** and give a name and an address. If the server wants a key, the panel asks for it. A server that does not answer is not added.
 <!-- /knowledge -->
 
 In chat, a card asks the person before the agent changes, removes or shares a connection, or shares an agent.
@@ -51,13 +51,13 @@ Only admins and the person who added a connection see its full address. Others s
 
 An operator adds a [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) with `connection` on its entry in [`DAIMON_MCP_IDENTITY__SERVERS`](configuration.md#daimon_mcp_identity__servers). It becomes a connection in each workspace the entry names when the MCP service restarts. A company data server always is one. Nobody can use it until an admin shares it, unless [agents had the server before](self-hosting.md#move-agents-servers-to-connections). Nobody is asked before their first use of it. Without its entry nobody reaches it, and its shares and levels stay. Nobody can add another connection with its name or address.
 
-A company data server is shared only with Spaces, for their members. An agent reads it in a private chat, in public threads of a Space's rooms, also where the Space's guests read, and in a routine that posts there. No card opens it elsewhere.
+A company data server is shared only with Spaces, for their members. An agent reads it in a private chat, in public threads of a Space's rooms, also where its guests read, and in a routine or [workflow step](workflow-access.md#company-data-in-a-step) there. A workflow step with no place reads it as its publisher's private chat would. No card opens it elsewhere.
 
 <!-- knowledge: web -->
 The web app's chat has no company data.
 <!-- /knowledge -->
 
-A change shows the server's own card, or runs without one at Full access. A tool the operator marked `needs_a_person` or `file_edit` always asks. Routines, and rooms a guest reads, change nothing. A coding tool changes data in one call: keep its question on.
+A change shows the server's own card, or runs without one at Full access. A tool the operator marked `needs_a_person` or `file_edit` always asks. Routines, and rooms a guest reads, change nothing. A workflow step changes what publishing it approved, without a card. A coding tool changes data in one call: keep its question on.
 
 Until a connection is shared, only the person who added it can use it.
 
@@ -76,22 +76,22 @@ Each tool of a connection has one level, for agents and coding tools alike:
 | Level | What happens |
 | --- | --- |
 | No access | Nobody can use the tool. |
-| Ask first | An agent asks the person on a card before each use. A coding tool is told to ask the person. |
+| Ask first | An agent asks the person on a card before each use. A workflow step runs it if [publishing approved it](workflow-access.md#tools-a-step-may-use). A coding tool is told to ask the person. |
 | Full access | The tool runs without a question. |
 
-Only an admin sets a level. Without one, a tool that reads has Full access and one that changes things has Ask first, by what its server says, else its name. A level belongs to the tool's name, so it stays when the server changes the tool. A new or changed tool asks nobody: an admin who trusts a server less gives its tools No access or Ask first.
+Whoever added a connection, or an admin, sets a level. Without one, a tool that reads has Full access and one that changes things has Ask first, by what its server says, else its name. A level belongs to the tool's name, so it stays when the server changes the tool. A new or changed tool asks nobody: whoever trusts a server less gives its tools No access or Ask first.
 
 An agent's or a channel's [tool rule](permissions.md) can only make a level stricter.
 
 <!-- knowledge: web -->
-In the web app, an admin sets levels in the connection's panel: Reads and Changes things, each with a level for the whole group.
+In the web app, set levels in the connection's panel: Reads and Changes things, each with a level for the whole group.
 <!-- /knowledge -->
 
 A server's instructions, skills and knowledge come with the connection, and only to people who can use it.
 
 ## Pause or remove a connection
 
-Pausing stops every use of a connection at once and keeps its shares, its levels and people's yeses. The person who added it, or an admin, pauses it. An admin resumes it, or that person if they paused it themselves.
+Pausing stops every use of a connection at once and keeps its shares, its levels and people's yeses. The person who added it, or an admin, pauses it and resumes it, an admin's pause too. A guest who added it resumes only their own pause.
 
 Removing it also deletes its shares, levels, key and people's sign-ins.
 
@@ -99,7 +99,7 @@ Removing it also deletes its shares, levels, key and people's sign-ins.
 
 An agent uses the connections of the person it works for, and no tool with No access. No agent keeps its address or key.
 
-The agent works for whoever asks it, also when another agent hands the task on. A routine, a timer, a watch and a workflow work for their owner. A person from outside has nobody's connections.
+The agent works for whoever asks it, also when another agent hands the task on. A routine, a timer and a watch work for their owner, and a workflow for [whoever published it](workflows.md#who-a-workflow-runs-as). A person from outside has nobody's connections.
 
 A person says yes once to each connection somebody else added, the first time an agent or a coding tool uses it for them. The card names the connection, who shared it and its server. Before the yes an agent knows only its name, an admin's too. The yes counts everywhere: for every agent, in every room, in coding tools and in routines, watches and workflows. It lasts until the person stops it, by telling an agent. The next use then asks again.
 
@@ -107,7 +107,7 @@ A person says yes once to each connection somebody else added, the first time an
 In the web app, press **Stop** in the connection's panel.
 <!-- /knowledge -->
 
-Nobody is asked for a connection they added or signed in to with their own account. An admin can also approve one for everyone, by telling an agent. Where each person signs in themselves, the sign-in is the yes: a card asks them to sign in, and the press shows them their link, for them alone.
+Nobody is asked for a connection they added or signed in to with their own account. The person who added a connection, or an admin, can also approve it for everyone, by telling an agent. Where each person signs in themselves, the sign-in is the yes: a card asks them to sign in, and the press shows them their link, for them alone.
 
 Who reads the room also counts:
 
@@ -119,17 +119,21 @@ Who reads the room also counts:
 
 In a room the agent lists only what works there, and never tells of a connection others there do not have.
 
-Where people from outside read, or where Daimon cannot check who reads, a connection works only if everyone here has it and an admin opened it. An admin opens it by asking an agent in chat. Anyone there can then use it, with nobody's own account.
+A connection works in every channel, private chat and coding tool by default, with nothing opened. Where people from outside read, or where Daimon cannot check who reads, it works only if its **People from outside** switch is on. Then those who have it can use it there. People from outside use it with nobody's own account, and only if everyone here has it.
+
+To use a connection only in some channels, keep it to them. It then works in those channels and their threads, and nowhere else in channels. Private chats and coding tools are no channels, so it works there as before. In a channel it is not kept to, where people from outside read, it answers as a name that does not exist. In a team channel, someone who has it may be told it works only in other channels. A connection kept to no channel works in none until you choose **Anywhere** again.
+
+The person who added a connection, or an admin, sets both, by asking an agent in chat. A guest who added one cannot.
 
 <!-- knowledge: web -->
-In the web app, an admin uses **People from outside** in the connection's panel, once everyone here has it.
+In the web app, use **People from outside** and **Where it works** in the connection's panel.
 <!-- /knowledge -->
 
 A routine, a watch or a workflow has nobody there to ask. If its owner's yes to a connection is missing, Daimon asks the owner once, by private message, and that is the same yes. If the owner leaves, the task stops, and [picked admins](messages.md) are told. A watch on a connection is made only in its owner's own message.
 
 In a thread several people share on OpenAI, Gemini or OpenRouter, and in a page's question to an agent, nobody's own account is used.
 
-Before each message Daimon tells the agent which connections it can use there. While a connection's tool runs, the chat shows the connection's name and the tool's title. The agent can also [add a skill](mcp-skills.md) from a connection everyone has.
+Before each message Daimon tells the agent which connections it can use there. While a tool runs, the chat shows its title and the connection's name. The agent can also [add a skill](mcp-skills.md) from a connection everyone has.
 
 ## Choose how an agent uses connections
 
@@ -174,7 +178,7 @@ The web app's chat shows no card. Daimon gives a link that opens the request on 
 
 ## See who used what
 
-Daimon records each use of a connection: the person, the agent that used it for them, the connection and tool, the time, and whether it ran. A use by an agent shows as the agent for the person, or the agent alone where nobody asked. It never records what was sent or what came back. Admins read the record in chat.
+Daimon records each use of a connection: the person, the agent that used it for them, the connection and tool, the time, and whether it ran. A use by an agent shows as the agent for the person, or the agent alone where nobody asked. It never records what was sent or came back. Admins read the record in chat, and the person who added a connection reads its record.
 
 <!-- knowledge: web -->
 In the web app, each connection shows its latest calls.

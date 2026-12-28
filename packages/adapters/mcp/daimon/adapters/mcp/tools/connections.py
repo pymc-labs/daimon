@@ -18,6 +18,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._admin import current_admin
 from daimon.adapters.mcp.tools._card import require_card_in, require_older_than_card
+from daimon.adapters.mcp.tools._channel_target import resolve_channel
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
 from daimon.adapters.mcp.tools._owner import may_own
@@ -31,6 +32,7 @@ from daimon.adapters.mcp.tools.setup_target import (
 from daimon.adapters.mcp.tools.teams._directory import people_here
 from daimon.core.agent_github import agent_name_of
 from daimon.core.connections import calls, manage, review, views, words
+from daimon.core.connections.access import on_the_team_in
 from daimon.core.connections.agent_use import (
     PRIVATE_ONLY,
     UNKNOWN,
@@ -39,7 +41,7 @@ from daimon.core.connections.agent_use import (
     shown_in,
 )
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.manage_card import CHOOSE, NO_SPACE, NOTHING_NAMED
+from daimon.core.connections.manage_card import BOTH_WAYS, CHOOSE, NO_SPACE, NOTHING_NAMED
 from daimon.core.connections.model import (
     ADMIN_ONLY,
     NOT_YOURS,
@@ -51,6 +53,7 @@ from daimon.core.connections.model import (
     Person,
     Refused,
     manages,
+    power_refusal,
     shown_address,
     shown_host,
 )
@@ -224,12 +227,13 @@ async def _asker(
             raise ToolError(PRIVATE_ONLY)
     if card is not None:
         await require_card_in(runtime, auth, asking and asking.origin, tool_name=card)
-    async with runtime.session_factory() as session:
-        admin = await current_admin(session, auth)
     person = Person(
         auth.tenant_id, auth.account_id, platform, auth.platform_user_id, auth.external_id
     )
-    return deps, Actor(person, admin), asking
+    async with runtime.session_factory() as session:
+        admin = await current_admin(session, auth)
+        team = admin or await on_the_team_in(session, person)
+    return deps, Actor(person, admin, team), asking
 
 
 async def _shown(
@@ -516,9 +520,11 @@ async def list_connection_calls_impl(
     runtime: McpRuntime, auth: AuthIdentity, connection: str | None, person: str | None
 ) -> list[CallLine]:
     deps, actor, _ = await _asker(runtime, auth, private=True)
-    if not actor.admin:
-        raise ToolError(ADMIN_ONLY)
     conn = None if connection is None else (await _entry(deps, actor, connection)).connection
+    if conn is None and not actor.admin:
+        raise ToolError(ADMIN_ONLY)
+    if conn is not None and (refusal := power_refusal(actor, conn)) is not None:
+        raise ToolError(refusal.text)
     account_id: uuid.UUID | None = None
     if person is not None:
         (target,) = await _targets(runtime, auth, people=(person,), everyone=False, space=None)
@@ -585,10 +591,14 @@ async def change_connection_impl(
     preapproved: bool | None = None,
     paused: bool | None = None,
     outside: bool | None = None,
+    channels: Sequence[str] | None = None,
+    anywhere: bool = False,
 ) -> str:
     asked = deps, actor, _ = await _asker(runtime, auth, card="change_connection")
-    if (tools, preapproved, paused, outside) == (None, None, None, None):
+    if (tools, preapproved, paused, outside, channels, anywhere or None) == (None,) * 6:
         raise ToolError(NOTHING_NAMED)
+    if anywhere and channels is not None:
+        raise ToolError(BOTH_WAYS)
     conn = await _carded(runtime, auth, asked, connection, card="change_connection")
     changes, done = deps.changes, list[tuple[str, Outcome]]()
     if tools is not None:
@@ -602,6 +612,18 @@ async def change_connection_impl(
     if outside is not None:
         let = await manage.set_outside(changes, actor, conn.id, outside=outside)
         done.append(("People from outside", let))
+    if channels is not None or anywhere:
+        if (refused := power_refusal(actor, conn)) is not None:
+            done.append(("Channels", refused))  # before any lookup of the channels it names
+        else:
+            kept = (
+                None
+                if anywhere
+                else [(await resolve_channel(runtime, auth, c)).channel_id for c in channels or ()]
+            )
+            done.append(
+                ("Channels", await manage.set_only_in(changes, actor, conn.id, channels=kept))
+            )
     return _said(done)
 
 
@@ -761,16 +783,16 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         tools: Annotated[
             dict[str, Level] | None,
             Field(
-                description="Admin only. Each tool's name with what it may do: none (nobody uses "
-                "it), ask (the person approves each use) or full (runs without asking). Server "
-                "instructions take full or none."
+                description="Admin, or whoever added it. Each tool's name with what it may do: "
+                "none (nobody uses it), ask (the person approves each use) or full (runs without "
+                "asking). Server instructions take full or none."
             ),
         ] = None,
         preapproved: Annotated[
             bool | None,
             Field(
-                description="Admin only. True lets everyone who has it use it without being "
-                "asked once first; false asks each person once."
+                description="Admin, or whoever added it. True lets everyone who has it use it "
+                "without being asked once first; false asks each person once."
             ),
         ] = None,
         paused: Annotated[
@@ -779,10 +801,23 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         outside: Annotated[
             bool | None,
             Field(
-                description="Admin only, and only when they ask for it: whether it also works in "
-                "rooms that people from outside read. Everyone here must have it."
+                description="Admin, or whoever added it, and only when they ask for it: whether it "
+                "also works in rooms that people from outside read, for those who have it, and "
+                "for people from outside if everyone here has it."
             ),
         ] = None,
+        channels: Annotated[
+            list[str] | None,
+            Field(
+                description="Admin, or whoever added it: the ids of the only channels it works "
+                "in, with their threads; it still works in private chats. An "
+                "empty list means no channel. Leave out to keep it as it is."
+            ),
+        ] = None,
+        anywhere: Annotated[
+            bool,
+            Field(description="Admin, or whoever added it: true lets it work in every channel."),
+        ] = False,
     ) -> str:
         """Change what a connection's tools may do, whether people are asked before their first
         use, or where it works, or pause or resume it. Put all of it in one call: the person
@@ -795,6 +830,8 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             preapproved=preapproved,
             paused=paused,
             outside=outside,
+            channels=channels,
+            anywhere=anywhere,
         )
 
     @mcp.tool()

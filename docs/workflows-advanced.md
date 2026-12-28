@@ -1,8 +1,7 @@
 # Advanced workflows
 
-Post to chat, start runs from mentions and polls, save state between runs, write
-without asking inside a scope, and follow runs on a board. Each is a field of the
-workflow spec.
+Post to chat, start runs from mentions and polls, save state between runs, and follow
+runs on a board. Each is a field of the workflow spec.
 
 ## Post to chat
 
@@ -113,8 +112,7 @@ and a null value deletes a key. Later runs read it as `${{ workflow.state.key }}
 run started in the workflow's timezone. `last(list, n)` takes a list's final items.
 
 A test run or a failed run saves nothing. State over 64 KiB fails the run and
-changes nothing. State is untrusted input, so a step that reads it and writes needs an
-approval.
+changes nothing. State is untrusted input: publish warns of a step that reads it and writes.
 
 ```bash
 daimon workflows state show <workflow> --tenant <id>
@@ -127,41 +125,18 @@ daimon workflows state clear <workflow> --tenant <id>
 In the web app, viewers see the State tab and editors clear it.
 <!-- /knowledge -->
 
-## Writes inside a scope
-
-`writes_to` on an Action or an agent step lists the writes it may make with nobody
-watching. Each entry names a `tool`, a `where` rule for every argument that matters,
-and `free` for arguments that may be anything. A `where` rule is `in`, `prefix`,
-`domains` or `created_by`.
-
-```yaml
-writes_to:
-  - tool: notes/update_page
-    where:
-      page_id: { created_by: { tool: notes/create_page, id: ".id" } }
-    free: [text]
-```
-
-A write goes out only when every argument fits. `created_by` allows only ids this run
-made. A write that fits goes out even when outside input steers the step. A scope
-needs `workflow_scoped_writes` and an admin's approval of its grant.
-
-## Trust outside input
-
-A spec's `untrusted_waiver: <reason>` lets every step write after reading outside
-input, with nobody approving each write. Each write still needs its own grant, and the
-run records each write sent under the waiver. The waiver needs an admin's approval, and
-again whenever its reason or a step it lets write changes.
-
 ## Code step data
 
 A code step's inputs and result hold up to 4 MiB each, set by
 `DAIMON_WORKFLOWS__CODE_IO_MAX_BYTES`. A run's step results hold up to 64 MiB in all, set
 by `DAIMON_WORKFLOWS__RUN_OUTPUT_MAX_BYTES`; a step past it fails.
 
+Code runs in Anthropic's sandbox whichever provider answers, so a workspace needs an
+Anthropic key and at least one agent on Claude.
+
 ## Read a chat window
 
-An Action with `tool: daimon-mcp/read_window` reads Discord as the person the run is for.
+An Action with `tool: daimon-mcp/read_window` reads Discord as the person the run acts as.
 No chat sees this tool; [a routine's run](routines.md#read-a-whole-period) does. It returns
 permitted messages in up to 20 `channels`, and their public threads unless `threads: false`,
 from `since` up to but not including `until`, oldest first.
@@ -184,7 +159,6 @@ can rerun or fork a sealed run.
 A sealed workflow stays private, has no `label`, `card` or saved `state`, and no workflow can
 call it. It may call an unsealed workflow, whose runs follow that workflow's own visibility.
 Its `retention_days` keeps finished runs for fewer days than the deployment does, at least 1.
-A seal needs an admin's approval.
 A [page lock](imports.md#lock-a-page) can pin one sealed version, whose runs' `artifact_db_write`
 Actions then write the locked page. Such Actions get data back, `{revision, deleted}` from a
 write and `{revision, documents}` from `artifact_db_query`, and it is outside input.

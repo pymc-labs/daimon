@@ -22,6 +22,7 @@ from daimon.core._models import (
     CredentialRequest,
     DirectMessageConversation,
     GitHubAccessRequest,
+    GithubAsk,
     JournalSession,
     LongJobCancelAuditRecord,
     LongJobRecord,
@@ -342,6 +343,27 @@ async def delete_unfinished_sign_in_tokens(
     )
     return await _delete_batch(
         session, ConnectorToken, condition, limit, order=ConnectorToken.created_at, cursor=cursor
+    )
+
+
+async def delete_github_asks(
+    session: AsyncSession, *, before: datetime, limit: int, cursor: Position | None = None
+) -> int:
+    """Finished review asks, including asks by people without a linked account.
+
+    Keep open deliveries and provider cleanup until both finish. Their ledger debit
+    remains in the workspace ledger after the ask and its run rows are removed.
+    """
+    _check(before)
+    condition = and_(
+        GithubAsk.state.in_(
+            ("done", "stopped", "failed", "over_budget", "timed_out", "refused", "ignored")
+        ),
+        GithubAsk.finished_at < before,
+        GithubAsk.cleanup_pending.is_(False),
+    )
+    return await _delete_batch(
+        session, GithubAsk, condition, limit, order=GithubAsk.finished_at, cursor=cursor
     )
 
 

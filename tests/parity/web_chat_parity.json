@@ -470,9 +470,6 @@
   "POST /api/workflows/{workflow_id}/draft/publish": {
    "tool": "publish_workflow"
   },
-  "POST /api/workflows/{workflow_id}/draft/request": {
-   "tool": "publish_workflow"
-  },
   "POST /api/workflows/{workflow_id}/runs": {
    "tool": "run_workflow",
    "panel": {
@@ -599,6 +596,9 @@
   },
   "PUT /api/integrations/connections/messages/{kind}/people/{account_id}": {
    "tool": "pick_message_admins"
+  },
+  "PUT /api/integrations/connections/{connection_id}/channels": {
+   "tool": "change_connection"
   },
   "PUT /api/integrations/connections/{connection_id}/key": {
    "tool": "set_connection_key"

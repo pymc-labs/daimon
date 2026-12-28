@@ -1,4 +1,4 @@
-"""Skills of a self-hosted agent: kept in Daimon's own catalog, never uploaded to a provider.
+"""Skills of an agent Daimon keeps: held in its own catalog, never uploaded when added.
 
 The catalog holds each version's bundle and the agent's record pins it. The rules of
 adding a skill are `neutral_resources.add_catalog_skill`'s, as for OpenAI and Gemini
@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Iterable, Sequence
 
 from anthropic import AsyncAnthropic
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.anthropic_guard import require_anthropic_key
 from daimon.core.defaults.ma_index import download_skill_version
 from daimon.core.defaults.metadata import strip_tenant_prefix
@@ -50,6 +51,11 @@ _MIB = 1024 * 1024
 def is_selfhosted_agent(agent_id: str) -> bool:
     """Whether the agent is a Daimon record served by a self-hosted harness."""
     return agent_id.startswith(AGENT_ID_PREFIX)
+
+
+def is_record_agent(agent_id: str) -> bool:
+    """Whether Daimon keeps the agent's record (self-hosted, OpenAI or Gemini) and skills."""
+    return agent_id.startswith(DAIMON_ID_PREFIXES)
 
 
 def is_selfhosted_skill(skill_id: str) -> bool:
@@ -238,7 +244,7 @@ async def add_selfhosted_skill(
     attach: bool = True,
     dry: bool = False,
 ) -> AddedSkill:
-    """Add `bundle` to a self-hosted agent as `account_id`'s upload."""
+    """Add `bundle` to an agent Daimon keeps as `account_id`'s upload."""
     if account_id is None:
         raise SkillIngestError("A skill is added to this agent under a person's account.")
     host = SelfHostedSkillHost(
@@ -356,19 +362,28 @@ async def pin_library_skills(
     skills: Sequence[SkillRef],
     *,
     held: Sequence[SkillRef] = (),
+    copy: bool = True,
 ) -> tuple[SkillRef, ...]:
-    """`skills` with each newly pinned Anthropic library skill copied and pinned concretely.
+    """`skills` with each newly pinned one at a concrete version its turns can load.
 
-    A self-hosted agent reads every skill from Daimon's catalog, so a library skill is
-    copied there at the version a Claude agent would get. Pins in `held` (the agent's),
-    built-in skills and Daimon's own skills (`sh_skill_`) are kept as they are.
+    A self-hosted agent reads every skill from Daimon's catalog, so an Anthropic library
+    skill is copied there at the version a Claude agent would get, unless `copy` is off (an
+    OpenAI or Gemini agent reads it from Anthropic). Daimon's own skill (`sh_skill_`) named
+    without a version gets its newest. Pins in `held` and built-in skills stay as they are.
     """
     catalog = PostgresNeutralCatalog(
         sessions, provider=LOOP.provider, account_scope_id=scope.tenant_id
     )
     pinned: list[SkillRef] = []
     for ref in skills:
-        if ref in held or ref.source != "custom" or is_selfhosted_skill(ref.id):
+        own = is_selfhosted_skill(ref.id)
+        if ref in held or ref.source != "custom" or not (own or copy):
+            pinned.append(ref)
+            continue
+        if own:
+            if ref.version in (None, "", "latest"):
+                versions = await stored_versions(catalog, scope, ref.id)
+                ref = ref.model_copy(update={"version": versions[-1].version if versions else None})
             pinned.append(ref)
             continue
         stored = await copy_library_version(

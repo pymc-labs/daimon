@@ -7,6 +7,7 @@ The ledger holds account ids, not names; names and display sentences are added a
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from collections.abc import Collection, Mapping, Sequence
@@ -15,12 +16,19 @@ from datetime import UTC, datetime
 from typing import Any, Final, Literal, cast
 
 from daimon.core.delivery import not_posted, note_words
+from daimon.core.stores import workflow_proposals
 from daimon.core.stores import workflow_reads as reads
 from daimon.core.stores import workflow_runs as runs_store
 from daimon.core.stores import workflow_waits as waits_store
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.workflow_run_events import EventRow, list_events
-from daimon.core.stores.workflow_runs import RunRow, StepRow
+from daimon.core.stores.workflow_runs import (
+    ActivityRow,
+    ApprovedHow,
+    CallOutcome,
+    RunRow,
+    StepRow,
+)
 from daimon.core.stores.workflow_waits import Wait
 from daimon.core.workflows import board, ledger
 from daimon.core.workflows.asks import route_label
@@ -33,6 +41,7 @@ from daimon.core.workflows.engine import (
 )
 from daimon.core.workflows.expressions import ExpressionError, Ref, render, template_refs
 from daimon.core.workflows.spec import ForEachNode, Spec, parse_spec, private_steps, reads_private
+from daimon.core.workflows.step_calls import call_text
 from daimon.core.workflows.views import Person, iso, obj, people_of, person, seq
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -247,7 +256,9 @@ _DETAIL: dict[str, str] = {
     "step.failed": "Failed",
     "step.cancelled": "Cancelled",
     "write.created": "Made",
-    "write.waived": "Sent without review under the untrusted input waiver",
+    "write.waived": "Sent without review: outside input was approved for this step",
+    "write.sent": "Sent a change to company data",
+    "write.failed": "The change was not made",
     "step.unknown": "Outcome unknown",
     "step.resolved_by": "Settled by its owner",
     "step.retry_scheduled": "Will retry",
@@ -346,7 +357,7 @@ def _detail(e: EventRow, data: Mapping[str, Any], actor: str, run: RunRow | None
         case "wait.posted":
             return f"Posted: {obj(data.get('sent')).get('where') or 'in chat'}"
         case "write.waived" if data.get("maybe_sent"):
-            return "May have been sent without review under the untrusted input waiver"
+            return "May have been sent without review: outside input was approved for this step"
         case "delivery.queued":
             return _DELIVERY.get(str(data.get("kind")), "Delivery queued")
         case "delivery.refused" | "delivery.skipped" if words := note_words(data.get("note")):
@@ -893,16 +904,8 @@ async def _spec_of(
     return cache[key]
 
 
-def _triggered_by(run: RunRow) -> uuid.UUID | None:
-    raw = run.triggered_by.get("account_id")
-    try:
-        return uuid.UUID(raw) if isinstance(raw, str) else None
-    except ValueError:
-        return None
-
-
 def started_by_me(run: RunRow, account_id: uuid.UUID) -> bool:
-    return _triggered_by(run) == account_id or run.run_as_account_id == account_id
+    return run.started_by == account_id or run.run_as_account_id == account_id
 
 
 async def summaries(
@@ -913,7 +916,7 @@ async def summaries(
         return []
     current = await reads.current_steps(session, [r.id for r in runs])
     cache: dict[tuple[uuid.UUID, int], dict[str, Any]] = {}
-    people = await people_of(session, runs[0].tenant_id, [_triggered_by(r) for r in runs])
+    people = await people_of(session, runs[0].tenant_id, [r.started_by for r in runs])
     pending = await waits_store.pending_people(
         session, [r.id for r in runs if r.status == "waiting"]
     )
@@ -944,8 +947,8 @@ async def summaries(
                 step_title=title_of(node_of(at), spec) if at else None,
                 workflow={"id": str(run.workflow_id), "name": names_of.get(run.workflow_id, "")},
                 waiting_reason=run.waiting_reason,
-                triggered_by=person(people, _triggered_by(run))
-                if run.trigger_kind == "manual" and _triggered_by(run)
+                triggered_by=person(people, run.started_by)
+                if run.trigger_kind in ("manual", "mention") and run.started_by
                 else None,
                 redriven=run.redrive_count > 0,
                 waiting_on=len(pending[run.id]) if pending.get(run.id) else None,
@@ -1083,6 +1086,12 @@ class ActivityLine(BaseModel):
     kind: str
     text: str
     tool: str | None = None
+    #: A tool call: what it sent, how it went (None while it runs; `not_sent` when the step
+    #: ended first), and who approved it, how.
+    arguments: str | None = None
+    outcome: CallOutcome | Literal["not_sent"] | None = None
+    approved_by: Person | None = None
+    approved_how: ApprovedHow | None = None
 
 
 class StepDetail(BaseModel):
@@ -1166,7 +1175,7 @@ async def step_detail(
         secret = private and node_id in secret_steps(parsed)
     except ValueError:
         context = None
-    shown: dict[str, Any] = {}
+    shown: Any = {}
     for name, text in exprs.items():
         try:
             shown[name] = render(text, context, now=now) if context is not None else text
@@ -1192,8 +1201,11 @@ async def step_detail(
     agent = node.get("agent") or obj(spec.get("defaults")).get("agent")
     route = step.route
     way = obj(node.get("routes")).get(route) if route else None
-    activity = await runs_store.list_activity(session, step.id)
-    plans = [p for _, kind, text, _ in activity if kind == "note" and (p := _plan_of(text))]
+    activity = await _answered(session, step, await runs_store.list_activity(session, step.id))
+    if node.get("kind") == "action" and (kept := [a.arguments for a in activity if a.arguments]):
+        shown = _sent_args(kept[-1], exprs)
+    plans = [p for a in activity if a.kind == "note" and (p := _plan_of(a.text))]
+    names = await people_of(session, run.tenant_id, [a.approved_by_account_id for a in activity])
     return StepDetail(
         key=key,
         attempt=chosen.number if chosen else 0,
@@ -1212,12 +1224,63 @@ async def step_detail(
         ],
         proposals=[],
         activity=[
-            ActivityLine(at=at.isoformat(), kind=kind, text=text, tool=tool)
-            for at, kind, text, tool in activity
-            if not (kind == "note" and _plan_of(text)) and not secret
+            ActivityLine(
+                at=a.at.isoformat(),
+                kind=a.kind,
+                text=a.text,
+                tool=a.tool,
+                arguments=a.arguments,
+                outcome=a.outcome,
+                approved_by=person(names, a.approved_by_account_id) if a.approved_how else None,
+                approved_how=a.approved_how,
+            )
+            for a in activity
+            if not (a.kind == "note" and _plan_of(a.text)) and not secret
         ],
         plan=plans[-1] if plans and not secret else [],
     )
+
+
+_SENT: Final[Mapping[str, CallOutcome]] = {
+    "rejected": "refused",
+    "sent": "done",
+    "failed": "failed",
+    # It may have gone out; the step says so.
+    "unknown": "failed",
+}
+
+
+async def _answered(
+    session: AsyncSession, step: StepRow, rows: Sequence[ActivityRow]
+) -> list[ActivityRow]:
+    """The step's activity, where a call that waited for a person says what became of it. One
+    the agent made itself after a yes shows as that call alone."""
+    asked = {
+        (p.tool, call_text(p.arguments)): p
+        for p in await workflow_proposals.proposals_of(session, step.id)
+    }
+    ended = step.status in ENDED_STEP
+    out: list[ActivityRow] = []
+    for n, row in enumerate(rows):
+        call = row.tool or "", row.arguments or ""
+        proposal = asked.get(call) if row.outcome == "waiting" else None
+        if proposal is None:
+            # A tool's error can hold the words Daimon asks with; nobody was asked about it.
+            lost = ended and row.outcome == "waiting"
+            out.append(row.model_copy(update={"outcome": "failed"}) if lost else row)
+        elif proposal.status in _SENT:
+            by = None if proposal.status == "rejected" else proposal.decided_by_account_id
+            how = None if by is None else "once"
+            settled = {"outcome": _SENT[proposal.status]}
+            out.append(
+                row.model_copy(update=settled | {"approved_by_account_id": by, "approved_how": how})
+            )
+        elif not any(
+            (r.tool, r.arguments) == call and r.outcome != "waiting" for r in rows[n + 1 :]
+        ):
+            # Allowed or not, the agent never made it.
+            out.append(row.model_copy(update={"outcome": "not_sent"}) if ended else row)
+    return out
 
 
 _PLAN_MARKS: Final = {"[x]": "done", "[>]": "active", "[ ]": "todo"}
@@ -1249,6 +1312,14 @@ def _in_order(output: object, schema: dict[str, Any]) -> object:
         return cast(object, output)
     fields = cast(dict[str, object], output)
     return {k: fields[k] for k in schema if k in fields} | fields
+
+
+def _sent_args(kept: str, order: dict[str, Any]) -> object:
+    """What an Action sent, as the run kept it, not rendered again; its text when cut short."""
+    try:
+        return _in_order(cast(object, json.loads(kept)), order)
+    except ValueError:
+        return kept
 
 
 def _refs(text: str) -> list[Ref]:

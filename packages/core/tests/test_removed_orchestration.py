@@ -55,10 +55,7 @@ async def test_obsolete_completion_cannot_be_queued_even_before_schema_migration
 async def test_existing_backend_revision_ignores_historical_grant_column(owned) -> None:
     from sqlalchemy import text
 
-    from .test_agent_backend import enable
-
     service, agent, actor, sessions = owned
-    await enable(service, agent, actor)
     saved = await service.set_backend(agent, "openai", 0, actor)
     async with sessions.begin() as db:
         await db.execute(

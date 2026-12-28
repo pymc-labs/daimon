@@ -19,9 +19,9 @@ from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
 from anthropic.types.beta import BetaManagedAgentsCustomSkill
-from daimon.core.channel_skills import applicable_skills, skill_room
+from daimon.core.channel_skills import applicable_skills
 from daimon.core.config import McpCredentialBinding
-from daimon.core.constants import AGENT_SKILL_CAP
+from daimon.core.constants import LOADABLE_SKILL_CAP
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.mcp_server_url import canonical_mcp_url
 from daimon.core.session_snapshot import MaSkill
@@ -297,12 +297,16 @@ def build_turn_tools(
         )
         if skill.name in mounts:
             raise SkillIngestError("Admitted skills have conflicting mount names.")
-        if len(skills) >= AGENT_SKILL_CAP:
+        if len(skills) >= LOADABLE_SKILL_CAP:
             raise SkillIngestError("The admitted agent exceeds the skill count cap.")
         held[ref.id] = ref
         mounts.add(skill.name)
         consumed += bundle.preview.total_bytes
         skills.append(skill)
+
+    def full() -> bool:
+        # The agent opens a skill only when it needs it, so none takes an attached slot.
+        return len(held) >= LOADABLE_SKILL_CAP
 
     def holder() -> _SkillHolder:
         return _SkillHolder(
@@ -317,7 +321,7 @@ def build_turn_tools(
     for ref in agent_skills:
         add(ref)
     for ref in platform_skills:
-        if not is_builtin_skill(ref) and ref.id not in held and not skill_room(holder()):
+        if not is_builtin_skill(ref) and ref.id not in held and full():
             skipped.append(SkippedSkill(ref.id, "skill_cap"))
         else:
             add(ref)
@@ -340,7 +344,7 @@ def build_turn_tools(
     for extra in candidates:
         if (extra.skill_id, extra.version) not in skill_bundles:
             skipped.append(SkippedSkill(extra.skill_id, "pinned_bundle_unavailable"))
-        elif not skill_room(holder()):
+        elif full():
             skipped.append(SkippedSkill(extra.skill_id, "skill_cap"))
         else:
             add(SkillRef(id=extra.skill_id, version=extra.version, source="custom"))
@@ -369,6 +373,7 @@ async def mint_turn_mcp_authorization(
     answering_agent_id: str | None = None,
     host_builtins: bool = False,
     workflow_execution: WorkflowExecution | None = None,
+    routine_fire: tuple[uuid.UUID, uuid.UUID] | None = None,
     isolated: bool = False,
 ) -> MintedMcpAuthorization:
     """Register a live agent's token; the host revokes jti in its turn-finally path.
@@ -382,8 +387,8 @@ async def mint_turn_mcp_authorization(
     `answering_agent_id` names the Daimon agent an agent-origin turn answers as: the
     origin records that agent, so the credential must too, or every origin-bound tool
     refuses and the agent's own connectors and tool rules never apply.
-    `host_builtins` and `workflow_execution` are signed as on a provider turn's
-    credential: unattended built-ins, and the agent step whose rules the server applies.
+    `host_builtins`, `workflow_execution` and `routine_fire` are signed as on a provider
+    turn's credential: unattended built-ins, and the agent step or routine fire it runs in.
     `isolated` marks an isolated agent's, which reaches only its few tools of Daimon's."""
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.mcp_auth import CHAT_TOKEN_TTL, bind_execution_session, mint_chat_mcp_token
@@ -440,6 +445,7 @@ async def mint_turn_mcp_authorization(
             seal_ids=seal_ids,
             host_builtins=host_builtins,
             workflow_execution=workflow_execution,
+            routine_execution=routine_fire,
             isolated=isolated,
         )
     token = await bind_execution_session(

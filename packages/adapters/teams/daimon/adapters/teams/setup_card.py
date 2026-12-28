@@ -101,6 +101,7 @@ Op = Literal[
     "backend_back",
     "backend_again",
     "effort_set",
+    "hosts_set",
 ]
 
 
@@ -313,6 +314,18 @@ def details_card(
                         ],
                     ),
                     ActionSet(actions=[_button("Set effort", "effort_set", agent=details.name)]),
+                ]
+            )
+        if model_picker.hosts:
+            body.extend(
+                [
+                    ChoiceSetInput(
+                        id="hosts_pick",
+                        label=f"Who may run it (now {model_picker.hosts_now})",
+                        value=next((o.value for o in model_picker.hosts if o.chosen), None),
+                        choices=[Choice(title=o.label, value=o.value) for o in model_picker.hosts],
+                    ),
+                    ActionSet(actions=[_button("Set hosts", "hosts_set", agent=details.name)]),
                 ]
             )
     actions: list[Action] = []

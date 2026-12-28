@@ -7,7 +7,7 @@ from collections.abc import Collection
 
 from daimon.core._models import Account, AgentBackendRevisionRecord, Tenant
 from daimon.core.stores import read_persisted_columns
-from daimon.core.stores.domain import AgentBackendRevision
+from daimon.core.stores.domain import AgentBackendRevision, HostRule
 from mux.contracts.ids import Provider
 from pydantic import JsonValue
 from sqlalchemy import select
@@ -131,6 +131,7 @@ async def put_revision(
     requires: JsonValue | None = None,
     thread_mode: str | None = None,
     effort: str | None = None,
+    hosts: HostRule | None = None,
 ) -> AgentBackendRevision:
     row = AgentBackendRevisionRecord(
         tenant_id=tenant_id,
@@ -142,6 +143,7 @@ async def put_revision(
         requires=requires,
         thread_mode=thread_mode,
         effort=effort,
+        hosts=None if hosts is None or hosts.any_host else hosts.model_dump(mode="json"),
         digest=digest,
         previous_local=previous_local,
         agent_name=agent_name,

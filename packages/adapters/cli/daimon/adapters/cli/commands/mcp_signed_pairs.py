@@ -1,4 +1,4 @@
-"""List which agents reach which signed-identity server on OpenAI or Gemini. Reads only."""
+"""List which agents reach which signed-identity server off Claude. Reads only."""
 
 from __future__ import annotations
 
@@ -39,7 +39,6 @@ _WHY = {
     "agent_not_allowed": "the server does not name this agent",
     "workspace_not_allowed": "the server does not serve this workspace",
     "relay_off": "the connector relay is off here",
-    "self_hosted_agent": "the agent runs on the operator's own machine",
     "unknown_server": "this deployment has no such server",
 }
 
@@ -47,7 +46,7 @@ _WHY = {
 @dataclass(frozen=True)
 class SignedPair:
     """One agent with one signed address attached. `closed` is None when a turn of a person
-    who may use the server opens it on OpenAI or Gemini. `private_only`: in rooms, threads and
+    who may use the server opens it off Claude. `private_only`: in rooms, threads and
     group chats the agent runs held to the channel, and a held turn there opens no server."""
 
     workspace: str
@@ -132,8 +131,6 @@ async def _closed(
 ) -> str | None:
     if server is None:
         return "unknown_server"
-    if agent.id.startswith("sh_agent_"):
-        return "self_hosted_agent"
     if not deployment_on(rt.settings, "mcp_connector_relay", tenant.platform):
         return "relay_off"
 
@@ -169,7 +166,7 @@ def show_pairs(pairs: Sequence[SignedPair], *, console: Console, as_json: bool) 
     table = Table("workspace", "agent")
     # An operator copies this one: whole, on one line, however narrow the terminal is.
     table.add_column("id to list", no_wrap=True, min_width=36)
-    for heading in ("answers on", "server", "auth", "on OpenAI or Gemini"):
+    for heading in ("answers on", "server", "auth", "off Claude"):
         table.add_column(heading)
     for pair in pairs:
         table.add_row(
@@ -204,7 +201,7 @@ def register_signed_pairs_command(app: typer.Typer) -> None:
     def signed_pairs_command(  # pyright: ignore[reportUnusedFunction]
         as_json: bool = typer.Option(False, "--json", help="Print the pairs as JSON."),
     ) -> None:
-        """List each agent and signed server, and whether it opens on OpenAI or Gemini."""
+        """List each agent and signed server, and whether it opens off Claude."""
         settings = load_settings()
         console = Console(highlight=False)
 

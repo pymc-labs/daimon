@@ -38,6 +38,7 @@ from daimon.core.defaults.owned import create_owned_record, keyless_model, owned
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_carry import CarriedMemory, carry_memory, memory_receipt
+from daimon.core.model_hosts import agent_host_rule
 from daimon.core.mux_backend import managed_agents, resource_ref, resource_scope
 from daimon.core.mux_compat import create_agent, legacy_call, retrieve_agent, source_agent_record
 from daimon.core.routine_sandbox import clear_agent_opt_ins
@@ -119,6 +120,9 @@ async def convert_agent_to_daimon(
                 raise UserFacingError(f"{name} already runs on Daimon.")
             raise UserFacingError(f"No agent named {name}.")
         _refuse_a_reader(name, source.metadata)
+        await _refuse_held_to_hosts(
+            sessionmaker, tenant_id=tenant_id, name=name, agent_id=source.id
+        )
         await _refuse_open_work(sessionmaker, tenant_id=tenant_id, name=name, agent_id=source.id)
         scope = resource_scope(tenant_id=str(tenant_id))
         projected = source_agent_record(source, scope)
@@ -217,6 +221,9 @@ async def convert_agent_to_anthropic(
                 raise
             raise UserFacingError(f"No Daimon agent named {name}.") from exc
         _refuse_a_reader(name, record.spec.metadata or {})
+        await _refuse_held_to_hosts(
+            sessionmaker, tenant_id=tenant_id, name=name, agent_id=record.ref.id
+        )
         await _refuse_open_work(
             sessionmaker, tenant_id=tenant_id, name=name, agent_id=record.ref.id
         )
@@ -569,6 +576,23 @@ def _refuse_a_reader(name: str, metadata: Mapping[str, str]) -> None:
             f"{name} answers another agent's published reports, so it can't be moved. "
             f"An admin can archive {name} if it isn't needed."
         )
+
+
+async def _refuse_held_to_hosts(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    name: str,
+    agent_id: str,
+) -> None:
+    """The new record states its own provider, so it could not keep the old one's rule."""
+    async with sessionmaker() as session:
+        if await agent_host_rule(session, tenant_id, agent_id) is None:
+            return
+    raise UserFacingError(
+        f"{name} only runs on the hosts chosen for it, so it can't be converted. "
+        "Let any host run it first."
+    )
 
 
 async def _refuse_open_work(

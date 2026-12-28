@@ -46,19 +46,21 @@ from daimon.core.agent_view import (
     redact_config,
     sees_details,
 )
+from daimon.core.backend_refusals import refusal_card
 from daimon.core.channel_backend import (
+    HOST_REFUSALS,
     AgentBackendRefused,
     AgentBackendService,
     AgentSettings,
     BackendActor,
     BackendUnsupported,
-    backend_is_enabled,
     load_backend_agent,
 )
 from daimon.core.constants import MODEL_DISPLAY_NAMES
 from daimon.core.defaults.ma_index import list_skills_lenient
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, strip_tenant_prefix
 from daimon.core.features.model_input import builtin_enabled, with_builtin
+from daimon.core.model_hosts import hosts_words
 from daimon.core.model_presets import ModelConfig
 from daimon.core.models_catalog import is_priced_claude_model, list_model_choices
 from daimon.core.permissions import SEALED_REFUSAL, WEB_PLACE_ID
@@ -69,6 +71,7 @@ from daimon.core.stores.domain import (
     AgentBackendRevision,
     BackendAgent,
     CompatibilityPreview,
+    HostRule,
 )
 from daimon.core.turn.notices import provider_name
 from mux.contracts.config import DEFAULT_BACKEND
@@ -145,7 +148,14 @@ def _model_label(config: AgentConfigDoc) -> str:
     name = MODEL_DISPLAY_NAMES.get(model.id) or model_name(
         ModelRef(provider=model.backend, id=model.id)
     )
-    return f"{name} fast" if model.speed == "fast" else name
+    name = f"{name} fast" if model.speed == "fast" else name
+    return f"{name}, {hosts_words(model.hosts)}" if model.hosts is not None else name
+
+
+def _stated_hosts(a: AgentConfigDoc, b: AgentConfigDoc) -> HostRule | None:
+    """The host rule ``b`` changes, or None when it leaves the agent's own. Pure."""
+    rule = b.model.hosts
+    return None if rule is None or rule == (a.model.hosts or HostRule()) else rule
 
 
 def _place_label(place: PlaceDoc) -> str:
@@ -226,6 +236,9 @@ def diff_config(a: AgentConfigDoc, b: AgentConfigDoc) -> list[Change]:
             b.system or "",
             text=True,
         )
+    # A config that says nothing of hosts (an older page, an earlier version) keeps the rule.
+    hosts = _stated_hosts(a, b) or a.model.hosts
+    b = b.model_copy(update={"model": b.model.model_copy(update={"hosts": hosts})})
     if a.model != b.model:
         moved = a.model.backend != b.model.backend
         add(
@@ -308,6 +321,9 @@ def unsupported(
         chosen = effort is not None and effort != a.model.effort
         if chosen and effort not in (*offered, *_CLAUDE_TOP_EFFORTS):
             return "That effort isn't available for this model. Nothing was saved."
+    hosts = _stated_hosts(a, b)
+    if hosts is not None and not hosts.any_host and not open_models(b.model.backend):
+        return "Who runs this model can't be chosen. Nothing was saved."
     return None
 
 
@@ -337,7 +353,11 @@ def provider_moved(a: AgentConfigDoc, b: AgentConfigDoc) -> bool:
     """
     return a.model.backend != b.model.backend or (
         b.model.backend != DEFAULT_BACKEND
-        and (a.model.id != b.model.id or a.model.effort != b.model.effort)
+        and (
+            a.model.id != b.model.id
+            or a.model.effort != b.model.effort
+            or _stated_hosts(a, b) is not None
+        )
     )
 
 
@@ -582,9 +602,11 @@ _PROVIDER_REFUSALS: dict[str, tuple[str, AgentEditRefusal]] = {
 
 
 def _provider_refusal(exc: AgentBackendRefused, provider: str) -> AgentEditError:
-    if exc.reason == "backend_not_allowed":
-        text = f"{provider_name(provider)} isn't turned on here. Ask an admin."
+    if exc.reason == "provider_not_configured":
+        text = f"{provider_name(provider)} isn't set up on this Daimon install yet."
         return AgentEditError(f"{text} Nothing was saved.", kind="forbidden")
+    if exc.reason in HOST_REFUSALS:
+        return AgentEditError(f"{refusal_card(exc)[0]} Nothing was saved.", kind="invalid")
     text, kind = _PROVIDER_REFUSALS.get(exc.reason, ("That model can't be chosen here.", "invalid"))
     return AgentEditError(f"{text} Nothing was saved.", kind=kind)
 
@@ -628,13 +650,14 @@ async def check_provider_switch(
     model_id: str,
     expected_revision: int | None = None,
     effort: Effort | None = None,
+    hosts: HostRule | None = None,
 ) -> ProviderSwitch:
     """Refuse now what pointing the agent at ``provider`` would refuse, writing nothing.
 
     ``expected_revision`` is the provider setting the change was made against; a setting
     that moved since is stale. None takes the current one. What the provider can't run
     is off there and back on a switch back. ``effort`` states the agent's effort on
-    ``provider``; None keeps its own.
+    ``provider`` and ``hosts`` who may run its model; None keeps its own.
     """
     if deps.backends is None or not deps.backends.enabled:
         raise _provider_refusal(AgentBackendRefused("feature_disabled"), provider)
@@ -654,12 +677,12 @@ async def check_provider_switch(
         if not await deps.backends.may_edit(source, backend_actor):
             raise AgentBackendRefused("owner_or_admin_required")
         settings = None
-        if effort is not None and backend is not None:
+        if (effort is not None or hosts is not None) and backend is not None:
             kept = AgentSettings.of(await deps.backends.current(source)).for_backend(backend)
-            settings = replace(kept, effort=effort)
+            settings = replace(kept, effort=effort or kept.effort, hosts=hosts or kept.hosts)
         preview = await deps.backends.preview(source, backend, model, settings)
         if not preview.allowed:
-            raise AgentBackendRefused("backend_not_allowed")
+            raise AgentBackendRefused("provider_not_configured")
         if expected_revision is not None and preview.setting_revision != expected_revision:
             raise AgentBackendRefused("stale_revision")
     except (AgentBackendRefused, BackendUnsupported) as exc:
@@ -737,8 +760,8 @@ async def _require_in_catalog(
     if backends is None or not backends.enabled:
         raise AgentBackendRefused("model_not_selectable", provider=model.provider)
     offer = await backends.model_offer(agent.tenant_id)
-    if not backend_is_enabled(model.provider, offer.policy.enabled_backends):
-        raise AgentBackendRefused("backend_not_allowed", provider=model.provider)
+    if model.provider not in offer.policy.providers:
+        raise AgentBackendRefused("provider_not_configured", provider=model.provider)
     choices = list_model_choices(offer=offer, default=None)
     if not any(choice.model == model for choice in choices):
         raise AgentBackendRefused("model_not_selectable", provider=model.provider)
@@ -760,14 +783,17 @@ async def change_model(
     the provider setting; what the target can't run is off there.
     Capture is the one `backends` was built with (None: provider choice is off here).
     `expected_revision` is the setting the change was made against; None takes the current.
-    Refused with `AgentBackendRefused` (`backend_not_allowed`: the tenant hasn't enabled
-    the provider; `model_not_selectable`: not in the catalog), `BackendUnsupported`, or
+    Refused with `AgentBackendRefused` (`provider_not_configured`: this deployment has
+    no such provider; `model_not_selectable`: not in the catalog), `BackendUnsupported`, or
     `AgentEditError` for a record edit.
     """
     await _require_in_catalog(backends, agent, model)
     service = backends if backends is not None and backends.enabled else None
     current = await service.current(agent) if service is not None else None
     claude = model.provider == DEFAULT_BACKEND
+    if claude and current is not None and current.hosts is not None:
+        # Refused before the record names a Claude model.
+        raise AgentBackendRefused("hosts_other_provider", provider=model.provider)
     if claude and (current is None or current.backend in (None, DEFAULT_BACKEND)):
         return ModelChanged(model=model, record=await _edit_record_model(edit, agent, model, actor))
     if service is None:
@@ -1058,6 +1084,7 @@ async def _write(
             expected_revision=provider_revision,
             # Only an effort the draft changed is the person's; the rest stays the agent's.
             effort=_stated_effort(base, target, offered),
+            hosts=_stated_hosts(base, target),
         )
         if provider_moved(base, target)
         else None

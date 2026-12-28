@@ -73,7 +73,6 @@ Chat = Literal["discord", "slack", "teams"]
 ASK_ACTION: Final = "wfa"
 REFUSALS_PER_WAIT: Final = 3
 _ACTION = re.compile(rf"^{ASK_ACTION}:([0-9a-f-]{{36}}):([\w-]{{1,64}})$")
-_WORD = re.compile(r"^\W*(\w+)\W*\s*(.*)$", re.S)
 #: An answer file's ceiling: what an ask's chat posts can carry on again.
 MAX_FILE_BYTES: Final = MAX_UPLOAD_BYTES
 log = structlog.get_logger(__name__)
@@ -249,11 +248,13 @@ def _from_text(ask: dict[str, Any], text: str) -> waits.Answer | None:
         return waits.Answer(route=waits.ANSWER, values={"text": text}) if text.strip() else None
     if shape not in ("approve", "choice"):
         return None
-    found = _WORD.match(text)
-    word = found[1].casefold() if found else None
-    for name, label in _routes(ask):
-        if found and word in (name.casefold(), label.casefold(), label.split(" ")[0].casefold()):
-            return waits.Answer(route=name, comment=found[2].strip() or None)
+    routes = _routes(ask)
+    # The longest option it starts with, before any option's first word: "yes and post" isn't "yes".
+    whole = sorted(((w, r) for r in routes for w in (r[1], r[0])), key=lambda o: -len(o[0]))
+    for words, route in [*whole, *((r[1].split(" ")[0], r) for r in routes)]:
+        found = re.match(rf"\W*{re.escape(words)}\b\W*(.*)$", text, re.S | re.I)
+        if found and not (found[1] and route == asks.ALWAYS_ALLOW):
+            return waits.Answer(route=route[0], comment=found[1].strip() or None)
     if ask.get("otherwise") and text.strip():
         return waits.Answer(route=waits.OTHERWISE, values={"text": text.strip()})
     return None
@@ -417,11 +418,10 @@ async def claim_reply(
         ask = await _ask(session, wait)
     answer = _from_text(ask, reply.text)
     if answer is None:
-        words = " or ".join(name for name, _ in _routes(ask)) or "your answer"
         hint = (
             "Use the Answer button to fill this in."
             if ask.get("shape") == "form"
-            else f"Start your reply with {words}, or use a button."
+            else f"Use a button, or reply {asks.reply_words(_routes(ask))}."
         )
         return Claimed("hint", hint)
     return await _decide(

@@ -19,7 +19,7 @@ def gates(payload, frozen):
             {"name": name, "enabled": True, "permission_policy": {"type": "always_ask"}}
             for name in (
                 "request_agent_backend_switch",
-                "request_provider_allowlist",
+                "request_selfhosted_models",
                 "request_channel_pin_clear",
             )
         ]
@@ -159,7 +159,7 @@ async def test_a_session_recorded_before_the_pin_tool_cannot_gate_it(active_chat
         memory_store_id=None,
         vault_id=None,
         public_url=str(runtime.settings.mcp.public_url),
-        confirmed_tools=frozenset({"request_agent_backend_switch", "request_provider_allowlist"}),
+        confirmed_tools=frozenset({"request_agent_backend_switch", "request_selfhosted_models"}),
         tool_safety=OPEN_TOOL_SAFETY,
     )
     async with runtime.session_factory.begin() as session:

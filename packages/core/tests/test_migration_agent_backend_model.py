@@ -9,6 +9,7 @@ from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from daimon.core._models import Base
+from daimon.testing.migrations import load_migration
 from sqlalchemy import Connection, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,7 +41,7 @@ async def test_agent_backend_model_migration_down_up_matches_the_model(
     connection = await db_session.connection()
     module = migration()
     # Later revisions add columns after this one; cycle them too so column order is the model's.
-    later = [migration(name) for name in _LATER]
+    later = [*(migration(name) for name in _LATER), load_migration("agent_hosts")]
     table = "agent_backend_revision"
 
     def cycle(sync: Connection) -> None:

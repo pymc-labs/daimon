@@ -29,7 +29,6 @@ import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools._conversation_calls import journal_calls
-from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.channel_backend import record_born_backend
 from daimon.core.config import DatabaseSettings, McpSettings, Settings
 from daimon.core.confirmation import ConfirmationHook
@@ -37,7 +36,6 @@ from daimon.core.defaults.owned import owned_scope
 from daimon.core.media.files import WorkspaceFile
 from daimon.core.selfhosted_models import refresh_catalog
 from daimon.core.stores import selfhosted_catalog, tenant_ledger, usage_events
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Platform, Role, SelfHostedSetupRow, TenantLedgerRow
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
@@ -452,11 +450,6 @@ async def _on_ports(
         )
         await make_tenant_config(db, tenant=tenant, agent_name="e2e", environment_name="e2e")
         await set_funding_mode(db, tenant_id=tenant.id, funding_mode="prepaid")
-        await set_access_policy(
-            db,
-            tenant_id=tenant.id,
-            policy=TenantAccessPolicy(enabled_backends=("anthropic", "selfhosted")),
-        )
         await tenant_ledger.insert_entry(
             db,
             tenant_id=tenant.id,

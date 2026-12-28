@@ -1,33 +1,45 @@
 """The models a tenant's harness offers: catalog refresh, staleness and the offer.
 
-The scheduler refreshes each setup's catalog from the harness's `GET /v0/models`
-(`refresh_due_catalogs`). A model is offered when its row is fresh and the admin
-allowlist matches it; price and the `tools` feature are checked when the row is stored.
-Every pick and turn reads the same offer (`load_model_offer`), so what is listed is what
-is admitted.
+The scheduler refreshes each harness's list from its `GET /v0/models`
+(`refresh_due_catalogs`), once for every team on it; a reader that finds no fresh list asks
+the harness itself (`_catalog`). A model is offered when its row is fresh and the admin
+allowlist matches it; price and the `tools` feature are checked when the row is read off
+the wire. Every pick and turn reads the same offer (`load_model_offer`), so what is listed
+is what is admitted.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import time
 import uuid
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from urllib.parse import urlsplit
 
 import httpx
 import structlog
-from daimon.core.channel_backend import AgentBackendRefused, backend_is_enabled
+from daimon.core.auxiliary_calls import AuxiliaryUnavailable
+from daimon.core.channel_backend import AgentBackendRefused
 from daimon.core.config import Settings
 from daimon.core.errors import DaimonError
+from daimon.core.model_hosts import agent_host_rule, hold_model
 from daimon.core.pricing import ProviderPrice, WebSearchPrice
+from daimon.core.selfhosted_setup import (
+    DEPLOYMENT_TEAM,
+    TOKEN_PREFIX,
+    deployment_setup,
+    harness_on,
+    harness_origin,
+    note_harness_read,
+)
 from daimon.core.stores import selfhosted_catalog
 from daimon.core.stores.access_policy import load_backend_policy
 from daimon.core.stores.domain import (
+    ModelHost,
     PriceSource,
     SelfHostedModelRow,
     SelfHostedSetupRow,
@@ -35,10 +47,9 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.turn.errors import AdmissionDenied
 from mux.contracts.completions import Completions
-from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
 from mux.contracts.profile import Effort
-from mux.drivers.selfhosted import DirectTransport, HarnessConfig, SelfHostedCompletions
+from mux.drivers.selfhosted import DirectTransport, HarnessConfig, SelfHostedCompletions, wire
 from mux.drivers.selfhosted.wire import HealthResponse, ModelEntry, ModelsResponse
 from mux.errors import CERTIFICATE_UNVERIFIED, ProviderError
 from mux.profiles import selectable_models, valid_model_id
@@ -53,12 +64,23 @@ CATALOG_TTL = timedelta(hours=6)
 """A row older than this is not offered: its price may no longer hold."""
 
 _SELFHOSTED: Provider = LOOP.provider
-TOKEN_PREFIX = "DAIMON_SELFHOSTED__HARNESS_TOKEN_"
 _INPUT_KINDS = frozenset({"text", "image", "file", "audio", "video"})
 _INT_MAX = 2**31 - 1
 _MAX_PATTERNS = 200
 _MAX_RATE = Decimal(10**6)
 _SIDE_CALL_TIMEOUT_S = 30.0
+_LIVE_READ_TIMEOUT_S = 5.0
+_LIVE_READ_FOR_S = 60.0
+"""How long a process keeps the answer it asked the harness for itself, a failure too."""
+_LIVE_PENDING_FOR_S = 5.0
+"""The same for a list whose hosts the harness is still reading."""
+
+_SUGGESTED_DEFAULTS = (
+    r"/gpt-(\d+)(?:\.(\d+))?-mini$",
+    r"/claude-haiku-(\d+)(?:\.(\d+))?$",
+    r"/gemini-(\d+)(?:\.(\d+))?-flash$",
+)
+"""Capable models at a low price, for an operator who named no default."""
 
 
 class CatalogRefreshFailed(DaimonError):
@@ -67,15 +89,6 @@ class CatalogRefreshFailed(DaimonError):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
-
-
-def harness_origin(url: str) -> str:
-    """`scheme://host[:port]`, lowercased: what a setup's `harness_origin` holds."""
-    parts = urlsplit(url)
-    host = parts.hostname or ""
-    host = f"[{host}]" if ":" in host else host
-    port = f":{parts.port}" if parts.port is not None else ""
-    return f"{parts.scheme.lower()}://{host}{port}"
 
 
 def _rate(value: str | None) -> Decimal | None:
@@ -149,6 +162,9 @@ def catalog_row(
         price_source=price.source,
         price_as_of=as_of.date(),
         fetched_at=now,
+        hosts=None
+        if entry.hosts is None
+        else tuple(ModelHost.model_validate(host.model_dump()) for host in entry.hosts),
     )
 
 
@@ -164,13 +180,6 @@ def harness_matches(config: HarnessConfig, setup: SelfHostedSetupRow) -> bool:
     )
 
 
-def harness_on(settings: Settings | None) -> bool:
-    """The `selfhosted_harness` deployment switch; without settings the process env answers."""
-    from daimon.core.features.snapshot import deployment_on
-
-    return deployment_on(settings, "selfhosted_harness", "*")
-
-
 async def harness_transport(
     sessions: async_sessionmaker[AsyncSession],
     setup: SelfHostedSetupRow,
@@ -178,11 +187,20 @@ async def harness_transport(
     environ: Mapping[str, str],
 ) -> DirectTransport:
     """The setup's harness, reached only at its own origin with its own token variable."""
+    async with sessions() as session:
+        return await _transport(session, setup, http, environ)
+
+
+async def _transport(
+    session: AsyncSession,
+    setup: SelfHostedSetupRow,
+    http: httpx.AsyncClient,
+    environ: Mapping[str, str],
+) -> DirectTransport:
     try:
-        async with sessions() as session:
-            config = await selfhosted_catalog.get_harness_config(
-                session, tenant_id=setup.tenant_id, environment_id=setup.environment_id
-            )
+        config = await selfhosted_catalog.get_harness_config(
+            session, tenant_id=setup.tenant_id, environment_id=setup.environment_id
+        )
     except ValidationError:
         raise CatalogRefreshFailed("environment_invalid") from None
     if config is None:
@@ -271,25 +289,24 @@ async def refresh_catalog(
     environ: Mapping[str, str],
     now: datetime,
 ) -> int:
-    """Replace the setup's catalog with the harness's current list; the rows stored.
+    """Replace the list of the setup's harness with its current one; the rows stored.
 
     Raises `CatalogRefreshFailed`, having written nothing, when the harness cannot be
     reached safely, fails, or serves a list it could not refresh itself.
     """
     transport = await harness_transport(sessions, setup, http, environ)
+    listed = await read_models(transport)
+    if listed.hosts_pending:
+        # Stored now, every model would read as one nobody can hold to hosts, until the next pass.
+        return 0
     rows = catalog_rows(
-        await read_models(transport),
+        listed,
         tenant_id=setup.tenant_id,
         environment_id=setup.environment_id,
         now=now,
     )
     async with sessions() as session, session.begin():
-        await selfhosted_catalog.replace_models(
-            session,
-            tenant_id=setup.tenant_id,
-            environment_id=setup.environment_id,
-            rows=list(rows.values()),
-        )
+        await selfhosted_catalog.replace_models(session, setup, list(rows.values()))
     return len(rows)
 
 
@@ -300,23 +317,79 @@ async def refresh_due_catalogs(
     environ: Mapping[str, str],
     now: datetime,
 ) -> None:
-    """Refresh each catalog older than `REFRESH_AFTER`, one tenant at a time.
+    """Refresh each harness whose list is older than `REFRESH_AFTER`, one at a time and once
+    for all its teams.
 
-    One tenant's failure is logged and never stops the others.
+    One harness's failure is logged and never stops the others.
     """
     async with sessions() as session:
-        due = await selfhosted_catalog.list_setups_due(session, fetched_before=now - REFRESH_AFTER)
-    for setup in due:
+        own = await selfhosted_catalog.list_own_setups(session)
+        shared = deployment_setup(DEPLOYMENT_TEAM) if harness_on(None) else None
+        harnesses: dict[tuple[str, str], list[SelfHostedSetupRow]] = {}
+        for setup in ([shared] if shared else []) + own:
+            harnesses.setdefault((setup.harness_origin, setup.auth_ref), []).append(setup)
+        due: list[list[SelfHostedSetupRow]] = []
+        for setups in harnesses.values():
+            fetched = await selfhosted_catalog.last_fetched(session, setups[0])
+            if fetched is None or fetched < now - REFRESH_AFTER:
+                due.append(setups)
+            elif setups[0] is shared:
+                note_harness_read("ok")
+    for setups in due:
+        failure = None
+        for setup in setups:
+            try:
+                stored = await refresh_catalog(sessions, setup, http=http, environ=environ, now=now)
+            except CatalogRefreshFailed as failed:
+                failure = failed.reason
+                if failure.startswith("environment_"):
+                    continue  # that team's record is broken, not the harness
+            else:
+                failure = None
+                log.info("selfhosted.catalog_refreshed", teams=len(setups), models=stored)
+            break
+        if failure is not None:
+            log.warning("selfhosted.catalog_refresh_failed", teams=len(setups), reason=failure)
+        if setups[0] is shared:
+            note_harness_read(failure or "ok")
+
+
+_live: dict[tuple[str, str], tuple[float, list[SelfHostedModelRow]]] = {}
+"""By harness: when the answer it gave stops serving, and the models it listed."""
+
+
+async def _catalog(
+    session: AsyncSession, setup: SelfHostedSetupRow, now: datetime
+) -> list[SelfHostedModelRow]:
+    """The harness's list: the stored one, or, with none fresh, the harness's own answer, so
+    nobody waits for the first refresh. Failing that, what is stored."""
+    rows = await selfhosted_catalog.load_models(session, setup)
+    if any(offered(row, None, now) for row in rows):
+        return rows
+    key = (setup.harness_origin, setup.auth_ref)
+    asked = _live.get(key)
+    if asked is None or time.monotonic() >= asked[0]:
+        live: list[SelfHostedModelRow] = []
+        keep = _LIVE_READ_FOR_S
         try:
-            stored = await refresh_catalog(sessions, setup, http=http, environ=environ, now=now)
-        except CatalogRefreshFailed as failed:
-            log.warning(
-                "selfhosted.catalog_refresh_failed",
-                tenant_id=str(setup.tenant_id),
-                reason=failed.reason,
+            async with httpx.AsyncClient(timeout=_LIVE_READ_TIMEOUT_S) as http:
+                transport = await _transport(session, setup, http, os.environ)
+                listed = await read_models(transport)
+            if listed.hosts_pending:
+                keep = _LIVE_PENDING_FOR_S  # the models now; their hosts as soon as it has them
+            live = list(
+                catalog_rows(
+                    listed,
+                    tenant_id=setup.tenant_id,
+                    environment_id=setup.environment_id,
+                    now=now,
+                ).values()
             )
-        else:
-            log.info("selfhosted.catalog_refreshed", tenant_id=str(setup.tenant_id), models=stored)
+        except CatalogRefreshFailed as failed:
+            log.warning("selfhosted.catalog_refresh_failed", teams=1, reason=failed.reason)
+        asked = _live[key] = (time.monotonic() + keep, live)
+    stamp = {"tenant_id": setup.tenant_id, "environment_id": setup.environment_id}
+    return [row.model_copy(update=stamp) for row in asked[1]] or rows
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,6 +406,8 @@ class OfferedModel:
     request_usd: Decimal
     price_source: PriceSource
     fetched_at: datetime
+    hosts: tuple[ModelHost, ...] | None = None
+    """Who runs it; None when the harness can't say or can't hold a request to them."""
 
     @property
     def searches_web(self) -> bool:
@@ -354,7 +429,7 @@ class SelfhostedOffer:
 class ModelOffer:
     policy: TenantBackendPolicy
     selfhosted: SelfhostedOffer | None
-    """None: no setup, or the tenant does not enable self-hosted models."""
+    """None: no harness, or self-hosted models are switched off."""
 
 
 def _match(patterns: tuple[str, ...] | None, model_id: str) -> int | None:
@@ -427,27 +502,38 @@ def _offered_model(row: SelfHostedModelRow) -> OfferedModel:
         request_usd=row.price_request,
         price_source=row.price_source,
         fetched_at=row.fetched_at,
+        hosts=row.hosts,
     )
+
+
+def _suggested(rows: Sequence[SelfHostedModelRow]) -> str:
+    """The default where nobody set one: the newest version of the first suggestion offered,
+    else the first model by name."""
+    for pattern in _SUGGESTED_DEFAULTS:
+        named = [
+            (tuple(int(part or 0) for part in found.groups()), row.model_id)
+            for row in rows
+            if (found := re.search(pattern, row.model_id))
+        ]
+        if named:
+            return max(named)[1]
+    return min(rows, key=lambda row: (row.name.casefold(), row.model_id)).model_id
 
 
 async def load_model_offer(
     session: AsyncSession, tenant_id: uuid.UUID, *, settings: Settings | None, now: datetime
 ) -> ModelOffer:
-    """What this tenant may pick and run now. Each caller loads its own: nothing is cached."""
+    """What this tenant may pick and run now."""
     policy = await load_backend_policy(session, tenant_id=tenant_id)
     setup = await selfhosted_catalog.get_setup(session, tenant_id=tenant_id)
-    if (
-        setup is None
-        or not harness_on(settings)
-        or not backend_is_enabled(_SELFHOSTED, policy.enabled_backends)
-    ):
+    if setup is None or not harness_on(settings):
         return ModelOffer(policy=policy, selfhosted=None)
     patterns = policy.selfhosted_models
-    rows = await selfhosted_catalog.load_models(
-        session, tenant_id=tenant_id, environment_id=setup.environment_id
-    )
+    fresh = [row for row in await _catalog(session, setup, now) if offered(row, patterns, now)]
+    if not setup.default_model and fresh:
+        setup = setup.model_copy(update={"default_model": _suggested(fresh)})
     kept = sorted(
-        (row for row in rows if offered(row, patterns, now)),
+        fresh,
         key=lambda row: (
             row.model_id != setup.default_model,
             _match(patterns, row.model_id),
@@ -466,18 +552,10 @@ async def load_catalog(
 ) -> tuple[SelfHostedModelRow, ...]:
     """Every fresh model the tenant's harness lists, the allowlist aside, by name: what an
     admin chooses from. Empty where the tenant has no self-hosted models to choose."""
-    policy = await load_backend_policy(session, tenant_id=tenant_id)
     setup = await selfhosted_catalog.get_setup(session, tenant_id=tenant_id)
-    if (
-        setup is None
-        or not harness_on(settings)
-        or not backend_is_enabled(_SELFHOSTED, policy.enabled_backends)
-    ):
+    if setup is None or not harness_on(settings):
         return ()
-    rows = await selfhosted_catalog.load_models(
-        session, tenant_id=tenant_id, environment_id=setup.environment_id
-    )
-    fresh = (row for row in rows if offered(row, None, now))
+    fresh = (row for row in await _catalog(session, setup, now) if offered(row, None, now))
     return tuple(sorted(fresh, key=lambda row: (row.name.casefold(), row.model_id)))
 
 
@@ -487,6 +565,8 @@ class SelfhostedTurnSetup:
 
     setup: SelfHostedSetupRow
     model: OfferedModel
+    hosts: wire.HostRule | None = None
+    """What every request of the turn is held to; None for any host."""
 
 
 async def load_turn_setup(
@@ -494,34 +574,47 @@ async def load_turn_setup(
     tenant_id: uuid.UUID,
     model_id: str,
     *,
+    agent_id: str | None,
     settings: Settings | None,
     now: datetime,
 ) -> SelfhostedTurnSetup:
-    """The tenant's setup and the offered `model_id`, or `AdmissionDenied` naming why not."""
+    """The tenant's setup and the offered `model_id`, or `AdmissionDenied` naming why not.
+
+    `agent_id` is the record whose conversation the turn carries, for its host rule; None
+    only where there is no agent."""
     setup = await selfhosted_catalog.get_setup(session, tenant_id=tenant_id)
     if setup is None or not harness_on(settings):
         raise AdmissionDenied(
             reason="backend_unsupported", cause="provider_not_configured", provider=_SELFHOSTED
         )
     policy = await load_backend_policy(session, tenant_id=tenant_id)
-    rows = await selfhosted_catalog.load_models(
-        session, tenant_id=tenant_id, environment_id=setup.environment_id
-    )
+    rows = await _catalog(session, setup, now)
     row = next((row for row in rows if row.model_id == model_id), None)
     if row is None or _match(policy.selfhosted_models, model_id) is None:
         raise AdmissionDenied(reason="backend_unsupported", cause="model_unavailable")
     if not offered(row, policy.selfhosted_models, now):
         raise AdmissionDenied(reason="provider_price_unavailable", provider=model_id)
-    return SelfhostedTurnSetup(setup=setup, model=_offered_model(row))
+    model, hosts = hold_model(
+        _offered_model(row), await agent_host_rule(session, tenant_id, agent_id)
+    )
+    return SelfhostedTurnSetup(setup=setup, model=model, hosts=hosts)
+
+
+def model_hosts_of(
+    offer: ModelOffer | None, backend: Provider, model: str | None
+) -> tuple[ModelHost, ...] | None:
+    """Who runs an offered self-hosted `model` (None: the default); None when none can be chosen."""
+    if backend != _SELFHOSTED or offer is None or (own := offer.selfhosted) is None:
+        return None
+    listed = own.get(model or own.setup.default_model)
+    return listed.hosts if listed is not None else None
 
 
 def pickable_models(offer: ModelOffer, backend: Provider) -> tuple[str, ...]:
     """The model ids an agent on `backend` may pick now, the default first where one is."""
     if backend == _SELFHOSTED:
         return () if offer.selfhosted is None else tuple(m.id for m in offer.selfhosted.models)
-    if backend != DEFAULT_BACKEND and not backend_is_enabled(
-        backend, offer.policy.enabled_backends
-    ):
+    if backend not in offer.policy.providers:
         return ()
     return selectable_models(backend)
 
@@ -576,22 +669,30 @@ async def load_side_calls(
     sessions: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
     *,
+    agent_id: str | uuid.UUID | None,
     settings: Settings | None,
     http: httpx.AsyncClient,
     now: datetime,
     environ: Mapping[str, str] = os.environ,
 ) -> SelfhostedSideCalls | None:
-    """The tenant's side calls on its setup's side-call model (else its default), or None
-    when that model is not offered or the harness cannot be reached safely."""
+    """The tenant's side calls on its setup's side-call model (else its default), held to
+    the hosts of the agent whose conversation they carry, or None when that model is not
+    offered, none of those hosts runs it, or the harness cannot be reached safely."""
     from daimon.core.selfhosted_usage import SelfhostedTariff
 
     async with sessions() as session:
         offer = (await load_model_offer(session, tenant_id, settings=settings, now=now)).selfhosted
+        rule = await agent_host_rule(session, tenant_id, agent_id)
     if offer is None:
         return None
     model = offer.get(offer.setup.side_call_model or offer.setup.default_model)
     if model is None:
         log.info("selfhosted.side_calls_unavailable", tenant_id=str(tenant_id), reason="model")
+        return None
+    try:
+        model, hosts = hold_model(model, rule)
+    except AdmissionDenied:
+        log.info("selfhosted.side_calls_unavailable", tenant_id=str(tenant_id), reason="hosts")
         return None
     try:
         transport = await harness_transport(sessions, offer.setup, http, environ)
@@ -601,7 +702,7 @@ async def load_side_calls(
         )
         return None
     return SelfhostedSideCalls(
-        completions=SelfHostedCompletions(transport),
+        completions=SelfHostedCompletions(transport, hosts),
         price=SelfhostedTariff.offered(model, offer.setup).price(admitted_on=now.date()),
         infrastructure_usd=offer.setup.infrastructure_usd,
     )
@@ -617,13 +718,24 @@ async def open_side_calls(
     tenant_id: uuid.UUID,
     provider: Provider | None,
     *,
+    agent_id: str | uuid.UUID | None,
     settings: Settings | None,
 ) -> AsyncIterator[SelfhostedSideCalls | None]:
-    """`load_side_calls` for a thread on `provider`, open for the block; None off self-hosted."""
+    """`load_side_calls` for a thread on `provider`, open for the block; None off self-hosted.
+
+    Text of an agent held to hosts never goes to another provider: `AuxiliaryUnavailable`."""
     if provider != _SELFHOSTED:
+        async with sessions() as session:
+            if await agent_host_rule(session, tenant_id, agent_id) is not None:
+                raise AuxiliaryUnavailable("This agent only runs on the hosts chosen for it.")
         yield None
         return
     async with _side_call_http() as http:
         yield await load_side_calls(
-            sessions, tenant_id, settings=settings, http=http, now=datetime.now(UTC)
+            sessions,
+            tenant_id,
+            agent_id=agent_id,
+            settings=settings,
+            http=http,
+            now=datetime.now(UTC),
         )

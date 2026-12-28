@@ -47,6 +47,7 @@ from daimon_door import (
     PersonalCaller,
     Placed,
     Read,
+    UnattendedCaller,
     digest,
     document_text,
     key_id,
@@ -794,6 +795,14 @@ class SignedEdit:
     origin: Literal["chat", "app"]
 
 
+@dataclass(frozen=True, slots=True)
+class SignedRunWrite:
+    """One write a workflow step's publishing approved, which goes out with nobody asked."""
+
+    tool: str
+    arguments: str
+
+
 class ReservedAudience(ValueError):
     """The configured identity key cannot issue for this receiver name."""
 
@@ -822,7 +831,16 @@ class IdentitySigner:
             *,
             draft_arguments: str | None = None,
             edit: SignedEdit | None = None,
+            run_write: SignedRunWrite | None = None,
         ) -> tuple[str, str | None, str]:
+            if run_write is not None:
+                if (
+                    draft_arguments is not None
+                    or edit is not None
+                    or not writes_for_run(server, document, run_write)
+                ):
+                    raise ReservedAudience("receiver registration differs")
+                return encode_document(server, workspace, now, document)
             if edit is not None:
                 if draft_arguments is not None or not edits(server, now, document, edit):
                     raise ReservedAudience("receiver registration differs")
@@ -845,6 +863,24 @@ class IdentitySigner:
             ):
                 raise ReservedAudience("receiver registration differs")
             return encode_document(server, workspace, now, document)
+
+        def writes_for_run(
+            server: DoorServer, document: Document | None, write: SignedRunWrite
+        ) -> bool:
+            """A live workflow run writes in one Space's room or in its person's private place,
+            naming nobody."""
+            from daimon.core.door_selection import tool_fit
+
+            return (
+                document is not None
+                and document.caller == UnattendedCaller("run", None)
+                and isinstance(document.place, Placed)
+                and document.place.kind in ("space", "private")
+                and dict(server.door.tools).get(write.tool) != "read"
+                and tool_fit(server.door, write.tool, "step") == "runs"
+                and document.operation
+                == GateOff("routine", digest(f"{server.name}\n{write.tool}\n{write.arguments}"))
+            )
 
         def edits(
             server: DoorServer, now: datetime, document: Document | None, edit: SignedEdit

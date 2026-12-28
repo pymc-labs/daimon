@@ -18,6 +18,7 @@ from daimon.core.agent_view import (
     SkillDoc,
 )
 from daimon.core.stores.agent_tool_rules import AgentToolRule
+from daimon.core.stores.domain import HostRule
 from daimon.testing.ma_models import ma_agent
 
 _ALLOW = {"type": "always_allow"}
@@ -200,6 +201,25 @@ def test_a_selfhosted_models_own_efforts_decide_the_effort() -> None:
     assert agent_changes.unsupported(picks, a=moved, b=picked, offered=()) is not None, "refused"
     assert agent_changes.unsupported(picks, a=moved, b=picked, offered=("low",)) is None
     assert agent_changes._stated_effort(moved, picked, ("low",)) == "low"
+
+
+def test_a_draft_silent_about_hosts_keeps_the_agents_rule() -> None:
+    """An older page or version says nothing of hosts: no change is shown, and nothing lifts it."""
+    held = HostRule(no_retention=True)
+    base = _config(
+        model=ModelChoice(
+            id="gw/a", backend="selfhosted", speed="standard", effort=None, hosts=held
+        )
+    )
+    silent = _on(base, hosts=None)
+    assert agent_changes.diff_config(base, silent) == [], "silence changes nothing"
+    assert not agent_changes.provider_moved(base, silent)
+    lifted = _on(base, hosts=HostRule())
+    assert agent_changes.provider_moved(base, lifted), "any host is stated and written"
+    assert agent_changes._stated_hosts(base, lifted) == HostRule()
+    claude = _on(base, id="claude-sonnet-4-6", backend="anthropic", hosts=HostRule(only=("acme",)))
+    changes = agent_changes.diff_config(base, claude)
+    assert agent_changes.unsupported(changes, a=base, b=claude, offered=()) is not None
 
 
 def test_patch_for_writes_only_what_changed() -> None:

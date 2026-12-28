@@ -45,6 +45,7 @@ from daimon.core.mcp_hold import step_tools_for
 from daimon.core.memory_store import keeps_daimon_memory
 from daimon.core.own_tools import ROOM_WINDOW_TOOLS, list_reads_rooms
 from daimon.core.self_helpers import MULTIAGENT, self_roster_extension, translates_self_roster
+from daimon.core.stores.selfhosted_resources import OWNED_PROVIDERS
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.ceiling import PINNED_CHAT_TOKEN_MAX_TTL_S, remaining_s, turn_deadline
@@ -71,7 +72,6 @@ from mux.errors import (
     certificate_unverified,
 )
 from mux.profiles import (
-    DAIMON_RECORD_PROVIDERS,
     PROFILES,
     backend_profile,
     get_profile,
@@ -220,11 +220,11 @@ def tenant_deployments[Row: BaseModel](
 
 @cache
 def _warn_selfhosted_rows() -> None:
-    """Once per process: self-hosted turns run from each tenant's setup now."""
+    """Once per process: self-hosted turns run from the harness settings or a team's setup."""
     log.warning(
         "settings.selfhosted_runtime_rows_ignored",
-        hint="Self-hosted rows in the runtime file are ignored. Run `daimon selfhosted init` "
-        "for each team, then delete them.",
+        hint="Self-hosted rows in the runtime file are ignored. Delete them, and set "
+        "DAIMON_SELFHOSTED__HARNESS_URL or run `daimon selfhosted init` for one team.",
     )
 
 
@@ -611,7 +611,7 @@ def hosted_receiver_names(
         or settings.mcp.public_url is None
         or not settings.mcp_identity.doors
         or target is None
-        or target.model.provider not in DAIMON_RECORD_PROVIDERS
+        or target.model.provider not in OWNED_PROVIDERS
         or not _hosted_receiver_place(request)
     ):
         return ()
@@ -1654,7 +1654,7 @@ def host_memory_represented(target: AgentSpec | None) -> bool:
     are Daimon's own, apart from the source's (`tests/parity`)."""
     from daimon.core.host_memory import HOST_MEMORY_TOOLS
 
-    if target is None or target.model.provider not in (*DAIMON_RECORD_PROVIDERS, LOOP.provider):
+    if target is None or target.model.provider not in OWNED_PROVIDERS:
         return False
     allowed = next(
         (

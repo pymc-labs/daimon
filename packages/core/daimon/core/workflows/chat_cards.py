@@ -43,6 +43,7 @@ from daimon.core.workflows.clock import schedule_zone
 from daimon.core.workflows.runs import Sessions
 from daimon.core.workflows.service import Env, Patch, WorkflowError
 from daimon.core.workflows.spec import parse_spec
+from daimon.core.workflows.validate import OUTSIDE_GRANT
 from daimon.core.workflows.views import obj, seq
 from pydantic import ValidationError
 
@@ -102,7 +103,7 @@ _STATUS_WORDS: Final[dict[str, str]] = {
     "paused": "Paused",
     "draft": "Draft, not published yet",
     "needs_owner": "Needs a new owner",
-    "needs_review": "Waiting for an admin",
+    "needs_review": "Waiting for approval",
 }
 _TRIGGER_WORDS: Final[dict[str, str]] = {
     "manual": "by hand",
@@ -339,7 +340,8 @@ def _grant_lines(lead: str, grants: Sequence[views.Grant]) -> list[str]:
         return []
     words = ", ".join(dict.fromkeys(_grant_words(g) for g in grants))
     scoped = list(dict.fromkeys(g.detail for g in grants if g.kind == "scoped_write"))
-    reasons = list(dict.fromkeys(g.detail for g in grants if g.kind == "untrusted_waiver"))
+    waivers = [g for g in grants if g.kind == "untrusted_waiver"]
+    reasons = list(dict.fromkeys(g.detail for g in waivers if g.detail != OUTSIDE_GRANT))
     lines = [f"{lead}: {words}."]
     lines += [
         f"Trusts outside input because: {_clip(r, _LIMIT_CHARS)}" for r in reasons[:_LIMIT_LINES]
@@ -350,14 +352,15 @@ def _grant_lines(lead: str, grants: Sequence[views.Grant]) -> list[str]:
     return lines
 
 
-def draft_card(
-    workflow_id: uuid.UUID, draft: views.Draft, web: TenantLinks | None, *, admin: bool = False
-) -> PostedCard:
-    """Name, how it starts, its steps one line each, what needs an admin, and the buttons.
-    For an `admin`, what their Publish approves."""
+def draft_card(workflow_id: uuid.UUID, draft: views.Draft, web: TenantLinks | None) -> PostedCard:
+    """Name, how it starts, its steps one line each, what publishing approves, and the
+    buttons."""
     spec = draft.spec
-    lead = "Publishing approves" if admin else "An admin approves before it goes live"
-    facts = [_triggers(spec), *_steps(spec), *_grant_lines(lead, draft.new_grants)]
+    facts = [
+        _triggers(spec),
+        *_steps(spec),
+        *_grant_lines("Publishing approves", draft.new_grants),
+    ]
     if errors := draft.validation.errors:
         more = f" And {len(errors) - 1} more." if len(errors) > 1 else ""
         facts.append(f"Fix before publishing: {errors[0].message.rstrip('.')}.{more}")
@@ -373,6 +376,13 @@ def draft_card(
     )
 
 
+#: Said on every request card: approving publishes as the approver (`service._maker`).
+RUNS_AS_APPROVER = (
+    "If you approve it, its runs act as you. When only its times or inputs changed, they "
+    "still act as whoever published its steps."
+)
+
+
 def request_card(
     request: PublishRequestRow,
     requester: str,
@@ -380,14 +390,21 @@ def request_card(
     *,
     stop: CardButton | None = None,
 ) -> PostedCard:
-    """An admin's card for a member's publish request: what it does, what approving allows.
+    """The card for a publish an agent of `requester` asked for: what it does, and what
+    approving allows.
     `stop` is the last button of one sent by private message (`stop_button`)."""
     spec = request.spec
     grants = [views.Grant.model_validate(g) for g in request.grants]
     goal = (_clip(str(spec["goal"]), _LIMIT_CHARS),) if spec.get("goal") else ()
     return _card(
-        f"🔐 {requester} asks to publish {spec.get('name') or 'a workflow'}",
-        (*goal, _triggers(spec), *_steps(spec), *_grant_lines("Approving allows", grants)),
+        f"🔐 {requester}'s agent asks to publish {spec.get('name') or 'a workflow'}",
+        (
+            *goal,
+            _triggers(spec),
+            *_steps(spec),
+            *_grant_lines("Approving allows", grants),
+            RUNS_AS_APPROVER,
+        ),
         (
             *_open("Open in web", _page(web, request.workflow_id)),
             _press("Decline", _id(request.id, "decline")),
@@ -406,8 +423,8 @@ def outcome_card(
     requester: bool = False,
     stop: CardButton | None = None,
 ) -> PostedCard:
-    """A decided or replaced request, on each admin's card and the `requester`'s, who alone
-    reads what to do after a decline. `stop` ends a private message to the requester."""
+    """A decided or replaced request, on each request card and in a private message to the
+    `requester`, who alone reads what to do after a decline. `stop` ends that message."""
     name = request.spec.get("name") or "Workflow"
     buttons = (*_open("Open in web", _page(web, request.workflow_id)), *([stop] if stop else []))
     if request.status == "replaced":
@@ -778,7 +795,7 @@ async def press(
             if obj(draft.spec.get("inputs")).get("required"):
                 return _form(workflow, web, form_limit, test=True, spec=draft.spec)
             return Pressed(start=(target, True))
-        return await _publish(env, workflow, web, place)
+        return await _publish(env, workflow, web)
     except WorkflowError as err:
         return Pressed(say=str(err))
 
@@ -787,7 +804,7 @@ async def _decline_box(
     sm: Sessions, tenant_id: uuid.UUID, request_id: uuid.UUID, links: WebAt
 ) -> Pressed:
     """Decline's comment box, opened first: it must show within the platform's few seconds,
-    so it reads only that the request is still pending. Admin standing is read on submit."""
+    so it reads only that the request is still pending. Who may decide is read on submit."""
     async with sm() as session:
         request = await publish_requests.get_request(
             session, tenant_id=tenant_id, request_id=request_id
@@ -816,15 +833,10 @@ def _form(
     return Pressed(form=form)
 
 
-async def _publish(
-    env: Env, workflow: views.Workflow, web: TenantLinks | None, place: ChatPlace
-) -> Pressed:
-    """Publish as the presser; a member's grants go to the admins, and this card hears back."""
+async def _publish(env: Env, workflow: views.Workflow, web: TenantLinks | None) -> Pressed:
+    """Publish as the presser."""
     wid = uuid.UUID(workflow.id)
-    published = await publish_asks.publish_or_ask(env, wid, "", source="chat", origin=place.ref())
-    if isinstance(published, publish_asks.Asked):
-        facts = (published.told, *_open_web(web, wid))
-        return Pressed(card=_card(f"⏳ {published.waiting}", facts))
+    published = await service.publish(env, wid, "", source="chat")
     return Pressed(
         card=_card(
             f"✅ {published.name}: version {published.live_version} is live", _open_web(web, wid)
@@ -984,22 +996,17 @@ async def post_request(
     web: TenantLinks | None,
     post: Callable[[PostedCard], Awaitable[ChatPlace]],
 ) -> None:
-    """Put a pending request's card where an admin asked for it in chat, so their own press
-    decides it, never text the agent read. The outcome follower edits it like the others."""
-    if not env.who.admin or env.who.external:
-        raise service.Forbidden(service.ADMINS_DECIDE)
+    """Put a pending request's card where someone who may decide it asked for it in chat, so
+    their own press decides it, never text the agent read. The outcome follower edits it
+    like the others."""
     async with env.sm() as session:
-        request = await publish_requests.get_request(
-            session, tenant_id=env.who.tenant_id, request_id=request_id
-        )
-        if request is None or request.status != "pending":
-            raise service.Refused("This request is not waiting. List the requests again.")
+        request, _ = await service.request_of(session, env, request_id)
         (requester,) = await views.names_of(
             session, request.tenant_id, [request.requested_by_account_id]
         )
     place = await post(request_card(request, requester, web))
     async with env.sm.begin() as session:
-        await publish_requests.set_places(session, request.id, cards=[place.ref()])
+        await publish_requests.add_cards(session, request.id, [place.ref()])
 
 
 async def _outcome(
@@ -1028,11 +1035,11 @@ async def follow_requests(
     links: WebAt,
     now: datetime,
 ) -> int:
-    """Send each new publish request's card to the admins picked for it (`publish_asks.recipients`);
-    show each decision, or that a newer request replaced it, on every admin's card and the
-    member's, wherever it was decided. A member who asked outside chat gets the decision by
-    private message (`views.requester_dm`) unless they turned answers off. Each private
-    message ends with "Stop these". A request whose round fails is tried again next round, and
+    """Send each new publish request's card to those who may decide it (`publish_asks.recipients`);
+    show each decision, or that a newer request replaced it, on every card, wherever it was
+    decided. The person whose agent asked gets another's decision by private message
+    (`views.requester_dm`) unless they turned answers off. Each private message ends with
+    "Stop these". A request whose round fails is tried again next round, and
     the others go on."""
     async with sm.begin() as session:
         fresh = await publish_requests.claim_uncarded(session, platform=platform)
@@ -1070,27 +1077,23 @@ async def _send_request(
     sm: Sessions, settings: Settings, request: PublishRequestRow, send: CardSender, links: WebAt
 ) -> int:
     async with sm() as session:
-        admins = await publish_asks.recipients(session, settings, request)
+        people = await publish_asks.recipients(session, settings, request)
         (requester,) = await views.names_of(
             session, request.tenant_id, [request.requested_by_account_id]
         )
-    card = request_card(
-        request,
-        requester,
-        await links(request.tenant_id, None, None),
-        stop=stop_button(request.tenant_id, "publish"),
-    )
+    web = await links(request.tenant_id, None, None)
     places: list[dict[str, str]] = []
-    for admin in admins:
+    for person, kind in people:
+        card = request_card(request, requester, web, stop=stop_button(request.tenant_id, kind))
         try:
-            place = await send(request.tenant_id, admin.user, card)
+            place = await send(request.tenant_id, person.user, card)
         except Exception as err:
             # Boundary: a chat API call; the request still waits in the web inbox.
             log.warning("workflow.request_card_failed", error=type(err).__name__)
             continue
         places += [place.ref()] if place else []
     async with sm.begin() as session:
-        await publish_requests.set_places(session, request.id, cards=places)
+        await publish_requests.add_cards(session, request.id, places)
     return len(places)
 
 
@@ -1102,20 +1105,18 @@ async def _tell_outcome(
     send: CardSender,
     links: WebAt,
 ) -> int:
-    admins = await _outcome(sm, request, links)
-    member = await _outcome(sm, request, links, requester=True)
-    shown = [(ref, admins) for ref in request.cards or []]
-    shown += [(request.origin, member)] if request.origin else []
+    card = await _outcome(sm, request, links)
     told = 0
-    if not request.origin and request.status != "replaced":
+    asker = request.requested_by_account_id
+    if request.status != "replaced" and request.decided_by_account_id != asker:
         async with sm() as session:
             user = await views.requester_dm(
                 session,
                 settings.direct_message_policies,
                 request.tenant_id,
-                request.requested_by_account_id,
+                asker,
             )
-            if not await messages.wants(session, request.requested_by_account_id, "routines"):
+            if not await messages.wants(session, asker, "routines"):
                 user = None
         try:
             if user is not None:
@@ -1126,7 +1127,7 @@ async def _tell_outcome(
         except Exception as err:
             # Boundary: a chat API call; the workflow still shows the answer.
             log.warning("workflow.request_answer_failed", error=type(err).__name__)
-    for ref, card in shown:
+    for ref in request.cards or []:
         try:
             await edit(request.tenant_id, ChatPlace.of(ref), card)
         except Exception as err:

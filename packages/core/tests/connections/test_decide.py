@@ -9,7 +9,14 @@ from __future__ import annotations
 from typing import cast
 
 import pytest
-from daimon.core.connections.decide import Rule, Via, decide_call, decide_level, decide_read
+from daimon.core.connections.decide import (
+    NOT_APPROVED,
+    Rule,
+    Via,
+    decide_call,
+    decide_level,
+    decide_read,
+)
 from daimon.core.connections.model import Offered, Reach
 from daimon.core.connections.review import (
     ASK_FIRST,
@@ -73,6 +80,17 @@ def test_where_nobody_can_say_yes_the_refusal_says_who_can_help() -> None:
 
     assert text("ask", "allow").endswith("An admin can give this tool full access.")
     assert text("full", "ask").endswith("Ask an admin."), "the level is not what stops it"
+
+
+def test_a_live_step_hears_that_its_scope_does_not_allow_a_change_to_company_data() -> None:
+    def text(rule: Rule = "allow", *, company: bool = True, step: bool = True) -> str:
+        at, asks = reach(kept_to_spaces=company), Offered("set", "", {}, "change", "ask")
+        return decide_call(at, asks, "run", app=False, rule=rule, attended=False, step=step).text
+
+    assert text() == NOT_APPROVED
+    assert text("alone") == "", "a scoped change runs"
+    others = {text("ask"), text(company=False), text(step=False)}
+    assert NOT_APPROVED not in others, "every other refusal keeps its words"
 
 
 @pytest.mark.parametrize(

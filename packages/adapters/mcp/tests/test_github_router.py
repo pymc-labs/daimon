@@ -39,14 +39,14 @@ from daimon.core.config import (
 )
 from daimon.core.evals.eval_tenant import EVAL_TENANT_ID
 from daimon.core.github_app_auth import PERMISSION_PROFILES
-from daimon.core.github_router_tokens import GrantedRepo, GrantView
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL
+from daimon.core.stores import github_access, github_app_installations
 from daimon.core.stores import github_issued_tokens as issued_tokens
 from daimon.core.stores import github_router_sessions as router_sessions
 from daimon.core.stores.security_audit import SecurityAuditRow, list_events
 from daimon.core.stores.thread_sessions import create_thread_session, mark_dead
-from daimon.testing.factories import make_platform_principal, make_tenant
+from daimon.testing.factories import make_platform_principal, make_tenant, make_tenant_github_repo
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -522,7 +522,7 @@ async def _deliver(
 
 @pytest.fixture
 async def core(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> _Core:
     now = dt.datetime.now(dt.UTC)
     async with db_session_factory() as db, db.begin():
@@ -531,6 +531,39 @@ async def core(
             db, platform="discord", external_id="user-2", tenant=tenant
         )
         agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_r")
+        for installation_id, repo_id, name in (
+            (ACME, ACME_REPO, "acme/app"),
+            (GLOBEX, GLOBEX_REPO, "globex/site"),
+        ):
+            await make_tenant_github_repo(
+                db,
+                tenant_id=tenant.id,
+                repo_id=repo_id,
+                full_name=name,
+                installation_id=installation_id,
+                scope_agent_id=agent_id,
+            )
+        for installation_id, login in ((ACME, "acme"), (GLOBEX, "globex")):
+            await github_app_installations.upsert_github_app(
+                db,
+                installation_id=installation_id,
+                account_id=installation_id,
+                account_login=login,
+                account_type="Organization",
+                repository_selection="selected",
+                suspended_at=None,
+            )
+        for repo_id, working in ((ACME_REPO, True), (GLOBEX_REPO, False)):
+            await github_access.stage_grant(
+                db,
+                tenant_id=tenant.id,
+                agent_id=agent_id,
+                repo_id=repo_id,
+                baseline_access="write",
+                ceiling_access="write",
+                granted_by_account_id=None,
+                is_working_repo=working,
+            )
         record, bearer = await router_sessions.create(
             db, tenant_id=tenant.id, agent_id=agent_id, account_id=principal.account_id,
             expires_at=now + dt.timedelta(hours=2), ma_session_id="sesn_core",
@@ -548,21 +581,6 @@ async def core(
                 db, tenant_id=tenant.id, agent_id=agent_id, record_id=record.id,
                 installation_id=installation_id, repo_id=repo_id, token=token, now=now,
             )  # fmt: skip
-    grants = GrantView(
-        (
-            GrantedRepo(ACME_REPO, "acme/app", ACME, "write"),
-            GrantedRepo(GLOBEX_REPO, "globex/site", GLOBEX, "write"),
-        ),
-        working_repo_id=ACME_REPO,
-    )
-
-    async def grant_view(
-        session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
-    ) -> GrantView:
-        return grants
-
-    # The grant view's own reads are covered by the core resolver tests.
-    monkeypatch.setattr(router_tokens, "load_grant_view", grant_view)
     clock = [now]
     upstream = _Upstream()
     app = Starlette(middleware=[Middleware(StripSessionIdMiddleware)])

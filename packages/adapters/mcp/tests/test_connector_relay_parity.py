@@ -53,7 +53,6 @@ from daimon.adapters.mcp.connector_relay import (
 )
 from daimon.adapters.mcp.door_relay import SessionRequest
 from daimon.adapters.mcp.identity_relay import MAX_BODY_BYTES, SignedServers
-from daimon.adapters.mcp.provider_signing import SELF_HOSTED_TEXT
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.discord import _switch_card
 from daimon.adapters.mcp.tools.slack import _credential_button
@@ -1384,22 +1383,6 @@ async def test_a_self_hosted_harness_runs_its_own_asks_without_a_card(rig: Rig) 
     assert (await rig.send("tools/list", claims=confirmed)).status_code == 403, "no pressed call"
 
 
-@pytest.mark.parametrize("held", [False, True])
-async def test_a_self_hosted_agent_is_told_in_words_that_a_signed_server_is_not_for_it(
-    rig: Rig, held: bool
-) -> None:
-    """The harness asks its person itself and Daimon cannot check that, so nothing is signed
-    for it. The refusal is the same whether or not this deployment has the server."""
-    rig.connectors["records"] = Connector(
-        "records", "https://daimon.example.com/mcp-identity/records", "auto"
-    )
-    claims = _harness(rig, **({HOLD_CLAIM: "h"} if held else {}))
-    for method, params in (("tools/list", {}), ("tools/call", {"name": "read"})):
-        answer = await rig.send(method, params, key="records", claims=claims)
-        assert answer.json()["error"]["message"] == SELF_HOSTED_TEXT
-    assert rig.upstream.raw_requests == [], "nothing was sent"
-
-
 async def test_a_self_hosted_harness_ask_is_refused_unattended(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -1445,6 +1428,8 @@ async def test_a_self_hosted_record_serves_only_its_daimon_signed_connectors(rig
     assert served[_KEY].permission("write") == "ask", "the harness's own permission applies"
     carded = replace(turn, carded=True)
     assert await record_connectors(rig.sessions, carded, origin) == {}, "a card turn is not its own"
+    pressed = replace(carded, confirmed_call_id=uuid.uuid4())
+    assert set(await record_connectors(rig.sessions, pressed, origin)) == {_KEY}, "a pressed card"
     other = replace(turn, agent_id=rig.agent_id)
     assert await record_connectors(rig.sessions, other, origin) == {}, "another identity gets none"
 

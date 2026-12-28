@@ -19,11 +19,11 @@ from typing import Final, Literal, Protocol
 
 import structlog
 from cryptography.fernet import InvalidToken
-from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES, SELF_HOSTED_ID_PREFIXES
 from daimon.core.artifact_pages.model import ArtifactError
 from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.caller import is_live_person_turn
-from daimon.core.channel_audience import ChannelAudience, settled_audience, teams_audience
+from daimon.core.channel_audience import ChannelAudience, connection_audience
 from daimon.core.config import Settings
 from daimon.core.connections import moved
 from daimon.core.connections.access import Sessions, on_the_team, reachable, reached
@@ -78,9 +78,9 @@ from outside, or nobody can say."""
 Who = Literal["everyone", "space", "some"]
 """Who has a connection, by its widest share: everyone here, the Space of this room, or only
 some: the person alone, named people or another Space."""
-Answer = Literal["run", "named", "switch", "channel", "never"]
+Answer = Literal["run", "named", "switch", "never"]
 """What a room allows: it runs and a list shows it; it runs once somebody names it; it needs the
-connection's switch for rooms people from outside read, or also an entry for that channel."""
+connection's switch for rooms people from outside read."""
 
 _Here = Literal["listed", "named"]
 
@@ -94,7 +94,7 @@ def _row(*answers: Answer) -> dict[RoomKind, Answer]:
 ROOM_RULE: Final[Mapping[Who, Mapping[RoomKind, Answer]]] = {
     "everyone": _row("run", "run", "run", "switch", "switch"),
     "space": _row("run", "run", "named", "never", "never"),
-    "some": _row("run", "named", "named", "channel", "never"),
+    "some": _row("run", "named", "named", "switch", "never"),
 }
 
 #: How the person's yes is asked for: in a turn of their own, and where nobody is there.
@@ -107,6 +107,8 @@ BY_NAME: Final = (
     "This lists only connections everyone here has. When they name another one of theirs, use "
     "it by that name."
 )
+#: What a team channel is told of what the person has that works only in other channels.
+KEPT_TO_OTHERS: Final = "{names} works only in other channels."
 #: What an agent alone with its person reads of company data where it has none (`AgentUse.away`).
 AWAY: Final = (
     "Does not work here: {names}. They can ask you for it in {app}: in a private chat, or in a "
@@ -162,8 +164,9 @@ class AgentTurn:
     it. `asked`: somebody asks now, which is all a person from outside needs where the switch is
     on. `common`: the next person goes on in the same session, so nobody's own account is used.
     `page` is who can open the page the question came from. `task` is the routine, watch or
-    workflow that runs, whose owner is asked in private. `agent_name` is what a
-    signed call says besides the id, empty where the turn's record does not have it."""
+    workflow that runs, whose owner is asked in private. `step` is the kind of run a workflow's
+    agent step works in. `agent_name` is what a signed call says besides the id, empty where the
+    turn's record does not have it."""
 
     place: CallPlace
     agent_id: str
@@ -174,6 +177,7 @@ class AgentTurn:
     common: bool = False
     page: RoomKind | None = None
     task: tuple[TaskKind, str] | None = None
+    step: Literal["live", "test"] | None = None
     agent_name: str = field(default="", compare=False)
 
     def __post_init__(self) -> None:
@@ -209,9 +213,21 @@ class AgentTurn:
     def where(self) -> CallWhere:
         """Where its tools are used, for the tools that do not work everywhere."""
         place, hosted = self.place, self.agent_id.startswith(DAIMON_ID_PREFIXES)
+        # A run in a Discord room reaches it on every provider but a self-hosted one, and so
+        # does a workflow's step that works nowhere, for the person it runs as.
+        here = place.platform == "discord" and not self.agent_id.startswith(SELF_HOSTED_ID_PREFIXES)
+        in_room = here and place.kind in ("channel", "thread")
         match place.entry, place.kind:
-            case "routine", _ if place.routine_id is not None and not hosted:
-                return "own_run" if place.private_run and place.held is None else "run"
+            case "routine", kind if self.step is not None:
+                if not in_room and not (here and kind == "dm"):
+                    return "nowhere"
+                return "step" if self.step == "live" else "run"
+            case "routine", _ if place.routine_id is not None and (in_room or not hosted):
+                return (
+                    "own_run"
+                    if place.private_run and place.held is None and not hosted
+                    else "run"
+                )
             case _, "personal" if not hosted:
                 return "app"
             case "turn", "dm" if place.attended:
@@ -261,13 +277,14 @@ async def owner_turn(
     agent_id: str,
     *,
     task: tuple[TaskKind, str] | None = None,
+    step: Literal["live", "test"] | None = None,
 ) -> AgentTurn:
     """A run nobody attends, for its owner or the person it runs as, or a turn a person's own
     coding tool began, where no card can reach them. The caller has proven whose it is."""
     if task is None and place.routine_id is not None:
         task = ("routine", str(place.routine_id))
     person = await person_of(session, place.tenant_id, place.person) if place.known else None
-    return AgentTurn(place, agent_id, person, task=task)
+    return AgentTurn(place, agent_id, person, task=task, step=step)
 
 
 async def _watch_of_turn(
@@ -455,10 +472,20 @@ def _answer(reach: Reach, room: Room, *, channel: bool = False) -> _Here | None:
             return "listed" if channel else "named"
         case "switch":
             return "listed" if reach.connection.outside else None
-        case "channel":
-            return "listed" if channel and reach.connection.outside else None
         case "never":
             return None
+
+
+def works_in(conn: ConnectionRow, place: CallPlace, room: Room) -> bool:
+    """Whether the connection's channel limit lets it work at this place: it keeps to its list of
+    channels and their threads. A private chat, the web app and a person's own client are no
+    channel, so it works there, as on a page only the team opens; nowhere else without a channel
+    does it, and a list that is empty keeps it from every channel."""
+    if conn.only_in is None:
+        return True
+    if place.room_id is None:
+        return room.kind not in ("outsiders", "unreadable")
+    return place.room_id in conn.only_in
 
 
 def _only_reads(reach: Reach, room: Room) -> bool:
@@ -489,6 +516,8 @@ class AgentUse:
     spaces_unread: bool = False
     elsewhere: tuple[Reach, ...] = field(default=(), repr=False)
     app: str = ""
+    kept: tuple[Reach, ...] = field(default=(), repr=False)
+    kept_named: tuple[Reach, ...] = field(default=(), repr=False)
 
     def named(self, wanted: str, *, missing: str | None = None) -> Reach | Refused:
         """The connection `wanted` names here, also one that waits for a yes. One that may not be
@@ -498,7 +527,11 @@ class AgentUse:
         if found != Refused(missing):
             return found
         hidden = pick(self.by_name, wanted, missing=missing)
-        return hidden if isinstance(hidden, Reach) else Refused(missing)
+        if isinstance(hidden, Reach):
+            return hidden
+        if isinstance(away := pick((*self.kept, *self.kept_named), wanted, missing=missing), Reach):
+            return Refused(KEPT_TO_OTHERS.format(names=away.handle))
+        return Refused(missing)
 
     def find(self, wanted: str) -> Reach | Refused:
         """The connection to read or call by the name a person or a tool gave it, or why not."""
@@ -524,7 +557,8 @@ class AgentUse:
         """What ends a list or a search: what is not in it, and that there is nothing yet for an
         agent alone with its person."""
         if self.closed is not None or self.room.kind != "private":
-            return _said(self.waits, self.closed or BY_NAME)
+            kept = KEPT_TO_OTHERS.format(names=_names(self.kept)) if _names(self.kept) else None
+            return _said(self.waits, kept, self.closed or BY_NAME)
         some = self.usable or self.waiting or self.elsewhere or self.spaces_unread
         return _said(self.waits, self.away) or (
             OFFER_ONE if not some and self.how == ASK_THEM else None
@@ -645,6 +679,8 @@ async def _read(
     waiting: list[Reach] = []
     by_name: list[Reach] = []
     elsewhere: list[Reach] = []
+    limited: list[Reach] = []  # kept to other channels, and everyone here has it
+    limited_named: list[Reach] = []  # the same, but only some here have it: never told of
     for reach in _called(have.reaches, rows, own):
         conn = reach.connection
         answer = _answer(reach, room, channel=conn.id in kept)
@@ -652,12 +688,19 @@ async def _read(
             elsewhere.append(reach)
         elif answer is None or (turn.common and not _in_common(reach, answer, conn.id in kept)):
             continue
+        elif not works_in(conn, turn.place, room):
+            if room.kind in ("open", "space"):
+                everyone = ROOM_RULE[who_has(reach, room)][room.kind] == "run"
+                (limited if everyone else limited_named).append(reach)
         elif answer == "named":
             by_name.append(reach)
         elif reach.needs_yes:
             waiting.append(reach)
         else:
-            usable.append(replace(reach, reads_only=_only_reads(reach, room)))
+            # A live step's change is checked against its approval when sent.
+            usable.append(
+                replace(reach, reads_only=_only_reads(reach, room) and turn.where != "step")
+            )
     known = {reach.connection.id for reach in (*usable, *waiting)}
     more = _called([reach for reach in guests if reach.connection.id not in known], rows, own)
     return AgentUse(
@@ -670,6 +713,8 @@ async def _read(
         spaces_unread=have.spaces_unread,
         elsewhere=tuple(elsewhere),
         app=_app(platform),
+        kept=tuple(limited),
+        kept_named=tuple(limited_named),
     )
 
 
@@ -801,6 +846,7 @@ async def _for_guests(sessions: Sessions, turn: AgentTurn, now: datetime) -> tup
             and not own_account(conn)
             and not conn.kept_to_spaces
             and not conn.withdrawn
+            and works_in(conn, turn.place, Room("outsiders"))
         ]
         if not open_here:
             return ()
@@ -830,6 +876,7 @@ async def shown_in(
         reach.connection.id
         for reach in await reachable(sessions, person, now=now)
         if _answer(reach, replace(room, reading_space_id=None)) == "listed"
+        and works_in(reach.connection, place, room)
     )
     if room.kind == "outsiders":
         return here, OUTSIDERS
@@ -852,19 +899,14 @@ async def room_at(
         audience = None
         async with sessions() as session:
             if place.known and place.room_id is not None:
-                audience = await settled_audience(
+                audience = await connection_audience(
                     session,
                     tenant_id=place.tenant_id,
                     platform=place.platform,
                     channel_id=place.room_id,
-                    wait=True,
                     thread_id=place.thread_id,
                     public_thread=place.public_thread,
                 )
-                if place.platform == "teams" and not audience.known:
-                    audience = await teams_audience(
-                        session, tenant_id=place.tenant_id, channel_id=place.room_id
-                    )
             ids = await space_ids(session, tenant_id=place.tenant_id)
         decision = await decide_operation(sessions, place, _ROOM, clock=lambda: now)
     except Exception:  # named boundary: a room that can't be read is never open
@@ -895,4 +937,5 @@ __all__ = [
     "turn_of",
     "turn_on_record",
     "who_has",
+    "works_in",
 ]

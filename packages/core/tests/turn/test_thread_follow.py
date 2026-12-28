@@ -51,7 +51,7 @@ async def follow(bound: tuple[str, str | None], *, shared=False, enabled=ALL):
         bound_provider=bound[0],  # pyright: ignore[reportArgumentType]
         bound_model=bound[1],
         shared=shared,
-        enabled_backends=enabled,  # pyright: ignore[reportArgumentType]
+        providers=enabled,  # pyright: ignore[reportArgumentType]
     )
 
 
@@ -172,7 +172,7 @@ async def follow_thread(monkeypatch, bound, thread, *, pin=None, retained=None):
         bound_provider=bound[0],
         bound_model=bound[1],
         shared=False,
-        enabled_backends=ALL,  # pyright: ignore[reportArgumentType]
+        providers=ALL,  # pyright: ignore[reportArgumentType]
         thread=thread,
         retained_local=retained,
     )

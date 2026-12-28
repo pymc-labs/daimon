@@ -99,6 +99,7 @@ from daimon.core.workflows.spec import (
 from daimon.core.workflows.taint import (
     NOT_CONNECTED,
     Catalog,
+    data_tools,
     named_tools,
     node_scopes,
     node_writes,
@@ -108,7 +109,7 @@ from daimon.core.workflows.taint import (
     tool_writes,
     waiver_of,
 )
-from daimon.core.workflows.unattended import bound_by
+from daimon.core.workflows.unattended import bound_by, other_tools_of, preapproved, unset_rule
 from pydantic import BaseModel, JsonValue, ValidationError
 
 DEFAULT_RUN_BUDGET_USD: Final = 5.0
@@ -180,7 +181,9 @@ GrantKind = Literal[
     "scoped_write",
     "sealed",
 ]
-#: What an admin approves when a workflow is sealed.
+#: What its maker approves when untrusted data reaches a step that writes, with no waiver.
+OUTSIDE_GRANT: Final = "Outside input can steer what it writes"
+#: What its maker approves when a workflow is sealed.
 SEALED_GRANT: Final = "Only the owner sees what its runs read and made"
 
 
@@ -314,6 +317,7 @@ def validate_spec(
     _check_spec(spec, report)
     _check_durations(spec, report)
     _check_triggers(spec, catalog, now, run_budget_usd, report)
+    _check_data_tools(spec, catalog, platform, report)
     _check_channels(spec, platform, report)
     _check_platform(spec, platform, report)
     _check_calls(spec, workflows, report)
@@ -329,7 +333,8 @@ def validate_spec(
         # Scoped writes pin their destination, so untrusted input may steer only `free` args.
         unscoped = node_writes(node, catalog)
         if node_id in tainted and unscoped and not bound_by(spec, node_id) and not waived:
-            report.error("rule_of_two", "Untrusted input reaches a write", node_id)
+            report.warn("rule_of_two", "Untrusted input reaches a write", node_id)
+            grants.append(Grant(kind="untrusted_waiver", node=node_id, detail=OUTSIDE_GRANT))
     return Validation(
         errors=report.errors, warnings=report.warnings, grants=grants, classes=classes
     )
@@ -770,6 +775,9 @@ def _check_action(
             report.error("unknown_tool", message, node_id)
         elif catalog is not None and agent is not None and agent not in catalog.agents:
             report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
+    elif node.tool in data_tools(catalog):
+        message = f"Only an agent step can use {tool_label(node.tool)}, which works on company data"
+        report.error("data_tool", message, node_id)
     elif catalog is not None and agent is not None and agent not in catalog.agents:
         report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
     elif catalog is not None and not _connects(catalog, agent, node.tool):
@@ -1056,6 +1064,10 @@ def _check_poll(
     low, high = _POLL_EVERY
     if business_days(every) is None and not low <= parse_duration(every) <= high:
         report.error("poll_interval", "A poll runs every 1 minute to 1 day", where)
+    if tool in data_tools(catalog):
+        message = f"A poll can't use {tool_label(tool)}, which works on company data"
+        report.error("data_tool", message, where)
+        return
     if is_daimon_server(tool.rpartition("/")[0]) or tool_writes(tool, catalog):
         report.error("poll_tool", "A poll calls another service's read tool", where)
     if catalog is None:
@@ -1098,12 +1110,48 @@ def _check_agent(
     _check_rules(node_id, agent, node, catalog, report)
 
 
+def _check_data_tools(
+    spec: Spec, catalog: Catalog | None, platform: str | None, report: _Report
+) -> None:
+    """A company data tool an agent step names, held to what its runs may do with it: read it
+    on Discord, and change data only as publishing the step approves (`writes: allow`, or
+    `writes_to`). The step lists it, so the publisher says yes to the connection."""
+    known = data_tools(catalog)
+    for node_id, outer in spec.nodes.items():
+        node = outer.do if isinstance(outer, ForEachNode) else outer
+        if not isinstance(node, AgentNode):
+            continue
+        scoped = {s.tool for s in node.writes_to or []}
+        other = other_tools_of(spec, node)
+        agent = agent_of(spec, node) or ""
+        for tool in named_tools(node):
+            if (use := known.get(tool)) is None:
+                continue
+            label = tool_label(tool)
+            approved, problem = preapproved(node, tool), None
+            asked = other != "refuse" and unset_rule(node.writes, tool)
+            rule = (catalog.rules if catalog else {}).get(agent, {}).get(tool)
+            if platform not in (None, "discord"):
+                problem = f"{label} uses company data, which workflows can't use in this chat app"
+            elif not isinstance(node.tools, list):
+                problem = f"{label} uses company data, so list each tool this step may use"
+            elif use == "unusable":
+                problem = f"A workflow can't use {label}: it needs a person or is turned off here"
+            elif use == "write" and not (approved or tool in scoped or asked):
+                problem = f"{label} changes company data, so allow it for this step"
+            elif rule == "deny" or (rule == "ask" and not approved):
+                verb = "is refused" if rule == "deny" else "asks a person first"
+                problem = f"{label} {verb} here, so a workflow can't use it. Ask an admin"
+            if problem is not None:
+                report.error("data_tool", problem, node_id)
+
+
 def decide_step_problems(spec: Spec, node_id: str) -> list[str]:
     """Why the step at `node_id` may not decide lead intake mail, by code; empty when it may.
 
     Such a step lists the decide tool (`is_decide_step`), is the item of a For each, starts
     fresh for each mail, has nothing but its two tools and the lead-intake skill (no web, no
-    memory), and carries an admin's waiver for the outside mail it reads. Publish reports these
+    memory), and carries a waiver for the outside mail it reads. Publish reports these
     (`_check_decide`) and lead intake admits no other step (`admit_workflow_step`), so a
     step that inherits its tools never reaches a mail."""
     outer = spec.nodes.get(node_id)
@@ -1122,12 +1170,13 @@ def decide_step_problems(spec: Spec, node_id: str) -> list[str]:
         or bool(node.can_finish_early)
         or bool(node.output)
         or bool(node.writes_to)
+        or node.other_tools not in (None, "refuse")
         or node.session != FRESH
     )
     if extras:
         problems.append("decide_profile")
     if not node.untrusted_waiver:
-        # Its mail is outside text by design; an admin approves that once, with a reason.
+        # Its mail is outside text by design; its maker approves that once, with a reason.
         problems.append("decide_waiver")
     return problems
 
@@ -1148,7 +1197,7 @@ def research_step_problems(spec: Spec, node_id: str) -> list[str]:
 
     Such a step lists the research tools (`is_research_step`), is the item of a For each over
     leads, starts fresh for each, has no inputs (its brief holds only its item), no memory or
-    skills, nothing but its two tools and the web the server adds, and an admin's waiver for
+    skills, nothing but its two tools and the web the server adds, and a waiver for
     the web pages it reads. Publish reports these and admission and both tools check them, so
     no other step learns a lead's domain or stores research."""
     outer = spec.nodes.get(node_id)
@@ -1168,6 +1217,7 @@ def research_step_problems(spec: Spec, node_id: str) -> list[str]:
         or bool(node.can_finish_early)
         or bool(node.output)
         or bool(node.writes_to)
+        or node.other_tools not in (None, "refuse")
         or node.session != FRESH
     )
     if extras:
@@ -1205,14 +1255,17 @@ def _check_rules(
     report: _Report,
     bound: bool | None = None,
 ) -> None:
-    """A tool the step counts on that its agent's own tool rules refuse or ask about. An
-    agent step may ask, so it only warns. An Action cannot ask: a refused tool never runs
-    (even after an approval that binds it), and an ask only an approval that binds it
-    answers, so those are errors."""
+    """A tool the step counts on that its agent's own tool rules refuse or ask about (a company
+    data tool's is `_check_data_tools`'s). An
+    agent step may ask, and publishing answers for its approved tools, so it only warns. An
+    Action cannot ask: a refused tool never runs (even after an approval that binds it), and
+    an ask only an approval that binds it answers, so those are errors."""
     rules = catalog.rules.get(agent, {})
     for tool in named_tools(node):
         rule = rules.get(tool)
-        if rule is None:
+        if rule is None or tool in data_tools(catalog):
+            continue
+        if rule == "ask" and isinstance(node, AgentNode) and preapproved(node, tool):
             continue
         verb = "refuse" if rule == "deny" else "ask before"
         message = f"The agent's tool rules {verb} {tool_label(tool)}"
@@ -1305,7 +1358,7 @@ def _check_approval(
             _check_bound_args(spec, node_id, bound, report)
 
 
-#: The longest reason for a waiver, so the admin's approval card shows all of it.
+#: The longest reason for a waiver, so the draft and request cards show all of it.
 MAX_WAIVER: Final = 300
 #: Answers and routes an ask already gives a meaning (`waits.APPROVE`, a timeout's `fail`, ...).
 _RESERVED_ANSWERS: Final = frozenset(

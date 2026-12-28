@@ -90,6 +90,7 @@ def _effort_service(
         thread_mode=None,
         effort=None,
         environment=None,
+        hosts=None,
     )
     service = SimpleNamespace(
         may_edit=AsyncMock(return_value=editor),

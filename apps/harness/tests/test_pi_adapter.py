@@ -28,6 +28,7 @@ from daimon_harness.pi_adapter import (
     pi_files,
     pi_models,
     process_directory,
+    told_files,
 )
 from daimon_harness.pi_history import from_jsonl, open_tool_calls
 from daimon_harness.providers import ModelFields, Provider, ProviderRegistry
@@ -118,23 +119,24 @@ def fake_binary(directory: Path, script: list[JsonValue] | None = None) -> str:
     return str(path)
 
 
-def files_for(base_url: str, tools: list[HarnessTool]) -> dict[str, bytes]:
-    models = pi_models(PROVIDER, ENTRY, base_url, CAPABILITY)
-    return pi_files(
-        models,
-        bridge_manifest(Path("/work"), tools, "daimon-continue-test"),
-        "You are a test agent.",
-    )
+def files_for(base_url: str) -> dict[str, bytes]:
+    return pi_files(pi_models(PROVIDER, ENTRY, base_url, CAPABILITY))
+
+
+def told(tools: list[HarnessTool]) -> dict[str, bytes]:
+    manifest = bridge_manifest(Path("/work"), tools, "daimon-continue-test")
+    return told_files(manifest, "You are a test agent.")
 
 
 @asynccontextmanager
 async def running_fake(
     tmp_path: Path, script: list[JsonValue], base_url: str = "http://127.0.0.1:9/proof/v1"
 ) -> AsyncIterator[tuple[PiProcess, Path]]:
-    with process_directory(tmp_path / "pi", files_for(base_url, []), None) as directory:
+    with process_directory(tmp_path / "pi", files_for(base_url), None) as directory:
         argv = pi_argv(directory, "proof", "up-model", None)
         pi = await PiProcess.start(fake_binary(tmp_path, script), directory, argv, None)
         try:
+            pi.tell(told([]))
             yield pi, directory
         finally:
             await pi.close(eof_wait=0.5, term_wait=0.5)
@@ -197,6 +199,7 @@ def test_pi_models_points_pi_at_the_relay_with_the_capability(api, pi_api):
                         "contextWindow": 200000,
                         "maxTokens": 8192,
                         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                        "thinkingLevelMap": {"off": "none"},
                     }
                 ],
             }
@@ -236,7 +239,7 @@ async def test_an_unlisted_model_takes_the_provider_default_input(tmp_path):
 
 def test_process_directory_without_uid_switching_is_private_and_removed(tmp_path):
     """Test mode: the harness owns every path, 0700 and 0600; nothing is left after exit."""
-    files = files_for("http://relay", [echo_tool])
+    files = files_for("http://relay") | told([echo_tool])
     header: dict[str, JsonValue] = {"type": "session", "version": 3, "id": "s", "cwd": "/old"}
     with process_directory(tmp_path / "pi", files, None, [header]) as directory:
         modes = {
@@ -296,7 +299,7 @@ async def test_start_gives_pi_only_its_own_environment_and_arguments(tmp_path, m
         await pi.command({"type": "get_state"})
         started = json.loads((tmp_path / "fake_pi.log").read_text().splitlines()[0])["start"]
         argv = pi_argv(directory, "proof", "up-model", None)
-        env = pi_env(directory)
+        env = pi_env(directory, int(started["env"]["DAIMON_BRIDGE_TOLD"]))
     assert started["env"] == env, "pi's environment must be exactly pi_env, nothing inherited"
     assert started["argv"] == argv, "pi must get exactly the built arguments"
     assert (started["cwd"], started["umask"]) == (str(directory), 0o007), "cwd and umask"
@@ -403,11 +406,12 @@ async def test_real_pi_runs_one_bridge_tool_call_against_a_fake_model(tmp_path):
         pytest.skip(f"set HARNESS_PI_BINARY to pi {PI_VERSION} to run the real binary test")
     async with serve() as (url, server):
         server.script([call_tool("echo_tool", {"text": "hi"}), say("all done")])
-        files = files_for(url + "/proof/v1", [echo_tool])
+        files = files_for(url + "/proof/v1")
         with process_directory(tmp_path / "pi", files, None) as directory:
             argv = pi_argv(directory, "proof", "up-model", None)
             pi = await PiProcess.start(binary, directory, argv, None)
             try:
+                pi.tell(told([echo_tool]))
                 await pi.command({"type": "prompt", "message": "please echo hi"})
                 calls: list[JsonValue] = []
                 async with asyncio.timeout(60):

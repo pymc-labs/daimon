@@ -204,8 +204,9 @@ async def test_a_request_card_reaches_an_admin_in_an_installed_team_and_declines
             edit=workflow_cards.card_editor(sender), links=workflow_cards.web_at(runtime), now=NOW,
         )  # fmt: skip
 
-    assert await follow() == 1, "the admin's card is sent"
-    [(chat, card)] = roster.cards
+    assert await follow() == 2, "the admin and whose agent asked get a card"
+    chat, card = next(sent for sent in roster.cards if sent[0] == "a:29:aad-a")
+    at = f"m{roster.cards.index((chat, card)) + 1}"
     sent = card.model_dump_json(by_alias=True)
     assert chat == "a:29:aad-a" and '"label":"What to change"' in sent, sent
     assert f'"maxLength":{chat_cards.COMMENT_LIMIT}' in sent, "the box takes what a comment may be"
@@ -214,15 +215,15 @@ async def test_a_request_card_reaches_an_admin_in_an_installed_team_and_declines
     data = {"custom_id": f"wfc:{request.id}:decline", "box": "Sign the webhook first."}
     activity = SimpleNamespace(
         value=SimpleNamespace(action=SimpleNamespace(data=data)),
-        reply_to_id="m1",
+        reply_to_id=at,
         conversation=SimpleNamespace(id=chat),
     )
     answered = await workflow_cards.answer(runtime, activity, sender=sender, spawn=AsyncMock())  # pyright: ignore[reportArgumentType]
     shown = answered.model_dump_json()
     assert "not published" in shown and "Sign the webhook first." in shown, shown
-    assert await follow() == 2, "the admin's card shows the outcome, the member gets a DM"
-    [(edited, update), _] = sender.send.await_args
-    assert (edited, update.id) == (chat, "m1"), "the admin's card, edited in place"
+    assert await follow() == 3, "both cards show the outcome, the member gets a DM"
+    edits = {(call.args[0], call.args[1].id) for call in sender.send.await_args_list}
+    assert (chat, at) in edits, "the admin's card, edited in place"
     member, told = roster.cards[-1]
     assert member == "a:29:aad-m" and "Sign the webhook first." in told.model_dump_json()
 
@@ -254,7 +255,7 @@ async def test_a_decline_pressed_by_someone_who_is_not_an_admin_now_is_refused(
         conversation=SimpleNamespace(id="a:29:aad-a"),
     )
     answered = await workflow_cards.answer(runtime, activity, sender=AsyncMock(), spawn=AsyncMock())  # pyright: ignore[reportArgumentType]
-    assert "Only an admin can approve this" in answered.model_dump_json(), answered
+    assert "it is not shared with you" in answered.model_dump_json(), answered
     async with world.sm() as session:
         waiting = await publish_requests.get_request(
             session, tenant_id=world.tenant_id, request_id=request.id

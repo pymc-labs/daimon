@@ -83,7 +83,7 @@ _ROUTES: list[tuple[str, str, dict[str, Any] | None]] = [
     ("GET", "/api/admin/settings", None),
     ("PATCH", "/api/admin/settings", {"default_agent": AGENT_ID}),
     ("PATCH", "/api/admin/settings", {"invokers": {"everyone": True}}),
-    ("PATCH", "/api/admin/settings", {"providers": "default"}),
+    ("PATCH", "/api/admin/settings", {"selfhosted_models": "all"}),
     ("PATCH", f"/api/admin/agent-access/{AGENT_ID}", {"dm": {"who": "members"}}),
     ("GET", "/api/admin/dm", None),
     ("PATCH", "/api/admin/dm", {"default_agent": None}),
@@ -610,14 +610,15 @@ async def test_settings_are_read_without_switches_that_are_features(
                 {"dm_enabled": True},
                 {"dm_memory_read_only": True},
                 {"plain_text_mentions": True},
+                {"providers": ["anthropic"]},
             )
         ]
         features = (await admin.client.get("/api/features")).json()["features"]
 
-    assert set(before) == {"default_agent", "access", "providers"}, before
+    assert set(before) == {"default_agent", "access", "selfhosted_models"}, before
     assert set(before["access"]) == {"people", "others"}, before["access"]
     assert before["default_agent"] == AGENT_ID, "the workspace default is offered"
-    assert [r.status_code for r in refused] == [422] * 4, "a removed field is refused, not ignored"
+    assert [r.status_code for r in refused] == [422] * 5, "a removed field is refused, not ignored"
     assert await admin.trail(db_session_factory) == [], "a stale switch changes nothing"
     shown = {f["key"] for f in features}
     assert {"web.agents", "dm_memory_read_only"} <= shown, "the feature list holds the switches"
@@ -648,8 +649,7 @@ async def test_access_settings_start_open_and_name_what_the_workspace_has(
         got = (await admin.client.get("/api/admin/settings")).json()
 
     assert got["access"] == {"people": None, "others": 0}
-    assert "anthropic" in got["providers"]["allowed"]
-    assert {"id": "anthropic", "label": "Anthropic"} in got["providers"]["offered"]
+    assert got["selfhosted_models"] is None, "no self-hosted models, no list to choose from"
 
 
 async def test_who_can_use_the_agents_changes_with_an_audit_row_each(
@@ -689,38 +689,6 @@ async def test_a_bad_access_change_is_refused_whole(
     assert await admin.trail(db_session_factory) == []
 
 
-async def test_providers_are_set_through_the_allowlist_service_and_audited_twice(
-    web_client: WebClientFactory,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    tmp_path: Path,
-) -> None:
-    async with signed_in_admin(web_client, db_session_factory, tmp_path) as admin:
-        url = "/api/admin/settings"
-        offered = [p["id"] for p in (await admin.client.get(url)).json()["providers"]["offered"]]
-        set_ = await admin.client.patch(url, json={"providers": ["anthropic", "gemini"]})
-        again = await admin.client.patch(url, json={"providers": ["anthropic", "gemini"]})
-        without = await admin.client.patch(url, json={"providers": ["gemini"]})
-        unknown = await admin.client.patch(url, json={"providers": ["anthropic", "nope"]})
-        followed = await admin.client.patch(url, json={"providers": "default"})
-
-    assert "anthropic" in offered
-    assert set_.json()["providers"]["allowed"] == ["anthropic", "gemini"]
-    assert set_.json()["providers"]["followed"] is False
-    assert again.status_code == 200
-    assert (without.status_code, unknown.status_code) == (422, 422)
-    assert "Anthropic" in without.json()["detail"]
-    assert followed.json()["providers"]["followed"] is True
-    assert await admin.trail(db_session_factory) == [
-        ("Changed setting", "Providers", "Anthropic, Google"),
-        ("Changed setting", "Providers", "Use the default providers"),
-    ]
-    async with db_session_factory() as db:
-        events = await security_audit.list_events(
-            db, tenant_id=admin.ws.tenant_id, tool_name="agent_backend"
-        )
-    assert [(e.operation, e.outcome) for e in events] == [("allowlist", "allowed")] * 2
-
-
 async def _seed_selfhosted(
     db_session_factory: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, *models: str
 ) -> None:
@@ -739,17 +707,15 @@ async def _seed_selfhosted(
                 id="sh_env_w", tenant_id=tenant_id, name="default", spec={"name": "default"}
             )
         )
-        await selfhosted_catalog.upsert_setup(
-            db,
-            SelfHostedSetupRow(
-                tenant_id=tenant_id,
-                environment_id="sh_env_w",
-                agent_id="sh_agent_w",
-                harness_origin="https://harness.example",
-                auth_ref="TOKEN",
-                default_model=models[0],
-            ),
+        setup = SelfHostedSetupRow(
+            tenant_id=tenant_id,
+            environment_id="sh_env_w",
+            agent_id="sh_agent_w",
+            harness_origin="https://harness.example",
+            auth_ref="TOKEN",
+            default_model=models[0],
         )
+        await selfhosted_catalog.upsert_setup(db, setup)
         entries = [
             ModelEntry.model_validate(
                 {
@@ -764,9 +730,8 @@ async def _seed_selfhosted(
         ]
         await selfhosted_catalog.replace_models(
             db,
-            tenant_id=tenant_id,
-            environment_id="sh_env_w",
-            rows=[
+            setup,
+            [
                 catalog_row(e, tenant_id=tenant_id, environment_id="sh_env_w", now=now)
                 for e in entries
             ],
@@ -781,12 +746,8 @@ async def test_an_admin_chooses_the_selfhosted_models_the_workspace_offers(
     async with signed_in_admin(web_client, db_session_factory, tmp_path) as admin:
         url = "/api/admin/settings"
         await _seed_selfhosted(db_session_factory, admin.ws.tenant_id, "gw/a", "gw/b", "loc/c")
-        shown = (await admin.client.get(url)).json()["providers"]["selfhosted"]
+        shown = (await admin.client.get(url)).json()["selfhosted_models"]
         empty = await admin.client.patch(url, json={"selfhosted_models": []})
-        both = await admin.client.patch(
-            url, json={"providers": ["anthropic", "gemini"], "selfhosted_models": []}
-        )
-        kept = (await admin.client.get(url)).json()["providers"]
         bad = await admin.client.patch(url, json={"selfhosted_models": ["Bad Id"]})
         chosen = await admin.client.patch(url, json={"selfhosted_models": ["gw/a", "loc/c"]})
         pattern = await admin.client.patch(url, json={"selfhosted_models": ["gw/*", "loc/c"]})
@@ -798,36 +759,17 @@ async def test_an_admin_chooses_the_selfhosted_models_the_workspace_offers(
         ("loc/c", "loc"),
     ]
     assert shown["allowed"] is None, "no list offers every model"
-    assert (empty.status_code, bad.status_code, both.status_code) == (422, 422, 422)
-    assert kept["followed"] is True, "a refused model list keeps the provider list given with it"
-    assert chosen.json()["providers"]["selfhosted"]["allowed"] == ["gw/a", "loc/c"]
-    assert pattern.json()["providers"]["selfhosted"]["allowed"] == ["gw/*", "loc/c"], (
+    assert (empty.status_code, bad.status_code) == (422, 422)
+    assert chosen.json()["selfhosted_models"]["allowed"] == ["gw/a", "loc/c"]
+    assert pattern.json()["selfhosted_models"]["allowed"] == ["gw/*", "loc/c"], (
         "the admin's patterns come back as saved, not as the ids they match today"
     )
-    assert all_.json()["providers"]["selfhosted"]["allowed"] is None
+    assert all_.json()["selfhosted_models"]["allowed"] is None
     assert [t for t in await admin.trail(db_session_factory) if t[1] == "Self-hosted models"] == [
         ("Changed setting", "Self-hosted models", "2 models"),
         ("Changed setting", "Self-hosted models", "2 models"),
         ("Changed setting", "Self-hosted models", "All models"),
     ]
-
-
-async def test_an_admin_can_turn_selfhosted_on_after_choosing_providers_without_it(
-    web_client: WebClientFactory,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    tmp_path: Path,
-) -> None:
-    async with signed_in_admin(web_client, db_session_factory, tmp_path) as admin:
-        url = "/api/admin/settings"
-        await admin.client.patch(url, json={"providers": ["anthropic"]})
-        await _seed_selfhosted(db_session_factory, admin.ws.tenant_id, "gw/a")
-        before = (await admin.client.get(url)).json()["providers"]
-        on = await admin.client.patch(url, json={"providers": ["anthropic", "selfhosted"]})
-
-    assert {"id": "selfhosted", "label": "Self-hosted"} in before["offered"]
-    assert before["selfhosted"] is None, "no models to choose while it is off"
-    assert on.json()["providers"]["allowed"] == ["anthropic", "selfhosted"]
-    assert [m["id"] for m in on.json()["providers"]["selfhosted"]["models"]] == ["gw/a"]
 
 
 async def test_the_audit_log_names_who_acted(

@@ -268,7 +268,7 @@ ROOM_TABLE: dict[str, dict[Where, str]] = {
     "space": {"private": "run", "space": "run", "open": "named",
               "outsiders": "never", "unreadable": "never"},
     "some": {"private": "run", "space": "named", "open": "named",
-             "outsiders": "channel", "unreadable": "never"},
+             "outsiders": "switch", "unreadable": "never"},
 }  # fmt: skip
 
 
@@ -280,7 +280,7 @@ def _expected(key: str, where: Where, yes: bool, kept: bool, switch: bool) -> Sh
     rule = ROOM_TABLE[who][where]
     if rule == "named" and not kept:
         return "by name"
-    here = {"run": True, "named": kept, "switch": switch, "channel": switch and kept}
+    here = {"run": True, "named": kept, "switch": switch}
     if not here.get(rule, False):
         return None
     return "waiting" if asks and not yes else "usable"
@@ -458,16 +458,40 @@ async def test_the_two_tables_hold_in_every_room_for_every_yes(
             assert isinstance(use.find(key), model.Reach) is runs, (key, *case)
 
 
+async def test_a_space_room_tells_only_of_what_everyone_there_has_that_is_kept_elsewhere(
+    committing_sessionmaker: Sessions,
+) -> None:
+    """The move's consent for one person's connection in this channel does not make it everyone's:
+    only the ones the Space or everyone has are told of, as kept to other channels."""
+    world = await _world(committing_sessionmaker, "space")
+    await world.set("space", yes=True, kept=True, switch=False)
+    async with world.sessions.begin() as s:
+        for key in ("all", "north", "named", "mine"):
+            await store.set_only_in(
+                s, tenant_id=world.tenant.id, connection_id=world.ids[key], channels=["999"]
+            )
+    use = await agent_use(
+        world.sessions, make_settings(), world.turn("space"), now=datetime.now(UTC)
+    )
+    assert isinstance(use, AgentUse) and use.room.kind == "space", use
+    assert {r.connection.key for r in use.kept} == {"all", "north"}
+    assert {r.connection.key for r in use.kept_named} == {"named", "mine"}
+    said = use.closing or ""
+    assert "all" in said and "north" in said and "named" not in said and "mine" not in said
+    for key in ("named", "mine"):
+        assert isinstance(found := use.find(key), model.Refused) and "other channels" in found.text
+
+
 #: A signed connection that answers by the person, which `north` has: what each room does with
 #: it, as any connection and kept to its Spaces. `reads`: no change runs there.
 SPACE_ROOMS: dict[Where, tuple[str, str]] = {
     "private": ("run", "run"),
     "space": ("run", "run"),
     "guests": ("run", "reads"),
-    "guests, held": ("channel", "never"),
-    "contained": ("channel", "never"),
+    "guests, held": ("switch", "never"),
+    "contained": ("switch", "never"),
     "open": ("run", "never"),
-    "outsiders": ("channel", "never"),
+    "outsiders": ("switch", "never"),
     "unreadable": ("never", "never"),
 }
 
@@ -497,7 +521,7 @@ async def test_what_is_kept_to_its_spaces_opens_only_in_their_rooms(
             )
             assert isinstance(use, AgentUse), use
             opened = yes and {
-                "run": True, "reads": True, "never": False, "channel": switch and kept,
+                "run": True, "reads": True, "never": False, "switch": switch,
             }[runs]  # fmt: skip
             found = use.find("ledger")
             assert isinstance(found, model.Reach) is opened, (to_spaces, yes, kept, use.room)

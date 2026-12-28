@@ -35,16 +35,17 @@ from urllib.parse import unquote
 from daimon.core.agent_configuration import (
     ConfigurationReference,
     configuration_refusal,
-    provider_preview_digest,
-    selfhosted_models_arg,
+    selfhosted_models_digest,
     selfhosted_models_line,
 )
 from daimon.core.features.registry import DEFAULT, FEATURES
 from daimon.core.finer_drops import MODEL_SETTING_DROPS
 from daimon.core.microsoft_write_paths import write_kind
+from daimon.core.model_hosts import hosts_words
 from daimon.core.outbound.reach import ReachPlan, card_title
 from daimon.core.own_tools import PUBLISHED_PARTS
 from daimon.core.server_skills.gate import may_run
+from daimon.core.stores.domain import HostRule
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
     COMPUTE_APPROVAL_TOOLS,
@@ -766,18 +767,17 @@ def prompt_for_tool_call(
             expires_at=now + timeout,
             lasting_public_link=page_publish.beyond_team,
         )
-    if call.tool_name in {"request_provider_allowlist"} and own_server:
+    if call.tool_name == "request_selfhosted_models" and own_server:
         reference = ConfigurationReference.model_validate(
             {
-                "operation": "provider_allowlist",
-                "providers": data.get("providers"),
-                "selfhosted_models": data.get("selfhosted_models"),
+                "operation": "selfhosted_models",
+                "selfhosted_models": data.get("models"),
                 "expected_revision": data.get("expected_revision"),
                 "preview_digest": data.get("preview_digest"),
             }
         )
         return ConfirmationPrompt(
-            title="Change allowed providers?",
+            title="Change the self-hosted models?",
             requester_platform_user_id=requester_platform_user_id,
             expires_at=now + timeout,
             admin=True,
@@ -1209,12 +1209,13 @@ def stated_settings(
     required_capabilities: tuple[Capability, ...] | None,
     effort: Effort | None = None,
     profile: str | None = None,
+    hosts: HostRule | None = None,
 ) -> AgentSettings | None:
     """The settings a request states, or None to keep the agent's own."""
     from daimon.core.channel_backend import AgentSettings
     from mux.contracts.config import CapabilityRequirement
 
-    if thread_mode is None and required_capabilities is None and effort is None:
+    if thread_mode is None and required_capabilities is None and effort is None and hosts is None:
         return None
     required = CapabilityRequirement(level="required")
     return AgentSettings(
@@ -1222,6 +1223,7 @@ def stated_settings(
         requires={cap: required for cap in required_capabilities or ()} or None,
         thread_mode=thread_mode,
         effort=effort,
+        hosts=hosts,
     )
 
 
@@ -1293,6 +1295,8 @@ def settings_line(settings: Mapping[str, object]) -> str:
         parts.append("requires " + ", ".join(sorted(names)))
     if settings.get("effort"):
         parts.append(f"{settings['effort']} effort")
+    if settings.get("hosts"):
+        parts.append(hosts_words(HostRule.model_validate(settings["hosts"])))
     if settings.get("profile"):
         parts.append(f"profile {settings['profile']}")
     return "; ".join(parts) or "the model provider's defaults"
@@ -1417,32 +1421,23 @@ def backend_switch_callbacks(
                     "Existing threads keep their model.",
                 )
             else:
-                assert reference.providers is not None
+                models = reference.selfhosted_models
+                assert models is not None
                 policy = await service.tenant_policy(tenant_id)
                 if (
                     policy.revision != reference.expected_revision
-                    or provider_preview_digest(
-                        policy, reference.providers, reference.selfhosted_models
-                    )
-                    != reference.preview_digest
+                    or selfhosted_models_digest(policy, models) != reference.preview_digest
                 ):
                     raise StalePreview(STALE_SETTING_TEXT)
-                await service.set_tenant_allowlist(
+                await service.set_selfhosted_models(
                     tenant_id,
-                    reference.providers,
+                    None if models == "all" else models,
                     policy.revision,
                     actor,
-                    selfhosted_models=selfhosted_models_arg(reference.selfhosted_models),
                     dry_run=True,
                 )
-                action = "Change allowed providers"
-                details = (
-                    "Allowed providers: " + (", ".join(reference.providers) or "none"),
-                    "Applies to this server. Any provider other than Anthropic receives this "
-                    "server's conversations and the connector data they use.",
-                )
-                if reference.selfhosted_models is not None:
-                    details = (*details, selfhosted_models_line(reference.selfhosted_models))
+                action = "Change the self-hosted models"
+                details = (selfhosted_models_line(models), "Applies to your whole team.")
         except AgentBackendRefused as exc:
             if exc.reason in ("stale_preview", "stale_revision"):
                 raise StalePreview(STALE_SETTING_TEXT) from exc

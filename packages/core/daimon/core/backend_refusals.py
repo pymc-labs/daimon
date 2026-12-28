@@ -37,7 +37,6 @@ if TYPE_CHECKING:
 
 #: What a refusal card can offer next. `None` means nothing the person can press.
 RefusalAction = Literal[
-    "allowlist",
     "switch_back_to_claude",
     "pick_another_model",
     "fresh_preview",
@@ -47,12 +46,27 @@ RefusalAction = Literal[
 _LINES: Final[dict[str, tuple[str, RefusalAction | None]]] = {
     "stale_revision": ("This changed since you looked. Try again.", "fresh_preview"),
     "admin_required_for_shared_threads": ("A shared thread needs an admin to switch.", None),
+    "admin_required_for_hosts": ("Only an admin can change who runs this agent's model.", None),
     "admin_required": ("Only an admin can do that.", None),
     "sealed_channel": (SEALED_REFUSAL, None),
     "owner_or_admin_required": ("Only the agent's owner or an admin can do that.", None),
     "model_not_selectable": ("That model isn't available. Pick another.", "pick_another_model"),
     "profile_not_selectable": ("That model isn't available. Pick another.", "pick_another_model"),
     "effort_not_offered": ("That model has no effort setting. Leave it on the default.", None),
+    "hosts_other_provider": (
+        "This agent only runs on the hosts chosen for it, so it can't use that provider."
+        " To switch, let any host run it first.",
+        None,
+    ),
+    "hosts_unknown": (
+        "Who runs that model can't be chosen here. Pick another model, or let any host run it.",
+        "pick_another_model",
+    ),
+    "hosts_not_offered": (
+        "None of the hosts allowed for this agent runs that model."
+        " Pick another model, or change who may run it.",
+        "pick_another_model",
+    ),
     "channel_pin_lacks_capability": (
         "This channel's pinned provider can't run that here.",
         "switch_back_to_claude",
@@ -82,7 +96,7 @@ _LINES: Final[dict[str, tuple[str, RefusalAction | None]]] = {
 }
 
 #: Reasons that name the provider, or depend on who asks, or on a detail.
-_SPECIAL: Final = frozenset({"backend_not_allowed", "feature_disabled", "source_unavailable"})
+_SPECIAL: Final = frozenset({"provider_not_configured", "feature_disabled", "source_unavailable"})
 
 #: Every reason `refusal_card` words.
 REFUSAL_REASONS: Final = frozenset(_LINES) | _SPECIAL
@@ -119,10 +133,8 @@ def refusal_card(
             return said, "pick_another_model"
         return f"{provider_name(provider)} can't run right now.", "switch_back_to_claude"
     named = provider_name(err.provider or provider)
-    if err.reason == "backend_not_allowed":
-        if admin:
-            return f"{named} isn't turned on here.", "allowlist"
-        return f"{named} isn't turned on here. Ask an admin.", None
+    if err.reason == "provider_not_configured":
+        return f"{named} isn't set up on this Daimon install yet.", None
     if err.reason == "feature_disabled":
         if (err.provider or provider) == "selfhosted":
             return "Self-hosted models aren't turned on here.", None

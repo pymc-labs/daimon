@@ -761,7 +761,7 @@ def _policy_spaces(
 ) -> dict[str, SpaceSpec]:
     if type(policy) is not list or len(policy) != 2 or policy[0] != base.base.rev:
         raise ValueError("invalid policy revision")
-    records = _rows(policy[1], 4)
+    records = _rows(policy[1], 2)
     if not records:
         if base.base.digest != "none":
             raise ValueError("invalid policy absence")
@@ -769,15 +769,10 @@ def _policy_spaces(
     else:
         if len(records) != 1 or base.base.digest == "none":
             raise ValueError("invalid policy record")
-        tenant, payload, backends, explicit = records[0]
-        if (
-            tenant != str(base.tenant_id)
-            or type(payload) is not dict
-            or type(backends) is not list
-            or type(explicit) is not bool
-        ):
+        tenant, payload = records[0]
+        if tenant != str(base.tenant_id) or type(payload) is not dict:
             raise ValueError("invalid policy record")
-        encoded = json.dumps([payload, backends, explicit], sort_keys=True, separators=(",", ":"))
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         if sha256(encoded.encode()).hexdigest() != base.base.digest:
             raise ValueError("inconsistent policy digest")
         stored = payload

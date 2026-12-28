@@ -1,20 +1,16 @@
-"""Which providers this deployment holds its own key for, and the default allowlist.
+"""Which providers this deployment has configured: each is on for every team.
 
-A key makes a provider available and, for a tenant whose admin never chose, on:
-Anthropic plus every keyed provider, whether or not an Anthropic key exists, and
-self-hosted wherever the tenant has a setup. An admin narrows or widens it with
-`request_provider_allowlist`, the web admin settings or the CLI, and that saved
-list wins.
+Anthropic always counts, then every provider with a deployment key (`DEFAULT_KEY_ENV`), one
+an operator's provider runtime row serves this team on, and self-hosted wherever the team
+has a harness. Nobody turns a provider on or off for one team.
 
-Only deployment keys count (`DEFAULT_KEY_ENV`), never a tenant's runtime row: one
-tenant's row must not make a provider available to another. The code runtime
-defaults serve exactly these providers, so an opted-in provider can also run.
-Self-hosted backends are operator-registered hosts, not a key.
+One team's runtime row never makes a provider available to another.
 """
 
 from __future__ import annotations
 
 import os
+import uuid
 
 from mux.contracts.ids import Provider
 from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
@@ -30,8 +26,8 @@ DEFAULT_KEY_ENV: dict[Provider, str] = {
 def provider_key_present(provider: Provider) -> bool:
     """Whether this deployment's own key for `provider` is set and not blank.
 
-    The allowlist default and runtime selection both use this one check, so a
-    provider allowed by default can also run. It returns only a bool: the value
+    The offered providers and runtime selection both use this one check, so a
+    provider offered can also run. It returns only a bool: the value
     is never kept, logged or used to pick a credential. Tests that forbid
     credential reads allow exactly this helper (`daimon.testing.key_presence`).
     """
@@ -39,18 +35,25 @@ def provider_key_present(provider: Provider) -> bool:
     return env is not None and bool((os.environ.get(env) or "").strip())
 
 
-def default_enabled_backends(*, selfhosted_ready: bool = False) -> tuple[Provider, ...]:
-    """What a tenant whose admin never chose may use: Anthropic, each keyed provider, and
-    self-hosted when the tenant has a setup (`selfhosted_ready`).
-
-    Keys and setups are the operator's choice to make a provider available, so no
-    tenant opts in one by one. An admin's own allowlist (`backends_explicit`) wins, and
-    an allowlist always lists Anthropic.
-    """
-    keyed: list[Provider] = [p for p in DEFAULT_KEY_ENV if provider_key_present(p)]
-    return (MANAGED_AGENTS.provider, *keyed, *((LOOP.provider,) if selfhosted_ready else ()))
-
-
 def deployment_keyed_providers() -> frozenset[Provider]:
     """Anthropic, plus each provider whose deployment key is set."""
-    return frozenset(default_enabled_backends())
+    keyed: list[Provider] = [p for p in DEFAULT_KEY_ENV if provider_key_present(p)]
+    return frozenset({MANAGED_AGENTS.provider, *keyed})
+
+
+def team_providers(tenant_id: uuid.UUID, *, selfhosted: bool) -> tuple[Provider, ...]:
+    """The providers this team's agents may run on, in the order they are offered."""
+    from daimon.core.turn.runtime_manifest import ManifestUnreadable, manifest_rows
+
+    try:
+        rows = [row for row in manifest_rows() if row.get("tenant_id") == str(tenant_id)]
+    except ManifestUnreadable:
+        rows = []
+    profiles = [row.get("profile") for row in rows]
+    served = {p.provider for p in (PERSISTENT_WORKSPACE, INLINE_REUSE) if p.profile_id in profiles}
+    keyed = deployment_keyed_providers() | served
+    return (
+        MANAGED_AGENTS.provider,
+        *(p for p in DEFAULT_KEY_ENV if p in keyed),
+        *((LOOP.provider,) if selfhosted else ()),
+    )

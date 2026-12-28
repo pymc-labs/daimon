@@ -322,6 +322,7 @@ EXEMPT: dict[str, str] = {
     "POST /api/integrations/connections/{connection_id}/sign-in": _CONNECTION,
     "DELETE /api/integrations/connections/{connection_id}/sign-in": _CONNECTION,
     "PUT /api/integrations/connections/{connection_id}/outside": _CONNECTION,
+    "PUT /api/integrations/connections/{connection_id}/channels": _CONNECTION,
     "POST /api/integrations/connections/{connection_id}/approval": (
         "the reader's own yes to a connection, given"
     ),
@@ -363,7 +364,6 @@ EXEMPT: dict[str, str] = {
     "DELETE /api/workflows/{workflow_id}/draft": _WORKFLOW,
     "DELETE /api/workflows/{workflow_id}/state": _WORKFLOW,
     "POST /api/workflows/{workflow_id}/draft/publish": _WORKFLOW,
-    "POST /api/workflows/{workflow_id}/draft/request": _WORKFLOW,
     "POST /api/workflows/{workflow_id}/validate": _WORKFLOW,
     "POST /api/workflows/{workflow_id}/versions/{number}/restore": _WORKFLOW,
     "POST /api/workflows/{workflow_id}/runs": _WORKFLOW,

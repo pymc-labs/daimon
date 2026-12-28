@@ -13,7 +13,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from daimon.core.turn.shown_model import card_label, shown_model
+from daimon.core.thread_models import model_label
+from daimon.core.turn.shown_model import shown_model
 from mux.profiles import MANAGED_AGENTS
 
 ROOT = Path(__file__).resolve().parents[2] / "packages" / "adapters"
@@ -93,6 +94,13 @@ def _admission(
         ("openai.persistent_workspace", "gpt-6-luna", "gpt-6-luna", "GPT-6 Luna", "OpenAI"),
         ("gemini.inline_reuse", "gemini-4-argon", "gemini-4-argon", "Gemini 4 Argon", "Gemini"),
         ("gemini.inline_reuse", None, "gemini-3.8-flash", "Gemini 3.8 Flash", "Gemini"),
+        (
+            "selfhosted.loop",
+            "openrouter/deepseek/deepseek-v4.1-flash-1214",
+            "openrouter/deepseek/deepseek-v4.1-flash-1214",
+            "DeepSeek V4.1 Flash 1214",
+            "a self-hosted model",
+        ),
     ],
 )
 def test_a_reply_off_anthropic_shows_its_own_model_and_provider(
@@ -101,7 +109,7 @@ def test_a_reply_off_anthropic_shows_its_own_model_and_provider(
     shown = shown_model(_admission(profile=profile, model=model))  # pyright: ignore[reportArgumentType]
 
     assert (shown.id, shown.label, shown.provider_label) == (shown_id, label, provider_label)
-    assert card_label(shown.id) == label, "the card names the id the same way"
+    assert model_label(shown.id) == label, "the card names the id the same way"
 
 
 @pytest.mark.parametrize("model", [None, "claude-opus-5-5"])
