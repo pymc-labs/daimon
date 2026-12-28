@@ -11,7 +11,6 @@ import httpx
 import typer
 from anthropic import AsyncAnthropic
 from daimon.adapters.cli.errors import run_cli
-from daimon.core._models import Account, PlatformPrincipal
 from daimon.core.config import load_settings
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.ma_index import list_agents_by_tenant
@@ -63,7 +62,7 @@ from daimon.core.stores.thread_sessions import (
 )
 from mux.contracts.ids import Scope
 from rich.console import Console
-from sqlalchemy import select, text
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 github_app = typer.Typer(help="GitHub App connection commands.")
@@ -647,24 +646,25 @@ async def _pair_target(
     platform: str | None,
     user_id: str | None,
 ) -> uuid.UUID | None:
-    if account_id is not None:
-        if platform is not None or user_id is not None:
-            raise ValueError("Give an account or a platform and user ID.")
-        found = await session.scalar(
-            select(Account.id).where(Account.id == account_id, Account.tenant_id == tenant_id)
-        )
-        if found is None:
-            raise ValueError("Account not found in this workspace.")
-        return account_id
-    if not platform or not user_id:
-        raise ValueError("Give an account or a platform and user ID.")
-    return await session.scalar(
-        select(PlatformPrincipal.account_id).where(
-            PlatformPrincipal.tenant_id == tenant_id,
-            PlatformPrincipal.platform == platform,
-            PlatformPrincipal.external_id == user_id,
-        )
+    return await github_person_identity.pair_target(
+        session, tenant_id=tenant_id, account_id=account_id,
+        platform=platform, platform_user_id=user_id,
     )
+
+
+def _pairing_line(row: github_person_identity.Pairing) -> str:
+    target = str(row.account_id) if row.account_id else f"{row.platform}:{row.platform_user_id}"
+    login = f" @{row.login}" if row.login is not None else ""
+    return f"{target}{login} ({row.github_user_id})"
+
+
+async def _people_admin(session: AsyncSession, tenant: uuid.UUID) -> uuid.UUID:
+    admin_id = await cli_account_id(session, tenant_id=tenant, os_user=getpass.getuser())
+    admin = await get_account_with_tenant(session, account_id=admin_id) if admin_id else None
+    if admin is None or admin.tenant_id != tenant or admin.role is not Role.ADMIN:
+        raise ValueError("Current CLI user is not a workspace admin.")
+    assert admin_id is not None
+    return admin_id
 
 
 def _run_people_command(
@@ -687,67 +687,57 @@ def _run_people_command(
         )
         try:
             sessionmaker = build_session_factory(engine)
-            async with sessionmaker.begin() as session:
-                admin_id = await cli_account_id(
-                    session, tenant_id=tenant, os_user=getpass.getuser()
-                )
-                admin = (
-                    await get_account_with_tenant(session, account_id=admin_id)
-                    if admin_id
-                    else None
-                )
-                if admin is None or admin.tenant_id != tenant or admin.role is not Role.ADMIN:
-                    raise ValueError("Current CLI user is not a workspace admin.")
-                assert admin_id is not None
-                if action == "list":
-                    for row in await github_person_identity.list_pairings(
-                        session, tenant_id=tenant
-                    ):
-                        target = (
-                            str(row.account_id)
-                            if row.account_id
-                            else f"{row.platform}:{row.platform_user_id}"
-                        )
-                        console.print(f"{target} @{row.login} ({row.github_user_id})")
-                    return
-                target = await _pair_target(
-                    session, tenant_id=tenant, account_id=account, platform=platform, user_id=user
-                )
-                if action == "unpair":
-                    if target is not None:
-                        removed = await github_person_identity.unpair(session, account_id=target)
-                    else:
-                        assert platform is not None and user is not None
-                        removed = await github_person_identity.unpair_pending(
-                            session, tenant_id=tenant, platform=platform, platform_user_id=user
-                        )
-                    console.print("Pairing removed." if removed else "No pairing found.")
-                    return
-                if username is None:
-                    raise ValueError("Give a GitHub username.")
-                app = settings.github_app
-                if app.app_id is None or app.private_key is None:
-                    raise ValueError("GitHub App is not configured.")
-                token = build_app_jwt(
-                    app.private_key.get_secret_value(),
-                    app.app_id,
-                    now=int(datetime.now(UTC).timestamp()),
-                )
-                async with httpx.AsyncClient() as http:
-                    github_id, login = await github_person_identity.lookup_username(
-                        http, username=username, app_token=token
+            if action == "list":
+                async with sessionmaker() as session:
+                    await _people_admin(session, tenant)
+                    rows = await github_person_identity.list_pairings(session, tenant_id=tenant)
+                for row in rows:
+                    console.print(_pairing_line(row))
+                return
+            if action == "unpair":
+                async with sessionmaker.begin() as session:
+                    await _people_admin(session, tenant)
+                    target = await _pair_target(
+                        session, tenant_id=tenant, account_id=account,
+                        platform=platform, user_id=user,
                     )
-                await github_person_identity.pair(
-                    session,
-                    tenant_id=tenant,
-                    account_id=target,
-                    platform=platform,
-                    platform_user_id=user,
-                    github_user_id=github_id,
-                    login=login,
-                    made_by=admin_id,
+                    removed = await github_person_identity.unpair_person(
+                        session, tenant_id=tenant, account_id=target,
+                        platform=platform, platform_user_id=user,
+                    )
+                console.print("Pairing removed." if removed else "No pairing found.")
+                return
+            if username is None:
+                raise ValueError("Give a GitHub username.")
+            async with sessionmaker() as session:
+                await _people_admin(session, tenant)
+                await _pair_target(
+                    session, tenant_id=tenant, account_id=account,
+                    platform=platform, user_id=user,
                 )
-                console.print(f"Paired GitHub account @{login} ({github_id}).")
+            app = settings.github_app
+            if app.app_id is None or app.private_key is None:
+                raise ValueError("GitHub App is not configured.")
+            token = build_app_jwt(
+                app.private_key.get_secret_value(), app.app_id,
+                now=int(datetime.now(UTC).timestamp()),
+            )
+            async with httpx.AsyncClient() as http:
+                github_id, login = await github_person_identity.lookup_username(
+                    http, username=username, app_token=token
+                )
+            async with sessionmaker.begin() as session:
+                admin_id = await _people_admin(session, tenant)
+                target = await _pair_target(
+                    session, tenant_id=tenant, account_id=account,
+                    platform=platform, user_id=user,
+                )
+                await github_person_identity.pair(
+                    session, tenant_id=tenant, account_id=target,
+                    platform=platform, platform_user_id=user,
+                    github_user_id=github_id, login=login, made_by=admin_id,
+                )
+            console.print(f"Paired GitHub account @{login} ({github_id}).")
         finally:
             await engine.dispose()
 

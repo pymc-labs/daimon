@@ -22,6 +22,7 @@ from datetime import datetime
 from typing import Any, Final, cast
 from uuid import UUID
 
+import structlog
 from daimon.core._models import AccountExternalId, PendingIdentityLink
 from sqlalchemy import CursorResult, Select, delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
@@ -37,6 +38,7 @@ GITHUB_MAX: Final = 2**63 - 1
 """The largest GitHub account number a tie may hold (a `BIGINT`, as the access cache reads it)."""
 _EMAIL: Final = re.compile(r"[^@\s]{1,64}@[^@\s]{1,255}")
 _DIGITS: Final = re.compile(r"\+?[0-9]{1,25}")
+_log = structlog.get_logger(__name__)
 
 
 def normal_value(kind: str, value: str) -> str:
@@ -408,6 +410,7 @@ async def apply_pending(
                 DELETE FROM pending_identity_links h
                 WHERE h.tenant_id = :tenant AND h.platform = :platform
                   AND h.platform_user_id = :user
+                  AND h.kind NOT IN ('github', 'github_pairing')
                   AND NOT EXISTS (
                       SELECT 1 FROM account_external_ids a
                       WHERE a.tenant_id = h.tenant_id AND a.kind = h.kind
@@ -438,7 +441,63 @@ async def apply_pending(
             "account": account_id,
         },
     )
-    return cast(CursorResult[Any], moved).rowcount
+    count = cast(CursorResult[Any], moved).rowcount
+    from daimon.core.stores.github_person_identity import GitHubNumberHeld, require_available
+
+    pending = await session.scalars(
+        select(PendingIdentityLink)
+        .where(
+            PendingIdentityLink.tenant_id == tenant_id,
+            PendingIdentityLink.platform == platform,
+            PendingIdentityLink.platform_user_id == platform_user_id,
+            PendingIdentityLink.kind.in_((GITHUB, GITHUB_PAIRING)),
+        )
+        .order_by(PendingIdentityLink.kind)
+    )
+    for held_row in pending:
+        value = held_row.value
+        number = int(normal_value(GITHUB, value))
+        try:
+            await require_available(
+                session, tenant_id=tenant_id, github_user_id=number,
+                account_id=account_id, platform=platform,
+                platform_user_ids=(platform_user_id,),
+            )
+        except GitHubNumberHeld:
+            _log.warning("identity.pending_github_held_elsewhere", tenant_id=str(tenant_id))
+            continue
+        current = await session.get(
+            PendingIdentityLink,
+            (tenant_id, platform, platform_user_id, held_row.kind),
+            with_for_update=True, populate_existing=True,
+        )
+        if current is None or current.value != value:
+            continue
+        held_row = current
+        existing = await session.get(AccountExternalId, (account_id, held_row.kind))
+        if held_row.kind == GITHUB and held_row.how == IMPORTED and await session.get(
+            AccountExternalId, (account_id, GITHUB_PAIRING)
+        ) is not None:
+            _log.warning("identity.pending_github_pairing_exists", tenant_id=str(tenant_id))
+            continue
+        if existing is None:
+            added = await session.scalar(
+                insert(AccountExternalId)
+                .values(
+                    tenant_id=tenant_id, account_id=account_id,
+                    kind=held_row.kind, value=held_row.value, label=held_row.label,
+                    how=held_row.how, platform=platform, platform_user_id=platform_user_id,
+                    made_by_account_id=held_row.made_by_account_id,
+                    made_at=held_row.made_at,
+                )
+                .on_conflict_do_nothing(
+                    index_elements=[AccountExternalId.account_id, AccountExternalId.kind]
+                )
+                .returning(AccountExternalId.kind)
+            )
+            count += int(added is not None)
+        await session.delete(held_row)
+    return count
 
 
 # ---- Erasure ----------------------------------------------------------------------------------
@@ -463,17 +522,23 @@ async def delete_for_account(session: AsyncSession, *, account_id: uuid.UUID) ->
 
 
 _HELD_FOR_USER: Final = """
-    SELECT tenant_id, kind, lower(value) FROM pending_identity_links
+    SELECT tenant_id,
+        CASE WHEN kind IN ('github', 'github_pairing') THEN 'github' ELSE kind END,
+        lower(value) FROM pending_identity_links
     WHERE tenant_id = :tenant AND platform = :platform AND platform_user_id = :user
 """
 _HELD_FOR_ACCOUNT: Final = """
-    SELECT tenant_id, kind, lower(value) FROM account_external_ids WHERE account_id = :account
+    SELECT tenant_id,
+        CASE WHEN kind IN ('github', 'github_pairing') THEN 'github' ELSE kind END,
+        lower(value) FROM account_external_ids WHERE account_id = :account
     UNION
     SELECT a.tenant_id, 'github', l.github_user_id::text FROM account_github_links l
     JOIN accounts a ON a.id = l.account_id
     WHERE l.account_id = :account
     UNION
-    SELECT h.tenant_id, h.kind, lower(h.value) FROM pending_identity_links h
+    SELECT h.tenant_id,
+        CASE WHEN h.kind IN ('github', 'github_pairing') THEN 'github' ELSE h.kind END,
+        lower(h.value) FROM pending_identity_links h
     JOIN platform_principals p ON p.tenant_id = h.tenant_id AND p.platform = h.platform
         AND p.external_id = h.platform_user_id
     WHERE p.account_id = :account
@@ -483,7 +548,9 @@ _HELD_FOR_ACCOUNT: Final = """
 async def _delete_held(session: AsyncSession, values: str, params: dict[str, Any]) -> int:
     query = f"""
         DELETE FROM pending_identity_links
-        WHERE (tenant_id, kind, lower(value)) IN ({values})
+        WHERE (tenant_id,
+            CASE WHEN kind IN ('github', 'github_pairing') THEN 'github' ELSE kind END,
+            lower(value)) IN ({values})
     """
     return cast(CursorResult[Any], await session.execute(text(query), params)).rowcount
 
@@ -503,7 +570,9 @@ async def count_pending_for_account(session: AsyncSession, *, account_id: uuid.U
     GitHub sign-in, once each."""
     query = f"""
         SELECT count(*) FROM pending_identity_links
-        WHERE (tenant_id, kind, lower(value)) IN ({_HELD_FOR_ACCOUNT})
+        WHERE (tenant_id,
+            CASE WHEN kind IN ('github', 'github_pairing') THEN 'github' ELSE kind END,
+            lower(value)) IN ({_HELD_FOR_ACCOUNT})
     """
     return (await session.scalar(text(query), {"account": account_id})) or 0
 
@@ -533,18 +602,38 @@ async def remove_github_ties(
     return cast(CursorResult[Any], done).rowcount
 
 
-async def copy_github_links(session: AsyncSession) -> int:
+async def copy_github_links(
+    session: AsyncSession,
+    *,
+    account_ids: Collection[uuid.UUID] | None = None,
+    github_user_id: int | None = None,
+) -> int:
     """Make every account's personal `github` tie match its sign-in in every tenant.
     An imported tie moves to a pairing before the personal copy takes its slot. A
     pairing never changes when a sign-in changes or is removed.
 
     It brings sealed tokens, expiry and generations into the identity copy.
-    Running it again changes nothing. How many personal ties it changed or removed."""
+    A writer passes affected accounts or the GitHub user; an unscoped call is for
+    migration and reconciliation only. Running it again changes nothing."""
+    ids = None if account_ids is None else set(account_ids)
+    if github_user_id is not None:
+        linked_ids = set(await session.scalars(
+            text("SELECT account_id FROM account_github_links WHERE github_user_id = :user_id"),
+            {"user_id": github_user_id},
+        ))
+        ids = linked_ids if ids is None else ids | linked_ids
+    if ids is not None and not ids:
+        return 0
+    params: dict[str, Any] = {"imported": IMPORTED}
+    if ids is not None:
+        params["accounts"] = sorted(ids)
+    on_copy = "" if ids is None else "AND e.account_id = ANY(CAST(:accounts AS uuid[]))"
+    on_link = "" if ids is None else "WHERE l.account_id = ANY(CAST(:accounts AS uuid[]))"
     # Keep a pairing made before separate pairing rows existed when a personal sign-in
     # takes the `github` slot. Its number remains independent of the person's token.
     await session.execute(
         text(
-            """
+            f"""
             INSERT INTO account_external_ids (
                 tenant_id, account_id, kind, value, label, how, platform,
                 platform_user_id, made_by_account_id, made_at
@@ -553,15 +642,16 @@ async def copy_github_links(session: AsyncSession) -> int:
                 platform, platform_user_id, made_by_account_id, made_at
             FROM account_external_ids e
             WHERE kind = 'github' AND how = :imported
+              {on_copy}
               AND EXISTS (SELECT 1 FROM account_github_links l WHERE l.account_id = e.account_id)
             ON CONFLICT (account_id, kind) DO NOTHING
             """
         ),
-        {"imported": IMPORTED},
+        params,
     )
     changed = await session.execute(
         text(
-            """
+            f"""
             INSERT INTO account_external_ids (
                 tenant_id, account_id, kind, value, label, how, platform, platform_user_id,
                 status, token_generation, link_generation, encrypted_access_token,
@@ -574,6 +664,7 @@ async def copy_github_links(session: AsyncSession) -> int:
             FROM account_github_links l
             JOIN github_user_links u ON u.github_user_id = l.github_user_id
             JOIN accounts a ON a.id = l.account_id
+            {on_link}
             ON CONFLICT (account_id, kind) DO UPDATE SET
                 value = excluded.value, label = excluded.label, how = excluded.how,
                 platform = excluded.platform, platform_user_id = excluded.platform_user_id,
@@ -599,19 +690,20 @@ async def copy_github_links(session: AsyncSession) -> int:
                 excluded.refresh_expires_at, excluded.made_at
             )
             """
-        )
+        ),
+        params,
     )
     gone = await session.execute(
         text(
-            """
+            f"""
             DELETE FROM account_external_ids e
-            WHERE e.kind = 'github' AND e.how <> :imported AND NOT EXISTS (
+            WHERE e.kind = 'github' AND e.how <> :imported {on_copy} AND NOT EXISTS (
                 SELECT 1 FROM account_github_links l
                 JOIN github_user_links u ON u.github_user_id = l.github_user_id
                 WHERE l.account_id = e.account_id
             )
             """
         ),
-        {"imported": IMPORTED},
+        params,
     )
     return cast(CursorResult[Any], changed).rowcount + cast(CursorResult[Any], gone).rowcount

@@ -16,6 +16,7 @@ from daimon.core._models import (
     PlatformPrincipal,
 )
 from daimon.core.stores.external_ids import copy_github_links, remove_github_ties
+from daimon.core.stores.github_person_identity import require_available
 from daimon.core.stores.github_person_identity import resolve as resolve_identity
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import BigInteger, any_, delete, literal, or_, select, text, update
@@ -60,7 +61,7 @@ async def account_link_status(session: AsyncSession, *, account_id: uuid.UUID) -
 
 async def account_link_is_broken(session: AsyncSession, *, account_id: uuid.UUID) -> bool:
     identity = await resolve_identity(session, account_id=account_id)
-    return identity is not None and identity.status == "broken"
+    return identity is not None and identity.personal_broken
 
 
 async def verified_platform_account(
@@ -113,6 +114,15 @@ async def save_verified_link(
             )
         )
         account_ids = sorted({p.account_id for p in principals})
+    accounts = [
+        account for account_id in account_ids
+        if (account := await session.get(Account, account_id)) is not None
+    ]
+    for account in sorted(accounts, key=lambda a: (str(a.tenant_id), str(a.id))):
+        await require_available(
+            session, tenant_id=account.tenant_id, github_user_id=github_user_id,
+            account_id=account.id, platform=platform, platform_user_ids=(platform_user_id,),
+        )
     now = datetime.now(UTC)
     user = await session.get(GitHubUserLink, github_user_id, with_for_update=True)
     if user is None:
@@ -155,7 +165,7 @@ async def save_verified_link(
                 )
             )
     await session.flush()
-    await copy_github_links(session)
+    await copy_github_links(session, account_ids=account_ids)
 
 
 async def get_user(session: AsyncSession, *, github_user_id: int) -> GitHubUser | None:
@@ -195,7 +205,7 @@ async def rotate_user_tokens(
     )
     updated = cast(CursorResult[Any], result).rowcount == 1
     if updated:
-        await copy_github_links(session)
+        await copy_github_links(session, github_user_id=github_user_id)
     return updated
 
 
@@ -225,7 +235,7 @@ async def bump_link_generation(
         .returning(GitHubUserLink)
     )
     if row is not None:
-        await copy_github_links(session)
+        await copy_github_links(session, github_user_id=github_user_id)
     return GitHubUser.model_validate(row) if row is not None else None
 
 

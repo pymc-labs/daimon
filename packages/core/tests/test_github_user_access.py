@@ -146,12 +146,13 @@ async def _world(session: AsyncSession) -> World:
 def _fake() -> FakeGitHub:
     return FakeGitHub(
         # Ben renamed, and his old login is someone else's now; 9004 is gone.
-        logins={9001: "ana-gh", 9002: "ben-gh", 9999: "ben-old"},
+        logins={9001: "ana-gh", 9002: "ben-gh", 9003: "cai-gh", 9999: "ben-old"},
         access={
             (SEEN, "ana-gh"): "maintain",
             (OTHER, "ana-gh"): "triage",
             (SEEN, "ben-gh"): "triage",
             (SEEN, "ben-old"): "admin",
+            (SEEN, "cai-gh"): "maintain",
         },
         visibility={SEEN: "private", OTHER: "public"},
     )
@@ -212,13 +213,13 @@ async def test_an_admin_pairing_reaches_the_access_cache(db_session: AsyncSessio
         account_id=w.cai,
         platform="discord",
         platform_user_id="cai",
-        github_user_id=9001,
-        login="ana-gh",
+        github_user_id=9003,
+        login="cai-gh",
         made_by=w.ana,
     )
     await refresh(db_session, w.tenant, _github(_fake(), now=NOW), now=NOW)
     answers, _ = await store.load(
-        db_session, tenant_id=w.tenant, accounts={w.cai: 9001}, repo_ids=(SEEN,)
+        db_session, tenant_id=w.tenant, accounts={w.cai: 9003}, repo_ids=(SEEN,)
     )
     assert answers[(w.cai, SEEN)].level == "write"
 
