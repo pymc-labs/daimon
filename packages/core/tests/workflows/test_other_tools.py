@@ -145,6 +145,21 @@ async def test_a_test_run_asks_nobody_about_a_call_and_refuses_it(db_session: As
     assert (await world.steps(run.id))["a"].status == "succeeded", "and waits for nobody"
 
 
+async def test_a_call_after_the_result_asks_nobody(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, _nodes(other_tools="ask"), "a")
+    await world.grant_all()
+    run = await world.run()
+    got: list[ToolConfirmationResult] = []
+
+    async def agent(lane: Lane, work: StepWork, message: str) -> None:
+        await completes(None)(lane, work, message)
+        got.extend(await _tries(lane, _call()))
+
+    await _drive(world, run.id, Lane(world, [agent]))
+    assert "already has a result" in (got[0].deny_message or ""), f"a yes would be lost: {got}"
+    assert (await world.steps(run.id))["a"].status == "succeeded", "and it waits for nobody"
+
+
 async def _parked(db: AsyncSession, **step: Any) -> tuple[World, Any, Lane, Any, list[Any]]:
     """A live step whose agent asked to update one deal, waiting for the answer."""
     world = await make_world(db, _nodes(other_tools="ask", timeout="1m", **step), "a")
@@ -284,6 +299,7 @@ async def test_always_allow_publishes_that_tool_for_that_step_and_nothing_else(
     await _answers(world, wait, waits.ALWAYS)
     await _drive(world, run.id, lane, always=always)
     assert [r.allow for r in got][2:] == [True, True, True], "it runs from now on in this step"
+    assert (await world.steps(run.id))["a"].status == "succeeded", "which can finish after the yes"
     allowed = ("done", "always", str(world.owner))
     assert [row[2:] for row in await _record(world, run.id)] == [allowed] * 3
 
