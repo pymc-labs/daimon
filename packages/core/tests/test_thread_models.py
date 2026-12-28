@@ -265,6 +265,14 @@ async def test_effort_only_keeps_the_pickers_agent_and_old_rows_change_no_answer
         await set_thread_model(session, **old, model="claude-haiku-5-5")
     async with db_session_factory() as session:
         assert await get_thread_model_agent(session, **old) is None
+        before = await apply_thread_model(
+            session,
+            agent=ma_agent(id="ag_1", name="ag_1", model="claude-sonnet-5-5"),
+            tenant_id=tenant.id,
+            platform="discord",
+            conversation_id="old",
+            anthropic_backend=True,
+        )
         for agent_id in ("ag_1", "ag_2"):
             applied = await apply_thread_model(
                 session,
@@ -282,6 +290,18 @@ async def test_effort_only_keeps_the_pickers_agent_and_old_rows_change_no_answer
     async with db_session_factory() as session:
         assert await get_thread_model_agent(session, **old) == second
         assert await get_thread_model(session, **old) == "claude-haiku-5-5"
+        after = await apply_thread_model(
+            session,
+            agent=ma_agent(id="ag_1", name="ag_1", model="claude-sonnet-5-5"),
+            tenant_id=tenant.id,
+            platform="discord",
+            conversation_id="old",
+            anthropic_backend=True,
+        )
+    assert (before.model_override, before.model_effort) == (
+        after.model_override,
+        after.model_effort,
+    )
     assert not starts_over("agent-b", "agent-b")
 
 

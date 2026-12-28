@@ -20,7 +20,6 @@ import discord
 import pytest
 from daimon.adapters.discord import thread_participation
 from daimon.adapters.discord.thread_participation import ThreadParticipant
-from daimon.core._models import ChannelConfig, FeatureValue
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import ThreadParticipationSettings
 from daimon.core.features.resolver import ResolvedFeature
@@ -235,8 +234,12 @@ async def test_two_agents_in_one_thread_share_the_hourly_automatic_reply_cap(
 ) -> None:
     tenant = await _funded_tenant(db_session)
     staff_role, outside_role = "710000000000000001", "710000000000000002"
-    db_session.add(
-        ChannelConfig(tenant_id=tenant.id, channel_id=str(PARENT_ID), agent_name="staff-agent")
+    await set_fields(
+        db_session,
+        scope=ChannelScopeRef(tenant_id=tenant.id, channel_id=str(PARENT_ID)),
+        tenant_id=tenant.id,
+        agent_name="staff-agent",
+        mode="agent",
     )
     await set_access_policy(
         db_session,
@@ -253,14 +256,17 @@ async def test_two_agents_in_one_thread_share_the_hourly_automatic_reply_cap(
             )
         ).model_copy(update={"internal_role_ids": (staff_role,)}),
     )
-    db_session.add(
-        FeatureValue(tenant_id=tenant.id, tier="workspace", key="spaces", value="on", surface="cli")
-    )
-    db_session.add(
-        FeatureValue(
-            tenant_id=tenant.id, tier="workspace", key="audience_hold", value="on", surface="cli"
+    for key in ("spaces", "audience_hold"):
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key=key,
+            value="on",
+            locked=False,
+            set_by=None,
+            surface="web",
         )
-    )
     for user, role in (("staff", staff_role), ("outside", outside_role)):
         await upsert_member(
             db_session,

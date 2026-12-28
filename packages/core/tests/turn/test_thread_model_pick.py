@@ -496,6 +496,19 @@ async def test_a_worded_pick_looks_up_the_asking_persons_answer_from_real_rows(o
         assert pick.agent.agent_id == derive_agent_uuid(
             tenant_id=template.tenant_id, ma_agent_id=expected
         )
+        changed = await pick_thread(pick, LUNA, thread_id="730000000000000001", admin=False)
+        assert isinstance(changed, ThreadModelChange)
+        async with sessions() as db:
+            assert (
+                await get_thread_consent(
+                    db,
+                    tenant_id=template.tenant_id,
+                    platform="discord",
+                    thread_id="730000000000000001",
+                    agent_id=pick.agent.agent_id,
+                )
+                is not None
+            ), "a request in words stores this agent's own consent"
 
 
 def test_a_typed_word_names_its_catalog_value():

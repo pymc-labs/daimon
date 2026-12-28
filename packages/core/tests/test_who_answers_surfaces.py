@@ -98,6 +98,10 @@ OTHER_STORED = {
         "create_binding",
         "web chat creation binds its chosen agent before any turn",
     ),
+    "adapters/web/daimon/adapters/web/pages.py": (
+        "artifact_id",
+        "a question on a page uses that page's agent",
+    ),
     "core/daimon/core/github_reviews/runner.py": (
         "ReviewRunner",
         "review runner starts no turn through admission and picks no agent",
@@ -115,7 +119,14 @@ def _admission_calls() -> dict[tuple[str, str, str], ast.Call]:
             or "daimon" not in relative.parts
         ):
             continue
-        tree = ast.parse(path.read_text())
+        source = path.read_text()
+        if (
+            "from daimon.core.turn.admission import" not in source
+            and "from daimon.core.direct_messages import" not in source
+            and str(relative) != "core/daimon/core/turn/admission.py"
+        ):
+            continue
+        tree = ast.parse(source)
         imported = {
             alias.asname or alias.name
             for node in ast.walk(tree)
@@ -176,7 +187,12 @@ def test_old_agent_selectors_have_only_their_documented_core_callers(
     module = "daimon.core.scope" if name == "pick_agent" else "daimon.core.dm_routing"
     callers: set[str] = set()
     for path in (ROOT / "packages" / "core" / "daimon" / "core").rglob("*.py"):
-        tree = ast.parse(path.read_text())
+        source = path.read_text()
+        if name not in source or (
+            module not in source and not (name == "pick_agent" and path.name == "scope.py")
+        ):
+            continue
+        tree = ast.parse(source)
         imported = {
             alias.asname or alias.name
             for node in ast.walk(tree)

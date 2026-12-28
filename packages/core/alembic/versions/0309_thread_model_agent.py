@@ -15,8 +15,10 @@ depends_on = None
 
 
 def upgrade() -> None:
+    op.execute("SET LOCAL lock_timeout = '5s'")
     op.add_column("thread_model_settings", sa.Column("agent_id", UUID(as_uuid=True), nullable=True))
 
 
 def downgrade() -> None:
+    op.execute("SET LOCAL lock_timeout = '5s'")
     op.drop_column("thread_model_settings", "agent_id")
