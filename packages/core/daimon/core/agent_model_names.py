@@ -149,12 +149,13 @@ def agent_catalog() -> tuple[AgentModel, ...]:
     return tuple(catalog_order(entries, lambda e: e.model, lambda e: e.output_usd))
 
 
-def _key(value: str) -> str:
+def name_key(value: str) -> str:
+    """A model's name or id as its words, so "V4.1 Flash" and "v4-1-flash" are one."""
     return " ".join(re.findall(r"[a-z]+|\d+", value.casefold()))
 
 
 def _aliases(model: ModelRef) -> set[str]:
-    name = _key(model.id)
+    name = name_key(model.id)
     family = " ".join(
         token
         for token in name.split()
@@ -182,19 +183,20 @@ def resolve_model(value: str, *, available: Sequence[ModelRef] | None = None) ->
     models = (
         tuple(entry.model for entry in agent_catalog()) if available is None else tuple(available)
     )
-    key = _key(value)
+    key = name_key(value)
     for retired, successor in RETIRED_MODELS.items():
         if key in _aliases(ModelRef(provider=INLINE_REUSE.provider, id=retired)) and not any(
-            set(key.split()) <= set(_key(model.id).split()) for model in models
+            set(key.split()) <= set(name_key(model.id).split()) for model in models
         ):
-            key = _key(successor)
+            key = name_key(successor)
     if key in _CHEAPEST_CLAUDE:
         # Price, then generation: "cheapest Claude" must be the current Haiku,
         # never the older, pricier 4.5 row the model used to guess (SMOKE J5).
         claude = [
             model
             for model in models
-            if model.provider == MANAGED_AGENTS.provider and "fast" not in _key(model.id).split()
+            if model.provider == MANAGED_AGENTS.provider
+            and "fast" not in name_key(model.id).split()
         ]
         priced = [
             (AGENT_MODEL_PRICING[model.id], model)
@@ -215,7 +217,7 @@ def resolve_model(value: str, *, available: Sequence[ModelRef] | None = None) ->
         return exact[0]
     tokens = set(key.split())
     matches = exact or [
-        model for model in models if tokens and tokens <= set(_key(model.id).split())
+        model for model in models if tokens and tokens <= set(name_key(model.id).split())
     ]
     # Family shorthand means the latest catalog version within that one family.
     family = tokens - ({profile.provider for profile in PROFILES.values()} | {"claude", "gpt"})
@@ -228,10 +230,10 @@ def resolve_model(value: str, *, available: Sequence[ModelRef] | None = None) ->
         {"astra"},
     ):
         if "lite" not in family:
-            matches = [model for model in matches if "lite" not in _key(model.id).split()]
+            matches = [model for model in matches if "lite" not in name_key(model.id).split()]
         # Defensive: agent_catalog() excludes the fast preset, but a caller-supplied
         # `available` may carry it; "opus" must never mean that pricier variant.
-        matches = [model for model in matches if "fast" not in _key(model.id).split()]
+        matches = [model for model in matches if "fast" not in name_key(model.id).split()]
         if matches:
             return max(matches, key=lambda model: tuple(map(int, re.findall(r"\d+", model.id))))
     if not matches:
