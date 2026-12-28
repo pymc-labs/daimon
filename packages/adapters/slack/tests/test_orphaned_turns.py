@@ -980,6 +980,7 @@ async def _hung_card_among_working_ones(
     hung: int,
     ok: int,
     hung_card_started: asyncio.Event | None = None,
+    hung_card_cancelled: asyncio.Event | None = None,
 ) -> list[str]:
     """One workspace with `hung` orphans whose card read never comes back and `ok` working cards."""
     from aioresponses import CallbackResult
@@ -995,7 +996,11 @@ async def _hung_card_among_working_ones(
         if int(float(query["ts"])) < 3000 + hung:
             if hung_card_started is not None:
                 hung_card_started.set()
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                if hung_card_cancelled is not None:
+                    hung_card_cancelled.set()
         working = [
             {"type": "actions", "elements": [{"type": "button", "action_id": "cancel_turn"}]}
         ]
@@ -1018,6 +1023,7 @@ async def test_one_hung_card_does_not_cost_its_finished_siblings_their_sessions(
 
     fernet_key = Fernet.generate_key().decode()
     hung_card_started = asyncio.Event()
+    hung_card_cancelled = asyncio.Event()
     siblings = await _hung_card_among_working_ones(
         fake_slack_web_client.mock,
         committing_sessionmaker,
@@ -1025,6 +1031,7 @@ async def test_one_hung_card_does_not_cost_its_finished_siblings_their_sessions(
         hung=1,
         ok=9,
         hung_card_started=hung_card_started,
+        hung_card_cancelled=hung_card_cancelled,
     )
     provider, interrupts = _answered_session("sesn_test", answer="Recovered answer")
     runtime = build_slack_runtime(
@@ -1050,11 +1057,23 @@ async def test_one_hung_card_does_not_cost_its_finished_siblings_their_sessions(
     advance_to = (
         budget + card_recovery._CARD_READ_TIMEOUT_SECONDS  # pyright: ignore[reportPrivateUsage]
     ) / 2
+    before_budget = budget - (advance_to - budget)
     with stopped_clock() as clock:
         sweep = asyncio.create_task(retire_orphaned_turns(runtime, now=_NOW, budget_seconds=budget))
-        await clock.finish(siblings_settled())
-        await clock.advance(advance_to)
-        unstopped = await clock.finish(sweep)
+        try:
+            await clock.finish(siblings_settled())
+            await clock.advance(before_budget)
+            assert not sweep.done(), "the sweep must not end before its budget"
+            assert not hung_card_cancelled.is_set(), (
+                "the hung read must keep running until the budget"
+            )
+            await clock.advance(advance_to - before_budget)
+            unstopped = await clock.finish(sweep)
+        finally:
+            if not sweep.done():
+                sweep.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await sweep
 
     updates = fake_slack_web_client.mock.requests.get(("POST", _UPDATE_URL), [])
     assert sorted(u.kwargs["json"]["ts"] for u in updates) == sorted(siblings)
@@ -1083,6 +1102,7 @@ async def test_turns_still_running_when_time_is_up_have_their_sessions_replaced_
     from aioresponses import CallbackResult
 
     writes_started = asyncio.Event()
+    write_cancelled = asyncio.Event()
     writes = 0
 
     async def never(url: Any, **_kwargs: Any) -> CallbackResult:
@@ -1090,7 +1110,10 @@ async def test_turns_still_running_when_time_is_up_have_their_sessions_replaced_
         writes += 1
         if writes == 3:
             writes_started.set()
-        await asyncio.Event().wait()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            write_cancelled.set()
         return CallbackResult(payload={"ok": True})  # pragma: no cover
 
     fake_slack_web_client.mock.clear()
@@ -1108,10 +1131,20 @@ async def test_turns_still_running_when_time_is_up_have_their_sessions_replaced_
             await asyncio.sleep(0)
 
     with stopped_clock() as clock:
-        sweep = asyncio.create_task(retire_orphaned_turns(runtime, now=_NOW, budget_seconds=10))
-        await clock.finish(all_writes_started())
-        await clock.advance(11)
-        unstopped = await clock.finish(sweep)
+        budget = 10
+        sweep = asyncio.create_task(retire_orphaned_turns(runtime, now=_NOW, budget_seconds=budget))
+        try:
+            await clock.finish(all_writes_started())
+            await clock.advance(budget - 1)
+            assert not sweep.done(), "the sweep must not end before its budget"
+            assert not write_cancelled.is_set(), "card writes must keep running until the budget"
+            await clock.advance(2)
+            unstopped = await clock.finish(sweep)
+        finally:
+            if not sweep.done():
+                sweep.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await sweep
     assert await list_orphaned_turns(db_session, platform="slack") == []
     dead = await db_session.execute(
         text("SELECT count(*) FROM thread_sessions WHERE status <> 'live'")
