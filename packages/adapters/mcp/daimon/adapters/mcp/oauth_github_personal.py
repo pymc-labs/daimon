@@ -31,6 +31,7 @@ from daimon.core.stores.github_access_requests import (
     ready_and_continue,
 )
 from daimon.core.stores.github_links import save_verified_link, verified_platform_account
+from daimon.core.stores.github_person_identity import GitHubNumberHeld
 from daimon.core.stores.github_personal_links import digest, find_by_state, get_intent, mint_link
 from daimon.core.stores.security_audit import append_event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -501,6 +502,8 @@ def build_personal_link_routes(
                     outcome="allowed",
                     reason="personal GitHub account linked",
                 )
+        except GitHubNumberHeld as exc:
+            return _page(str(exc), status=409)
         except ValueError:
             _log.exception("Personal GitHub link failed")
             return _page("GitHub didn't answer. Try again in a minute.", status=502)
