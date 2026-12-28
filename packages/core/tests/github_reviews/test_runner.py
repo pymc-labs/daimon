@@ -56,6 +56,7 @@ from mux.errors import ProviderError
 from mux.testing.drivers.gemini.fake import FakeCompletions, FakeTransport
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy import event, select, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -532,9 +533,10 @@ async def test_delivery_losing_its_lease_before_a_write_posts_nothing(world: Wor
     assert world.github.reviews == []
 
 
-async def test_paid_run_with_persistent_database_refusal_ends_after_deadline(world: World) -> None:
+async def test_paid_run_survives_database_refusal_and_past_deadline(world: World) -> None:
     ask_id = await world.ask()
-    runner = world.runner(Model([]), max_minutes=1)
+    model = Model([review_text()])
+    runner = world.runner(model, max_minutes=1)
     async with world.sm.begin() as db:
         claimed = await store.claim(
             db,
@@ -568,9 +570,8 @@ async def test_paid_run_with_persistent_database_refusal_ends_after_deadline(wor
                 cost_usd=Decimal("1.20"),
             ),
         )
-    for attempt in range(2):
-        current = await world.row(ask_id)
-        with pytest.raises(Exception) as failed:
+    for _ in range(2):
+        with pytest.raises(DBAPIError):
             async with world.sm.begin() as db:
                 await store.save_delivery(
                     db,
@@ -582,20 +583,21 @@ async def test_paid_run_with_persistent_database_refusal_ends_after_deadline(wor
                     now=world.now,
                     findings=[{"title": "\ud800"}],
                 )
-        await runner._broke(current, failed.value)
-        if attempt == 0:
-            assert (await world.row(ask_id)).state == "queued"
-            world.now += timedelta(minutes=2)
-            async with world.sm.begin() as db:
-                resumed = await store.claim_resume(db, ask_id, owner=runner.owner, now=world.now)
-                assert resumed is not None
+        assert (await world.row(ask_id)).state == "running"
+    world.now += timedelta(minutes=2)
+    await runner._resolve(
+        await world.row(ask_id),
+        runner._client(await world.row(ask_id)),
+        asyncio.Event(),
+        resume=True,
+    )
     ended = await world.row(ask_id)
-    assert ended.state == "failed"
+    assert ended.state == "done" and model.resumed == ["run"] and not model.orders
     assert ended.cost_usd == Decimal("1.20") and ended.reserved_usd == 0
-    assert "failed" in world.github.comments[100]
+    assert len(world.github.reviews) == 1
 
 
-async def test_expired_unrecorded_provider_run_charges_its_reserve(world: World) -> None:
+async def test_unknown_provider_read_past_deadline_keeps_run_for_recovery(world: World) -> None:
     ask_id = await world.ask()
     runner = world.runner(Model([]), max_minutes=1)
     async with world.sm.begin() as db:
@@ -620,22 +622,23 @@ async def test_expired_unrecorded_provider_run_charges_its_reserve(world: World)
             run_context={"sha": SHA, "changed": [], "unavailable": [], "anchors": {}},
         )
     world.now += timedelta(minutes=2)
-    await runner._broke(await world.row(ask_id), RuntimeError("provider read failed"))
-    row = await world.row(ask_id)
-    assert (row.state, row.cost_usd, row.cost_estimated, row.reserved_usd) == (
-        "failed",
-        Decimal(5),
-        True,
-        Decimal(0),
+    runner.worker = Model([], error=RuntimeError("provider read failed"))
+    await runner._resolve(
+        await world.row(ask_id),
+        runner._client(await world.row(ask_id)),
+        asyncio.Event(),
+        resume=True,
     )
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd, row.reserved_usd) == ("queued", 0, Decimal(5))
     async with world.sm() as db:
         debits = (
             await db.scalars(
                 select(TenantLedger.delta_usd).where(TenantLedger.tenant_id == world.tenant_id)
             )
         ).all()
-    assert Decimal("-5") in debits
-    assert "failed" in world.github.comments[100]
+    assert Decimal("-5") not in debits
+    assert not world.github.reviews
 
 
 async def test_resume_budget_excludes_the_current_runs_recorded_cost(world: World) -> None:
@@ -683,7 +686,7 @@ async def test_resume_budget_excludes_the_current_runs_recorded_cost(world: Worl
         resumed = await store.claim_resume(db, ask_id, owner=runner.owner, now=world.now)
     assert resumed is not None
     assert await runner._left(resumed) == Decimal(5)
-    await runner._resume(resumed, runner._client(resumed), asyncio.Event())
+    await runner._resolve(resumed, runner._client(resumed), asyncio.Event(), resume=True)
     assert model.resumed == ["run"]
     assert len(world.github.reviews) == 1 and (await world.row(ask_id)).state == "done"
 
@@ -717,11 +720,20 @@ async def test_hard_kill_after_create_sent_charges_and_saves_notice(world: World
         lost = await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
     row = await world.row(ask_id)
     assert [ask.id for ask in lost] == [ask_id]
-    assert (row.state, row.cost_usd, row.cost_estimated) == ("delivering", Decimal(5), True)
+    assert (row.state, row.cost_usd) == ("queued", 0), "resolution owns the lost ask"
     assert row.cleanup_pending and row.environment_id == "environment"
-    assert row.delivery_kind == "notice" and row.reserved_usd == 0
-    await world.drain(world.runner(Model([])))
-    assert (await world.row(ask_id)).state == "failed"
+    worker = Model([])
+    await world.drain(world.runner(worker))
+    if (await world.row(ask_id)).state == "queued":
+        await world.drain(world.runner(worker))
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd, row.cost_estimated, row.reserved_usd) == (
+        "failed",
+        Decimal(5),
+        True,
+        0,
+    )
+    assert row.delivery_kind == "notice"
     assert "failed" in world.github.comments[100]
 
 
@@ -766,7 +778,7 @@ async def test_lost_preparation_saves_retryable_notice_without_changing_cost(
     async with world.sm.begin() as db:
         await store.take_lost(db, now=world.now)
     row = await world.row(ask_id)
-    assert (row.state, row.delivery_kind, row.cost_usd) == ("delivering", "notice", prior_cost)
+    assert (row.state, row.cost_usd) == ("queued", prior_cost)
     del world.github.comments[100]
     world.github.fail_comments = 1
     runner = world.runner(Model([]))
@@ -979,9 +991,15 @@ async def test_create_mark_survives_empty_context_and_erasure(
     assert row.stop_requested and "private question sentinel" not in row.model_dump_json()
     async with world.sm.begin() as db:
         await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
+    async with world.sm() as db:
+        assert ask_id in {item.id for item in await store.queued(db, limit=50)}
+    recovery = world.runner(Model([]))
+    await world.drain(recovery)
+    if (await world.row(ask_id)).state == "queued":
+        await world.drain(recovery)  # cleanup's short row write can win skip_locked
     row = await world.row(ask_id)
     assert row.cost_usd == Decimal(5) and row.cost_estimated
-    assert row.cleanup_pending and row.run_context is None
+    assert not row.cleanup_pending and row.environment_id is None and row.run_context is None
 
 
 async def test_saving_run_id_keeps_publication_context_and_clears_create_mark(world: World) -> None:
@@ -1502,7 +1520,7 @@ async def test_a_paid_run_is_not_paid_for_again_when_its_post_fails(world: World
     assert len(world.github.reviews) == 1
 
 
-async def test_delivery_stops_after_a_day_and_keeps_the_paid_text(world: World) -> None:
+async def test_paid_delivery_stays_postable_after_a_day(world: World) -> None:
     ask_id = await world.ask()
 
     class Falls(Model):
@@ -1515,10 +1533,12 @@ async def test_delivery_stops_after_a_day_and_keeps_the_paid_text(world: World) 
     pending = await world.row(ask_id)
     assert pending.state == "delivering" and pending.delivery_payload
     world.now += timedelta(hours=25)
+    world.github.down = False
     await world.drain(world.runner(Model([])))
     row = await world.row(ask_id)
-    assert row.state == "failed" and row.delivery_payload == pending.delivery_payload
+    assert row.state == "done" and row.delivery_payload == pending.delivery_payload
     assert row.cost_usd == Decimal("1.20")
+    assert len(world.github.reviews) == 1
 
 
 async def test_a_restart_between_github_post_and_finish_does_not_post_twice(world: World) -> None:
@@ -1681,11 +1701,9 @@ async def test_saved_delivery_and_lost_ask_drop_run_context(world: World) -> Non
         )
         await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
     assert (await world.row(delivered)).run_context is None
-    assert (await world.row(delivered)).plain_result == {
-        "outcome": "done", "text": "Paid text"
-    }
+    assert (await world.row(delivered)).plain_result == {"outcome": "done", "text": "Paid text"}
     assert (await world.row(delivered)).delivery_payload == {"body": "some text"}
-    assert (await world.row(lost)).run_context is None
+    assert (await world.row(lost)).run_context is not None, "the leased resolver owns clearing it"
 
 
 async def test_nul_in_comment_and_saved_paths_is_removed(world: World) -> None:
@@ -1832,7 +1850,12 @@ async def test_archive_blocks_saved_delivery_claim_and_presend_ownership(world: 
     async with world.sm.begin() as db:
         assert not await store.owns_delivery(db, ask_id, owner=runner.owner, now=world.now)
         assert await store.release_delivery(db, ask_id, owner=runner.owner)
-        assert await store.claim_delivery(db, ask_id, owner=runner.owner, now=world.now) is None
+        assert await store.claim_delivery(db, ask_id, owner=runner.owner, now=world.now)
+        assert await store.release_delivery(db, ask_id, owner=runner.owner)
+    await world.drain(runner)
+    row = await world.row(ask_id)
+    assert row.state == "stopped" and row.delivery_payload is None
+    assert not world.github.reviews and not world.github.comments
     await world.drain(runner)
     assert not world.github.reviews and not world.github.comments
 
@@ -1940,6 +1963,9 @@ async def test_a_post_github_fumbles_is_neither_lost_nor_doubled(world: World) -
     runner = world.runner(Model([review_text()]))
     await world.drain(runner)
     assert (await world.row(ask_id)).state == "delivering", "one failed post waits for a sweep"
+    async with world.sm() as db:
+        raw = await db.get(GithubAsk, ask_id)
+        assert raw is not None and raw.lease_owner is None
     await world.drain(runner)
     row = await world.row(ask_id)
     assert (row.state, row.cost_usd) == ("done", Decimal("1.20")), "the paid review arrives"
@@ -1983,6 +2009,7 @@ async def test_delivery_keeps_no_database_lock_during_a_slow_github_post(world: 
     async with httpx.AsyncClient(transport=httpx.MockTransport(slow_post)) as slow:
         world.http = slow
         runner = world.runner(Model([]))
+        runner.heartbeat_s = 1.0  # isolate the post from the brief lease-renewal write
         task = asyncio.create_task(runner._deliver(claimed))
         try:
             await _hang(
@@ -2163,7 +2190,8 @@ async def test_an_ask_taken_for_recovery_posts_nothing_from_its_old_owner(world:
         # Wait for that write, then keep the row for this deliberate takeover.
         assert await db.get(GithubAsk, ask_id, with_for_update=True) is not None
         lost = await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
-    assert not lost and (await world.row(ask_id)).state == "queued", "another process took it"
+    assert [item.id for item in lost] == [ask_id]
+    assert (await world.row(ask_id)).state == "queued", "another process took it"
     await _hang(
         asyncio.gather(*runner.tasks.values()),
         "test_an_ask_taken_for_recovery_posts_nothing_from_its_old_owner",
@@ -2245,7 +2273,8 @@ async def test_a_lost_owner_cannot_publish_a_late_result(world: World) -> None:
     assert await eventually(lambda: _run_id_saved(world, ask_id, "late"))
     async with world.sm.begin() as db:
         lost = await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
-    assert not lost and (await world.row(ask_id)).state == "queued"
+    assert [item.id for item in lost] == [ask_id]
+    assert (await world.row(ask_id)).state == "queued"
     release.set()
     await _hang(
         asyncio.gather(*runner.tasks.values()), "test_a_lost_owner_cannot_publish_a_late_result"
@@ -2862,7 +2891,7 @@ async def test_unconfirmed_cancel_keeps_saved_run_and_reserve_for_recovery(world
         await store.request_stop(db, repo_id=3, pr_number=12)
     await _hang(runner.wait(), "test_unconfirmed_cancel_keeps_saved_run_and_reserve_for_recovery")
     row = await world.row(ask_id)
-    assert row.state == "queued" and row.reserved_usd == Decimal(5)
+    assert row.state == "stopped" and row.reserved_usd == 0
     assert row.run_id == "run-1" and row.environment_id == "environment-1"
     assert google.deleted_environments == []
 
@@ -2892,7 +2921,10 @@ async def test_shutdown_during_create_charges_and_cleans_without_restarting(worl
     assert row.reserved_usd == 0
     assert "Working" in world.github.comments[100]
     after = Model([review_text()])
-    await world.drain(world.runner(after))
+    recovery = world.runner(after)
+    await world.drain(recovery)
+    if (await world.row(ask_id)).state == "delivering":
+        await world.drain(recovery)  # cleanup's short row write can win skip_locked
     assert (await world.row(ask_id)).state == "failed"
     assert "review failed on our side" in world.github.comments[100]
     assert not after.orders, "another paid run cannot start for the same ask"

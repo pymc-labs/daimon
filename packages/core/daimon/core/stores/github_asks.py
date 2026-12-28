@@ -166,8 +166,15 @@ async def queued(session: AsyncSession, *, limit: int) -> list[GithubAskRow]:
         select(GithubAsk)
         .where(
             GithubAsk.state == "queued",
-            GithubAsk.cleanup_pending.is_(False),
-            or_(GithubAsk.tenant_id.in_(live_tenant_ids()), GithubAsk.run_id.is_not(None)),
+            or_(
+                GithubAsk.cleanup_pending.is_(False),
+                GithubAsk.note == "the process running it went away",
+            ),
+            or_(
+                GithubAsk.tenant_id.in_(live_tenant_ids()),
+                GithubAsk.run_id.is_not(None),
+                GithubAsk.note == "the process running it went away",
+            ),
         )
         .order_by(case((GithubAsk.kind == "stop", 0), else_=1), GithubAsk.created_at)
         .limit(limit)
@@ -179,7 +186,7 @@ async def deliveries(session: AsyncSession, *, limit: int) -> list[GithubAskRow]
     """Saved results and notices that GitHub has not taken yet."""
     rows = await session.scalars(
         select(GithubAsk)
-        .where(GithubAsk.state == "delivering", GithubAsk.tenant_id.in_(live_tenant_ids()))
+        .where(GithubAsk.state == "delivering")
         .order_by(GithubAsk.created_at)
         .limit(limit)
     )
@@ -221,7 +228,6 @@ async def claim_delivery(
         .where(
             GithubAsk.id == ask_id,
             GithubAsk.state == "delivering",
-            GithubAsk.tenant_id.in_(live_tenant_ids()),
             (GithubAsk.lease_expires_at.is_(None)) | (GithubAsk.lease_expires_at <= now),
         )
         .with_for_update(skip_locked=True)
@@ -246,6 +252,31 @@ async def release_delivery(session: AsyncSession, ask_id: uuid.UUID, *, owner: u
         .values(lease_owner=None, lease_expires_at=None)
     )
     return bool(cast(CursorResult[Any], released).rowcount)
+
+
+async def stop_delivery(
+    session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID
+) -> GithubAskRow | None:
+    """Replace a paid result with the person's stopped notice under its delivery lease."""
+    row = await session.scalar(
+        select(GithubAsk)
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.state == "delivering",
+            GithubAsk.lease_owner == owner,
+        )
+        .with_for_update()
+    )
+    if row is None:
+        return None
+    row.delivery_kind = "notice"
+    row.delivery_payload = {"body": "Stopped."}
+    row.delivery_result_state = "stopped"
+    row.plain_result = None
+    row.run_context = None
+    row.findings = None
+    await session.flush()
+    return GithubAskRow.model_validate(row)
 
 
 async def renew_delivery(
@@ -425,14 +456,17 @@ async def _refuse(
 async def claim_resume(
     session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID, now: datetime
 ) -> GithubAskRow | None:
-    """Take an existing run or paid plain result without another admission or reservation."""
+    """Take started work without another admission or reservation."""
     row = await session.scalar(
         select(GithubAsk)
         .where(
             GithubAsk.id == ask_id,
             GithubAsk.state == "queued",
-            or_(GithubAsk.run_id.is_not(None), GithubAsk.plain_result.is_not(None)),
-            or_(GithubAsk.tenant_id.in_(live_tenant_ids()), GithubAsk.run_id.is_not(None)),
+            or_(
+                GithubAsk.run_id.is_not(None),
+                GithubAsk.plain_result.is_not(None),
+                GithubAsk.note == "the process running it went away",
+            ),
         )
         .with_for_update(skip_locked=True)
     )
@@ -735,6 +769,7 @@ async def finish(
     result_url: str | None = None,
     owner: uuid.UUID | None = None,
     delivering: bool = False,
+    drop_delivery: bool = False,
 ) -> bool:
     """End an ask that has not ended; False when it already had. Its question is not kept."""
     done = await session.execute(
@@ -766,6 +801,7 @@ async def finish(
             question="",
             run_context=None,
             plain_result=None,
+            delivery_payload=None if drop_delivery else GithubAsk.delivery_payload,
             finished_at=now,
             reserved_usd=0,
             lease_owner=None,
@@ -776,10 +812,8 @@ async def finish(
     return bool(cast(CursorResult[Any], done).rowcount)
 
 
-async def take_lost(
-    session: AsyncSession, *, now: datetime, markup: Decimal = Decimal(1)
-) -> list[GithubAskRow]:
-    """Requeue saved runs and plain results; end work without either."""
+async def take_lost(session: AsyncSession, *, now: datetime) -> list[GithubAskRow]:
+    """Return every lost ask to leased resolution, including unfinished preparation."""
     rows = (
         await session.scalars(
             select(GithubAsk)
@@ -791,41 +825,14 @@ async def take_lost(
         )
     ).all()
     for ask in rows:
-        if ask.run_id is not None or ask.plain_result is not None:
-            ask.state = "queued"
-            # The live run still holds its full monthly reservation.
-            ask.lease_owner = None
-            ask.lease_expires_at = None
-            continue
-        notice = (
-            f"The {'review' if ask.kind == 'review' else 'answer'} failed "
-            "on our side. Ask again to retry."
-        )
-        assert ask.lease_owner is not None
-        if ask.run_context and ask.run_context.get("create_sent") is True:
-            await charge_reserve(session, ask.id, owner=ask.lease_owner, markup=markup)
-            await save_delivery(
-                session,
-                ask.id,
-                owner=ask.lease_owner,
-                kind="notice",
-                payload={"body": notice},
-                result_state="failed",
-                now=now,
-            )
-            continue
-        ask.note = "the process running it went away"
-        await save_delivery(
-            session,
-            ask.id,
-            owner=ask.lease_owner,
-            kind="notice",
-            payload={"body": notice},
-            result_state="failed",
-            now=now,
-        )
+        ask.state = "queued"
+        ask.lease_owner = None
+        ask.lease_expires_at = None
+        if ask.run_id is None and ask.plain_result is None:
+            ask.note = "the process running it went away"
+            ask.cleanup_pending = ask.environment_id is not None
     await session.flush()
-    return [GithubAskRow.model_validate(row) for row in rows if row.state == "delivering"]
+    return [GithubAskRow.model_validate(row) for row in rows]
 
 
 async def request_stop(session: AsyncSession, *, repo_id: int, pr_number: int) -> int:

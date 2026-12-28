@@ -58,6 +58,10 @@ class _LostLease(Exception):
     """The ask was taken by recovery while its worker was ending."""
 
 
+class _UnknownProviderRead(Exception):
+    """The saved run may have completed; a later owner must read it again."""
+
+
 class _MovingHead(Exception):
     """The pull request changed on every attempt to collect one commit."""
 
@@ -100,6 +104,14 @@ class _Material:
     @property
     def check(self) -> str:
         return prompts.RUN if self.trusted else prompts.READ
+
+
+@dataclass(frozen=True)
+class _Delivery:
+    kind: str
+    payload: dict[str, object]
+    state: State
+    findings: Sequence[Mapping[str, object]] | None = None
 
 
 @dataclass
@@ -153,7 +165,7 @@ class ReviewRunner:
             key: task for key, task in self._cleanup_tasks.items() if not task.done()
         }
         async with self.sm.begin() as db:
-            lost = await store.take_lost(db, now=self.clock(), markup=self.settings.billing.markup)
+            lost = await store.take_lost(db, now=self.clock())
             waiting = await store.queued(db, limit=50)
             delivering = await store.deliveries(db, limit=50)
             cleanup = await store.pending_cleanup(db, limit=50)
@@ -162,6 +174,8 @@ class ReviewRunner:
                 self.tasks[ask.id] = asyncio.create_task(self._quietly(ask, self._deliver(ask)))
         for ask in lost:
             log.warning("github_reviews.lost", ask_id=str(ask.id))
+            if ask.id not in self.tasks:
+                self.tasks[ask.id] = asyncio.create_task(self._guarded(ask))
         for ask in cleanup:
             if ask.id not in self._cleanup_tasks:
                 self._cleanup_tasks[ask.id] = asyncio.create_task(
@@ -213,7 +227,7 @@ class ReviewRunner:
         kind: str,
         payload: dict[str, object],
         result_state: State,
-        findings: list[Mapping[str, object]] | None = None,
+        findings: Sequence[Mapping[str, object]] | None = None,
     ) -> None:
         async with self.sm.begin() as db:
             saved = await store.save_delivery(
@@ -240,7 +254,11 @@ class ReviewRunner:
                 saved = await store.claim_delivery(db, ask.id, owner=self.owner, now=self.clock())
         if saved is None or saved.delivery_payload is None:
             return
-        if saved.delivery_expires_at is not None and self.clock() >= saved.delivery_expires_at:
+        if (
+            saved.delivery_kind == "notice"
+            and saved.delivery_expires_at is not None
+            and self.clock() >= saved.delivery_expires_at
+        ):
             async with self.sm.begin() as db:
                 await store.finish(
                     db,
@@ -271,7 +289,9 @@ class ReviewRunner:
 
         keeper = asyncio.create_task(keep_delivery())
         try:
-            url = await self._post_saved(saved)
+            url = await self._resolve(
+                saved, self._client(saved), asyncio.Event(), resume=False, saved_delivery=saved
+            )
         except BaseException:
             async with self.sm.begin() as db:
                 await store.release_delivery(db, ask.id, owner=self.owner)
@@ -279,7 +299,11 @@ class ReviewRunner:
         finally:
             keeper.cancel()
             await asyncio.gather(keeper, return_exceptions=True)
-        state = saved.delivery_result_state
+        if url is None:
+            return
+        async with self.sm() as db:
+            current = await store.get(db, ask.id)
+        state = current.delivery_result_state if current is not None else None
         if state not in ("done", "failed", "stopped", "over_budget", "timed_out", "refused"):
             raise ValueError("bad saved result state")
         async with self.sm.begin() as db:
@@ -292,7 +316,7 @@ class ReviewRunner:
                 owner=self.owner,
                 delivering=True,
             )
-        if saved.delivery_kind == "review":
+        if current is not None and current.delivery_kind == "review":
             sha = saved.head_sha[:8] if saved.head_sha else ""
             await self._quietly(ask, self._say(ask, f"Done: [the review of `{sha}`]({url})."))
 
@@ -308,6 +332,11 @@ class ReviewRunner:
             async with self.sm() as db:
                 if not await store.owns_delivery(db, saved.id, owner=self.owner, now=self.clock()):
                     raise _LostLease
+            reason = await self._block_reason(saved, asyncio.Event())
+            if reason == "silent" or (
+                reason == "stopped" and saved.delivery_result_state != "stopped"
+            ):
+                raise _LostLease
 
         def post_step(step: str) -> None:
             logger = log.warning if step in ("c", "d") else log.info
@@ -472,101 +501,24 @@ class ReviewRunner:
             return
         except asyncio.CancelledError:
             if self.closing:
-                async with self.sm.begin() as db:
-                    current = await store.get(db, ask.id)
-                    if current is not None and current.run_id is None and ask.id in self._spending:
-                        await store.charge_reserve(
-                            db, ask.id, owner=self.owner, markup=self.settings.billing.markup
-                        )
-                        await store.save_delivery(
-                            db,
-                            ask.id,
-                            owner=self.owner,
-                            kind="notice",
-                            payload={"body": _failed(ask)},
-                            result_state="failed",
-                            now=self.clock(),
-                        )
-                    else:
-                        await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
+                await self._resolve(
+                    ask, self._client(ask), asyncio.Event(), resume=False, shutdown=True
+                )
             else:
-                await self._broke(ask, None)
+                log.warning("github_reviews.interrupted", ask_id=str(ask.id))
             raise
-        except Exception as error:
+        except Exception:
             log.exception("github_reviews.failed", ask_id=str(ask.id))
-            await self._broke(ask, error)
         finally:
             self._running.pop(ask.id, None)
             self._spending.discard(ask.id)
 
-    async def _broke(self, ask: GithubAskRow, error: Exception | None) -> None:
-        """After an error, or None for a process that has to go: wait again, or end."""
-        spending = ask.id in self._spending
-        expired_run = False
-        async with self.sm.begin() as db:
-            current = await store.get(db, ask.id)
-            if current is None or current.state not in ("queued", "running"):
-                return
-            running = current.state == "running"
-            if current.run_id is not None:
-                deadline = (current.started_at or self.clock()) + timedelta(
-                    minutes=self.settings.github_reviews.max_minutes
-                )
-                if current.state == "running" and self.clock() >= deadline:
-                    if not await store.has_recorded_run(db, ask.id, current.run_id):
-                        await store.charge_reserve(
-                            db,
-                            ask.id,
-                            owner=self.owner,
-                            markup=self.settings.billing.markup,
-                        )
-                    expired_run = await store.save_delivery(
-                        db,
-                        ask.id,
-                        owner=self.owner,
-                        kind="notice",
-                        payload={"body": _failed(ask, error)},
-                        result_state="failed",
-                        now=self.clock(),
-                    )
-                else:
-                    await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
-                again = not expired_run
-            else:
-                again = error is None or (
-                    (passing(error) or (isinstance(error, NotStarted) and error.later))
-                    and self.clock() - ask.created_at < _RETRY_FOR
-                    and not (running and current.cost_usd)
-                )
-                again = again and not spending
-                if again:
-                    await store.put_back(db, ask.id, owner=self.owner)
-                elif spending:
-                    await store.charge_reserve(
-                        db, ask.id, owner=self.owner, markup=self.settings.billing.markup
-                    )
-        if expired_run:
-            await self._quietly(ask, self._deliver(ask))
-            return
-        if current.run_id is not None:
-            return
-        if again:
-            if isinstance(error, NotStarted):
-                await self._quietly(ask, self._say(ask, _WAITING))
-            return
-        why = f"{type(error).__name__}: {error}" if error is not None else "cut off by a restart"
-        if running:
-            await self._save_and_deliver(
-                ask,
-                kind="notice",
-                payload={"body": _failed(ask, error)},
-                result_state="failed",
-            )
-        else:
-            await self._finish(ask, "failed", note=why)
-
     async def _take(self, ask: GithubAskRow) -> None:
-        if ask.run_id is not None or ask.plain_result is not None:
+        if (
+            ask.run_id is not None
+            or ask.plain_result is not None
+            or ask.note == "the process running it went away"
+        ):
             async with self.sm.begin() as db:
                 resumed = await store.claim_resume(db, ask.id, owner=self.owner, now=self.clock())
             if resumed is None:
@@ -576,20 +528,6 @@ class ReviewRunner:
             stop = asyncio.Event()
             if not self.settings.github_reviews.takes(resumed.repo_full_name):
                 stop.set()
-                await self._run(
-                    Order(
-                        ask_id=resumed.id,
-                        tenant_id=resumed.tenant_id,
-                        step="review" if resumed.kind == "review" else "answer",
-                        prompt=None,
-                        files=None,
-                        max_usd=await self._left(resumed),
-                        deadline=(resumed.started_at or self.clock())
-                        + timedelta(minutes=self.settings.github_reviews.max_minutes),
-                        stop=stop,
-                    )
-                )
-                return await self._finish(resumed, "stopped", note="repository is not allowed")
             if not enabled or resumed.stop_requested:
                 stop.set()
             return await self._drive(resumed, self._client(resumed), stop, resume=True)
@@ -641,6 +579,193 @@ class ReviewRunner:
                     raise
         await self._finish(ask, "ignored", note=note)
 
+    async def _block_reason(self, ask: GithubAskRow, stop: asyncio.Event) -> str | None:
+        async with self.sm() as db:
+            current = await store.get(db, ask.id)
+            if current is None:
+                raise _LostLease
+            enabled = await reviews_on(db, self.settings, current.tenant_id)
+        if not enabled or not self.settings.github_reviews.takes(current.repo_full_name):
+            return "silent"
+        return "stopped" if current.stop_requested or stop.is_set() else None
+
+    async def _resolve(
+        self,
+        ask: GithubAskRow,
+        client: RepoClient,
+        stop: asyncio.Event,
+        *,
+        resume: bool,
+        saved_delivery: GithubAskRow | None = None,
+        shutdown: bool = False,
+    ) -> str | None:
+        """One leased decision for first work, resume, lost work and errors.
+
+        Blocked asks settle and leave no postable result; a person's stop alone gets a notice.
+        A paid result stays saved until delivery, even when publication preparation fails.
+        An unknown read is retried; only confirmed unfinished work can time out.
+        The surrounding drive keeps this ask's lease until the decision is saved.
+        """
+
+        if shutdown:
+            async with self.sm.begin() as db:
+                current = await store.get(db, ask.id)
+                if current is None or current.state != "running":
+                    return None
+                if current.run_id is None and ask.id in self._spending:
+                    await store.charge_reserve(
+                        db, ask.id, owner=self.owner, markup=self.settings.billing.markup
+                    )
+                    await store.save_delivery(
+                        db,
+                        ask.id,
+                        owner=self.owner,
+                        kind="notice",
+                        payload={"body": _failed(ask)},
+                        result_state="failed",
+                        now=self.clock(),
+                    )
+                else:
+                    await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
+            return None
+
+        if saved_delivery is not None:
+            reason = await self._block_reason(ask, stop)
+            if reason == "silent":
+                async with self.sm.begin() as db:
+                    await store.finish(
+                        db,
+                        ask.id,
+                        state="stopped",
+                        now=self.clock(),
+                        owner=self.owner,
+                        delivering=True,
+                        drop_delivery=True,
+                    )
+                return None
+            if reason == "stopped":
+                async with self.sm.begin() as db:
+                    saved_delivery = await store.stop_delivery(db, ask.id, owner=self.owner)
+                if saved_delivery is None:
+                    raise _LostLease
+            return await self._post_saved(saved_delivery)
+
+        async def settle_block(reason: str) -> None:
+            stop.set()
+            async with self.sm() as db:
+                current = await store.get(db, ask.id)
+            if current is None:
+                raise _LostLease
+            if current.run_id is not None and current.environment_id is not None:
+                try:
+                    await self._run(
+                        Order(
+                            ask.id,
+                            ask.tenant_id,
+                            "review" if ask.kind == "review" else "answer",
+                            None,
+                            None,
+                            await self._left(current),
+                            (current.started_at or self.clock())
+                            + timedelta(minutes=self.settings.github_reviews.max_minutes),
+                            stop,
+                        )
+                    )
+                except (Exception, asyncio.CancelledError):
+                    async with self.sm.begin() as db:
+                        if not await store.has_recorded_run(db, ask.id, current.run_id):
+                            await store.charge_reserve(
+                                db,
+                                ask.id,
+                                owner=self.owner,
+                                markup=self.settings.billing.markup,
+                            )
+            elif current.run_context and current.run_context.get("create_sent") is True:
+                async with self.sm.begin() as db:
+                    await store.charge_reserve(
+                        db, ask.id, owner=self.owner, markup=self.settings.billing.markup
+                    )
+            if reason == "stopped":
+                await self._save_and_deliver(
+                    ask, kind="notice", payload={"body": "Stopped."}, result_state="stopped"
+                )
+            else:
+                await self._finish(ask, "stopped", note="reviews unavailable")
+
+        reason = await self._block_reason(ask, stop)
+        if reason is not None:
+            await settle_block(reason)
+            return
+        try:
+            if (
+                ask.note == "the process running it went away"
+                and ask.run_id is None
+                and ask.plain_result is None
+            ):
+                if ask.run_context and ask.run_context.get("create_sent") is True:
+                    async with self.sm.begin() as db:
+                        await store.charge_reserve(
+                            db, ask.id, owner=self.owner, markup=self.settings.billing.markup
+                        )
+                delivery = _Delivery("notice", {"body": _failed(ask)}, "failed")
+            else:
+                delivery = (
+                    await self._resume(ask, client, stop)
+                    if resume
+                    else await self._work(ask, client, stop)
+                )
+            reason = await self._block_reason(ask, stop)
+            if reason is not None:
+                await settle_block(reason)
+                return
+            await self._save_and_deliver(
+                ask,
+                kind=delivery.kind,
+                payload=delivery.payload,
+                result_state=delivery.state,
+                findings=delivery.findings,
+            )
+        except _LostLease:
+            raise
+        except Exception as error:
+            log.warning(
+                "github_reviews.resolve_failed",
+                ask_id=str(ask.id),
+                error=type(error).__name__,
+            )
+            reason = await self._block_reason(ask, stop)
+            if reason is not None:
+                await settle_block(reason)
+                return
+            async with self.sm.begin() as db:
+                current = await store.get(db, ask.id)
+                if current is None or current.state != "running":
+                    return
+                paid = current.run_id is not None or current.plain_result is not None
+                retry = (
+                    paid
+                    or isinstance(error, _UnknownProviderRead)
+                    or (
+                        (passing(error) or (isinstance(error, NotStarted) and error.later))
+                        and self.clock() - ask.created_at < _RETRY_FOR
+                    )
+                )
+                if retry:
+                    await store.put_back(db, ask.id, owner=self.owner, keep_run=paid)
+                elif ask.id in self._spending:
+                    await store.charge_reserve(
+                        db, ask.id, owner=self.owner, markup=self.settings.billing.markup
+                    )
+            if not retry:
+                await self._save_and_deliver(
+                    ask,
+                    kind="notice",
+                    payload={"body": _failed(ask, error)},
+                    result_state="failed",
+                )
+            elif isinstance(error, NotStarted):
+                await self._quietly(ask, self._say(ask, _WAITING))
+
     async def _drive(
         self,
         ask: GithubAskRow,
@@ -652,9 +777,7 @@ class ReviewRunner:
         self._running[ask.id] = stop
         lock = self._claim_locks.setdefault(ask.id, asyncio.Lock())
         kept = self.clock()
-        work = asyncio.create_task(
-            self._resume(ask, client, stop) if resume else self._work(ask, client, stop)
-        )
+        work = asyncio.create_task(self._resolve(ask, client, stop, resume=resume))
         try:
             while not work.done():
                 await asyncio.wait({work}, timeout=self.heartbeat_s)
@@ -733,14 +856,15 @@ class ReviewRunner:
         if ask.status_comment_id is not None:
             await self._working(ask, sha)
 
-    async def _work(self, ask: GithubAskRow, client: RepoClient, stop: asyncio.Event) -> None:
+    async def _work(self, ask: GithubAskRow, client: RepoClient, stop: asyncio.Event) -> _Delivery:
         pr = await client.pull_request(ask.pr_number)
         what = "review" if ask.kind == "review" else "answer"
         if ask.status_comment_id is None:
             await self._working(ask, pr.head_sha)
         if await self._left(ask) < _MIN_USD:
-            await self._ended(ask, pr.head_sha, "over_budget")
-            return
+            ended = self._ended(ask, pr.head_sha, "over_budget")
+            assert ended is not None
+            return ended
         # A change from another person's fork or someone who cannot push stays text.
         trusted = pr.authors_own_code and await client.can_push(
             user_id=pr.author_id, login=pr.author_login
@@ -750,23 +874,21 @@ class ReviewRunner:
         except RepoTooLarge:
             async with self.sm.begin() as db:
                 await store.note(db, ask.id, owner=self.owner, note="too large")
-            return await self._save_and_deliver(
-                ask,
-                kind="notice",
-                payload={"body": f"No {what}: this repository or change is too large for me."},
-                result_state="failed",
+            return _Delivery(
+                "notice",
+                {"body": f"No {what}: this repository or change is too large for me."},
+                "failed",
             )
         except _MovingHead:
             async with self.sm.begin() as db:
                 await store.note(db, ask.id, owner=self.owner, note="head kept moving")
-            return await self._save_and_deliver(
-                ask,
-                kind="notice",
-                payload={
+            return _Delivery(
+                "notice",
+                {
                     "body": f"No {what}: the pull request changed while I read it. "
                     "Ask again when it settles."
                 },
-                result_state="failed",
+                "failed",
             )
         async with self.sm.begin() as db:
             await store.note(
@@ -778,11 +900,12 @@ class ReviewRunner:
             )
         deadline = self.clock() + timedelta(minutes=self.settings.github_reviews.max_minutes)
         if ask.kind == "review":
-            await self._review(ask, client, material, stop, deadline)
-        else:
-            await self._answer(ask, client, material, stop, deadline)
+            return await self._review(ask, client, material, stop, deadline)
+        return await self._answer(ask, client, material, stop, deadline)
 
-    async def _resume(self, ask: GithubAskRow, client: RepoClient, stop: asyncio.Event) -> None:
+    async def _resume(
+        self, ask: GithubAskRow, client: RepoClient, stop: asyncio.Event
+    ) -> _Delivery:
         """Finish a saved run or plain result against the commit and inventory it read."""
         context = ask.run_context
         deadline = (ask.started_at or self.clock()) + timedelta(
@@ -804,12 +927,12 @@ class ReviewRunner:
                 )
             )
             outcome = "stopped" if result.outcome == "done" else result.outcome
-            await self._ended(ask, ask.head_sha or "", outcome)
-            return
+            ended = self._ended(ask, ask.head_sha or "", outcome)
+            assert ended is not None
+            return ended
         if ask.kind == "review":
-            await self._review(ask, client, None, stop, deadline, context=context)
-        else:
-            await self._answer(ask, client, None, stop, deadline, context=context)
+            return await self._review(ask, client, None, stop, deadline, context=context)
+        return await self._answer(ask, client, None, stop, deadline, context=context)
 
     async def _left(self, ask: GithubAskRow) -> Decimal:
         """The limit for this run, excluding only what other runs have spent."""
@@ -928,6 +1051,8 @@ class ReviewRunner:
                     ),
                 )
             raise
+        if answer.confirmed == "unknown":
+            raise _UnknownProviderRead
         if not answer.cost.native_id:
             return answer
         async with self.sm.begin() as db:
@@ -939,7 +1064,8 @@ class ReviewRunner:
                 run=answer.cost,
                 plain_result=(
                     {"outcome": answer.outcome, "text": answer.text}
-                    if current.run_id is None and current.environment_id is None
+                    if answer.outcome == "done"
+                    or (current.run_id is None and current.environment_id is None)
                     else None
                 ),
                 markup=self.settings.billing.markup,
@@ -963,10 +1089,10 @@ class ReviewRunner:
                 raise _LostLease
         self._spending.add(ask_id)
 
-    async def _ended(self, ask: GithubAskRow, sha: str, outcome: Outcome) -> bool:
-        """Say why a run gave no result, and end the ask. False when it gave one."""
+    def _ended(self, ask: GithubAskRow, sha: str, outcome: Outcome) -> _Delivery | None:
+        """Describe a terminal run with no publishable result."""
         if outcome == "done":
-            return False
+            return None
         what = "review" if ask.kind == "review" else "answer"
         limits = self.settings.github_reviews
         why = {
@@ -979,13 +1105,7 @@ class ReviewRunner:
             if outcome == "stopped"
             else f"No {what} for `{sha[:8]}`: {why[outcome]}. Ask again to retry."
         )
-        await self._save_and_deliver(
-            ask,
-            kind="notice",
-            payload={"body": text},
-            result_state=outcome,
-        )
-        return True
+        return _Delivery("notice", {"body": text}, outcome)
 
     async def _review(
         self,
@@ -996,7 +1116,7 @@ class ReviewRunner:
         deadline: datetime,
         *,
         context: Mapping[str, object] | None = None,
-    ) -> None:
+    ) -> _Delivery:
         async with self.sm() as db:
             last = await store.last_review(db, repo_id=ask.repo_id, pr_number=ask.pr_number)
         earlier = [Finding.model_validate(f) for f in (last.findings if last else None) or []]
@@ -1046,18 +1166,13 @@ class ReviewRunner:
                 started=partial(self._under_way, ask, sha),
             ),
         )
-        if await self._ended(ask, sha, result.outcome):
-            return
+        ended = self._ended(ask, sha, result.outcome)
+        if ended is not None:
+            return ended
         review = read_review(result.text)
         if review is None:
             notice = f"No review for `{sha[:8]}`: I could not read the result. Ask again to retry."
-            await self._save_and_deliver(
-                ask,
-                kind="notice",
-                payload={"body": notice},
-                result_state="failed",
-            )
-            return
+            return _Delivery("notice", {"body": notice}, "failed")
         try:
             moved = (await client.pull_request(ask.pr_number)).head_sha != sha
         except httpx.HTTPError:
@@ -1077,10 +1192,9 @@ class ReviewRunner:
         flat = publish.without_lines(request, review)
         primary_counts: dict[str, int] = {}
         fallback_counts: dict[str, int] = {}
-        await self._save_and_deliver(
-            ask,
-            kind="review",
-            payload={
+        return _Delivery(
+            "review",
+            {
                 "primary": request.payload(counts=primary_counts),
                 "fallback": flat.payload(counts=fallback_counts),
                 "expected_raw": request.expected_raw,
@@ -1089,8 +1203,8 @@ class ReviewRunner:
                     "fallback": _safety_step(fallback_counts),
                 },
             },
-            result_state="done",
-            findings=_standing(review, earlier),
+            "done",
+            _standing(review, earlier),
         )
 
     async def _answer(
@@ -1102,7 +1216,7 @@ class ReviewRunner:
         deadline: datetime,
         *,
         context: Mapping[str, object] | None = None,
-    ) -> None:
+    ) -> _Delivery:
         if material is not None:
             sha = material.pr.head_sha
             prompt = prompts.ASK.format(
@@ -1138,16 +1252,12 @@ class ReviewRunner:
         outcome: Outcome = (
             "failed" if answer.outcome == "done" and not answer.text.strip() else answer.outcome
         )
-        if await self._ended(ask, sha, outcome):
-            return
+        ended = self._ended(ask, sha, outcome)
+        if ended is not None:
+            return ended
         counts: dict[str, int] = {}
         body = publish.build_answer(answer.text, ask.id, counts=counts)
-        await self._save_and_deliver(
-            ask,
-            kind="answer",
-            payload={"body": body, "safety_step": _safety_step(counts)},
-            result_state="done",
-        )
+        return _Delivery("answer", {"body": body, "safety_step": _safety_step(counts)}, "done")
 
 
 def _standing(review: Review, earlier: list[Finding]) -> list[Mapping[str, object]]:

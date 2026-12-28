@@ -155,7 +155,7 @@ def test_every_posted_text_has_a_finishing_or_trusted_status_path() -> None:
             "_deliver",
             "f'Done: [the review of `{sha}`]({url}).'",
         ): "Fixed words use a commit id and result link from GitHub.",
-        ("_broke", "_WAITING"): "The waiting sentence is a constant.",
+        ("_resolve", "_WAITING"): "The waiting sentence is a constant.",
         (
             "_working",
             "text",
