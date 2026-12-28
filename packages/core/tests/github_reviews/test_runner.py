@@ -1667,6 +1667,9 @@ async def test_saved_delivery_and_lost_ask_drop_run_context(world: World) -> Non
                 owner=owner,
                 run_context={"sha": SHA, "changed": ["a.py"], "anchors": {"a.py": [2]}},
             )
+        await store.note(
+            db, delivered, owner=owner, plain_result={"outcome": "done", "text": "Paid text"}
+        )
         assert await store.save_delivery(
             db,
             delivered,
@@ -1678,6 +1681,9 @@ async def test_saved_delivery_and_lost_ask_drop_run_context(world: World) -> Non
         )
         await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
     assert (await world.row(delivered)).run_context is None
+    assert (await world.row(delivered)).plain_result == {
+        "outcome": "done", "text": "Paid text"
+    }
     assert (await world.row(delivered)).delivery_payload == {"body": "some text"}
     assert (await world.row(lost)).run_context is None
 
