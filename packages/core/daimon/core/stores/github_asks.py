@@ -16,6 +16,7 @@ from typing import Any, Literal, cast
 from daimon.core._models import GithubAsk, GithubAskRun
 from daimon.core.pricing import UsageTokens
 from daimon.core.stores import tenant_ledger, usage_events
+from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import (
     ColumnElement,
@@ -161,7 +162,11 @@ async def queued(session: AsyncSession, *, limit: int) -> list[GithubAskRow]:
     """Waiting asks, oldest first; a stop goes before everything else."""
     rows = await session.scalars(
         select(GithubAsk)
-        .where(GithubAsk.state == "queued", GithubAsk.cleanup_pending.is_(False))
+        .where(
+            GithubAsk.state == "queued",
+            GithubAsk.cleanup_pending.is_(False),
+            GithubAsk.tenant_id.in_(live_tenant_ids()),
+        )
         .order_by(case((GithubAsk.kind == "stop", 0), else_=1), GithubAsk.created_at)
         .limit(limit)
     )
@@ -172,7 +177,7 @@ async def deliveries(session: AsyncSession, *, limit: int) -> list[GithubAskRow]
     """Saved results and notices that GitHub has not taken yet."""
     rows = await session.scalars(
         select(GithubAsk)
-        .where(GithubAsk.state == "delivering")
+        .where(GithubAsk.state == "delivering", GithubAsk.tenant_id.in_(live_tenant_ids()))
         .order_by(GithubAsk.created_at)
         .limit(limit)
     )
