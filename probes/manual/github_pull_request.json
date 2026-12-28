@@ -1,0 +1,11 @@
+{
+  "a comment on a line outside the diff is refused": 422,
+  "a stale commit with a line comment is refused": 422,
+  "a stale commit without line comments is accepted": 200,
+  "a review without a commit is accepted": 200,
+  "folders at the top of the archive": 1,
+  "the diff comes as text": true,
+  "the head names its repository and that repository's owner by number": true,
+  "the permission answer has a base permission and a role": true,
+  "the permission answer names the account by number": true
+}

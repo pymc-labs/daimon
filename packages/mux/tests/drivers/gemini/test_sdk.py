@@ -10,6 +10,8 @@ import httpx
 import pytest
 from google import genai
 from google.genai.types import HttpOptions, HttpRetryOptions
+from mux.contracts.ids import Scope
+from mux.drivers.gemini.completions import GeminiCompletions
 from mux.drivers.gemini.transport import (
     API_REVISION,
     MAX_LISTED_FILES,
@@ -24,6 +26,37 @@ from mux.drivers.gemini.transport import (
 )
 from mux.errors import ProviderError
 from pydantic import JsonValue
+
+
+async def test_plain_generation_request_sends_no_tool_or_agent() -> None:
+    sent: list[dict[str, JsonValue]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "Read it."}]}}],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 3},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = genai.Client(
+            api_key="offline-fixture",
+            http_options=HttpOptions(
+                httpx_async_client=http, retry_options=HttpRetryOptions(attempts=1)
+            ),
+        )
+        result = await GeminiCompletions(client).complete(
+            Scope.platform(reason="test"), "gemini-4-neon", "", "Changed code as text", 500
+        )
+        await client.aio.aclose()
+    assert result.text == "Read it."
+    assert len(sent) == 1
+    assert not {"tools", "toolConfig", "agent", "environment"} & set(sent[0])
+    config = sent[0].get("generationConfig")
+    assert not isinstance(config, dict) or "tools" not in config
 
 
 @pytest.mark.asyncio
@@ -727,6 +760,57 @@ async def test_a_refused_request_with_a_body_or_a_plain_read_keeps_no_reason(cal
                 await SDKTransport(client).get("i1")
         assert exc.value.native_error_code == "http_400"
         assert exc.value.native_message is None
+        await client.aio.aclose()
+
+
+@pytest.mark.parametrize("body", [REFUSED_REOPEN, {"error": {"code": 503}}, None])
+async def test_a_503_create_labels_an_error_body_without_echoing_it(
+    body: dict[str, JsonValue] | None,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json=body) if body is not None else httpx.Response(503)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = genai.Client(
+            api_key="offline-fixture",
+            http_options=HttpOptions(
+                httpx_async_client=http, retry_options=HttpRetryOptions(attempts=1)
+            ),
+        )
+        with pytest.raises(ProviderError) as exc:
+            await SDKTransport(client).create(
+                {"agent": "antigravity-preview-05-2026", "input": "unquoted private prompt"}
+            )
+        assert exc.value.native_message is None
+        assert exc.value.native_param == ("error_body" if body is not None else None)
+        await client.aio.aclose()
+
+
+@pytest.mark.parametrize(
+    ("response", "explicit"),
+    [
+        (httpx.Response(503, json={"error": {"code": 503}}), True),
+        (httpx.Response(503), False),
+        (httpx.Response(503, text="<html>503</html>"), False),
+        (httpx.Response(503, json={}), False),
+    ],
+)
+async def test_plain_completion_labels_only_an_explicit_json_503_error(
+    response: httpx.Response, explicit: bool
+) -> None:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as http:
+        client = genai.Client(
+            api_key="offline-fixture",
+            http_options=HttpOptions(
+                httpx_async_client=http, retry_options=HttpRetryOptions(attempts=1)
+            ),
+        )
+        with pytest.raises(ProviderError) as raised:
+            await GeminiCompletions(client).complete(
+                Scope.platform(reason="test"), "gemini-4-neon", "", "private prompt", 500
+            )
+        assert raised.value.native_param == ("error_body" if explicit else None)
+        assert raised.value.native_message is None
         await client.aio.aclose()
 
 
