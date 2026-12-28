@@ -470,7 +470,12 @@ esac""",
 
 
 def test_a_script_reaches_the_vm_whole_with_its_settings_and_input(runner: Runner) -> None:
-    runner.stub("gcloud", '[ "$3" = vm ] && [ "${@: -2:1}" = --command ] && exec sh -c "${@: -1}"')
+    # gcloud asks before it drops an old SSH key, and reads the answer from the script's input.
+    runner.stub(
+        "gcloud",
+        """case "$*" in *" --quiet "*) ;; *) read -r answer ;; esac
+[ "$3" = vm ] && [ "${@: -2:1}" = --command ] && exec sh -c "${@: -1}\"""",
+    )
     runner.stub("sudo", 'exec env "$@"')
     script = runner.home / "remote.sh"
     script.write_text("read -r word\necho \"it's $NAME: $word\" # it's a comment\n")
