@@ -333,6 +333,42 @@ def _controls(rendered: str) -> dict[str, object]:
     return parsed
 
 
+@pytest.mark.parametrize("private", [False, True], ids=["shared", "private"])
+@pytest.mark.parametrize("handle", [False, True], ids=["no handle", "handle"])
+@pytest.mark.parametrize("account", [False, True], ids=["no account", "account"])
+def test_controls_line_is_json_for_every_responder_shape(
+    private: bool, handle: bool, account: bool
+) -> None:
+    rendered = render_turn_origin(
+        _origin(),
+        effective_is_admin=False,
+        private=private,
+        responder_handle="@daimon" if handle else None,
+        responder_account=(
+            ResponderAccount(user_id="U0WS1BOT", mention="<@U0WS1BOT>") if account else None
+        ),
+    )
+
+    assert _controls(rendered)["origin_context_id"] == str(_origin().id)
+    assert "Pass origin_context_id to every tool that takes it." in rendered
+
+
+def test_private_controls_survive_session_loss_as_one_block() -> None:
+    from daimon.core.turn_origin import with_session_loss
+
+    rendered = render_turn_origin(_origin(), effective_is_admin=False, private=True)
+    assert _controls(rendered)["origin_context_id"] == str(_origin().id)
+    assert "Pass origin_context_id to every tool that takes it." in rendered
+
+    recovered = with_session_loss(rendered, SessionState(state="replaced"), ["hand-off summary"])
+    assert recovered.count("<turn_controls>") == 1
+    assert _controls(recovered)["session_state"] == {
+        "state": "replaced",
+        "applied": [],
+        "lost": ["hand-off summary"],
+    }
+
+
 def test_controls_omit_continuity_blocks_and_their_instructions_on_an_ordinary_turn() -> None:
     rendered = render_turn_origin(_origin(), effective_is_admin=False)
 
