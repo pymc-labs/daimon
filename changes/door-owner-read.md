@@ -1,3 +1,5 @@
-- **The door recognizes a job's owner read.** `daimon-door` 0.8.0 reads the `owner_read`
-  operation and runs it only on a read tool. It is for a job Daimon has verified can only read
-  and report to its owner. Daimon does not send it yet; an older server refuses it.
+- **Private jobs can search their owner's whole Drive.** `daimon-door` 0.8.0 accepts
+  `owner_read` on read tools. Daimon signs `google_workspace_read` with that operation
+  only for a proven private job in its owner's private chat; other reads keep `read`.
+  Update data servers to `daimon-door` 0.8.0 or later and admit `owner_read` for Drive
+  search before upgrading Daimon. Older servers refuse the operation.
