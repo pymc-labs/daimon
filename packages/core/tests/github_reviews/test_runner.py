@@ -67,10 +67,10 @@ async def _hang[T](action: Awaitable[T], what: str) -> T:
         return await action
 
 
-def test_recovery_docstring_names_the_plain_call_limit() -> None:
+def test_recovery_docstring_names_saved_plain_results() -> None:
     words = runner_module.__doc__ or ""
     assert "Saved background agent runs are reattached" in words
-    assert "Plain model calls have no run id" in words
+    assert "A plain model result is saved with its cost" in words
 
 
 FINDING = {"path": "a.py", "line": 2, "severity": "must_fix", "title": "Wrong sign", "body": "b"}
@@ -808,8 +808,15 @@ async def test_lost_preparation_logs_its_id_without_one_shot_post(world: World) 
     assert len(world.github.comments) == 1, "only the saved delivery posts"
 
 
-async def test_plain_cost_record_before_lost_delivery_is_not_charged_again(world: World) -> None:
-    ask_id = await world.ask()
+@pytest.mark.parametrize("recovery", ["lost", "orderly"])
+@pytest.mark.parametrize(
+    ("kind", "text"),
+    [("review", review_text(FINDING)), ("question", "The answer.")],
+)
+async def test_plain_result_and_cost_survive_recovery_without_another_call(
+    world: World, recovery: str, kind: str, text: str
+) -> None:
+    ask_id = await world.ask(kind)
     owner = uuid.uuid4()
     async with world.sm.begin() as db:
         assert isinstance(
@@ -825,8 +832,18 @@ async def test_plain_cost_record_before_lost_delivery_is_not_charged_again(world
             GithubAskRow,
         )
         assert await store.mark_create_sent(db, ask_id, owner=owner, needs_environment=False)
+        assert await store.note(
+            db,
+            ask_id,
+            owner=owner,
+            run_context=(
+                {"sha": SHA, "changed": ["a.py"], "unavailable": [], "anchors": {}}
+                if kind == "review"
+                else {"sha": SHA}
+            ),
+        )
         cost = RunCost(
-            step="review",
+            step="review" if kind == "review" else "answer",
             provider="gemini",
             model="gemini-4-neon",
             native_id="plain:one",
@@ -839,6 +856,7 @@ async def test_plain_cost_record_before_lost_delivery_is_not_charged_again(world
             tenant_id=world.tenant_id,
             owner=owner,
             run=cost,
+            plain_result={"outcome": "done", "text": text},
         )
         assert await store.record_run(
             db,
@@ -847,15 +865,32 @@ async def test_plain_cost_record_before_lost_delivery_is_not_charged_again(world
             owner=owner,
             run=cost,
         )
-    assert (await world.row(ask_id)).run_context == {}
+    assert (await world.row(ask_id)).run_context == (
+        {"sha": SHA, "changed": ["a.py"], "unavailable": [], "anchors": {}}
+        if kind == "review"
+        else {"sha": SHA}
+    )
+    assert (await world.row(ask_id)).plain_result == {
+        "outcome": "done",
+        "text": text,
+    }
     async with world.sm.begin() as db:
-        await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
+        if recovery == "lost":
+            await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
+        else:
+            assert await store.put_back(db, ask_id, owner=owner, keep_run=True)
     row = await world.row(ask_id)
     assert row.cost_usd == Decimal("0.005") and not row.cost_estimated
-    assert row.state == "delivering" and row.delivery_kind == "notice"
-    await world.drain(world.runner(Model([])))
-    assert (await world.row(ask_id)).state == "failed"
-    assert "failed on our side" in world.github.comments[100]
+    assert row.state == "queued" and row.plain_result is not None
+    model = Model([])
+    await world.drain(world.runner(model))
+    assert model.orders == []
+    assert (await world.row(ask_id)).state == "done"
+    if kind == "review":
+        assert "Wrong sign" in world.github.reviews[0]["body"]
+    else:
+        assert "The answer." in str((await world.row(ask_id)).delivery_payload)
+    assert (await world.row(ask_id)).plain_result is None
 
 
 @pytest.mark.parametrize("reason", ["stop", "deadline"])
@@ -1437,10 +1472,12 @@ async def test_erasure_removes_active_run_context(world: World) -> None:
             ask_id,
             owner=owner,
             run_context={"sha": SHA, "prompt": "private question sentinel"},
+            plain_result={"outcome": "done", "text": "private question sentinel"},
         )
         await store.forget_person(db, github_user_id=5)
     row = await world.row(ask_id)
     assert row.run_context is None
+    assert row.plain_result is None
     assert "private question sentinel" not in row.model_dump_json()
 
 

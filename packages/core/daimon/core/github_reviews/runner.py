@@ -1,10 +1,10 @@
 """Run the asks: check the person, reserve the money, drive a worker, post the result.
 
 One scheduler process runs them, a task per ask, so a long review holds nothing else back.
-Saved background agent runs are reattached after a restart. Plain model calls have no run id,
-so a crash after settlement but before saving the result ends with a failure notice; an
-orderly shutdown may repeat and charge the call. Finished publication payloads are kept
-until GitHub accepts them or their delivery window ends."""
+Saved background agent runs are reattached after a restart.
+A plain model result is saved with its cost, so a restart finishes publication without
+another model call.
+Finished publication payloads are kept until GitHub accepts them or their delivery window ends."""
 
 from __future__ import annotations
 
@@ -566,7 +566,7 @@ class ReviewRunner:
             await self._finish(ask, "failed", note=why)
 
     async def _take(self, ask: GithubAskRow) -> None:
-        if ask.run_id is not None:
+        if ask.run_id is not None or ask.plain_result is not None:
             async with self.sm.begin() as db:
                 resumed = await store.claim_resume(db, ask.id, owner=self.owner, now=self.clock())
             if resumed is None:
@@ -767,7 +767,7 @@ class ReviewRunner:
             await self._answer(ask, client, material, stop, deadline)
 
     async def _resume(self, ask: GithubAskRow, client: RepoClient, stop: asyncio.Event) -> None:
-        """Follow the saved run against the exact commit and line inventory it read."""
+        """Finish a saved run or plain result against the commit and inventory it read."""
         context = ask.run_context
         deadline = (ask.started_at or self.clock()) + timedelta(
             minutes=self.settings.github_reviews.max_minutes
@@ -873,6 +873,13 @@ class ReviewRunner:
             current = await store.get(db, order.ask_id)
         if current is None:
             raise _LostLease
+        if current.plain_result is not None:
+            outcome = cast(Outcome, current.plain_result["outcome"])
+            return Answer(
+                outcome,
+                cast(str, current.plain_result["text"]),
+                RunCost(step=order.step, provider="", model="", native_id="", outcome=outcome),
+            )
         if order.stop.is_set() and current.run_id is None:
             return Answer(
                 "stopped",
@@ -914,6 +921,11 @@ class ReviewRunner:
                 tenant_id=order.tenant_id,
                 owner=self.owner,
                 run=answer.cost,
+                plain_result=(
+                    {"outcome": answer.outcome, "text": answer.text}
+                    if current.run_id is None and current.environment_id is None
+                    else None
+                ),
                 markup=self.settings.billing.markup,
             )
         self._spending.discard(order.ask_id)

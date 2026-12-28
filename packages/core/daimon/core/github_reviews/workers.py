@@ -327,18 +327,27 @@ class NeonWorker:
             raise NotStarted("the deployment has no Gemini key")
         assert isinstance(transport, EnvironmentTransport)
         unconfirmed = False
+        missing = False
+        initial: dict[str, JsonValue] | None
         try:
             try:
                 initial = await _bounded(transport.get(run_id))
             except ProviderError as error:
                 if error.category == "not_found":
                     initial = {"status": "failed"}
+                    missing = True
                 elif error.retryable:
                     initial = None
                 else:
                     raise
             return await self._follow(
-                transport, order, environment, run_id, time.monotonic(), initial=initial
+                transport,
+                order,
+                environment,
+                run_id,
+                time.monotonic(),
+                initial=initial,
+                missing=missing,
             )
         except CancellationUnconfirmed:
             unconfirmed = True
@@ -366,6 +375,7 @@ class NeonWorker:
         started: float,
         *,
         initial: dict[str, JsonValue] | None = None,
+        missing: bool = False,
     ) -> Answer:
         live: dict[str, JsonValue] = {}
         last_usage_at = time.monotonic()
@@ -393,7 +403,7 @@ class NeonWorker:
                 await asyncio.sleep(self.poll_s)
 
         watcher = asyncio.create_task(watch())
-        why: Outcome | None = None
+        why: Outcome | None = "stopped" if missing and order.stop.is_set() else None
         reading: asyncio.Task[dict[str, JsonValue]] | None = None
         status_update: asyncio.Future[None] | None = None
         saved: asyncio.Future[None] = asyncio.ensure_future(order.holds(environment, run_id))

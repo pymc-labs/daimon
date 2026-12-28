@@ -1938,6 +1938,7 @@ class GithubAsk(Base):
     environment_id: Mapped[str | None]
     run_id: Mapped[str | None]
     run_context: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    plain_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     cleanup_pending: Mapped[FalseFlag]
     status_comment_id: Mapped[int | None] = mapped_column(BigInteger)
     result_url: Mapped[str | None]

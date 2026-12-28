@@ -98,6 +98,7 @@ class GithubAskRow(BaseModel):
     environment_id: str | None
     run_id: str | None
     run_context: dict[str, Any] | None
+    plain_result: dict[str, Any] | None
     cleanup_pending: bool
     status_comment_id: int | None
     result_url: str | None
@@ -312,6 +313,7 @@ async def save_delivery(
     row.delivery_expires_at = now + timedelta(hours=24)
     row.reserved_usd = Decimal(0)
     row.run_context = None
+    row.plain_result = None
     row.cleanup_pending = row.environment_id is not None
     row.lease_owner = None
     row.lease_expires_at = None
@@ -419,10 +421,14 @@ async def _refuse(
 async def claim_resume(
     session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID, now: datetime
 ) -> GithubAskRow | None:
-    """Take an existing paid run without another admission or monthly reservation."""
+    """Take an existing run or paid plain result without another admission or reservation."""
     row = await session.scalar(
         select(GithubAsk)
-        .where(GithubAsk.id == ask_id, GithubAsk.state == "queued", GithubAsk.run_id.is_not(None))
+        .where(
+            GithubAsk.id == ask_id,
+            GithubAsk.state == "queued",
+            or_(GithubAsk.run_id.is_not(None), GithubAsk.plain_result.is_not(None)),
+        )
         .with_for_update(skip_locked=True)
     )
     if row is None:
@@ -529,6 +535,7 @@ async def record_run(
     tenant_id: uuid.UUID,
     owner: uuid.UUID,
     run: RunCost,
+    plain_result: dict[str, str] | None = None,
     markup: Decimal = Decimal(1),
 ) -> bool:
     """Settle a run on the ask and workspace in the runner's transaction, once."""
@@ -543,6 +550,8 @@ async def record_run(
     )
     if ask is None:
         return False
+    if plain_result is not None:
+        ask.plain_result = without_nul(plain_result)
     if ask.run_context and "create_sent" in ask.run_context:
         ask.run_context = {
             key: value for key, value in ask.run_context.items() if key != "create_sent"
@@ -695,7 +704,13 @@ async def put_back(
             run_id=GithubAsk.run_id,
             run_context=GithubAsk.run_context
             if keep_run
-            else case((GithubAsk.run_id.is_not(None), GithubAsk.run_context), else_=None),
+            else case(
+                (
+                    or_(GithubAsk.run_id.is_not(None), GithubAsk.plain_result.is_not(None)),
+                    GithubAsk.run_context,
+                ),
+                else_=None,
+            ),
         )
     )
     return bool(cast(CursorResult[Any], back).rowcount)
@@ -741,6 +756,7 @@ async def finish(
             result_url=result_url,
             question="",
             run_context=None,
+            plain_result=None,
             finished_at=now,
             reserved_usd=0,
             lease_owner=None,
@@ -754,7 +770,7 @@ async def finish(
 async def take_lost(
     session: AsyncSession, *, now: datetime, markup: Decimal = Decimal(1)
 ) -> list[GithubAskRow]:
-    """Requeue known provider runs; end only work that never saved a run id."""
+    """Requeue saved runs and plain results; end work without either."""
     rows = (
         await session.scalars(
             select(GithubAsk)
@@ -766,7 +782,7 @@ async def take_lost(
         )
     ).all()
     for ask in rows:
-        if ask.run_id is not None:
+        if ask.run_id is not None or ask.plain_result is not None:
             ask.state = "queued"
             # The live run still holds its full monthly reservation.
             ask.lease_owner = None
@@ -848,6 +864,7 @@ async def forget_person(session: AsyncSession, *, github_user_id: int) -> None:
                 (GithubAsk.state == "delivering", None), else_=GithubAsk.lease_expires_at
             ),
             delivery_payload=None,
+            plain_result=None,
             delivery_kind=None,
             delivery_result_state=None,
             delivery_expires_at=None,
