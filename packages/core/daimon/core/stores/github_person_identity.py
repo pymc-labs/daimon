@@ -90,7 +90,8 @@ async def holders_for_number(
     )
     pending = await session.execute(
         select(
-            PendingIdentityLink.platform, PendingIdentityLink.platform_user_id,
+            PendingIdentityLink.platform,
+            PendingIdentityLink.platform_user_id,
             PlatformPrincipal.account_id,
         )
         .outerjoin(
@@ -109,18 +110,26 @@ async def holders_for_number(
     )
     found = {GitHubHolder(account_id) for account_id in (*attached, *signed_in)}
     found.update(
-        GitHubHolder(row.account_id) if row.account_id is not None
+        GitHubHolder(row.account_id)
+        if row.account_id is not None
         else GitHubHolder(None, row.platform, row.platform_user_id)
         for row in pending
     )
-    return tuple(sorted(
-        found, key=lambda h: (str(h.account_id or ""), h.platform or "", h.platform_user_id or "")
-    ))
+    return tuple(
+        sorted(
+            found,
+            key=lambda h: (str(h.account_id or ""), h.platform or "", h.platform_user_id or ""),
+        )
+    )
 
 
 async def other_holder(
-    session: AsyncSession, *, tenant_id: uuid.UUID, github_user_id: int,
-    account_id: uuid.UUID | None = None, platform: str | None = None,
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    github_user_id: int,
+    account_id: uuid.UUID | None = None,
+    platform: str | None = None,
     platform_user_ids: Collection[str] = (),
 ) -> GitHubHolder | None:
     for holder in await holders_for_number(
@@ -129,7 +138,8 @@ async def other_holder(
         if account_id is not None and holder.account_id == account_id:
             continue
         if (
-            holder.account_id is None and holder.platform == platform
+            holder.account_id is None
+            and holder.platform == platform
             and holder.platform_user_id in platform_user_ids
         ):
             continue
@@ -138,20 +148,36 @@ async def other_holder(
 
 
 async def require_available(
-    session: AsyncSession, *, tenant_id: uuid.UUID, github_user_id: int,
-    account_id: uuid.UUID | None = None, platform: str | None = None,
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    github_user_id: int,
+    account_id: uuid.UUID | None = None,
+    platform: str | None = None,
     platform_user_ids: Collection[str] = (),
 ) -> None:
     await lock_number(session, tenant_id=tenant_id, github_user_id=github_user_id)
-    if await other_holder(session, tenant_id=tenant_id, github_user_id=github_user_id,
-                          account_id=account_id, platform=platform,
-                          platform_user_ids=platform_user_ids) is not None:
+    if (
+        await other_holder(
+            session,
+            tenant_id=tenant_id,
+            github_user_id=github_user_id,
+            account_id=account_id,
+            platform=platform,
+            platform_user_ids=platform_user_ids,
+        )
+        is not None
+    ):
         raise GitHubNumberHeld
 
 
 async def pair_target(
-    session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID | None,
-    platform: str | None, platform_user_id: str | None,
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID | None,
+    platform: str | None,
+    platform_user_id: str | None,
 ) -> uuid.UUID | None:
     """Resolve an operator's target within one live workspace, or hold it for later."""
     tenant = await session.get(Tenant, tenant_id)
@@ -163,11 +189,13 @@ async def pair_target(
         account = await session.get(Account, account_id)
         if account is None or account.tenant_id != tenant_id:
             raise ValueError("Account not found in this workspace. Choose a member here.")
-        foreign = await session.scalar(select(PlatformPrincipal.id).where(
-            PlatformPrincipal.tenant_id == tenant_id,
-            PlatformPrincipal.account_id == account_id,
-            PlatformPrincipal.foreign_home_id.is_not(None),
-        ))
+        foreign = await session.scalar(
+            select(PlatformPrincipal.id).where(
+                PlatformPrincipal.tenant_id == tenant_id,
+                PlatformPrincipal.account_id == account_id,
+                PlatformPrincipal.foreign_home_id.is_not(None),
+            )
+        )
         if foreign is not None:
             raise ValueError(
                 "This person is from another organisation. Pair a member here instead."
@@ -177,11 +205,13 @@ async def pair_target(
         raise ValueError("Give an account or a platform and user ID.")
     if platform != tenant.platform:
         raise ValueError("Use this workspace's chat platform and a member's user ID.")
-    principal = await session.scalar(select(PlatformPrincipal).where(
-        PlatformPrincipal.tenant_id == tenant_id,
-        PlatformPrincipal.platform == platform,
-        PlatformPrincipal.external_id == platform_user_id,
-    ))
+    principal = await session.scalar(
+        select(PlatformPrincipal).where(
+            PlatformPrincipal.tenant_id == tenant_id,
+            PlatformPrincipal.platform == platform,
+            PlatformPrincipal.external_id == platform_user_id,
+        )
+    )
     if principal is not None and principal.foreign_home_id is not None:
         raise ValueError("This person is from another organisation. Pair a member here instead.")
     return principal.account_id if principal is not None else None
@@ -272,15 +302,21 @@ async def pair(
     made_by: uuid.UUID,
 ) -> None:
     number = external_ids.normal_value(external_ids.GITHUB, str(github_user_id))
-    await require_available(
-        session, tenant_id=tenant_id, github_user_id=github_user_id,
-        account_id=account_id, platform=platform,
-        platform_user_ids=(platform_user_id,) if platform_user_id is not None else (),
-    )
-    await pair_target(
-        session, tenant_id=tenant_id, account_id=account_id,
+    await lock_number(session, tenant_id=tenant_id, github_user_id=github_user_id)
+    account_id = await pair_target(
+        session,
+        tenant_id=tenant_id,
+        account_id=account_id,
         platform=platform if account_id is None else None,
         platform_user_id=platform_user_id if account_id is None else None,
+    )
+    await require_available(
+        session,
+        tenant_id=tenant_id,
+        github_user_id=github_user_id,
+        account_id=account_id,
+        platform=platform,
+        platform_user_ids=(platform_user_id,) if platform_user_id is not None else (),
     )
     if account_id is not None and platform is not None:
         tenant = await session.get(Tenant, tenant_id)
@@ -346,8 +382,12 @@ async def unpair_pending(
 
 
 async def unpair_person(
-    session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID | None,
-    platform: str | None, platform_user_id: str | None,
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID | None,
+    platform: str | None,
+    platform_user_id: str | None,
 ) -> bool:
     """Remove attached and held pairings for the same chat person."""
     removed = await unpair(session, account_id=account_id) if account_id is not None else False
@@ -355,17 +395,20 @@ async def unpair_person(
     if platform is not None and platform_user_id is not None:
         users.add((platform, platform_user_id))
     if account_id is not None:
-        principals = await session.execute(select(
-            PlatformPrincipal.platform, PlatformPrincipal.external_id
-        ).where(
-            PlatformPrincipal.tenant_id == tenant_id,
-            PlatformPrincipal.account_id == account_id,
-        ))
+        principals = await session.execute(
+            select(PlatformPrincipal.platform, PlatformPrincipal.external_id).where(
+                PlatformPrincipal.tenant_id == tenant_id,
+                PlatformPrincipal.account_id == account_id,
+            )
+        )
         users.update(principals.tuples())
     for own_platform, own_user in sorted(users):
-        removed = await unpair_pending(
-            session, tenant_id=tenant_id, platform=own_platform, platform_user_id=own_user
-        ) or removed
+        removed = (
+            await unpair_pending(
+                session, tenant_id=tenant_id, platform=own_platform, platform_user_id=own_user
+            )
+            or removed
+        )
     return removed
 
 

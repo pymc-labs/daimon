@@ -466,11 +466,15 @@ async def test_pairing_name_comes_from_the_same_row_as_its_number(
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await store.link(
-        db_session, tenant_id=tenant.id, account_id=account.id,
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account.id,
         tie=ExternalId(GITHUB, "889", store.IMPORTED, "old-login"),
     )
     await store.link(
-        db_session, tenant_id=tenant.id, account_id=account.id,
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account.id,
         tie=ExternalId(store.GITHUB_PAIRING, "888", "admin", None),
     )
     answer = await github_person_identity.resolve(db_session, account_id=account.id)
@@ -520,7 +524,8 @@ async def test_github_identity_routes_and_unlink_use_real_rows(db_session: Async
     )
     for account, number, route, status in expected:
         answer = await github_person_identity.resolve(
-            db_session, account_id=account.id,
+            db_session,
+            account_id=account.id,
             now=NOW + timedelta(days=1) if account.id == expired_other.id else NOW,
         )
         assert answer is not None
@@ -561,7 +566,78 @@ async def test_github_pending_pairing_and_admin_erasure(db_session: AsyncSession
     ) == answer
 
 
-@pytest.mark.parametrize("holder", ("imported", "pairing", "sign_in", "pending_imported", "pending_pairing"))
+async def test_pair_uses_account_created_after_the_cli_lookup(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    admin = await make_account(db_session, tenant=tenant)
+    assert (
+        await github_person_identity.pair_target(
+            db_session,
+            tenant_id=tenant.id,
+            account_id=None,
+            platform="discord",
+            platform_user_id="new-person",
+        )
+        is None
+    )
+    person = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session,
+        platform="discord",
+        external_id="new-person",
+        tenant=tenant,
+        account=person,
+    )
+    await github_person_identity.pair(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=None,
+        platform="discord",
+        platform_user_id="new-person",
+        github_user_id=679,
+        login="new-person-gh",
+        made_by=admin.id,
+    )
+    answer = await github_person_identity.resolve(db_session, account_id=person.id)
+    assert answer is not None and (answer.github_user_id, answer.route) == (679, "pairing")
+    assert not await store.held(
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        platform_user_id="new-person",
+    )
+
+
+async def test_pending_pairing_lands_before_an_imported_github_tie(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    for kind, number in ((GITHUB, "777"), (store.GITHUB_PAIRING, "999")):
+        await store.hold(
+            db_session,
+            tenant_id=tenant.id,
+            platform="discord",
+            platform_user_id="person",
+            tie=ExternalId(kind, number, store.IMPORTED),
+        )
+    assert (
+        await store.apply_pending(
+            db_session,
+            tenant_id=tenant.id,
+            platform="discord",
+            platform_user_id="person",
+            account_id=account.id,
+        )
+        == 1
+    )
+    answer = await github_person_identity.resolve(db_session, account_id=account.id)
+    assert answer is not None and answer.github_user_id == 999
+    assert await store.get(db_session, account_id=account.id, kind=GITHUB) is None
+
+
+@pytest.mark.parametrize(
+    "holder", ("imported", "pairing", "sign_in", "pending_imported", "pending_pairing")
+)
 async def test_pair_refuses_every_other_github_holder(
     db_session: AsyncSession, holder: str
 ) -> None:
@@ -573,30 +649,44 @@ async def test_pair_refuses_every_other_github_holder(
     elif holder.startswith("pending"):
         kind = GITHUB if holder == "pending_imported" else store.GITHUB_PAIRING
         await store.hold(
-            db_session, tenant_id=tenant.id, platform="discord", platform_user_id="ana",
+            db_session,
+            tenant_id=tenant.id,
+            platform="discord",
+            platform_user_id="ana",
             tie=ExternalId(kind, "671", store.IMPORTED),
         )
     else:
         kind = GITHUB if holder == "imported" else store.GITHUB_PAIRING
         await store.link(
-            db_session, tenant_id=tenant.id, account_id=ana.id,
+            db_session,
+            tenant_id=tenant.id,
+            account_id=ana.id,
             tie=ExternalId(kind, "671", store.IMPORTED),
         )
     with pytest.raises(github_person_identity.GitHubNumberHeld, match="already held"):
         await github_person_identity.pair(
-            db_session, tenant_id=tenant.id, account_id=ben.id,
-            platform="discord", platform_user_id="ben", github_user_id=671,
-            login="ana-gh", made_by=ana.id,
+            db_session,
+            tenant_id=tenant.id,
+            account_id=ben.id,
+            platform="discord",
+            platform_user_id="ben",
+            github_user_id=671,
+            login="ana-gh",
+            made_by=ana.id,
         )
     assert await github_person_identity.resolve(db_session, account_id=ben.id) is None
 
 
-@pytest.mark.parametrize("holder_source,pending_kind", (
-    (GITHUB, store.GITHUB_PAIRING), (store.GITHUB_PAIRING, GITHUB),
-    ("sign_in", store.GITHUB_PAIRING),
-    ("pending_github", store.GITHUB_PAIRING),
-    ("pending_github_pairing", GITHUB),
-))
+@pytest.mark.parametrize(
+    "holder_source,pending_kind",
+    (
+        (GITHUB, store.GITHUB_PAIRING),
+        (store.GITHUB_PAIRING, GITHUB),
+        ("sign_in", store.GITHUB_PAIRING),
+        ("pending_github", store.GITHUB_PAIRING),
+        ("pending_github_pairing", GITHUB),
+    ),
+)
 async def test_pending_github_cross_kind_conflict_stays_held(
     db_session: AsyncSession, holder_source: str, pending_kind: str
 ) -> None:
@@ -608,47 +698,83 @@ async def test_pending_github_cross_kind_conflict_stays_held(
     elif holder_source.startswith("pending_"):
         kind = holder_source.removeprefix("pending_")
         await store.hold(
-            db_session, tenant_id=tenant.id, platform="discord", platform_user_id="ana",
+            db_session,
+            tenant_id=tenant.id,
+            platform="discord",
+            platform_user_id="ana",
             tie=ExternalId(kind, "672", store.IMPORTED),
         )
     else:
         await store.link(
-            db_session, tenant_id=tenant.id, account_id=ana.id,
+            db_session,
+            tenant_id=tenant.id,
+            account_id=ana.id,
             tie=ExternalId(holder_source, "672", store.IMPORTED),
         )
     await store.hold(
-        db_session, tenant_id=tenant.id, platform="discord", platform_user_id="ben",
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        platform_user_id="ben",
         tie=ExternalId(pending_kind, "672", store.IMPORTED),
     )
-    assert await store.apply_pending(
-        db_session, tenant_id=tenant.id, platform="discord", platform_user_id="ben",
-        account_id=ben.id,
-    ) == 0
+    assert (
+        await store.apply_pending(
+            db_session,
+            tenant_id=tenant.id,
+            platform="discord",
+            platform_user_id="ben",
+            account_id=ben.id,
+        )
+        == 0
+    )
     assert await github_person_identity.resolve(db_session, account_id=ben.id) is None
-    assert len(await store.held(
-        db_session, tenant_id=tenant.id, platform="discord", platform_user_id="ben",
-    )) == 1
+    assert (
+        len(
+            await store.held(
+                db_session,
+                tenant_id=tenant.id,
+                platform="discord",
+                platform_user_id="ben",
+            )
+        )
+        == 1
+    )
 
 
 @pytest.mark.parametrize("kind", (GITHUB, store.GITHUB_PAIRING))
 async def test_personal_sign_in_refuses_another_persons_github_number(
-    db_session: AsyncSession, kind: str,
+    db_session: AsyncSession,
+    kind: str,
 ) -> None:
     tenant = await make_tenant(db_session)
     ana = await make_account(db_session, tenant=tenant)
     ben = await make_account(db_session, tenant=tenant)
     await make_platform_principal(
-        db_session, platform="discord", external_id="ben", tenant=tenant, account=ben,
+        db_session,
+        platform="discord",
+        external_id="ben",
+        tenant=tenant,
+        account=ben,
     )
     await store.link(
-        db_session, tenant_id=tenant.id, account_id=ana.id,
+        db_session,
+        tenant_id=tenant.id,
+        account_id=ana.id,
         tie=ExternalId(kind, "676", store.IMPORTED),
     )
     with pytest.raises(github_person_identity.GitHubNumberHeld):
         await github_links.save_verified_link(
-            db_session, intent_account_id=ben.id, platform="discord", platform_user_id="ben",
-            github_user_id=676, login="ana-gh", access_token="a", refresh_token="r",
-            expires_in=3600, refresh_expires_in=7200,
+            db_session,
+            intent_account_id=ben.id,
+            platform="discord",
+            platform_user_id="ben",
+            github_user_id=676,
+            login="ana-gh",
+            access_token="a",
+            refresh_token="r",
+            expires_in=3600,
+            refresh_expires_in=7200,
             fernet=MultiFernet([Fernet(Fernet.generate_key())]),
         )
     assert await github_person_identity.resolve(db_session, account_id=ben.id) is None
@@ -660,17 +786,33 @@ async def test_personal_sign_in_accepts_the_persons_own_pairing_number(
     tenant = await make_tenant(db_session)
     person = await make_account(db_session, tenant=tenant)
     await make_platform_principal(
-        db_session, platform="discord", external_id="person", tenant=tenant, account=person,
+        db_session,
+        platform="discord",
+        external_id="person",
+        tenant=tenant,
+        account=person,
     )
     await github_person_identity.pair(
-        db_session, tenant_id=tenant.id, account_id=person.id,
-        platform="discord", platform_user_id="person", github_user_id=678,
-        login="person-gh", made_by=person.id,
+        db_session,
+        tenant_id=tenant.id,
+        account_id=person.id,
+        platform="discord",
+        platform_user_id="person",
+        github_user_id=678,
+        login="person-gh",
+        made_by=person.id,
     )
     await github_links.save_verified_link(
-        db_session, intent_account_id=person.id, platform="discord", platform_user_id="person",
-        github_user_id=678, login="person-gh", access_token="a", refresh_token="r",
-        expires_in=3600, refresh_expires_in=7200,
+        db_session,
+        intent_account_id=person.id,
+        platform="discord",
+        platform_user_id="person",
+        github_user_id=678,
+        login="person-gh",
+        access_token="a",
+        refresh_token="r",
+        expires_in=3600,
+        refresh_expires_in=7200,
         fernet=MultiFernet([Fernet(Fernet.generate_key())]),
     )
     answer = await github_person_identity.resolve(db_session, account_id=person.id)
@@ -678,27 +820,94 @@ async def test_personal_sign_in_accepts_the_persons_own_pairing_number(
     assert len(await github_person_identity.list_pairings(db_session, tenant_id=tenant.id)) == 1
 
 
+@pytest.mark.parametrize("other_state", ("held", "archived"))
+async def test_personal_sign_in_skips_an_ineligible_second_workspace(
+    db_session: AsyncSession,
+    other_state: str,
+) -> None:
+    first = await make_tenant(db_session)
+    second = await make_tenant(db_session)
+    person = await make_account(db_session, tenant=first)
+    second_account = await make_account(db_session, tenant=second)
+    for tenant, account in ((first, person), (second, second_account)):
+        await make_platform_principal(
+            db_session,
+            platform="discord",
+            external_id="same-chat-user",
+            tenant=tenant,
+            account=account,
+        )
+    if other_state == "held":
+        holder = await make_account(db_session, tenant=second)
+        await store.link(
+            db_session,
+            tenant_id=second.id,
+            account_id=holder.id,
+            tie=ExternalId(store.GITHUB_PAIRING, "680", "admin"),
+        )
+    else:
+        second_row = await db_session.get(Tenant, second.id)
+        assert second_row is not None
+        second_row.archived_at = datetime.now(UTC)
+        await db_session.flush()
+    await github_links.save_verified_link(
+        db_session,
+        intent_account_id=person.id,
+        platform="discord",
+        platform_user_id="same-chat-user",
+        github_user_id=680,
+        login="person-gh",
+        access_token="a",
+        refresh_token="r",
+        expires_in=3600,
+        refresh_expires_in=7200,
+        fernet=MultiFernet([Fernet(Fernet.generate_key())]),
+    )
+    answer = await github_person_identity.resolve(db_session, account_id=person.id)
+    assert answer is not None and (answer.github_user_id, answer.route) == (680, "own_sign_in")
+    assert await db_session.get(AccountGitHubLink, second_account.id) is None
+
+
 async def test_unpair_removes_attached_and_pending_for_one_person(db_session: AsyncSession) -> None:
     tenant = await make_tenant(db_session)
     person = await make_account(db_session, tenant=tenant)
     await make_platform_principal(
-        db_session, platform="discord", external_id="person", tenant=tenant, account=person,
+        db_session,
+        platform="discord",
+        external_id="person",
+        tenant=tenant,
+        account=person,
     )
     await github_person_identity.pair(
-        db_session, tenant_id=tenant.id, account_id=person.id, platform="discord",
-        platform_user_id="person", github_user_id=673, login="person-gh", made_by=person.id,
+        db_session,
+        tenant_id=tenant.id,
+        account_id=person.id,
+        platform="discord",
+        platform_user_id="person",
+        github_user_id=673,
+        login="person-gh",
+        made_by=person.id,
     )
     await store.hold(
-        db_session, tenant_id=tenant.id, platform="discord", platform_user_id="person",
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        platform_user_id="person",
         tie=ExternalId(GITHUB, "674", store.IMPORTED),
     )
     assert await github_person_identity.unpair_person(
-        db_session, tenant_id=tenant.id, account_id=person.id,
-        platform="discord", platform_user_id="person",
+        db_session,
+        tenant_id=tenant.id,
+        account_id=person.id,
+        platform="discord",
+        platform_user_id="person",
     )
     assert await github_person_identity.resolve(db_session, account_id=person.id) is None
     assert not await store.held(
-        db_session, tenant_id=tenant.id, platform="discord", platform_user_id="person",
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        platform_user_id="person",
     )
 
 
@@ -709,33 +918,57 @@ async def test_personal_sign_in_erasure_clears_pending_pairing_kind(
     person = await make_account(db_session, tenant=tenant)
     await _github_link(db_session, person.id, 675)
     await store.hold(
-        db_session, tenant_id=tenant.id, platform="discord", platform_user_id="second-chat-id",
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        platform_user_id="second-chat-id",
         tie=ExternalId(store.GITHUB_PAIRING, "675", store.IMPORTED),
     )
     assert await store.count_pending_for_account(db_session, account_id=person.id) == 1
     assert await store.delete_pending_for_account(db_session, account_id=person.id) == 1
     assert not await store.held(
-        db_session, tenant_id=tenant.id, platform="discord", platform_user_id="second-chat-id",
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        platform_user_id="second-chat-id",
     )
 
 
-@pytest.mark.parametrize("first_kind,second_kind", (
-    (GITHUB, store.GITHUB_PAIRING), (store.GITHUB_PAIRING, GITHUB),
-))
+@pytest.mark.parametrize(
+    "first_kind,second_kind",
+    (
+        (GITHUB, store.GITHUB_PAIRING),
+        (store.GITHUB_PAIRING, GITHUB),
+    ),
+)
 async def test_chat_user_erasure_clears_pending_github_across_kinds(
-    db_session: AsyncSession, first_kind: str, second_kind: str,
+    db_session: AsyncSession,
+    first_kind: str,
+    second_kind: str,
 ) -> None:
     tenant = await make_tenant(db_session)
     for user, kind in (("first", first_kind), ("second", second_kind)):
         await store.hold(
-            db_session, tenant_id=tenant.id, platform="discord", platform_user_id=user,
+            db_session,
+            tenant_id=tenant.id,
+            platform="discord",
+            platform_user_id=user,
             tie=ExternalId(kind, "677", store.IMPORTED),
         )
-    assert await store.delete_pending_for_platform_user(
-        db_session, tenant_id=tenant.id, platform="discord", platform_user_id="first",
-    ) == 2
+    assert (
+        await store.delete_pending_for_platform_user(
+            db_session,
+            tenant_id=tenant.id,
+            platform="discord",
+            platform_user_id="first",
+        )
+        == 2
+    )
     assert not await store.held(
-        db_session, tenant_id=tenant.id, platform="discord", platform_user_id="second",
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        platform_user_id="second",
     )
 
 
@@ -745,20 +978,30 @@ async def test_pair_target_requires_home_member_and_live_workspace(
     tenant = await make_tenant(db_session, platform="discord")
     person = await make_account(db_session, tenant=tenant)
     await make_platform_principal(
-        db_session, platform="discord", external_id="member", tenant=tenant, account=person,
+        db_session,
+        platform="discord",
+        external_id="member",
+        tenant=tenant,
+        account=person,
     )
     for wrong in ("slack", "Discord"):
         with pytest.raises(ValueError, match="chat platform"):
             await github_person_identity.pair_target(
-                db_session, tenant_id=tenant.id, account_id=None,
-                platform=wrong, platform_user_id="member",
+                db_session,
+                tenant_id=tenant.id,
+                account_id=None,
+                platform=wrong,
+                platform_user_id="member",
             )
     await mark_principal_foreign(db_session, account_id=person.id)
     for account_id, platform, user in ((person.id, None, None), (None, "discord", "member")):
         with pytest.raises(ValueError, match="another organisation"):
             await github_person_identity.pair_target(
-                db_session, tenant_id=tenant.id, account_id=account_id,
-                platform=platform, platform_user_id=user,
+                db_session,
+                tenant_id=tenant.id,
+                account_id=account_id,
+                platform=platform,
+                platform_user_id=user,
             )
     await db_session.execute(
         text("UPDATE tenants SET archived_at = now() WHERE id = :tenant"), {"tenant": tenant.id}
@@ -766,8 +1009,11 @@ async def test_pair_target_requires_home_member_and_live_workspace(
     await db_session.refresh(await db_session.get(Tenant, tenant.id))
     with pytest.raises(ValueError, match="not active"):
         await github_person_identity.pair_target(
-            db_session, tenant_id=tenant.id, account_id=None,
-            platform="discord", platform_user_id="member",
+            db_session,
+            tenant_id=tenant.id,
+            account_id=None,
+            platform="discord",
+            platform_user_id="member",
         )
 
 
@@ -855,8 +1101,12 @@ async def test_live_github_copy_statements_are_scoped_to_affected_accounts(
     statements: list[str] = []
 
     def capture(
-        _conn: Connection, _cursor: object, statement: str,
-        _params: object, _context: object, _executemany: bool,
+        _conn: Connection,
+        _cursor: object,
+        statement: str,
+        _params: object,
+        _context: object,
+        _executemany: bool,
     ) -> None:
         if "account_external_ids" in statement:
             statements.append(statement)
@@ -968,7 +1218,9 @@ async def test_erasing_an_account_removes_its_ties_and_those_held_for_its_chat_i
     )
     for kind in (GITHUB, store.GITHUB_PAIRING):
         await store.hold(
-            db_session, **held, platform_user_id="730000000000000005",
+            db_session,
+            **held,
+            platform_user_id="730000000000000005",
             tie=ExternalId(kind, "15", store.IMPORTED),
         )
     await store.hold(

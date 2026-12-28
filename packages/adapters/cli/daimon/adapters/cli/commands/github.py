@@ -647,8 +647,11 @@ async def _pair_target(
     user_id: str | None,
 ) -> uuid.UUID | None:
     return await github_person_identity.pair_target(
-        session, tenant_id=tenant_id, account_id=account_id,
-        platform=platform, platform_user_id=user_id,
+        session,
+        tenant_id=tenant_id,
+        account_id=account_id,
+        platform=platform,
+        platform_user_id=user_id,
     )
 
 
@@ -698,12 +701,18 @@ def _run_people_command(
                 async with sessionmaker.begin() as session:
                     await _people_admin(session, tenant)
                     target = await _pair_target(
-                        session, tenant_id=tenant, account_id=account,
-                        platform=platform, user_id=user,
+                        session,
+                        tenant_id=tenant,
+                        account_id=account,
+                        platform=platform,
+                        user_id=user,
                     )
                     removed = await github_person_identity.unpair_person(
-                        session, tenant_id=tenant, account_id=target,
-                        platform=platform, platform_user_id=user,
+                        session,
+                        tenant_id=tenant,
+                        account_id=target,
+                        platform=platform,
+                        platform_user_id=user,
                     )
                 console.print("Pairing removed." if removed else "No pairing found.")
                 return
@@ -712,14 +721,18 @@ def _run_people_command(
             async with sessionmaker() as session:
                 await _people_admin(session, tenant)
                 await _pair_target(
-                    session, tenant_id=tenant, account_id=account,
-                    platform=platform, user_id=user,
+                    session,
+                    tenant_id=tenant,
+                    account_id=account,
+                    platform=platform,
+                    user_id=user,
                 )
             app = settings.github_app
             if app.app_id is None or app.private_key is None:
                 raise ValueError("GitHub App is not configured.")
             token = build_app_jwt(
-                app.private_key.get_secret_value(), app.app_id,
+                app.private_key.get_secret_value(),
+                app.app_id,
                 now=int(datetime.now(UTC).timestamp()),
             )
             async with httpx.AsyncClient() as http:
@@ -729,13 +742,21 @@ def _run_people_command(
             async with sessionmaker.begin() as session:
                 admin_id = await _people_admin(session, tenant)
                 target = await _pair_target(
-                    session, tenant_id=tenant, account_id=account,
-                    platform=platform, user_id=user,
+                    session,
+                    tenant_id=tenant,
+                    account_id=account,
+                    platform=platform,
+                    user_id=user,
                 )
                 await github_person_identity.pair(
-                    session, tenant_id=tenant, account_id=target,
-                    platform=platform, platform_user_id=user,
-                    github_user_id=github_id, login=login, made_by=admin_id,
+                    session,
+                    tenant_id=tenant,
+                    account_id=target,
+                    platform=platform,
+                    platform_user_id=user,
+                    github_user_id=github_id,
+                    login=login,
+                    made_by=admin_id,
                 )
             console.print(f"Paired GitHub account @{login} ({github_id}).")
         finally:

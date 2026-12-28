@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from daimon.adapters.cli.commands.cutover import cutover_app, links
 from daimon.core.stores import external_ids, github_person_identity
-from daimon.core.stores.external_ids import EMAIL, GITHUB, ExternalId
+from daimon.core.stores.external_ids import EMAIL, GITHUB, GITHUB_PAIRING, ExternalId
 from daimon.core.stores.identity import (
     find_platform_principal,
     get_or_create_platform_principal,
@@ -576,6 +576,60 @@ def test_a_links_export_refuses_what_it_cannot_read_safely() -> None:
         {"people": [_person("p")], "identities": [_identity("p", "Git-Hub", "1")]},
         "identities[0]: provider: not a provider name",
     )
+    fails(
+        {"people": [_person("p")], "identities": [_identity("p", GITHUB_PAIRING, "1")]},
+        "provider: imported GitHub accounts use github",
+    )
+
+
+@pytest.mark.parametrize("attached", (False, True))
+async def test_import_refuses_a_second_github_number_for_a_paired_person(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    attached: bool,
+) -> None:
+    sessions = schema_sessionmaker
+    async with sessions.begin() as db:
+        tenant = await make_tenant(db)
+        admin = await make_account(db, tenant=tenant)
+        person = await make_account(db, tenant=tenant) if attached else None
+        if person is not None:
+            await make_platform_principal(
+                db,
+                platform="discord",
+                external_id=_user(0),
+                tenant=tenant,
+                account=person,
+            )
+        await github_person_identity.pair(
+            db,
+            tenant_id=tenant.id,
+            account_id=person.id if person else None,
+            platform="discord",
+            platform_user_id=_user(0),
+            github_user_id=999,
+            login="paired",
+            made_by=admin.id,
+        )
+    export = links.parse_export(
+        {
+            "people": [_person("p0")],
+            "identities": [
+                _identity("p0", "discord", _user(0)),
+                _identity("p0", GITHUB, "777"),
+            ],
+        }
+    )
+    out = Lines()
+    await links.run_import(sessions, out, tenant_id=tenant.id, export=export, dry_run=False)
+    assert any("this person already has a GitHub pairing" in line for line in out)
+    async with sessions() as db:
+        if person is not None:
+            assert await external_ids.get(db, account_id=person.id, kind=GITHUB) is None
+        else:
+            held = await external_ids.held(
+                db, tenant_id=tenant.id, platform="discord", platform_user_id=_user(0)
+            )
+            assert all(tie.kind != GITHUB for tie in held)
 
 
 async def test_import_refuses_a_github_number_held_as_an_admin_pairing(
@@ -586,17 +640,24 @@ async def test_import_refuses_a_github_number_held_as_an_admin_pairing(
         tenant = await make_tenant(db)
         holder = await make_account(db, tenant=tenant)
         await github_person_identity.pair(
-            db, tenant_id=tenant.id, account_id=holder.id,
-            platform="discord", platform_user_id=_user(1),
-            github_user_id=777, login="holder", made_by=holder.id,
+            db,
+            tenant_id=tenant.id,
+            account_id=holder.id,
+            platform="discord",
+            platform_user_id=_user(1),
+            github_user_id=777,
+            login="holder",
+            made_by=holder.id,
         )
-    export = links.parse_export({
-        "people": [_person("p0")],
-        "identities": [
-            _identity("p0", "discord", _user(0)),
-            _identity("p0", GITHUB, "777"),
-        ],
-    })
+    export = links.parse_export(
+        {
+            "people": [_person("p0")],
+            "identities": [
+                _identity("p0", "discord", _user(0)),
+                _identity("p0", GITHUB, "777"),
+            ],
+        }
+    )
     out = Lines()
     await links.run_import(sessions, out, tenant_id=tenant.id, export=export, dry_run=False)
     assert any("another person here has this GitHub account" in line for line in out)

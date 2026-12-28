@@ -452,15 +452,18 @@ async def apply_pending(
             PendingIdentityLink.platform_user_id == platform_user_id,
             PendingIdentityLink.kind.in_((GITHUB, GITHUB_PAIRING)),
         )
-        .order_by(PendingIdentityLink.kind)
+        .order_by(PendingIdentityLink.kind.desc())
     )
     for held_row in pending:
         value = held_row.value
         number = int(normal_value(GITHUB, value))
         try:
             await require_available(
-                session, tenant_id=tenant_id, github_user_id=number,
-                account_id=account_id, platform=platform,
+                session,
+                tenant_id=tenant_id,
+                github_user_id=number,
+                account_id=account_id,
+                platform=platform,
                 platform_user_ids=(platform_user_id,),
             )
         except GitHubNumberHeld:
@@ -469,24 +472,32 @@ async def apply_pending(
         current = await session.get(
             PendingIdentityLink,
             (tenant_id, platform, platform_user_id, held_row.kind),
-            with_for_update=True, populate_existing=True,
+            with_for_update=True,
+            populate_existing=True,
         )
         if current is None or current.value != value:
             continue
         held_row = current
         existing = await session.get(AccountExternalId, (account_id, held_row.kind))
-        if held_row.kind == GITHUB and held_row.how == IMPORTED and await session.get(
-            AccountExternalId, (account_id, GITHUB_PAIRING)
-        ) is not None:
+        if (
+            held_row.kind == GITHUB
+            and held_row.how == IMPORTED
+            and await session.get(AccountExternalId, (account_id, GITHUB_PAIRING)) is not None
+        ):
             _log.warning("identity.pending_github_pairing_exists", tenant_id=str(tenant_id))
             continue
         if existing is None:
             added = await session.scalar(
                 insert(AccountExternalId)
                 .values(
-                    tenant_id=tenant_id, account_id=account_id,
-                    kind=held_row.kind, value=held_row.value, label=held_row.label,
-                    how=held_row.how, platform=platform, platform_user_id=platform_user_id,
+                    tenant_id=tenant_id,
+                    account_id=account_id,
+                    kind=held_row.kind,
+                    value=held_row.value,
+                    label=held_row.label,
+                    how=held_row.how,
+                    platform=platform,
+                    platform_user_id=platform_user_id,
                     made_by_account_id=held_row.made_by_account_id,
                     made_at=held_row.made_at,
                 )
@@ -617,10 +628,12 @@ async def copy_github_links(
     migration and reconciliation only. Running it again changes nothing."""
     ids = None if account_ids is None else set(account_ids)
     if github_user_id is not None:
-        linked_ids = set(await session.scalars(
-            text("SELECT account_id FROM account_github_links WHERE github_user_id = :user_id"),
-            {"user_id": github_user_id},
-        ))
+        linked_ids = set(
+            await session.scalars(
+                text("SELECT account_id FROM account_github_links WHERE github_user_id = :user_id"),
+                {"user_id": github_user_id},
+            )
+        )
         ids = linked_ids if ids is None else ids | linked_ids
     if ids is not None and not ids:
         return 0

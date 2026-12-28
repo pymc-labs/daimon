@@ -32,14 +32,17 @@ def main() -> None:
     known_status, body = answer.get_json(f"https://api.github.com/users/{login}", headers)
     missing_status, _ = answer.get_json(f"https://api.github.com/users/{missing}", headers)
     known = body if isinstance(body, dict) else {}
-    answer.compare(__file__, {
-        "known login status": known_status,
-        "known login has numeric id": isinstance(known.get("id"), int)
-        and not isinstance(known.get("id"), bool),
-        "known login has name": isinstance(known.get("login"), str),
-        "known login is person": known.get("type") == "User",
-        "missing login status": missing_status,
-    })
+    answer.compare(
+        __file__,
+        {
+            "known login status": known_status,
+            "known login has numeric id": isinstance(known.get("id"), int)
+            and not isinstance(known.get("id"), bool),
+            "known login has name": isinstance(known.get("login"), str),
+            "known login is person": known.get("type") == "User",
+            "missing login status": missing_status,
+        },
+    )
 
 
 if __name__ == "__main__":

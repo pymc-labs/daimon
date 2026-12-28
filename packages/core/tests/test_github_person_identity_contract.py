@@ -29,8 +29,18 @@ def test_github_identity_tables_have_no_separate_reader() -> None:
             if "tests" in path.parts or path.relative_to(root).as_posix() in owners:
                 continue
             tree = ast.parse(path.read_text())
-            models = {"AccountGitHubLink", "AccountExternalId", "GitHubUserLink", "PendingIdentityLink"}
-            tables = {"account_github_links", "account_external_ids", "github_user_links", "pending_identity_links"}
+            models = {
+                "AccountGitHubLink",
+                "AccountExternalId",
+                "GitHubUserLink",
+                "PendingIdentityLink",
+            }
+            tables = {
+                "account_github_links",
+                "account_external_ids",
+                "github_user_links",
+                "pending_identity_links",
+            }
             for node in ast.walk(tree):
                 if isinstance(node, ast.Name):
                     assert node.id not in models, (path, node.id)

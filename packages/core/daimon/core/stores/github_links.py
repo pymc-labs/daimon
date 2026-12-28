@@ -14,9 +14,10 @@ from daimon.core._models import (
     GitHubPersonalLinkIntent,
     GitHubUserLink,
     PlatformPrincipal,
+    Tenant,
 )
 from daimon.core.stores.external_ids import copy_github_links, remove_github_ties
-from daimon.core.stores.github_person_identity import require_available
+from daimon.core.stores.github_person_identity import GitHubNumberHeld, require_available
 from daimon.core.stores.github_person_identity import resolve as resolve_identity
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import BigInteger, any_, delete, literal, or_, select, text, update
@@ -115,14 +116,31 @@ async def save_verified_link(
         )
         account_ids = sorted({p.account_id for p in principals})
     accounts = [
-        account for account_id in account_ids
+        account
+        for account_id in account_ids
         if (account := await session.get(Account, account_id)) is not None
     ]
+    eligible_ids: list[uuid.UUID] = []
     for account in sorted(accounts, key=lambda a: (str(a.tenant_id), str(a.id))):
-        await require_available(
-            session, tenant_id=account.tenant_id, github_user_id=github_user_id,
-            account_id=account.id, platform=platform, platform_user_ids=(platform_user_id,),
-        )
+        if account.id != intent_account_id:
+            tenant = await session.get(Tenant, account.tenant_id)
+            if tenant is None or tenant.archived_at is not None or tenant.retired_at is not None:
+                continue
+        try:
+            await require_available(
+                session,
+                tenant_id=account.tenant_id,
+                github_user_id=github_user_id,
+                account_id=account.id,
+                platform=platform,
+                platform_user_ids=(platform_user_id,),
+            )
+        except GitHubNumberHeld:
+            if account.id == intent_account_id:
+                raise
+            continue
+        eligible_ids.append(account.id)
+    account_ids = eligible_ids
     now = datetime.now(UTC)
     user = await session.get(GitHubUserLink, github_user_id, with_for_update=True)
     if user is None:
