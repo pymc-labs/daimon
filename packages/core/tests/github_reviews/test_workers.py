@@ -282,9 +282,8 @@ async def test_a_retryable_first_resume_read_keeps_the_live_run(
         run("completed", usage=USAGE, steps=SAID),
     ]
     answer = await NeonWorker(google, poll_s=0.01).resume(await order(sm), "environment-1", "run-1")
-    assert answer.confirmed == "unknown"
+    assert answer.confirmed == "completed" and answer.outcome == "done"
     assert not google.cancelled and not google.requests
-    assert not google.deleted_environments
 
 
 async def test_a_timed_out_first_resume_read_keeps_the_live_run(
@@ -302,11 +301,11 @@ async def test_a_timed_out_first_resume_read_keeps_the_live_run(
     answer = await NeonWorker(google, poll_s=0.01).resume(
         await order(committing_sessionmaker), "environment-1", "run-1"
     )
-    assert answer.confirmed == "unknown"
-    assert not google.cancelled and not google.deleted_environments
+    assert answer.confirmed == "completed" and answer.outcome == "done"
+    assert not google.cancelled
 
 
-async def test_a_retryable_followup_read_reports_unknown_without_cleanup(
+async def test_a_retryable_followup_read_recovers_the_completed_run(
     committing_sessionmaker: Sessions,
 ) -> None:
     google = FakeTransport()
@@ -318,8 +317,122 @@ async def test_a_retryable_followup_read_reports_unknown_without_cleanup(
     answer = await NeonWorker(google, poll_s=0.01).resume(
         await order(committing_sessionmaker), "environment-1", "run-1"
     )
-    assert answer.confirmed == "unknown"
-    assert not google.cancelled and not google.deleted_environments
+    assert answer.confirmed == "completed" and answer.outcome == "done"
+    assert not google.cancelled
+
+
+async def test_unreadable_cost_deadline_survives_failed_resume_status(
+    committing_sessionmaker: Sessions,
+) -> None:
+    google = FakeTransport()
+    google.reads["run-1"] = [ProviderError("overloaded", retryable=True)] * 4
+    google.saved["run-1"] = run("in_progress")
+    terminal_cancel(google)
+    given = replace(
+        await order(committing_sessionmaker),
+        last_usage_at=datetime.now(UTC) - timedelta(seconds=1),
+    )
+    worker = NeonWorker(google, poll_s=0.01, usage_gap_s=0.01, unreadable_s=0.02)
+    answer = await _hang(
+        worker.resume(given, "environment-1", "run-1"),
+        "test_unreadable_cost_deadline_survives_failed_resume_status",
+    )
+    assert answer.outcome == "over_budget" and "run-1" in google.cancelled
+
+
+async def test_saved_cost_stops_a_resumed_run_without_a_new_read(
+    committing_sessionmaker: Sessions,
+) -> None:
+    google = FakeTransport()
+    google.saved["run-1"] = run("in_progress")
+    google.reads["run-1"] = [
+        run("in_progress"),
+        run("completed", usage=USAGE, steps=SAID),
+    ]
+    terminal_cancel(google)
+    given = replace(await order(committing_sessionmaker, max_usd="0.01"), last_usage=dict(USAGE))
+    answer = await _hang(
+        NeonWorker(google, poll_s=0.01, usage_gap_s=0.01, unreadable_s=0.1).resume(
+            given, "environment-1", "run-1"
+        ),
+        "saved cost stops resumed run",
+    )
+    assert answer.outcome == "over_budget" and "run-1" in google.cancelled
+    assert answer.cost.cost_usd > given.max_usd and not answer.cost.cost_estimated
+
+
+async def test_unreadable_stop_delivers_a_completed_run_under_limit(
+    committing_sessionmaker: Sessions,
+) -> None:
+    google = FakeTransport()
+    google.reads["run-1"] = [ProviderError("overloaded", retryable=True)]
+    google.saved["run-1"] = run("completed", usage=USAGE, steps=SAID)
+    given = replace(
+        await order(committing_sessionmaker),
+        last_usage_at=datetime.now(UTC) - timedelta(seconds=1),
+    )
+    answer = await _hang(
+        NeonWorker(google, poll_s=0.01, usage_gap_s=0.01, unreadable_s=0.02).resume(
+            given, "environment-1", "run-1"
+        ),
+        "unreadable stop completed run",
+    )
+    assert answer.outcome == "done" and answer.text == "Because."
+
+
+async def test_unchanged_usage_on_resume_keeps_the_existing_cost_deadline(
+    committing_sessionmaker: Sessions,
+) -> None:
+    google = FakeTransport()
+    google.saved["run-1"] = run("in_progress", usage=USAGE)
+    terminal_cancel(google)
+    observed: list[str] = []
+
+    async def usage_seen(run_id: str, _at: datetime, _usage: Mapping[str, JsonValue]) -> None:
+        observed.append(run_id)
+
+    given = replace(
+        await order(committing_sessionmaker),
+        last_usage_at=datetime.now(UTC) - timedelta(seconds=1),
+        last_usage=dict(USAGE),
+        usage_seen=usage_seen,
+    )
+    worker = NeonWorker(google, poll_s=0.01, usage_gap_s=0.01, unreadable_s=0.02)
+    answer = await _hang(
+        worker.resume(given, "environment-1", "run-1"),
+        "test_unchanged_usage_on_resume_keeps_the_existing_cost_deadline",
+    )
+    assert answer.outcome == "over_budget" and "run-1" in google.cancelled
+    assert observed == [], "the same usage is not a new cost reading"
+
+
+async def test_usage_observation_waits_for_the_saved_run_id(
+    committing_sessionmaker: Sessions,
+) -> None:
+    google = FakeTransport()
+    google.responses = [run("in_progress")]
+    google.streams["run-1"] = [{"event_id": "1", "usage": USAGE}]
+    google.held_streams.add("run-1")
+    release = asyncio.Event()
+    seen = asyncio.Event()
+
+    async def holds(_environment: str, run_id: str | None) -> None:
+        if run_id is not None:
+            await release.wait()
+
+    async def usage_seen(_run_id: str, _at: datetime, _usage: Mapping[str, JsonValue]) -> None:
+        seen.set()
+
+    given = replace(await order(committing_sessionmaker), holds=holds, usage_seen=usage_seen)
+    work = asyncio.create_task(NeonWorker(google, poll_s=0.01).run(given))
+    try:
+        await attached(google)
+        assert not seen.is_set(), "usage cannot be recorded before its run identifier"
+        release.set()
+        await _hang(seen.wait(), "usage after run id save")
+    finally:
+        work.cancel()
+        await asyncio.gather(work, return_exceptions=True)
 
 
 async def test_a_gone_provider_run_is_estimated_without_starting_another(
