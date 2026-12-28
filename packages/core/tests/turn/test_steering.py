@@ -1,6 +1,7 @@
 """A message sent while a reply runs is answered once: taken by that reply, or by the next."""
 
 import asyncio
+import uuid
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -252,13 +253,16 @@ async def test_a_dm_burst_drops_what_its_reply_took():
         assert reply is not None
         reply.open("s", harness, harness.end)
         if len(answered) == 1:
+            burst.answer_identity = (uuid.UUID(int=1), "dm-thread", "agent-a")
+            burst.add("changed")
+            assert not await burst.offer("ann", "changed", answer_name="agent-b")
             for item in ("m1", "m2"):
                 burst.add(item)
-                assert await burst.offer("ann", item)
+                assert await burst.offer("ann", item, answer_name="agent-a")
         await steering.settle(reply)
 
     await asyncio.wait_for(burst.answer(0.01, mark, answer), 5)
-    assert answered == [["m0"], ["m1"]], "m2 was taken, m1 left the turn"
+    assert answered == [["m0"], ["changed", "m1"]], "a different answer waits for the next turn"
 
 
 async def test_an_interrupted_dm_burst_keeps_only_messages_still_waiting() -> None:

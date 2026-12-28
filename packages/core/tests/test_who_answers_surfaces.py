@@ -14,7 +14,7 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.workspace_members import upsert_member
-from daimon.core.turn.admission import admit
+from daimon.core.turn.admission import StandingRequest, admit
 from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.builders import plain_turn_deps
 from daimon.testing.factories import make_ledger_entry, make_tenant, make_tenant_config
@@ -324,6 +324,20 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
     )
     assert result.agent.name == "space-agent"
     assert result.config.agent_name == "space-agent"
+    unmirrored = await admit(
+        deps,
+        tenant_id=tenant.id,
+        platform="discord",
+        external_user_id="new-outside-user",
+        channel_id=room,
+        thread_id="730000000000000002",
+        now=datetime.now(UTC),
+        requester_org=RequesterOrg.OUTSIDER,
+        standing=StandingRequest(event_role_ids=(role,)),
+        verified_membership=True,
+        origin="chat",
+    )
+    assert unmirrored.agent.name == "space-agent", "live event roles work before membership sync"
     stored = await admit(
         deps,
         tenant_id=tenant.id,

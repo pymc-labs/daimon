@@ -73,6 +73,7 @@ class DmBurst[T]:
         self.unanswered: list[T] = [first]
         self.closed = False
         self.reply: steering.Reply | None = None
+        self.answer_identity: tuple[uuid.UUID, str, str] | None = None
         self._text_of = text_of
         self._key_of = key_of
         self._marks: list[tuple[T, React[T]]] = []
@@ -172,6 +173,7 @@ class DmBurst[T]:
         while batch := await self._take(seconds):
             for group in split_approvals(batch, self._text_of):
                 self.reply = steering.begin() if self._key_of is not None else None
+                self.answer_identity = None
                 await answer_group(group)
                 del self.unanswered[: len(group)]
                 if (key_of := self._key_of) is not None:
@@ -182,11 +184,23 @@ class DmBurst[T]:
                     self.unanswered = [i for i in self.unanswered if id(i) not in taken]
                 await self._unmark()
 
-    async def offer(self, person: str, item: T, load: steering.Load | None = None) -> bool:
+    async def offer(
+        self,
+        person: str,
+        item: T,
+        load: steering.Load | None = None,
+        *,
+        answer_name: str | None = None,
+    ) -> bool:
         """Steer a joined message, and the files `load` reads, into the running reply; call
         right after `join`, with no await between. True shows it was taken."""
         if self._key_of is None:
             return False
+        if self.answer_identity is not None:
+            from daimon.core.who_answers import starts_over
+
+            if answer_name is None or starts_over(self.answer_identity[2], answer_name):
+                return False
         return await steering.offer(
             self.reply, person, self._text_of(item), self._key_of(item), load
         )

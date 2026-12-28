@@ -191,7 +191,9 @@ async def test_explicit_registered_preparation_reuses_authorized_persisted_bindi
 
 
 @pytest.mark.parametrize("recorded", ["another-agent", None], ids=["changed", "pre-change"])
-async def test_gemini_checks_recorded_answer_before_inline_session_reuse(host: Host, recorded: str | None) -> None:
+async def test_gemini_checks_recorded_answer_before_inline_session_reuse(
+    host: Host, recorded: str | None
+) -> None:
     await prepare(host)
     store = host.journal.state_store
     slot = Slot(thread=ThreadRef(channel=CHANNEL, thread_id="thread"), account_id=str(ACCOUNT))
@@ -208,6 +210,19 @@ async def test_gemini_checks_recorded_answer_before_inline_session_reuse(host: H
     )
     next_turn = await prepare(host)
     assert next_turn.reused is (recorded is None)
+    from daimon.core.stores.agent_notices import take_agent_notices
+    from daimon.core.turn.agent_notices import RESPONDER_CHANGED_NOTICE
+
+    async with host.deps.sessionmaker.begin() as session:
+        notices = await take_agent_notices(
+            session,
+            tenant_id=TENANT,
+            platform="slack",
+            thread_id="thread",
+            agent_id=host.admission.agent.id,
+            since=datetime.now(UTC) - timedelta(days=1),
+        )
+    assert notices == ([RESPONDER_CHANGED_NOTICE] if recorded is not None else [])
     if recorded is not None:
         assert next_turn.continuity.crossed_space
 

@@ -89,6 +89,7 @@ from daimon.adapters.discord.names import (
 from daimon.adapters.discord.output_delivery import Conversation, deliver_session_outputs
 from daimon.adapters.discord.outsiders import is_public_thread
 from daimon.adapters.discord.permissions import check_missing_permissions
+from daimon.adapters.discord.post_agent_names import PostAgentNames
 from daimon.adapters.discord.post_transport import (
     DiscordPostTransport,
     clear_webhook_backoff,
@@ -210,7 +211,7 @@ from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.routine_delivery import resolve_routine_identity, run_delivery_poller
 from daimon.core.selfhosted_models import open_side_calls
 from daimon.core.stores import write_proofs
-from daimon.core.stores.agent_posts import get_post, list_posts_in
+from daimon.core.stores.agent_posts import get_post
 from daimon.core.stores.audience_facts import FACTS_WAIT_S, list_channel_facts
 from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.discord_message_admissions import (
@@ -7357,69 +7358,7 @@ class DaimonBot(commands.Bot):
         # message from the agent right before the query. Earlier turns' cards stay.
         own_card_ids = tuple(i for i in (lifecycle.card_message_id,) if i is not None)
 
-        class PostAgentNames:
-            def __init__(self) -> None:
-                self.owners: dict[tuple[str, str], uuid.UUID] = {}
-                self.checked: set[tuple[str, str]] = set()
-                self.names: dict[uuid.UUID, str] | None = None
-
-            async def prepare(self, messages: Sequence[discord.Message]) -> None:
-                by_channel: dict[str, list[str]] = {}
-                for msg in messages:
-                    if msg.author.bot:
-                        key = (str(msg.channel.id), str(msg.id))
-                        self.checked.add(key)
-                        by_channel.setdefault(key[0], []).append(key[1])
-                async with self_runtime.sessionmaker() as session:
-                    for channel_id, ids in by_channel.items():
-                        for post in await list_posts_in(
-                            session,
-                            tenant_id=tenant_id,
-                            platform="discord",
-                            channel_id=channel_id,
-                            message_ids=ids,
-                        ):
-                            self.owners[(channel_id, post.message_id)] = post.agent_id
-
-            async def __call__(self, msg: discord.Message) -> str | None:
-                key = (str(msg.channel.id), str(msg.id))
-                owner = self.owners.get(key)
-                if owner is None and key not in self.checked:
-                    async with self_runtime.sessionmaker() as session:
-                        post = await get_post(
-                            session,
-                            tenant_id=tenant_id,
-                            platform="discord",
-                            channel_id=key[0],
-                            message_id=key[1],
-                        )
-                    if post is None:
-                        return None
-                    owner = self.owners[key] = post.agent_id
-                if owner is None:
-                    return None
-                if self.names is None:
-                    try:
-                        agents = await list_agents_by_tenant(
-                            self_runtime.anthropic,
-                            tenant_id=tenant_id,
-                            records=self_runtime.sessionmaker,
-                            include_archived=True,
-                        )
-                    except Exception:
-                        log.warning("discord.history.agent_names_unavailable", exc_info=True)
-                        self.names = {}
-                    else:
-                        self.names = {
-                            derive_agent_uuid(
-                                tenant_id=tenant_id, ma_agent_id=found.id
-                            ): found.metadata.get(MA_METADATA_KEY_NAME) or found.name
-                            for found in agents
-                        }
-                return self.names.get(owner)
-
-        self_runtime = self.runtime
-        post_agent = PostAgentNames()
+        post_agent = PostAgentNames(self.runtime.sessionmaker, self.runtime.anthropic, tenant_id)
 
         if isinstance(message.channel, discord.Thread):
             if prepared.reused and prepared.watermark is not None:

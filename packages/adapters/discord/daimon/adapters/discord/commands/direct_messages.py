@@ -1305,11 +1305,25 @@ class DirectMessageCog(commands.Cog):
         if (burst := self._bursts.join(burst_key, message)) is not None:
             # The turn waiting or running here answers this message too; a running one
             # may take it at once, files and all (`daimon.core.turn.steering`).
-            await burst.offer(
-                str(message.author.id),
-                message,
-                partial(attached, message) if message.attachments else None,
-            )
+            if burst.answer_identity is not None:
+                from daimon.core.stores.answering import current_answer_name
+
+                tenant_id, scope_id, _ = burst.answer_identity
+                answer_name = await current_answer_name(
+                    self.bot.runtime.sessionmaker,
+                    tenant_id=tenant_id,
+                    platform="discord",
+                    channel_id=str(message.channel.id),
+                    thread_id=scope_id,
+                    user_id=str(message.author.id),
+                    default=self.bot.runtime.deployment_default,
+                )
+                await burst.offer(
+                    str(message.author.id),
+                    message,
+                    partial(attached, message) if message.attachments else None,
+                    answer_name=answer_name,
+                )
             await burst.mark(message, self._react)
             return
         # The whole accepted DM -- slot wait, preparation, the pick, the turn and its
@@ -1365,6 +1379,11 @@ class DirectMessageCog(commands.Cog):
                                     scope_id,
                                     tenant_id,
                                     on_interrupted=partial(burst.discard_started, group),
+                                    on_admitted=lambda name: setattr(
+                                        burst,
+                                        "answer_identity",
+                                        (tenant_id, scope_id or "", name),
+                                    ),
                                 )
                                 if pending is None:
                                     scope_id = answered_scope
@@ -1453,12 +1472,17 @@ class DirectMessageCog(commands.Cog):
         tenant_id: uuid.UUID,
         *,
         on_interrupted: Callable[[], None],
+        on_admitted: Callable[[str], None],
     ) -> str | None:
         """One turn for `group`, sent into `scope_id`; the conversation the next one goes to."""
         first = group[0]
         try:
             return await self._reply(
-                first, expected_scope_id=scope_id, batch=tuple(group), on_interrupted=on_interrupted
+                first,
+                expected_scope_id=scope_id,
+                batch=tuple(group),
+                on_interrupted=on_interrupted,
+                on_admitted=on_admitted,
             )
         except _DM_FAILURES as exc:
             log.warning(
@@ -1703,6 +1727,7 @@ class DirectMessageCog(commands.Cog):
         expected_scope_id: str | None,
         batch: tuple[discord.Message, ...],
         on_interrupted: Callable[[], None],
+        on_admitted: Callable[[str], None],
     ) -> str | None:
         """Answer the held `batch` `message` opens, in one turn, in `expected_scope_id`.
 
@@ -1718,7 +1743,13 @@ class DirectMessageCog(commands.Cog):
                 tenant_id=conversation.tenant_id if conversation is not None else None,
             )
             return None if conversation is None else conversation.scope_id
-        await self._turn(message, conversation, batch, on_interrupted=on_interrupted)
+        await self._turn(
+            message,
+            conversation,
+            batch,
+            on_interrupted=on_interrupted,
+            on_admitted=on_admitted,
+        )
         return conversation.scope_id
 
     async def _turn(
@@ -1728,6 +1759,7 @@ class DirectMessageCog(commands.Cog):
         batch: tuple[discord.Message, ...],
         *,
         on_interrupted: Callable[[], None] | None = None,
+        on_admitted: Callable[[str], None] | None = None,
     ) -> None:
         assert isinstance(message.channel, discord.DMChannel), "a DM turn runs in a DM"
         runtime = self.bot.runtime
@@ -1848,6 +1880,14 @@ class DirectMessageCog(commands.Cog):
                             event_role_ids=subject.role_ids,
                             resolver=runtime.turn_deps.membership_resolver,
                         )
+
+                    def card_for(claimed: DirectMessageRow) -> DmTurnCard:
+                        return self._turn_card(message, claimed, cards, feedback)
+
+                    async def admitted_agent(name: str) -> None:
+                        if on_admitted is not None:
+                            on_admitted(name)
+
                     reply = await reply_to_dm_result(
                         runtime.turn_deps,
                         requester_org=standing,
@@ -1871,6 +1911,7 @@ class DirectMessageCog(commands.Cog):
                         role=role,
                         role_ids=subject.role_ids,
                         verified_membership=subject.verified_membership,
+                        on_agent=admitted_agent,
                         confirmation_for=lambda admission: discord_confirmation_hook(
                             message.channel,
                             runtime=runtime,
@@ -1881,7 +1922,7 @@ class DirectMessageCog(commands.Cog):
                         approval_host_for=lambda _claimed, channel=message.channel: (
                             self.bot.write_host(channel)
                         ),
-                        card_for=lambda claimed: self._turn_card(message, claimed, cards, feedback),
+                        card_for=card_for,
                         platform_channel_id=str(message.channel.id),
                         continues=(message.continues if isinstance(message, _DmRequest) else None),
                     )

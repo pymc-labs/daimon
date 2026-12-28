@@ -478,7 +478,9 @@ async def test_prepare_reuses_same_tenant_bound_session_without_a_turn(composed)
 async def test_selfhosted_checks_recorded_answer_before_native_session_reuse(composed, recorded):
     request, _, store, _ = composed
     first = await prepare_selfhosted(request)
-    slot = Slot(thread=ThreadRef(channel=BASE.channel, thread_id="thread"), account_id=SCOPE.account_id)
+    slot = Slot(
+        thread=ThreadRef(channel=BASE.channel, thread_id="thread"), account_id=SCOPE.account_id
+    )
     old = await store.get_binding(slot)
     assert old is not None
     refs = {**old.native_refs}
@@ -492,6 +494,19 @@ async def test_selfhosted_checks_recorded_answer_before_native_session_reuse(com
     )
     next_turn = await prepare_selfhosted(request)
     assert (next_turn.session_ref == first.session_ref) is (recorded is None)
+    from daimon.core.stores.agent_notices import take_agent_notices
+    from daimon.core.turn.agent_notices import RESPONDER_CHANGED_NOTICE
+
+    async with request.deps.sessionmaker.begin() as session:
+        notices = await take_agent_notices(
+            session,
+            tenant_id=request.tenant_id,
+            platform=request.platform,
+            thread_id=request.thread_id,
+            agent_id=request.admission.agent.id,
+            since=datetime.now(UTC) - timedelta(days=1),
+        )
+    assert notices == ([RESPONDER_CHANGED_NOTICE] if recorded is not None else [])
     if recorded is not None:
         assert next_turn.continuity.crossed_space
 
