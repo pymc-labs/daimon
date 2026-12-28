@@ -8,6 +8,7 @@ from daimon.adapters.mcp.tools import _tidy
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.stores import access_policy
 from daimon.testing.db import build_test_engine
+from daimon.testing.hang_limit import hang_limit
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -29,7 +30,6 @@ async def test_policy_waiters_leave_audit_headroom(
         db_schema,
         pool_size=min(5, capacity),
         max_overflow=max(0, capacity - 5),
-        pool_timeout=2,
     )
     factory = async_sessionmaker(engine, expire_on_commit=False)
     runtime = dataclasses.replace(world.runtime, session_factory=factory)
@@ -75,10 +75,11 @@ async def test_policy_waiters_leave_audit_headroom(
         )
     )
     try:
-        await asyncio.wait_for(entered.wait(), 5)
+        async with hang_limit("tidy to enter the guarded action"):
+            await entered.wait()
         if contended:
             writers = [asyncio.create_task(write()) for _ in range(capacity - 1)]
-            async with asyncio.timeout(5):
+            async with hang_limit("policy writers to wait for the guarded action"):
                 while True:
                     async with committing_sessionmaker() as observer:
                         waits = (
@@ -98,7 +99,8 @@ async def test_policy_waiters_leave_audit_headroom(
             if sleeping:
                 assert engine.pool.checkedout() == 1, "retrying writers retained connections"
         release.set()
-        results = await asyncio.wait_for(asyncio.gather(edit, *writers, return_exceptions=True), 8)
+        async with hang_limit("tidy and policy writers to finish"):
+            results = await asyncio.gather(edit, *writers, return_exceptions=True)
         failures = [r for r in results if isinstance(r, BaseException)]
         assert not failures, f"policy waiters starved tidy's pre-effect audit: {failures}"
         assert fake.messages[mid]["content"] == "after"
@@ -172,7 +174,8 @@ async def test_policy_acquisition_is_bounded_and_releases_resources(
                     origin_context_id=origin,
                 )
             )
-            await asyncio.wait_for(backoff.wait(), 2)
+            async with hang_limit("the policy waiter to release its connection"):
+                await backoff.wait()
             assert not waiter.done()
             assert engine.pool.checkedout() == 0
             if caller == "tidy":
@@ -187,7 +190,8 @@ async def test_policy_acquisition_is_bounded_and_releases_resources(
             with pytest.raises(
                 DaimonError if caller == "writer" else ToolError, match="policy is busy, try again"
             ):
-                await asyncio.wait_for(waiter, 2)
+                async with hang_limit("the policy waiter to report the busy policy"):
+                    await waiter
             assert engine.pool.checkedout() == 0
             assert fake.messages[mid]["content"] != "after"
         if caller == "tidy":

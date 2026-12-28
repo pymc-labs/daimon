@@ -1555,7 +1555,7 @@ async def test_a_running_turn_keeps_a_server_that_became_a_connection(rig: Rig) 
             sign_in="person",
             signed_server=None,
             added_by=None,
-            approve_until=now,
+            preapproved=True,
         )
         row = moved_row(
             tenant_id=rig.tenant_id,
@@ -2280,7 +2280,6 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
     expected_text = _HOSTED_UNAVAILABLE
     settlements: list[uuid.UUID] = []
     events: list[connector_relay.OpsEvent] = []
-    errors: list[dict[str, Any]] = []
     refusals: list[tuple[str, str, str]] = []
 
     async def fail_discovery(*_args: object, **_kwargs: object) -> None:
@@ -2382,16 +2381,20 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
         connector_relay, "report_ops_event", lambda _sm, event, **_kw: events.append(event)
     )
     monkeypatch.setattr(
-        connector_relay.log, "error", lambda _event, **fields: errors.append(fields)
-    )
-    monkeypatch.setattr(
         connector_relay,
         "log_hosted_refusal",
         lambda server, method, reason: refusals.append((server, method, reason)),
     )
-    response = await rig.send(
-        method, {"name": name, "arguments": args}, claims=claims, key=key, relay=relay, request_id=1
-    )
+    with capture_logs() as logs:
+        response = await rig.send(
+            method,
+            {"name": name, "arguments": args},
+            claims=claims,
+            key=key,
+            relay=relay,
+            request_id=1,
+        )
+    errors = [log for log in logs if log["log_level"] == "error"]
     if case.startswith("unsupported"):
         assert response.status_code == 200
         assert response.json() == {
@@ -2417,6 +2420,7 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
     assert not refusals
     [operation] = events
     [error] = errors
+    assert error["event"] == "connector_relay.hosted_failure"
     assert error["method"] == method
     expected_reason = {
         "origin-database-declared": "origin_lookup_unavailable",

@@ -67,13 +67,20 @@ async def asgi_lifespan(app: ASGIApp) -> AsyncIterator[None]:
 
 
 def parse_jsonrpc_response(resp: httpx.Response) -> dict[str, object]:
-    """Parse a JSON-RPC response from either JSON or SSE format."""
+    """Parse a JSON-RPC response from either JSON or SSE format.
+
+    An event stream can carry notifications (a tool list that changed during
+    the request, for one) ahead of the answer. The answer is the message that
+    has an id and no method.
+    """
     content_type = resp.headers.get("content-type", "")
     if "text/event-stream" in content_type:
         for line in resp.text.splitlines():
             if line.startswith("data: "):
-                return json.loads(line[6:])  # type: ignore[return-value]
-        raise AssertionError(f"No data line in SSE response: {resp.text!r}")
+                message = json.loads(line[6:])
+                if "id" in message and "method" not in message:
+                    return message  # type: ignore[no-any-return]
+        raise AssertionError(f"No response message in SSE stream: {resp.text!r}")
     return resp.json()  # type: ignore[return-value]
 
 

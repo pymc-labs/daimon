@@ -96,6 +96,12 @@ async def test_review_requires_card_ts_and_live_admin(monkeypatch: pytest.Monkey
     assert "private/connected" in str(view["blocks"])
     assert "private/unconnected" not in str(view["blocks"])
     assert "1 other repo(s) not connected yet" in str(view["blocks"])
+    assert {
+        element["text"]["text"]
+        for block in view["blocks"]
+        if block["type"] == "actions"
+        for element in block["elements"]
+    } == {"Approve", "Decline", "Connect and add"}
     assert view["private_metadata"]
     assert "private/connected" not in str(payload)
     client.views_update = AsyncMock()
@@ -188,6 +194,7 @@ async def test_ephemeral_requester_buttons_use_container_ts(
         module.cancel_request.assert_awaited_once()  # type: ignore[attr-defined]
     else:
         decisions.approve_connected_request.assert_awaited_once()  # type: ignore[attr-defined]
+        assert "✓ Added. Helper is continuing." in str(client.chat_postEphemeral.await_args.kwargs)
     # Re-posting the requester card replaces the bound timestamp.
     await module.update_requester_card(
         runtime,

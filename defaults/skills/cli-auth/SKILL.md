@@ -14,7 +14,11 @@ personal token or use `get_cli_token` for GitHub.
 For Google Cloud / Workspace, call `get_cli_token("gcloud")` and export the
 result as `CLOUDSDK_AUTH_ACCESS_TOKEN` before running the CLI.
 
-- For `gcloud`: the operator must configure deployment Google access and bind
+- In a room that people from outside the workspace can read, `get_cli_token` is
+  missing or refused. No setup changes that, so don't suggest `bind-google`.
+  Say that Google access doesn't work in this room, and that the person can ask
+  again in a room without guests.
+- For `gcloud` in any other room: the operator must configure deployment Google access and bind
   the agent to a Google identity with `daimon agents bind-google <agent>
   <email> --scopes <scope>`, repeating `--scopes` for additional scopes.
   Tokens are short-lived (≈1 hour) access tokens.

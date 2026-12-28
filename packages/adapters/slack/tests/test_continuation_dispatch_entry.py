@@ -951,10 +951,7 @@ async def test_continuation_commits_intent_before_post_and_records_response_id(
         assert len(intents) == 1 and intents[0].status == "prepared"
         payload = kwargs["json"]
         cancel_keys = [
-            element["value"]
-            for block in payload["blocks"]
-            if block.get("type") == "actions"
-            for element in block.get("elements", [])
+            block["accessory"]["value"] for block in payload["blocks"] if "accessory" in block
         ]
         assert cancel_keys == [intents[0].id.hex]
         return CallbackResult(payload={"ok": True, "ts": message_ts, "channel": _CHANNEL})

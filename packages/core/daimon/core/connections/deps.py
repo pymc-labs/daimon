@@ -20,15 +20,6 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def hub_address(settings: Settings, platform: str) -> str | None:
-    """The address a person adds to their coding tool to reach their connections: the hub's
-    login mount for their chat platform. None where that mount is not set up."""
-    hub = settings.hub
-    configured = {"discord": hub.discord_configured, "slack": hub.slack_configured}
-    root = str(hub.public_url).rstrip("/") if hub.public_url else settings.mcp.app_root_url
-    return f"{root}/{platform}/mcp" if configured.get(platform) and root else None
-
-
 def build(
     *,
     sessions: async_sessionmaker[AsyncSession],
@@ -50,6 +41,7 @@ def build(
             identity=settings.mcp_identity,
             clock=clock,
             sender=sender,
+            oauth_clients=settings.mcp_oauth.clients,
         ),
         settings=settings,
         tools=ToolsCache(),
@@ -65,4 +57,4 @@ def build(
     )
 
 
-__all__ = ["build", "hub_address"]
+__all__ = ["build"]

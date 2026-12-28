@@ -16,7 +16,9 @@ from daimon.core.scheduler import run_one_tick
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.routines import create_routine, get_routine, update_routine
+from daimon.core.turn.notices import MODEL_BLOCKED_ERROR, model_blocked_copy
 from daimon.testing.factories import make_ledger_entry, make_tenant
+from daimon.testing.turn_fakes import data_retention_refusal
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .test_main import _make_test_settings  # pyright: ignore[reportPrivateUsage]
@@ -33,6 +35,7 @@ from .test_main import _make_test_settings  # pyright: ignore[reportPrivateUsage
         "pause_timeout",
         "heal_refused",
         "dm_fail",
+        "dm_blocked_model",
         "dm_busy",
     ],
 )
@@ -106,6 +109,8 @@ async def test_routine_failure_paths_preserve_the_finished_reply_or_error(
             raise DirectMessageAccessRevoked("owner_busy", message="Owner is busy")
         if case == "dm_fail":
             raise TurnError(kind="upstream", message="private provider error")
+        if case == "dm_blocked_model":
+            raise TurnError(kind="upstream", cause=data_retention_refusal())
         return DmRoutineReply(
             text="Finished reply", session_id="ses_completed", producing_agent_id="old_agent"
         )
@@ -222,7 +227,12 @@ async def test_routine_failure_paths_preserve_the_finished_reply_or_error(
         assert saved.delivery_status == "pending"
         assert saved.delivery_note == "failure_notice"
     else:
-        assert saved.last_error == ("owner_busy" if case == "dm_busy" else "execution_failed")
+        assert saved.last_error == {
+            "dm_busy": "owner_busy",
+            "dm_blocked_model": MODEL_BLOCKED_ERROR,
+        }.get(case, "execution_failed"), "a fixed code, never the raw error"
+        blocked = model_blocked_copy(saved.last_error)
+        assert (blocked is not None) == (case == "dm_blocked_model"), "and its owner is told why"
         assert saved.delivery_status is None
         assert saved.delivery_payload is None
 

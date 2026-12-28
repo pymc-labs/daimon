@@ -40,6 +40,7 @@ from daimon.testing.db import (
 from daimon.testing.db import (
     db_schema as db_schema,
 )
+from daimon.testing.hang_limit import hang_limit
 from sqlalchemy import DateTime, literal_column, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
@@ -179,7 +180,42 @@ def origin_clock(
 async def wait_for_origin_lock(
     sessions: async_sessionmaker[AsyncSession], *, blocker: int, waiter: int
 ) -> None:
-    statement = text("SELECT :blocker = ANY(pg_blocking_pids(:waiter))")
-    async with sessions() as db, asyncio.timeout(2):
-        while not await db.scalar(statement, {"blocker": blocker, "waiter": waiter}):
-            await asyncio.sleep(0)
+    # Without the waiter's pid the shared helper would accept any backend the blocker holds up.
+    assert isinstance(waiter, int), "the waiting backend's pid is not known yet"
+    await wait_for_pg_blocker(
+        sessions,
+        blocker=blocker,
+        waiter=waiter,
+        boundary=f"backend {waiter} to wait for backend {blocker}",
+    )
+
+
+async def wait_for_pg_blocker[T](
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    blocker: int,
+    work: asyncio.Future[T] | None = None,
+    boundary: str,
+    waiter: int | None = None,
+) -> None:
+    """See a live lock wait; fail if a supplied worker ends without one."""
+    statement = (
+        text("SELECT :blocker = ANY(pg_blocking_pids(:waiter))")
+        if waiter is not None
+        else text(
+            "SELECT count(*) FROM pg_stat_activity WHERE :blocker = ANY(pg_blocking_pids(pid))"
+        )
+    )
+    params = {"blocker": blocker, "waiter": waiter}
+    async with hang_limit(boundary):
+        while True:
+            if work is not None and work.done():
+                if work.cancelled():
+                    raise AssertionError(f"{boundary}: worker was cancelled")
+                raise AssertionError(f"{boundary}: worker ended without waiting: {work.result()!r}")
+            # pg_stat_activity is fixed at a transaction's first read. Each poll must
+            # close its transaction so a backend that connected later can appear.
+            async with sessions() as watcher:
+                if await watcher.scalar(statement, params):
+                    return
+            await asyncio.sleep(0.01)

@@ -30,6 +30,7 @@ from daimon.core.permissions import (
     any_agent_rules,
     any_own_readers,
     channel_permissions,
+    channel_rule,
     crosses_home,
     held_to,
     limited_under,
@@ -37,7 +38,6 @@ from daimon.core.permissions import (
     outside_runs_in,
     post_refusal,
     readable_from,
-    readers_set_by_hand,
     ruled_agents,
     run_refusal,
     sealed_outside,
@@ -429,11 +429,13 @@ class OwnDmRead:
     Built by a caller that holds both facts: the turn's server-set capability (the turn
     origin's `own_dm_reach`, recorded at admission) and `checked`, the exact channel or thread
     ids whose live View, History and thread membership it checked for the caller in this
-    very call. `platform` is the turn origin's. Never built from a model-supplied value.
+    very call. `platform` is the turn origin's. `attended` is whether a person started the
+    turn, not a job. Never built from a model-supplied value.
     """
 
     platform: str
     checked: frozenset[str]
+    attended: bool = False
 
 
 @dataclass(frozen=True)
@@ -721,23 +723,29 @@ def _decide_shared_agent_change(req: Request) -> Decision:
     return _deny("admin_required")
 
 
-def _own_dm_reads(policy: TenantAccessPolicy, req: Request) -> bool:
+def own_read(policy: TenantAccessPolicy, req: Request) -> bool:
     """Own-DM reach: the only way past `not_a_reader` for a turn outside the room.
 
     Needs the adapter's evidence for this exact target on Discord, and a person (never an
     agent key or a client) whose turn the caller verified. The caller built the evidence
-    only for a turn whose origin holds the capability. Only a limit the room facts made is
-    passed: a room whose readers an admin limited by hand keeps its rule. Everything else
-    is refused as before.
+    only for a turn whose origin holds the capability. A room kept to its own agents stays
+    shut. A limit the room facts made is lifted for a chat and a job alike, excluded or not,
+    as before. A limit an admin set by hand is lifted only for a person's own attended chat,
+    and not for an excluded room or one under an excluded room.
     """
     evidence = req.own_dm_read
-    place = req.place
+    place = _placed(policy, req.place)
+    ids = tuple(i for i in (place.channel_id, place.parent_channel_id) if i is not None)
     return (
         evidence is not None
         and evidence.platform == "discord"
         and place.channel_id is not None
         and place.channel_id in evidence.checked
-        and not readers_set_by_hand(policy, place.channel_id, place.parent_channel_id)
+        and not place.permissions.keeps_content
+        and (
+            all(channel_rule(policy, i).readers == "any" for i in ids)
+            or (evidence.attended and not any(i in policy.excluded_room_ids for i in ids))
+        )
         and req.subject.platform_user_id is not None
         and not req.subject.via_agent_key
         and not req.subject.client
@@ -1022,7 +1030,7 @@ def _decide(policy: TenantAccessPolicy, req: Request) -> Decision:
             return ALLOW
         if not readable_from(
             policy, req.origin_channel_ids, place.channel_id, place.parent_channel_id
-        ) and not _own_dm_reads(policy, req):
+        ) and not own_read(policy, req):
             return _deny("not_a_reader")
         if (
             place.permissions.home is not None

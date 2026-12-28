@@ -75,7 +75,7 @@ PUBLIC = {
     "write_result", "UNCONFIRMED", "ToolKind", "Refused", "Code", "Stage", "request_method",
     # The one model of audience document version 2, for Daimon's signer and a server's tests.
     "VERSION", "Document", "Caller", "LiveCaller", "PersonalCaller", "UnattendedCaller",
-    "ObserverCaller", "AgentCaller", "Entry", "Person", "Operation", "Read", "CardWrite",
+    "ObserverCaller", "AgentCaller", "Entry", "Person", "Operation", "Read", "OwnerRead", "CardWrite",
     "GateOff", "Place", "Off", "Unreadable", "Unplaced", "Placed", "PlaceKind", "Evidence",
     "Space", "History", "Own", "PrivateCoverage", "read_document", "document_text", "JsonValue",
     "__version__", "digest", "strict_json", "validate_tools",

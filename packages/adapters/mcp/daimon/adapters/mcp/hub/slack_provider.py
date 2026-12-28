@@ -161,4 +161,4 @@ class SlackHubProvider(OAuthProxy):
         return encode_hub_claims(platform="slack", platform_user_id=user_id, tenants=tenants)
 
     def _cookie_name(self, base_name: str) -> str:
-        return super()._cookie_name(f"{base_name}_SLACK")
+        return super()._cookie_name(f"SLACK_{base_name}")

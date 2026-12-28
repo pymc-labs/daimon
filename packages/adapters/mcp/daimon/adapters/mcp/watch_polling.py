@@ -146,8 +146,8 @@ class CredentialMissing(Exception):
 
 
 class SourceRefused(Exception):
-    """A connection does not let the agent read now: paused, or waiting for an admin. The text
-    says who can help. The watch tries again, as it does when a server is down."""
+    """A connection does not let the agent read now: paused, or not allowed by its owner yet. The
+    text says who can help. The watch tries again, as it does when a server is down."""
 
 
 class SourceBusy(Exception):
@@ -236,7 +236,7 @@ class Watching:
     parent_channel_id: str
     thread_id: str
     delivery: str
-    #: None while it is being set up, so nothing its owner allowed for it counts yet.
+    #: None while it is being set up, so a refusal there leaves its owner no question.
     id: uuid.UUID | None = None
 
     @classmethod

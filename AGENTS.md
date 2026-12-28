@@ -231,6 +231,11 @@ ourselves: a fake vendor, a patched-out function, a fresh database.
    if another shard of their suite ran a test. A deploy check that is missing
    its key or its service fails, and so does a scheduled one, unless the
    environment was never set up for it.
+6. Do not add real sleeps or short time limits to tests. Use
+   `daimon.testing.hang_limit` for a 60-second hang limit, an event to wait for
+   work, `stopped_clock` to control time, or `eventually` to wait for a result.
+   A necessary exception needs `# sleep-ok: <reason>` within the call. The lint
+   check advises on new calls only; existing and moved calls stay valid.
 
 Probes make real calls, so they never run in PR CI. A probe is one file for one
 question, checks shapes, statuses and published constants only, and deletes what it creates.

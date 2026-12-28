@@ -34,7 +34,9 @@ jobs:
       jobs: ${{ steps.plan.outputs.jobs }}
       suites: ${{ steps.plan.outputs.suites }}
       pytest-db: ${{ steps.plan.outputs.pytest-db }}
+      pytest-db-settled: ${{ steps.plan.outputs.pytest-db-settled }}
       pytest-light: ${{ steps.plan.outputs.pytest-light }}
+      pytest-light-settled: ${{ steps.plan.outputs.pytest-light-settled }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -131,6 +133,8 @@ jobs:
       PYRIGHT_PYTHON_IGNORE_WARNINGS: "1"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
       - uses: ./.github/actions/setup-daimon
 
       - name: ruff
@@ -155,6 +159,12 @@ jobs:
 
       - name: lint test anti-patterns
         run: bash scripts/lint_anti_patterns.sh
+
+      - name: advise on new test sleeps and short wait limits
+        if: github.event_name == 'pull_request'
+        # Remove this guard when --blocking is added after the advisory rollout.
+        continue-on-error: true
+        run: python3 scripts/check_new_sleeps.py --base HEAD^1
 
       - name: artifact style lint self-test
         run: python3 defaults/skills/pymc-artifact-style/lint/test_publish_lint.py
@@ -247,6 +257,58 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: ${{ matrix.fetch-depth }}  # Some core tests read other commits (origin/integration/neutral-core, pinned base commits), so core fetches full history.
+      - uses: ./.github/actions/setup-daimon
+        with:
+          database: "true"
+      - name: pytest (${{ matrix.suite }})
+        run: >-
+          uv run pytest ${{ matrix.paths }} -n 4 --dist worksteal --timeout=300
+          -p daimon.testing.ci_shard --ci-shard-by=file
+          --ci-shard-suite=${{ matrix.suite }}
+          --ci-shard-index=${{ matrix.shard }}
+          --ci-shard-count=${{ matrix.shards }} --durations=50
+          --junitxml=${{ matrix.suite }}-shard-${{ matrix.shard }}.xml
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        with:
+          name: ${{ matrix.suite }}-shard-${{ matrix.shard }}-junit
+          path: ${{ matrix.suite }}-shard-${{ matrix.shard }}.xml
+          overwrite: true
+          if-no-files-found: error
+
+  pytest-db-settled:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'pytest-db-settled')
+    name: pytest-${{ matrix.suite }}${{ matrix.shards > 1 && format(' ({0}/{1})', matrix.shard, matrix.shards) || '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      # Legs: MATRICES in scripts/ci/plan.py, trimmed to the selected suites.
+      matrix: ${{ fromJSON(needs.changes.outputs.pytest-db-settled) }}
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:18-alpine
+        env:
+          POSTGRES_USER: daimon
+          POSTGRES_PASSWORD: daimon
+          POSTGRES_DB: daimon
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd="pg_isready -U daimon"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    env:
+      DAIMON_DATABASE__URL: postgresql+asyncpg://daimon:daimon@localhost:5432/daimon
+      DAIMON_DATABASE__TEST_URL: postgresql+asyncpg://daimon:daimon@localhost:5432/daimon_test
+      # Temp files (tmp_path, tempfile) on tmpfs: fsync-heavy tests such as the
+      # overrun latch spend most of their time waiting on the runner's disk.
+      TMPDIR: /dev/shm
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: ${{ matrix.fetch-depth }}
       - uses: ./.github/actions/setup-daimon
         with:
           database: "true"
@@ -527,6 +589,31 @@ jobs:
           overwrite: true
           if-no-files-found: error
 
+  pytest-light-settled:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'pytest-light-settled')
+    name: pytest-${{ matrix.suite }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      # Legs: MATRICES in scripts/ci/plan.py, trimmed to the selected suites.
+      matrix: ${{ fromJSON(needs.changes.outputs.pytest-light-settled) }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/setup-daimon
+      - name: pytest (${{ matrix.suite }})
+        run: >-
+          uv run pytest ${{ matrix.paths }} -n 4 --dist worksteal --timeout=300
+          --durations=50 --junitxml=${{ matrix.suite }}.xml
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        with:
+          name: ${{ matrix.suite }}-junit
+          path: ${{ matrix.suite }}*.xml
+          overwrite: true
+          if-no-files-found: error
+
   # The mux tests against an environment that holds only daimon-mux, its extras (the
   # provider SDKs and `testing`) and the two pytest plugins CI runs with, so a stray
   # `daimon` import in mux or its tests fails here. Versions come from uv.lock; nothing
@@ -667,7 +754,7 @@ jobs:
   # Collect-only, so it needs no database: every sharded suite's legs together
   # must collect exactly what the suite collects unsharded, each test file in
   # exactly one leg. Reads the matrices of every job that loads the shard
-  # plugin (pytest-db, pytest-discord), so a new leg is checked as added.
+  # plugin (pytest-db, pytest-db-settled, pytest-discord), so a new leg is checked as added.
   shard-check:
     needs: changes
     if: contains(fromJSON(needs.changes.outputs.jobs), 'shard-check')
@@ -682,7 +769,7 @@ jobs:
   # Report whether each selected test job succeeded and each report ran a test.
   # Run even when a dependency fails or is skipped so the summary can explain what happened.
   tests-ran:
-    needs: [changes, pytest-db, pytest-staging-config, journeys-offline, pytest-discord, pytest-light, mux-standalone, door-standalone, pytest-notebook-host, image-smoke, eval-sandbox-image]
+    needs: [changes, pytest-db, pytest-db-settled, pytest-staging-config, journeys-offline, pytest-discord, pytest-light, pytest-light-settled, mux-standalone, door-standalone, pytest-notebook-host, image-smoke, eval-sandbox-image]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -696,6 +783,43 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/ci/tests_ran.py junit
+
+  # Advisory pull-request check for the selected, stable jobs. A main push can
+  # skip docker-build by design, so this check runs only on pull requests.
+  settled-tests:
+    needs: [changes, pytest-db-settled, pytest-light-settled, pytest-staging-config, web,
+            mux-standalone, door-standalone, migration-upgrade, docker-build, shard-check]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: every selected job succeeded
+        if: always()
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS"])
+          changes = needs.pop("changes")
+          if changes["result"] != "success":
+              print(f"::error::changes ended {changes['result']}, so nobody knows what was needed")
+              sys.exit(1)
+          jobs = changes.get("outputs", {}).get("jobs")
+          if not jobs:
+              print("::error::changes gave no jobs output")
+              sys.exit(1)
+          selected = set(json.loads(jobs))
+          bad = [
+              f"{job} ended {state['result']}"
+              for job, state in needs.items()
+              if state["result"] in ("failure", "cancelled")
+              or (job in selected and state["result"] != "success")
+          ]
+          if bad:
+              print("::error::" + "; ".join(bad))
+              sys.exit(1)
+          PY
 
   # Pull requests and self-hosted main runs without GCP config exercise the
   # three service Dockerfiles and the compute-session image without publishing
@@ -1122,7 +1246,7 @@ jobs:
 
   deploy-gcp:
     name: Deploy to GCP (staging)
-    needs: [lint, conventions, staging-quiet, shard-check, pytest-db, pytest-discord, pytest-light, mux-standalone, pytest-notebook-host, pytest-staging-config, journeys-offline, docker-publish-candidate]
+    needs: [lint, conventions, staging-quiet, shard-check, pytest-db, pytest-db-settled, pytest-discord, pytest-light, pytest-light-settled, mux-standalone, pytest-notebook-host, pytest-staging-config, journeys-offline, docker-publish-candidate]
     # vars.GCP_WIF_PROVIDER doubles as the deploy switch: repository variables
     # don't propagate to forks/clones, so a repo with no GCP config skips this
     # job cleanly (green CI) instead of failing at the auth step. Operators

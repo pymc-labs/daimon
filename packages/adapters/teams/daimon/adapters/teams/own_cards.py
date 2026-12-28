@@ -14,7 +14,7 @@ import structlog
 from daimon.adapters.teams import workflow_cards
 from daimon.adapters.teams.card_actions import card_actor, replace_card, submitted_fields, toast
 from daimon.core import host_calls, switch_cards
-from daimon.core.connections.run_cards import CARD_PREFIX
+from daimon.core.connections.chat_cards import CARD_PREFIX
 from daimon.core.credential_requests import CUSTOM_ID_PREFIX
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.posted_controls import PostedCard
@@ -69,9 +69,7 @@ class TeamsOwnCards:
         if actor is None or not message_id:
             return toast(UNAVAILABLE)
         if custom_id.startswith(CARD_PREFIX):
-            return await self._credentials.connections.press_request_card(
-                activity, actor, custom_id
-            )
+            return await self._credentials.connections.press_run_card(activity, actor, custom_id)
         try:
             answered = await self._press(custom_id, actor, message_id)
         except Exception:

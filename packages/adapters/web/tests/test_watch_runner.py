@@ -16,7 +16,7 @@ import httpx
 import pytest
 from daimon.adapters.web.watch_runner import WebWatchRunner
 from daimon.core.connections.agent_use import own_turn
-from daimon.core.connections.requests import go_on
+from daimon.core.connections.manage import go_on
 from daimon.core.continuity.wakes import poll_wakes_once
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import web_chat as chat_store

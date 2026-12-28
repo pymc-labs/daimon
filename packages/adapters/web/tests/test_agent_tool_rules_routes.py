@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
-
 import pytest
 from daimon.core import web_roles_rules
 from daimon.core.config import Settings
 from daimon.core.stores import connections as connection_store
 from daimon.core.stores import web_audit
-from daimon.core.stores.connections import create_connection
+from daimon.core.stores.connections import Level, create_connection
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .agent_support import OWN, agent_client, agent_people, make_admin, sign_in_token
@@ -114,16 +112,17 @@ async def test_a_connections_rules_are_kept_and_listed_with_tool_safety_off(
         await connection_store.note_tools(
             session, tenant_id=owner.tenant_id, connection_id=made_one.id,
             listed=[
-                connection_store.ToolNote("read", "d1", "read", {}),
-                connection_store.ToolNote("write", "d2", "change", {}),
-                connection_store.ToolNote("wipe", "d3", "change", {}),
-                connection_store.ToolNote("review", "d4", "change", {}),
+                connection_store.ToolNote("read", "read", {}),
+                connection_store.ToolNote("write", "change", {}),
+                connection_store.ToolNote("wipe", "change", {}),
+                connection_store.ToolNote("review", "change", {}),
             ],
         )  # fmt: skip
-        for name, level in (("read", "full"), ("write", "ask"), ("wipe", "none")):
-            await connection_store.set_tool(
+        levels: dict[str, Level] = {"read": "full", "write": "ask", "wipe": "none"}
+        for name, level in levels.items():
+            await connection_store.set_level(
                 session, tenant_id=owner.tenant_id, connection_id=made_one.id, name=name,
-                level=level, by=owner.account_id, now=datetime.now(UTC),
+                level=level,
             )  # fmt: skip
     token = await sign_in_token(db_session_factory, owner)
     body = {"tool": "notes/write", "rule": "deny", "scope": "chat", "expected_revision": 0}
@@ -147,8 +146,11 @@ async def test_a_connections_rules_are_kept_and_listed_with_tool_safety_off(
     assert seen["active"] is False and seen["connection_urls"] == [_SERVERS[0]["url"]]
     assert seen["choices"] == [
         {"tool": "notes/read", "label": "Notes / read"},
+        {"tool": "notes/review", "label": "Notes / review"},
         {"tool": "notes/write", "label": "Notes / write"},
-    ], "a rule is offered for what an admin let run, by the connection's name"
+    ], (
+        "a rule is offered for what may run, at its default or an admin's level, by the connection's name"
+    )
     assert [(r["tool"], r["active"]) for r in seen["rules"]] == [
         ("notes/*", True), ("notes/write", True),
     ]  # fmt: skip

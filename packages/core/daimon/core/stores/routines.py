@@ -27,7 +27,7 @@ from daimon.core.errors import RoutineAlreadyRunning, StoreError
 from daimon.core.permissions import limiting_ids_at
 from daimon.core.routine_files import OUTBOX_FILES, PREFIX, plain_payload
 from daimon.core.routine_move import routine_never_fired
-from daimon.core.stores import connection_consents, locked_batch_ids
+from daimon.core.stores import connection_run_asks, locked_batch_ids
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import (
     SANDBOX_KEY,
@@ -37,7 +37,7 @@ from daimon.core.stores.domain import (
     RoutineRow,
 )
 from daimon.core.stores.security_audit import append_event
-from daimon.core.stores.tenants import background_tenant_ids
+from daimon.core.stores.tenants import background_tenant_ids, live_tenant_ids
 from sqlalchemy import and_, case, delete, false, func, or_, select, text, true, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
@@ -302,7 +302,6 @@ async def update_routine(
     channel_id: str | None = None,
     expected_updated_at: datetime | None = None,
     edited_by: str = "unknown",
-    by_owner_on_web: bool = False,
 ) -> RoutineRow | None:
     """PATCH: `None` leaves a field alone. A destination is set as a pair, with
     the `channel_id` it resolves to; `clear_destination=True` removes the pair
@@ -313,8 +312,6 @@ async def update_routine(
     `edited_by` must be the authenticated platform user id for behavior edits.
     Changing the message, agent or target transfers execution authority to
     that editor and audits the transfer atomically. Pause/resume retain it.
-    Such an edit also ends the owner's yes to connections (`connection_consents`), unless the
-    owner made it themselves on the web (`by_owner_on_web`): they see what they change.
     """
     # Read exactly once: validation, erasure and the write share this revision.
     # A concurrent edit must fail the CAS rather than reuse stale classification.
@@ -377,9 +374,7 @@ async def update_routine(
     if not values:
         return current
 
-    return await _save_routine_edit(
-        session, current, values, edited_by=edited_by, by_owner_on_web=by_owner_on_web
-    )
+    return await _save_routine_edit(session, current, values, edited_by=edited_by)
 
 
 #: What an admin approved when opting a routine in to sandbox tools: who runs
@@ -403,7 +398,6 @@ async def _save_routine_edit(
     expected_updated_at: datetime | None = None,
     edited_by: str = "unknown",
     keep_owner: bool = False,
-    by_owner_on_web: bool = False,
 ) -> RoutineRow:
     """All configuration writers share CAS, monotone revisions and erasure.
 
@@ -520,21 +514,6 @@ async def _save_routine_edit(
             reason="material_edit",
             turn_ref=f"routine:{current.id}",
         )
-    if material_changed:
-        # What the owner said yes to is not what runs now: they are asked again, unless they
-        # changed it themselves on the web, where the agent goes on with its yes.
-        if by_owner_on_web and not authority_transferred:
-            if "agent_id" in values:
-                await connection_consents.move_task_agent(
-                    session,
-                    kind="routine",
-                    place_id=str(current.id),
-                    agent_id=str(values["agent_id"]),
-                )
-        else:
-            await connection_consents.end_for_place(
-                session, kind="routine", place_id=str(current.id)
-            )
     if material_changed and not keep_owner:
         # Imported here: the feature service reads these stores.
         from daimon.core.features.service import clear_pinned_on
@@ -712,7 +691,7 @@ async def delete_routine(
     )
     rowcount = cast(CursorResult[Any], result).rowcount
     if rowcount:
-        await connection_consents.end_for_place(session, kind="routine", place_id=str(routine_id))
+        await connection_run_asks.delete_for_task(session, kind="routine", place_id=str(routine_id))
     await session.flush()
     return rowcount > 0
 
@@ -735,7 +714,7 @@ async def delete_for_principal(
     )
     gone = result.scalars().all()
     for routine_id in gone:
-        await connection_consents.end_for_place(session, kind="routine", place_id=str(routine_id))
+        await connection_run_asks.delete_for_task(session, kind="routine", place_id=str(routine_id))
     await session.flush()
     return len(gone)
 
@@ -1217,7 +1196,7 @@ async def claim_routine_deliveries(
     """
     # Archived tenants are left alone: their rows stay pending and post if
     # the workspace comes back.
-    tenant_ids = select(Tenant.id).where(Tenant.platform == platform, Tenant.archived_at.is_(None))
+    tenant_ids = live_tenant_ids(platform)
     await session.execute(
         update(Routine)
         .where(
@@ -1346,7 +1325,7 @@ async def take_owner_notices(
     session: AsyncSession, *, platform: str, limit: int = 20
 ) -> list[tuple[RoutineRow, dict[str, Any]]]:
     """Take the held owner notices of `platform`'s live tenants, clearing each: at most once."""
-    tenant_ids = select(Tenant.id).where(Tenant.platform == platform, Tenant.archived_at.is_(None))
+    tenant_ids = live_tenant_ids(platform)
     held = (
         await session.scalars(
             select(Routine)

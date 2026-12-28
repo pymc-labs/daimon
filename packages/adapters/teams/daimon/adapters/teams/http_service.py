@@ -96,6 +96,7 @@ from daimon.core.teams_bot_framework import SERVICE_URL, retry_throttled
 from daimon.core.teams_graph import GRAPH_SCOPE, GraphClient, GraphMessage, TeamGroups
 from daimon.core.teams_sharepoint import SharePoint
 from daimon.core.workflows import chat_cards
+from daimon.core.workspace_admission import AllowedWorkspaces
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from microsoft_teams.api import SearchInvokeActivity, SearchInvokeResponse, UninstalledActivity
@@ -324,6 +325,7 @@ def create_teams_http_service(
         entra_tenant_id=settings.tenant_id,
         alert_url=runtime.settings.ops.alert_webhook_url,
         reprovision=lambda: turns.reprovision(),  # Built below.
+        allowed=AllowedWorkspaces.of(runtime.settings),
         teams_changed=members.wake,
     )
 
@@ -480,7 +482,6 @@ def create_teams_http_service(
             runtime.settings,
             platform="teams",
             send=send_card,
-            links=workflow_cards.web_at(runtime),
             workflow_round=chat_cards.follower(
                 runtime.sessionmaker,
                 runtime.settings,
@@ -501,6 +502,9 @@ def create_teams_http_service(
     )
 
     feedback = TeamsFeedback(runtime, direct, spawn=spawn)
+    # First, so it covers every handler registered after it, now or later: nothing from an
+    # organisation the allowed list refuses is handled, and nothing is sent back to it.
+    teams_app.use(installs.gate)
     teams_app.on_message(turns.handle_message)
     teams_app.on_install_add(installs.on_install)
     teams_app.on_conversation_update(members.on_conversation_update)

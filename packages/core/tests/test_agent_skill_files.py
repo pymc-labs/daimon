@@ -195,6 +195,27 @@ async def test_a_kept_file_comes_from_the_base_version_not_the_live_pin(
     assert fake.downloads == ["2"], "the base version is downloaded once"
 
 
+async def test_a_stale_skill_save_uses_plain_words_for_every_caller(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    fake, deps, actor = await _setup(db_session, db_session_factory, live_pin="2")
+    with pytest.raises(AgentEditError) as refused:
+        await agent_skill_files.save_skill_files(
+            deps,
+            actor=actor,
+            ma_agent_id="ag_1",
+            skill_id="sk_1",
+            files={"SKILL.md": _SKILL_MD + "More.\n"},
+            expected_head_version="1",
+            check_head=True,
+        )
+    assert refused.value.kind == "stale"
+    assert "skill changed since you opened it" in str(refused.value)
+    assert "save_agent_skill_files" not in str(refused.value)
+    assert "content_hash" not in str(refused.value)
+    assert sorted(fake.versions) == ["1", "2"]
+
+
 async def test_a_skill_with_an_underscore_in_its_name_keeps_it_when_saved(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:

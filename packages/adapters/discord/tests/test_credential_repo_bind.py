@@ -1,24 +1,11 @@
-"""Tests for the chat-initiated repo bind's click-time authorization gate.
-
-`_admin_interaction` / `_member_interaction` are copied verbatim from
-`tests/agent_setup/test_authz.py` rather than imported: that module's package
-(`agent_setup/`, which carries an `__init__.py`) sits one level below
-`tests/`, which carries none, so pytest's `--import-mode=importlib` only
-resolves `agent_setup.test_authz` as an importable dotted name once
-`agent_setup/test_authz.py` has itself already been collected in the same
-session. Running this file alone (as the plan's own verify command does)
-raises `ModuleNotFoundError` for that import, so a copy — not an import — is
-what actually works standalone. Both builders build a `MagicMock(spec=discord.Member)`
-so `isinstance(user, discord.Member)` holds and the admin/member split is real,
-never a bare `MagicMock()`.
-"""
+"""Tests for the chat-initiated repo bind's click-time authorization gate."""
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -26,8 +13,6 @@ import httpx
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import Fernet
-from daimon.adapters.discord.agent_setup import authz as panel_authz
-from daimon.adapters.discord.agent_setup.state import RosterEntry
 from daimon.adapters.discord.agent_setup.write import load_agent_inline_pat
 from daimon.adapters.discord.credential_repo_bind import (
     _WRONG_GUILD_MESSAGE,
@@ -41,7 +26,6 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault, TenantScopeRef
-from daimon.core.specs import AgentSpec
 from daimon.core.stores import scoped_config_write
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -354,6 +338,7 @@ async def test_unacked_refusal_uses_response_send_message(
 
     assert refused is True
     interaction.response.send_message.assert_called_once()
+    assert interaction.response.send_message.call_args.kwargs.get("ephemeral") is True
     interaction.followup.send.assert_not_called()
 
 
@@ -376,6 +361,7 @@ async def test_acked_refusal_uses_followup_send(
     assert refused is True
     interaction.response.send_message.assert_not_called()
     interaction.followup.send.assert_called_once()
+    assert interaction.followup.send.call_args.kwargs.get("ephemeral") is True
 
 
 @pytest.mark.parametrize(
@@ -387,25 +373,27 @@ async def test_acked_refusal_uses_followup_send(
         for reachable in (True, False)
     ],
 )
-async def test_decision_table_parity_with_the_panel_gate(
+@pytest.mark.parametrize(
+    ("operation", "member_message"),
+    [
+        ("repo_bind", "Only a platform admin can bind GitHub repos."),
+        (
+            "skill_repo_connect",
+            "Adding skills from a repo needs an admin.\n\n"
+            "Ask me to draft a request for an admin, or to make you a new agent.",
+        ),
+    ],
+)
+async def test_live_request_gate_decision_table(
     db_session_factory: async_sessionmaker[AsyncSession],
     is_admin: bool,
     is_system: bool,
     reachable: bool,
+    operation: Literal["repo_bind", "skill_repo_connect"],
+    member_message: str,
 ) -> None:
-    """Parity is between the two DECISIONS, not the two call sites: the chat
-    path additionally runs this gate as a pre-filter before a modal opens
-    (added by the next plan), and the panel's own repo-bind path gates at
-    open and at submit too — so even that shape matches — but this test's
-    scope is only the shared boolean.
-
-    Each side's own fail-closed guards (a missing roster entry on the panel
-    side; a wrong guild or an unresolvable agent on the chat side) are inputs
-    the other side does not have, and are held out of the comparison by
-    construction: the panel side always gets a real entry, and the chat side
-    always gets a matching tenant and a resolvable agent.
-    """
-    ma_agent_id = "agent_parity"
+    """Pin both live operations' answers across the old eight-case input grid."""
+    ma_agent_id = "agent_gate_table"
     agent_name = "bot"
     async with db_session_factory() as session, session.begin():
         tenant = await make_tenant(session, platform="discord", workspace_id=str(_GUILD_ID))
@@ -424,26 +412,23 @@ async def test_decision_table_parity_with_the_panel_gate(
             )
     runtime = _runtime(sessionmaker=db_session_factory, anthropic=client)
 
-    chat_interaction = _admin_interaction() if is_admin else _member_interaction()
-    chat_refused = await refuse_if_shared_and_not_admin_for_request(
-        chat_interaction, runtime=runtime, tenant_id=tenant.id, agent_id=agent_id
+    interaction = _admin_interaction() if is_admin else _member_interaction()
+    interaction.user.roles = []
+    interaction.client.runtime = runtime
+    refused = await refuse_if_shared_and_not_admin_for_request(
+        interaction,
+        runtime=runtime,
+        tenant_id=tenant.id,
+        agent_id=agent_id,
+        operation=operation,
     )
 
-    panel_interaction = _admin_interaction() if is_admin else _member_interaction()
-    entry = RosterEntry(
-        name=agent_name,
-        model="claude-sonnet-4-6",
-        spec=AgentSpec(name=agent_name, model="claude-sonnet-4-6"),
-        is_system=is_system,
-    )
-    panel_refused = await panel_authz.refuse_if_shared_and_not_admin(
-        panel_interaction, runtime=runtime, entry=entry
-    )
-
-    assert chat_refused == panel_refused, (
-        f"decision mismatch for admin={is_admin} system={is_system} reachable={reachable}: "
-        f"chat gate returned {chat_refused}, panel gate returned {panel_refused}"
-    )
+    assert refused is (not is_admin)
+    if is_admin:
+        interaction.response.send_message.assert_not_called()
+        interaction.followup.send.assert_not_called()
+    else:
+        assert _sent_message(interaction) == member_message
 
 
 # --- resolve_repo_binding_credential -----------------------------------------

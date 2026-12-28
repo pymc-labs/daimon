@@ -50,6 +50,7 @@ from daimon.adapters.mcp.middleware.mcp_identity import (
     production_subject_resolver,
     production_tenant_resolver,
 )
+from daimon.adapters.mcp.middleware.protocol_era import HandshakeEraOnlyMiddleware
 from daimon.adapters.mcp.middleware.session_header import StripSessionIdMiddleware
 from daimon.adapters.mcp.oauth_github import build_oauth_github_routes
 from daimon.adapters.mcp.oauth_github_personal import build_personal_link_routes
@@ -166,7 +167,12 @@ from daimon.core.connections import declared
 from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.connections.move_sweep import open_data_servers
 from daimon.core.constants import MA_MAX_RETRIES
-from daimon.core.db import build_engine, build_session_factory, build_writer_engine
+from daimon.core.db import (
+    build_engine,
+    build_session_factory,
+    build_writer_engine,
+    ensure_database_migrated,
+)
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.door_registration import door_declaration_digests
 from daimon.core.errors import BootstrapError
@@ -519,6 +525,8 @@ def create_mcp_app(
 
     @asynccontextmanager
     async def audit_lifespan(_server: FastMCP) -> AsyncIterator[None]:
+        if engine is not None:
+            await ensure_database_migrated(effective_sessionmaker)
         try:
             async with (
                 runtime_health(
@@ -786,7 +794,10 @@ def create_mcp_app(
     app = mcp.http_app(
         stateless_http=True,
         json_response=True,
-        middleware=[Middleware(StripSessionIdMiddleware)],
+        middleware=[
+            Middleware(HandshakeEraOnlyMiddleware, path="/mcp"),
+            Middleware(StripSessionIdMiddleware),
+        ],
     )
     app.state.mcp = mcp
     app.add_route("/web/daimon-face.png", _web_face, methods=["GET", "HEAD"])

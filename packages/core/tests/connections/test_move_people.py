@@ -7,13 +7,12 @@ from datetime import timedelta
 
 import pytest
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
-from daimon.core.connections import move, move_sweep, requests
+from daimon.core.connections import manage, move, move_sweep
 from daimon.core.connections.model import Actor
 from daimon.core.mcp_identity import relay_url
 from daimon.core.stores import (
     connection_consents,
     connection_moves,
-    connection_requests,
     identity,
 )
 from daimon.core.stores import connections as store
@@ -22,7 +21,6 @@ from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.domain import Platform
 from daimon.testing.factories import make_routine
 from daimon.testing.room_readers import Rooms
-from daimon.testing.stored_rows import list_for_place
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -75,7 +73,7 @@ async def _who(install: Install) -> set[str | None]:
         )
     names: dict[uuid.UUID | None, str | None] = {p.account_id: p.external_id for p in people}
     names[None] = None
-    return {names[person] for state, person in await install.shared(conn) if state == "approved"}
+    return {names[person] for person in await install.shared(conn)}
 
 
 async def _yes(install: Install, person: str | None, channel: str) -> bool:
@@ -87,10 +85,8 @@ async def _yes(install: Install, person: str | None, channel: str) -> bool:
                 session, tenant_id=install.tenant_id, external_ids={person}
             )
             account_id = found.account_id
-        key = ConsentKey(
-            install.tenant_id, account_id, AGENT_ID, install.platform, channel, "channel"
-        )
-        return conn.id in await connection_consents.held(session, key, now=install.now)
+        key = ConsentKey(install.tenant_id, account_id, AGENT_ID, install.platform, channel)
+        return conn.id in await connection_consents.held(session, key)
 
 
 async def test_anyone_here(install: Install) -> None:
@@ -179,15 +175,14 @@ async def test_a_data_server_s_runs_go_on_whoever_may_ask_its_agent(
     install.agent("agent_1", name="ledger", url=url)
     await _set(install, users=(BEN,))
     async with install.sessions.begin() as session:
-        routine = await make_routine(
+        await make_routine(
             session, tenant=install.tenant, agent_id="agent_1", created_by_user_id=ANA
         )
     [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
     assert (planned.people, planned.stops) == (frozenset({BEN, ADMIN}), ())
     await install.sweep()
-    async with install.sessions() as session:
-        yes = await list_for_place(session, kind="routine", place_id=str(routine.id))
-    assert [each.account_id for each in yes] == [install.people[0].account_id]
+    [ledger] = await install.held("agent_1")
+    assert ledger.preapproved
 
 
 async def test_a_list_that_cannot_be_read_to_its_end(install: Install) -> None:
@@ -197,7 +192,7 @@ async def test_a_list_that_cannot_be_read_to_its_end(install: Install) -> None:
             session, tenant=install.tenant, agent_id=AGENT_ID, created_by_user_id=ANA
         )
     [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
-    assert planned.people == frozenset() and planned.waits, "an admin picks, but not yet"
+    assert planned.people == frozenset() and planned.waits, "an admin shares it, but not yet"
     assert planned.stops == (), "its runs go on meanwhile"
     assert await install.sweep() is False
     assert (await install.turn()).mcp_servers and not await install.held(), (
@@ -209,14 +204,9 @@ async def test_a_list_that_cannot_be_read_to_its_end(install: Install) -> None:
     await install.sweep()
     assert install.servers() == [] and await _who(install) == set(), "nobody is guessed"
 
-    async with install.sessions() as session:
-        [asked] = await connection_requests.list_open(session, tenant_id=install.tenant_id)
-    await requests.decide(
-        install.deps.changes,
-        Actor(install.people[0], admin=True),
-        asked.id,
-        approve=True,
-        skills=None,
+    [conn] = await install.held()
+    await manage.share(
+        install.deps.changes, Actor(install.people[0], admin=True), conn.id, audience="everyone"
     )
     assert await _who(install) == {None}
     assert (await install.levels((await install.held())[0]))["delete"] == "ask", "as it was"

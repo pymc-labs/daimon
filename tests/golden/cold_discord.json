@@ -210,8 +210,7 @@
               "updated_at": "<time:epoch-24278400s>",
               "version": 1
             }
-          ],
-          "next_page": null
+          ]
         },
         "status": 200
       }
@@ -407,7 +406,7 @@
               "accent_color": null,
               "components": [
                 {
-                  "content": "**Working on it\u2026**\n-# 0s\u2003\u2003Sonnet 4.6",
+                  "content": "**Working on it\u2026**",
                   "type": 10
                 },
                 {
@@ -416,16 +415,20 @@
                   "type": 14
                 },
                 {
+                  "accessory": {
+                    "custom_id": "<id:3>",
+                    "disabled": false,
+                    "label": "Stop",
+                    "style": 2,
+                    "type": 2
+                  },
                   "components": [
                     {
-                      "custom_id": "<id:3>",
-                      "disabled": false,
-                      "label": "Stop",
-                      "style": 2,
-                      "type": 2
+                      "content": "-# 0s\n-# Sonnet 4.6",
+                      "type": 10
                     }
                   ],
-                  "type": 1
+                  "type": 9
                 }
               ],
               "spoiler": false,
@@ -878,8 +881,7 @@
               "processed_at": "<time:epoch-90s>",
               "type": "span.model_request_end"
             }
-          ],
-          "next_page": null
+          ]
         },
         "status": 200
       }

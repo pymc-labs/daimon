@@ -35,8 +35,8 @@ from pydantic import Field, JsonValue, PrivateAttr, ValidationError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 CONNECTION_TOOLS: Final = CONNECTION_USE_TOOLS
-READS: Final = ToolAnnotations(readOnlyHint=True)
-CHANGES: Final = ToolAnnotations(readOnlyHint=False, destructiveHint=True)
+READS: Final = ToolAnnotations(read_only_hint=True)
+CHANGES: Final = ToolAnnotations(read_only_hint=False, destructive_hint=True)
 
 HUB_INSTRUCTION: Final = (
     "If you have connections, what_can_i_use shows them; a connection's tool you do not see "
@@ -44,10 +44,9 @@ HUB_INSTRUCTION: Final = (
 )
 #: The line a coding tool's list ends with.
 HUB_NOTE: Final = "Daimons you can talk to are listed by list_daimons."
-NONE: Final = (
-    "No connections are available to you. Ask an admin to share one, "
-    "or ask Daimon in chat to add one."
-)
+NONE: Final = "No connections are available to you. Add one, or ask an admin to share one."
+#: The same for someone who can add none.
+NONE_TO_ADD: Final = "No connections are available to you. Ask an admin to share one."
 _FIND: Final = "find_tools searches them by what they do."
 _HOW_APP: Final = "Run a tool that reads with use_tool, and any other with make_change."
 _HOW_AGENT: Final = "Run a tool with use_tool, and one that says ask first with make_change."
@@ -70,15 +69,21 @@ _FOUND_AT_MOST: Final = 10
 
 @dataclass(frozen=True, slots=True)
 class Found:
-    """What the caller may use here. `missing` answers a name that is not among `sources`, the
-    same for one hidden here and one that does not exist; `empty` is said where there are none,
-    `notes` end every list, whatever was found, and `unmet` hears each name a call gave in vain."""
+    """What the caller may use here. `sources` is what a list shows. A call finds the one it
+    names with `by_name`, else among `sources`, and `missing` answers a name that is not there,
+    the same for one hidden here and one that does not exist. `empty` is said where there are
+    none, and `notes` end every list, whatever was found."""
 
     sources: Sequence[Connection]
     missing: str = UNKNOWN
     empty: str = NONE
     notes: tuple[str, ...] = ()
-    unmet: Callable[[str], Awaitable[None]] | None = None
+    by_name: Callable[[str], Awaitable[Connection | Refused]] | None = None
+
+    async def find(self, wanted: str) -> Connection:
+        if self.by_name is not None:
+            return _ran(await self.by_name(wanted))
+        return _ran(pick(self.sources, wanted, missing=self.missing))
 
 
 Look = Callable[[Context], Awaitable[Found]]
@@ -191,22 +196,13 @@ def _skill_line(name: str, frontmatter: Mapping[str, JsonValue]) -> str:
     return f"{name} ({description})" if isinstance(description, str) and description else name
 
 
-async def _pick(found: Found, wanted: str) -> Connection:
-    picked = pick(found.sources, wanted, missing=found.missing)
-    if isinstance(picked, Refused):
-        if found.unmet is not None:
-            await found.unmet(wanted)
-        raise ToolError(picked.text)
-    return picked
-
-
 class _Verbatim(ToolResult):
     """A connection's own answer, sent on exactly as it came."""
 
     _raw: CallToolResult = PrivateAttr()
 
     def __init__(self, raw: CallToolResult) -> None:
-        super().__init__(content=[TextContent(type="text", text="")])
+        super().__init__(content=[TextContent(type="text", text="")], is_error=raw.is_error)
         self._raw = raw
 
     def to_mcp_result(self) -> CallToolResult:  # pyright: ignore[reportIncompatibleMethodOverride]
@@ -251,8 +247,8 @@ def register_connection_tools(mcp: FastMCP, look: Look, *, app: bool) -> None:
     @mcp.tool(annotations=READS)
     async def what_can_i_use(ctx: Context) -> str:  # pyright: ignore[reportUnusedFunction]
         """Show the connections that can be used here: their tools (which change things, and
-        which ask first), skills, knowledge and server instructions, and where a sign-in is
-        needed first."""
+        which ask first), skills, knowledge and server instructions, and what is needed first
+        where something is: a sign-in, or the person's yes."""
         return await overview(await look(ctx), app=app)
 
     @mcp.tool(annotations=READS)
@@ -276,13 +272,13 @@ def register_connection_tools(mcp: FastMCP, look: Look, *, app: bool) -> None:
     async def use_tool(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, connection: _ConnectionName, tool: _ToolName, arguments: _Arguments
     ) -> ToolResult:
-        return await run(await _pick(await look(ctx), connection), tool, arguments, "use_tool")
+        return await run(await (await look(ctx)).find(connection), tool, arguments, "use_tool")
 
     @mcp.tool(annotations=CHANGES, description=_CHANGE_APP if app else _CHANGE_AGENT)
     async def make_change(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, connection: _ConnectionName, tool: _ToolName, arguments: _Arguments
     ) -> ToolResult:
-        return await run(await _pick(await look(ctx), connection), tool, arguments, "make_change")
+        return await run(await (await look(ctx)).find(connection), tool, arguments, "make_change")
 
     @mcp.tool(annotations=READS)
     async def read_skill(  # pyright: ignore[reportUnusedFunction]
@@ -294,7 +290,7 @@ def register_connection_tools(mcp: FastMCP, look: Look, *, app: bool) -> None:
         ] = None,
     ) -> str:
         """Read a skill of a connection: its main file, or another file by its path."""
-        return await (await _pick(await look(ctx), connection)).read_skill(skill, path)
+        return await (await (await look(ctx)).find(connection)).read_skill(skill, path)
 
     @mcp.tool(annotations=READS)
     async def read_knowledge(  # pyright: ignore[reportUnusedFunction]
@@ -303,7 +299,7 @@ def register_connection_tools(mcp: FastMCP, look: Look, *, app: bool) -> None:
         uri: Annotated[str, Field(description="The address of the knowledge, as listed")],
     ) -> str:
         """Read a piece of a connection's knowledge by its address."""
-        return await (await _pick(await look(ctx), connection)).read_knowledge(uri)
+        return await (await (await look(ctx)).find(connection)).read_knowledge(uri)
 
 
 def _described(source: Connection, tool: Offered) -> str:
@@ -319,6 +315,7 @@ __all__ = [
     "HUB_INSTRUCTION",
     "HUB_NOTE",
     "NONE",
+    "NONE_TO_ADD",
     "READS",
     "Connection",
     "Found",

@@ -9,14 +9,15 @@ import ssl
 import subprocess
 
 import httpx
+import httpx2
 import pytest
 import uvicorn
 from daimon_harness import model_adapter, tools
 from daimon_harness.credentials import turn_credentials
 from daimon_harness.model_adapter import AzureModelAdapter
 from daimon_harness.runtime import TurnContext, discard_event
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver import MCPServer as SdkServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mux.drivers.selfhosted.wire import MCPServer, TurnRequest
 from openai import AsyncAzureOpenAI
 
@@ -32,7 +33,7 @@ async def test_mcp_error_result_content_reaches_model(tmp_path, monkeypatch: pyt
     monkeypatch.setattr(AppStatus, "enable_automatic_graceful_drain", False)
     secret = "Bearer synthetic-error-path-secret"
     monkeypatch.setenv("HARNESS_MCP_CRED_SAMPLE", secret)
-    mcp = FastMCP("unit-test", stateless_http=True)
+    mcp = SdkServer("unit-test")
 
     @mcp.tool()
     def refuse() -> str:
@@ -67,7 +68,7 @@ async def test_mcp_error_result_content_reaches_model(tmp_path, monkeypatch: pyt
     )
     server = uvicorn.Server(
         uvicorn.Config(
-            mcp.streamable_http_app(),
+            mcp.streamable_http_app(stateless_http=True),
             log_level="error",
             ssl_certfile=str(certificate),
             ssl_keyfile=str(private_key),
@@ -75,7 +76,7 @@ async def test_mcp_error_result_content_reaches_model(tmp_path, monkeypatch: pyt
     )
 
     def local_tls_client(headers=None, timeout=None, auth=None):
-        return httpx.AsyncClient(
+        return httpx2.AsyncClient(
             headers=headers,
             timeout=timeout,
             auth=auth,

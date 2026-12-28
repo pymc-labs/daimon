@@ -98,7 +98,7 @@ from daimon.core.stores.routines import (
     OWNER_LACKS_ROLE_ERROR as OWNER_LACKS_ROLE_ERROR,
 )
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.turn.notices import RefusalNouns, render_termination_notice
+from daimon.core.turn.notices import RefusalNouns, model_blocked_copy, render_termination_notice
 from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.turn.state import ToolUseBlock, TurnState, daimon_tool_arguments
 from daimon.core.turn.termination import TerminationReason
@@ -644,13 +644,18 @@ def lapsed_role_card(row: RoutineRow, agent_name: str | None = None) -> tuple[st
     )
 
 
-def failure_notice_text(reason: TerminationReason, *, platform: str) -> str:
+def failure_notice_text(
+    reason: TerminationReason, *, platform: str, error: str | None = None
+) -> str:
     """The notice a failed run posts to its destination.
 
     Plain words by why the run ended: the raw error never reaches the
     channel, since it can quote a provider message or a file name the readers
-    there should not see. `platform` names its setup and billing commands.
+    there should not see. `platform` names its setup and billing commands; `error`
+    only picks the words for a model Daimon's account can't use.
     """
+    if (blocked := model_blocked_copy(error)) is not None:
+        return "\n\n".join((*blocked, _NEXT_RUN))
     nouns = RefusalNouns.for_caller(platform)
     if reason in _TURN_NOTICE_FAILURES and (
         notice := render_termination_notice(
@@ -692,7 +697,7 @@ async def record_failure(
     queued = False
     if reason is not None and reason not in NO_ROOM_NOTICE:
         notice = failure_notice_text(
-            reason, platform=await routine_platform(session, routine_id) or ""
+            reason, platform=await routine_platform(session, routine_id) or "", error=error
         )
         queued = await queue_failure_notice(
             session, routine_id, notice=notice, expected_row=expected_row

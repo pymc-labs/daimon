@@ -141,7 +141,6 @@ async def remove_key(
             tenant_id=actor.tenant_id,
             agent_id=target.agent_id,
             key=key,
-            deleted_by_account_id=actor.account_id,
         )
         if audited is not None and any(name == key for name, _ in held):
             await audited(session, target.agent.name)

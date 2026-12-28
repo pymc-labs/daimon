@@ -110,6 +110,7 @@ SESSION = "session-example"
 SECRET = "example key used only in offline tests"
 ROOM_KEY = "discord:700000000000000001:720000000000000001"
 THREAD_KEY = "discord:700000000000000001:720000000000000004"
+SMALL_KEY = "discord:700000000000000001:720000000000000002"
 AGENT_PATH = "/v1/agents/agent_example"
 SESSION_PATH = "/v1/sessions/session-example"
 
@@ -2652,3 +2653,29 @@ async def test_live_discord_rate_limit_is_kept_for_its_server_only(read_setup, m
     assert result.raw.guild_id == str(other.guild_id)
     now += 30
     assert isinstance(await discord.observe(ready_by=now + 10), LiveGuild)
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize(
+    ("stored", "read"),
+    [
+        ({"channel_rules": {"720000000000000002": {"readers": "inside"}}}, True),
+        ({"channel_rules": {"720000000000000002": {"readers": "own", "writers": "own"}}}, False),
+        ({}, True),
+    ],
+    ids=["limited-by-hand", "own", "pinned"],
+)
+async def test_a_private_chats_copied_history_reads_a_pinned_room_and_one_limited_by_hand_but_not_an_own_room(
+    api, read_setup, stored, read, monkeypatch
+):
+    """The person can open both rooms now, and both are pinned to a Space: the room limited by
+    hand and the one pinned alone come into the copy, the room kept to its own agents not."""
+    from daimon.core import door_routine
+
+    from .test_signed_evidence import _stored_change
+
+    monkeypatch.setattr(door_routine, "database_clock", read_setup.clock.read)
+    await _stored_change(read_setup.room, **stored)
+    dispatch = await _dispatch(read_setup, api)
+    assert dispatch.document.place.kind == "private"
+    assert (SMALL_KEY in dispatch.document.place.history.rooms) is read

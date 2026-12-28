@@ -58,7 +58,7 @@ class Workspace:
             )  # fmt: skip
             await store.add_share(
                 session, tenant_id=tenant.id, connection_id=connection.id, audience="everyone",
-                state="approved", requested_by=adder.id,
+                requested_by=adder.id,
             )  # fmt: skip
             self.shared_agent = connection.id
             for user in users:

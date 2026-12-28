@@ -171,9 +171,6 @@ class FeatureSpec:
     """An On needs proof only a sign-in flow has (the GitHub connect page): chat, tools, the web
     app, the settings panel and an agent's spec refuse it, and only the operator CLI may set it.
     Off and clearing stay open to anyone who may change it."""
-    server_admin_on: bool = False
-    """Only a server admin, read when the change is made, or the operator turns it On. Whoever
-    may change it otherwise, an agent's owner included, chooses among the other values."""
     zero_unlimited: bool = False
     """A limit whose deployment 0 means no limit, as its legacy variable did: when settings
     combine, 0 is the loosest value, never the smallest."""
@@ -691,10 +688,10 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
     _shown(
         "card_timer",
         "Working card timer",
-        "The card shows Working or Thinking with the time, and the model in its footer.",
+        "The card says Thinking or Working, not Working on it. Beside Stop it always shows "
+        "the time and the model.",
         page="features.md#working-card-timer",
         default="on",
-        platforms=_DISCORD,
     ),
     _shown(
         "answer_bots",
@@ -1411,15 +1408,14 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         name="Connections for this agent",
         category="capabilities",
         effect="capability",
-        values={"on": "On", "ask": "Ask first", "off": "Blocked"},
-        default="ask",
+        values=_ON_OFF,
+        default="on",
         tiers=("agent",),
         binds="session_mutable",
-        doc="On counts only for admins' agents.",
+        doc="It can use those of whoever asks.",
         platforms=_CHAT_AND_WEB,
         depends_on=("connections",),
         authority=Authority(DelegatedAction.CHANNEL_PERMISSIONS, owner_in_chat=True),
-        server_admin_on=True,
         page="connections.md#choose-how-an-agent-uses-connections",
     ),
     FeatureSpec(

@@ -22,7 +22,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Final, TypedDict
+from typing import TYPE_CHECKING, Final, TypedDict, cast
 
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsModelConfig
 from daimon.core.admin_actions import DelegatedAction
@@ -34,7 +34,7 @@ from daimon.core.constants import MODEL_DISPLAY_NAMES
 from daimon.core.errors import UserFacingError
 from daimon.core.membership import MembershipResolver
 from daimon.core.membership_subject import resolve_subject
-from daimon.core.model_presets import OPUS_FAST
+from daimon.core.model_presets import OPUS_FAST, ModelConfig, ModelSelection, resolve_model
 from daimon.core.models_catalog import is_priced_claude_model
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.access_policy import load_access_policy
@@ -379,9 +379,23 @@ async def may_choose_thread_model(
 
 
 def agent_effort(agent: BetaManagedAgentsAgent) -> str | None:
-    """The effort the agent's own model runs at, when it names one."""
-    effort = (agent.model.model_extra or {}).get("effort")
+    """The effort the agent's own model runs at. Managed Agents answers with an object, and
+    fills in the model's default when none was sent."""
+    effort: object = (agent.model.model_extra or {}).get("effort")
+    if isinstance(effort, Mapping):
+        effort = cast("Mapping[str, object]", effort).get("type")
     return effort if isinstance(effort, str) else None
+
+
+def keep_effort(agent: BetaManagedAgentsAgent, model: ModelSelection) -> ModelSelection:
+    """`model` at the effort the agent runs at now, unless it names one: a model sent without
+    an effort goes to its own default, which can be lower (Sonnet 5.6's is)."""
+    resolved = resolve_model(model)
+    config: ModelConfig = {"id": resolved} if isinstance(resolved, str) else resolved
+    kept = agent_effort(agent)
+    if "effort" in config or kept not in model_efforts(config["id"]):
+        return model
+    return cast(ModelConfig, {**config, "effort": kept})
 
 
 def sent_effort(
@@ -398,13 +412,13 @@ def with_model_override(
     """The agent as a turn runs it: the stored agent with the conversation's model, if any.
 
     The agent's effort carries over to the picked model unless the conversation chose
-    one, and is dropped where the model takes none. Speed carries over only where the
-    model stays the same.
+    one, and is dropped where the model takes none. Its speed carries over only when no
+    model was picked: a pick is its own choice, even of the agent's model.
     """
     if model_override is None and effort is None:
         return agent
     model_id = model_override or agent.model.id
-    speed = agent.model.speed if model_id == agent.model.id else "standard"
+    speed = agent.model.speed if model_override is None else "standard"
     kept = effort or agent_effort(agent)
     if kept is not None and kept not in model_efforts(model_id):
         kept = None

@@ -19,13 +19,11 @@ import { ConnectionPanel } from "./ConnectionPanel"
 import { BASE, KEY, sharedWith, SIGN_IN, STATUS, useMessages } from "./connection-words"
 import { StatusPill } from "./connection-bits"
 import { RequestPanel } from "./RequestPanel"
-import { Requests } from "./Requests"
 import { Section } from "./shared"
 import type { ConnectionRow, Connections as Data } from "./types"
 
 /** Outside servers of tools, skills and knowledge linked to the workspace. */
 export function Connections() {
-  const can = useCan()
   const q = useQuery({ queryKey: KEY, queryFn: () => api.get<Data>(BASE) })
   const messages = useMessages().data?.available
   const [, openMessages] = useParam("messages")
@@ -37,7 +35,6 @@ export function Connections() {
   )
   return (
     <>
-      {can("integrations.manage") && q.data && q.data.pending > 0 && <Requests />}
       <Section title="Connections" aside={aside}>
         <QueryState query={q}>{(d) => <List d={d} />}</QueryState>
       </Section>

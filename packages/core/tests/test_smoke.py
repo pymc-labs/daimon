@@ -57,7 +57,9 @@ from daimon.core.stores import accounts as accounts_store
 from daimon.core.stores import tenant_ledger, usage_events
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
+from daimon.testing.coordination import wait_parked
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.stopped_clock import stopped_clock
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
     build_fake_anthropic,
@@ -227,6 +229,7 @@ def _register_turn_routes(
     session_id: str = "ses_smoke",
     model_id: str = _MODEL_ID,
     hang: bool = False,
+    stream_started: asyncio.Event | None = None,
     terminal_less_script: bool = False,
     workspace: _Workspace | None = None,
 ) -> None:
@@ -265,9 +268,9 @@ def _register_turn_routes(
         return sse_response(event_dicts)
 
     async def handle_stream_hang(req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
-        # Never resolves within any test's timeout_s — the point is to give
-        # asyncio.timeout something real to cancel.
-        await asyncio.sleep(3600)
+        if stream_started is not None:
+            stream_started.set()
+        await asyncio.Event().wait()
         return sse_response(event_dicts)  # pragma: no cover — unreachable
 
     def handle_send(req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
@@ -807,19 +810,26 @@ async def test_run_smoke_check_raises_timeout_error_when_turn_exceeds_timeout(
     workspace = _Workspace()
     router = MARouter()
     _register_defaults_routes(router, workspace)
-    _register_turn_routes(router, [], hang=True)
+    stream_started = asyncio.Event()
+    _register_turn_routes(router, [], hang=True, stream_started=stream_started)
     client = build_fake_anthropic(router.dispatch)
 
-    with pytest.raises(SmokeCheckError, match="timed out"):
-        await _run_smoke_check(
-            session_factory=db_session_factory,
-            anthropic=client,
-            defaults_root=tmp_path,
-            resolver_cache=new_resolver_cache(),
-            topup_key="timeout-case",
-            timeout_s=0.05,
-            on_stage=lambda msg: None,
+    with stopped_clock() as clock:
+        check = asyncio.create_task(
+            _run_smoke_check(
+                session_factory=db_session_factory,
+                anthropic=client,
+                defaults_root=tmp_path,
+                resolver_cache=new_resolver_cache(),
+                topup_key="timeout-case",
+                timeout_s=60,
+                on_stage=lambda msg: None,
+            )
         )
+        await clock.finish(wait_parked(stream_started, check, "smoke turn stream"))
+        await clock.advance(61)
+        with pytest.raises(SmokeCheckError, match="timed out"):
+            await clock.finish(check)
     turn_io_used.assert_ran()
 
 

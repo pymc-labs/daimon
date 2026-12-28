@@ -127,7 +127,7 @@ is the only thing that allows a poll. Each entry names a `server`, a `tool`, a
   `none`.
 - `agent` polls with the agent's stored key for that URL. Where the watch's owner has a
   [connection](connections.md#use-connections-through-an-agent) at that URL, the poll goes
-  through the connection instead, with its key and its reviewed tools. A watch is made on a connection only in its owner's own message, which names the connection and is the yes for that watch. `owner` polls with
+  through the connection instead, with its key. A watch is made on a connection only in its owner's own message, once they said yes to it. `owner` polls with
   a read-only key the owner saved in an older version. No new one can be
   saved: add the server as a connection.
 - `relay` polls a server attached through this Daimon's

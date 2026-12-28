@@ -76,6 +76,7 @@ from microsoft_teams.api import (
 )
 from microsoft_teams.apps import ActivityContext
 from microsoft_teams.cards import (
+    Action,
     ActionSet,
     AdaptiveCard,
     CardElement,
@@ -99,12 +100,6 @@ VERB = "tool_confirm"
 _ANSWERS: dict[str, ConfirmationAnswer] = {"approve": "approved", "deny": "denied"}
 #: Waits between attempts to send a card edit; the last value is unused.
 _CARD_SEND_RETRY_DELAYS_S: tuple[float, ...] = (1.0, 3.0, 0.0)
-#: The click's brief acknowledgement; the card itself updates through its queue.
-_ANSWER_TOASTS: dict[ConfirmationAnswer, str] = {
-    "approved": "Approved",
-    "denied": "Denied",
-    "expired": "Expired",
-}
 
 #: The activity feed line for a card waiting on its requester.
 APPROVAL_NOTICE = "Waiting for your approval"
@@ -147,7 +142,8 @@ def _footer(
     if card.state == "pending":
         # Teams renders TIME() in the reader's own timezone.
         expires = prompt.expires_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        return (f"Only {name} can approve or deny", f"Expires {{{{TIME({expires})}}}}")
+        shown = (card.footer or "").format(requester=name, expires=f"{{{{TIME({expires})}}}}")
+        return tuple(shown.splitlines())
     if card.state in {"approved", "denied"}:
         if prompt.tool_rules_enabled and card.footer is not None:
             return (card.footer.format(actor=answered_by or card.answered_by_platform_user_id),)
@@ -184,39 +180,31 @@ def confirmation_adaptive_card(
         body.extend(RichTextBlock(inlines=[TextRun(text=line)]) for line in card.detail_lines)
     if card.token is not None:
         body.append(Container(items=[], separator=True))
+        yes, no = prompt.answers
         approve = button(
             VERB,
-            "Confirm" if prompt.admin else "Approve",
+            yes,
             "approve",
             style="positive",
             token=card.token,
         )
         deny = button(
             VERB,
-            "Deny",
+            no,
             "deny",
-            style="destructive",
+            style=None if prompt.buttons else "destructive",
             token=card.token,
         )
-        actions = [approve, deny]
+        actions: list[Action] = [approve, deny]
         if card.allow_always:
             actions.append(button(VERB, "Always allow", "always", token=card.token))
-        detail_lines = card.detail_lines or ("No additional details.",)
-        body.append(
-            Container(
-                id="approval-details",
-                is_visible=False,
-                items=_detail_blocks(tuple(detail_lines)),
+        if prompt.buttons is None:
+            details = _detail_blocks(card.detail_lines or ("No additional details.",))
+            body.append(Container(id="approval-details", is_visible=False, items=details))
+            actions.append(
+                ToggleVisibilityAction(title="Details", target_elements=["approval-details"])
             )
-        )
-        body.append(
-            ActionSet(
-                actions=[
-                    *actions,
-                    ToggleVisibilityAction(title="Details", target_elements=["approval-details"]),
-                ],
-            )
-        )
+        body.append(ActionSet(actions=actions))
     for line in _footer(card, prompt, answered_by):
         body.append(TextBlock(text=line, is_subtle=True, size="Small", wrap=True))
     style = (
@@ -250,11 +238,14 @@ class TeamsConfirmationCards:
         *,
         feed: ActivityFeed | None = None,
         direct: DirectChats | None = None,
+        post_wait_s: float = 1.5,
     ) -> None:
         self._sender = sender
         self._feed = feed
         self._direct = direct
-        self._controls = PostedConfirmations[_PostedCard]()
+        # A press is answered inside Teams' 5 s invoke window, which an admin card's own
+        # check (database and Graph) already uses: the wait stays short.
+        self._controls = PostedConfirmations[_PostedCard](post_wait_s=post_wait_s)
         self._always_tasks: set[asyncio.Task[None]] = set()
 
     def hook(
@@ -459,7 +450,6 @@ class TeamsConfirmationCards:
                 prompt,
                 post=post,
                 retire=retire,
-                post_errors=TEAMS_SEND_ERRORS,
                 remind=remind,
             )
             if result == "approved" and posted_cards:
@@ -485,7 +475,7 @@ class TeamsConfirmationCards:
         data = submitted_fields(activity.value.action.data)
         token = str(data.get("token") or "")
         if data.get("op") == "always":
-            posted = self._controls.cards.get(token)
+            posted = await self._controls.card(token)
             if posted is None or posted.prompt.tool_rule is None:
                 return toast(self._controls.missing_message(token))
             if canonical_uuid(activity.from_.aad_object_id) is None:
@@ -495,7 +485,7 @@ class TeamsConfirmationCards:
             task.add_done_callback(self._always_tasks.discard)
             return toast("Checking you're an admin...")
         answer = _ANSWERS.get(str(data.get("op") or ""))
-        posted = self._controls.cards.get(token)
+        posted = await self._controls.card(token)
         if posted is None or answer is None:
             return toast(self._controls.missing_message(token))
         clicker = canonical_uuid(activity.from_.aad_object_id)
@@ -525,12 +515,12 @@ class TeamsConfirmationCards:
             failed_event="teams.tool_confirmation.edit_failed",
         )
         posted.answered_edit_done.set()
-        return toast(_ANSWER_TOASTS[answer])
+        return toast(card.headline)
 
     async def _on_always(
         self, ctx: ActivityContext[AdaptiveCardInvokeActivity], token: str
     ) -> None:
-        posted = self._controls.cards.get(token)
+        posted = await self._controls.card(token)
         if posted is None:
             return
         reference = posted.prompt.tool_rule

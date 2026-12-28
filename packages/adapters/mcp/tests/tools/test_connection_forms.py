@@ -4,6 +4,7 @@ are the core's; the presses are tested in the Discord adapter."""
 
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
 from dataclasses import dataclass, field, replace
@@ -19,15 +20,17 @@ from aioresponses import aioresponses
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.tools import connection_forms as forms
 from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
-from daimon.core.config import DiscordSettings, McpIdentitySettings, WebSettings
-from daimon.core.connections.agent_use import YOUR_OWN
+from daimon.core.config import DiscordSettings, HubSettings, McpIdentitySettings, WebSettings
+from daimon.core.connections.agent_use import IN_AN_APP, NO_CARD, YOUR_OWN
 from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.connect import NO_KEY
 from daimon.core.connections.model import NOT_YOURS, Deps
-from daimon.core.connections.sign_in import NO_OWN_SIGN_IN
+from daimon.core.connections.sign_in import NO_OWN_SIGN_IN, SIGN_IN_NOT_SET_UP
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.stores import connections as store
 from daimon.core.stores.domain import CredentialRequestRow, TurnOriginRow
+from daimon.core.stores.session_settle_state import SessionProvenance, record_agent_chat_driver
 from daimon.testing.connection_server import (
     URL,
     ConnectionServer,
@@ -43,7 +46,7 @@ from fastmcp.exceptions import ToolError
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .agent_turns import AGENT, DM, Turns, agent_turns
+from .agent_turns import AGENT, DM, GRANT, Turns, agent_turns
 from .conftest import patch_discord_http
 from .test_credential_requests import (
     _SEND_MESSAGES,
@@ -78,6 +81,20 @@ class Scene:
 
     def coding_tool(self) -> AuthIdentity:
         return self.auth(chat_agent_id=None, chat_session_id=None)
+
+    def coding_tools_sign_in(self) -> None:
+        """This Daimon has the sign-in that coding tools use."""
+        hub = HubSettings(
+            public_url=HttpUrl("https://daimon.example.com"),
+            discord_client_id="id",
+            discord_client_secret=SecretStr("secret"),
+        )
+        deps = self.turns.runtime.connections
+        assert deps is not None
+        settings = deps.settings.model_copy(update={"hub": hub})
+        self.turns.runtime = replace(
+            self.turns.runtime, connections=replace(deps, settings=settings)
+        )
 
     async def room(self, **fields: Any) -> TurnOriginRow:
         """A turn in a channel, by default one Ana's own message began."""
@@ -115,7 +132,7 @@ class Scene:
             )  # fmt: skip
             await store.add_share(
                 session, tenant_id=conn.tenant_id, connection_id=conn.id, audience="everyone",
-                state="approved", requested_by=by,
+                requested_by=by,
             )  # fmt: skip
         return conn.key
 
@@ -320,16 +337,87 @@ async def test_only_the_askers_own_turn_gets_a_card(scene: Scene) -> None:
     assert await scene.requests() == [] and scene.posts == []
 
 
-@pytest.mark.parametrize(("wants", "sign_in"), [("none", "none"), ("key", "key")])
+@pytest.mark.parametrize(
+    ("wants", "next_step"),
+    [
+        ("none", "what_can_i_use lists its tools."),
+        ("key", "shared key"),
+        ("person", "once the person has signed in: what_can_i_use has their link."),
+    ],
+)
 async def test_a_coding_tool_adds_it_and_never_has_to_say_which_sign_in(
-    scene: Scene, wants: Wants, sign_in: str
+    scene: Scene, wants: Wants, next_step: str
 ) -> None:
+    """It hears what comes next, and the same when it asks for a server its person has."""
     scene.server.wants = wants
     said = await scene.add(None, scene.coding_tool())
     [conn] = await scene.connections()
-    assert conn.sign_in == sign_in and conn.key in said
-    assert ("shared key" in said) is (wants == "key")
+    assert conn.sign_in == wants and said.startswith(f"{conn.name} is added. ")
+    with pytest.raises(ToolError) as again:
+        await scene.add(None, scene.coding_tool())
+    assert f"already: {conn.name}. " in str(again.value) and await scene.connections() == [conn]
+    page = f"https://app.example.com/w/{scene.turns.tenant.id}/integrations/connections"
+    for heard in (said, str(again.value)):
+        assert next_step in heard
+        assert ("shared key" in heard) is (wants == "key")
+        panel = page in heard and str(conn.id) in heard
+        assert panel is (wants == "key"), "the panel that asks for it"
     assert await scene.requests() == [] and scene.posts == []
+
+
+async def test_a_call_a_coding_tool_sends_twice_at_once_adds_one_connection(scene: Scene) -> None:
+    both = asyncio.Barrier(2)
+
+    async def together(request: httpx.Request) -> httpx.Response:
+        """The server answers neither call before both have asked it."""
+        async with asyncio.timeout(10):
+            await both.wait()
+        return scene.server(request)
+
+    deps = scene.turns.runtime.connections
+    assert deps is not None
+    upstream = replace(deps.upstream, wire=httpx.MockTransport(together))
+    scene.turns.runtime = replace(scene.turns.runtime, connections=replace(deps, upstream=upstream))
+    said = await asyncio.gather(*(scene.add(None, scene.coding_tool()) for _ in range(2)))
+    [conn] = await scene.connections()
+    assert said[0] == said[1] and said[0].startswith(f"{conn.name} is added. ")
+
+
+async def test_a_coding_tool_adds_no_server_whose_sign_in_this_daimon_cannot_offer(
+    scene: Scene,
+) -> None:
+    scene.server.wants = "person"
+    deps = scene.turns.runtime.connections
+    assert deps is not None
+    scene.turns.runtime = replace(scene.turns.runtime, connections=replace(deps, app_root_url=None))
+    with pytest.raises(ToolError, match=re.escape(SIGN_IN_NOT_SET_UP)):
+        await scene.add(None, scene.coding_tool())
+    assert await scene.connections() == []
+
+
+async def test_a_coding_tool_is_never_told_to_enter_a_key_its_person_does_not_manage(
+    scene: Scene,
+) -> None:
+    await scene.connected("key", by_ana=False)
+    with pytest.raises(ToolError, match=re.escape(NO_KEY)):
+        await scene.add(None, scene.coding_tool())
+
+
+@pytest.mark.parametrize("signs_in", [True, False])
+async def test_an_agent_asked_from_a_coding_tool_says_what_that_tool_can_do_itself(
+    scene: Scene, signs_in: bool
+) -> None:
+    """No card reaches the person there, and sending the same message again changes nothing."""
+    if signs_in:
+        scene.coding_tools_sign_in()
+    async with scene.turns.runtime.session_factory.begin() as session:
+        await record_agent_chat_driver(
+            session, managed_session_id="sesn_1", signed_in=True, send=True,
+            new_session=True, provenance=SessionProvenance(GRANT, None, scene.turns.ana.id),
+        )  # fmt: skip
+    with pytest.raises(ToolError, match=re.escape(IN_AN_APP if signs_in else NO_CARD)):
+        await scene.add(None)
+    assert await scene.connections() == [] and await scene.requests() == []
 
 
 async def test_a_new_key_is_asked_for_on_the_same_card(scene: Scene) -> None:

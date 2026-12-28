@@ -205,11 +205,9 @@ async def test_an_owner_changes_only_how_their_agent_uses_connections(
         await agent_owners.record_creator(
             session, tenant_id=ids["tenant_id"], agent_id=owned, account_id=ids["account_id"]
         )
-    for value in ("off", "ask"):
+    for value in ("off", "on"):
         changed = await _change(member, "agent_connections", "agent", value)
         assert changed.setting["value"] == value
-    with pytest.raises(ToolError, match="Only a server admin can set .* to On. Ask a server admin"):
-        await _change(member, "agent_connections", "agent", "on")
     assert await others() == before, "every other agent setting is refused as before"
     assert world["card"].await_count == 2, "only what the owner may set reaches the card"
 

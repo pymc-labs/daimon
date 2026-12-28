@@ -1,5 +1,6 @@
 """A person's connections on the hub: who is asking, in which workspaces, for the shared tools
-(`connection_tools`), and each connection's own tools by name.
+(`connection_tools`), each connection's own tools by name, adding one, and the person's yes to one
+that somebody else shared.
 
 The hub keeps nothing between requests. Each request rebuilds the person's connections from
 their login (`HubIdentity`) and the workspaces that turned the feature on, so a listing and a
@@ -18,13 +19,15 @@ import hashlib
 import re
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
-from typing import Any, Final
+from dataclasses import dataclass, replace
+from typing import Annotated, Any, Final
 
+from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.connection_tools import (
     CHANGES,
-    CONNECTION_TOOLS,
     HUB_NOTE,
+    NONE,
+    NONE_TO_ADD,
     READS,
     Connection,
     Found,
@@ -35,23 +38,32 @@ from daimon.adapters.mcp.hub.identity import (
     HUB_AUTH_STATE_KEY,
     HubIdentity,
     _hub_auth,  # pyright: ignore[reportPrivateUsage]
+    workspaces_now,
 )
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._hub_labels import HUB_LABELS
+from daimon.adapters.mcp.tools.connection_forms import add_connection_impl
+from daimon.adapters.mcp.tools.hub import _auth_for  # pyright: ignore[reportPrivateUsage]
+from daimon.core.capability_tools import CAPABILITY_TOOLS
+from daimon.core.connections import approval
 from daimon.core.connections.access import reached
 from daimon.core.connections.agent_use import SPACES_UNREAD
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.model import Offered, Person
+from daimon.core.connections.model import Offered, Person, Refused
+from daimon.core.connections.sign_in import how_to_sign_in
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.hub_identity import HubTenant
+from daimon.core.panel_audit import PanelOutcome, record_panel_write
 from daimon.core.stores.connections import ConnectionRow
 from fastmcp import Context, FastMCP
+from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_context
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.server.providers import Provider
-from fastmcp.server.tasks.config import TaskConfig
 from fastmcp.tools.base import Tool, ToolResult
+from fastmcp.utilities.tasks import TaskConfig
 from fastmcp.utilities.versions import VersionSpec
-from pydantic import PrivateAttr
+from pydantic import Field, PrivateAttr
 
 from mcp.types import ToolAnnotations
 
@@ -60,6 +72,10 @@ SEARCH_AFTER: Final = 40
 #: A coding tool adds its own prefix and many cap the whole name at 64.
 NAME_LIMIT: Final = 40
 _SEPARATOR: Final = "__"
+_OFF: Final = "Connections are off here. Ask an admin."
+_GUEST: Final = "Guests from another organisation can't add connections here."
+
+_ADDS: Final = frozenset({"add_connection"})
 
 _Work = Callable[[dict[str, Any]], Awaitable[ToolResult]]
 
@@ -89,6 +105,16 @@ class _Tool(Tool):
 
 def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:20] or "workspace"
+
+
+def _listed(tenant: HubTenant) -> str:
+    return f"{tenant.workspace_name} ({tenant.workspace_id})"
+
+
+def _called(tenant: HubTenant) -> set[str]:
+    """What a person or their coding tool may call a workspace."""
+    names = (tenant.workspace_name, tenant.workspace_id, _listed(tenant))
+    return {name.casefold() for name in names}
 
 
 def _handles(found: Sequence[tuple[HubTenant, ConnectionRow]]) -> list[str]:
@@ -133,13 +159,14 @@ class ConnectionsHub:
         self._runtime = runtime
         self._deps = deps
 
-    async def _on(self, identity: HubIdentity) -> list[HubTenant]:
-        """The person's workspaces that turned connections on."""
+    async def _on(self, identity: HubIdentity, *, guests: bool = True) -> list[HubTenant]:
+        """The person's workspaces that turned connections on; without `guests`, those where
+        they can add one."""
         settings = self._runtime.settings
         async with self._runtime.session_factory() as session:
             return [
                 t
-                for t in identity.tenants
+                for t in await workspaces_now(session, identity, guests=guests)
                 if (
                     await feature_in(
                         session,
@@ -150,8 +177,11 @@ class ConnectionsHub:
                 ).on
             ]
 
-    async def any_on(self, identity: HubIdentity) -> bool:
-        return bool(await self._on(identity))
+    async def hidden(self, identity: HubIdentity) -> frozenset[str]:
+        """The fixed tools with nothing to do for this person."""
+        if not await self._on(identity):
+            return CAPABILITY_TOOLS["connections"]
+        return frozenset() if await self._on(identity, guests=False) else _ADDS
 
     async def connections(self, identity: HubIdentity) -> list[Connection]:
         """Every connection the person reaches, in every workspace with the feature on."""
@@ -190,9 +220,68 @@ class ConnectionsHub:
         """Who is asking, for the shared tools."""
         identity = await _hub_auth(ctx)
         mine, unread = await self._reached(identity)
+        empty = NONE if mine or await self._on(identity, guests=False) else NONE_TO_ADD
         if unread:
-            return Found(mine, missing=SPACES_UNREAD, notes=(SPACES_UNREAD, HUB_NOTE))
-        return Found(mine, notes=(HUB_NOTE,))
+            notes = (SPACES_UNREAD, HUB_NOTE)
+            return Found(mine, missing=SPACES_UNREAD, empty=empty, notes=notes)
+        return Found(mine, empty=empty, notes=(HUB_NOTE,))
+
+    async def add(self, ctx: Context, *, url: str, name: str | None, workspace: str | None) -> str:
+        """Add a server for the person alone, in the one workspace they have or name."""
+        identity = await _hub_auth(ctx)
+        tenants = await self._on(identity, guests=False)
+        if not tenants:
+            raise ToolError(_GUEST if await self._on(identity) else _OFF)
+        named = tenants
+        if workspace is not None:
+            wanted = workspace.strip().casefold()
+            named = [t for t in tenants if wanted in _called(t)]
+        if len(named) != 1:
+            has = ", ".join(_listed(t) for t in named or tenants)
+            raise ToolError(
+                f"Ask the person where to add it, then name that as `workspace`: {has}."
+            )
+        auth = await _auth_for(self._runtime, identity, named[0], None)
+        try:
+            said = await add_connection_impl(
+                self._runtime, auth, origin_context_id=None, url=url, name=name, requested_work=None
+            )
+        except ToolError:
+            await self._record_add(auth, "denied", "add:refused")
+            raise
+        await self._record_add(auth, "allowed", "add:done")
+        return said
+
+    async def use(self, ctx: Context, *, connection: str, stop: bool) -> str:
+        """Keep the person's yes to a connection and show what it holds, or end the yes. The app
+        has no card of ours: the person answers its question about this call. A sign-in of their
+        own is a yes already, so where one is needed they only get its link."""
+        found = await (await self.look(ctx)).find(connection)
+        person, reach = found.caller, found.reach
+        assert isinstance(person, Person), "a login is a person"
+        if not stop and approval.needs_sign_in(reach):
+            return await how_to_sign_in(self._deps, person, reach)
+        decide, upstream = approval.stop if stop else approval.approve, self._deps.upstream
+        done = await decide(upstream.sessions, person, reach.connection.id, now=upstream.clock())
+        if isinstance(done, Refused):
+            raise ToolError(done.text)
+        if stop:
+            return done.text
+        opened = replace(found, reach=replace(reach, needs_yes=False))
+        return f"{done.text}\n\n{await opened.overview()}"
+
+    async def _record_add(self, auth: AuthIdentity, outcome: PanelOutcome, reason: str) -> None:
+        """As the web app records its own adds."""
+        assert auth.platform is not None and auth.platform_user_id is not None, "a sign-in has both"
+        await record_panel_write(
+            self._runtime.session_factory,
+            tenant_id=auth.tenant_id,
+            platform=auth.platform,
+            platform_user_id=auth.platform_user_id,
+            op="connection_change",
+            outcome=outcome,
+            reason=reason,
+        )
 
     # --- each connection's own tools ----------------------------------------------
 
@@ -274,8 +363,8 @@ class ConnectionsProvider(Provider):
 
 
 class ConnectionsListMiddleware(Middleware):
-    """Lists the fixed connection tools only to someone with a workspace that turned
-    connections on. A call elsewhere finds nothing to use."""
+    """Lists the fixed connection tools only to someone they can do something for. A call
+    elsewhere finds nothing to use."""
 
     def __init__(self, hub: ConnectionsHub) -> None:
         self._hub = hub
@@ -286,14 +375,48 @@ class ConnectionsListMiddleware(Middleware):
         tools = await call_next(context)
         ctx = context.fastmcp_context
         identity = await ctx.get_state(HUB_AUTH_STATE_KEY) if ctx is not None else None
-        if isinstance(identity, HubIdentity) and not await self._hub.any_on(identity):
-            return [t for t in tools if t.name not in CONNECTION_TOOLS]
-        return tools
+        if not isinstance(identity, HubIdentity):
+            return tools
+        hidden = await self._hub.hidden(identity)
+        return [t for t in tools if t.name not in hidden]
 
 
 def register_hub_connections(mcp: FastMCP, hub: ConnectionsHub) -> None:
-    """The shared tools for whoever logged in, and each connection's own."""
+    """The shared tools for whoever logged in, each connection's own, adding one and the yes."""
     register_connection_tools(mcp, hub.look, app=True)
+
+    @mcp.tool(annotations=HUB_LABELS["add_connection"])
+    async def add_connection(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context,
+        url: Annotated[str, Field(description="The server's public https address.")],
+        name: Annotated[
+            str | None, Field(description="Only a name the person chose. Omit it otherwise.")
+        ] = None,
+        workspace: Annotated[
+            str | None, Field(description="Only where the person has more than one workspace.")
+        ] = None,
+    ) -> str:
+        """Connect an MCP server to Daimon for the person alone, such as "connect Linear to
+        Daimon". Daimon asks the server which sign-in it wants, so never ask the person for one,
+        and never take a key here. Its tools then work from this app and in Daimon's chats. To
+        share it with others, they ask Daimon in chat."""
+        return await hub.add(ctx, url=url, name=name, workspace=workspace)
+
+    @mcp.tool(annotations=HUB_LABELS["use_my_connections"])
+    async def use_my_connections(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context,
+        connection: Annotated[str, Field(description="The connection, as what_can_i_use shows it")],
+        stop: bool = False,
+    ) -> str:
+        """Start to use a connection somebody else shared with the person. Ask the person first,
+        say who shared it, and call this only once they said yes. Their yes counts everywhere,
+        in every coding tool, chat and task of theirs, until they stop it, so they are asked
+        once. You get what the connection holds, or a sign-in link for the person where they
+        need their own account.
+
+        With `stop`, end their yes when they ask for that. The next use asks them again."""
+        return await hub.use(ctx, connection=connection, stop=stop)
+
     mcp.add_provider(ConnectionsProvider(hub))
     mcp.add_middleware(ConnectionsListMiddleware(hub))
 

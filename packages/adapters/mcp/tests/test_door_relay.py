@@ -48,6 +48,7 @@ from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_origin import current_execution_origin_id
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.hang_limit import hang_limit
 from daimon_door import Door, MemorySpentIds
 from mux.profiles.gemini import INLINE_REUSE
 from mux.profiles.openai import PERSISTENT_WORKSPACE
@@ -2902,7 +2903,7 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_to
                 direct_mention_user_id=ASKER,
                 mention_check=lambda: True,
             ) as origin,
-            asyncio.timeout(4),
+            hang_limit("the room write exchange"),
             asyncio.TaskGroup() as tasks,
         ):
             assert current_origin_id.get() == origin.id
@@ -2941,7 +2942,7 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_to
                     )
 
     # Join bounded cleanup and turn reporting before the pool fixture checks its connections.
-    async with asyncio.timeout(2):
+    async with hang_limit("room write cleanup"):
         await asyncio.gather(
             *tuple(run._PENDING_FINALIZERS),
             *tuple(persistence._PENDING_FINALIZERS),

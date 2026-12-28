@@ -34,6 +34,7 @@ from daimon.core.turn import run
 from daimon.core.turn.approvals import CARD_TURN_MARGIN
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.file_edits import UNANSWERED
+from daimon.testing.hang_limit import hang_limit
 from daimon_door import FileFacts, FileGrantWrite, write_result
 from sqlalchemy import text
 from structlog.testing import capture_logs
@@ -155,7 +156,7 @@ class Chat:
 
     async def asked(self, count=1):
         """Wait until so many cards can be pressed."""
-        async with asyncio.timeout(15):
+        async with hang_limit("the file edit approval card"):
             while True:
                 open_now = [live for _, live in self.shown() if "allow" in live]
                 if len(open_now) >= count:
@@ -363,7 +364,7 @@ async def test_after_stop_or_cancel_the_same_message_asks_no_more(chat):
     async def stop_then_go_on():
         (buttons,) = await chat.asked()
         await chat.press(buttons["allow"])
-        async with asyncio.timeout(15):
+        async with hang_limit("the first file edit to start"):
             while not chat.edits():
                 await asyncio.sleep(0.01)
         ((_, buttons),) = chat.shown()

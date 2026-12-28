@@ -1063,6 +1063,29 @@ async def test_a_routine_fire_is_signed_whole_and_on_a_provider_turn_only(
     assert not admitted({**claims, "workflow_run_id": str(uuid.uuid4())})
     assert not admitted(claims, surface="")
 
+    def signed(changed: dict[str, Any]) -> dict[str, Any]:
+        token = pyjwt.encode(changed, secret, algorithm="HS256")
+        return pyjwt.decode(token, secret, algorithms=["HS256"], options=_NO_EXP)
+
+    start_kind = "routine_started_private"
+    assert admitted(signed(claims)), "the existing routine credential still parses"
+    assert admitted(signed({**claims, start_kind: True}))
+    assert admitted(signed({**claims, start_kind: False}))
+    assert not admitted(signed({**claims, start_kind: "true"}))
+    assert not admitted(signed({**claims, start_kind: 1}))
+    assert not admitted(signed({**claims, start_kind: False, "other_claim": True}))
+    assert not admitted(signed({**claims, start_kind: None}))
+    assert not admitted(signed({**claims, start_kind: 0}))
+    without_execution = {k: v for k, v in claims.items() if k != "execution_id"}
+    assert not admitted(signed({**without_execution, start_kind: True}))
+
+    other = await mint(surface="provider_turn")
+    other_row = await get_mcp_token(db_session, jti=uuid.UUID(other["jti"]))
+    assert other_row is not None
+    assert not registered_agent_claims_match(
+        other_row, signed({**other, start_kind: False}), now=now, chat_execution=True
+    )
+
 
 async def test_host_builtins_claim_is_a_provider_turns_only(db_session: AsyncSession) -> None:
     """Unattended host web_fetch and memory need this signed leave (A-M2)."""
@@ -1517,7 +1540,7 @@ async def test_confirm_door_token_in_shares_the_lock_until_the_caller_finishes(
     from daimon.core.stores.mcp_tokens import revoke_mcp_token
     from sqlalchemy import text
 
-    from .conftest import wait_for_origin_lock
+    from .conftest import wait_for_pg_blocker
 
     sessions, settings, facts = issued_receiver
     confirm = mcp_auth.confirm_door_token_in
@@ -1541,16 +1564,21 @@ async def test_confirm_door_token_in_shares_the_lock_until_the_caller_finishes(
         async with asyncio.TaskGroup() as tasks:
             revoker = tasks.create_task(revoke_mcp_token(writer, jti=facts.jti, now=_REGISTRY_LIVE))
             try:
-                try:
-                    await wait_for_origin_lock(sessions, blocker=first_pid, waiter=writer_pid)
-                except TimeoutError:
-                    assert not revoker.done(), (
-                        "the revoker completed while both readers held their transactions"
-                    )
-                    raise
+                await wait_for_pg_blocker(
+                    sessions,
+                    blocker=first_pid,
+                    waiter=writer_pid,
+                    work=revoker,
+                    boundary="the revoker must wait while both readers hold their transactions",
+                )
                 await first.rollback()
-                await wait_for_origin_lock(sessions, blocker=second_pid, waiter=writer_pid)
-
+                await wait_for_pg_blocker(
+                    sessions,
+                    blocker=second_pid,
+                    waiter=writer_pid,
+                    work=revoker,
+                    boundary="the revoker must still wait on the second reader's lock",
+                )
             finally:
                 await first.rollback()
                 await second.rollback()

@@ -4,7 +4,7 @@
 # Ruff, pyright, import-linter and pytest settings change far more often than
 # dependencies. COPY keys on content, so dropping them here keeps the builder
 # below cached across those edits.
-FROM mirror.gcr.io/library/python:3.12-slim AS manifest
+FROM mirror.gcr.io/library/python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS manifest
 COPY pyproject.toml /src/pyproject.toml
 RUN awk '/^\[/ { keep = /^\[(project|dependency-groups|tool\.uv)[].]/ } keep' \
     /src/pyproject.toml > /pyproject.toml
@@ -12,7 +12,7 @@ RUN awk '/^\[/ { keep = /^\[(project|dependency-groups|tool\.uv)[].]/ } keep' \
 # ---------------------------------------------------------------------------
 # Stage: web — the web adapter's single-page app, built once to static files
 # ---------------------------------------------------------------------------
-FROM mirror.gcr.io/library/node:24-slim AS web
+FROM mirror.gcr.io/library/node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS web
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -22,7 +22,7 @@ RUN DAIMON_WEB_OUT=/web/dist npm run build
 # ---------------------------------------------------------------------------
 # Stage 1: builder — install build deps + compile third-party wheels
 # ---------------------------------------------------------------------------
-FROM mirror.gcr.io/library/python:3.12-slim AS builder
+FROM mirror.gcr.io/library/python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
 
 # PYTHONDONTWRITEBYTECODE stops the runtime caching .pyc files, so the image
 # must ship them: without them every process start recompiles every module,
@@ -36,7 +36,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=ghcr.io/astral-sh/uv:0.9.11 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:5aa820129de0a600924f166aec9cb51613b15b68f1dcd2a02f31a500d2ede568 /uv /usr/local/bin/uv
 
 WORKDIR /app
 
@@ -61,7 +61,7 @@ COPY --chmod=755 mkdocs.yml /mkdocs.yml
 # ---------------------------------------------------------------------------
 # Stage 2: runtime — slim image, no build tools
 # ---------------------------------------------------------------------------
-FROM mirror.gcr.io/library/python:3.12-slim
+FROM mirror.gcr.io/library/python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -71,7 +71,7 @@ ENV PYTHONUNBUFFERED=1 \
 RUN useradd --uid 1000 --create-home daimon
 
 # uv installs the workspace packages at the end of this stage
-COPY --from=ghcr.io/astral-sh/uv:0.9.11 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:5aa820129de0a600924f166aec9cb51613b15b68f1dcd2a02f31a500d2ede568 /uv /usr/local/bin/uv
 
 WORKDIR /app
 

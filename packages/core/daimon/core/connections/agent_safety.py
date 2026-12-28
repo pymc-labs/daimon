@@ -23,21 +23,20 @@ from daimon.core.confirmation import CHANGE_VALUES_LIMIT, ConnectionCard, card_w
 from daimon.core.connections.access import Sessions
 from daimon.core.connections.agent_use import (
     UNCHECKED,
-    YOUR_OWN,
     AgentTurn,
     AgentUse,
     agent_use,
+    ask_in_person,
     for_yes,
-    pick,
     turn_on_record,
 )
 from daimon.core.connections.calls import Verdict, not_here
+from daimon.core.connections.chat_cards import shared_facts
 from daimon.core.connections.decide import Rule
 from daimon.core.connections.declared import own_card_server
 from daimon.core.connections.here import readers
 from daimon.core.connections.manage_card import TOO_LONG, manage_card
 from daimon.core.connections.model import Actor, Offered, Reach, Refused
-from daimon.core.connections.standing import routine_yes
 from daimon.core.connections.words import USES
 from daimon.core.stores import connection_moves
 from daimon.core.stores.connections import ConnectionRow
@@ -66,7 +65,7 @@ from pydantic import JsonValue
 
 log = structlog.get_logger(__name__)
 
-ALREADY: Final = "You can use it here already. Run what_can_i_use."
+ALREADY: Final = "They said yes to it already. Run what_can_i_use."
 _TOOL_WIDTH: Final = 64
 _NAME_WIDTH: Final = 80
 _STRICTEST: Final = ("deny", "ask", "allow")
@@ -230,18 +229,16 @@ async def connection_card(
     no card names it. A change the server declares a card for gets that card."""
     if call.tool_name in CONNECTION_MANAGE_TOOLS:
         if turn.person is None or not turn.asks:
-            return Refused(YOUR_OWN)
+            return Refused(ask_in_person(settings, turn))
         return await manage_card(
             sessions, settings.mcp_identity, client, Actor(turn.person, admin), call
         )
-    if call.tool_name == "use_my_connections" and call.input.get("routine"):
-        return await _routine_card(sessions, settings, turn, call)
     use = await agent_use(sessions, settings, turn, now=datetime.now(UTC))
     if isinstance(use, Refused):
         return use
     if call.tool_name == "use_my_connections":
-        return await _yes_card(sessions, turn, use, agent, call)
-    found = pick(use.usable, str(call.input.get("connection") or ""), missing=use.missing)
+        return await _yes_card(sessions, turn, use, call)
+    found = use.find(str(call.input.get("connection") or ""))
     if isinstance(found, Refused):
         return found
     tool, sent = str(call.input.get("tool")), exact_json(call.input.get("arguments") or {})
@@ -281,47 +278,21 @@ def _own_card(settings: Settings, conn: ConnectionRow, tool: str, call: ToolCall
 
 
 async def _yes_card(
-    sessions: Sessions, turn: AgentTurn, use: AgentUse, agent: str, call: ToolCall
+    sessions: Sessions, turn: AgentTurn, use: AgentUse, call: ToolCall
 ) -> ConnectionCard | Refused:
-    """The card that asks to let the agent use one connection here: in all the person's private
-    chats with it until they stop it, or in this one conversation for a day."""
+    """The card that asks a person once whether anything may use a connection for them."""
     found = await for_yes(sessions, turn, use, str(call.input.get("connection") or ""))
     if isinstance(found, Refused):
         return found
-    if found in use.usable:
+    if not found.needs_yes:
         return Refused(ALREADY)
-    name = card_words(agent, limit=_NAME_WIDTH)
-    conn = card_words(found.connection.name, limit=_NAME_WIDTH)
+    name = card_words(found.connection.name, limit=_NAME_WIDTH)
     who = await readers(sessions, turn.place, use.room)
-    stands = use.room.kind == "private"
-    until = "until you stop it" if stands else "until tomorrow"
     return ConnectionCard(
-        title=f"Let {name} use your {conn} {'in your private chats' if stands else 'here'}?",
-        note=" ".join(filter(None, [who, f"Your yes lasts {until}."])),
-        denied=f"{name} cannot use your {conn} here",
-    )
-
-
-async def _routine_card(
-    sessions: Sessions, settings: Settings, turn: AgentTurn, call: ToolCall
-) -> ConnectionCard | Refused:
-    """The card that asks to let one routine use one connection of the person's."""
-    found = await routine_yes(
-        sessions,
-        settings,
-        turn,
-        connection=str(call.input.get("connection") or ""),
-        routine=str(call.input.get("routine")),
-        now=datetime.now(UTC),
-    )
-    if isinstance(found, Refused):
-        return found
-    routine = card_words(found.name, limit=_NAME_WIDTH)
-    conn = card_words(found.reach.connection.name, limit=_NAME_WIDTH)
-    return ConnectionCard(
-        title=f"Let {routine} use your {conn}?",
-        note=f"Its answers go to {found.where}.",
-        denied=f"{routine} cannot use your {conn}",
+        title=f"Use {name}?",
+        note="\n".join(filter(None, [*shared_facts(found), who])),
+        denied=f"{name} not used",
+        buttons=("Use it", "Not now"),
     )
 
 

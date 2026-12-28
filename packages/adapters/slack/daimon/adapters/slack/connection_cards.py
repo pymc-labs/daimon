@@ -1,5 +1,4 @@
-"""Connection cards on Slack: the press, the private key form, the admin's request cards, and the
-round that sends them.
+"""Connection cards on Slack: the press, the private key form, and the card a run's owner gets.
 
 The core holds every rule (`daimon.core.connections.connect` and `chat_cards`). Here a press opens
 the key form or is passed on, and what comes back is drawn: the card again, a sign-in link for
@@ -13,6 +12,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
+import aiohttp
 import structlog
 from daimon.adapters.slack.admin import resolve_admin_status
 from daimon.adapters.slack.credential_forms import build_credential_modal
@@ -22,17 +22,19 @@ from daimon.adapters.slack.posted_controls import edit_posted_card
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.connections import chat_cards, connect
+from daimon.core.connections.chat_cards import CARD_PREFIX
+from daimon.core.connections.connect_card import key_note
 from daimon.core.connections.model import Refused
 from daimon.core.connections.presser import Presser
-from daimon.core.connections.run_cards import CARD_PREFIX
 from daimon.core.credential_requests import build_button_value, read_button_value
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.mcp_oauth import INVITE_BUTTON_LABEL
 from daimon.core.posted_controls import NO_LONGER_VALID_MESSAGE
 from daimon.core.posted_controls.slack_blocks import build_card_blocks, card_notification_text
-from daimon.core.stores import connection_requests as queue
+from daimon.core.stores import connection_run_asks
 from daimon.core.stores.credential_requests import peek_credential_request
 from daimon.core.stores.domain import CredentialRequestRow
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.workflows.views import obj, seq
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -40,7 +42,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 log = structlog.get_logger(__name__)
 
 
-def is_request_card_action(action_id: str) -> bool:
+def is_run_card_action(action_id: str) -> bool:
     return action_id.startswith(CARD_PREFIX)
 
 
@@ -123,14 +125,34 @@ async def answer(
     if step.row is not None:
         await edit_posted_card(client, row=step.row, state=step.state)
     if step.link is not None:
-        await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
-            channel=channel_id,
-            user=user_id,
-            thread_ts=thread,
-            **_link_blocks(connect.LINK_FOR.format(server=row.target), step.link),
-        )
+        try:
+            await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
+                channel=channel_id,
+                user=user_id,
+                thread_ts=thread,
+                **_link_blocks(connect.LINK_FOR.format(server=row.target), step.link),
+            )
+        except (SlackApiError, aiohttp.ClientError) as err:
+            log.warning("connection.link_not_sent", err_type=type(err).__name__)
+            await say(connect.LINK_NOT_SENT, error=True)
     elif step.text:
         await say(step.text, error=step.kind == "refused")
+
+
+async def retire_lapsed_sign_ins(runtime: SlackRuntime) -> None:
+    """Draw as expired the connection cards whose sign-in link ran out unused."""
+    if (deps := runtime.connections) is None:
+        return
+    for row in await connect.lapsed(deps, "slack"):
+        async with runtime.sessionmaker() as session:
+            tenant = await get_tenant(session, row.tenant_id)
+        client = (
+            None
+            if tenant is None
+            else await resolve_web_client(runtime, team_id=tenant.external_id)
+        )
+        if client is not None:
+            await edit_posted_card(client, row=row, state="expired")
 
 
 async def press_connection_card(
@@ -157,6 +179,7 @@ async def press_connection_card(
                 message_ts=message_ts,
                 target=row.target,
                 agent_name=row.target_name or "the agent",
+                note=key_note(row, choice),
             ),
         )
         return
@@ -199,8 +222,8 @@ async def run_connect_submission(
     )  # fmt: skip
 
 
-async def press_request_card(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
-    """A press on an admin's request card, answered on the card; a refusal is shown to the
+async def press_run_card(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
+    """A press on the card a run's owner got, answered on the card; a refusal is shown to the
     presser alone."""
     team_id = str(obj(payload.get("team")).get("id") or "")
     user_id = str(obj(payload.get("user")).get("id") or "")
@@ -222,14 +245,14 @@ async def press_request_card(runtime: SlackRuntime, payload: dict[str, Any]) -> 
             await say(chat_cards.UNAVAILABLE)
             return
         async with runtime.sessionmaker() as session:
-            tenant_id = await queue.tenant_of(session, parsed[0])
+            tenant_id = await connection_run_asks.tenant_of(session, parsed[0])
         if tenant_id is None or tenant_id != derive_tenant_uuid(
             platform="slack", workspace_id=team_id
         ):
             await say(chat_cards.UNAVAILABLE)
             return
         presser = await _presser(client, tenant_id=tenant_id, team_id=team_id, user=user_id)
-        pressed = await chat_cards.press(deps.changes, runtime.settings, presser, custom_id)
+        pressed = await chat_cards.press(deps, runtime.settings, presser, custom_id)
     except Exception:
         # Boundary: a failed press must answer the presser, not leave the click hanging.
         log.exception("connection.card_press_failed", custom_id=custom_id)
@@ -253,8 +276,9 @@ async def press_request_card(runtime: SlackRuntime, payload: dict[str, Any]) -> 
 
 
 __all__ = [
-    "is_request_card_action",
+    "is_run_card_action",
     "press_connection_card",
-    "press_request_card",
+    "retire_lapsed_sign_ins",
+    "press_run_card",
     "run_connect_submission",
 ]

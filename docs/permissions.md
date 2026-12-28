@@ -11,7 +11,7 @@ Who owns what is on
 | Field | Value | Meaning |
 | --- | --- | --- |
 | `readers` | `any` | any turn, from anywhere (platform permissions still apply) |
-| | `inside` | only turns inside the channel |
+| | `inside` | Daimon repeats it only inside the channel, and in a Discord private chat to a person who can open it |
 | | `own` | only the channel's own agents, inside it |
 | `writers` | `any` | any agent answers and posts |
 | | `own` | only the channel's own agents answer and post |
@@ -24,8 +24,9 @@ readers rule keeps that input inside.
 
 A rule sits on a channel or a Discord category, and a thread follows both. A
 category only takes `writers: none`. Chat and the Permissions screens set
-channel rules only. The operator can keep one Slack or Discord thread to turns
-inside it with `daimon channels rule set --thread <id> --readers inside`. A
+channel rules only. The operator can set
+`readers: inside` on one Slack or Discord thread with
+`daimon channels rule set --thread <id> --readers inside`. A
 thread takes the strictest of its own, its channel's and its category's rule.
 
 On Discord, a direct @mention in a `writers: none` channel gets a lock
@@ -39,7 +40,7 @@ reaction and a DM naming the rule, so "not allowed here" does not look like
 | --- | --- | --- | --- |
 | Turns start | yes | own agents only | no |
 | Agents that answer and post | any | own | none |
-| Read from outside (channel, sessions, history) | no | no | yes |
+| Read from outside (channel, copied history) | your own Discord DM chat only, if you can open it | no | yes |
 | Sessions read and continued by | turns inside | own agents inside | anyone allowed |
 | Memory writable | no | own agents only | yes |
 | Content kept inside | no | yes | no |

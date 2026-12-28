@@ -539,7 +539,10 @@ def evaluate(assertion: Assertion, turns: list[Turn], backend: Backend, judge: J
             elif kind == "card_finalized":
                 passed = bool(turn.messages) and all(
                     backend.classify(m) != "working"
-                    and not re.search(r"(?i)working on it|🧠 thinking|⚙️ running tool", text_of(m))
+                    and not re.search(
+                        r"(?i)working on it|^\W*(?:working|thinking)…|🧠 thinking|⚙️ running tool",
+                        text_of(m),
+                    )
                     for m in turn.messages
                 )
                 reason = "settled card lifecycle"

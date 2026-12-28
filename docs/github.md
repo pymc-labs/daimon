@@ -55,6 +55,12 @@ the installation does not cover needs a GitHub org owner to add it first.
 Every connected repository is read and write for the agent, within the App's
 permissions. The person's own GitHub role does not lower that.
 
+The agent's working repo is checked out in its workspace. The `CLAUDE.md` in the
+root of its default branch is added to the agent's instructions, up to 32,000
+characters. The agent's own instructions and what the person asks come before it.
+A Claude conversation keeps the version it started with; a self-hosted model reads
+the file again for each reply. A `CLAUDE.md` in a subfolder is not added.
+
 In Discord or Slack, `/github` shows the server connection, your personal
 GitHub link and waiting requests. Admins and agent owners can also open GitHub
 from `/agent-setup` to see an agent's repos. Admins can review requests and

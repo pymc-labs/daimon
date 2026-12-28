@@ -42,7 +42,7 @@ from daimon.core.config import (
 )
 from daimon.core.connections.deps import build as build_connections
 from daimon.core.constants import MA_MAX_RETRIES
-from daimon.core.db import build_engine, build_session_factory
+from daimon.core.db import build_engine, build_session_factory, ensure_database_migrated
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
@@ -1895,8 +1895,12 @@ async def _run_loops(
         await _repeat_until_stopped(
             _tick_progress(tick), interval_s=interval_s, stop_event=stop_event
         )
-        for task in background:
-            task.cancel()
+        # After a lost lock `_watch_lock_loss` ends the group, and that cancels each of them. A
+        # second cancel here would stop a cancelled query while it closes its connection, and
+        # the pool would never get the connection back.
+        if lock_loss_event is None or not lock_loss_event.is_set():
+            for task in background:
+                task.cancel()
 
 
 async def run(
@@ -1967,6 +1971,7 @@ async def run(
             crypto_keys=tuple(k.get_secret_value() for k in settings.crypto.keys),
             allow_plaintext=settings.crypto.allow_plaintext,
         )
+        await ensure_database_migrated(sm)
 
         # Signal handlers and normal clients outlive the lock during shutdown.
         signal_handlers = stack.enter_context(contextlib.ExitStack())

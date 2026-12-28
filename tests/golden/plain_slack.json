@@ -272,8 +272,7 @@
               "updated_at": "<time:epoch-24278400s>",
               "version": 1
             }
-          ],
-          "next_page": null
+          ]
         },
         "status": 200
       }
@@ -476,28 +475,21 @@
               "type": "divider"
             },
             {
-              "elements": [
-                {
-                  "action_id": "cancel_turn",
-                  "style": "danger",
-                  "text": {
-                    "text": "Stop",
-                    "type": "plain_text"
-                  },
-                  "type": "button",
-                  "value": "00000000000000000000000000000006"
-                }
-              ],
-              "type": "actions"
-            },
-            {
-              "elements": [
-                {
-                  "text": "0s",
-                  "type": "mrkdwn"
-                }
-              ],
-              "type": "context"
+              "accessory": {
+                "action_id": "cancel_turn",
+                "style": "danger",
+                "text": {
+                  "text": "Stop",
+                  "type": "plain_text"
+                },
+                "type": "button",
+                "value": "00000000000000000000000000000006"
+              },
+              "text": {
+                "text": "0s\nSonnet 4.6",
+                "type": "mrkdwn"
+              },
+              "type": "section"
             }
           ],
           "channel": "100000",
@@ -747,8 +739,7 @@
               "processed_at": "<time:epoch+0s>",
               "type": "span.model_request_end"
             }
-          ],
-          "next_page": null
+          ]
         },
         "status": 200
       }

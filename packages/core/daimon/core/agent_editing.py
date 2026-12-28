@@ -70,7 +70,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.mcp_connection_names import definition_refusal, server_pairs
 from daimon.core.mcp_server_url import same_mcp_url
-from daimon.core.model_presets import ModelSelection, model_choice_id
+from daimon.core.model_presets import OPUS_FAST, ModelSelection, model_choice_id
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
@@ -89,9 +89,9 @@ from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.specs import AgentSpec, merge_default_agent_toolset
 from daimon.core.stores.access_policy import PolicyBusyError, load_access_policy, lock_access_policy
 from daimon.core.stores.channel_changes import write_channel_default
-from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.thread_models import keep_effort
 from daimon.core.tool_safety import get_mcp_server_name_rejection
 from mux.contracts.errors import ScopeViolation
 from mux.contracts.ids import Scope
@@ -349,6 +349,8 @@ def unknown_model_refusal(model: ModelSelection) -> str | None:
     if not is_priced_claude_model(choice_id):
         allowed = ", ".join(priced_claude_ids())
         return f"Model '{choice_id}' is not available. Choose one of: {allowed}"
+    if isinstance(model, dict) and model.get("speed") == "fast" and choice_id != OPUS_FAST:
+        return f"Model '{choice_id}' has no fast speed here. Leave speed out, or use {OPUS_FAST}"
     return None
 
 
@@ -446,10 +448,6 @@ async def write_agent_patch(
     stale merge. With ``expected_version``, a fresh agent at any other version is
     refused as stale rather than overwritten.
     """
-    async with deps.session_factory.begin() as session:
-        await end_for_change(
-            session, tenant_id=actor.tenant_id, agent_id=agent.id, by=actor.account_id
-        )
     denied = denied_builtins(deps.denied_tools)
     scalar_patch: dict[str, Any] = {
         key: value
@@ -493,6 +491,8 @@ async def write_agent_patch(
                 kind="stale",
             )
         body: dict[str, Any] = dict(scalar_patch)
+        if patch.model is not None:
+            body["model"] = keep_effort(fresh, patch.model)
         if patch.skills is not None:
             body["skills"] = (
                 list(patch.skills) if replace else merge_skills_with_ma(patch.skills, fresh)
@@ -611,10 +611,6 @@ async def write_builtin_tool(
 ) -> BetaManagedAgentsAgent:
     """Turn one built-in on or off (None: drop its own entry), keeping the rest of the
     toolset. The caller authorized it."""
-    async with deps.session_factory.begin() as session:
-        await end_for_change(
-            session, tenant_id=actor.tenant_id, agent_id=ma_agent_id, by=actor.account_id
-        )
 
     async def _apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
         tools = with_builtin([ma_tool_to_param(t) for t in fresh.tools], tool, enabled)

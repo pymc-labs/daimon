@@ -19,6 +19,8 @@ from daimon.core.turn import gemini as gemini_turn
 from daimon.core.turn.io import MuxTurnIO
 from daimon.core.turn.notices import render_termination_notice
 from daimon.core.turn.termination import TerminationReason
+from daimon.testing.coordination import wait_parked
+from daimon.testing.stopped_clock import stopped_clock
 from mux.contracts.usage import UsageObservation
 from mux.drivers.selfhosted import events as selfhosted_events
 from mux.errors import ContinuityLost, HistoryNotFound
@@ -67,6 +69,20 @@ async def completes(backend: Backend, monkeypatch: pytest.MonkeyPatch, script: S
     # Recovery never delivers the question twice.
     assert result.sends == 1
     return result
+
+
+async def _status_after_quiet(
+    backend: Backend, monkeypatch: pytest.MonkeyPatch, script: Script
+) -> Result:
+    if backend.name != "gemini":
+        return await backend.run(monkeypatch, script)
+    quiet_entered = asyncio.Event()
+    script.quiet_entered = quiet_entered
+    with stopped_clock() as clock:
+        turn = asyncio.create_task(backend.run(monkeypatch, script))
+        await clock.finish(wait_parked(quiet_entered, turn, "Gemini quiet stream"))
+        await clock.advance(0.025)
+        return await clock.finish(turn)
 
 
 async def test_answers_in_one_stream(backend: Backend, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -180,7 +196,7 @@ async def test_a_status_read_denied_access_ends_the_turn(
 ) -> None:
     monkeypatch.setattr(gemini_turn.GeminiTurnIO, "idle_check_s", 0.025)
     script = Script(connections=[Conn(1, "hold")], status_refusal=status, deadline_s=2)
-    result = await backend.run(monkeypatch, script)
+    result = await _status_after_quiet(backend, monkeypatch, script)
     assert result.state.termination == TerminationReason.UPSTREAM
     assert result.facts["status_failed"] == 1
     assert len(result.lifecycle.terminal_failures) == 1
@@ -198,7 +214,7 @@ async def test_metered_turn_retains_failure_when_usage_read_is_also_denied(
         connections=[Conn(1, "hold")], status_refusal=status, metered=True, deadline_s=2
     )
     with capture_logs() as logs:
-        result = await BACKENDS[provider].run(monkeypatch, script)
+        result = await _status_after_quiet(BACKENDS[provider], monkeypatch, script)
     assert result.state.termination == TerminationReason.UPSTREAM
     assert len(result.lifecycle.terminal_failures) == 1
     assert result.facts["status_failed"] == result.facts["usage_failed"] == 1
@@ -222,7 +238,7 @@ async def test_missing_session_propagates_continuity_loss(
     monkeypatch.setattr(gemini_turn.GeminiTurnIO, "idle_check_s", 0.025)
     script = Script(connections=[Conn(1, "hold")], status_refusal=404, deadline_s=2)
     with pytest.raises(error):
-        await BACKENDS[provider].run(monkeypatch, script)
+        await _status_after_quiet(BACKENDS[provider], monkeypatch, script)
 
 
 async def test_replay_fails_once_on_reconnect(

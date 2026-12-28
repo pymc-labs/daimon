@@ -32,6 +32,7 @@ from daimon.adapters.discord.checks import (
     is_member_guild_admin,
     member_role_ids,
     require_registered_guild,
+    require_registered_guild_or_dm,
 )
 from daimon.adapters.discord.commands.cold_dm_views import ServerSelector, ServerSwitch
 from daimon.adapters.discord.context import (
@@ -979,6 +980,7 @@ class DirectMessageCog(commands.Cog):
     # Listed in servers too, for threads where `thread_new` is on; elsewhere in a
     # server the handler refuses it.
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=False)
+    @require_registered_guild_or_dm
     async def new(self, interaction: discord.Interaction[commands.Bot]) -> None:
         channel = interaction.channel
         if isinstance(channel, discord.Thread) and await self._fresh_thread(interaction, channel):

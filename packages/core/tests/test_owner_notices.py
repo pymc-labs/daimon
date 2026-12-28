@@ -25,6 +25,7 @@ from daimon.core.owner_notices import (
     held_discord_dm,
     poll_owner_notices_once,
 )
+from daimon.core.routine_delivery import record_failure
 from daimon.core.routine_owner_notice import problem_reason
 from daimon.core.scheduler import RoutineFireStore, drain_owner_notices
 from daimon.core.stores.direct_messages import set_dm_enabled
@@ -39,6 +40,7 @@ from daimon.core.stores.routines import (
 )
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.factories import make_tenant
+from daimon.testing.turn_fakes import data_retention_refusal
 from mux.contracts.completions import CompletionUsage
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -191,6 +193,26 @@ async def test_the_owner_gets_the_agents_words_or_the_plain_card(
         assert codes == [], "a told owner is a log line, not an issue"
     assert "routine.owner_notified" not in CATALOG, "no catalog code for a sent notice"
     assert "routine.owner_notice_failed" in CATALOG, "a notice that failed stays an issue"
+
+
+async def test_the_owners_card_names_a_model_the_account_may_not_use(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The notifier gets the row as claimed, so the reason is read from the failed run."""
+    row = await _routine(db_session, "discord")
+    world = _World(monkeypatch, write_fails=True)
+    async with db_session_factory() as s, s.begin():
+        await record_failure(
+            s, row.id, error=str(data_retention_refusal()), reason=TerminationReason.UPSTREAM
+        )
+    await world.notifier(db_session_factory, row)(row, TerminationReason.UPSTREAM, True)
+
+    [notice] = world.sent
+    assert "Daimon's Anthropic account can't use this model." in notice.body
+    assert "Pick another model, like Opus 5.5." in notice.body
+    assert "data retention" not in notice.body, "never the raw error"
 
 
 async def test_a_slack_owners_notice_waits_for_the_slack_adapter_and_goes_once(

@@ -911,6 +911,8 @@ ISOLATED_CLAIM = "daimon_isolated"
 #: An Action step's own-tool call (`workflows.tool_client`): its `execution_id` is the step,
 #: it may call only that step's tool, and it has no admin standing.
 ACTION_STEP_CLAIM = "workflow_action_step"
+#: The routine's kind when this run began, signed on its provider credential.
+ROUTINE_STARTED_PRIVATE_CLAIM = "routine_started_private"
 
 #: Mirrors `host_calls.CONFIRMED_CALL_TTL_S`; the verifier's own bound.
 CONFIRMED_CALL_MAX_TTL_S = 120
@@ -966,6 +968,10 @@ def registered_agent_claims_match(
         # A routine's fire: both or neither, and never beside a step.
         elif isinstance(claims.get("routine_id"), str):
             expected |= {"routine_id", "execution_id"}
+            # Optional while credential minters and servers deploy apart. Any present
+            # value must be a bool, and no other credential kind may carry it.
+            if type(claims.get(ROUTINE_STARTED_PRIVATE_CLAIM)) is bool:
+                expected.add(ROUTINE_STARTED_PRIVATE_CLAIM)
     if allow_session_grant and chat_execution and isinstance(claims.get("chat_session_id"), str):
         expected.add("chat_session_id")
         if isinstance(claims.get("requester_account_id"), str):

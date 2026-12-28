@@ -68,7 +68,7 @@ from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
-from fastmcp.tools.tool import Tool
+from fastmcp.tools import Tool
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 
 # The siblings below import the same way run as a script or imported as `scripts.<name>`.

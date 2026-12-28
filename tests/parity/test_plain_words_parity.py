@@ -9,8 +9,8 @@ from __future__ import annotations
 import anthropic
 import httpx
 import pytest
+from daimon.adapters.discord import credential_repo_bind as discord_repo_bind
 from daimon.adapters.discord.agent_setup import add_skill as discord_add_skill
-from daimon.adapters.discord.agent_setup import authz as discord_authz
 from daimon.adapters.discord.agent_setup.mcp_access import CODING_TOOLS_REFUSAL
 from daimon.adapters.discord.errors import error_lines as discord_error_lines
 from daimon.adapters.slack import agent_policy as slack_policy
@@ -28,6 +28,7 @@ from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.hosted_io import root_failed
 from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, ai_failure_copy
 from daimon.core.turn.state import TurnState
+from daimon.testing.turn_fakes import data_retention_refusal
 from mux.contracts.errors import ProviderErrorCategory
 from mux.errors import ProviderError
 
@@ -58,7 +59,6 @@ TEAMS_CODING_TOOLS = (
 def test_starting_agent_refusal_is_the_same_everywhere() -> None:
     assert {
         slack_policy.MANAGED_AGENT_MESSAGE,
-        discord_authz._SYSTEM_AGENT_MESSAGE,  # pyright: ignore[reportPrivateUsage]
         discord_add_skill.BUILT_IN_MESSAGE,
         teams_add_skill.BUILT_IN,
     } == {STARTING}
@@ -67,11 +67,11 @@ def test_starting_agent_refusal_is_the_same_everywhere() -> None:
 def test_shared_agent_refusals_are_the_same_everywhere() -> None:
     assert {
         slack_policy.SHARED_AGENT_MESSAGE,
-        discord_authz._SHARED_AGENT_MESSAGE,  # pyright: ignore[reportPrivateUsage]
         teams_requests._SHARED_AGENT,  # pyright: ignore[reportPrivateUsage]
     } == {SHARED}
     assert {
         slack_policy.SHARED_AGENT_SKILLS_MESSAGE,
+        discord_repo_bind._SHARED_AGENT_SKILLS_MESSAGE,  # pyright: ignore[reportPrivateUsage]
         teams_requests._SHARED_AGENT_SKILLS,  # pyright: ignore[reportPrivateUsage]
     } == {SHARED_SKILLS}
 
@@ -118,6 +118,10 @@ _NO_CREDIT = (
     "Daimon's account with its AI provider is out of credit.",
     "Ask whoever runs Daimon to top it up.",
 )
+_BLOCKED = (
+    "Daimon's Anthropic account can't use this model.",
+    "Pick another model, like Opus 5.5.",
+)
 _SERVER_BUSY = (
     "Daimon's agent server is busy with other conversations.",
     "Try again in a minute.",
@@ -143,6 +147,7 @@ _SERVER_BUSY = (
             _SERVER_BUSY,
         ),
         (_spent_anthropic_limit(), _LIMIT),
+        (data_retention_refusal(), _BLOCKED),
     ],
     ids=[
         "rate limited",
@@ -155,6 +160,7 @@ _SERVER_BUSY = (
         "self-hosted overloaded",
         "agent server full",
         "Claude limit",
+        "Claude model needs data retention",
     ],
 )
 def test_a_busy_or_spent_ai_service_reads_the_same_everywhere(

@@ -16,14 +16,11 @@ from daimon.adapters.discord.agent_setup import github_repos as repos_module
 from daimon.adapters.discord.agent_setup import github_requests as request_module
 from daimon.adapters.discord.agent_setup.github_home import GitHubHomeView
 from daimon.adapters.discord.agent_setup.github_repos import GitHubReposView
-from daimon.adapters.discord.agent_setup.github_waiting import GitHubWaitingView
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.commands.github import GitHubCog
 from daimon.core.discord_card import component_text
 from daimon.core.github_panel import GrantsPanel, RepoChoice
 from daimon.core.roster import RosterAgent
-from daimon.core.stores.github_access import AuthorizedRepo
-from daimon.core.stores.github_access_requests import AccessRequest
 from daimon.core.stores.github_new_repo_notices import NewRepoNotice, NewRepoNoticeGroup
 
 
@@ -123,141 +120,6 @@ async def test_discord_github_card_ids_reach_registered_listener(
 def _embed_text(view: discord.ui.LayoutView) -> str:
     """A GitHub screen's words; it is a card, so they are in its components."""
     return "\n".join(component_text(view.to_components()))
-
-
-def _connected_repo() -> AuthorizedRepo:
-    return AuthorizedRepo(
-        tenant_id=uuid.uuid4(),
-        repo_id=101,
-        owner_id=1,
-        installation_id=9,
-        repo_full_name="example/work",
-        max_access="write",
-        authorized_by_github_user_id=2,
-        authorized_by_account_id=None,
-        authorized_at=datetime.now(UTC),
-        status="active",
-        status_reason=None,
-        version=1,
-    )
-
-
-def test_discord_waiting_review_hides_unconnected_repo_name() -> None:
-    now = datetime.now(UTC)
-    request = AccessRequest(
-        id=uuid.uuid4(),
-        tenant_id=uuid.uuid4(),
-        requester_account_id=uuid.uuid4(),
-        requester_platform_user_id="12345",
-        platform="discord",
-        parent_channel_id="456",
-        thread_id="789",
-        agent_id=uuid.uuid4(),
-        ma_agent_id="ag_helper",
-        agent_name="Helper",
-        repo_names=["example/private"],
-        required_ability="write",
-        approved_by_account_id=None,
-        requested_work="Finish the report",
-        status="open",
-        created_at=now,
-        updated_at=now,
-        expires_at=now,
-        admin_notified_at=None,
-        resumed_at=None,
-    )
-    state = PanelState(roster=[], selected=None, account_id=uuid.uuid4(), is_admin=True, guild_id=1)
-    hidden = GitHubWaitingView(
-        state,
-        runtime=MagicMock(),
-        allowed_user_id=7,
-        requests=(request,),
-        own_requests=(),
-        repos=(),
-        selected_id=request.id,
-    )
-    text = _embed_text(hidden)
-    assert "example/private" not in text
-    assert "Connect and add" in {
-        item.label for item in hidden.walk_children() if isinstance(item, discord.ui.Button)
-    }
-    visible = GitHubWaitingView(
-        state,
-        runtime=MagicMock(),
-        allowed_user_id=7,
-        requests=(request,),
-        own_requests=(),
-        repos=(_connected_repo().model_copy(update={"repo_full_name": "example/private"}),),
-        selected_id=request.id,
-    )
-    named = _embed_text(visible)
-    assert "example/private" in named
-
-
-def test_discord_waiting_list_pages_after_twenty_requests() -> None:
-    now = datetime.now(UTC)
-    first = AccessRequest(
-        id=uuid.uuid4(),
-        tenant_id=uuid.uuid4(),
-        requester_account_id=uuid.uuid4(),
-        requester_platform_user_id="12345",
-        platform="discord",
-        parent_channel_id="456",
-        thread_id="789",
-        agent_id=uuid.uuid4(),
-        ma_agent_id="ag_helper",
-        agent_name="Helper",
-        repo_names=["example/private"],
-        required_ability="read",
-        approved_by_account_id=None,
-        requested_work="Continue",
-        status="open",
-        created_at=now,
-        updated_at=now,
-        expires_at=now,
-        admin_notified_at=None,
-        resumed_at=None,
-    )
-    requests = tuple(first.model_copy(update={"id": uuid.uuid4()}) for _ in range(21))
-    state = PanelState(roster=[], selected=None, account_id=uuid.uuid4(), is_admin=True, guild_id=1)
-    view = GitHubWaitingView(
-        state,
-        runtime=MagicMock(),
-        allowed_user_id=7,
-        requests=requests,
-        own_requests=(),
-        repos=(),
-        page=1,
-    )
-    select = next(item for item in view.walk_children() if isinstance(item, discord.ui.Select))
-    assert len(select.options) == 1
-    labels = {
-        item.label: item.disabled
-        for item in view.walk_children()
-        if isinstance(item, discord.ui.Button)
-    }
-    assert labels["Previous requests"] is False
-    assert labels["Next requests"] is True
-
-    own = GitHubWaitingView(
-        state,
-        runtime=MagicMock(),
-        allowed_user_id=7,
-        requests=(),
-        own_requests=requests,
-        repos=(),
-        own_page=1,
-    )
-    own_select = next(item for item in own.walk_children() if isinstance(item, discord.ui.Select))
-    assert len(own_select.options) == 1
-    assert own_select.options[0].value == str(requests[20].id)
-    own_labels = {
-        item.label: item.disabled
-        for item in own.walk_children()
-        if isinstance(item, discord.ui.Button)
-    }
-    assert own_labels["Previous your requests"] is False
-    assert own_labels["Next your requests"] is True
 
 
 def _panel() -> GrantsPanel:

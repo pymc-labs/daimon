@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -36,7 +37,12 @@ from daimon.core.mux_compat import list_skill_versions
 from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.skill_library import SyncedSkill, github_url_of
 from daimon.core.skill_listing import library_rows, reads_catalog
-from daimon.core.skill_sync.orchestrator import SyncReport, sync_agent_skills
+from daimon.core.skill_sync.orchestrator import (
+    SourcePlan,
+    SyncGate,
+    SyncReport,
+    sync_agent_skills,
+)
 from daimon.core.skill_sync.resync_lock import hold_resync_locks
 from daimon.core.specs import SkillRepo
 from daimon.core.stores.accounts import get_account
@@ -180,6 +186,11 @@ class ResyncResults(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     results: list[SyncedSkill]
+
+
+#: Told the agent's name, what each readable source would change and the sources that
+#: could not be read; False stops the resync before anything is changed.
+ApproveResync = Callable[[str, list[SourcePlan], list[SyncedSkill]], Awaitable[bool]]
 
 
 @dataclass(frozen=True)
@@ -804,11 +815,18 @@ async def resync(
     ma_agent_id: str,
     sync: SkillResyncDeps,
     audited: ChangeRecorder | None = None,
+    approve: ApproveResync | None = None,
+    preview: bool = False,
 ) -> ResyncResults:
     """Sync the agent's repo skills now from their recorded sources; a no-op change is skipped.
 
+    With `approve`, every source is read first and `approve` sees all of them before the first
+    upload; if it says no, nothing at all is changed. If yes, the sync uses the very files that
+    were read, so it is all as shown or nothing.
+
     Holds each source's push-queue lock throughout, so a push sync or another
-    manual one of the same branch, in any process, gets a conflict instead.
+    manual one of the same branch, in any process, gets a conflict instead. A `preview` only
+    reads, so it takes none.
     """
     target, _authority = await _managed_target(deps, actor, ma_agent_id)
     app_id, app_key = sync.app_id, sync.app_private_key
@@ -821,14 +839,58 @@ async def resync(
         )
         sources = repo_sources(target.agent, rows, target.agent_id)
     results: list[SyncedSkill] = []
+    tarballs: dict[tuple[str, str], bytes] | None = None
+    read: dict[tuple[str, str, str], SourcePlan] = {}
+    unreadable: list[SyncedSkill] = []
     refs = {(s.repo, f"refs/heads/{s.branch}") for s in sources}
-    async with hold_resync_locks(deps.session_factory, refs) as free:
+    async with (
+        nullcontext(True) if preview else hold_resync_locks(deps.session_factory, refs)
+    ) as free:
         if not free:
             raise AgentEditError("A sync is running. Try again when it ends.", kind="conflict")
+        if approve is not None:
+            tarballs = {}
+            for source in sources:
+                seen: list[SourcePlan] = []
+
+                async def collect(plan: SourcePlan, seen: list[SourcePlan] = seen) -> bool:
+                    seen.append(plan)
+                    return False
+
+                outcome = await _resync_one(
+                    deps,
+                    actor,
+                    target,
+                    source,
+                    sync,
+                    agent_name,
+                    app=(app_id, app_key),
+                    gate=collect,
+                    tarballs=tarballs,
+                )
+                if seen:
+                    read[(seen[0].repo_url, seen[0].branch, seen[0].path)] = seen[0]
+                else:
+                    # A source that failed also lists its attached skills as unchanged.
+                    unreadable.extend(r for r in outcome if r.name == source.repo)
+            if not await approve(agent_name, list(read.values()), unreadable):
+                return ResyncResults(results=[])
+        if preview:
+            return ResyncResults(results=[])  # no lock is held, so nothing may be written
+        results.extend(unreadable)
         for source in sources:
+            if approve is not None and (source.url, source.branch, source.path) not in read:
+                continue  # the card did not show it, so it is not synced
             results.extend(
                 await _resync_one(
-                    deps, actor, target, source, sync, agent_name, app=(app_id, app_key)
+                    deps,
+                    actor,
+                    target,
+                    source,
+                    sync,
+                    agent_name,
+                    app=(app_id, app_key),
+                    tarballs=tarballs,
                 )
             )
     async with deps.session_factory() as session, session.begin():
@@ -852,6 +914,8 @@ async def _resync_one(
     agent_name: str,
     *,
     app: tuple[str, SecretStr],
+    gate: SyncGate | None = None,
+    tarballs: dict[tuple[str, str], bytes] | None = None,
 ) -> list[SyncedSkill]:
     async with deps.session_factory() as session:
         grant = await active_grant_for_repo(
@@ -882,6 +946,8 @@ async def _resync_one(
             app_private_key=app[1],
             max_tarball_bytes=sync.max_tarball_bytes,
             max_tarball_decompressed_bytes=sync.max_tarball_decompressed_bytes,
+            gate=gate,
+            tarballs=tarballs,
         )
     # Boundary: one source failing must not stop the others or lose their results.
     except Exception as exc:

@@ -34,7 +34,7 @@ from daimon.core.connections.agent_use import PRIVATE_ONLY, YOUR_OWN, agent_use,
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect import Proposed
 from daimon.core.connections.here import Here, here
-from daimon.core.connections.model import Done, Refused
+from daimon.core.connections.model import Actor, Done, Refused, manages
 from daimon.core.continuity.continuation import MAX_REQUESTED_WORK, sanitize_requested_work
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
@@ -46,10 +46,9 @@ from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import Field
 
-_KEY_NEXT: Final = (
-    "Next, ask me to set its shared key in your own conversation with me: "
-    "the key is typed into a private form."
-)
+_KEY_NEXT: Final = "It works once the person has entered its shared key, never here:"
+_TOOLS_NEXT: Final = "what_can_i_use lists its tools."
+_SIGN_IN_NEXT: Final = "It works once the person has signed in: what_can_i_use has their link."
 _YOU_GO_ON: Final = "You go on with their work by yourself after that, so end your reply now."
 _ASK_AGAIN: Final = "Ask them to write to you here again after that."
 
@@ -135,6 +134,23 @@ async def _post(
     return f"Tell the person to open {where} and finish connecting {card.name} there. {after}"
 
 
+async def _next_step(
+    runtime: McpRuntime, auth: AuthIdentity, deps: CallDeps, actor: Actor, conn: ConnectionRow
+) -> str:
+    """What stands between the person and this connection's tools, for their coding tool."""
+    needs = await connect.still_needs(deps, actor.person, conn)
+    if needs is None:
+        return _TOOLS_NEXT
+    if needs == "sign_in":
+        return _SIGN_IN_NEXT
+    if not manages(actor, conn):
+        return connect.NO_KEY
+    links = await tenant_links(runtime, auth)
+    page = None if links is None else links.connections(str(conn.id))
+    ask = f'they ask Daimon in a private chat to "set the key of {conn.name}".'
+    return f"{_KEY_NEXT} {ask if page is None else f'they open {page}'}"
+
+
 async def add_connection_impl(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -147,12 +163,15 @@ async def add_connection_impl(
     deps, actor, asking = await _asker(runtime, auth)
     if asking is None:
         # A person's own coding tool: no agent asks, and it shows no card.
-        outcome = await connect.add_alone(deps, actor, url=url, name=name)
+        have, _ = await connect.known(deps, actor, url)
+        if have is not None:
+            next_step = await _next_step(runtime, auth, deps, actor, have)
+            raise ToolError(f"They have this server already: {have.name}. {next_step}")
+        outcome = await connect.add_alone(deps, actor, url=url, name=name, once=True)
         text = _say(outcome)
         if not isinstance(outcome, Done) or outcome.connection is None:
             return text
-        text = f"{text} Its handle is {outcome.connection.key}."
-        return f"{text} {_KEY_NEXT}" if outcome.connection.sign_in == "key" else text
+        return f"{text} {await _next_step(runtime, auth, deps, actor, outcome.connection)}"
     origin = await _own_turn(runtime, auth, origin_context_id)
     card = await connect.propose(deps, actor, url=url, name=name, here=await _here(deps, asking))
     if isinstance(card, Refused):
@@ -203,7 +222,7 @@ async def _in_use(deps: CallDeps, asking: Asking, name: str) -> ConnectionRow | 
     reach = named_for_yes(use, name)
     if isinstance(reach, Refused):
         return reach
-    hidden = use.room.kind != "private" and reach not in use.usable
+    hidden = use.room.kind != "private" and reach not in (*use.usable, *use.waiting)
     if hidden and reach.connection.sign_in != "person":
         # No card follows, so its answer must not tell the room that they have it.
         return Refused(PRIVATE_ONLY)

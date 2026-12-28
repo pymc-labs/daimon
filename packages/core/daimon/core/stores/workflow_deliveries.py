@@ -11,8 +11,9 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
-from daimon.core._models import Tenant, WorkflowDelivery, WorkflowStep
+from daimon.core._models import WorkflowDelivery, WorkflowStep
 from daimon.core.stores import locked_batch_ids
+from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -86,7 +87,7 @@ async def claim_deliveries(
     limit: int = 20,
 ) -> list[DeliveryRow]:
     """Claim pending posts for `platform`'s live workspaces, oldest first."""
-    tenant_ids = select(Tenant.id).where(Tenant.platform == platform, Tenant.archived_at.is_(None))
+    tenant_ids = live_tenant_ids(platform)
     await session.execute(
         update(WorkflowDelivery)
         .where(

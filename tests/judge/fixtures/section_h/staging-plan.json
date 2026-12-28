@@ -8,7 +8,6 @@
   "points_available": 3,
   "points_earned": 0,
   "flags_required": {
-    "DAIMON_TURN__PATH": "mux",
     "DAIMON_TURN__CHANNEL_BACKENDS": true
   },
   "unconfigured_default": "anthropic",

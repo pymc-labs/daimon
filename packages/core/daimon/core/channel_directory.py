@@ -62,7 +62,8 @@ ChannelStatusName = Literal["active", "gone", "direct"]
 ChannelKind = Literal["category", "channel", "thread", "forum_post", "team"]
 """What a row or a path node is. `forum_post` is a thread in a Discord forum channel."""
 AccessTag = Literal["kept_inside", "locked", "shared"]
-"""`kept_inside`: only this channel reads it. `locked`: only its own agents read it
+"""`kept_inside`: Daimon repeats it only inside it, and on Discord to a private chat of
+anyone who can open it. `locked`: only its own agents read it
 (a confidential channel). `shared`: shared with another organisation."""
 
 _SOURCES: Mapping[ConfigTier, ValueSource] = {

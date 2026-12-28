@@ -114,10 +114,14 @@ def _card(kwargs: dict[str, Any]) -> types.SimpleNamespace:
 
     ``title`` is the bold first line (the headline or the error's title), ``footer`` the
     small summary line's words (None without one), ``description`` what lies between,
-    after the asker's mention. A card's text is read from its view.
+    after the asker's mention, ``status`` a working card's time and model beside Stop
+    (None otherwise). A card's text is read from its view.
     """
     content = _shown(kwargs)
     body = without_summary_line(content)
+    status = None
+    if working := re.search(r"\n?(-# (?:\d+s|\d+m \d+s|\d+h \d+m)\n-# [^\n]+)\Z", body):
+        status, body = working[1], body[: working.start()]
     footer = content[len(body) :].removeprefix("\n").removeprefix("-# ") or None
     lines = body.split("\n") if body else []
     if lines and re.fullmatch(r"<@\d+>", lines[0]):
@@ -127,7 +131,7 @@ def _card(kwargs: dict[str, Any]) -> types.SimpleNamespace:
         title = bold[1]
         lines.pop(0)
     return types.SimpleNamespace(
-        title=title, description="\n".join(lines), footer=footer, content=content
+        title=title, description="\n".join(lines), footer=footer, status=status, content=content
     )
 
 
@@ -1132,8 +1136,8 @@ class TestDebounce:
         await lc.on_render(running)
 
         assert len(sends) == 1
-        footers = [_card(e[1]).footer or "" for e in edits]
-        assert [text.split("\u2003")[0] for text in footers] == ["12s", "24s"]
+        statuses = [_card(e[1]).status or "" for e in edits]
+        assert [text.split("\n")[0] for text in statuses] == ["-# 12s", "-# 24s"]
 
     async def test_terminal_flushes_immediately_with_no_render_tick(self) -> None:
         """Terminal success bypasses on_render and the debounce entirely --
@@ -1969,6 +1973,13 @@ class TestCancelViewWiring:
         await lc.on_render(_running_tool_turn())
         assert edits[0][1].get("view") is stop, "debounced edit must include cancel_view"
         assert _is_card(edits[0][1]) and _card(edits[0][1]).title == "Working on it…"
+        row = next(i for i in stop.walk_children() if isinstance(i, discord.ui.Section))
+        (status,) = row.children
+        assert isinstance(status, discord.ui.TextDisplay)
+        assert status.content.startswith("-# ") and "Sonnet 4.6" in status.content, (
+            "the time and the model sit beside Stop, rewritten with each edit"
+        )
+        assert row.accessory is stop.cancel_button and stop.cancel_button.view is stop
 
     async def test_terminal_success_removes_cancel_view(self) -> None:
         """The card ends without Stop; the answer is a plain message of its own."""

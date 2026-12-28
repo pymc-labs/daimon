@@ -162,8 +162,9 @@ run's junit artifacts with `uv run python scripts/generate_ci_durations.py --run
 it writes only the suites split over more than one shard.
 Each job runs `-n 4 --dist worksteal` (the four vCPUs of a hosted runner;
 Discord keeps `-n 2`), so a failure names the failing area in the job list. Add
-a shard by adding a leg to `pytest-db` in `MATRICES` in `scripts/ci/plan.py`
-(or to the `pytest-discord` matrix in `.github/workflows/ci.yml`). The `shard-check` job
+a shard by adding a leg to `pytest-db` or `pytest-db-settled` in `MATRICES`
+in `scripts/ci/plan.py` (or to the `pytest-discord` matrix in
+`.github/workflows/ci.yml`). The `shard-check` job
 runs `uv run python scripts/check_ci_shards.py`, which collects each split suite
 once (`--collect-only`, no database), places its files the way CI will, and
 fails if a shard is empty or the shards omit or repeat a test, so a new test

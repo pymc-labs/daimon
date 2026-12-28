@@ -68,6 +68,16 @@ def _ci() -> dict[str, Any]:
         ("scripts/check_report_host_lock.py", "host-lock-check"),
         ("scripts/check_notebook_host_image.py", "notebook-host"),
         ("scripts/nightly_probes.py", "repo"),
+        ("scripts/ci/clock_ahead.py", "repo"),
+        ("scripts/dockerfile_lines.py", "repo"),
+        ("Dockerfile", "all"),
+        ("apps/compute-session/Dockerfile", "compute-session"),
+        ("apps/eval-sandbox/Dockerfile", "eval-sandbox"),
+        ("apps/harness/Dockerfile", "harness"),
+        ("apps/notebook-host/Dockerfile", "notebook-host"),
+        ("apps/report-host/Dockerfile", "report-host"),
+        ("apps/harness/tests/test_repository_git.py", "harness-clock-contract"),
+        ("packages/core/tests/artifacts/test_azurite.py", "core"),
         ("tests/conftest.py", "tests"),
         (".github/workflows/docs.yml", "repo"),
         (".github/workflows/deploy.yml", "deploy-workflow"),
@@ -92,6 +102,7 @@ def _ci() -> dict[str, Any]:
         ("scripts/ci/plan.py", "all"),
         ("scripts/lint_anti_patterns.sh", "repo"),
         ("scripts/check_test_patches.py", "repo"),
+        ("scripts/check_new_sleeps.py", "repo"),
         ("scripts/never_patch.txt", "repo"),
         ("scripts/ci/tests_ran.py", "repo"),
         ("scripts/ci/tests_changed.py", "repo"),
@@ -108,6 +119,42 @@ def test_shared_host_lock_check_routes_both_image_builds() -> None:
     assert "docker-build" in jobs
     deploy = plan.plan_deploy(["scripts/check_report_host_lock.py"])
     assert deploy["notebook_image"] == deploy["report_image"] == "true"
+
+
+def test_each_dockerfile_change_runs_the_image_source_contract() -> None:
+    listed = subprocess.run(
+        ["git", "-C", str(_ROOT), "ls-files", "-co", "--exclude-standard"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    dockerfiles = {
+        path for path in listed if (_ROOT / path).is_file() and plan.is_dockerfile_name(path)
+    }
+    assert dockerfiles and "Dockerfile" in dockerfiles
+    for path in sorted(dockerfiles):
+        suites, _ = _tests([path])
+        assert "core" in suites, path
+        sibling = (
+            "pyproject.toml"
+            if path == "Dockerfile"
+            else str(Path(path).with_name("pyproject.toml"))
+        )
+        assert plan.plan_deploy([path]) == plan.plan_deploy([sibling]), path
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "apps/harness/Dockerfile.dev",
+        "apps/harness/dockerfile",
+        "apps/harness/dockerfile.dev",
+        "web/Dockerfile",
+    ],
+)
+def test_new_dockerfile_names_run_the_image_source_contract(path: str) -> None:
+    suites, _ = _tests([path])
+    assert "core" in suites
 
 
 def _tests(paths: list[str] | None) -> tuple[set[str], set[str]]:
@@ -135,8 +182,8 @@ def test_delete_place_names_runs_both_readers() -> None:
     paths = ["web/src/mock/fixtures/delete-place-names.json"]
     suites, jobs = _tests(paths)
     assert suites == {"spa", "web", "door"}
-    assert jobs == {"web", "pytest-db", "pytest-light"}
-    legs = json.loads(plan.plan_tests(paths)["pytest-db"])["include"]
+    assert jobs == {"web", "pytest-db-settled", "pytest-light"}
+    legs = json.loads(plan.plan_tests(paths)["pytest-db-settled"])["include"]
     assert [leg["suite"] for leg in legs] == ["web"]
 
 
@@ -147,6 +194,7 @@ def test_web_adapter_change_runs_only_its_suites() -> None:
     assert jobs == {
         "lint",
         "pytest-db",
+        "pytest-db-settled",
         "pytest-light",
         "shard-check",
         "docker-build",
@@ -155,7 +203,8 @@ def test_web_adapter_change_runs_only_its_suites() -> None:
     # Only the selected legs start, and the door's whatever the change.
     result = plan.plan_tests(paths)
     legs = {job: json.loads(result[job])["include"] for job in plan.MATRICES}
-    assert [leg["suite"] for leg in legs["pytest-db"]] == ["web", "parity"]
+    assert [leg["suite"] for leg in legs["pytest-db"]] == ["parity"]
+    assert [leg["suite"] for leg in legs["pytest-db-settled"]] == ["web"]
     assert legs["pytest-light"] == [{"suite": "door", "paths": "packages/door"}]
 
 
@@ -165,6 +214,19 @@ def test_a_workflow_change_runs_the_repo_tests_and_the_door() -> None:
     assert jobs == {"lint", "pytest-db", "pytest-light", "shard-check"}
     legs = json.loads(plan.plan_tests([".github/workflows/deploy.yml"])["pytest-db"])["include"]
     assert {leg["suite"] for leg in legs} == {"core"}
+
+
+def test_mixed_clock_test_changes_run_the_core_contract() -> None:
+    from scripts.ci.clock_ahead import NOT_JUDGED_MIXED_CLOCK
+
+    for test_id in NOT_JUDGED_MIXED_CLOCK:
+        module = test_id.split("::", 1)[0]
+        path = module.replace(".", "/") + ".py"
+        assert path in plan.FILES, path
+        suites, _ = _tests([path])
+        assert "core" in suites, path
+        if path.startswith("apps/harness/"):
+            assert "harness" in suites, path
 
 
 def test_without_a_base_every_leg_runs() -> None:
@@ -249,6 +311,7 @@ def test_jobs_match_ci_yml() -> None:
         "tests-changed",
         "journeys-offline",
         "tests-ran",
+        "settled-tests",
         "docker-publish-candidate",
         "staging-quiet",
         "deploy-gcp",
@@ -1148,7 +1211,10 @@ def test_tests_ran_cli_reports_bad_xml_alongside_other_findings(tmp_path: Path, 
     needs = {
         "changes": {
             "result": "success",
-            "outputs": {"jobs": '["pytest-light", "pytest-db"]', "suites": '["door", "core"]'},
+            "outputs": {
+                "jobs": '["pytest-light", "pytest-db"]',
+                "suites": '["door", "core"]',
+            },
         },
         "pytest-light": {"result": "success"},
         "pytest-db": {"result": "skipped"},

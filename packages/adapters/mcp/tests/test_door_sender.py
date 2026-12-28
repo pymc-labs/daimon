@@ -25,9 +25,8 @@ from daimon.core.mcp_identity import encode_seed
 from daimon.core.routine_approval import revision_now
 from daimon.core.session_seal import origin_stamp
 from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores import connection_consents, connections
+from daimon.core.stores import connection_approvals, connections
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import create_routine
@@ -170,10 +169,9 @@ async def both(evidence_time: None, signed_call: Any, read_setup: Any, wire: Any
         read = {"annotations": {"readOnlyHint": True}}
         await review.note_listing(db, conn, [tool | read for tool in TOOLS])
         for tool in TOOLS:
-            await connections.set_tool(
-                db, tenant_id=tenant, connection_id=conn.id, name=tool["name"], level="full",
-                by=setup.origin.account_id, now=datetime.now(UTC),
-            )  # fmt: skip
+            await connections.set_level(
+                db, tenant_id=tenant, connection_id=conn.id, name=tool["name"], level="full"
+            )
         issued = await _issue_read_credential(
             db,
             setup.issued.facts.authority,
@@ -379,7 +377,7 @@ PLACES = {
 
 @pytest.mark.parametrize(
     ("level", "said"),
-    [("full", ""), ("ask", "Call make_change"), ("none", "no access"), (None, "waiting")],
+    [("full", ""), ("ask", "Call make_change"), ("none", "no access"), (None, "")],
 )
 async def test_the_address_follows_the_level_of_the_tool(both: Both, level: Any, said: str) -> None:
     """A session from before still has the server attached, with no card for a read."""
@@ -389,7 +387,7 @@ async def test_the_address_follows_the_level_of_the_tool(both: Both, level: Any,
         if level is None:
             await db.execute(text("update connection_tools set level = null"))
         else:
-            await connections.set_tool(db, **tool, level=level, by=None, now=datetime.now(UTC))
+            await connections.set_level(db, **tool, level=level)
     answer = await both.address(reply=_reply(RESULT))
     assert answer["isError"] is bool(said), answer
     assert said in answer["content"][0]["text"] and both.sent() == ([] if said else ["read"])
@@ -436,10 +434,11 @@ async def test_the_space_and_the_room_decide_on_both(
 
 
 @IN_BOTH
-async def test_a_routine_reads_by_connection_once_its_owner_allowed_it(
+async def test_a_routine_reads_by_connection_as_by_the_address(
     both: Both, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The address never asked; the connection does, as for anything that uses who asks."""
+    """An operator's connection asks nobody first; once an admin makes it ask, a run waits for
+    its owner's yes."""
     setup = both.setup
     monkeypatch.setattr(door_routine, "database_clock", setup.clock.read)
     private = setup.issued.credential.session_kind == "private"
@@ -462,12 +461,14 @@ async def test_a_routine_reads_by_connection_once_its_owner_allowed_it(
         )  # fmt: skip
     old = await both.address(reply=_reply(RESULT))
     assert both.sent() == ["read"], old
+    assert await both.connection(reply=_reply(RESULT, connection=True)) == old
+    assert both.sent() == ["read"]
+    ids = {"tenant_id": routine.tenant_id, "connection_id": both.id}
+    async with setup.sessions.begin() as db:
+        await connections.set_preapproved(db, **ids, preapproved=False)
     assert (await both.connection(reply=_reply(RESULT, connection=True)))["isError"]
     assert both.sent() == []
-    yes = ConsentKey(
-        routine.tenant_id, setup.origin.account_id, AGENT, "", str(routine.id), "routine"
-    )
     async with setup.sessions.begin() as db:
-        await connection_consents.allow(db, yes, both.id)
+        await connection_approvals.approve(db, **ids, account_id=setup.origin.account_id)
     assert await both.connection(reply=_reply(RESULT, connection=True)) == old
     assert both.sent() == ["read"]

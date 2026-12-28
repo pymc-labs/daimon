@@ -17,6 +17,7 @@ from daimon.adapters.mcp.hub.claims import encode_hub_claims
 from daimon.adapters.mcp.personal_decision import decide_personal
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
+from daimon.adapters.mcp.tool_titles import HUB_ONLY_TOOL_TITLES
 from daimon.adapters.mcp.tools._hub_budget import StampArrival
 from daimon.core.config import (
     AnthropicSettings,
@@ -31,6 +32,7 @@ from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.errors import BootstrapError
 from daimon.core.hub_identity import HubTenant
 from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
+from daimon.core.tool_titles import DAIMON_TOOL_TITLES, TITLE_MAX_CHARS
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -118,7 +120,7 @@ async def _lifespan(app: Starlette):
         yield
 
 
-async def _tools_list(app: Starlette, path: str, token: str) -> set[str]:
+async def _tool_records(app: Starlette, path: str, token: str) -> list[dict[str, Any]]:
     async with (
         _lifespan(app),
         httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c,
@@ -154,7 +156,11 @@ async def _tools_list(app: Starlette, path: str, token: str) -> set[str]:
         assert resp.headers["content-type"].startswith("application/json"), (
             f"expected JSON response, got {resp.headers['content-type']!r}"
         )
-        return {t["name"] for t in resp.json()["result"]["tools"]}
+        return list(resp.json()["result"]["tools"])
+
+
+async def _tools_list(app: Starlette, path: str, token: str) -> set[str]:
+    return {t["name"] for t in await _tool_records(app, path, token)}
 
 
 @pytest.mark.parametrize("listed", [True, False])
@@ -208,10 +214,10 @@ async def test_every_hub_tool_has_annotations(
     for tool in tools:
         hints = tool.annotations
         assert hints is not None, tool.name
-        read = hints.readOnlyHint
-        destroy = hints.destructiveHint
-        repeat = hints.idempotentHint
-        outside = hints.openWorldHint
+        read = hints.read_only_hint
+        destroy = hints.destructive_hint
+        repeat = hints.idempotent_hint
+        outside = hints.open_world_hint
         assert isinstance(read, bool) and isinstance(destroy, bool), tool.name
         assert isinstance(repeat, bool) and isinstance(outside, bool), tool.name
         groups.setdefault((read, destroy, repeat, outside), set()).add(tool.name)
@@ -368,3 +374,32 @@ async def test_hub_public_url_sets_the_login_issuer_apart_from_mcp_public_url(
     assert slack_resource.json()["resource"] == "https://login.example.com/slack/mcp"
     assert auth.json()["issuer"] == "https://login.example.com/discord", auth.text
     assert resource.json()["resource"] == "https://login.example.com/discord/mcp", resource.text
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_every_hub_tool_carries_the_title_daimon_gives_it(
+    sessionmaker: async_sessionmaker[AsyncSession], platform: Literal["discord", "slack"]
+) -> None:
+    """FastMCP 4 invents a title for a tool without one ("List Daimons"); ours are read first."""
+    tenant = HubTenant(
+        tenant_id=uuid.uuid4(), account_id=uuid.uuid4(), workspace_id="g1", workspace_name="PyMC"
+    )
+    claims = encode_hub_claims(platform=platform, platform_user_id="u1", tenants=[tenant])
+    auth = StaticTokenVerifier(
+        tokens={"tok": {"sub": "u1", "client_id": "c", "upstream_claims": claims}}
+    )
+    runtime = _runtime(sessionmaker)
+    desk, files = inspection_desks(runtime)
+    mcp = build_hub_app(
+        platform=platform, runtime=runtime, auth=auth, billing_config=None, desk=desk, files=files
+    )
+    listed = await _tool_records(
+        mcp.http_app(path="/mcp", stateless_http=True, json_response=True), "/mcp", "tok"
+    )
+    assert listed
+    ours = {**DAIMON_TOOL_TITLES, **HUB_ONLY_TOOL_TITLES}
+    assert {t["name"]: t.get("title") for t in listed} == {
+        t["name"]: ours[t["name"]] for t in listed
+    }
+    assert all(len(title) <= TITLE_MAX_CHARS for title in HUB_ONLY_TOOL_TITLES.values())
+    assert HUB_ONLY_TOOL_TITLES.keys().isdisjoint(DAIMON_TOOL_TITLES)

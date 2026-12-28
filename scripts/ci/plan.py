@@ -44,11 +44,17 @@ FILES: dict[str, str] = {
     "scripts/setup-test-db.sh": "repo",
     "scripts/lint_anti_patterns.sh": "repo",
     "scripts/check_test_patches.py": "repo",
+    "scripts/check_new_sleeps.py": "repo",
     "scripts/never_patch.txt": "repo",
     "scripts/ci/tests_ran.py": "repo",
     "scripts/ci/tests_changed.py": "repo",
     "scripts/check_probe_line.py": "repo",
     "scripts/ci/rules_check.py": "repo",
+    "scripts/ci/clock_ahead.py": "repo",
+    "scripts/dockerfile_lines.py": "repo",
+    # The core contract reads both mixed-clock test IDs from their real JUnit reports.
+    "apps/harness/tests/test_repository_git.py": "harness-clock-contract",
+    "packages/core/tests/artifacts/test_azurite.py": "core",
     "scripts/nightly_probes.py": "repo",
     "scripts/dev_setup.sh": "repo",
     # The workflow pytest-run parser, read only by the repo tests (tests/test_ci_*.py).
@@ -227,6 +233,8 @@ SUITES: dict[str, tuple[str, ...]] = {
     # Core settings import the receiver package when the image starts.
     "door-runtime": (*_DOOR, "discord", "image-daimon"),
 }
+# A change to this harness test also runs the core JUnit-ID contract that reads it.
+SUITES["harness-clock-contract"] = (*SUITES["harness"], "core")
 #: Suites every change runs, whatever its paths. Servers outside this repository are built against
 #: the door's contract and examples, so their replay and the cards' hash test run on every pull
 #: request and no route to changing them goes unseen. They take seconds.
@@ -251,16 +259,18 @@ _CORE = (
 MATRICES: dict[str, list[Leg]] = {
     "pytest-db": [
         *_shards("core", 6, _CORE, **{"fetch-depth": 0}),
-        *_shards("mcp", 2, "packages/adapters/mcp", **{"fetch-depth": 1}),
+        *_shards("mcp", 3, "packages/adapters/mcp", **{"fetch-depth": 1}),
+        *_shards("parity", 1, "tests/parity", **{"fetch-depth": 1}),
+        # These suites have had intermittent failures in the database job.
+        *_shards("simulated", 1, "tests/simulated", **{"fetch-depth": 1}),
+        *_shards("slack", 1, "packages/adapters/slack", **{"fetch-depth": 1}),
+        *_shards("teams", 1, "packages/adapters/teams", **{"fetch-depth": 1}),
+    ],
+    "pytest-db-settled": [
         *(
             leg
             for suite, paths in (
-                ("slack", "packages/adapters/slack"),
-                ("teams", "packages/adapters/teams"),
                 ("web", "packages/adapters/web"),
-                ("parity", "tests/parity"),
-                # Whole turns on each provider, from a fresh install, over faked HTTP.
-                ("simulated", "tests/simulated"),
                 # The offline checks of the recorded goldens, the judge's catalog and the
                 # telemetry baselines; their conftests name the tests known to fail.
                 ("recorded", "tests/golden tests/judge tests/baselines"),
@@ -273,9 +283,11 @@ MATRICES: dict[str, list[Leg]] = {
         {"suite": "harness", "paths": "apps/harness"},
         {"suite": "compute-session", "paths": "apps/compute-session"},
         {"suite": "eval-sandbox", "paths": "apps/eval-sandbox"},
-        {"suite": "mux", "paths": "packages/mux"},
         {"suite": "harness-conformance", "paths": "tests/harness_conformance"},
         {"suite": "door", "paths": "packages/door"},
+    ],
+    "pytest-light-settled": [
+        {"suite": "mux", "paths": "packages/mux"},
     ],
 }
 
@@ -336,6 +348,11 @@ COMPONENTS: dict[str, tuple[str, ...]] = {
 _JOURNEY = re.compile(r"(^|/)test_j[0-9]+_[^/]*\.py$")
 
 
+def is_dockerfile_name(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1].lower()
+    return name == "dockerfile" or name.startswith("dockerfile.") or name.endswith(".dockerfile")
+
+
 def area(path: str) -> str:
     if path in FILES:
         return FILES[path]
@@ -369,6 +386,8 @@ def plan_tests(paths: Iterable[str] | None) -> dict[str, str]:
         suites.update(ALL_SUITES if name == "all" else SUITES[name])
         if _JOURNEY.search(path):
             suites.add("journeys")
+        if is_dockerfile_name(path):
+            suites.add("core")
     if paths is None:
         suites.update(ALL_SUITES)
     suites.update(ALWAYS)

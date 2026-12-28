@@ -716,6 +716,15 @@ async def delete_all_for_user(
     return rowcount
 
 
+async def last_use_in_tenant(session: AsyncSession, *, tenant_id: uuid.UUID) -> datetime | None:
+    """When the workspace last used a model, or None when it never did."""
+    return (
+        await session.execute(
+            select(func.max(UsageEvent.occurred_at)).where(UsageEvent.tenant_id == tenant_id)
+        )
+    ).scalar_one()
+
+
 async def count_all(session: AsyncSession) -> int:
     """Return the total number of usage_events rows, unscoped by tenant.
 

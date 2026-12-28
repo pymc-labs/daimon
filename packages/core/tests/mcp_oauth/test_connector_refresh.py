@@ -16,6 +16,7 @@ import httpx
 import pytest
 import structlog.testing
 from cryptography.fernet import MultiFernet
+from daimon.core.config import McpOAuthClientSettings
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.mcp_oauth import connector_tokens as refresh_service
 from daimon.core.mcp_oauth.connector_tokens import (
@@ -44,6 +45,7 @@ from daimon.core.stores.domain import ConnectorTokenRow, McpOAuthGrantRow
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.server_keys import save_agent_mcp_credential
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 _URL = "https://mcp.example.com/mcp"
@@ -514,6 +516,70 @@ async def test_invalid_grant_deletes_the_row_so_a_reconnect_shows(
             session, tenant_id=tenant.id, agent_id=_AGENT, account_id=account.id
         )
     assert urls == frozenset(), "the dead grant is gone"
+
+
+@pytest.mark.parametrize("code", ["invalid_client", "unauthorized_client"])
+@pytest.mark.parametrize("operators", [False, True, None])
+async def test_a_refused_client_is_made_again_only_where_daimon_registered_it(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    code: str,
+    operators: bool | None,
+) -> None:
+    """The server forgot the client Daimon registered: sign in again, which registers anew. An
+    operator's own client is theirs to fix, so its sign-in stays, as it does where the caller
+    does not say which clients are the operator's (None)."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    fernet = make_fernet()
+    await _seed(
+        db_session, fernet, account_id=account.id, tenant_id=tenant.id,
+        expires_in=timedelta(seconds=-1),
+    )  # fmt: skip
+    clients = (
+        [
+            McpOAuthClientSettings(
+                authorization_server_host="auth.example.com",
+                mcp_servers=[_URL],
+                client_id="cid",
+                client_secret=SecretStr("s"),
+            )
+        ]
+        if operators
+        else (None if operators is None else [])
+    )
+
+    async def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"error": code})
+
+    async def read() -> str | None:
+        return await connector_access_token(
+            db_session_factory,
+            tenant_id=tenant.id,
+            agent_id=_AGENT,
+            server_url=_URL,
+            requester_account_id=account.id,
+            hide_personal=False,
+            fernet=fernet,
+            http_factory=_pinned(handler),
+            clients=clients,
+        )
+
+    async with db_session_factory() as session:
+        before = await store.list_connector_token_urls(
+            session, tenant_id=tenant.id, agent_id=_AGENT, account_id=account.id
+        )
+    assert before == {_URL}
+    if operators is not False:
+        with pytest.raises(McpOAuthTokenRefusedError):
+            await read()
+    else:
+        assert await read() is None, "reads as not connected"
+    async with db_session_factory() as session:
+        urls = await store.list_connector_token_urls(
+            session, tenant_id=tenant.id, agent_id=_AGENT, account_id=account.id
+        )
+    assert urls == (frozenset() if operators is False else before)
 
 
 async def test_no_personal_token_where_personal_servers_are_hidden(

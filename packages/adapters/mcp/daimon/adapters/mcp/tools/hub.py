@@ -42,6 +42,7 @@ from daimon.adapters.mcp.file_access import FileDesk
 from daimon.adapters.mcp.hub.identity import (
     HubIdentity,
     _hub_auth,  # pyright: ignore[reportPrivateUsage]
+    workspaces_now,
 )
 from daimon.adapters.mcp.resource_ports import mcp_scope, walk_sessions
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -102,7 +103,6 @@ from daimon.core.stores.domain import Role
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.session_settle_state import conversation_grant_of
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.stores.workspace_members import list_chat_standings
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
@@ -179,18 +179,11 @@ async def _agents_by_tenant(
     A hub call runs outside every channel, so an isolated channel's own agents
     are neither listed nor resolvable here, except for an admin of that
     workspace (the isolation exemption in their own hub). A tenant whose access policy can't
-    be read is left out whole, so one bad workspace doesn't hide the others. So is one
-    whose member list no longer has the caller, from the next call on.
+    be read is left out whole, so one bad workspace doesn't hide the others. So is one the
+    caller left (`workspaces_now`).
     """
     async with runtime.session_factory() as session:
-        standings = await list_chat_standings(
-            session, people=[(t.tenant_id, t.account_id) for t in hub.tenants]
-        )
-    tenants = [
-        t
-        for t in hub.tenants
-        if (standing := standings.get((t.tenant_id, t.account_id))) is None or standing.admitted
-    ]
+        tenants = await workspaces_now(session, hub)
     by_id = await list_agents_by_tenants(
         runtime.client,
         tenant_ids=[t.tenant_id for t in tenants],
@@ -283,9 +276,13 @@ async def _resolve_daimon(
 
 
 async def _auth_for(
-    runtime: McpRuntime, hub: HubIdentity, tenant: HubTenant, agent: BetaManagedAgentsAgent
+    runtime: McpRuntime,
+    hub: HubIdentity,
+    tenant: HubTenant,
+    agent: BetaManagedAgentsAgent | None,
 ) -> AuthIdentity:
-    """Identity for the caller's account in ``tenant``.
+    """Identity for the caller's account in ``tenant``, talking to ``agent``, or acting alone:
+    then it also says whether they are from another organisation, as their own chat turn does.
 
     ``role`` and ``is_admin`` are both pinned to the non-admin value rather
     than copied from the account row: the hub registers no admin tools, and
@@ -311,7 +308,10 @@ async def _auth_for(
         role=Role.USER,
         platform=hub.platform,
         external_id=tenant.workspace_id,
-        agent_id=derive_agent_uuid(tenant_id=tenant.tenant_id, ma_agent_id=str(agent.id)),
+        agent_id=None
+        if agent is None
+        else derive_agent_uuid(tenant_id=tenant.tenant_id, ma_agent_id=str(agent.id)),
+        foreign_home_id=row.foreign_home_id if agent is None else None,
         platform_user_id=hub.platform_user_id,
         is_admin=False,
         # The hub token is the person's own platform login, verified at sign-in.

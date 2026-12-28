@@ -93,7 +93,7 @@ async def _action(
     register_artifact_tools(mcp, runtime)
     async with Client(mcp) as client:
         raw = await client.call_tool_mcp(tool, args)
-    if raw.isError:
+    if raw.is_error:
         raise ToolError(str(raw.content))
     sent = raw.model_dump(mode="json", by_alias=True, exclude_none=True)
     session = SimpleNamespace(call_tool_result=AsyncMock(return_value=sent))

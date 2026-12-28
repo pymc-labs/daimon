@@ -20,6 +20,7 @@ from daimon.core.stores.teams_installations import (
     record_teams_chat,
     record_teams_installation,
 )
+from daimon.core.workspace_admission import AllowedWorkspaces
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.sim.network import ProviderNetwork
 from daimon.testing.sim.teams import BotFrameworkAPI, roster_member
@@ -67,7 +68,7 @@ class Organisation:
             )  # fmt: skip
             await store.add_share(
                 session, tenant_id=tenant.id, connection_id=connection.id, audience="everyone",
-                state="approved", requested_by=adder.id,
+                requested_by=adder.id,
             )  # fmt: skip
             for user in users:
                 account = await make_account(session, tenant=tenant)
@@ -102,7 +103,7 @@ class Organisation:
 
         installs = TeamInstalls(
             self.sessions, cast(Any, None), tenant_id=self.tenant_id,
-            entra_tenant_id=ENTRA_TENANT_ID, teams_changed=woken,
+            entra_tenant_id=ENTRA_TENANT_ID, teams_changed=woken, allowed=AllowedWorkspaces(),
         )  # fmt: skip
         payload = {
             "type": "installationUpdate", "action": "remove", "id": "a1", "channelId": "msteams",
@@ -120,7 +121,7 @@ class Organisation:
         async with self.sessions.begin() as session:
             await store.add_share(
                 session, tenant_id=self.tenant_id, connection_id=self.connection_id,
-                audience="person", person_id=self.people[user].account_id, state="approved",
+                audience="person", person_id=self.people[user].account_id,
                 requested_by=self.adder_id,
             )  # fmt: skip
 

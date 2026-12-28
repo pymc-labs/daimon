@@ -237,8 +237,8 @@ class TestCancelView:
         """One box, no accent colour: the card's text, a separator, then Stop in a row."""
         view = CancelView(allowed_user_id=123, cancel=asyncio.Event())
         stop = _find_button(view, "Stop")
-        assert view.show("**Thinking**\n-# Haiku 5.5") is view, "the same view stays on the card"
-        assert view.show("**Working on it…**\n> drafting") is view
+        assert view.show("**Thinking…**", "-# 1s\n-# Haiku 5.5") is view, "the same view stays"
+        assert view.show("**Working on it…**\n> drafting", "-# 12s\n-# Opus 5.5") is view
         (container,) = view.children
         assert isinstance(container, discord.ui.Container)
         assert container.accent_colour is None, "no stripe"
@@ -246,7 +246,11 @@ class TestCancelView:
         assert isinstance(text, discord.ui.TextDisplay)
         assert text.content == "**Working on it…**\n> drafting", "the text is rewritten in place"
         assert isinstance(separator, discord.ui.Separator)
-        assert isinstance(row, discord.ui.ActionRow) and row.children == [stop]
+        assert isinstance(row, discord.ui.Section) and row.accessory is stop
+        (status,) = row.children
+        assert isinstance(status, discord.ui.TextDisplay)
+        assert status.content == "-# 12s\n-# Opus 5.5", "the status row is rewritten too"
+        assert stop in view.walk_children(), "view dispatch and disabling reach an accessory"
 
         await stop.callback(_mock_interaction(user_id=123))
         assert stop.disabled, "a pressed Stop greys out"

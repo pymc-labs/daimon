@@ -503,7 +503,7 @@ async def _live_decision(room, request, discord, entrance, asked=None):
         ("uncoded", "unavailable"),
         ("observation-invalidated", "unavailable"),
         ("observation-expired", "unavailable"),
-        ("history", "unavailable"),
+        ("bot-cannot-view", None),
         ("empty-internal", "membership"),
         ("marked-without-internal", "membership"),
         ("excluded-parent", None),
@@ -515,11 +515,11 @@ async def _live_decision(room, request, discord, entrance, asked=None):
 async def test_live_discord_private_admission(
     certified_room,
     pinned_identity,
+    private_admission_budget,
     monkeypatch,
     case,
     reason,
 ):
-    from daimon.core import discord_admission
     from daimon.core.channel_visibility import DISCORD_MANAGE_GUILD, DISCORD_VIEW_CHANNEL
     from daimon.core.scope import DeploymentDefault
     from daimon.core.stores import discord_admission_kv
@@ -529,13 +529,6 @@ async def test_live_discord_private_admission(
     from packages.core.tests.test_signed_evidence import BOT, NONVIEWER, TEAM
 
     api = _api()
-    # This test checks who is admitted. Give its real database transactions and
-    # fake Discord scan their own budgets instead of using the service's latency limits.
-    monkeypatch.setattr(discord_admission_kv, "_DB_STEP_S", 60.0)
-    monkeypatch.setattr(discord_admission, "_SEND_MARGIN_S", 60.0)
-    monkeypatch.setattr(discord_admission, "_SCAN_S", 60.0)
-    monkeypatch.setattr(discord_admission, "_CLAIM_TTL", timedelta(seconds=70))
-    monkeypatch.setattr(api, "FACTS_WAIT_S", 60.0)
     room = certified_room
     identity = pinned_identity
     request = private._request(identity)
@@ -617,7 +610,7 @@ async def test_live_discord_private_admission(
         discord.server.members.remove(discord.member(identity.platform_user_id))
     if case == "asker-role":
         discord.member(identity.platform_user_id)["roles"].remove(TEAM)
-    if case == "history":
+    if case == "bot-cannot-view":
         discord.channel(GENERAL)["permission_overwrites"].append(
             {"id": BOT, "type": 1, "allow": "0", "deny": str(DISCORD_VIEW_CHANNEL)}
         )
@@ -638,7 +631,7 @@ async def test_live_discord_private_admission(
                 assert decision.document is not None
                 assert decision.scope.history.unlisted_threads == "closed"
                 history = decision.scope.history
-                if case == "excluded-parent":
+                if case in ("excluded-parent", "bot-cannot-view"):
                     assert history.rooms == ()
                     assert history.open_threads == ()
                     assert private._history_key(THREAD) in history.closed_threads

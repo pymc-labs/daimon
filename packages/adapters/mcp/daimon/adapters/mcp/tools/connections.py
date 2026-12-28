@@ -1,8 +1,8 @@
-"""Chat tools to manage connections: change one, share it, review its tools and skills.
+"""Chat tools to manage connections: change one, share it, set what its tools may do.
 
 Each tool works out who asks (fresh on every call), calls the core in
-`daimon.core.connections` and words the outcome. The rules (who may share, what waits for an
-admin) are the core's; the one thing decided here is whether the asker may change an agent.
+`daimon.core.connections` and words the outcome. The rules are the core's; the one thing decided
+here is whether the asker may change an agent.
 """
 
 from __future__ import annotations
@@ -30,16 +30,15 @@ from daimon.adapters.mcp.tools.setup_target import (
 )
 from daimon.adapters.mcp.tools.teams._directory import people_here
 from daimon.core.agent_github import agent_name_of
-from daimon.core.connections import calls, inbox, requests, review, views, words
+from daimon.core.connections import calls, manage, review, views, words
 from daimon.core.connections.agent_use import (
     PRIVATE_ONLY,
     UNKNOWN,
-    YOUR_OWN,
     agent_use,
+    ask_in_person,
     shown_in,
 )
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.deps import hub_address
 from daimon.core.connections.manage_card import CHOOSE, NO_SPACE, NOTHING_NAMED
 from daimon.core.connections.model import (
     ADMIN_ONLY,
@@ -51,12 +50,11 @@ from daimon.core.connections.model import (
     Outcome,
     Person,
     Refused,
-    SkillsMode,
-    Waiting,
     manages,
     shown_address,
     shown_host,
 )
+from daimon.core.connections.own_app import hub_address
 from daimon.core.connections.people import (
     NO_SPACE_MEMBERS,
     ONE_PERSON,
@@ -72,7 +70,6 @@ from daimon.core.connections.people import (
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.platform_words import space_for
-from daimon.core.stores import connection_consents as consents
 from daimon.core.stores import connections as store
 from daimon.core.stores import workspace_members as members
 from daimon.core.stores.connections import ConnectionRow
@@ -91,11 +88,6 @@ _NOT_HERE = "Connections can only be managed from a chat by a person."
 _CODING_TOOL = "Add this address to a coding tool to use these connections there."
 _NOBODY_LISTED = "The chat app did not say who is here, so nothing was done. Try again in a moment."
 _CALLS_SHOWN = 30
-_NO_YES = (
-    "{agent} has no yes from you to use {name} in your private chats. show_connection lists the "
-    "agents that do, when you ask in a private chat."
-)
-_STOPPED = "Stopped. {agent} asks you again before it uses {name} in a private chat."
 
 
 Handle = Annotated[
@@ -127,14 +119,8 @@ class ConnectionLine(BaseModel):
     status: str
     sign_in: str
     added_by_you: bool
-
-
-class RequestLine(BaseModel):
-    id: str
-    connection: str
-    kind: str
-    detail: str
-    asked_by: str | None
+    shared_by: str | None = None
+    waits_for_your_yes: bool = False
 
 
 class CodingTool(BaseModel):
@@ -144,14 +130,12 @@ class CodingTool(BaseModel):
 
 class ConnectionList(BaseModel):
     connections: list[ConnectionLine]
-    open_requests: list[RequestLine] = []
     coding_tool: CodingTool | None = None
     note: str | None = None
 
 
 class ShareLine(BaseModel):
     who: str
-    state: str
 
 
 class ToolLine(BaseModel):
@@ -159,12 +143,6 @@ class ToolLine(BaseModel):
     description: str
     does: str
     level: str
-    suggested: str | None = None
-
-
-class SkillLine(BaseModel):
-    name: str
-    state: str
 
 
 class ConnectionDetail(BaseModel):
@@ -174,14 +152,12 @@ class ConnectionDetail(BaseModel):
     address: str | None
     status: str
     sign_in: str
-    skills_mode: str
     signed_in: bool
     note: str | None
     shares: list[ShareLine]
     tools: list[ToolLine]
-    skills: list[SkillLine]
+    skills: list[str]
     knowledge: list[str]
-    your_agents: list[str]
 
 
 class CallLine(BaseModel):
@@ -243,7 +219,7 @@ async def _asker(
     if (asking := await live_asker(runtime, auth)) is not None:
         person = asking.turn.person
         if person is None or not asking.turn.asks or person.account_id != auth.account_id:
-            raise ToolError(YOUR_OWN)
+            raise ToolError(ask_in_person(deps.settings, asking.turn))
         if private and asking.turn.place.hide_personal:
             raise ToolError(PRIVATE_ONLY)
     if card is not None:
@@ -286,27 +262,17 @@ async def _carded(
     connection: str,
     *,
     card: str,
-    tools: Sequence[str] = (),
-    skills: Sequence[str] = (),
-    first_share: bool = False,
 ) -> ConnectionRow:
     """The connection `card`'s press was about, by the name it gave. One made since under that
-    name is another. So is a tool worded or a skill changed since: one of `tools` or `skills`,
-    or any tool where a `first_share` approves all that wait."""
+    name is another."""
     deps, actor, asking = asked
     conn = (await _entry(deps, actor, connection)).connection
-    async with runtime.session_factory() as session:
-        rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-        held = await store.list_skills(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-    every = first_share and not conn.reviewed
-    noted = [t.noted_at for t in rows if t.name in tools or (every and t.level is None)]
-    noted += [s.noted_at for s in held if s.name in skills or s.uri in skills]
     await require_older_than_card(
         runtime,
         auth,
         asking and asking.origin,
         tool_name=card,
-        made=max([conn.created_at, *noted]),
+        made=conn.created_at,
     )
     return conn
 
@@ -314,7 +280,7 @@ async def _carded(
 def _say(outcome: Outcome) -> str:
     """The outcome in words; a refusal raises."""
     match outcome:
-        case Done() | Waiting():
+        case Done():
             return outcome.text
         case Refused():
             raise ToolError(outcome.text)
@@ -438,7 +404,7 @@ async def _share_lines(
             person=user_id and who_is.get(user_id),
         )
 
-    return [ShareLine(who=who(s), state=s.state) for s in shares]
+    return [ShareLine(who=who(s)) for s in shares]
 
 
 async def _agent(
@@ -486,6 +452,8 @@ async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> Conn
             status=words.STATUS[e.status],
             sign_in=words.SIGN_IN[e.connection.sign_in],
             added_by_you=e.mine,
+            shared_by=e.shared_by or None,
+            waits_for_your_yes=e.needs_yes,
         )
         for e in entries
     ]
@@ -493,88 +461,7 @@ async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> Conn
     coding_tool = None if address is None else CodingTool(address=address)
     if only is None:
         note = await views.unread_note(deps.upstream.sessions, actor, now=deps.upstream.clock())
-    if not actor.admin or only is not None:
-        return ConnectionList(connections=lines, coding_tool=coding_tool, note=note)
-    tenant_id, platform = actor.person.tenant_id, actor.person.platform
-    asked = await inbox.open_requests(deps.upstream.sessions, tenant_id)
-    async with runtime.session_factory() as session:
-        users = await platform_external_ids(
-            session,
-            tenant_id=tenant_id,
-            platform=platform,
-            account_ids={a.share.person_id for a in asked if a.share and a.share.person_id},
-        )
-        asked_by = {
-            a.request.id: a.request.requester_platform_user_id
-            for a in asked
-            if a.request.requester_platform == platform
-        }
-        names = await shown(
-            session,
-            tenant_id=tenant_id,
-            platform=platform,
-            user_ids=[*users.values(), *asked_by.values()],
-        )
-    return ConnectionList(
-        connections=lines,
-        coding_tool=coding_tool,
-        open_requests=[
-            RequestLine(
-                id=str(a.request.id),
-                connection=a.name,
-                kind=a.request.kind,
-                detail=inbox.detail(
-                    a,
-                    who=names.get(users.get(a.share.person_id, ""))
-                    if a.share and a.share.person_id
-                    else None,
-                ),
-                asked_by=names.get(asked_by.get(a.request.id) or ""),
-            )
-            for a in asked
-        ],
-    )
-
-
-async def _your_agents(
-    runtime: McpRuntime, person: Person, connection_id: uuid.UUID
-) -> dict[str, str]:
-    """The agents the person let use the connection in every private chat, by id, with the name
-    people call each."""
-    async with runtime.session_factory() as session:
-        allowed = await consents.private_agents(
-            session,
-            tenant_id=person.tenant_id,
-            account_id=person.account_id,
-            connection_id=connection_id,
-        )
-    if not allowed:
-        return {}
-    listed = await list_agents_by_tenant(
-        runtime.client, tenant_id=person.tenant_id, records=runtime.session_factory
-    )
-    return {agent.id: agent_name_of(agent) for agent in listed if agent.id in allowed}
-
-
-async def _stop_agent(
-    runtime: McpRuntime, person: Person, conn: ConnectionRow, name: str
-) -> Outcome:
-    """The person takes back their own yes to the agent of this name, in all private chats."""
-    wanted = name.strip().casefold()
-    named_so = [
-        agent_id
-        for agent_id, its_name in (await _your_agents(runtime, person, conn.id)).items()
-        if its_name.casefold() == wanted
-    ]
-    if not named_so:
-        return Refused(_NO_YES.format(agent=name.strip(), name=conn.name))
-    async with runtime.session_factory.begin() as session:
-        for agent_id in named_so:
-            key = consents.private_key(
-                tenant_id=person.tenant_id, account_id=person.account_id, agent_id=agent_id
-            )
-            await consents.end_private(session, key, conn.id)
-    return Done(_STOPPED.format(agent=name.strip(), name=conn.name))
+    return ConnectionList(connections=lines, coding_tool=coding_tool, note=note)
 
 
 async def show_connection_impl(
@@ -591,8 +478,11 @@ async def show_connection_impl(
         )
         if isinstance(use, Refused):
             unasked = use.text
-        elif all(reach.connection.id != conn.id for reach in use.usable):
-            unasked = use.missing
+        else:
+            here = (*use.usable, *use.waiting)
+            mine = next((reach for reach in here if reach.connection.id == conn.id), None)
+            found = Refused(use.missing) if mine is None else use.find(mine.handle)
+            unasked = found.text if isinstance(found, Refused) else None
     in_room = only is not None
     detail = await views.detail(deps, actor, conn.id, in_room=in_room, unasked=unasked)
     if detail is None:
@@ -605,7 +495,6 @@ async def show_connection_impl(
         address=None if in_room else shown_address(actor, conn),
         status=words.STATUS[entry.status],
         sign_in=words.SIGN_IN[conn.sign_in],
-        skills_mode=words.SKILLS[conn.skills],
         signed_in=detail.signed_in,
         note=detail.note,
         shares=await _share_lines(runtime, conn.tenant_id, actor.person.platform, entry.shares),
@@ -614,18 +503,12 @@ async def show_connection_impl(
                 name=t.name,
                 description=str(t.snapshot.get("description") or ""),
                 does=words.KIND[t.kind],
-                level=words.WAITING if t.level is None else words.LEVEL[t.level],
-                suggested=(
-                    words.LEVEL[review.proposed(t, detail.tools)] if t.level is None else None
-                ),
+                level=words.LEVEL[review.level_of(t)],
             )
             for t in detail.tools
         ],
-        skills=[SkillLine(name=s.name, state=s.state) for s in detail.skills],
+        skills=[s.name for s in detail.skills],
         knowledge=[name for name, _ in detail.knowledge],
-        your_agents=[]
-        if in_room
-        else sorted({*(await _your_agents(runtime, actor.person, conn.id)).values()}),
     )
 
 
@@ -698,24 +581,26 @@ async def change_connection_impl(
     auth: AuthIdentity,
     *,
     connection: str,
-    skills: SkillsMode | None,
-    paused: bool | None,
+    tools: Mapping[str, Level] | None = None,
+    preapproved: bool | None = None,
+    paused: bool | None = None,
     outside: bool | None = None,
 ) -> str:
     asked = deps, actor, _ = await _asker(runtime, auth, card="change_connection")
-    if (skills, paused, outside) == (None, None, None):
+    if (tools, preapproved, paused, outside) == (None, None, None, None):
         raise ToolError(NOTHING_NAMED)
     conn = await _carded(runtime, auth, asked, connection, card="change_connection")
-    done: list[tuple[str, Outcome]] = []
-    if skills is not None:
-        done.append(
-            ("Skills", await requests.set_skills_mode(deps.changes, actor, conn.id, skills))
-        )
+    changes, done = deps.changes, list[tuple[str, Outcome]]()
+    if tools is not None:
+        done.append(("Tools", await manage.set_tools(changes, actor, conn.id, tools)))
+    if preapproved is not None:
+        let = await manage.set_preapproved(changes, actor, conn.id, preapproved=preapproved)
+        done.append(("Approval", let))
     if paused is not None:
-        act = requests.pause if paused else requests.resume
-        done.append(("Paused" if paused else "Resumed", await act(deps.changes, actor, conn.id)))
+        act = manage.pause if paused else manage.resume
+        done.append(("Paused" if paused else "Resumed", await act(changes, actor, conn.id)))
     if outside is not None:
-        let = await requests.set_outside(deps.changes, actor, conn.id, outside=outside)
+        let = await manage.set_outside(changes, actor, conn.id, outside=outside)
         done.append(("People from outside", let))
     return _said(done)
 
@@ -723,7 +608,7 @@ async def change_connection_impl(
 async def remove_connection_impl(runtime: McpRuntime, auth: AuthIdentity, connection: str) -> str:
     asked = deps, actor, _ = await _asker(runtime, auth, card="remove_connection")
     conn = await _carded(runtime, auth, asked, connection, card="remove_connection")
-    return _say(await requests.remove(deps.changes, actor, conn.id))
+    return _say(await manage.remove(deps.changes, actor, conn.id))
 
 
 async def share_connection_impl(
@@ -736,9 +621,7 @@ async def share_connection_impl(
     space: str | None,
 ) -> str:
     asked = deps, actor, _ = await _asker(runtime, auth, card="share_connection")
-    conn = await _carded(
-        runtime, auth, asked, connection, card="share_connection", first_share=True
-    )
+    conn = await _carded(runtime, auth, asked, connection, card="share_connection")
     targets = await _targets(
         runtime, auth, people=people, everyone=everyone, space=space, share=True
     )
@@ -746,7 +629,7 @@ async def share_connection_impl(
         [
             (
                 t.label,
-                await requests.share(
+                await manage.share(
                     deps.changes,
                     actor,
                     conn.id,
@@ -768,75 +651,21 @@ async def unshare_connection_impl(
     people: Sequence[str],
     everyone: bool,
     space: str | None,
-    agent: str | None = None,
 ) -> str:
     deps, actor, asking = await _asker(runtime, auth)
     only, _ = await _shown(deps, actor, asking)
     entry = await _entry(deps, actor, connection, only=only)
     done: list[tuple[str, Outcome]] = []
-    if agent is not None:
-        done.append((agent, await _stop_agent(runtime, actor.person, entry.connection, agent)))
-        if not (people or everyone or space):
-            return _said(done)
     targets = await _targets(runtime, auth, people=people, everyone=everyone, space=space)
     for t in targets:
         share = t.held_in(entry.shares)
         if share is not None:
-            outcome = await requests.unshare(deps.changes, actor, share.id)
+            outcome = await manage.unshare(deps.changes, actor, share.id)
         elif not manages(actor, entry.connection):
             outcome = Refused(NOT_YOURS)
         else:
             outcome = Done("It was not shared.")
         done.append((t.label, outcome))
-    return _said(done)
-
-
-async def review_connection_impl(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    *,
-    connection: str,
-    tools: Mapping[str, Level] | None = None,
-    skills: Sequence[str] = (),
-) -> str:
-    levels = tools or {}
-    asked = deps, actor, _ = await _asker(runtime, auth, card="review_connection")
-    conn = await _carded(
-        runtime,
-        auth,
-        asked,
-        connection,
-        card="review_connection",
-        tools=tuple(levels),
-        skills=skills,
-    )
-    return _say(await requests.review(deps.changes, actor, conn.id, tools=levels, skills=skills))
-
-
-async def decide_connection_request_impl(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    *,
-    request_ids: Sequence[str],
-    approve: bool,
-    skills: SkillsMode | None,
-) -> str:
-    deps, actor, _ = await _asker(runtime, auth, card="decide_connection_request")
-    try:
-        ids = [uuid.UUID(request_id) for request_id in dict.fromkeys(request_ids)]
-    except ValueError:
-        raise ToolError("That is not a request id. Use one from list_connections.") from None
-    if not ids:
-        raise ToolError("Name the requests to decide, by their ids from list_connections.")
-    done: list[tuple[str, Outcome]] = []
-    for request_id in ids:
-        decided = await requests.decide(
-            deps.changes, actor, request_id, approve=approve, skills=skills
-        )
-        if isinstance(decided, Refused):
-            done.append((str(request_id), decided))
-        else:
-            done.append((decided.name, Done("Approved." if approve else "Declined.")))
     return _said(done)
 
 
@@ -865,7 +694,7 @@ async def _agent_audience_impl(
     done: list[tuple[str, Outcome]] = []
     for t in targets:
         if share:
-            outcome = await requests.share_agent(
+            outcome = await manage.share_agent(
                 deps.changes,
                 actor,
                 target,
@@ -878,7 +707,7 @@ async def _agent_audience_impl(
             outcome = (
                 Done("It was not shared.")
                 if row is None
-                else await requests.unshare_agent(deps.changes, actor, target, row.id)
+                else await manage.unshare_agent(deps.changes, actor, target, row.id)
             )
         done.append((t.label, outcome))
     return _said(done)
@@ -887,15 +716,17 @@ async def _agent_audience_impl(
 def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool()
     async def list_connections(ctx: Context) -> ConnectionList:  # pyright: ignore[reportUnusedFunction]
-        """List the connections you can use, each with its handle, status and how people sign
-        in. An admin also gets the requests waiting for a decision. A connection is an outside
-        server people reach through Daimon; it carries tools, skills and knowledge."""
+        """List the connections you can use, each with its handle, status, how people sign in
+        and who shared it. One that waits for the person's yes asks them once, when you first use
+        it. A connection is an outside server people reach through Daimon; it carries tools,
+        skills and knowledge."""
         return await list_connections_impl(runtime, await _auth(ctx))
 
     @mcp.tool()
     async def show_connection(ctx: Context, connection: Handle) -> ConnectionDetail:  # pyright: ignore[reportUnusedFunction]
         """Show one connection: its settings, its tools with what each may do, its skills and
-        knowledge, and, to whoever manages it, who it is shared with."""
+        knowledge, and, to whoever manages it, who it is shared with. An agent sees these only
+        for what the person has said yes to."""
         return await show_connection_impl(runtime, await _auth(ctx), connection)
 
     @mcp.tool()
@@ -927,9 +758,20 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def change_connection(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         connection: Handle,
-        skills: Annotated[
-            SkillsMode | None,
-            Field(description="review (new skills wait) or free. Admin only."),
+        tools: Annotated[
+            dict[str, Level] | None,
+            Field(
+                description="Admin only. Each tool's name with what it may do: none (nobody uses "
+                "it), ask (the person approves each use) or full (runs without asking). Server "
+                "instructions take full or none."
+            ),
+        ] = None,
+        preapproved: Annotated[
+            bool | None,
+            Field(
+                description="Admin only. True lets everyone who has it use it without being "
+                "asked once first; false asks each person once."
+            ),
         ] = None,
         paused: Annotated[
             bool | None, Field(description="True stops all use; false resumes.")
@@ -942,14 +784,15 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             ),
         ] = None,
     ) -> str:
-        """Change how a connection's skills are handled or where it works, or pause or resume
-        it. What its tools may do is set with review_connection. The person confirms on a
-        card."""
+        """Change what a connection's tools may do, whether people are asked before their first
+        use, or where it works, or pause or resume it. Put all of it in one call: the person
+        confirms on one card, and it applies at once."""
         return await change_connection_impl(
             runtime,
             await _auth(ctx),
             connection=connection,
-            skills=skills,
+            tools=tools,
+            preapproved=preapproved,
             paused=paused,
             outside=outside,
         )
@@ -968,8 +811,10 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         everyone: Everyone = False,
         space: SpaceName = None,
     ) -> str:
-        """Share a connection with people, everyone or a Space. The person confirms on a card.
-        Then an admin's share applies at once; anyone else's waits for an admin."""
+        """Share a connection with people, everyone or a Space. Whoever added it and
+        admins can, but everyone or a Space only the team. The person confirms on a card, and
+        the others have it at once: each of them is asked once, when an agent or their coding
+        tool first uses it for them. Daimon tells nobody."""
         return await share_connection_impl(
             runtime,
             await _auth(ctx),
@@ -986,16 +831,9 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         people: People = (),
         everyone: Everyone = False,
         space: SpaceName = None,
-        agent: Annotated[
-            str | None,
-            Field(
-                description="The name of an agent this person let use the connection in their "
-                "private chats, which they now stop. Only their own yes ends."
-            ),
-        ] = None,
     ) -> str:
-        """Stop sharing a connection with people, everyone or a Space, or stop an agent using it
-        in this person's private chats. It applies at once."""
+        """Stop sharing a connection with people, everyone or a Space. It applies at once. When
+        the person only wants to stop using it themselves, call use_my_connections with stop."""
         return await unshare_connection_impl(
             runtime,
             await _auth(ctx),
@@ -1003,51 +841,6 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             people=people,
             everyone=everyone,
             space=space,
-            agent=agent,
-        )
-
-    @mcp.tool()
-    async def review_connection(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context,
-        connection: Handle,
-        tools: Annotated[
-            dict[str, Level] | None,
-            Field(
-                description="Each tool's name with its level: none (no access), ask (a person is "
-                "asked before each use) or full (never asks). Server instructions take full or "
-                "none."
-            ),
-        ] = None,
-        skills: Annotated[tuple[str, ...], Field(description="Skills that wait, to approve.")] = (),
-    ) -> str:
-        """Admin only: set what each tool of a connection may do, and approve its skills. A
-        tool that waits has a suggested level. The person confirms the whole review on one card,
-        so put all of it in one call."""
-        return await review_connection_impl(
-            runtime,
-            await _auth(ctx),
-            connection=connection,
-            tools=tools,
-            skills=skills,
-        )
-
-    @mcp.tool()
-    async def decide_connection_request(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context,
-        requests: Annotated[
-            tuple[str, ...], Field(description="Request ids from list_connections.")
-        ],
-        approve: bool,
-        skills: Annotated[
-            SkillsMode | None,
-            Field(description="With a connection's first approved share: review or free."),
-        ] = None,
-    ) -> str:
-        """Admin only: approve or decline requests to share a connection, approve its new tools
-        or skills, or share an agent. The person confirms on one card that lists each
-        request."""
-        return await decide_connection_request_impl(
-            runtime, await _auth(ctx), request_ids=requests, approve=approve, skills=skills
         )
 
     @mcp.tool()
@@ -1060,8 +853,8 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         expected_ma_agent_id: ExpectedAgent = None,
         origin_context_id: OriginContext = None,
     ) -> str:
-        """Share an agent so people can use it from their coding tool. The person confirms on a
-        card. Then an admin's share applies at once; anyone else's waits for an admin."""
+        """Share an agent so people can use it from their coding tool. Whoever may
+        change the agent can. The person confirms on a card, and it applies at once."""
         return await _agent_audience_impl(
             runtime,
             await _auth(ctx),
