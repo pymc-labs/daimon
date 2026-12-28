@@ -20,7 +20,7 @@ const list: Connections = { connections: [row("docs", "Docs search"), { ...row("
 
 const open: Connection = {
   ...row("docs", "Docs search"), url: "https://docs.example.com/mcp", created_at: new Date().toISOString(), has_key: false,
-  signed_in: true, outside: false, tools: [], skill_list: [], knowledge: [], can: { edit: false, resume: false, stop: false, outside: false, admin: false }, note: null,
+  signed_in: true, outside: false, only_in: null, tools: [], skill_list: [], knowledge: [], can: { edit: false, resume: false, stop: false, outside: false, admin: false }, note: null,
 }
 
 const people: AudienceOptions = { people: [{ id: "p1", name: "Ada" }, { id: "p2", name: "Bo" }], spaces: [], everyone: true }
@@ -29,7 +29,7 @@ function show(capabilities: Capability[], data: Connections = list, at = "/integ
   Element.prototype.scrollIntoView = () => {}
   vi.mocked(api.get).mockImplementation(async (path: string) =>
     (path === "/api/me" ? { capabilities, workspace: { name: "Acme" } }
-      : path.includes("/asked/") ? { ...asked } : path.includes("/calls") ? calls : path.includes("/audience") ? people : path.endsWith("/agents") ? []
+      : path.includes("/asked/") ? { ...asked } : path.includes("/calls") ? calls : path.includes("/audience") ? people : path.endsWith("/channels") || path.endsWith("/agents") ? []
         : path.endsWith("/connections/docs") ? one
           : path.endsWith("/connections") ? data : { servers: [] }) as never)
   renderAt(at, "/integrations/*", <TooltipProvider><Integrations /></TooltipProvider>)
@@ -302,20 +302,34 @@ describe("Connections", () => {
     expect(await within(await screen.findByRole("dialog")).findByText("Ready")).toBeInTheDocument()
   })
 
-  it("lets an admin open a connection everyone has to people from outside, and nobody else", async () => {
+  it("lets who rules a connection open it to people from outside, and nobody else", async () => {
     vi.mocked(api.put).mockResolvedValue({ outside: true } as never)
-    show(manage, list, "/integrations/connections?connection=docs", { ...open, everyone: true, can: { ...rights, outside: true } })
+    show(["connections.use"], list, "/integrations/connections?connection=docs", { ...open, can: { ...rights, outside: true } })
     const panel = await screen.findByRole("dialog")
     await userEvent.click(await within(panel).findByRole("switch", { name: "People from outside" }))
     expect(api.put).toHaveBeenLastCalledWith("/api/integrations/connections/docs/outside", { outside: true })
     cleanup()
-    show(manage, list, "/integrations/connections?connection=docs", { ...open, everyone: false, can: { ...rights, outside: true } })
-    expect(await screen.findByRole("dialog")).toBeInTheDocument()
-    expect(screen.queryByRole("switch", { name: "People from outside" })).not.toBeInTheDocument()
+    show(["connections.use"], list, "/integrations/connections?connection=docs", { ...open, everyone: true, outside: true, can: { ...rights, outside: true } })
+    expect(await screen.findByText("It is shared with everyone, so people from outside can use it too.")).toBeInTheDocument()
     cleanup()
     show(["connections.use"], list, "/integrations/connections?connection=docs", { ...open, everyone: true, can: { ...rights, outside: false } })
     expect(await screen.findByRole("dialog")).toBeInTheDocument()
     expect(screen.queryByRole("switch", { name: "People from outside" })).not.toBeInTheDocument()
+    expect(screen.queryByText("Where it works")).not.toBeInTheDocument()
+  })
+
+  it("keeps a connection to channels, leaves it in none when the last goes, and widens it only by Anywhere", async () => {
+    vi.mocked(api.put).mockResolvedValue({ only_in: null } as never)
+    const where = { ...open, can: { ...rights, outside: true } }
+    show(["connections.use"], list, "/integrations/connections?connection=docs", { ...where, only_in: [{ id: "c1", name: "general" }] })
+    const panel = await screen.findByRole("dialog")
+    await userEvent.click(await within(panel).findByRole("button", { name: "Remove general" }))
+    expect(api.put).toHaveBeenLastCalledWith("/api/integrations/connections/docs/channels", { channels: [] })
+    cleanup()
+    show(["connections.use"], list, "/integrations/connections?connection=docs", { ...where, only_in: [] })
+    expect(await screen.findByText(/No channel: it works in no channel/)).toBeInTheDocument()
+    await userEvent.click(screen.getByRole("button", { name: "Anywhere" }))
+    expect(api.put).toHaveBeenLastCalledWith("/api/integrations/connections/docs/channels", { channels: null })
   })
 
   it("shows what a Space has in one list, its own connections and the ones everyone has", async () => {

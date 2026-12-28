@@ -29,9 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 RETRY_AFTER: Final = timedelta(minutes=10)
 
 #: What a refusal says to someone who may not change a connection they did not add.
-NOT_YOURS: Final = (
-    "Only the person who added this connection, or an admin, can do this. Ask an admin."
-)
+NOT_YOURS: Final = "Only the person who added it or an admin can do this. Ask them."
 #: What a refusal says of a connection that is not there, or not theirs to know of.
 GONE: Final = "This connection is gone. Ask an admin."
 #: What a refusal says where only an admin may act.
@@ -65,11 +63,12 @@ class Person:
 
 @dataclass(frozen=True, slots=True)
 class Actor:
-    """Who changes a connection. `admin` is worked out fresh by the caller for this call
-    only; the rules trust it for this call and keep nothing."""
+    """Who changes a connection. `admin` and `team` (on the team, not a guest) are worked out
+    fresh by the caller for this call only; the rules trust them for this call and keep nothing."""
 
     person: Person
     admin: bool
+    team: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,9 +120,23 @@ def manages(actor: Actor, conn: ConnectionRow) -> bool:
     return actor.admin or conn.added_by == actor.person.account_id
 
 
+def rules_over(actor: Actor, conn: ConnectionRow) -> bool:
+    """Whether the person has an admin's power over this one connection: an admin, and whoever
+    added it if they are on the team. A guest who added one only manages it (`manages`)."""
+    return actor.admin or (actor.team and conn.added_by == actor.person.account_id)
+
+
+def power_refusal(actor: Actor, conn: ConnectionRow) -> Refused | None:
+    """Why this person has no admin's power over the connection, None where they have it."""
+    if rules_over(actor, conn):
+        return None
+    return Refused(ADMIN_ONLY if conn.added_by == actor.person.account_id else NOT_YOURS)
+
+
 def may_resume(actor: Actor, conn: ConnectionRow) -> bool:
-    """An admin turns a paused connection back on; so does whoever paused it."""
-    return actor.admin or conn.paused_by == actor.person.account_id
+    """Whoever has an admin's power turns a paused connection back on, an admin's pause too; so
+    does whoever paused it."""
+    return rules_over(actor, conn) or conn.paused_by == actor.person.account_id
 
 
 def needs_yes(conn: ConnectionRow, account_id: uuid.UUID, approved: Collection[uuid.UUID]) -> bool:
@@ -236,6 +249,8 @@ __all__ = [
     "may_resume",
     "needs_yes",
     "own_account",
+    "power_refusal",
+    "rules_over",
     "shown_address",
     "shown_host",
 ]

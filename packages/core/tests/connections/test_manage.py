@@ -102,29 +102,39 @@ async def test_whoever_added_it_or_an_admin_shares_at_once_and_nobody_else(world
     assert isinstance(await manage.unshare(world.deps, world.member, shared.share.id), Done)
 
 
-async def test_only_an_admin_lets_a_connection_in_for_everyone_unasked(world: World) -> None:
+async def test_whoever_added_it_or_an_admin_lets_a_connection_in_for_everyone_unasked(
+    world: World,
+) -> None:
     conn = await _add(world, world.member)
-    refused = await manage.set_preapproved(world.deps, world.member, conn.id, preapproved=True)
-    assert refused == Refused(ADMIN_ONLY) and not (await _stored(world, conn)).preapproved
-    for on in (True, False):
-        done = await manage.set_preapproved(world.deps, world.admin, conn.id, preapproved=on)
-        assert isinstance(done, Done) and (await _stored(world, conn)).preapproved is on
+    refused = await manage.set_preapproved(
+        world.deps, world.other_member, conn.id, preapproved=True
+    )
+    assert refused == Refused(NOT_YOURS) and not (await _stored(world, conn)).preapproved
+    guest = Actor(world.member.person, admin=False)
+    refused = await manage.set_preapproved(world.deps, guest, conn.id, preapproved=True)
+    assert refused == Refused(ADMIN_ONLY), "a guest who added it keeps a guest's rights"
+    for actor in (world.member, world.admin):
+        for on in (True, False):
+            done = await manage.set_preapproved(world.deps, actor, conn.id, preapproved=on)
+            assert isinstance(done, Done) and (await _stored(world, conn)).preapproved is on
 
 
 @pytest.mark.parametrize("level", ["none", "ask", "full"])
-async def test_only_an_admin_sets_a_tool_s_level_whichever_way(world: World, level: Level) -> None:
+async def test_whoever_added_it_or_an_admin_sets_a_tool_s_level(world: World, level: Level) -> None:
     conn = await _add(world, world.member)
     await _note_tools(world, conn)
     before = {"look": "full", "edit": "ask"}
     done = await manage.set_tools(world.deps, world.admin, conn.id, before)
     assert done == Done("Saved.") and await _tools(world, conn) == before
 
-    refused = await manage.set_tools(world.deps, world.member, conn.id, {"edit": level})
-    assert refused == Refused(ADMIN_ONLY), "who added it may not, not even to tighten it"
-    assert await _tools(world, conn) == before
+    refused = await manage.set_tools(world.deps, world.other_member, conn.id, {"edit": level})
+    assert refused == Refused(NOT_YOURS) and await _tools(world, conn) == before
+    guest = Actor(world.member.person, admin=False)
+    refused = await manage.set_tools(world.deps, guest, conn.id, {"edit": level})
+    assert refused == Refused(ADMIN_ONLY) and await _tools(world, conn) == before
 
     both = {"look": level, "edit": level}
-    assert isinstance(await manage.set_tools(world.deps, world.admin, conn.id, both), Done)
+    assert isinstance(await manage.set_tools(world.deps, world.member, conn.id, both), Done)
     assert await _tools(world, conn) == both
 
 
@@ -138,7 +148,7 @@ async def test_admins_set_the_tools_of_and_share_a_connection_nobody_added(world
     both = {"look": "full", "edit": "ask"}
 
     member = await manage.set_tools(world.deps, world.member, conn.id, both)
-    assert member == Refused(ADMIN_ONLY)
+    assert member == Refused(NOT_YOURS), "nobody added it"
     assert isinstance(await manage.set_tools(world.deps, world.admin, conn.id, both), Done)
     shared = await manage.share(world.deps, world.admin, conn.id, audience="everyone")
     assert isinstance(shared, Done) and await _tools(world, conn) == both
@@ -385,12 +395,16 @@ async def test_an_admin_or_whoever_paused_it_turns_a_connection_on_again(world: 
     assert isinstance(await press(world.member, "pause"), Done)
     assert isinstance(await press(world.member, "resume"), Done), "their own pause"
 
+    guest = Actor(world.member.person, admin=False)
     assert isinstance(await press(world.admin, "pause"), Done)
-    assert isinstance(await press(world.member, "pause"), Done), "it is paused, as they ask"
-    assert await press(world.member, "resume") == Refused(manage.ADMIN_PAUSED), (
-        "and pausing it again does not make the pause theirs"
+    assert isinstance(await press(guest, "pause"), Done), "it is paused, as they ask"
+    assert await press(guest, "resume") == Refused(manage.ADMIN_PAUSED), (
+        "a guest who added it is no admin, and pausing it again does not make the pause theirs"
     )
     assert (await _stored(world, conn)).paused
+    assert isinstance(await press(world.member, "resume"), Done), "who added it, on the team"
+    assert not (await _stored(world, conn)).paused
+    assert isinstance(await press(world.admin, "pause"), Done)
     assert isinstance(await press(world.other_admin, "resume"), Done)
     assert not (await _stored(world, conn)).paused
 
@@ -476,44 +490,77 @@ async def test_without_keys_only_a_connection_that_keeps_none_works(world: World
     )
 
 
-async def test_only_an_admin_opens_a_connection_to_outsiders_and_only_while_everyone_has_it(
-    world: World,
-) -> None:
+async def test_whoever_added_it_or_an_admin_opens_a_connection_to_outsiders(world: World) -> None:
     conn = await _add(world, world.member)
     assert not (await _stored(world, conn)).outside, "off to begin with"
-
-    unshared = await manage.set_outside(world.deps, world.admin, conn.id, outside=True)
-    assert unshared == Refused(manage.NOT_TEAM_WIDE), "nobody here has it yet"
-    shared = await manage.share(world.deps, world.admin, conn.id, audience="everyone")
-    assert isinstance(shared, Done) and shared.share is not None
-    refused = await manage.set_outside(world.deps, world.member, conn.id, outside=True)
-    assert refused == Refused(ADMIN_ONLY), "who added it may not"
+    guest = Actor(world.member.person, admin=False)
+    for actor, refusal in ((world.other_member, NOT_YOURS), (guest, ADMIN_ONLY)):
+        refused = await manage.set_outside(world.deps, actor, conn.id, outside=True)
+        assert refused == Refused(refusal)
     assert not (await _stored(world, conn)).outside
 
-    opened = await manage.set_outside(world.deps, world.admin, conn.id, outside=True)
+    opened = await manage.set_outside(world.deps, world.member, conn.id, outside=True)
     assert isinstance(opened, Done) and opened.connection is not None and opened.connection.outside
+    assert "shared with everyone" not in opened.text, "named people only"
     assert (await _stored(world, conn)).outside
 
-    assert isinstance(await manage.unshare(world.deps, world.admin, shared.share.id), Done)
+    shared = await manage.share(world.deps, world.member, conn.id, audience="everyone")
+    assert isinstance(shared, Done) and shared.share is not None
+    assert "people from outside can use it too" in shared.text.lower()
+    again = await manage.set_outside(world.deps, world.admin, conn.id, outside=True)
+    assert isinstance(again, Done) and "so they can use it too" in again.text
+
+    assert isinstance(await manage.unshare(world.deps, world.member, shared.share.id), Done)
     assert not (await _stored(world, conn)).outside, "it ends with the share to everyone"
+    assert isinstance(
+        await manage.set_outside(world.deps, world.member, conn.id, outside=True), Done
+    )
+    off = await manage.set_outside(world.deps, world.member, conn.id, outside=False)
+    assert isinstance(off, Done) and not (await _stored(world, conn)).outside
     async with world.deps.sessions() as session:
         events = await list_events(session, tenant_id=conn.tenant_id)
     assert sorted((e.outcome, e.reason) for e in events) == [
-        ("allowed", "on"), ("denied", "not_admin"), ("denied", "not_team_wide"),
+        ("allowed", "off"), ("allowed", "on"), ("allowed", "on"), ("allowed", "on"),
+        ("denied", "not_allowed"), ("denied", "not_allowed"),
     ], "each try is in the audit"  # fmt: skip
 
 
-async def test_a_share_to_one_person_does_not_let_outsiders_in(world: World) -> None:
+A, B = "100000000000000001", "100000000000000002"
+
+
+async def test_a_connection_goes_to_chosen_channels_and_only_anywhere_widens_it(
+    world: World,
+) -> None:
     conn = await _add(world, world.member)
-    done = await manage.share(
-        world.deps,
-        world.admin,
-        conn.id,
-        audience="person",
-        person_id=world.other_member.person.account_id,
-    )
-    assert isinstance(done, Done)
-    refused = await manage.set_outside(world.deps, world.admin, conn.id, outside=True)
-    assert refused == Refused(manage.NOT_TEAM_WIDE)
-    off = await manage.set_outside(world.deps, world.admin, conn.id, outside=False)
-    assert isinstance(off, Done), "turning it off needs no share"
+    assert (await _stored(world, conn)).only_in is None, "anywhere to begin with"
+    guest = Actor(world.member.person, admin=False)
+    for actor, refusal in ((world.other_member, NOT_YOURS), (guest, ADMIN_ONLY)):
+        refused = await manage.set_only_in(world.deps, actor, conn.id, channels=[A])
+        assert refused == Refused(refusal)
+    assert (await _stored(world, conn)).only_in is None
+
+    for who in (world.member, world.admin):
+        done = await manage.set_only_in(world.deps, who, conn.id, channels=[B, A, B])
+        assert isinstance(done, Done) and (await _stored(world, conn)).only_in == (A, B)
+    none = await manage.set_only_in(world.deps, world.member, conn.id, channels=[])
+    assert isinstance(none, Done) and "no channel" in none.text
+    assert (await _stored(world, conn)).only_in == (), "no channel is not anywhere"
+    bad = await manage.set_only_in(world.deps, world.member, conn.id, channels=["general"])
+    assert isinstance(bad, Refused) and (await _stored(world, conn)).only_in == ()
+    back = await manage.set_only_in(world.deps, world.member, conn.id, channels=None)
+    assert back == Done(manage.ANYWHERE) and (await _stored(world, conn)).only_in is None
+    async with world.deps.sessions() as session:
+        events = await list_events(session, tenant_id=conn.tenant_id)
+    assert sorted(e.reason or "" for e in events) == [
+        "anywhere", "kept", "kept", "kept", "not_allowed", "not_allowed", "not_allowed",
+    ], "each try is in the audit"  # fmt: skip
+
+
+async def test_a_connection_is_kept_to_a_few_channels_not_hundreds(world: World) -> None:
+    conn = await _add(world, world.member)
+    ids = [str(10**17 + n) for n in range(manage.MOST_CHANNELS + 1)]
+    refused = await manage.set_only_in(world.deps, world.member, conn.id, channels=ids)
+    assert isinstance(refused, Refused) and str(manage.MOST_CHANNELS) in refused.text
+    assert (await _stored(world, conn)).only_in is None
+    done = await manage.set_only_in(world.deps, world.member, conn.id, channels=ids[:-1])
+    assert isinstance(done, Done) and len((await _stored(world, conn)).only_in or ()) == 100

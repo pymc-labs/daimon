@@ -220,6 +220,31 @@ async def teams_audience(
     )
 
 
+async def connection_audience(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel_id: str,
+    thread_id: str | None = None,
+    public_thread: bool = False,
+) -> ChannelAudience:
+    """The audience connections go by: `settled_audience`, and in Teams the channel's kind
+    where the registry does not know the room."""
+    audience = await settled_audience(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        channel_id=channel_id,
+        wait=True,
+        thread_id=thread_id,
+        public_thread=public_thread,
+    )
+    if platform == "teams" and not audience.known:
+        return await teams_audience(session, tenant_id=tenant_id, channel_id=channel_id)
+    return audience
+
+
 def _registry_audience(shared: bool, *, shadow: ChannelAudience | None = None) -> ChannelAudience:
     if shared:
         return ChannelAudience(
@@ -449,6 +474,7 @@ __all__ = [
     "mode_of",
     "channel_has_outsiders",
     "channels_with_outsiders",
+    "connection_audience",
     "log_shadow",
     "person_standing",
     "requester_standing",
