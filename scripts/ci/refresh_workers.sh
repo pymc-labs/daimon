@@ -9,28 +9,44 @@
 set -euo pipefail
 # Kept apart: a command below must not swallow the `go`.
 exec 3<&0 </dev/null
-# Root's own: the boot script signs in to the image registry there.
-export DOCKER_CONFIG=/root/.docker
 cd /etc/daimon
 
-docker pull --quiet "$DAIMON_IMAGE" &
+# The VM's own service account, without gcloud: starting that takes this small machine
+# seconds of CPU, which loading the release needs. The token stays in a folder only root
+# reads: neither the log nor a command line shows it.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+token=$(curl -fsS --max-time 10 --retry 3 --retry-connrefused -H "Metadata-Flavor: Google" \
+  http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')
+printf 'Authorization: Bearer %s\n' "$token" >"$tmp/header"
+printf %s "$token" |
+  DOCKER_CONFIG=$tmp docker login -u oauth2accesstoken --password-stdin "${DAIMON_IMAGE%%/*}" >/dev/null
+DOCKER_CONFIG=$tmp docker pull --quiet "$DAIMON_IMAGE" &
 pull=$!
-assets=$(mktemp -d)
-gcloud storage cp "$ASSETS/daimon-refresh-env" "$ASSETS/compose.worker*.yml" "$assets/"
-install -m 755 "$assets/daimon-refresh-env" /usr/local/bin/
+
+fetch() {
+  curl -fsS --max-time 30 --retry 3 --retry-connrefused -H "@$tmp/header" \
+    -o "$tmp/$1" -w '%{http_code}' "https://storage.googleapis.com/${ASSETS#gs://}/$1"
+}
+fetch daimon-refresh-env >/dev/null
+fetch compose.worker.yml >/dev/null
+# Only a 404 says that the bucket does not have it.
+status=$(fetch compose.workers.yml) || [ "$status" = 404 ]
+install -m 755 "$tmp/daimon-refresh-env" /usr/local/bin/
 daimon-refresh-env
 wait "$pull"
 
 # The label names the compose file an image is made for. Images from before it have none.
 COMPOSE_FILE=$(docker image inspect -f '{{index .Config.Labels "daimon.compose"}}' "$DAIMON_IMAGE")
 COMPOSE_FILE=${COMPOSE_FILE:-compose.worker.yml}
-if [ ! -e "$assets/$COMPOSE_FILE" ]; then
+if [ ! -e "$tmp/$COMPOSE_FILE" ]; then
   echo "::warning::$COMPOSE_FILE is not in the assets bucket: one container per service, as before"
   COMPOSE_FILE=compose.worker.yml
 fi
 export DAIMON_IMAGE COMPOSE_FILE
-cp "$assets/$COMPOSE_FILE" .
-rm -r "$assets"
+cp "$tmp/$COMPOSE_FILE" .
+rm -r "$tmp"
 
 workers() { docker ps --filter label=com.docker.compose.service=workers "$@"; }
 # Compose keeps the container with the lowest number: the one that serves.

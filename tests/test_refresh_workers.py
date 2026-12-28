@@ -1,4 +1,4 @@
-"""`scripts/ci/refresh_workers.sh` against a stand-in for docker, gcloud and curl.
+"""`scripts/ci/refresh_workers.sh` against a stand-in for docker and curl.
 
 The stand-in keeps a list of containers and changes it as Compose 5.3 was seen to: it drops
 the highest numbers when it scales down, and recreates only what differs from the release.
@@ -22,12 +22,14 @@ OLD_FILE, NEW_FILE = "compose.worker.yml", "compose.workers.yml"
 TOOL = (
     f"#!{sys.executable}"
     + r"""
-import fnmatch, json, os, pathlib, shutil, sys
+import json, os, pathlib, shutil, sys
 
 here = pathlib.Path(os.environ["FAKE_VM"])
 tool, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
+with (here / "calls").open("a") as calls:
+    print(tool, *args, file=calls)
 state = json.loads((here / "state.json").read_text())
-containers = state["containers"]
+containers, token = state["containers"], state["token"]
 image, file = os.environ.get("DAIMON_IMAGE"), os.environ.get("COMPOSE_FILE")
 
 def start(service):
@@ -38,18 +40,31 @@ def start(service):
 def workers():
     return sorted((c for c in containers if c["service"] == "workers"), key=lambda c: c["number"])
 
-if tool == "gcloud":
-    assert args[:2] == ["storage", "cp"], args
-    for source in map(pathlib.Path, args[2:-1]):
-        found = fnmatch.filter(os.listdir(source.parent), source.name)
-        assert found, f"no such object: {source}"
-        for name in found:
-            shutil.copy(source.parent / name, args[-1])
+if tool == "curl" and args[-1].startswith("http://metadata.google.internal/"):
+    assert "Metadata-Flavor: Google" in args, args
+    print(json.dumps({"access_token": token, "expires_in": 3599, "token_type": "Bearer"}))
+elif tool == "curl" and args[-1].startswith("https://storage.googleapis.com/assets/"):
+    assert "-fsS" in args, "without -f an error page would be saved as the file"
+    header = pathlib.Path(args[args.index("-H") + 1].removeprefix("@"))
+    assert header.read_text() == f"Authorization: Bearer {token}\n"
+    assert header.parent.stat().st_mode & 0o777 == 0o700, "others can read the token"
+    (here / "token-folder").write_text(str(header.parent))
+    name = args[-1].rsplit("/", 1)[1]
+    file = here / "bucket" / name
+    status = state["bucket_errors"].get(name, 200 if file.exists() else 404)
+    print(status, end="")
+    if status != 200:
+        sys.exit(22)
+    shutil.copy(file, args[args.index("-o") + 1])
 elif tool == "curl":
     sys.exit(7 if args[-1] in state["silent_urls"] else 0)
 elif tool == "sleep":
     pass
+elif args[0] == "login":
+    assert sys.stdin.read() == token
+    (pathlib.Path(os.environ["DOCKER_CONFIG"]) / "config.json").write_text(token)
 elif args[0] == "pull":
+    assert (pathlib.Path(os.environ["DOCKER_CONFIG"]) / "config.json").read_text() == token
     sys.exit(1 if args[-1] in state["missing_images"] else 0)
 elif args[:2] == ["image", "inspect"]:
     print(state["labels"].get(args[-1], ""))
@@ -102,7 +117,7 @@ class Machine:
         self.etc, self.bin, self.bucket = root / "etc", root / "bin", root / "bucket"
         for directory in (self.etc, self.bin, self.bucket):
             directory.mkdir()
-        for tool in ("docker", "gcloud", "curl", "sleep"):
+        for tool in ("docker", "curl", "sleep"):
             (self.bin / tool).write_text(TOOL)
             (self.bin / tool).chmod(0o755)
         (self.bucket / OLD_FILE).write_text("one container per service")
@@ -110,6 +125,8 @@ class Machine:
         self.set_secrets("first")
         self.write_state(
             containers=[],
+            token="ya29.secret",
+            bucket_errors={},
             labels={"old": NEW_FILE, "new": NEW_FILE},
             broken_images=[],
             missing_images=[],
@@ -144,7 +161,7 @@ class Machine:
                 "PATH": f"{self.bin}:{os.environ['PATH']}",
                 "FAKE_VM": str(self.root),
                 "DAIMON_IMAGE": image,
-                "ASSETS": str(self.bucket),
+                "ASSETS": "gs://assets",
             },
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -212,6 +229,37 @@ def test_without_the_new_compose_file_in_the_bucket_the_old_layout_is_used(
     assert status == 0, err
     assert f"::warning::{NEW_FILE} is not in the assets bucket" in out
     assert machine.containers() == [("discord", 1, "new"), ("slack", 1, "new")]
+
+
+@pytest.mark.parametrize(
+    ("file", "status"),
+    [(NEW_FILE, 403), (NEW_FILE, 503), (OLD_FILE, 404), ("daimon-refresh-env", 404)],
+)
+def test_a_file_that_cannot_be_read_changes_nothing(
+    running: Machine, file: str, status: int
+) -> None:
+    before = {path: path.read_text() for path in running.etc.iterdir()}
+    running.set_secrets("second")
+    running.write_state(bucket_errors={file: status})
+
+    code, out, _ = running.deploy("new")
+
+    assert code != 0, "only a missing compose file has a fallback"
+    assert "::warning::" not in out
+    assert {path: path.read_text() for path in running.etc.iterdir()} == before
+    assert running.containers() == [("workers", 1, "old")]
+
+
+@pytest.mark.parametrize("image", ["new", "missing"])
+def test_the_token_is_shown_nowhere_and_removed(running: Machine, image: str) -> None:
+    running.write_state(missing_images=["missing"])
+
+    _, out, err = running.deploy(image)
+
+    calls = (running.root / "calls").read_text()
+    assert "docker login" in calls
+    assert running.state()["token"] not in out + err + calls, "the deploy log is public"
+    assert not Path((running.root / "token-folder").read_text()).exists()
 
 
 @pytest.mark.parametrize(
