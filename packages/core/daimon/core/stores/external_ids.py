@@ -5,10 +5,9 @@ kind. `pending_identity_links` holds a tie made for a chat user with no account 
 admin's or an import's); `identity.get_or_create_platform_principal` moves it with
 `apply_pending` when it makes their account.
 
-Nothing reads these tables in place of `github_user_links` and `account_github_links` yet:
-those stay the GitHub links' home. Migration `0257_copy_github_links` copied each link
-without its tokens, every removal of an old link removes its copy (`remove_github_ties`),
-and `copy_github_links` carries everything, tokens included, when the homes switch.
+Personal GitHub tokens still live in `github_user_links` and `account_github_links`.
+`copy_github_links` keeps their identity copy in this table current in the same
+transaction. An admin pairing uses its own kind, so it survives a personal link.
 
 Every function runs in the caller's session and transaction.
 """
@@ -31,9 +30,9 @@ from sqlalchemy.orm import aliased
 
 EMAIL: Final = "email"
 GITHUB: Final = "github"
+GITHUB_PAIRING: Final = "github_pairing"
 IMPORTED: Final = "imported"
-"""How a tie the cutover's import made says it was made: it stands until the person's own
-sign-in replaces it, and `copy_github_links` keeps it."""
+"""How a legacy GitHub pairing says it was made; personal sign-in leaves it in force."""
 GITHUB_MAX: Final = 2**63 - 1
 """The largest GitHub account number a tie may hold (a `BIGINT`, as the access cache reads it)."""
 _EMAIL: Final = re.compile(r"[^@\s]{1,64}@[^@\s]{1,255}")
@@ -50,7 +49,7 @@ def normal_value(kind: str, value: str) -> str:
         if not _EMAIL.fullmatch(found):
             raise ValueError("not an email address")
         return found.lower()
-    if kind == GITHUB:
+    if kind in (GITHUB, GITHUB_PAIRING):
         if not _DIGITS.fullmatch(found) or not 0 < int(found) <= GITHUB_MAX:
             raise ValueError("not a GitHub account's number")
         return str(int(found))
@@ -521,30 +520,45 @@ async def delete_pending_for_account(session: AsyncSession, *, account_id: uuid.
 async def remove_github_ties(
     session: AsyncSession, *, account_ids: Collection[uuid.UUID] | Select[tuple[uuid.UUID]]
 ) -> int:
-    """Remove the copied `github` tie of each account whose old GitHub link was removed, in
-    the same transaction. Every remover of an `account_github_links` row calls it; an
-    account's own deletion cascades both. How many went."""
+    """Remove personal `github` copies when their old link is removed in the same
+    transaction. Legacy imported ties and admin pairings stay. How many went."""
     ids = account_ids if isinstance(account_ids, Select) else list(account_ids)
     done = await session.execute(
         delete(AccountExternalId).where(
-            AccountExternalId.kind == GITHUB, AccountExternalId.account_id.in_(ids)
+            AccountExternalId.kind == GITHUB,
+            AccountExternalId.how != IMPORTED,
+            AccountExternalId.account_id.in_(ids),
         )
     )
     return cast(CursorResult[Any], done).rowcount
 
 
 async def copy_github_links(session: AsyncSession) -> int:
-    """Make every account's `github` tie match `account_github_links` and `github_user_links`,
-    in every tenant: add or update each linked account's tie (id, login, how, status,
-    generations), which replaces an imported tie with the person's own sign-in, and remove a
-    `github` tie whose old link is gone, except one the import made (`IMPORTED`): that one
-    never had an old link.
+    """Make every account's personal `github` tie match its sign-in in every tenant.
+    An imported tie moves to a pairing before the personal copy takes its slot. A
+    pairing never changes when a sign-in changes or is removed.
 
-    It also brings the sealed tokens and their expiry, which the migration's copy left out:
-    run it in the change that makes this table the GitHub links' home, at the moment the
-    homes switch, while the old tables are still the ones written and after the last release
-    that writes only them has stopped. Running it again changes nothing. How many ties it
-    added, changed or removed."""
+    It brings sealed tokens, expiry and generations into the identity copy.
+    Running it again changes nothing. How many personal ties it changed or removed."""
+    # Keep a pairing made before separate pairing rows existed when a personal sign-in
+    # takes the `github` slot. Its number remains independent of the person's token.
+    await session.execute(
+        text(
+            """
+            INSERT INTO account_external_ids (
+                tenant_id, account_id, kind, value, label, how, platform,
+                platform_user_id, made_by_account_id, made_at
+            )
+            SELECT tenant_id, account_id, 'github_pairing', value, label, 'admin',
+                platform, platform_user_id, made_by_account_id, made_at
+            FROM account_external_ids e
+            WHERE kind = 'github' AND how = :imported
+              AND EXISTS (SELECT 1 FROM account_github_links l WHERE l.account_id = e.account_id)
+            ON CONFLICT (account_id, kind) DO NOTHING
+            """
+        ),
+        {"imported": IMPORTED},
+    )
     changed = await session.execute(
         text(
             """

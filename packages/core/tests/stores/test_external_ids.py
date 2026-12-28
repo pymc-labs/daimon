@@ -8,16 +8,23 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
+import httpx
 import pytest
 from daimon.core._models import Account, AccountExternalId, AccountGitHubLink, GitHubUserLink
 from daimon.core.privacy import collect_purge_preview
 from daimon.core.purge import purge_account
 from daimon.core.stores import external_ids as store
-from daimon.core.stores import github_links, workspace_members
+from daimon.core.stores import (
+    github_links,
+    github_person_identity,
+    github_user_access,
+    workspace_members,
+)
 from daimon.core.stores.external_ids import EMAIL, GITHUB, ExternalId
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
-from sqlalchemy import event, select, text
+from daimon.testing.github_users import GitHubUsers
+from sqlalchemy import delete, event, select, text, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -424,6 +431,138 @@ async def _github_ties(session: AsyncSession) -> dict[uuid.UUID, tuple[object, .
     }
 
 
+async def test_github_identity_prefers_a_personal_sign_in_over_an_admin_pairing(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await store.link(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account.id,
+        tie=ExternalId(GITHUB, "77", store.IMPORTED, "old-login"),
+    )
+    await _github_link(db_session, account.id, 88)
+    answer = await github_person_identity.resolve(db_session, account_id=account.id)
+    assert answer is not None
+    assert (answer.github_user_id, answer.route) == (88, "own_sign_in")
+
+
+async def test_github_identity_routes_and_unlink_use_real_rows(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    admin = await make_account(db_session, tenant=tenant)
+    only_pair = await make_account(db_session, tenant=tenant)
+    both = await make_account(db_session, tenant=tenant)
+    broken_same = await make_account(db_session, tenant=tenant)
+    broken_other = await make_account(db_session, tenant=tenant)
+    expired_other = await make_account(db_session, tenant=tenant)
+    for account, number in (
+        (only_pair, 81),
+        (both, 82),
+        (broken_same, 83),
+        (broken_other, 84),
+        (expired_other, 85),
+    ):
+        await github_person_identity.pair(
+            db_session,
+            tenant_id=tenant.id,
+            account_id=account.id,
+            platform="discord",
+            platform_user_id=str(number),
+            github_user_id=number,
+            login=f"user{number}",
+            made_by=admin.id,
+        )
+    await _github_link(db_session, both.id, 92)
+    await _github_link(db_session, broken_same.id, 83, status="broken")
+    await _github_link(db_session, broken_other.id, 94, status="broken")
+    await _github_link(db_session, expired_other.id, 95)
+    await db_session.execute(
+        update(GitHubUserLink)
+        .where(GitHubUserLink.github_user_id == 95)
+        .values(refresh_expires_at=NOW)
+    )
+    expected = (
+        (only_pair, 81, "pairing", "active"),
+        (both, 92, "own_sign_in", "active"),
+        (broken_same, 83, "pairing", "active"),
+        (broken_other, 94, "own_sign_in", "broken"),
+        (expired_other, 95, "own_sign_in", "broken"),
+    )
+    for account, number, route, status in expected:
+        answer = await github_person_identity.resolve(db_session, account_id=account.id)
+        assert answer is not None
+        assert (answer.github_user_id, answer.route, answer.status) == (number, route, status)
+    assert await github_links.unlink_account(db_session, account_id=both.id) == 92
+    answer = await github_person_identity.resolve(db_session, account_id=both.id)
+    assert answer is not None and (answer.github_user_id, answer.route) == (82, "pairing")
+    assert await github_links.unlink_account(db_session, account_id=only_pair.id) is None
+    assert await github_person_identity.unpair(db_session, account_id=only_pair.id)
+    assert await github_person_identity.resolve(db_session, account_id=only_pair.id) is None
+
+
+async def test_github_pending_pairing_and_admin_erasure(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    admin = await make_account(db_session, tenant=tenant)
+    await github_person_identity.pair(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=None,
+        platform="discord",
+        platform_user_id="730000000000000011",
+        github_user_id=111,
+        login="old-name",
+        made_by=admin.id,
+    )
+    principal = await get_or_create_platform_principal(
+        db_session, tenant_id=tenant.id, platform="discord", external_id="730000000000000011"
+    )
+    answer = await github_person_identity.resolve(db_session, account_id=principal.account_id)
+    assert answer is not None and (answer.github_user_id, answer.login) == (111, "old-name")
+    await db_session.execute(delete(Account).where(Account.id == admin.id))
+    await db_session.flush()
+    pairings = await github_person_identity.list_pairings(db_session, tenant_id=tenant.id)
+    assert len(pairings) == 1 and pairings[0].made_by is None
+    assert (
+        await github_person_identity.resolve(db_session, account_id=principal.account_id)
+    ) == answer
+
+
+async def test_username_lookup_keeps_the_number_when_the_login_changes() -> None:
+    users = GitHubUsers({"new-name": 111, "new-owner-of-old-name": 222})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(users)) as http:
+        assert await github_person_identity.lookup_username(
+            http, username="@NEW-NAME", app_token="app-token"
+        ) == (111, "new-name")
+        with pytest.raises(ValueError, match="not found"):
+            await github_person_identity.lookup_username(
+                http, username="old-name", app_token="app-token"
+            )
+
+
+async def test_a_taken_username_does_not_move_a_pairing(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    admin = await make_account(db_session, tenant=tenant)
+    person = await make_account(db_session, tenant=tenant)
+    await github_person_identity.pair(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=person.id,
+        platform="discord",
+        platform_user_id="person",
+        github_user_id=111,
+        login="old-name",
+        made_by=admin.id,
+    )
+    users = GitHubUsers({"new-name": 111, "old-name": 222})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(users)) as http:
+        assert await github_person_identity.lookup_username(
+            http, username="old-name", app_token="app-token"
+        ) == (222, "old-name")
+    answer = await github_person_identity.resolve(db_session, account_id=person.id)
+    assert answer is not None and (answer.github_user_id, answer.login) == (111, "old-name")
+
+
 async def test_the_github_links_carry_over_and_a_second_copy_follows_their_changes(
     db_session: AsyncSession,
 ) -> None:
@@ -454,7 +593,7 @@ async def test_the_github_links_carry_over_and_a_second_copy_follows_their_chang
     assert rotated
     await github_links.unlink_account(db_session, account_id=ben.id)
     assert ben.id not in await _github_ties(db_session), "a disconnect removes the copy at once"
-    assert await store.copy_github_links(db_session) == 1, "the rotated tokens follow"
+    assert await store.copy_github_links(db_session) == 0, "rotation already copied the tokens"
     assert (await _github_ties(db_session))[ana.id][4:7] == (4, 2, b"sealed-access-2")
     tenant_accounts = select(Account.id).where(Account.tenant_id == first.id)
     assert await store.remove_github_ties(db_session, account_ids=tenant_accounts) == 1
@@ -477,23 +616,33 @@ async def test_the_carry_over_keeps_an_imported_github_tie_until_the_person_sign
     ties = await _github_ties(db_session)
     assert ties[carl.id][:3] == ("77", None, store.IMPORTED), "no old link, and it stays"
     assert ties[dana.id][:3] == ("8801", "user8801", "discord_oauth"), "the sign-in wins"
+    signed_in = await github_person_identity.resolve(db_session, account_id=dana.id)
+    assert signed_in is not None and signed_in.github_user_id == 8801
     assert await store.copy_github_links(db_session) == 0, "a second run changes nothing"
     assert (await _github_ties(db_session))[carl.id][:3] == ("77", None, store.IMPORTED)
 
-    # The person unlinks with only the imported link: it goes, and the copy keeps it gone.
-    assert await github_links.unlink_account(db_session, account_id=carl.id) == 77
-    assert carl.id not in await _github_ties(db_session)
-    await store.copy_github_links(db_session)
-    assert carl.id not in await _github_ties(db_session), "the copy does not bring it back"
+    # A personal unlink cannot remove an administrator's older pairing.
     assert await github_links.unlink_account(db_session, account_id=carl.id) is None
+    assert await github_links.unlink_account(db_session, account_id=dana.id) == 8801
+    paired = await github_person_identity.resolve(db_session, account_id=dana.id)
+    assert paired is not None and (paired.github_user_id, paired.route) == (88, "pairing")
+    assert carl.id in await _github_ties(db_session)
+    await store.copy_github_links(db_session)
+    assert carl.id in await _github_ties(db_session), "the copy keeps the pairing"
+    assert await github_links.unlink_account(db_session, account_id=carl.id) is None
+    assert await github_person_identity.unpair(db_session, account_id=carl.id)
+    assert await github_person_identity.resolve(db_session, account_id=carl.id) is None
 
 
 def test_a_value_has_one_spelling_per_kind() -> None:
     assert store.normal_value(EMAIL, " Ana@Example.COM ") == "ana@example.com"
     assert store.normal_value(GITHUB, "0505") == store.normal_value(GITHUB, "+505") == "505"
+    assert store.normal_value(store.GITHUB_PAIRING, "0505") == "505"
     for bad in ("", "-5", "0", "5 5", "1e3", str(store.GITHUB_MAX + 1)):
         with pytest.raises(ValueError):
             store.normal_value(GITHUB, bad)
+        with pytest.raises(ValueError):
+            store.normal_value(store.GITHUB_PAIRING, bad)
     with pytest.raises(ValueError):
         store.normal_value(EMAIL, "not an email")
 
@@ -524,6 +673,23 @@ async def test_erasing_an_account_removes_its_ties_and_those_held_for_its_chat_i
         account_id=account.id,
         tie=ExternalId(EMAIL, "e@x", "admin"),
     )
+    await github_person_identity.pair(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account.id,
+        platform="discord",
+        platform_user_id="730000000000000005",
+        github_user_id=15,
+        login="account-15",
+        made_by=account.id,
+    )
+    await github_user_access.want(
+        db_session,
+        tenant_id=tenant.id,
+        pairs=((account.id, 100),),
+        repos=(),
+        now=NOW,
+    )
     held = {"tenant_id": tenant.id, "platform": "discord"}
     await store.hold(
         db_session, **held, platform_user_id="730000000000000005", tie=ExternalId(GITHUB, "1", "x")
@@ -538,8 +704,9 @@ async def test_erasing_an_account_removes_its_ties_and_those_held_for_its_chat_i
             doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
         )
     ).db
-    assert (preview.account_external_ids.count, preview.pending_identity_links.count) == (1, 1)
-    assert (report.account_external_ids, report.pending_identity_links) == (1, 1)
+    assert (preview.account_external_ids.count, preview.pending_identity_links.count) == (2, 1)
+    assert (report.account_external_ids, report.pending_identity_links) == (2, 1)
+    assert report.github_user_access == 1
     assert await _held(db_session, tenant.id, "730000000000000006") == {GITHUB: "2"}, (
         "another person's held tie stays"
     )

@@ -4086,7 +4086,7 @@ class AccountGitHubLink(Base):
 
 class AccountExternalId(Base):
     """One of a person's accounts elsewhere, tied to their Daimon account: a company email,
-    a GitHub account (its numeric id, login and sealed tokens), and so on, one per kind.
+    a personal GitHub sign-in or an admin pairing, and so on, one per kind.
 
     `how` says how the tie was made (the person's own sign-in, an admin, an import).
     `status`, `token_generation` and `link_generation` carry a GitHub link's state as
