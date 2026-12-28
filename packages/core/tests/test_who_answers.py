@@ -1,0 +1,173 @@
+"""The agent for a request follows the asker and the place."""
+
+from __future__ import annotations
+
+import pytest
+from daimon.core._models import ChannelConfig, FeatureValue, TenantConfig
+from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.scope import DeploymentDefault, ScopeContext
+from daimon.core.spaces import SpaceSpec, from_yaml_spaces
+from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.scoped_config_read import resolve
+from daimon.core.who_answers import Answers, NoAnswer, Person, Place, Setup, who_answers
+from daimon.testing.factories import make_tenant
+from sqlalchemy.ext.asyncio import AsyncSession
+
+
+@pytest.mark.parametrize(
+    ("place", "person", "spaces", "expected"),
+    [
+        (
+            Place("room", "discord", "room-a"),
+            Person(True, frozenset()),
+            (),
+            Answers("room-agent", 3),
+        ),
+        (
+            Place("room", "discord", "room-a"),
+            Person(False, frozenset({"outside"})),
+            (SpaceSpec("group", rooms=("room-a",), guest_roles=("outside",), agent="agent-a"),),
+            Answers("agent-a", 1),
+        ),
+        (
+            Place("room", "discord", "room-b"),
+            Person(False, frozenset({"outside"})),
+            (SpaceSpec("group", guest_roles=("outside",), agent="agent-a"),),
+            Answers("agent-a", 1),
+        ),
+        (
+            Place("room", "discord", "thread", "room-a"),
+            Person(False, frozenset({"outside"})),
+            (SpaceSpec("group", rooms=("room-a",), guest_roles=("outside",), agent="agent-a"),),
+            Answers("agent-a", 1),
+        ),
+        (
+            Place("dm", "discord", "dm"),
+            Person(False, frozenset({"outside"})),
+            (SpaceSpec("group", guest_roles=("outside",), agent="agent-a"),),
+            Answers("agent-a", 1),
+        ),
+        (
+            Place("room", "discord", "room-a"),
+            Person(False, frozenset({"outside"})),
+            (),
+            Answers("room-agent", 3),
+        ),
+        (
+            Place("dm", "discord", "dm"),
+            Person(False, frozenset({"outside"})),
+            (),
+            NoAnswer("no_private_agent"),
+        ),
+        (Place("room", "discord", "room-a"), Person(None, None), (), NoAnswer("not_known")),
+        (
+            Place("room", "discord", "room-a"),
+            Person(True, frozenset({"outside"})),
+            (SpaceSpec("group", guest_roles=("outside",), agent="agent-a"),),
+            Answers("room-agent", 3),
+        ),
+        (
+            Place("web", "web", "chat"),
+            Person(False, frozenset({"outside"})),
+            (),
+            NoAnswer("outside_private_place"),
+        ),
+        (
+            Place("mcp", "mcp", None),
+            Person(False, frozenset({"outside"})),
+            (),
+            NoAnswer("outside_private_place"),
+        ),
+        (
+            Place("room", "discord", "room-a"),
+            Person(False, frozenset({"outside"})),
+            (
+                SpaceSpec("one", guest_roles=("outside",), agent="agent-a"),
+                SpaceSpec("two", guest_roles=("outside",), agent="agent-b"),
+            ),
+            NoAnswer("several_agents"),
+        ),
+        (
+            Place("room", "discord", "room-a"),
+            Person(False, frozenset({"outside"})),
+            (
+                SpaceSpec("one", rooms=("room-a",), guest_roles=("outside",), agent="agent-a"),
+                SpaceSpec("two", guest_roles=("outside",), agent="agent-b"),
+            ),
+            Answers("agent-a", 1),
+        ),
+    ],
+)
+def test_answer_rule(
+    place: Place, person: Person, spaces: tuple[SpaceSpec, ...], expected: Answers | NoAnswer
+) -> None:
+    setup = Setup(
+        spaces=spaces,
+        room_agent="room-agent",
+        workspace_agent="workspace-agent",
+        deployment_agent="deployment-agent",
+    )
+    assert who_answers(place, person, setup) == expected
+
+
+def test_no_space_rule_preserves_room_default() -> None:
+    assert who_answers(
+        Place("room", "slack", "room-a"),
+        Person(True, frozenset()),
+        Setup(workspace_agent="workspace-agent", deployment_agent="deployment-agent"),
+    ) == Answers("workspace-agent", 3)
+
+
+async def test_applied_space_routes_an_outside_person_in_a_room_and_thread(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="700000000000000001")
+    room, role = "720000000000000001", "710000000000000001"
+    db_session.add(ChannelConfig(tenant_id=tenant.id, channel_id=room, agent_name="room-agent"))
+    db_session.add(TenantConfig(tenant_id=tenant.id, agent_name="workspace-agent"))
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant.id,
+        policy=TenantAccessPolicy.model_validate(
+            from_yaml_spaces(
+                {"group": {"rooms": [room], "guest_roles": [role], "agent": "agent-a"}}
+            )
+        ),
+    )
+    db_session.add(
+        FeatureValue(tenant_id=tenant.id, tier="workspace", key="spaces", value="on", surface="cli")
+    )
+    await db_session.flush()
+    for thread in (None, "730000000000000001"):
+        config = await resolve(
+            db_session,
+            context=ScopeContext(
+                tenant_id=tenant.id,
+                channel_id=room,
+                platform="discord",
+                thread_id=thread,
+                requester_internal=False,
+                requester_role_ids=(role,),
+            ),
+            default=DeploymentDefault(agent_name="deployment-agent"),
+        )
+        assert config.agent_name == "agent-a"
+
+
+async def test_without_an_applied_space_the_room_still_answers(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="700000000000000001")
+    room = "720000000000000001"
+    db_session.add(ChannelConfig(tenant_id=tenant.id, channel_id=room, agent_name="room-agent"))
+    await db_session.flush()
+    config = await resolve(
+        db_session,
+        context=ScopeContext(
+            tenant_id=tenant.id,
+            channel_id=room,
+            platform="discord",
+            requester_internal=False,
+            requester_role_ids=("710000000000000001",),
+        ),
+        default=DeploymentDefault(agent_name="deployment-agent"),
+    )
+    assert config.agent_name == "room-agent"

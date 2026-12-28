@@ -1409,6 +1409,12 @@ async def _admit_gates(
             platform=platform,
             thread_id=thread_id,
             helper=helper.target if helper is not None else None,
+            requester_internal=(
+                requester_org is RequesterOrg.HOST
+                if platform == "discord" and mode == "on" and helper is None
+                else True
+            ),
+            requester_role_ids=subject.role_ids,
         )
         config = await resolve_config(session, context=scope, default=deps.deployment_default)
         if dm_agent_name is not None:

@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict
 
 ConfigField = Literal["agent_name", "environment_name"]
 
-ConfigTier = Literal["thread", "channel", "tenant", "deployment"]
+ConfigTier = Literal["thread", "channel", "tenant", "deployment", "space"]
 
 
 class DeploymentDefault(BaseModel):
@@ -76,6 +76,10 @@ class ScopeContext(BaseModel):
     thread_id: str | None = None
     # A helper's turn: this agent answers in place of whoever answers the thread.
     helper: HelperTarget | None = None
+    # Set for a request after its standing and roles have been verified.
+    # None means a place-level lookup (for a display or setup operation).
+    requester_internal: bool | None = None
+    requester_role_ids: tuple[str, ...] | None = None
 
 
 class UserConfigRow(BaseModel):

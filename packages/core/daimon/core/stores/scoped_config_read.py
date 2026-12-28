@@ -26,6 +26,7 @@ from daimon.core.scope import (
     TenantConfigRow,
     UserConfigRow,
     UserScopeRef,
+    answering_agent_pin,
     is_agent_reachable,
     merge,
 )
@@ -40,6 +41,10 @@ async def resolve(
     context: ScopeContext,
     default: DeploymentDefault,
 ) -> ResolvedConfig:
+    from daimon.core.session_seal import is_private_conversation
+    from daimon.core.stores.answering import answering
+    from daimon.core.who_answers import Answers, Person, Place, Setup
+
     channel_row: ChannelConfigRow | None = None
     if context.channel_id is not None:
         channel_row = await _fetch_channel(
@@ -50,6 +55,49 @@ async def resolve(
 
     tenant_row = await _fetch_tenant(session, tenant_id=context.tenant_id)
     config = merge(channel=channel_row, tenant=tenant_row, default=default)
+    if context.platform is not None and context.channel_id is not None:
+        person = (
+            Person(
+                internal=context.requester_internal,
+                role_ids=(
+                    None
+                    if context.requester_role_ids is None
+                    else frozenset(context.requester_role_ids)
+                ),
+            )
+            if context.requester_internal is not None
+            else None
+        )
+        answer = await answering(
+            session,
+            tenant_id=context.tenant_id,
+            place=Place(
+                "dm" if is_private_conversation(context.channel_id) else "room",
+                context.platform,
+                context.channel_id,
+            ),
+            person=person,
+            setup=Setup(
+                room_agent=(
+                    answering_agent_pin(channel_row.mode, channel_row.agent_name)
+                    if channel_row is not None
+                    else None
+                ),
+                workspace_agent=(
+                    answering_agent_pin(tenant_row.mode, tenant_row.agent_name)
+                    if tenant_row is not None
+                    else None
+                ),
+                deployment_agent=default.agent_name,
+            ),
+        )
+        if isinstance(answer, Answers):
+            if answer.row == 1:
+                config = config.model_copy(
+                    update={"agent_name": answer.agent_name, "agent_name_tier": "space"}
+                )
+        else:
+            config = config.model_copy(update={"agent_name": None, "agent_name_tier": None})
     if (
         context.platform is not None
         and context.channel_id is not None
@@ -69,37 +117,10 @@ async def resolve(
         ):
             # A web chat answers only the person who started it.
             raise UserFacingError("This chat belongs to someone else. Start a new chat.")
-        if binding is not None and binding.kind == "owner":
-            if context.account_id is None:
-                # No requester to check: never route to a private copy (fail closed);
-                # the channel's own agent stands.
-                return config
-            if context.account_id != binding.creator_account_id:
-                # Someone's private copy answers only them: nobody else's turn (or
-                # session) ever runs on it.
-                raise UserFacingError(
-                    f"This thread belongs to someone's private copy ({binding.responder_name}). "
-                    "Ask me in the channel or a new thread."
-                )
-            from daimon.core.ma_identity import derive_agent_uuid
-            from daimon.core.stores import agent_owners
-
-            still_owner = await agent_owners.is_owner(
-                session,
-                context.tenant_id,
-                derive_agent_uuid(
-                    tenant_id=context.tenant_id, ma_agent_id=binding.responder_ma_agent_id
-                ),
-                context.account_id,
-            )
-            if not still_owner:
-                # Ownership moved (or was cleared) since the hand-off: the copy is no
-                # longer this person's to talk to here.
-                raise UserFacingError(
-                    "This conversation's private copy changed owner, so it can't answer "
-                    "here any more. Start a new conversation."
-                )
-        if binding is not None:
+        if binding is not None and (
+            binding.kind in {"setup", "web"}
+            or (binding.kind == "handoff" and is_private_conversation(context.thread_id))
+        ):
             if binding.deleted:
                 raise UserFacingError(
                     "This setup conversation was deleted. Open a new setup conversation."
