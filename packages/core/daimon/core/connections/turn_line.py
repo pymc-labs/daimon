@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Collection, Mapping
-from dataclasses import replace
 from datetime import UTC, datetime
 
 import structlog
@@ -44,7 +43,7 @@ def line_of(use: AgentUse, *, attended: bool, only: Collection[str] | None = Non
     their yes (`AgentUse.waits`) and, alone with its person, what works only elsewhere (`away`),
     so it does not take one they name for one they lack. Where only the asker has more here
     (`AgentUse.theirs`), a sentence says so and names none: the line stays in the conversation
-    and others read it. It is left out of a workflow step's."""
+    and others read it."""
     names = [
         card_words(reach.handle, limit=_NAME_WIDTH)
         for reach in use.usable
@@ -62,7 +61,7 @@ def line_of(use: AgentUse, *, attended: bool, only: Collection[str] | None = Non
     if attended:
         more = filter(None, (use.waits, use.away))
         said.extend(card_words(line, limit=_WAITING_WIDTH) for line in more)
-    if only is None and (use.theirs or use.theirs_waiting):
+    if use.theirs or use.theirs_waiting:
         said.append(MORE_OF_THEIR_OWN)
     return "<connections>\n{}\n</connections>\n\n".format("\n".join(said)) if said else ""
 
@@ -103,11 +102,8 @@ async def connections_line(
                 return ""
         use = await agent_use(sessions, settings, turn, now=datetime.now(UTC))
         if private and isinstance(use, AgentUse):
-            use = replace(
-                private_use(
-                    use, attached_reads(settings, proven_private_run=turn.place.private_run)
-                ),
-                by_name=(),  # a private job lists nothing more than it may use
+            use = private_use(
+                use, attached_reads(settings, proven_private_run=turn.place.private_run)
             )
         if isinstance(use, AgentUse) and (observed := current_outcome.get()) is not None:
             observed.tool_titles = {

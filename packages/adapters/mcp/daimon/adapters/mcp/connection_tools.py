@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Annotated, Any, Final
 
@@ -148,10 +148,14 @@ class Connection:
         key = self.reach.handle
         return _ran(await skills_knowledge.read_knowledge(self.deps, self.caller, key, uri))
 
-    async def overview(self, *, describe: bool = False) -> str:
-        """What it holds. A part that could not be read never hides the others."""
+    async def overview(self, *, describe: bool = False, whole: bool = True) -> str:
+        """What it holds. A part that could not be read never hides the others. One that is
+        `mark`ed is only named unless `whole`: nothing is asked of its server, and no skill,
+        knowledge or instruction of it is read out to a room."""
         use, conn = (self.deps, self.caller, self.reach), self.reach.connection
         head = f"- {conn.name} ({self.handle}){f', {self.mark}' if self.mark else ''}"
+        if self.mark and not whole:
+            return f"{head}: what_can_i_use with connection {self.handle} shows its tools."
         if conn.paused:
             return f"{head}: paused, so nothing can be used for now."
         if self.only is None:
@@ -233,7 +237,10 @@ async def run(
 _ConnectionName = Annotated[str, Field(description="The connection, as what_can_i_use shows it")]
 _Only = Annotated[
     str | None,
-    Field(description="Part of a name or address as the person said it, even misspelled; else all"),
+    Field(
+        description="Part of a name or address as the person said it, even misspelled; else all",
+        max_length=200,
+    ),
 ]
 _ToolName = Annotated[str, Field(description="The tool's name, as what_can_i_use shows it")]
 _Arguments = Annotated[
@@ -241,14 +248,17 @@ _Arguments = Annotated[
 ]
 
 
-async def overview(found: Found, *, app: bool) -> str:
-    """Everything the caller may use here, for them to choose from. `app` is a coding tool."""
+async def overview(found: Found, *, app: bool, whole: Collection[str] = ()) -> str:
+    """Everything the caller may use here, for them to choose from. `app` is a coding tool. A
+    marked connection is one line, unless its handle is in `whole`."""
     if not found.sources:
         return "\n\n".join(filter(None, [found.empty, *found.notes]))
     parts: list[str] = []
     for workspace in dict.fromkeys(s.workspace for s in found.sources):
         mine = [s for s in found.sources if s.workspace == workspace]
-        blocks = await asyncio.gather(*(s.overview(describe=found.describe_listed) for s in mine))
+        blocks = await asyncio.gather(
+            *(s.overview(describe=found.describe_listed, whole=s.handle in whole) for s in mine)
+        )
         parts.append("\n".join(filter(None, [workspace, *blocks])))
     how = (
         "Run a listed connection tool with use_tool."
@@ -270,7 +280,7 @@ def _narrow(found: Found, connection: str | None) -> Found:
         if resembles(connection, (*s.names, s.handle, shown_host(s.reach.connection)))
     ]
     if said:
-        return replace(found, sources=said, notes=())
+        return replace(found, sources=said)
     names = ", ".join(f"{s.names[0]} ({s.handle})" for s in found.sources)
     return replace(found, sources=[], empty=f"No connection here matches that. {HAVE} {names}.")
 
@@ -288,7 +298,8 @@ def register_connection_tools(mcp: FastMCP, look: Look, *, app: bool) -> None:
         which ask first), skills, knowledge and server instructions, and what is needed first
         where something is: a sign-in, or the person's yes. `connection` shows only the matching
         ones."""
-        return await overview(_narrow(await look(ctx), connection), app=app)
+        found = _narrow(await look(ctx), connection)
+        return await overview(found, app=app, whole={s.handle for s in found.sources if connection})
 
     @mcp.tool(annotations=READS)
     async def find_tools(  # pyright: ignore[reportUnusedFunction]

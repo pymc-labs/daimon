@@ -507,8 +507,8 @@ async def _routine_run(scene: Scene, routine: uuid.UUID) -> AsyncIterator[AuthId
 async def test_a_run_asks_its_owner_only_for_the_connection_it_named_in_a_call(
     scene: Scene,
 ) -> None:
-    """Claim 3: looking asks nobody and shows no tool of what waits; a call that names it asks
-    for that one alone."""
+    """Claim 3: looking asks nobody, shows no tool of what waits and never leads to a private
+    message to the owner; a call that names it asks for that one alone."""
     conn = await scene.connection()
     origin = await scene.turns.turn()  # Ana lists Tracker once, so its tools are known
     await scene.allow()
@@ -525,8 +525,8 @@ async def test_a_run_asks_its_owner_only_for_the_connection_it_named_in_a_call(
     async with _routine_run(scene, routine) as run:
         for words in ("weather forecast", "check Tracker", "tracker", "list issues"):
             found = await scene.call("find_tools", {"query": words}, identity=run)
-            assert rule.SOME_HAVE in found, f"{words}: it names what waits"
-            assert "issue" not in found.lower(), "and no tool of it"
+            assert found.endswith(rule.BY_NAME), f"{words}: it tells of nothing more"
+            assert "racker" not in found, "not even its name"
         assert "issue" not in await scene.call("what_can_i_use", identity=run)
         assert await asked(routine) == [], "looking asks nobody"
         for connection in ("nothing", "tracker"):
@@ -1679,7 +1679,15 @@ async def test_a_room_tells_only_the_asker_of_what_only_they_have(scene: Scene) 
     listed = await scene.call("what_can_i_use")
     assert "- Tracker (tracker), not everyone here has it" in listed, listed
     assert "otes" not in listed, "nor Ben's tell Ana"
-    assert "list_issues (reads)" in listed and rule.SOME_HAVE in listed, listed
+    assert "list_issues" not in listed and rule.SOME_HAVE in listed, "one line, no tools"
+    scene.server.skills, scene.server.instructions = ["triage"], "Mind the rules"
+    asked = scene.server.listed
+    listed = await scene.call("what_can_i_use")
+    assert "triage" not in listed and "Mind the rules" not in listed, "nothing else is read out"
+    assert scene.server.listed == asked, "and its server was not asked"
+    whole = await scene.call("what_can_i_use", {"connection": "tracker"})
+    assert "not everyone here has it" in whole and "list_issues (reads)" in whole, whole
+    assert "triage" in whole and "Mind the rules" in whole and whole.endswith(rule.SOME_HAVE)
     assert await scene.call("use_tool", READ) == "ran list_issues", "it runs when named"
 
 
@@ -1713,6 +1721,11 @@ async def test_a_look_takes_part_of_a_name_or_address_with_a_slip_and_a_call_nee
         assert "list_issues (reads)" in listed and "create_issue" in listed, listed
         found = await scene.call("find_tools", search | {"connection": said})
         assert "issue on Tracker (tracker): " in found, f"{said}: {found}"
+    with pytest.raises(ToolError):
+        await scene.call("what_can_i_use", {"connection": "x" * 201})
+    assert "- Tracker (tracker)" in await scene.call(
+        "what_can_i_use", {"connection": "the tracker"}
+    )
     none = f"No connection here matches that. {HAVE} Tracker (tracker)."
     for tool, sent in (("what_can_i_use", {}), ("find_tools", search)):
         said = await scene.call(tool, sent | {"connection": "zebra"})
@@ -1730,6 +1743,35 @@ async def test_a_look_takes_part_of_a_name_or_address_with_a_slip_and_a_call_nee
             f"{tool}: another's connection reads as one that is not there"
         )
         assert "racker" not in theirs[0], theirs
+
+
+async def test_a_name_the_list_showed_is_the_connection_a_call_runs_on(scene: Scene) -> None:
+    """Claim 6: another connection that everyone has is also called Tracker; its handle is what a
+    list shows, so a call by the handle of the one only Ana has runs on that one."""
+    async with scene.sessions.begin() as session:
+        twin = await store.create_connection(
+            session, tenant_id=scene.turns.tenant.id, key="tracker-2", name="Tracker",
+            sign_in="none", url="https://tracker-2.example.com/mcp", signed_server=None,
+            added_by=scene.turns.ben.id,
+        )  # fmt: skip
+        await store.add_share(
+            session, tenant_id=twin.tenant_id, connection_id=twin.id, requested_by=None,
+            audience="everyone", person_id=None,
+        )  # fmt: skip
+    await scene.turns.turn(dm=False)
+    person = Person(scene.turns.tenant.id, scene.turns.ana.id, "discord", "", "")
+    await scene.allow()
+    assert isinstance(
+        await approval.approve(scene.sessions, person, twin.id, now=datetime.now(UTC)), Done
+    )
+    listed = await scene.call("what_can_i_use")
+    assert "- Tracker (tracker-2)" in listed and "- Tracker (tracker), not everyone" in listed
+    for handle, host in (
+        ("tracker", "tracker.example.com"),
+        ("tracker-2", "tracker-2.example.com"),
+    ):
+        assert await scene.call("use_tool", READ | {"connection": handle}) == "ran list_issues"
+        assert scene.server.called_at[-1] == host, handle
 
 
 async def test_a_room_s_list_holds_what_everyone_there_has_and_nothing_else(scene: Scene) -> None:

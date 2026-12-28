@@ -213,19 +213,17 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         return using(found) or Refused(missing)
 
     missing = PRIVATE_CONNECTION_TOOL_REFUSAL if private else use.missing
-    # A team room's list also holds what only the asker has, marked. A private job or a workflow
-    # step lists nothing more than before.
-    shown = replace(use, by_name=()) if private or asking.step is not None else use
+    # A team room's list also holds what only the asker has, marked.
     sources = [source for reach in use.usable if (source := using(reach))]
     sources += [
-        replace(source, mark=NOT_EVERYONE) for reach in shown.theirs if (source := using(reach))
+        replace(source, mark=NOT_EVERYONE) for reach in use.theirs if (source := using(reach))
     ]
     return Found(
         sources,
         missing=missing,
         describe_listed=private,
         empty=PRIVATE_CONNECTION_PROOF_REFUSAL if private and not proven else "",
-        notes=tuple(filter(None, (shown.closing, SPACES_UNREAD if use.spaces_unread else None))),
+        notes=tuple(filter(None, (use.closing, SPACES_UNREAD if use.spaces_unread else None))),
         by_name=by_name,
     )
 
@@ -303,7 +301,7 @@ async def use_my_connections_impl(
         await require_older_than_card(*card, tool_name="use_my_connections", made=made)
         assert asking.turn.person is not None, "refused above in a turn that is not theirs"
         await _decided(deps, asking.turn.person, reach, approval.approve)
-    return await overview(await look(runtime, auth), app=False)
+    return await overview(await look(runtime, auth), app=False, whole={reach.handle})
 
 
 def register_connection_use_tools(mcp: FastMCP, runtime: McpRuntime) -> None:

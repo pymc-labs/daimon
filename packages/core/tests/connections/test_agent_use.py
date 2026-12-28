@@ -583,6 +583,62 @@ async def test_a_room_uses_what_only_the_person_has_once_it_is_named(any_world: 
     assert "named" in _keys(use), "a direct message is private"
 
 
+@pytest.mark.parametrize(
+    ("said", "found"),
+    [
+        ("Pack", True), ("packs connection", True), ("google calendar", True),
+        ("trakcer", True), ("the CALENDAR tool", True), ("cal", True),
+        ("zebra", False), ("a connection", False), ("", False),
+    ],
+)  # fmt: skip
+def test_a_look_finds_what_the_person_said_part_of_or_with_a_word_of_it(
+    said: str, found: bool
+) -> None:
+    """Claim 7: a part of a name, a whole word of it among others, or a small slip; a word of
+    fewer than four letters is never matched by itself."""
+    words = ("packs", "Calendar", "tracker.example.com")
+    assert rule.resembles(said, words) is found
+
+
+async def test_a_handle_is_its_own_before_any_name_shared_or_not(world: World) -> None:
+    """Claim 7: what the list shows by handle is what a call, a card and a yes mean: a name that
+    is another connection's too never takes it over."""
+    async with world.sessions.begin() as session:
+        twin = await store.create_connection(
+            session, tenant_id=world.tenant.id, key="twin", name="mine", sign_in="none",
+            url="https://twin.example.com/mcp", signed_server=None, added_by=None,
+        )  # fmt: skip
+        await store.add_share(
+            session, tenant_id=world.tenant.id, connection_id=twin.id, requested_by=None,
+            audience="everyone", person_id=None,
+        )  # fmt: skip
+    world.ids["twin"] = twin.id
+    await world.allow()
+    use = await world.ready(world.turn(ROOM))
+    assert "mine" in [r.connection.key for r in use.theirs] and "twin" in _keys(use)
+    for found in (use.find("mine"), rule.named_for_yes(use, "mine"), use.named("mine")):
+        assert isinstance(found, Reach) and found.connection.key == "mine"
+    twice = use.find("twin")
+    assert isinstance(twice, Reach) and twice.connection.key == "twin"
+
+
+async def test_a_room_a_spaces_guests_read_or_a_run_nobody_asks_in_tells_of_less(
+    world: World,
+) -> None:
+    """Claim 7: what only the asker has is not listed where a Space's guests read, and what of it
+    waits is not named where its yes is asked in private: a list never leads to a message to
+    its owner. An exact name still asks them there."""
+    use = await world.ready(world.turn(ROOM))
+    guests = replace(use, room=Room("open", reading_space_id=uuid.uuid4()))
+    assert guests.theirs == guests.theirs_waiting == ()
+    assert rule.SOME_HAVE not in (guests.closing or "")
+    run = await world.ready(world.run(ROOM, task=("routine", "r1")))
+    assert run.how == rule.THEY_ARE_ASKED and run.theirs_waiting == ()
+    assert [r.connection.key for r in run.theirs] == ["mine"], "its owner's ready ones stay"
+    assert rule.WAITING_THEIRS.split("{")[0] not in (run.closing or "")
+    assert isinstance(run.named("named"), Reach), "an exact name still asks them"
+
+
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
 @pytest.mark.parametrize("kind", [None, "standard", "private", "shared"])
 async def test_only_teams_reads_a_rooms_kind(

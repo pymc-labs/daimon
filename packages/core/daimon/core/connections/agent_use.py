@@ -107,8 +107,8 @@ THEY_ARE_ASKED: Final = "Call use_tool with its name, and they are asked once in
 WAITING: Final = "These wait for their yes: {names}."
 OFFER_ONE: Final = "They have no connections. Offer to connect one."
 BY_NAME: Final = (
-    "This lists only connections everyone here has. When they name another one of theirs, look "
-    "it up with what_can_i_use or find_tools by that name."
+    "This lists only connections everyone here has. When they name another one of theirs, use "
+    "it by that name."
 )
 #: The mark of a connection that the asker has and not everyone in a team room does.
 NOT_EVERYONE: Final = "not everyone here has it"
@@ -525,7 +525,8 @@ class AgentUse:
     more of the person's can be used here, the same whatever they have, and `how` how their yes
     is asked for in this turn. `spaces_unread` is `Reached`'s. `elsewhere` is what they have that
     never works here, as in the web app's chat, and `app` is the workspace's own chat app, where
-    it does."""
+    it does. `lists_theirs` is False for a workflow step and a private job, which list nothing
+    more than they may use."""
 
     room: Room
     usable: tuple[Reach, ...]
@@ -538,11 +539,16 @@ class AgentUse:
     app: str = ""
     kept: tuple[Reach, ...] = field(default=(), repr=False)
     kept_named: tuple[Reach, ...] = field(default=(), repr=False)
+    lists_theirs: bool = True
 
     def named(self, wanted: str, *, missing: str | None = None) -> Reach | Refused:
-        """The connection `wanted` names here, also one that waits for a yes. One of `by_name` is
-        found by an exact name among those, and is else `missing`."""
+        """The connection `wanted` names here, also one that waits for a yes. A handle is its own,
+        whichever list holds it; else one of `by_name` is found by an exact name after those, and
+        is else `missing`."""
         missing = self.missing if missing is None else missing
+        everything = (*self.usable, *self.waiting, *self.by_name)
+        if own := next((reach for reach in everything if reach.handle == wanted), None):
+            return own
         found = pick((*self.usable, *self.waiting), wanted, missing=missing)
         if found != Refused(missing):
             return found
@@ -585,7 +591,9 @@ class AgentUse:
         return self._of_theirs(waits=True)
 
     def _of_theirs(self, *, waits: bool) -> tuple[Reach, ...]:
-        if self.room.kind not in _TEAM_ROOMS or self.closed is not None:
+        if self.room.kind not in _TEAM_ROOMS or self.closed is not None or not self.lists_theirs:
+            return ()
+        if self.room.reading_space_id is not None or (waits and self.how == THEY_ARE_ASKED):
             return ()
         return tuple(r for r in self.by_name if r.needs_yes is waits and not r.connection.paused)
 
@@ -597,7 +605,7 @@ class AgentUse:
             kept = KEPT_TO_OTHERS.format(names=_names(self.kept)) if _names(self.kept) else None
             held = _names(self.theirs_waiting)
             theirs = WAITING_THEIRS.format(names=held) if held else None
-            some = SOME_HAVE if self.theirs or held else BY_NAME
+            some = SOME_HAVE if self.theirs else BY_NAME
             return _said(self.waits, theirs, kept, self.closed or some)
         some = self.usable or self.waiting or self.elsewhere or self.spaces_unread
         return _said(self.waits, self.away) or (
@@ -670,15 +678,19 @@ def pick[T: Named](items: Sequence[T], wanted: str, *, missing: str) -> T | Refu
 
 
 def resembles(wanted: str, words: Iterable[str]) -> bool:
-    """Whether what a person said is part of one of `words` or close to one of its words, in any
-    case, with a small slip in spelling. For a look at what they have, never for a call: a card
+    """Whether what a person said is part of one of `words`, has one of its words of four letters
+    or more as a whole word, or is close to one of them, in any case, with a small slip in
+    spelling. For a look at what they have, never for a call: a card
     and the call it approves mean one connection, found by `pick`."""
     said = wanted.strip().casefold()
+    spoken = set(re.split(r"\W+", said))
     for text in (word.casefold() for word in words):
+        parts = list(filter(None, re.split(r"\W+", text)))
         if said and said in text:
             return True
-        parts = [text, *filter(None, re.split(r"\W+", text))]
-        if len(said) >= _SLIP_FROM and difflib.get_close_matches(said, parts, 1, _SLIP):
+        if any(len(part) >= _SLIP_FROM and part in spoken for part in parts):
+            return True
+        if len(said) >= _SLIP_FROM and difflib.get_close_matches(said, [text, *parts], 1, _SLIP):
             return True
     return False
 
@@ -769,6 +781,7 @@ async def _read(
         app=_app(platform),
         kept=tuple(limited),
         kept_named=tuple(limited_named),
+        lists_theirs=turn.step is None and not turn.place.private_job,
     )
 
 

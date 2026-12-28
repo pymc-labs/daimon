@@ -25,6 +25,7 @@ from daimon.core.connections.access import reachable
 from daimon.core.connections.agent_safety import connection_card
 from daimon.core.connections.agent_use import (
     NOT_IN_A_RUN,
+    SOME_HAVE,
     UNKNOWN,
     AgentTurn,
     AgentUse,
@@ -33,7 +34,7 @@ from daimon.core.connections.agent_use import (
 from daimon.core.connections.decide import decide_call
 from daimon.core.connections.model import Person
 from daimon.core.connections.named_context import NamedContext
-from daimon.core.connections.turn_line import connections_line
+from daimon.core.connections.turn_line import MORE_OF_THEIR_OWN, connections_line, line_of
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import (
@@ -478,8 +479,28 @@ async def test_a_space_room_tells_only_of_what_everyone_there_has_that_is_kept_e
     assert {r.connection.key for r in use.kept_named} == {"named", "mine"}
     said = use.closing or ""
     assert "all" in said and "north" in said and "named" not in said and "mine" not in said
+    assert use.theirs == use.theirs_waiting == (), "what is kept to others is not listed as theirs"
+    assert MORE_OF_THEIR_OWN not in line_of(use, attended=True), "nor does the line hint at it"
     for key in ("named", "mine"):
         assert isinstance(found := use.find(key), model.Refused) and "other channels" in found.text
+
+
+async def test_a_step_and_a_private_job_in_a_room_list_nothing_more_than_they_may_use(
+    committing_sessionmaker: Sessions,
+) -> None:
+    """What only the asker has is listed in a team room, and hinted at by the line before a
+    message; a workflow step's and a private job's lists and lines stay as they were."""
+    world = await _world(committing_sessionmaker, "open")
+    await world.set("open", yes=True, kept=False, switch=False)
+    turn = world.turn("open")
+    jobs = replace(turn, place=replace(turn.place, private_job=True))
+    for who, theirs in ((turn, True), (replace(turn, step="live"), False), (jobs, False)):
+        use = await agent_use(world.sessions, make_settings(), who, now=datetime.now(UTC))
+        assert isinstance(use, AgentUse), use
+        assert bool(use.theirs) is theirs, who
+        line = await connections_line(world.sessions, make_settings(), who)
+        assert (MORE_OF_THEIR_OWN in line) is theirs, line
+        assert (SOME_HAVE in (use.closing or "")) is theirs, use.closing
 
 
 #: A signed connection that answers by the person, which `north` has: what each room does with

@@ -455,9 +455,9 @@ async def _theirs(
     deps: CallDeps, asking: Asking | None
 ) -> tuple[tuple[Reach, ...], tuple[Reach, ...]]:
     """What only the asker has, that a team room's list also holds, marked, and what of it waits
-    for their yes (`AgentUse.theirs`): nothing for a private job, a workflow step or a turn
-    that is not an agent's."""
-    if asking is None or asking.turn.place.private_job or asking.step is not None:
+    for their yes (`AgentUse.theirs`): nothing for a turn that is not an agent's. A private job
+    and a workflow step never get here: `_asker` refuses a turn nobody is asking in."""
+    if asking is None:
         return (), ()
     use = await agent_use(
         deps.upstream.sessions, deps.settings, asking.turn, now=deps.upstream.clock()

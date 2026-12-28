@@ -78,6 +78,7 @@ class Server:
         self.listed = 0
         self.listed_paths: list[str] = []
         self.called: list[str] = []
+        self.called_at: list[str] = []
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         if self.wants_key and "authorization" not in request.headers:
@@ -117,6 +118,7 @@ class Server:
             }
         elif method == "tools/call":
             self.called.append(message["params"]["name"])
+            self.called_at.append(request.headers["host"])
             schema = self.schemas.get(message["params"]["name"], {})
             for required in schema.get("required", []):
                 assert required in message["params"].get("arguments", {})
@@ -452,7 +454,7 @@ async def test_search_is_always_listed_and_every_name_runs_whatever_the_count(
     assert len(_direct(names)) == (count if count <= SEARCH_AFTER else 0)
     assert "tool7 on Docs (docs): reads" in found and 'Takes: {"type": "object"}' in found, found
     assert found.endswith(HUB_NOTE), "a search ends with the same line as the list"
-    assert named == found.removesuffix(f"\n\n{HUB_NOTE}"), "a name searches that one alone"
+    assert named == found, "a name searches that one alone, and ends the same"
     assert (used, used_failed) == ("ran tool7", False)
     assert (direct, direct_failed) == ("ran tool8", False), "a name listed earlier still runs"
 

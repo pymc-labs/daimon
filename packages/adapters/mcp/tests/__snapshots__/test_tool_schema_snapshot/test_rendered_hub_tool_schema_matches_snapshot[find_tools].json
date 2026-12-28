@@ -10,6 +10,7 @@
       "connection": {
         "anyOf": [
           {
+            "maxLength": 200,
             "type": "string"
           },
           {
