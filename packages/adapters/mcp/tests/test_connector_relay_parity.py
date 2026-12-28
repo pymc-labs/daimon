@@ -2650,6 +2650,6 @@ def test_session_credential_keeps_only_a_complete_routine_claim() -> None:
         complete | {"workflow_run_id": str(uuid.uuid4())},
         complete | {"routine_id": "invalid"},
         *(complete | {ROUTINE_STARTED_PRIVATE_CLAIM: kind} for kind in ("true", 1, None)),
-        {ROUTINE_STARTED_PRIVATE_CLAIM: True},
+        {"execution_id": str(execution), ROUTINE_STARTED_PRIVATE_CLAIM: True},
     ):
         assert session_credential(claims | partial) is None
