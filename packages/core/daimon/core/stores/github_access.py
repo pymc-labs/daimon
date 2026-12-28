@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Literal, cast
+from enum import Enum
+from typing import Literal, overload
 
 from daimon.core._models import (
     Account,
@@ -15,12 +16,17 @@ from daimon.core._models import (
     TenantGitHubRepo,
 )
 from daimon.core.github_app_auth import PermissionProfile
-from daimon.core.stores.github_installation_coverage import installation_covers_repo
+from daimon.core.github_requester_access import effective_access
+from daimon.core.stores.github_installation_coverage import (
+    installation_covers_repo,
+    installation_covers_repo_sql,
+)
 from daimon.core.stores.security_audit import append_event
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import ColumnElement, delete, or_, select, text
+from sqlalchemy import ColumnElement, delete, or_, select, text, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 
 class AuthorizedRepo(BaseModel):
@@ -255,12 +261,20 @@ async def repo_for_agent(
 
 
 async def list_authorized_repos(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID | None = None
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID | None = None,
+    repo_ids: set[int] | None = None,
 ) -> list[AuthorizedRepo]:
     """Server-wide repos, or with `agent_id` the ones that agent may use, one row per repo."""
     rows = await session.scalars(
         select(TenantGitHubRepo)
-        .where(TenantGitHubRepo.tenant_id == tenant_id, _visible_to(agent_id))
+        .where(
+            TenantGitHubRepo.tenant_id == tenant_id,
+            _visible_to(agent_id),
+            TenantGitHubRepo.repo_id.in_(repo_ids) if repo_ids is not None else true(),
+        )
         .order_by(TenantGitHubRepo.repo_id, TenantGitHubRepo.scope_agent_id.is_(None))
     )
     picked: dict[int, AuthorizedRepo] = {}
@@ -282,30 +296,140 @@ async def list_agent_grants(
     return [AgentGrant.model_validate(row) for row in rows]
 
 
-async def list_live_grant_repositories(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
-) -> list[tuple[AgentGrant, AuthorizedRepo]]:
-    """Only live grants with still-active tenant authorization and installation."""
-    grants = await list_agent_grants(session, tenant_id=tenant_id, agent_id=agent_id)
-    result: list[tuple[AgentGrant, AuthorizedRepo]] = []
-    for grant in grants:
-        row = await repo_for_agent(
-            session, tenant_id=tenant_id, repo_id=grant.repo_id, agent_id=agent_id
+async def list_staged_grant_ids(session: AsyncSession) -> list[tuple[uuid.UUID, uuid.UUID, int]]:
+    """Legacy retirement preview for staged grant rows."""
+    rows = await session.execute(
+        text("""
+            SELECT tenant_id, agent_id, repo_id FROM agent_github_grants
+            WHERE staged ORDER BY tenant_id, agent_id, repo_id
+        """)
+    )
+    return [(row.tenant_id, row.agent_id, row.repo_id) for row in rows]
+
+
+class AskerNotKnown(Enum):
+    """A request path that cannot identify its asker at this boundary yet."""
+
+    HEADLESS_SESSION = "background request or shared conversation"
+    DECLARED_REPOSITORIES = "repository declaration before requester resolution"
+    TOKEN_ROTATION = "token rotation has no recorded original asker"
+    ROUTER_SESSION = "GitHub request without a person"
+    SKILL_TOKEN = "skill import before a request"
+    AGENT_DETAILS = "details reader has no account at this boundary"
+    REPOSITORY_MEMORY = "saved repository details before requester is known"
+
+
+type Asker = uuid.UUID | AskerNotKnown
+
+
+def asker_or_unknown(account_id: uuid.UUID | None, reason: AskerNotKnown) -> Asker:
+    return account_id if account_id is not None else reason
+
+
+def grant_profile(grant: AgentGrant, repo: AuthorizedRepo) -> PermissionProfile:
+    """Current grant level through the shared cap/floor/ceiling/person rule.
+
+    Person access is not fetched at this stage, so the ceiling stands in for it.
+    This preserves the current level until requester access is connected.
+    """
+    level = effective_access(
+        {repo.repo_id: grant.ceiling_access},
+        {repo.repo_id: grant.ceiling_access},
+        {repo.repo_id: grant.baseline_access},
+        caps={repo.repo_id: repo.max_access},
+    )[repo.repo_id]
+    return level
+
+
+@overload
+async def agent_repository_inventory(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    raw_grants: Literal[True],
+) -> list[AgentGrant]: ...
+
+
+@overload
+async def agent_repository_inventory(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    raw_grants: Literal[False] = False,
+    working_only: bool = False,
+) -> list[tuple[AgentGrant, AuthorizedRepo]]: ...
+
+
+async def agent_repository_inventory(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    raw_grants: bool = False,
+    working_only: bool = False,
+) -> list[AgentGrant] | list[tuple[AgentGrant, AuthorizedRepo]]:
+    """The agent's grants, including unavailable rows when management needs them."""
+    if raw_grants:
+        return await list_agent_grants(session, tenant_id=tenant_id, agent_id=agent_id)
+    chosen = (
+        select(TenantGitHubRepo)
+        .where(
+            TenantGitHubRepo.tenant_id == AgentGitHubGrant.tenant_id,
+            TenantGitHubRepo.repo_id == AgentGitHubGrant.repo_id,
+            _visible_to(agent_id),
         )
-        if row is None or row.status != "active":
-            continue
-        installation = await session.get(GitHubAppInstallation, row.installation_id)
-        if not installation_covers_repo(installation, row.repo_full_name):
-            continue
-        result.append((grant, AuthorizedRepo.model_validate(row)))
-    return result
+        .order_by(TenantGitHubRepo.scope_agent_id.is_(None))
+        .limit(1)
+        .lateral("chosen_repo")
+    )
+    repo = aliased(TenantGitHubRepo, chosen)
+    rows = await session.execute(
+        select(AgentGitHubGrant, repo)
+        .join(chosen, true())
+        .join(GitHubAppInstallation, GitHubAppInstallation.installation_id == repo.installation_id)
+        .where(
+            AgentGitHubGrant.tenant_id == tenant_id,
+            AgentGitHubGrant.agent_id == agent_id,
+            AgentGitHubGrant.app_visible.is_(True),
+            AgentGitHubGrant.is_working_repo.is_(True) if working_only else true(),
+            repo.status == "active",
+            text(
+                installation_covers_repo_sql(
+                    "chosen_repo.repo_full_name", "github_app_installations"
+                )
+            ),
+        )
+        .order_by(AgentGitHubGrant.repo_id)
+        .limit(1 if working_only else None)
+    )
+    return [
+        (AgentGrant.model_validate(grant), AuthorizedRepo.model_validate(authorized))
+        for grant, authorized in rows
+    ]
+
+
+async def request_repositories(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    asker: Asker,
+    working_only: bool = False,
+) -> list[tuple[AgentGrant, AuthorizedRepo]]:
+    """The request's live repositories; requester levels are not fetched yet."""
+    rows = await agent_repository_inventory(
+        session, tenant_id=tenant_id, agent_id=agent_id, working_only=working_only
+    )
+    return rows
 
 
 async def active_grant_for_repo(
     session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, repo_name: str
 ) -> AuthorizedRepo | None:
     """Return an agent's usable App grant for one repository."""
-    for _, repo in await list_live_grant_repositories(
+    for _, repo in await agent_repository_inventory(
         session, tenant_id=tenant_id, agent_id=agent_id
     ):
         if repo.repo_full_name.casefold() == repo_name.casefold():
@@ -341,11 +465,21 @@ async def list_agent_repos(
     session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
 ) -> list[AgentRepo]:
     """The agent's granted repos, each read from the row it may use."""
+    grants = await agent_repository_inventory(
+        session, tenant_id=tenant_id, agent_id=agent_id, raw_grants=True
+    )
+    if not grants:
+        return []
+    authorized = await list_authorized_repos(
+        session,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        repo_ids={grant.repo_id for grant in grants},
+    )
+    by_id = {row.repo_id: row for row in authorized}
     result: list[AgentRepo] = []
-    for grant in await list_agent_grants(session, tenant_id=tenant_id, agent_id=agent_id):
-        row = await repo_for_agent(
-            session, tenant_id=tenant_id, repo_id=grant.repo_id, agent_id=agent_id
-        )
+    for grant in grants:
+        row = by_id.get(grant.repo_id)
         if row is None:
             continue
         result.append(
@@ -353,10 +487,10 @@ async def list_agent_repos(
                 repo_id=row.repo_id,
                 full_name=row.repo_full_name,
                 scope="shared" if row.scope_agent_id is None else "agent",
-                max_access=cast(Literal["read", "write"], row.max_access),
+                max_access=row.max_access,
                 baseline_access=grant.baseline_access,
                 ceiling_access=grant.ceiling_access,
-                status=cast(Literal["active", "suspended", "revoked"], row.status),
+                status=row.status,
                 added_by_account_id=row.authorized_by_account_id,
                 added_at=row.authorized_at,
                 granted_by_account_id=grant.granted_by_account_id,

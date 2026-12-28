@@ -50,6 +50,7 @@ from daimon.core.purge import purge_account
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores import github_app_installations, github_issued_tokens
 from daimon.core.stores import github_router_sessions as router_sessions
+from daimon.core.stores.github_access import AskerNotKnown
 from daimon.testing.builders import new_thread_session
 from daimon.testing.factories import make_account, make_tenant
 from pydantic import SecretStr
@@ -644,7 +645,12 @@ async def _route(
 ) -> str:
     async with factory() as session:
         rows = await load_usable_rows(session, router_session_id, fernet=fernet)
-        view = await load_grant_view(session, tenant_id=tenant_id, agent_id=agent_id)
+        view = await load_grant_view(
+            session,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            asker=AskerNotKnown.ROUTER_SESSION,
+        )
     decision = choose_token(
         resolve_call("get_file_contents", {"owner": owner, "repo": repo}),
         rows,

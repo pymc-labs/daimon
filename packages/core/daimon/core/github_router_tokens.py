@@ -39,8 +39,10 @@ from cryptography.fernet import InvalidToken, MultiFernet
 from daimon.core.github_app_auth import PERMISSION_PROFILES, PermissionProfile
 from daimon.core.stores.github_access import (
     AdmissibleGrantRows,
+    Asker,
     admissible_grant_rows,
-    list_live_grant_repositories,
+    grant_profile,
+    request_repositories,
 )
 from daimon.core.stores.github_issued_tokens import (
     decrypt_issued_token,
@@ -688,15 +690,15 @@ async def load_usable_rows(
 
 
 async def load_grant_view(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, asker: Asker
 ) -> GrantView:
     """The agent's current admissible grants, read without taking the grant lock."""
-    live = await list_live_grant_repositories(session, tenant_id=tenant_id, agent_id=agent_id)
+    live = await request_repositories(session, tenant_id=tenant_id, agent_id=agent_id, asker=asker)
     rows: AdmissibleGrantRows = tuple(
         (
             grant,
             repo,
-            "write" if grant.ceiling_access == "write" and repo.max_access == "write" else "read",
+            grant_profile(grant, repo),
         )
         for grant, repo in live
     )

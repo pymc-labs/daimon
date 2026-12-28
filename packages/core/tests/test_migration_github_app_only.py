@@ -22,8 +22,8 @@ from daimon.core.github_retirement import (
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.github_access import (
+    agent_repository_inventory,
     list_agent_grants,
-    list_live_grant_repositories,
     stage_grant,
 )
 from daimon.core.stores.github_app_installations import upsert_github_app
@@ -178,7 +178,7 @@ async def test_retained_grant_gets_app_mode_before_installation_recovers(
         )
         == "app"
     )
-    assert await list_live_grant_repositories(db_session, tenant_id=tenant, agent_id=agent) == []
+    assert await agent_repository_inventory(db_session, tenant_id=tenant, agent_id=agent) == []
     await upsert_github_app(
         db_session,
         installation_id=11,
@@ -192,7 +192,7 @@ async def test_retained_grant_gets_app_mode_before_installation_recovers(
     await db_session.execute(
         text("UPDATE github_app_installations SET suspended_at = NULL WHERE installation_id = 11")
     )
-    live = await list_live_grant_repositories(db_session, tenant_id=tenant, agent_id=agent)
+    live = await agent_repository_inventory(db_session, tenant_id=tenant, agent_id=agent)
     assert [
         (grant.repo_id, grant.is_working_repo, repo.repo_full_name) for grant, repo in live
     ] == [(101, True, "example/widgets")]

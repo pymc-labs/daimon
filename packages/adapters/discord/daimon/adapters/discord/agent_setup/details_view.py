@@ -771,7 +771,11 @@ class DetailsView(PanelViewBase):
             GitHubReposView,
             mint_agent_connect_url,
         )
-        from daimon.core.github_panel import GrantsPanel, load_grants_panel
+        from daimon.core.github_panel import (
+            GrantsPanel,
+            load_grants_panel,
+            may_read_grant_inventory,
+        )
         from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 
         if self.agent is None or interaction.guild_id != self.state.guild_id:
@@ -783,7 +787,7 @@ class DetailsView(PanelViewBase):
             agent=self.agent,
             panel=GrantsPanel(repos=(), working_repo=None),
         )
-        if not await gate.allowed(interaction):
+        if not may_read_grant_inventory(manages=await gate.allowed(interaction)):
             from daimon.core.github_connect_cards import ask_manager_line
 
             await interaction.followup.send(

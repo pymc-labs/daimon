@@ -74,7 +74,11 @@ async def resolve_repo(
         raise ToolError(str(exc)) from exc
     agent_id = derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=origin.responder_ma_agent_id)
     rows, _, _, _ = await effective_app_grant_view(
-        runtime.session_factory, tenant_id=auth.tenant_id, agent_id=agent_id, fernet=runtime.fernet
+        runtime.session_factory,
+        tenant_id=auth.tenant_id,
+        agent_id=agent_id,
+        fernet=runtime.fernet,
+        asker=auth.account_id,
     )
     working = next((r for g, r, _ in rows if g.is_working_repo), None)
     if repo is None or (
