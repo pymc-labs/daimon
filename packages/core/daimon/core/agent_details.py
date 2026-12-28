@@ -47,7 +47,7 @@ from daimon.core.scope import (
 from daimon.core.setup_conversations import get_setup_agent
 from daimon.core.stores import agent_files, scoped_config_read
 from daimon.core.stores.domain import AgentFileRow, Platform
-from daimon.core.stores.github_access import list_live_grant_repositories
+from daimon.core.stores.github_access import Asker, request_repositories
 from daimon.core.web_links import TenantLinks
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -234,6 +234,7 @@ async def load_agent_details(
     github: GitHubDeploymentFacts,
     public_mcp_url: str | None,
     is_admin: bool,
+    asker: Asker,
     channel_label: str | None,
     preloaded_agent: BetaManagedAgentsAgent | None = None,
     web: TenantLinks | None = None,
@@ -285,7 +286,9 @@ async def load_agent_details(
             default=deployment_default,
         )
     agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id)
-    grants = await list_live_grant_repositories(session, tenant_id=tenant_id, agent_id=agent_uuid)
+    grants = await request_repositories(
+        session, tenant_id=tenant_id, agent_id=agent_uuid, asker=asker
+    )
     working = next((repo for grant, repo in grants if grant.is_working_repo), None)
     repo = (
         RepoBinding(

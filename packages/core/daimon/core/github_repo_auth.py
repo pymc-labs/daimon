@@ -51,13 +51,20 @@ async def mint_granted_skill_token(
     """Mint a read token only for this agent's active App grant."""
     if agent_id is None or app_id is None or app_private_key is None:
         return None
-    from daimon.core.stores.github_access import active_grant_for_repo
+    from daimon.core.stores.github_access import AskerNotKnown, request_repositories
 
-    grant = await active_grant_for_repo(
-        session,
-        tenant_id=tenant_id,
-        agent_id=agent_id,
-        repo_name=normalize_owner_repo(repo_url),
+    grant = next(
+        (
+            repo
+            for _, repo in await request_repositories(
+                session,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                asker=AskerNotKnown.SKILL_TOKEN,
+            )
+            if repo.repo_full_name.casefold() == normalize_owner_repo(repo_url).casefold()
+        ),
+        None,
     )
     if grant is None:
         return None

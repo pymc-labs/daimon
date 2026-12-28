@@ -191,7 +191,7 @@ async def test_grants_are_live_immediately(
     assert installation is not None
     assert (
         len(
-            await github_access.list_live_grant_repositories(
+            await github_access.agent_repository_inventory(
                 db_session, tenant_id=tenant_id, agent_id=agent_id
             )
         )
@@ -200,7 +200,7 @@ async def test_grants_are_live_immediately(
     installation.github_repo_full_names = []
     await db_session.flush()
     assert (
-        await github_access.list_live_grant_repositories(
+        await github_access.agent_repository_inventory(
             db_session, tenant_id=tenant_id, agent_id=agent_id
         )
         == []

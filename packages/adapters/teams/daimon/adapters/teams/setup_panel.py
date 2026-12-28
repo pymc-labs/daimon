@@ -109,6 +109,7 @@ from daimon.core.rule_views import load_rule_viewer
 from daimon.core.skills.ingest import SkillIngestError, bundle_from_markdown
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.domain import is_personal_read_row
+from daimon.core.stores.github_access import AskerNotKnown
 from daimon.core.stores.mcp_tokens import get_mcp_token, revoke_mcp_token
 from daimon.core.stores.platform_names import get_channel_names
 from daimon.core.stores.teams_installations import list_teams_installations
@@ -592,6 +593,7 @@ class SetupPanel:
                 ),
                 public_mcp_url=str(mcp.public_url) if mcp.public_url is not None else None,
                 is_admin=actor.admin_for(DelegatedAction.AGENT_SETTINGS),
+                asker=AskerNotKnown.AGENT_DETAILS,
                 channel_label=None,
                 web=await web_links(
                     self._runtime,

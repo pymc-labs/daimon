@@ -175,7 +175,7 @@ from daimon.core.session_snapshot import (
 from daimon.core.sessions import create_isolated_session, create_session
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores import session_settle_state
-from daimon.core.stores.github_access import list_live_grant_repositories
+from daimon.core.stores.github_access import agent_repository_inventory
 from daimon.core.stores.github_issued_tokens import touch_unmapped_app_session
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
@@ -706,7 +706,7 @@ async def _describe_agent_impl(
     if auth.agent_id is None:
         raise ToolError("agent not found")
     async with runtime.session_factory() as session:
-        grants = await list_live_grant_repositories(
+        grants = await agent_repository_inventory(
             session, tenant_id=auth.tenant_id, agent_id=auth.agent_id
         )
     repo_url = next((repo.repo_full_name for grant, repo in grants if grant.is_working_repo), None)

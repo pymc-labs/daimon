@@ -38,9 +38,8 @@ from daimon.core.github_panel import connect_root, requester_manages_agent
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.github_access import (
-    list_agent_grants,
+    agent_repository_inventory,
     list_authorized_repos,
-    list_live_grant_repositories,
     stage_grant,
 )
 from daimon.core.stores.github_app_installations import get as get_app_installation
@@ -75,7 +74,7 @@ async def _agent_has_repo(
 ) -> str | None:
     """Return the repo's name when this agent's own live grants include it."""
     wanted = repo_name.strip().casefold()
-    for _grant, repo in await list_live_grant_repositories(
+    for _grant, repo in await agent_repository_inventory(
         session, tenant_id=tenant_id, agent_id=agent_id
     ):
         if repo.repo_full_name.casefold() == wanted:
@@ -315,8 +314,11 @@ async def _github_connect_impl(
                     existing = next(
                         (
                             row
-                            for row in await list_agent_grants(
-                                session, tenant_id=auth.tenant_id, agent_id=agent_id
+                            for row in await agent_repository_inventory(
+                                session,
+                                tenant_id=auth.tenant_id,
+                                agent_id=agent_id,
+                                raw_grants=True,
                             )
                             if row.repo_id == repo.repo_id
                         ),
