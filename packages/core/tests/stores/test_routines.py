@@ -126,6 +126,71 @@ async def test_update_modifies_fields(db_session: AsyncSession, tenant_id: uuid.
     assert updated.enabled is False, "enabled must be updated to False"
 
 
+@pytest.mark.parametrize(
+    ("change", "new_owner"),
+    [
+        ({"trigger_message": "new words"}, True),
+        ({"agent_id": "another-agent"}, True),
+        ({"destination_kind": "channel", "destination_id": "456", "channel_id": "456"}, True),
+        ({"destination_kind": "channel", "destination_id": "456", "channel_id": "456"}, False),
+    ],
+    ids=["prompt-owner", "agent-owner", "delivery-owner", "dm-recipient"],
+)
+async def test_a_writer_reclassifies_a_private_job_when_its_owner_or_dm_recipient_changes(
+    db_session: AsyncSession, change: dict[str, object], new_owner: bool
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    row = await new_routine(
+        db_session,
+        tenant,
+        created_by_user_id="123",
+        destination_kind="dm",
+        destination_id="123",
+        source_provenance_known=True,
+    )
+    # A newer server can save this before an older writer takes the edit.
+    await db_session.execute(
+        text("UPDATE routines SET private = true WHERE id = :id"), {"id": row.id}
+    )
+    db_session.expire_all()
+
+    saved = await update_routine(
+        db_session,
+        row.id,
+        tenant_id=tenant.id,
+        edited_by="456" if new_owner else "123",
+        **change,
+    )
+    assert saved is not None
+    assert saved.private is False
+    assert saved.created_by_user_id == ("456" if new_owner else "123")
+    assert saved.became_shared_because_owner_changed is new_owner
+    stored = await get_routine(db_session, row.id, tenant_id=tenant.id)
+    assert stored is not None and stored.private is False
+
+
+async def test_same_owner_edit_keeps_a_private_job_private(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    row = await new_routine(
+        db_session,
+        tenant,
+        created_by_user_id="123",
+        destination_kind="dm",
+        destination_id="123",
+        source_provenance_known=True,
+    )
+    await db_session.execute(
+        text("UPDATE routines SET private = true WHERE id = :id"), {"id": row.id}
+    )
+    db_session.expire_all()
+
+    saved = await update_routine(
+        db_session, row.id, tenant_id=tenant.id, edited_by="123", trigger_message="new words"
+    )
+    assert saved is not None and saved.private is True
+    assert saved.became_shared_because_owner_changed is False
+
+
 async def test_update_agent_id_and_next_fire_at(
     db_session: AsyncSession, tenant_id: uuid.UUID
 ) -> None:
