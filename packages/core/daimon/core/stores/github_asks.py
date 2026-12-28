@@ -179,12 +179,24 @@ async def queued(session: AsyncSession, *, limit: int) -> list[GithubAskRow]:
         select(GithubAsk)
         .where(
             GithubAsk.state == "queued",
+            GithubAsk.tenant_id.in_(live_tenant_ids()),
             or_(
                 GithubAsk.cleanup_pending.is_(False),
                 GithubAsk.note == "the process running it went away",
             ),
         )
         .order_by(case((GithubAsk.kind == "stop", 0), else_=1), GithubAsk.created_at)
+        .limit(limit)
+    )
+    return [GithubAskRow.model_validate(row) for row in rows]
+
+
+async def archived_queued(session: AsyncSession, *, limit: int) -> list[GithubAskRow]:
+    """List archived asks only to let the leased resolver stop and settle them."""
+    rows = await session.scalars(
+        select(GithubAsk)
+        .where(GithubAsk.state == "queued", ~GithubAsk.tenant_id.in_(live_tenant_ids()))
+        .order_by(GithubAsk.created_at)
         .limit(limit)
     )
     return [GithubAskRow.model_validate(row) for row in rows]

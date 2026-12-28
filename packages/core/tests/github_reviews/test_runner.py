@@ -1852,7 +1852,7 @@ async def test_archived_saved_run_is_resumed_to_release_its_reserve(world: World
     await runner.close()
     await set_provision_status(world.sm, tenant_id=world.tenant_id, archive=True)
     async with world.sm() as db:
-        assert ask_id in {row.id for row in await store.queued(db, limit=50)}
+        assert ask_id in {row.id for row in await store.archived_queued(db, limit=50)}
     resumed = Model([], outcome="stopped", cost=Decimal("0.30"))
     next_runner = world.runner(resumed)
     await world.drain(next_runner)
