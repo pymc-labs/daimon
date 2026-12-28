@@ -3106,7 +3106,13 @@ async def test_spend_waits_for_real_usage_when_reattachment_fails(
     await world.started(runner, first)
     assert await eventually(lambda: _run_id_saved(world, ask_id))
     await runner.close()
-    await world.drain(world.runner(Model([], error=RuntimeError("boom"))))
+    saved_run = (await world.row(ask_id)).run_id
+    assert saved_run is not None
+    google = FakeTransport()
+    google.reads[saved_run] = [ProviderError("overloaded", retryable=True)]
+    unreadable = world.runner(Model([]))
+    unreadable.worker = NeonWorker(google, poll_s=0.001)
+    await world.drain(unreadable)
     async with world.sm() as db:
         rows = await store.spend(
             db, tenant_id=world.tenant_id, by="model", since=world.now - timedelta(days=1)
@@ -3479,6 +3485,11 @@ async def test_one_leased_resolution_rule_for_recovery(world: World, case: Resol
             async with world.sm.begin() as db:
                 await db.execute(text(f"DROP TRIGGER {trigger} ON github_asks"))
                 await db.execute(text(f"DROP FUNCTION {trigger}()"))
+    if case.saved == "provider_running":
+        waiting = await world.row(ask_id)
+        assert waiting.state == "queued" and waiting.reserved_usd == Decimal(5)
+        world.now += timedelta(minutes=21) + store.LEASE + timedelta(seconds=1)
+        await world.drain(runner)
     # A retryable provider read and a refused post each need the next sweep.
     if case.first_read == "retry" or case.after_settlement in ("rate", "db"):
         await world.drain(runner)
@@ -3497,8 +3508,10 @@ async def test_one_leased_resolution_rule_for_recovery(world: World, case: Resol
     assert not model.orders and not google.requests, "recovery starts no extra model call"
     if case.saved == "plain":
         assert row.cost_usd == Decimal("0.30")
-    elif case.saved in ("provider", "provider_running"):
-        assert row.cost_usd > 0
+    elif case.saved == "provider":
+        assert row.cost_usd == Decimal("0.0045")
+    elif case.saved == "provider_running":
+        assert row.cost_usd == Decimal(5)
     else:
         assert row.cost_usd == 0
     if case.post == "result":

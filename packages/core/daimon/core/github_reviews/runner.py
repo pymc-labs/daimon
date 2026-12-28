@@ -728,9 +728,19 @@ class ReviewRunner:
                         )
                     )
                 except (_UnknownProviderRead, CancellationUnconfirmed):
+                    if self.clock() < (
+                        (current.started_at or self.clock())
+                        + timedelta(minutes=self.settings.github_reviews.max_minutes)
+                        + store.LEASE
+                    ):
+                        async with self.sm.begin() as db:
+                            await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
+                        return
                     async with self.sm.begin() as db:
-                        await store.put_back(db, ask.id, owner=self.owner, keep_run=True)
-                    return
+                        if not await store.has_recorded_run(db, ask.id, current.run_id):
+                            await store.charge_reserve(
+                                db, ask.id, owner=self.owner, markup=self.settings.billing.markup
+                            )
                 except _LostLease:
                     raise
                 except Exception:
