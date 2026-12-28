@@ -59,12 +59,21 @@ _TOOL: TypeAdapter[MaTool] = TypeAdapter(MaTool)
 
 
 CallWhere = Literal[
-    "private", "hosted", "room", "hosted_room", "run", "step", "app", "own_app", "nowhere"
+    "private",
+    "hosted",
+    "room",
+    "hosted_room",
+    "run",
+    "own_run",
+    "step",
+    "app",
+    "own_app",
+    "nowhere",
 ]
 """Where a connection is used: a private chat or a room (`hosted`, `hosted_room`: with an agent
-another provider runs, which changes nothing there), a routine's run or a workflow's test run,
-an agent step of a workflow's live run, a conversation with an agent asked from an app, or a
-person's own app."""
+another provider runs, which changes nothing there), a routine's run (`own_run`: a private job's,
+with its proof) or a workflow's test run, an agent step of a workflow's live run, a
+conversation with an agent asked from an app, or a person's own app."""
 ToolFit = Literal["runs", "prepared", "in_chat", "no"]
 """`prepared`: listed, for its inputs, though only the tools that prepare a change start it.
 `in_chat`: a change that is made only in a chat, never from an app."""
@@ -124,6 +133,16 @@ def personal_google(door: DoorSettings, tool: str) -> bool:
     return tool in PERSONAL_GOOGLE_TOOLS or door.from_apps.get(tool) in ("file", "facts")
 
 
+def run_may_read(door: DoorSettings, tool: str) -> bool:
+    """Whether a private job's proven run may use this personal tool: only a read that is both
+    named in `PERSONAL_GOOGLE_READS` and declared as a read the agent may see."""
+    return (
+        tool in PERSONAL_GOOGLE_READS
+        and dict(door.tools).get(tool) == "read"
+        and door.from_apps.get(tool) != "facts"
+    )
+
+
 def _tool_fits_place(door: DoorSettings, tool: str, *, private: bool) -> bool:
     return private or not personal_google(door, tool)
 
@@ -160,6 +179,8 @@ def tool_fit(door: DoorSettings, tool: str, where: CallWhere) -> ToolFit:
         shown = where in ("room", "private") and _write_shown(door, tool, kind, private=private)
         # A room's draft would be read by everyone there.
         return "runs" if shown and (private or tool != PRIVATE_DRAFT) else "no"
+    if where == "own_run" and run_may_read(door, tool):
+        return "runs"
     private = where in ("private", "hosted") or (app and not personal_google(door, tool))
     hosted = where in ("hosted", "hosted_room")
     return "runs" if _read_shown(door, tool, private=private, hosted=hosted) else "no"
@@ -196,8 +217,10 @@ def declared_door_choice(
     *,
     private: bool = False,
     hosted: bool = False,
+    own_run: bool = False,
 ) -> DoorChoice:
-    """Every operation of this declaration that a session in this kind of place may be offered."""
+    """Every operation of this declaration that a session in this kind of place may be offered.
+    `own_run` adds what only a private job's proven run may read."""
     door = declaration.door
     tools = door.tools
     return DoorChoice(
@@ -205,7 +228,8 @@ def declared_door_choice(
         tuple(
             name
             for name, kind in tools
-            if kind == "read" and _read_shown(door, name, private=private, hosted=hosted)
+            if (kind == "read" and _read_shown(door, name, private=private, hosted=hosted))
+            or (own_run and run_may_read(door, name))
         ),
         tuple(name for name, kind in tools if _write_shown(door, name, kind, private=private)),
     )
@@ -538,9 +562,12 @@ def _room_writes(
     )
 
 
-PERSONAL_GOOGLE_TOOLS: Final = frozenset(
+#: The personal reads. A private job's proven run may be signed for these and for no other
+#: tool this module knows as personal (`run_may_read`), so adding a name here gives it to
+#: those runs. A personal tool that is neither named in `PERSONAL_GOOGLE_TOOLS` nor declared
+#: as a file is not known as personal here: name it there before a server offers it.
+PERSONAL_GOOGLE_READS: Final = frozenset(
     {
-        PRIVATE_DRAFT,
         "google_mail_find",
         "google_mail_labels",
         "google_mail_read",
@@ -548,21 +575,26 @@ PERSONAL_GOOGLE_TOOLS: Final = frozenset(
         "google_calendar_events",
         "google_calendar_event",
         "google_calendar_free_busy",
+        "google_tasks_read",
+        "google_doc_outline",
+        "google_sheet_read",
+        "google_slides_outline",
+    }
+)
+PERSONAL_GOOGLE_TOOLS: Final = PERSONAL_GOOGLE_READS | frozenset(
+    {
+        PRIVATE_DRAFT,
         "google_calendar_create",
         "google_calendar_create_with_guests",
         "google_calendar_change",
         "google_calendar_change_with_guests",
-        "google_tasks_read",
         "google_tasks_add",
         "google_tasks_change",
-        "google_doc_outline",
         "google_doc_edit",
         "google_file_facts",
         "google_file_create",
         "google_file_copy",
-        "google_sheet_read",
         "google_sheet_edit",
-        "google_slides_outline",
         "google_slides_edit",
     }
 )
@@ -580,6 +612,7 @@ async def listed_session_tools(
 ) -> tuple[str, ...]:
     """Filter the declaration using the stored conversation or the pre-create claim."""
     from daimon.core.door_comparison import installed_door_registration
+    from daimon.core.routine_approval import proven_private_run
 
     mapping: ThreadSessionRow | str | None = None
     origin: TurnOriginRow | str = "missing"
@@ -592,6 +625,7 @@ async def listed_session_tools(
         )
         kind = credential.session_kind if thread_id is None else session_kind_for_thread(thread_id)
         private = kind == "private" and credential.routine_execution is None
+        own_run = kind == "private" and await proven_private_run(db, settings, credential)
         room_eligible = (
             credential.session_kind == "room"
             and credential.hold is None
@@ -617,7 +651,10 @@ async def listed_session_tools(
         name
         for name, tool_kind in declaration.door.tools
         if tool_kind == "read"
-        and _read_shown(declaration.door, name, private=private)
+        and (
+            _read_shown(declaration.door, name, private=private)
+            or (own_run and run_may_read(declaration.door, name))
+        )
         and (name != CONNECTED_TEAMS or credential.hold is None)
         and operator_permits_door_read(policy, server=declaration.name, tool=name, arguments=None)
     )

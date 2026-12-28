@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 from daimon.core.config import McpIdentitySettings, Settings
-from daimon.core.door_selection import PERSONAL_GOOGLE_TOOLS
+from daimon.core.door_selection import PERSONAL_GOOGLE_READS, PERSONAL_GOOGLE_TOOLS, tool_fit
 from daimon.core.mcp_identity import routine_revision
 from daimon.core.private_job import ONLY_TO_OWNER, attached_reads, private_tools, tools_digest
 from daimon.core.routine_approval import private_run, revision_now
@@ -27,14 +27,25 @@ OWNER = "42"
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
+_OWN_GOOGLE = [
+    [t, "read" if t in PERSONAL_GOOGLE_READS or t == "google_file_facts" else "write"]
+    for t in sorted(PERSONAL_GOOGLE_TOOLS)
+]
+
+
 def _settings(name: str = "records") -> Settings:
-    """One attached server that declares a read, a write and a person's own Google read."""
-    own_google = min(PERSONAL_GOOGLE_TOOLS)
+    """One attached server that declares a read, a write and a person's own Google tools."""
     found = door_settings(name)
     [door] = found.mcp_identity.doors
     entry = door.model_dump(mode="json")
     entry["channel_scoped"] = False
-    entry["door"]["tools"] = [["summary", "read"], ["revise", "write"], [own_google, "read"]]
+    entry["door"]["tools"] = [["summary", "read"], ["revise", "write"], *_OWN_GOOGLE]
+    writes = [name for name, kind in entry["door"]["tools"] if kind == "write"]
+    entry["door"]["from_apps"] = dict.fromkeys(writes, "chat_only") | {
+        "google_file_facts": "facts",
+        "google_doc_outline": "file",
+    }
+    entry["door"]["personal_claims"] = True
     identity = McpIdentitySettings.model_validate({"servers": [entry]})
     return found.model_copy(update={"mcp_identity": identity})
 
@@ -95,12 +106,21 @@ async def test_a_call_off_the_list_is_refused_whatever_the_rules_allow(
 def test_the_attached_reads_are_the_declared_ones() -> None:
     """Whatever server is attached: its declaration names them, this code never does."""
     settings = _settings()
-    assert attached_reads(settings) == {"records": {"summary"}}
-    assert attached_reads(_settings("library")) == {"library": {"summary"}}
+    reads = {"summary"} | PERSONAL_GOOGLE_READS
+    assert attached_reads(settings) == {"records": reads}
+    assert attached_reads(_settings("library")) == {"library": reads}
     assert attached_reads(None) == {}
     assert tools_digest(settings) != tools_digest(None)
     allowed = private_tools(builtins=True).tool_allowlist
     assert allowed is not None and not {t.tool for t in allowed} & set(CARDED_TOOLS)
+
+
+def test_only_a_proven_run_finds_the_personal_reads_among_its_connections_tools() -> None:
+    [door] = _settings().mcp_identity.doors
+    names = [name for name, _ in door.door.tools]
+    proven = {name for name in names if tool_fit(door.door, name, "own_run") == "runs"}
+    assert proven == {"summary"} | PERSONAL_GOOGLE_READS
+    assert [name for name in names if tool_fit(door.door, name, "run") == "runs"] == ["summary"]
 
 
 @pytest.mark.parametrize(
@@ -153,4 +173,13 @@ async def test_only_a_contained_run_of_the_job_as_it_started_reads_as_its_owner(
             db, row.id, tenant_id=tenant.id, trigger_message="Other", edited_by=OWNER
         )
     asked = uuid.uuid4() if case == "another run" else execution
-    assert await private_run(db, settings, await now(), asked) is proven
+    assert (
+        await private_run(
+            db,
+            settings,
+            await now(),
+            asked,
+            started_private=case not in ("shared job", "made private during the run"),
+        )
+        is proven
+    )

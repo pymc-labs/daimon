@@ -26,6 +26,7 @@ from daimon.core.private_job import tools_digest
 from daimon.core.stores import routine_approvals
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.lead_intake import read_routine_execution
+from daimon.core.stores.routines import get_routine
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import ROUTINE_APPROVABLE_TOOLS, ToolCall
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -33,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 if TYPE_CHECKING:
     from daimon.core.config import Settings
     from daimon.core.fire.subject import RoutineFacts
+    from daimon.core.mcp_auth import SessionCredential
 
 log = structlog.get_logger()
 
@@ -52,15 +54,24 @@ async def revision_now(session: AsyncSession, row: RoutineFacts) -> str:
 
 
 async def private_run(
-    session: AsyncSession, settings: Settings | None, routine: RoutineRow, execution_id: uuid.UUID
+    session: AsyncSession,
+    settings: Settings | None,
+    routine: RoutineRow,
+    execution_id: uuid.UUID,
+    *,
+    started_private: bool | None,
+    held: str | None = None,
 ) -> bool:
     """Whether this live fire may read as its owner: the proof that it can send to nobody else.
 
-    The routine is private now and reports to its owner's private chat, it is the routine the
+    The signed starting kind is private, the routine is private now and reports to its owner's
+    private chat, it is the routine the
     fire started under, and the fire's session took the list this process knows
     (`private_job.tools_digest`, noted before anything was sent to the session). Anything
     missing or other is no proof, and the fire reads as a shared job's.
     """
+    if started_private is not True or held is not None:
+        return False
     if not routine.private or (routine.destination_kind, routine.destination_id) != (
         "dm",
         routine.created_by_user_id,
@@ -72,6 +83,27 @@ async def private_run(
         and fire.expires_at > datetime.now(UTC)
         and fire.tools_digest == tools_digest(settings)
         and fire.revision == await revision_now(session, routine)
+    )
+
+
+async def proven_private_run(
+    session: AsyncSession, settings: Settings, credential: SessionCredential
+) -> bool:
+    """Whether this credential is a private job's run with its proof (`private_run`). One held
+    to a room never is."""
+    claim = credential.routine_execution
+    # The signed starting kind is decisive: a shared run never gains owner reads after an
+    # edit. An older credential without the claim can prove only a shared run, not this one.
+    if claim is None:
+        return False
+    routine = await get_routine(session, claim[0], tenant_id=credential.tenant_id)
+    return routine is not None and await private_run(
+        session,
+        settings,
+        routine,
+        claim[1],
+        started_private=credential.routine_started_private,
+        held=credential.hold and credential.hold.channel_id,
     )
 
 
@@ -111,4 +143,4 @@ def approval_for(
     return ask
 
 
-__all__ = ["ApprovalCheck", "approval_for", "private_run", "revision_now"]
+__all__ = ["ApprovalCheck", "approval_for", "private_run", "proven_private_run", "revision_now"]

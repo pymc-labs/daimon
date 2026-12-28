@@ -14,7 +14,7 @@ from typing import Literal
 from daimon.core import call_place, caller
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, DM_SCOPE_PREFIX
 from daimon.core.door_approval import REFUSE_WRITE_NEEDS_PERSON as REFUSE_WRITE_NEEDS_PERSON
-from daimon.core.door_selection import PERSONAL_GOOGLE_TOOLS
+from daimon.core.door_selection import PERSONAL_GOOGLE_READS, PERSONAL_GOOGLE_TOOLS
 from daimon.core.fire.subject import RoutineFacts
 from daimon.core.stores.domain import TurnOriginRow
 
@@ -170,7 +170,18 @@ def classify_caller(
     if isinstance(evidence, TurnEvidence):
         return _classify_turn(evidence, personal_google=personal_google, now=now)
     if isinstance(evidence, RoutineEvidence):
-        if personal_google:
+        # A private job's proven run reads its owner's things, and changes nothing. The routine
+        # is checked here as well, so the proof alone never opens them for another job.
+        routine = evidence.routine
+        reads_own = (
+            evidence.private_run
+            and routine.private
+            and (routine.destination_kind, routine.destination_id)
+            == ("dm", routine.created_by_user_id)
+            and evidence.held is None
+            and tool_name in PERSONAL_GOOGLE_READS
+        )
+        if personal_google and not reads_own:
             return _UNSUPPORTED_GOOGLE
         return _classify_routine(evidence, now=now)
     return _UNSUPPORTED_GOOGLE if personal_google else _NO_SPACE

@@ -58,6 +58,7 @@ from daimon.core.door_execution import (
 from daimon.core.door_private import has_verified_company_email
 from daimon.core.door_registration import DoorRegistration
 from daimon.core.door_selection import (
+    PERSONAL_GOOGLE_READS,
     DoorConnections,
     declared_door_choice,
     door_connections,
@@ -87,7 +88,15 @@ from daimon.core.stores import UnflushedReadState
 from daimon.core.stores.audience_facts import FACTS_WAIT_POLL_S, FACTS_WAIT_S
 from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
 from daimon.core.turn.errors import AdmissionDenied
-from daimon_door import Document, JsonValue, LiveCaller, document_text, read_document, strict_json
+from daimon_door import (
+    Document,
+    JsonValue,
+    LiveCaller,
+    UnattendedCaller,
+    document_text,
+    read_document,
+    strict_json,
+)
 from mux.errors import ProviderError, ScopeViolation
 from mux.state.lease import Lease
 from pydantic import ValidationError
@@ -428,7 +437,12 @@ async def decide_read(
     app_use = declared.door.from_apps.get(tool_name) if declared is not None else None
     if app_use == "facts":
         raise ReadRefused("access")
-    if app_use == "file" and token.unattended:
+    if (
+        app_use == "file"
+        and token.unattended
+        # Routine reads continue to the private-run proof below. Workflow reads stay blocked.
+        and (token.routine_execution is None or tool_name not in PERSONAL_GOOGLE_READS)
+    ):
         raise ReadRefused("access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)
     if token.unattended or token.session_kind == "private":
         from daimon.core.door_routine import decide_private_read
@@ -450,8 +464,10 @@ async def decide_read(
             )
             if app_use == "file":
                 caller = dispatch.document.caller
-                if not isinstance(caller, LiveCaller) or not has_verified_company_email(
-                    caller.person
+                if (
+                    not isinstance(caller, LiveCaller | UnattendedCaller)
+                    or caller.person is None
+                    or not has_verified_company_email(caller.person)
                 ):
                     raise ReadRefused("access", REFUSE_UNVERIFIED_COMPANY_EMAIL)
             return dispatch

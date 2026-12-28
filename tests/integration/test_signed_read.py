@@ -64,6 +64,7 @@ from daimon.core.mcp_vault import (
 from daimon.core.membership import Membership
 from daimon.core.mux_backend import resource_scope
 from daimon.core.native_admins import AdminCaller
+from daimon.core.private_job import ONLY_TO_OWNER
 from daimon.core.routine_service import RoutineCaller, RoutineEnv, run_now
 from daimon.core.scheduler import RoutineDispatcher, run_one_tick
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ResolvedConfig
@@ -85,7 +86,7 @@ from daimon.core.stores.discord_admission_kv import DiscordAdmissionStore, mark_
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.external_ids import unlink
 from daimon.core.stores.feature_values import set_feature_value
-from daimon.core.stores.lead_intake import read_routine_execution
+from daimon.core.stores.lead_intake import read_routine_execution, record_tools_digest
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.routines import create_routine, get_routine
 from daimon.core.stores.scoped_config_write import set_fields
@@ -113,6 +114,7 @@ from daimon.testing.builders import (
     admit_chat,
     new_routine_execution,
     set_routine_enabled,
+    set_routine_private,
     set_turn_attendance,
     update_routine_execution,
 )
@@ -129,7 +131,7 @@ from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import session_turn_sse
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.turn_fakes import RecordingLifecycle
-from daimon_door import Door, MemorySpentIds, UnattendedCaller, read_document
+from daimon_door import Door, MemorySpentIds, Read, UnattendedCaller, read_document
 from mux.testing.drivers.anthropic.ma import NotHandled, list_response, not_found_response
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -3079,7 +3081,7 @@ async def test_a_tool_list_never_fails_a_turn(world):
 
 @pytest.mark.parametrize(
     "scenario",
-    ["read", "sourced", "closed", "not connected", "rebuild"],
+    ["read", "sourced", "private job", "closed", "not connected", "rebuild"],
 )
 async def test_an_owners_private_routine_reads_through_the_connection(world, scenario):
     from daimon.core.ma_resolver import new_resolver_cache
@@ -3095,6 +3097,8 @@ async def test_an_owners_private_routine_reads_through_the_connection(world, sce
     )
     tenant_id = world.room.tenant_id
     await _set_spaces(world.room, PRIVATE_SPACES)
+    if scenario == "private job":
+        await _tie_address(world.room)
     if scenario != "not connected":
         await world.connect(**{DRAFT: "full"})
     async with world.sessions.begin() as db:
@@ -3116,6 +3120,8 @@ async def test_an_owners_private_routine_reads_through_the_connection(world, sce
             source_channel_id=GENERAL if scenario == "sourced" else None,
             source_provenance_known=True,
         )
+        if scenario == "private job":
+            await set_routine_private(db, routine.id)
     await run_now(
         RoutineEnv(world.sessions, world.deps.anthropic),
         RoutineCaller(
@@ -3150,6 +3156,8 @@ async def test_an_owners_private_routine_reads_through_the_connection(world, sce
             await world.read()
             if scenario == "read":
                 await _routine_read_refusals(world)
+        elif scenario == "private job":
+            await _private_job_reads(world)
         else:
             answer = await world.through_connection("use_tool", "read", {})
             assert answer["isError"]
@@ -3199,7 +3207,7 @@ async def test_an_owners_private_routine_reads_through_the_connection(world, sce
     if scenario == "rebuild":
         first, second = (body["metadata"]["daimon_chat_session_id"] for body in world.creates)
         assert first != second
-    if scenario not in ("read", "sourced"):
+    if scenario not in ("read", "sourced", "private job"):
         nowhere = scenario != "not connected"  # Its answer has no private chat to go to.
         assert told == [REFUSE_UNVERIFIED_ROUTINE_DESTINATION if nowhere else UNKNOWN]
         assert world.asked() == 0
@@ -3217,6 +3225,38 @@ async def test_an_owners_private_routine_reads_through_the_connection(world, sce
     assert [(space.name, space.standing) for space in document.place.spaces] == [
         ("member", "member")
     ]
+
+
+async def _private_job_reads(world):
+    """A real fire, whose session took the list: it reads its owner's things and sends nothing."""
+
+    async def listed():
+        said = json.dumps(
+            await call_mcp_tool(world.app, token=world.ordinary[-1], name="what_can_i_use")
+        )
+        return set(said.partition("Tools: ")[2].partition("\\n")[0].split(", "))
+
+    assert await listed() == {f"{name} (reads)" for name in ("read", *PERSONAL)}
+    for tool in PERSONAL:
+        await world.read(tool=tool)
+        document = read_document(_audience(world, tool))
+        assert isinstance(document.caller, UnattendedCaller)
+        assert document.caller.entry == "routine"
+        person = document.caller.person
+        assert person.account == str(world.admission.account_id)
+        assert (person.email, person.email_how) == ("reader@example.test", "imported")
+        assert (document.place.kind, document.operation) == ("private", Read())
+    for tool in (DRAFT, "another_write"):
+        await world.read(tool=tool, refused=ONLY_TO_OWNER)
+
+    credential = await _verified_dm_credential(world)
+    fire = (credential.tenant_id, *credential.routine_execution)
+    async with world.sessions.begin() as db:
+        assert await record_tools_digest(db, *fire, "another list")
+    assert await listed() == {"read (reads)"}
+    for tool in PERSONAL:
+        await world.read(tool=tool, refused=ONLY_TO_OWNER)
+    await world.read()
 
 
 async def _routine_read_refusals(world):

@@ -130,7 +130,9 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     private = asking.turn.place.private_job
     attached: Mapping[str, frozenset[str]] = {}
     if private:
-        attached = attached_reads(runtime.settings)
+        attached = attached_reads(
+            runtime.settings, proven_private_run=asking.turn.place.private_run
+        )
         use = private_use(use, attached)
     if asking.step is not None:
         policy, listed = asking.step.policy, asking.step.tools.tool_allowlist

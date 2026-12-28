@@ -259,6 +259,7 @@ async def _caller(
     hold: TurnHold | None = None,
     private: Literal["proven", "list not noted", "list noted, shared"] | None = None,
     wake: Literal["watch", "timer"] | None = None,
+    start_kind: Literal["row", "shared", "absent"] = "row",
 ) -> _Caller:
     """A Discord DM turn (or a turn in the limited room's neighbour) with its signed token.
 
@@ -347,7 +348,15 @@ async def _caller(
             seal_ids=seals,
             routine_execution=None if wake else fire,
             routine_started_private=(
-                private in ("proven", "list not noted") if fire is not None and not wake else None
+                (
+                    None
+                    if start_kind == "absent"
+                    else False
+                    if start_kind == "shared"
+                    else private in ("proven", "list not noted")
+                )
+                if fire is not None and not wake
+                else None
             ),
             relay=RelayBinding("daimon", watch_id=uuid.uuid4(), owner=_CALLER)
             if wake == "watch"
@@ -865,6 +874,26 @@ async def test_a_shared_run_made_private_cannot_read_limited_rooms(
     assert who.routine_id is not None
     await set_routine_private(db_session, who.routine_id)
     await db_session.commit()
+    room = _Room()
+    patch_discord_http(monkeypatch, room.handler)
+    app = _app(sessionmaker)
+    for tool, arguments in _READS:
+        assert (await _call(app, who, tool, arguments)).get("isError"), tool
+    assert not await _latched(sessionmaker, who)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start_kind", ["shared", "absent"])
+async def test_a_private_row_without_a_private_start_claim_cannot_read_owners_rooms(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    start_kind: Literal["shared", "absent"],
+) -> None:
+    who = await _caller(
+        db_session, reach=True, attended=False, run="live", private="proven",
+        start_kind=start_kind, policy=TenantAccessPolicy(sealed_channel_ids=_LIMITED_ROOMS),
+    )  # fmt: skip
     room = _Room()
     patch_discord_http(monkeypatch, room.handler)
     app = _app(sessionmaker)
