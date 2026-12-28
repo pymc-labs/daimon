@@ -1,1 +1,5 @@
-- **An agent in a team channel finds a connection only you have.** `what_can_i_use`, `find_tools` and `list_connections` now also name what only the asker has there, marked as not everyone's. A marked connection is one line until `connection` asks for it, and an agent uses one only when the request is about it. Both searches take part of a name or of the server's address, in any case and with a small slip. A name that is two connections' is the one whose handle it is. Rooms people from outside or a Space's guests read, shared threads, workflow steps and private jobs are told of nothing more. A run with nobody to ask lists the ready ones of its owner, but never one that waits for a yes.
+- **An agent in a team channel finds a connection only you have.** Its list now
+  also names what you have there and not everyone does, and the agent uses one
+  only when your request is about it. You need not give the exact name: part of
+  it, or a small slip in spelling, is enough. Channels that people from outside
+  can read list nothing more than before.
