@@ -39,6 +39,10 @@ PLATFORM_INVENTORY_GATES = {
     "packages/adapters/teams/daimon/adapters/teams/setup_panel.py",
 }
 UNKNOWN_ASKERS = {
+    ("packages/adapters/scheduler/daimon/adapters/scheduler/staged.py", "NO_ACCOUNT"): (
+        1,
+        "background Report-only reach has no account when a live session has none",
+    ),
     ("packages/core/daimon/core/sessions.py", "DECLARED_REPOSITORIES"): (
         1,
         "session declaration must retain its asker",
@@ -211,7 +215,6 @@ _PERSON_SWITCH_MENTIONS = {
     "packages/core/daimon/core/capability_tools.py",
     "packages/core/daimon/core/erasure.py",
     "packages/core/daimon/core/privacy.py",
-    "packages/core/daimon/core/github_user_access.py",
 }
 _PERSON_SWITCH_READS = {
     "packages/core/daimon/core/features/staged.py",
