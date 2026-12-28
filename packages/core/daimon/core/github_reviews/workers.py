@@ -337,6 +337,14 @@ class NeonWorker:
         try:
             try:
                 initial = await _bounded(transport.get(run_id))
+            except TimeoutError:
+                unknown = True
+                return Answer(
+                    "failed",
+                    "",
+                    RunCost(step=order.step, provider="", model="", native_id="", outcome="failed"),
+                    "unknown",
+                )
             except ProviderError as error:
                 if error.category == "not_found":
                     initial = {"status": "failed"}

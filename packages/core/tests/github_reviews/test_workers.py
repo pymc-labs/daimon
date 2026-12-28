@@ -274,6 +274,25 @@ async def test_a_retryable_first_resume_read_keeps_the_live_run(
     assert not google.deleted_environments
 
 
+async def test_a_timed_out_first_resume_read_keeps_the_live_run(
+    committing_sessionmaker: Sessions,
+) -> None:
+    class TimedOut(FakeTransport):
+        async def get(self, interaction_id: str) -> dict[str, Any]:
+            if not self.read_requests:
+                self.read_requests.append(interaction_id)
+                raise TimeoutError
+            return await super().get(interaction_id)
+
+    google = TimedOut()
+    google.saved["run-1"] = run("completed", usage=USAGE, steps=SAID)
+    answer = await NeonWorker(google, poll_s=0.01).resume(
+        await order(committing_sessionmaker), "environment-1", "run-1"
+    )
+    assert answer.confirmed == "unknown"
+    assert not google.cancelled and not google.deleted_environments
+
+
 async def test_a_retryable_followup_read_reports_unknown_without_cleanup(
     committing_sessionmaker: Sessions,
 ) -> None:
