@@ -379,11 +379,16 @@ async def test_switch_during_a_run_keeps_the_starting_read_kind(
         assert await record_tools_digest(
             db_session, tenant.id, row.id, execution, tools_digest(None)
         )
-    assert await private_run(db_session, None, row, execution) is started_private
+    assert (
+        await private_run(db_session, None, row, execution, started_private=started_private)
+        is started_private
+    )
     await db_session.commit()
     changed = await update_routine(env, owner, row.id, RoutineChange(private=not started_private))
     assert changed.private is not started_private
-    assert not await private_run(db_session, None, changed, execution)
+    assert not await private_run(
+        db_session, None, changed, execution, started_private=started_private
+    )
     next_execution = await new_routine_execution(
         db_session,
         tenant_id=tenant.id,
@@ -395,7 +400,12 @@ async def test_switch_during_a_run_keeps_the_starting_read_kind(
         assert await record_tools_digest(
             db_session, tenant.id, row.id, next_execution, tools_digest(None)
         )
-    assert await private_run(db_session, None, changed, next_execution) is changed.private
+    assert (
+        await private_run(
+            db_session, None, changed, next_execution, started_private=changed.private
+        )
+        is changed.private
+    )
 
 
 def test_destination_channel_by_platform() -> None:
