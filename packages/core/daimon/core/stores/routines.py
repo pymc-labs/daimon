@@ -436,6 +436,14 @@ async def _save_routine_edit(
             values["destination_id"] = await _resolve_destination(
                 session, current.tenant_id, "dm", None, edited_by
             )
+    recipient_changed = current.destination_kind == "dm" and (
+        values.get("destination_kind", current.destination_kind) != "dm"
+        or values.get("destination_id", current.destination_id) != current.destination_id
+    )
+    if current.private and (authority_transferred or recipient_changed):
+        # Older writers can edit a private row saved by a newer server. Reclassify in the
+        # same transaction, before that writer can give a new owner or recipient a run.
+        values["private"] = False
     if expected_updated_at is not None and current.updated_at != expected_updated_at:
         raise StoreError("Routine changed while being edited; reload it and try again.")
     if (
@@ -534,7 +542,9 @@ async def _save_routine_edit(
                 edited_by=edited_by,
             )
     await session.flush()
-    return RoutineRow.model_validate(orm)
+    return RoutineRow.model_validate(orm).model_copy(
+        update={"became_shared_because_owner_changed": authority_transferred and current.private}
+    )
 
 
 def prompt_sha256(text: str) -> str:

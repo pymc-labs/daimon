@@ -942,6 +942,9 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
         Only provided fields are changed.
 
+        If an edit gives a private job a new owner, tell the person:
+        "This job became shared because its owner changed."
+
         ``destination_kind`` + ``destination_id`` set where results go (see
         ``create_routine``); ``clear_destination=true`` removes it, and the
         routine's spend still counts toward the same channel's budget. Saved

@@ -1,0 +1,1 @@
+- **Private jobs stay with their owner.** An edit that gives a private job a new owner or changes its private-chat delivery makes it shared in the same save. An ownership change is shown to the editor.

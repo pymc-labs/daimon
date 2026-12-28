@@ -29,6 +29,7 @@ export type Routine = {
   /** Made by the signed-in person; admins also see everyone else's. */
   mine: boolean
   owner: string | null
+  became_shared_because_owner_changed?: boolean
   /** The workflow it runs as since an admin moved it; it changes there. */
   workflow: Choice | null
 }
