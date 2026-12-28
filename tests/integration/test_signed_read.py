@@ -3255,7 +3255,7 @@ async def _private_job_reads(world):
         assert await record_tools_digest(db, *fire, "another list")
     assert await listed() == {"read (reads)"}
     for tool in PERSONAL:
-        await world.read(tool=tool, refused=NOT_IN_THIS_PLACE.format(name="tools"))
+        await world.read(tool=tool, refused=ONLY_TO_OWNER)
     await world.read()
 
 
