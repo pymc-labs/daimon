@@ -66,6 +66,21 @@ GitHub link and waiting requests. Admins and agent owners can also open GitHub
 from `/agent-setup` to see an agent's repos. Admins can review requests and
 disconnect the server connection.
 
+A workspace admin can pair a chat person with a GitHub account from the CLI.
+The person can have their own GitHub sign-in too; it takes precedence while active.
+Removing a personal sign-in leaves the admin pairing in place.
+
+```bash
+daimon github people pair --tenant <workspace-uuid> --platform discord --user <platform-user-id> --username <github-username>
+daimon github people pair --tenant <workspace-uuid> --account <account-uuid> --username <github-username>
+daimon github people list --tenant <workspace-uuid>
+daimon github people unpair --tenant <workspace-uuid> --platform discord --user <platform-user-id>
+```
+
+The CLI user must be a workspace admin. A pairing for a chat person without a
+Daimon account takes effect when their account is created. The command records
+GitHub's numeric account ID, so a username change does not move the pairing.
+
 ### Issue links and grants from the CLI
 
 Print an agent-bound link:

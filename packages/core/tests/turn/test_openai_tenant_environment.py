@@ -182,6 +182,7 @@ def provisioning(switched_request, monkeypatch, tmp_path):
     request = replace(
         request,
         deps=replace(request.deps, state_store=PostgresStateStore(request.deps.sessionmaker)),
+        openai_environment_id=None,  # not made yet
     )
     environments = FakeEnvironments()
     monkeypatch.setattr(openai_deployment, "_environments", environments.port)

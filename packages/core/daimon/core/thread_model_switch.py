@@ -267,7 +267,7 @@ async def _gated(pick: ThreadPick, value: str) -> tuple[ModelSwitchPreview, bool
     if claude and before == DEFAULT_BACKEND:
         return shown, False
     if not service.enabled:
-        raise AgentBackendRefused("backend_not_allowed", provider=model.provider)
+        raise AgentBackendRefused("provider_not_configured", provider=model.provider)
     if model.provider != before and not await may_pick_provider(pick):
         raise AgentBackendRefused("owner_or_admin_required", provider=model.provider)
     return shown, True

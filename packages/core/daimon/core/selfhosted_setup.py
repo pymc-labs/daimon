@@ -1,0 +1,121 @@
+"""The deployment's own harness, as the setup of every team without one of its own.
+
+Everything here is computed from `DAIMON_SELFHOSTED__*`: nothing is stored, so a new team
+has it at once and a changed address reaches every team that follows the deployment. Its
+agent and environment records are answered by id only
+(`stores.selfhosted_deployment_records`), so no list, picker or count shows them.
+"""
+
+from __future__ import annotations
+
+import os
+import uuid
+from typing import TYPE_CHECKING, Final, Literal
+from urllib.parse import urlsplit
+
+from mux.drivers.selfhosted import HarnessConfig
+
+if TYPE_CHECKING:
+    from daimon.core.config import SelfHostedSettings, Settings
+    from daimon.core.stores.domain import SelfHostedSetupRow
+
+TOKEN_PREFIX: Final = "DAIMON_SELFHOSTED__HARNESS_TOKEN_"
+DEPLOYMENT_TOKEN: Final = f"{TOKEN_PREFIX}PRIMARY"
+HARNESS_URL: Final = "DAIMON_SELFHOSTED__HARNESS_URL"
+DEPLOYMENT_TEAM: Final = uuid.UUID(int=0)
+"""Stands for no team where a read is the deployment's own, as the scheduler's is."""
+
+_IDS: Final = uuid.UUID("5a0a3c1e-6b0e-4b53-9d0f-0f1a7a5a4c11")
+
+HarnessProblem = Literal["harness_url_missing", "harness_token_missing"]
+
+
+def harness_origin(url: str) -> str:
+    """`scheme://host[:port]`, lowercased: what a setup's `harness_origin` holds."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    host = f"[{host}]" if ":" in host else host
+    port = f":{parts.port}" if parts.port is not None else ""
+    return f"{parts.scheme.lower()}://{host}{port}"
+
+
+def harness_config(settings: SelfHostedSettings) -> HarnessConfig:
+    return HarnessConfig.model_validate(
+        {
+            "harness_url": settings.harness_url,
+            "auth_ref": DEPLOYMENT_TOKEN,
+            "allow_insecure_http": settings.allow_insecure_http,
+        }
+    )
+
+
+def process_settings() -> SelfHostedSettings:
+    """The process env's own values, as the harness token and the provider keys are read."""
+    from daimon.core.config import SelfHostedEnvSettings  # it reads the stores this serves
+
+    return SelfHostedEnvSettings().selfhosted
+
+
+def harness_on(settings: Settings | None) -> bool:
+    """The `selfhosted_harness` deployment switch; without settings the process env answers."""
+    from daimon.core.features.snapshot import deployment_on
+
+    return deployment_on(settings, "selfhosted_harness", "*")
+
+
+def _token_set() -> bool:
+    return bool(os.environ.get(DEPLOYMENT_TOKEN, "").strip())
+
+
+def harness_problem() -> HarnessProblem | None:
+    """Which half of the deployment's harness is missing; None when both or neither are set."""
+    url = process_settings().harness_url is not None
+    if url == _token_set():
+        return None
+    return "harness_token_missing" if url else "harness_url_missing"
+
+
+def deployment_setup(tenant_id: uuid.UUID) -> SelfHostedSetupRow | None:
+    """The setup of a team without its own; None unless the harness URL and token are set.
+
+    The environment's id names its address, so a conversation begun on another address
+    starts a new session. An empty `default_model` is one Daimon picks from the offer.
+    """
+    from daimon.core.stores.domain import SelfHostedSetupRow  # the stores read this module
+
+    settings = process_settings()
+    if settings.harness_url is None or not _token_set():
+        return None
+    routing = harness_config(settings).model_dump_json()
+    return SelfHostedSetupRow(
+        tenant_id=tenant_id,
+        environment_id=f"sh_env_{uuid.uuid5(_IDS, f'{tenant_id}:{routing}').hex}",
+        agent_id=f"sh_agent_{uuid.uuid5(_IDS, str(tenant_id)).hex}",
+        harness_origin=harness_origin(settings.harness_url),
+        auth_ref=DEPLOYMENT_TOKEN,
+        default_model=settings.default_model or "",
+        side_call_model=settings.side_call_model,
+        infrastructure_usd=settings.infrastructure_usd,
+        reply_limit_cents=int(settings.reply_limit_usd * 100),
+    )
+
+
+_last_read: dict[str, str] = {}
+
+
+def note_harness_read(result: str) -> None:
+    """`ok`, or why the deployment's harness gave this process no model list."""
+    _last_read["result"] = result
+
+
+def harness_status() -> str:
+    """The deployment's harness for the operator: `off`, `not_set`, the half that is missing,
+    `ok`, or why it last gave no list; `set` where this process has not asked it."""
+    if not harness_on(None):
+        return "off"
+    problem = harness_problem()
+    if problem is not None:
+        return problem
+    if deployment_setup(DEPLOYMENT_TEAM) is None:
+        return "not_set"
+    return _last_read.get("result", "set")

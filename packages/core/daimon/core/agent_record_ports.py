@@ -211,8 +211,8 @@ async def _merged_walk[R: (Agent, Environment)](
 class RoutedAgents(AnthropicAgents):
     """`Agents` and `AgentVersions`; MA calls are the parent's, unchanged.
 
-    Every write of a self-hosted record's skills passes here, so a newly pinned Anthropic
-    library skill is copied into Daimon's catalog first (`pin_library_skills`).
+    Every write of a record's skills passes here, so each newly pinned one gets a version
+    its turns can load (`pin_library_skills`).
     """
 
     def __init__(
@@ -230,14 +230,19 @@ class RoutedAgents(AnthropicAgents):
     async def _library_pins(
         self, scope: Scope, provider: str, skills: tuple[SkillRef, ...] | None, held: Agent | None
     ) -> tuple[SkillRef, ...] | None:
-        if skills is None or provider != LOOP.provider:
-            return skills
+        if skills is None:
+            return None
         # Imported here: the skills host reaches modules that import this one.
         from daimon.core.skills.selfhosted import pin_library_skills
 
         kept = (held.spec.skills or ()) if held is not None else ()
         return await pin_library_skills(
-            self._ma_client, self._store.sessionmaker, scope, skills, held=kept
+            self._ma_client,
+            self._store.sessionmaker,
+            scope,
+            skills,
+            held=kept,
+            copy=provider == LOOP.provider,
         )
 
     async def create_owned(self, scope: Scope, spec: AgentSpec, *, key: str) -> Agent:

@@ -22,6 +22,7 @@ from daimon.core.rule_views import load_rule_viewer
 from daimon.core.scope import (
     DeploymentDefault,
 )
+from daimon.core.stores.github_access import AskerNotKnown
 from daimon.core.stores.identity import get_slack_principal_for_account
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -143,6 +144,7 @@ async def load_panel_details(
         github=github_facts(runtime),
         public_mcp_url=public_mcp_url(runtime),
         is_admin=is_admin,
+        asker=AskerNotKnown.AGENT_DETAILS,
         channel_label=f"<#{channel_id}>",
         web=await web_links_at(
             runtime,

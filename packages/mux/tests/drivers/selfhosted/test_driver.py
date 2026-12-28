@@ -25,6 +25,7 @@ from mux.contracts.resources import (
 )
 from mux.drivers.selfhosted import SelfHostedDriver, wire
 from mux.drivers.selfhosted.config import HarnessConfig
+from mux.drivers.selfhosted.events import next_delay
 from mux.drivers.selfhosted.transport import (
     DirectTransport,
     FoundryInvocationsTransport,
@@ -1245,6 +1246,31 @@ async def test_tool_policy_and_multiple_pending_approvals(permission):
         snapshot = await driver.events.reconcile(SCOPE, session.ref)
         assert snapshot.state == "requires_action"
         assert [action.id for action in snapshot.required_actions] == ["second"]
+
+
+@pytest.mark.parametrize("capabilities", [None, (), (wire.EVENTS_WAIT,)])
+async def test_only_a_harness_that_can_hold_an_events_read_is_asked_to(capabilities):
+    asked = []
+
+    def handle(request):
+        if request.url.path.endswith("/events"):
+            asked.append(request.url.params.get("wait_s"))
+        return fake.handle(request)
+
+    fake = Harness("running", capabilities=capabilities)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        driver, session = await setup(client, fake)
+        await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+        asked.clear()
+        await driver.events.replay(SCOPE, session.ref, wait=True)
+        await driver.events.replay(SCOPE, session.ref)
+    assert asked == [str(wire.EVENTS_WAIT_S) if capabilities else None, None]
+
+
+def test_a_held_read_is_followed_by_the_next_at_once():
+    assert next_delay(0.4, new=False, took=0.01) == 0.8
+    assert next_delay(0.4, new=False, took=wire.EVENTS_WAIT_S) == 0.1
+    assert next_delay(2.0, new=True, took=0.01) == 0.1
 
 
 @pytest.mark.parametrize("capabilities", [(), ("deny_message",)])

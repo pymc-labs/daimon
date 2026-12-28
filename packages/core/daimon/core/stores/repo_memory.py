@@ -7,7 +7,6 @@ from datetime import datetime
 from typing import Literal
 
 from daimon.core._models import Account, RepoMemory, RepoMemorySession
-from daimon.core.stores.github_installation_coverage import installation_covers_repo_sql
 from mux.profiles import MANAGED_AGENTS
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import ColumnElement, and_, delete, func, or_, select, text
@@ -129,38 +128,28 @@ async def turn_entries(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
-    agent_id: uuid.UUID,
+    working_repo: tuple[int, str] | None,
     account_id: uuid.UUID | None,
     session_id: str | None = None,
     session_provider: str = MANAGED_AGENTS.provider,
 ) -> tuple[str, list[tuple[str, str, str, str, str]], str | None]:
-    """One indexed query: live working grant, scoped confirmation and bounded catalog.
+    """One indexed query: scoped confirmation and bounded catalog.
 
-    Primary-key prefixes select the agent's grants and the repo's memory slots.
+    The caller supplies the authorized working repository. Primary-key prefixes
+    select its memory slots.
     References never transfer bodies. At most 512 rows and 12,001 characters per
     directive cross the DB boundary. There is no per-entry or network lookup.
-    Agent-specific confirmations shadow shared ones even when revoked. The same
-    statement reads the last delivered hash by tenant/provider/session primary key, including
-    when no working grant remains, so revocation can clear a previous state block.
+    The same statement reads the last delivered hash by tenant, provider, and
+    session key, including when no working repository remains, so revocation
+    can clear a previous state block.
     """
-    coverage = installation_covers_repo_sql("r.repo_full_name", "i")
     rows = (
         await session.execute(
-            text(f"""
+            text("""
         WITH working AS (
-            SELECT g.repo_id, r.repo_full_name
-            FROM agent_github_grants g
-            JOIN LATERAL (
-                SELECT t.* FROM tenant_github_repos t
-                WHERE t.tenant_id = g.tenant_id AND t.repo_id = g.repo_id
-                  AND (t.scope_agent_id IS NULL OR t.scope_agent_id = g.agent_id)
-                ORDER BY (t.scope_agent_id IS NULL) LIMIT 1
-            ) r ON true
-            JOIN github_app_installations i ON i.installation_id = r.installation_id
-            WHERE g.tenant_id = :tenant_id AND g.agent_id = :agent_id
-              AND g.is_working_repo AND g.app_visible AND r.status = 'active'
-              AND {coverage}
-            ORDER BY g.repo_id LIMIT 1
+            SELECT CAST(:working_repo_id AS BIGINT) AS repo_id,
+                   CAST(:working_repo_full_name AS TEXT) AS repo_full_name
+            WHERE CAST(:working_repo_id AS BIGINT) IS NOT NULL
         )
         SELECT w.repo_full_name, m.name, m.title, m.kind, m.scope, m.body,
                (SELECT sha256 FROM repo_memory_sessions
@@ -189,7 +178,8 @@ async def turn_entries(
     """),
             {
                 "tenant_id": tenant_id,
-                "agent_id": agent_id,
+                "working_repo_id": working_repo[0] if working_repo else None,
+                "working_repo_full_name": working_repo[1] if working_repo else None,
                 "account_id": account_id,
                 "session_provider": session_provider,
                 "session_id": session_id,

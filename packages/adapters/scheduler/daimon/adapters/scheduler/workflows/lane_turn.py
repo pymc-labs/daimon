@@ -17,11 +17,12 @@ from typing import Final
 
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.core.agent_record_ports import claude_cannot_run
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES, claude_cannot_run
 from daimon.core.authz import build_agent_ref
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.config import Settings, get_repo_memory_settings
-from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
+from daimon.core.defaults.ma_index import list_agents_by_tenant
+from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME, MA_METADATA_KEY_MANAGED
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.discord_membership import open_discord_dm
 from daimon.core.dispatch_timeout import DispatchTimeoutSettings
@@ -67,6 +68,7 @@ from daimon.core.turn.state import TurnState
 from daimon.core.usage_recording import record_turn_usage
 from daimon.core.workflows import engine
 from daimon.core.workflows.agent_step import LaneReply
+from daimon.core.workflows.code_step import CodeWorkerFailed
 from daimon.core.workflows.delivery import recipient
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.place import (
@@ -520,6 +522,17 @@ class HeadlessLaneTurn:
             records=self.sm,
         )
 
+    async def _claude_agent(self, tenant_id: uuid.UUID) -> str:
+        """A Claude agent of the workspace to open a code worker with, seeded ones first.
+
+        Code runs in Anthropic's sandbox whichever model answers, and the worker takes nothing
+        from the agent but its model."""
+        agents = await list_agents_by_tenant(self.client, tenant_id=tenant_id)
+        if not agents:
+            raise CodeWorkerFailed("A code step needs an agent on Claude in this workspace")
+        seeded = [a for a in agents if a.metadata.get(MA_METADATA_KEY_MANAGED) == "true"]
+        return min(seeded or agents, key=lambda a: a.id).id
+
     async def targets(self, work: StepWork) -> tuple[str, str]:
         """The step's agent and environment ids: the node's own, else the workspace's."""
         node, run, settings = work.node, work.run, self.settings
@@ -538,6 +551,8 @@ class HeadlessLaneTurn:
 
         agent = agent_of(work.spec, node) if isinstance(node, AgentNode | ActionNode) else None
         agent_id = await self.agent_id(run.tenant_id, agent)
+        if isinstance(node, CodeNode) and agent_id.startswith(DAIMON_ID_PREFIXES):
+            agent_id = await self._claude_agent(run.tenant_id)
         async with self.sm() as s:
             scoped = await resolve(
                 s,

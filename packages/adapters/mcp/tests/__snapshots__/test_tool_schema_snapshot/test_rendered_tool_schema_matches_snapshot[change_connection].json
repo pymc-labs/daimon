@@ -7,6 +7,26 @@
   "parameters": {
     "additionalProperties": false,
     "properties": {
+      "anywhere": {
+        "default": false,
+        "description": "Admin, or whoever added it: true lets it work in every channel.",
+        "type": "boolean"
+      },
+      "channels": {
+        "anyOf": [
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Admin, or whoever added it: the ids of the only channels it works in, with their threads; it still works in private chats. An empty list means no channel. Leave out to keep it as it is."
+      },
       "connection": {
         "description": "The connection's handle from list_connections, or its name.",
         "type": "string"
@@ -21,7 +41,7 @@
           }
         ],
         "default": null,
-        "description": "Admin only, and only when they ask for it: whether it also works in rooms that people from outside read. Everyone here must have it."
+        "description": "Admin, or whoever added it, and only when they ask for it: whether it also works in rooms that people from outside read, for those who have it, and for people from outside if everyone here has it."
       },
       "paused": {
         "anyOf": [
@@ -45,7 +65,7 @@
           }
         ],
         "default": null,
-        "description": "Admin only. True lets everyone who has it use it without being asked once first; false asks each person once."
+        "description": "Admin, or whoever added it. True lets everyone who has it use it without being asked once first; false asks each person once."
       },
       "tools": {
         "anyOf": [
@@ -65,7 +85,7 @@
           }
         ],
         "default": null,
-        "description": "Admin only. Each tool's name with what it may do: none (nobody uses it), ask (the person approves each use) or full (runs without asking). Server instructions take full or none."
+        "description": "Admin, or whoever added it. Each tool's name with what it may do: none (nobody uses it), ask (the person approves each use) or full (runs without asking). Server instructions take full or none."
       }
     },
     "required": [

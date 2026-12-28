@@ -6,6 +6,7 @@ include it, so the module is loaded by path.
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ from types import ModuleType
 import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from daimon.core._models import Tenant
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _SCRIPT_PATH = _REPO_ROOT / "scripts" / "lint_migrations.py"
@@ -438,6 +440,81 @@ def test_additive_upgrade_declared_expand_passes_and_contract_may_be_declared_lo
 
     assert lint_migrations.lint_file(expand) == [], "additive upgrade passes as expand"
     assert lint_migrations.lint_file(contract) == [], "declaring contract is always allowed"
+
+
+_ASK = """    waiting = op.get_bind().scalar(
+        sa.text(
+            "SELECT count(*) FROM tenants WHERE servers_held OR servers_open_until IS NOT NULL"
+        )
+    )
+"""
+_REFUSE = _ASK + "    if waiting:\n        raise RuntimeError('Run `daimon connections move`.')\n"
+
+
+@pytest.mark.parametrize(
+    "drop",
+    [
+        "    op.drop_column('tenants', 'servers_held')\n",
+        "    op.drop_column(table_name='tenants', column_name='servers_open_until')\n",
+        "    with op.batch_alter_table('tenants') as batch:\n"
+        "        batch.drop_column('servers_held')\n",
+        "    op.drop_table('agent_mcp_credentials')\n",
+        "    for table in ('widgets', 'agent_mcp_credentials'):\n        op.drop_table(table)\n",
+        "    op.execute('DROP TABLE IF EXISTS agent_mcp_credentials CASCADE')\n",
+        "    op.execute(sa.text('ALTER TABLE tenants DROP COLUMN x, DROP servers_open_until'))\n",
+        "    op.execute('DROP TABLE connector_tokens, agent_mcp_credentials')\n",
+        "    op.execute('DELETE FROM agent_mcp_credentials')\n",
+        "    op.execute('TRUNCATE agent_mcp_credentials')\n",
+        "    op.execute('UPDATE tenants SET servers_held = false, servers_open_until = NULL')\n",
+        "    op.rename_table('agent_mcp_credentials', 'old_credentials')\n",
+        "    op.execute('ALTER TABLE tenants DROP COLUMN x, DROP COLUMN servers_held')\n",
+        "    for table in ('agent_mcp_credentials', 'widgets'):\n"
+        "        op.execute(f'DROP TABLE {table}')\n",
+        "    op.drop_column('agent_mcp_credentials', 'encrypted_token')\n",
+        "    op.execute('SELECT 1; DELETE FROM agent_mcp_credentials')\n",
+        "    op.execute(sa.text('DROP TABLE ' + 'agent_mcp_credentials'))\n",
+    ],
+)
+def test_what_the_move_needs_is_dropped_only_after_a_refusal(tmp_path: Path, drop: str) -> None:
+    path = tmp_path / "0303_x.py"
+    lone = (
+        "    op.execute('SELECT 1 FROM tenants WHERE servers_held')\n    if True:\n        raise\n"
+    )
+    for before in ("", _ASK, lone, drop + _REFUSE):
+        path.write_text(_expand(before + drop, "contract"), encoding="utf-8")
+        rules = {f.rule for f in lint_migrations.lint_file(path)}
+        assert rules == {"migrations/touches-server-move"}, before
+    for before in (_REFUSE, "    op.execute(\"SET LOCAL lock_timeout = '5s'\")\n" + _REFUSE):
+        path.write_text(_expand(before + drop, "contract"), encoding="utf-8")
+        assert lint_migrations.lint_file(path) == [], before
+
+
+def test_only_what_the_move_needs_wants_a_refusal(tmp_path: Path) -> None:
+    """Other tables need none, and neither does reading what the move needs."""
+    path = tmp_path / "0303_x.py"
+    body = (
+        "    op.drop_column('widgets', 'x')\n"
+        "    op.drop_table('widgets')\n"
+        "    op.execute('SELECT count(*) FROM agent_mcp_credentials')\n"
+        "    op.create_index('ix', 'agent_mcp_credentials', ['x'])\n"
+        "    op.create_foreign_key('fk', 'widgets', 'agent_mcp_credentials', ['a'], ['id'])\n"
+    )
+    path.write_text(_expand(body, "contract"), encoding="utf-8")
+    assert lint_migrations.lint_file(path) == []
+
+
+def test_a_migration_before_the_move_is_history(tmp_path: Path) -> None:
+    path = tmp_path / "0298_x.py"
+    path.write_text(_expand("    op.drop_table('agent_mcp_credentials')\n", "contract"))
+    assert lint_migrations.lint_file(path) == []
+
+
+def test_the_move_is_there_while_a_workspace_can_be_held() -> None:
+    """Whoever deletes the move starts with the migration that drops the column."""
+    if "servers_held" in Tenant.__table__.columns:
+        importlib.import_module("daimon.core.connections.move")
+        cli = importlib.import_module("daimon.adapters.cli.commands.connections")
+        assert "move" in {command.name for command in cli.connections_app.registered_commands}
 
 
 def test_a_call_through_an_aliased_op_is_classified(tmp_path: Path) -> None:

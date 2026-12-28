@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Final, Literal, cast, get_args
@@ -79,6 +81,7 @@ from daimon.core.specs import (
 )
 from daimon.core.stores import agent_tool_rules as tool_rules_store
 from daimon.core.stores.agent_google_binding import upsert_agent_google_binding
+from daimon.core.stores.domain import HostRule
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.turn.notices import conversations_follow_line
 from mux.contracts.config import DEFAULT_BACKEND
@@ -1041,6 +1044,20 @@ def agents_backend_set_command(
         str | None,
         typer.Option("--model", help="One of the backend's selectable models; default if unset."),
     ] = None,
+    host: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--host",
+            help="Only this host may run a self-hosted model. Repeat for more; 'any' lifts it.",
+        ),
+    ] = None,
+    hosts_keep_no_data: Annotated[
+        bool | None,
+        typer.Option(
+            "--hosts-keep-no-data/--hosts-may-keep-data",
+            help="Only hosts the gateway says keep no data. The agent's own choice if unset.",
+        ),
+    ] = None,
 ) -> None:
     """Preview and set an enabled backend for new threads using this agent."""
     settings = load_settings()
@@ -1058,6 +1075,8 @@ def agents_backend_set_command(
                 selector=ctx.obj,
                 dry_run=dry_run,
                 model=model,
+                hosts=host,
+                hosts_keep_no_data=hosts_keep_no_data,
             )
 
     run_cli(work(), console=console)
@@ -1198,7 +1217,10 @@ async def agents_backend_change(
     revert: bool = False,
     model: str | None = None,
     settings: channel_backend.AgentSettings | None = None,
+    hosts: Sequence[str] | None = None,
+    hosts_keep_no_data: bool | None = None,
 ) -> None:
+    from daimon.core.model_hosts import hosts_words, named_rule
     from mux.contracts.config import BackendConfig
 
     if not channel_backend.backend_selection_enabled(rt.settings.turn):
@@ -1269,13 +1291,26 @@ async def agents_backend_change(
     agent = await channel_backend.load_backend_agent(
         rt.anthropic, rt.sessionmaker, tenant_id=tenant_id, agent_name=name
     )
-    current_revision = await service.current(agent) if revert or settings is not None else None
+    current_revision = await service.current(agent)
     preview_settings: channel_backend.AgentSettings | None = None
     if settings is not None:
         # Settings keep the agent's provider and model.
         target = current_revision.backend if current_revision else None
         model = current_revision.model if current_revision else None
         preview_settings = settings
+    known_hosts = await service.hosts(tenant_id, target or DEFAULT_BACKEND, model)
+    try:
+        rule = named_rule(
+            hosts,
+            hosts_keep_no_data,
+            known_hosts,
+            current_revision.hosts if current_revision else None,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if rule is not None:
+        kept = channel_backend.AgentSettings.of(current_revision).for_backend(target)
+        preview_settings = replace(kept, hosts=rule)
     if revert:
         if current_revision is None:
             raise channel_backend.AgentBackendRefused("no_previous_revision")
@@ -1303,6 +1338,9 @@ async def agents_backend_change(
                 "Agent settings: " + json.dumps(preview.target_settings, sort_keys=True),
                 markup=False,
             )
+            if held := preview.target_settings.get("hosts"):
+                words = hosts_words(HostRule.model_validate(held), known_hosts)
+                console.print(f"Who may run it: {words}", markup=False)
         for label, items in (
             ("Unsupported skills", preview.unsupported_skills),
             ("Unsupported MCPs", preview.unsupported_mcps),
@@ -1358,6 +1396,7 @@ async def agents_backend_change(
             preview.setting_revision,
             actor,
             model=preview.target_model,
+            settings=preview_settings,
         )
     if as_json:
         console.print(

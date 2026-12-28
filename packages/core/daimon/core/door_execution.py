@@ -27,6 +27,7 @@ from daimon.core.mcp_auth import (
     DoorAuthority,
     DoorTokenFacts,
     SessionCredential,
+    chat_token_label,
     live_session_token_row,
 )
 from daimon.core.mcp_identity import parse_door_binding
@@ -42,6 +43,7 @@ from daimon.core.stores import UnflushedReadState, mux_state, write_proofs
 from daimon.core.stores.access_policy import lock_policy_writes_shared_once
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import (
+    McpTokenRow,
     PersonalKeyOwnerFailure,
     PlatformPrincipalRow,
     ReadStamp,
@@ -58,14 +60,15 @@ from daimon.core.stores.identity import (
 )
 from daimon.core.stores.mcp_tokens import read_locked_door_token
 from daimon.core.stores.mux_erasure import fence_writers
+from daimon.core.stores.selfhosted_resources import OWNED_PROVIDERS
 from daimon.core.stores.thread_sessions import lock_execution_tenant, read_execution_mapping
 from daimon.core.stores.turn_origins import lock_origin_grant, read_execution_origin, read_stamp_in
 from daimon.core.turn_hold import TurnHold
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import ScopeViolation
-from mux.profiles import DAIMON_RECORD_PROVIDERS
 from mux.profiles.anthropic import MANAGED_AGENTS
+from mux.profiles.selfhosted import LOOP
 from mux.state.lease import Lease, Slot, acquisition_key, lease_instant
 from pydantic import ValidationError
 from sqlalchemy import Connection, event, text
@@ -409,7 +412,7 @@ async def identify_hosted_read(
         )
         binding = await mux_state.read_execution_binding(session, slot, lock=False)
         active = await mux_state.current_lease(session, slot, lock=False)
-        if isinstance(binding, str) or binding.provider not in DAIMON_RECORD_PROVIDERS:
+        if isinstance(binding, str) or binding.provider not in OWNED_PROVIDERS:
             raise ExecutionRefused("changed")
         if isinstance(active, str):
             raise ExecutionRefused("changed")
@@ -491,6 +494,13 @@ async def _check_hosted_stamp(
             raise ExecutionRefused("invocation", _no_mention(origin))
 
 
+def _hosted_turn_row(row: McpTokenRow, binding: ProviderBinding) -> bool:
+    """Whether the registry holds the credential as one a turn on the binding's host mints."""
+    if binding.provider == LOOP.provider:
+        return row.surface is None and row.label == chat_token_label(row.jti)
+    return row.surface == "provider_turn"
+
+
 async def lock_hosted_read(
     session: AsyncSession, *, credential: HostedCredential, pin: HostedReadPin
 ) -> float:
@@ -516,7 +526,7 @@ async def lock_hosted_read(
         row = await read_locked_door_token(session, jti=credential.jti)
         if (
             row is None
-            or row.surface != "provider_turn"
+            or not _hosted_turn_row(row, binding)
             or not live_session_token_row(
                 row, authority=credential, jti=credential.jti, expires_at=credential.expires_at
             )

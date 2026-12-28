@@ -28,7 +28,6 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
-from types import EllipsisType
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Protocol, cast, get_args
 
 import structlog
@@ -46,6 +45,7 @@ from daimon.core.defaults.builtin_agent import (
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_MANAGED,
     MA_METADATA_KEY_NAME,
+    MA_METADATA_KEY_SETUP_HIDDEN,
     MA_METADATA_KEY_TENANT,
 )
 from daimon.core.errors import DaimonError
@@ -71,6 +71,8 @@ from daimon.core.stores.domain import (
     BackendAgent,
     CompatibilityItem,
     CompatibilityPreview,
+    HostRule,
+    ModelHost,
     TenantBackendPolicy,
 )
 from daimon.core.stores.identity import find_platform_principal
@@ -199,7 +201,7 @@ async def thread_follow(
     bound_provider: Provider,
     bound_model: str | None,
     shared: bool,
-    enabled_backends: tuple[Provider, ...],
+    providers: tuple[Provider, ...],
     thread: ThreadBackend | None = None,
     retained_local: int | None = None,
 ) -> ThreadFollow | None:
@@ -255,7 +257,7 @@ async def thread_follow(
     try:
         check_backend(
             ConfigRevision.create(channel, 0, backend_selection(provider, model)),
-            enabled_backends=enabled_backends,
+            providers=providers,
         )
     except (BackendUnsupported, InvalidConfig):
         return None
@@ -305,7 +307,7 @@ async def effective_thread_backend(
         return latest.backend
     if agent_id is None:
         return DEFAULT_BACKEND
-    from daimon.core.stores.access_policy import allowed_providers
+    from daimon.core.stores.access_policy import configured_providers
     from daimon.core.thread_models import thread_backend
 
     picked = await thread_backend(
@@ -325,7 +327,7 @@ async def effective_thread_backend(
             bound_provider=kept.provider,
             bound_model=kept.model,
             shared=False,
-            enabled_backends=await allowed_providers(session, tenant_id=tenant_id),
+            providers=await configured_providers(session, tenant_id=tenant_id),
             thread=picked,
             retained_local=kept.local,
         )
@@ -653,12 +655,14 @@ def require_current_tariff(revision: ConfigRevision) -> None:
 def check_backend(
     revision: ConfigRevision,
     *,
-    enabled_backends: tuple[Provider, ...] | None = None,
+    providers: tuple[Provider, ...] | None = None,
 ) -> BackendAdmission:
-    """Admit `revision`, or raise `BackendUnsupported`."""
-    if enabled_backends is not None and not backend_is_enabled(revision.backend, enabled_backends):
-        log_backend_unsupported("workspace_policy", reason="backend_not_enabled", revision=revision)
-        raise BackendUnsupported("That model provider isn't turned on here. Pick another.")
+    """Admit `revision`, or raise `BackendUnsupported`. `providers`: those configured here."""
+    if providers is not None and revision.backend not in providers:
+        log_backend_unsupported(
+            "workspace_policy", reason="provider_not_configured", revision=revision
+        )
+        raise BackendUnsupported("That model provider isn't set up here. Pick another.")
     try:
         admission = admit(revision, get_profile(revision.profile))
     except (UnsupportedCapability, InvalidConfig) as err:
@@ -710,13 +714,15 @@ class AgentSettings:
     `profile` must belong to the agent's backend, `requires` names the
     capabilities the agent needs (a channel pin may refuse a turn over them but
     never drops one), and `thread_mode="shared"` is the agent's intent to share
-    threads, which a channel pin that keeps them per caller overrides.
+    threads, which a channel pin that keeps them per caller overrides. `hosts` is who may
+    run its model: unset keeps the agent's rule, and only a rule for any host lifts it.
     """
 
     profile: str | None = None
     requires: Mapping[Capability, CapabilityRequirement] | None = None
     thread_mode: ThreadMode | None = None
     effort: Effort | None = None
+    hosts: HostRule | None = None
 
     @classmethod
     def of(cls, revision: AgentBackendRevision | None) -> AgentSettings:
@@ -727,6 +733,7 @@ class AgentSettings:
             revision.requires or None,
             revision.thread_mode,
             revision.effort,
+            revision.hosts,
         )
 
     def is_default(self) -> bool:
@@ -735,7 +742,18 @@ class AgentSettings:
             and not self.requires
             and self.thread_mode is None
             and self.effort is None
+            and self.host_rule is None
         )
+
+    @property
+    def host_rule(self) -> HostRule | None:
+        return None if self.hosts is None or self.hosts.any_host else self.hosts
+
+    def keeping_hosts(self, current: AgentBackendRevision | None) -> AgentSettings:
+        """With the agent's own host rule unless this states one, so no change drops it."""
+        held = current.hosts if current is not None else None
+        stated = self.host_rule if held is None else self.hosts
+        return replace(self, hosts=held if stated is None else stated)
 
     def facts(self) -> dict[str, object]:
         """The set fields, as stored and hashed."""
@@ -750,6 +768,8 @@ class AgentSettings:
             facts["thread_mode"] = self.thread_mode
         if self.effort is not None:
             facts["effort"] = self.effort
+        if self.host_rule is not None:
+            facts["hosts"] = self.host_rule.model_dump(mode="json")
         return facts
 
     def for_backend(
@@ -771,7 +791,7 @@ class AgentSettings:
             kept = replace(kept, effort=effort)
         if kept.profile is None or kept.profile.startswith(f"{backend or DEFAULT_BACKEND}."):
             return kept
-        return AgentSettings(None, kept.requires, kept.thread_mode, kept.effort)
+        return replace(kept, profile=None)
 
 
 def claude_effort(agent: BackendAgent) -> Effort | None:
@@ -816,7 +836,7 @@ class AgentBackendRefused(DaimonError):
         detail: str | None = None,
     ) -> None:
         self.reason = reason
-        # The provider a `backend_not_allowed` refusal names, for its copy.
+        # The provider a `provider_not_configured` refusal names, for its copy.
         self.provider = provider
         # `source_unsupported`: what the target can't carry (closed obligation labels).
         self.missing = missing
@@ -825,6 +845,10 @@ class AgentBackendRefused(DaimonError):
         self.detail = detail
         super().__init__(reason.replace("_", " "))
 
+
+#: Why an agent held to hosts can't take a model: it is another provider's, nobody can say
+#: who runs it, or none of the allowed hosts does.
+HOST_REFUSALS: Final = ("hosts_other_provider", "hosts_unknown", "hosts_not_offered")
 
 #: Closed `AgentBackendRefused.detail` labels a refusal log may carry.
 REFUSAL_DETAILS: Final = frozenset({"environment", "identity", "place", "source"})
@@ -1250,13 +1274,15 @@ def backend_refusal_causes(error: BaseException | None) -> list[dict[str, object
         "sealed_channel",
         "agent_identity_required",
         "agent_not_found",
-        "backend_not_allowed",
+        "provider_not_configured",
         "feature_disabled",
         "no_previous_revision",
         "owner_or_admin_required",
         "admin_required_for_shared_threads",
+        "admin_required_for_hosts",
         "profile_not_selectable",
         "effort_not_offered",
+        *HOST_REFUSALS,
         "channel_pin_lacks_capability",
         "revision_busy",
         "source_context_unavailable",
@@ -1322,7 +1348,7 @@ def log_backend_unsupported(
     error: BaseException | None = None,
     *,
     reason: Literal[
-        "backend_not_enabled",
+        "provider_not_configured",
         "profile_not_runnable",
         "channel_only_model",
         "tariff_unavailable",
@@ -1338,7 +1364,7 @@ def log_backend_unsupported(
             reason
             if reason
             in {
-                "backend_not_enabled",
+                "provider_not_configured",
                 "profile_not_runnable",
                 "channel_only_model",
                 "tariff_unavailable",
@@ -1470,7 +1496,7 @@ async def _plan_change(
         backend = previous.backend if previous else None
         model = previous.model if previous else None
         settings = AgentSettings.of(previous)
-    return current, previous, kept, backend, model, settings
+    return current, previous, kept, backend, model, settings.keeping_hosts(current)
 
 
 def switch_losses(
@@ -1578,7 +1604,7 @@ def compatibility_preview(
         if selection.thread_mode == "shared"
         else (),
         cost_line=cost_line,
-        allowed=backend_is_enabled(target_backend, tenant.enabled_backends),
+        allowed=target_backend in tenant.providers,
         translated_capabilities=translated,
         skill_names={
             k: v for k, v in loss_names(agent).items() if f"skill:{k}" in (declared_drops or ())
@@ -1616,6 +1642,25 @@ def backend_selection_enabled(settings: TurnSettings) -> bool:
 
 
 CaptureSource = Callable[[BackendAgent], Awaitable[BackendAgent]]
+
+
+def _refuse_admin_only_settings(
+    agent: BackendAgent,
+    current: AgentBackendRevision | None,
+    kept: AgentSettings,
+    wanted: AgentSettings,
+) -> None:
+    """Refuse the settings an agent's owner may not change without being an admin."""
+    if wanted.thread_mode == "shared" and kept.thread_mode != "shared":
+        # Sharing applies in every channel the agent answers in unpinned, so
+        # it stays an admin's call until a destination can consent to it.
+        # TODO: a per-channel setting allowing shared threads, then owners too.
+        raise AgentBackendRefused("admin_required_for_shared_threads")
+    held = current.hosts if current is not None else None
+    if agent.setup_hidden and held is not None and wanted.host_rule != held:
+        # The copy holds instructions its owner may not read; the hosts it was given with
+        # them are who else may.
+        raise AgentBackendRefused("admin_required_for_hosts")
 
 
 class _NoCapture:
@@ -1758,6 +1803,14 @@ class AgentBackendService:
 
         return pickable_efforts(await self.model_offer(tenant_id), backend, model)
 
+    async def hosts(
+        self, tenant_id: uuid.UUID, backend: Provider, model: str | None
+    ) -> tuple[ModelHost, ...] | None:
+        """Who runs `model` on `backend` for this tenant; None when that can't be chosen."""
+        from daimon.core.selfhosted_models import model_hosts_of
+
+        return model_hosts_of(await self.model_offer(tenant_id), backend, model)
+
     async def current(self, agent: BackendAgent) -> AgentBackendRevision | None:
         if not self.enabled:
             return None
@@ -1796,7 +1849,11 @@ class AgentBackendService:
         if settings is None:
             # A provider change keeps the agent's settings that still apply.
             settings = AgentSettings.of(current).for_backend(target, agent)
+        settings = settings.keeping_hosts(current)
         target = target or DEFAULT_BACKEND
+        await _check_hosts(
+            session, agent.tenant_id, target, model, settings.host_rule, self._deployment
+        )
         settings = await _checked_effort(
             session,
             agent.tenant_id,
@@ -1822,7 +1879,9 @@ class AgentBackendService:
                 raise AgentBackendRefused(
                     "source_unsupported", provider=target, missing=tuple(error.missing)
                 ) from error
-        cost = await _selfhosted_cost(session, agent, target, model, self._deployment)
+        cost = await _selfhosted_cost(
+            session, agent, target, model, settings.host_rule, self._deployment
+        )
         if cost is None:
             cost = (
                 self._cost_line(agent, target)
@@ -1901,7 +1960,7 @@ class AgentBackendService:
             )
             preview = await self._preview(session, agent, target, picked, settings, captured)
         if not preview.allowed:
-            raise AgentBackendRefused("backend_not_allowed", provider=target_backend)
+            raise AgentBackendRefused("provider_not_configured", provider=target_backend)
         revision = AgentBackendRevision.model_validate(
             {
                 "tenant_id": agent.tenant_id,
@@ -1978,9 +2037,9 @@ class AgentBackendService:
             plan = await _plan_change(
                 session, agent, operation, backend, model, settings, expected_revision
             )
-        _, _, kept, _, _, wanted = plan
-        if wanted.thread_mode == "shared" and kept.thread_mode != "shared" and not admin:
-            raise AgentBackendRefused("admin_required_for_shared_threads")
+        current, _, kept, _, _, wanted = plan
+        if not admin:
+            _refuse_admin_only_settings(agent, current, kept, wanted)
         captured = None
         if plan[3] is not None and self._capture_source is not None:
             captured = await self._capture_source(agent)
@@ -1994,11 +2053,8 @@ class AgentBackendService:
             )
             current, _, kept, backend, model, settings = plan
             local = current.local if current else 0
-            if settings.thread_mode == "shared" and kept.thread_mode != "shared" and not admin:
-                # Sharing applies in every channel the agent answers in unpinned, so
-                # it stays an admin's call until a destination can consent to it.
-                # TODO: a per-channel setting allowing shared threads, then owners too.
-                raise AgentBackendRefused("admin_required_for_shared_threads")
+            if not admin:
+                _refuse_admin_only_settings(agent, current, kept, settings)
             model = await _offered(session, agent.tenant_id, backend, model, self._deployment)
             settings = await _checked_effort(
                 session,
@@ -2013,7 +2069,7 @@ class AgentBackendService:
                 session, agent, backend, model, settings, captured, may_capture=False
             )
             if not preview.allowed:
-                raise AgentBackendRefused("backend_not_allowed")
+                raise AgentBackendRefused("provider_not_configured")
             if (
                 operation == "set"
                 and current is not None
@@ -2049,6 +2105,7 @@ class AgentBackendService:
                     requires=cast(JsonValue, settings.facts().get("requires")),
                     thread_mode=settings.thread_mode,
                     effort=settings.effort,
+                    hosts=settings.host_rule,
                 )
             except IntegrityError:
                 raise AgentBackendRefused("stale_revision") from None
@@ -2132,66 +2189,6 @@ class AgentBackendService:
                 offset=offset,
             )
         return tuple(rows)
-
-    async def set_tenant_allowlist(
-        self,
-        tenant_id: uuid.UUID,
-        backends: tuple[Provider, ...] | None,
-        expected_revision: str,
-        actor: BackendActor,
-        *,
-        selfhosted_models: tuple[str, ...] | None | EllipsisType = ...,
-        dry_run: bool = False,
-    ) -> TenantBackendPolicy:
-        """Save the admin's provider list; None goes back to the deployment default.
-
-        A `selfhosted_models` list (None: every model) is saved in the same write, so a
-        refusal of either keeps both as they were."""
-        from daimon.core.selfhosted_models import allowlist_patterns
-
-        self._check_actor(tenant_id, actor)
-        models = ... if selfhosted_models is ... else allowlist_patterns(selfhosted_models)
-        async with policy_store.policy_write_transaction(
-            self._sessions, tenant_id=tenant_id
-        ) as session:
-            await self._actor(session, tenant_id, actor)
-            current = await self._policy(session, tenant_id)
-            if current.revision != expected_revision:
-                raise AgentBackendRefused("stale_revision")
-            policy = await policy_store.load_access_policy(session, tenant_id=tenant_id)
-            updated = type(policy).model_validate(
-                {
-                    **policy.model_dump(),
-                    "enabled_backends": backends
-                    if backends is not None
-                    else await policy_store.tenant_default_backends(session, tenant_id),
-                    "backends_explicit": backends is not None,
-                }
-            )
-            changed: dict[str, object] = {"enabled_backends": updated.enabled_backends}
-            if models is not ...:
-                changed["selfhosted_models"] = models
-            if dry_run:
-                return current.model_copy(update=changed)
-            await policy_store.set_access_policy(session, tenant_id=tenant_id, policy=updated)
-            if models is not ...:
-                await policy_store.set_selfhosted_models(
-                    session, tenant_id=tenant_id, patterns=models
-                )
-            for reason in ("completed", *(() if models is ... else ("selfhosted_models",))):
-                await security_audit.append_event(
-                    session,
-                    tenant_id=tenant_id,
-                    account_id=actor.account_id,
-                    agent_id=None,
-                    platform=None,
-                    platform_user_id=None,
-                    tool_name="agent_backend",
-                    operation="allowlist",
-                    outcome="allowed",
-                    reason=reason,
-                )
-            return await self._policy(session, tenant_id)
 
     async def set_selfhosted_models(
         self,
@@ -2367,9 +2364,10 @@ async def resolve_turn_backend(
         validate_origin = partial(
             cast(_RevisionOriginValidator, validate_origin), agent_revision=linked
         )
-    policy = await policy_store.load_access_policy(session, tenant_id=tenant_id)
-    if not backend_is_enabled(selection.backend, policy.enabled_backends):
-        raise AgentBackendRefused("backend_not_allowed", provider=selection.backend)
+    if selection.backend not in await policy_store.configured_providers(
+        session, tenant_id=tenant_id
+    ):
+        raise AgentBackendRefused("provider_not_configured", provider=selection.backend)
     if validate_origin is not None:
         checking = validate_origin(selection, "agent", None)
         if inspect.isawaitable(checking):
@@ -2520,6 +2518,7 @@ async def load_backend_agent(
             skills=skills,
             mcps=mcps,
             required_capabilities=_native_agent_requirements(actual.spec),
+            setup_hidden=(actual.spec.metadata or {}).get(MA_METADATA_KEY_SETUP_HIDDEN) == "true",
             source=actual,
         )
     actual = actual_agent
@@ -2552,13 +2551,9 @@ async def load_backend_agent(
         skills=skills,
         mcps=mcps,
         required_capabilities=("multiagent",) if actual.multiagent is not None else (),
+        setup_hidden=(actual.metadata or {}).get(MA_METADATA_KEY_SETUP_HIDDEN) == "true",
         source=source_agent_record(actual, resource_scope(tenant_id=str(tenant_id))),
     )
-
-
-def backend_is_enabled(backend: Provider, enabled_backends: tuple[Provider, ...]) -> bool:
-    """One tenant-allowlist rule used by preview, writes and admission."""
-    return backend in enabled_backends
 
 
 def agent_selection(
@@ -2694,17 +2689,44 @@ async def _checked_effort(
     return replace(settings, effort=None)
 
 
+async def _check_hosts(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    backend: Provider,
+    model: str | None,
+    rule: HostRule | None,
+    deployment: Settings | None,
+) -> None:
+    """Refuse a model that an agent held to hosts could not run on them."""
+    if rule is None:
+        return
+    if not open_models(backend):
+        raise AgentBackendRefused("hosts_other_provider", provider=backend)
+    from daimon.core.model_hosts import allowed_hosts
+    from daimon.core.selfhosted_models import load_model_offer
+
+    loaded = await load_model_offer(session, tenant_id, settings=deployment, now=datetime.now(UTC))
+    offer = loaded.selfhosted
+    listed = offer.get(model or offer.setup.default_model) if offer is not None else None
+    if listed is None or listed.hosts is None:
+        raise AgentBackendRefused("hosts_unknown", provider=backend)
+    if not allowed_hosts(listed, rule):
+        raise AgentBackendRefused("hosts_not_offered", provider=backend)
+
+
 async def _selfhosted_cost(
     session: AsyncSession,
     agent: BackendAgent,
     target: Provider,
     model: str | None,
+    rule: HostRule | None,
     deployment: Settings | None,
 ) -> str | None:
     """What a model of the team's own harness costs, by its catalog and setup; None for any
     other provider, or a model the harness does not offer now."""
     if not open_models(target):
         return None
+    from daimon.core.model_hosts import hold_model
     from daimon.core.selfhosted_models import load_model_offer
     from daimon.core.selfhosted_usage import SelfhostedTariff
 
@@ -2715,7 +2737,7 @@ async def _selfhosted_cost(
         return None
     if (listed := offer.get(model or offer.setup.default_model)) is None:
         return None
-    price = SelfhostedTariff.offered(listed, offer.setup).price()
+    price = SelfhostedTariff.offered(hold_model(listed, rule)[0], offer.setup).price()
     return selfhosted_price_preview(
         price,
         request_usd=price.request + offer.setup.infrastructure_usd,
@@ -2799,4 +2821,37 @@ async def record_born_backend(
         agent_name=agent_name,
         preview_digest=digest,
         model=model,
+    )
+
+
+async def copy_host_rule(
+    session: AsyncSession, *, tenant_id: uuid.UUID, source_id: str, copy_id: str, copy_name: str
+) -> None:
+    """Start a copy of an agent held to hosts on its source's model, held to them too.
+
+    Any other copy starts on its own record's model, as nothing was promised for it."""
+    source, agent_id = (
+        derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=i) for i in (source_id, copy_id)
+    )
+    held = await agent_backends.current(session, tenant_id, source)
+    if held is None or held.hosts is None:
+        return
+    current = await agent_backends.current(session, tenant_id, agent_id)
+    settings = replace(AgentSettings.of(held), thread_mode=None)
+    facts = {"tenant_id": tenant_id, "agent_id": agent_id, "backend": held.backend}
+    await agent_backends.put_revision(
+        session,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        local=current.local + 1 if current is not None else 1,
+        backend=held.backend,
+        digest=_digest({**facts, "model": held.model, **settings.facts()}),
+        previous_local=current.local if current is not None else None,
+        agent_name=copy_name,
+        preview_digest=held.preview_digest,
+        model=held.model,
+        profile=settings.profile,
+        requires=cast(JsonValue, settings.facts().get("requires")),
+        effort=settings.effort,
+        hosts=settings.hosts,
     )

@@ -15,7 +15,7 @@ import pytest
 from anthropic import AsyncAnthropic
 from daimon.core import agent_fork, agent_lifecycle, channel_backend, channel_rules
 from daimon.core._models import SelfHostedAgentRecord
-from daimon.core.access_policy import OPEN_ACCESS_POLICY, TenantAccessPolicy
+from daimon.core.access_policy import OPEN_ACCESS_POLICY
 from daimon.core.agent_admin import archive as archive_agent_as_admin
 from daimon.core.agent_editing import (
     AgentActor,
@@ -47,7 +47,6 @@ from daimon.core.rule_views import RuleViewer
 from daimon.core.scope import DeploymentDefault
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_backends
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.neutral_catalog import AgentRevision
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
 from daimon.core.stores.tenants import set_funding_mode
@@ -411,11 +410,6 @@ async def _keyless_tenant(db_session, provider: str, agent_name: str = "default"
         db_session, tenant=tenant, agent_name=agent_name, environment_name="default"
     )
     await set_funding_mode(db_session, tenant_id=tenant.id, funding_mode="operator_funded")
-    await set_access_policy(
-        db_session,
-        tenant_id=tenant.id,
-        policy=TenantAccessPolicy(enabled_backends=("anthropic", provider)),
-    )
     await db_session.commit()
     return tenant
 

@@ -230,6 +230,7 @@ ACTION_BACKEND_SELECT: Final = "agent_setup__backend_select"
 ACTION_BACKEND_CONFIRM: Final = "agent_setup__backend_confirm"
 """Switch on a model card from before picks applied at once: applies its pick."""
 ACTION_EFFORT_SELECT: Final = "agent_setup__effort_select"
+ACTION_HOST_SELECT: Final = "agent_setup__host_select"
 """The effort select on Details: states the level on the agent's provider at once."""
 ACTION_BACKEND_CANCEL: Final = "agent_setup__backend_cancel"
 ACTION_BACKEND_BACK: Final = "agent_setup__backend_back"
@@ -650,6 +651,26 @@ def build_details_view(
             if chosen is not None:
                 effort_select["initial_option"] = chosen
             blocks.append(_section("*Effort*", accessory=effort_select))
+        if model_picker.hosts:
+            hosts = [
+                {"text": {"type": "plain_text", "text": option.label}, "value": option.value}
+                for option in model_picker.hosts
+            ]
+            host_select: dict[str, Any] = {
+                "type": "static_select",
+                "action_id": ACTION_HOST_SELECT,
+                "placeholder": {"type": "plain_text", "text": "Choose"},
+                "options": hosts,
+            }
+            for shown_host, option in zip(hosts, model_picker.hosts, strict=True):
+                if option.chosen:
+                    host_select["initial_option"] = shown_host
+            blocks.append(
+                _section(
+                    f"*Who may run it*\n{escape_mrkdwn(model_picker.hosts_now)}",
+                    accessory=host_select,
+                )
+            )
     actions: list[dict[str, Any]] = []
     if is_platform_admin or viewer_owns:
         actions.append(

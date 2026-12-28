@@ -19,7 +19,6 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.anthropic_guard import anthropic_disabled, guard_selfhosted_channel
 from daimon.core.channel_backend import load_backend_agent
 from daimon.core.config import Settings, TurnSettings
@@ -28,7 +27,7 @@ from daimon.core.mcp_oauth import discovery
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.scope import TenantScopeRef
 from daimon.core.stores import scoped_config_write, thread_provider_releases
-from daimon.core.stores.access_policy import set_access_policy, set_selfhosted_models
+from daimon.core.stores.access_policy import set_selfhosted_models
 from daimon.core.switch_cards import move_this_thread
 from daimon.core.thread_model_flow import build_thread_pick, pick_thread_model, thread_actor
 from daimon.core.thread_release import caller_slot
@@ -64,6 +63,8 @@ from .selfhosted_e2e import (
     replying,
     selfhosted_e2e,
 )
+
+pytestmark = pytest.mark.usefixtures("provider_keys")
 
 type Choice = tuple[str, str]
 A: Choice = ("selfhosted", MODEL)
@@ -347,11 +348,6 @@ async def moves(
                 tenant_id=e2e.tenant_id,
                 agent_name="Helper",
                 environment_name="e2e",
-            )
-            await set_access_policy(
-                db,
-                tenant_id=e2e.tenant_id,
-                policy=TenantAccessPolicy(enabled_backends=("anthropic", "openai", "selfhosted")),
             )
         settings = Settings(
             database={"url": "postgresql+asyncpg://fixture:fixture@localhost/fixture"},

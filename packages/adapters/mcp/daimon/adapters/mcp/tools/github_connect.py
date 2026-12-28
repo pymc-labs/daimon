@@ -38,9 +38,10 @@ from daimon.core.github_panel import connect_root, requester_manages_agent
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.github_access import (
-    list_agent_grants,
+    Asker,
+    agent_repository_inventory,
     list_authorized_repos,
-    list_live_grant_repositories,
+    request_repositories,
     stage_grant,
 )
 from daimon.core.stores.github_app_installations import get as get_app_installation
@@ -71,12 +72,17 @@ class ConnectResult(BaseModel):
 
 
 async def _agent_has_repo(
-    session: AsyncSession, tenant_id: uuid.UUID, agent_id: uuid.UUID, repo_name: str
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    repo_name: str,
+    *,
+    asker: Asker,
 ) -> str | None:
     """Return the repo's name when this agent's own live grants include it."""
     wanted = repo_name.strip().casefold()
-    for _grant, repo in await list_live_grant_repositories(
-        session, tenant_id=tenant_id, agent_id=agent_id
+    for _grant, repo in await request_repositories(
+        session, tenant_id=tenant_id, agent_id=agent_id, asker=asker
     ):
         if repo.repo_full_name.casefold() == wanted:
             return repo.repo_full_name
@@ -251,7 +257,9 @@ async def _github_connect_impl(
         if repo_name is not None and not manages:
             # A member may learn whether this agent has the repo, and nothing else. Admins and
             # owners keep the grant path, which can still upgrade a read grant to write.
-            already = await _agent_has_repo(session, auth.tenant_id, agent_id, repo_name)
+            already = await _agent_has_repo(
+                session, auth.tenant_id, agent_id, repo_name, asker=auth.account_id
+            )
             if already is not None:
                 return ConnectResult(
                     status="granted", message=f"{agent.name} already has {already}."
@@ -315,8 +323,11 @@ async def _github_connect_impl(
                     existing = next(
                         (
                             row
-                            for row in await list_agent_grants(
-                                session, tenant_id=auth.tenant_id, agent_id=agent_id
+                            for row in await agent_repository_inventory(
+                                session,
+                                tenant_id=auth.tenant_id,
+                                agent_id=agent_id,
+                                raw_grants=True,
                             )
                             if row.repo_id == repo.repo_id
                         ),

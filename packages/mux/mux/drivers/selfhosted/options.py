@@ -45,6 +45,8 @@ class TurnOptions:
     workers: wire.Workers | None = None
     max_cost_usd: Decimal | None = None
     command_s: float | None = None
+    #: The only hosts that may run the model; the turn is refused where that can't be held.
+    hosts: wire.HostRule | None = None
 
 
 @dataclass(frozen=True, slots=True)

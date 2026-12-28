@@ -121,6 +121,27 @@ async def test_workers_answer_from_their_own_process_grant_and_thread(
         assert not alive(start["pid"]), "gone with its task"
 
 
+async def test_a_turn_held_to_hosts_holds_its_workers_and_takes_their_limits(tmp_path, monkeypatch):
+    hosts = {"only": ["acme"], "no_retention": True, "context_window": 9000}
+    async with pi_loop(tmp_path, monkeypatch, extras="host_choice = true\n") as (
+        client,
+        server,
+        fake,
+    ):
+        server.script([say("one"), say("two"), say("Done")])
+        worker = [{"expect": "prompt"}, REQUEST, *reply("done {prompt}"), SETTLED]
+        fake.script({"main": MAIN, "worker": worker})
+        body = workers_turn(hosts=hosts)
+        events = stream_events(await client.post("/v0/turns", json=body))
+        starts = fake.records("start")
+    assert of(events, "turn_ended") == [{"outcome": "completed"}]
+    sent = [request.body["provider"] for request in server.requests]
+    assert sent == [{"only": ["acme"], "zdr": True}] * 3, "the turn and both workers"
+    for start in starts:
+        (model,) = json.loads(str(start["models"]))["providers"]["proof"]["models"]
+        assert model["contextWindow"] == 9000
+
+
 async def test_workers_run_in_parallel_and_their_approvals_wait_while_they_live(
     tmp_path, monkeypatch
 ):

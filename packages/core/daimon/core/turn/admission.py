@@ -74,7 +74,6 @@ from daimon.core.channel_audience import (
 from daimon.core.channel_backend import (
     BackendUnsupported,
     ThreadFollow,
-    backend_is_enabled,
     channel_ref,
     check_backend,
     current_backend_and_sharing,
@@ -143,6 +142,7 @@ from daimon.core.membership_subject import (
     resolve_subject,
     resolve_subject_authority,
 )
+from daimon.core.model_hosts import agent_host_rule
 from daimon.core.outside_access import (
     KEEP_GITHUB,
     GithubAccess,
@@ -185,6 +185,7 @@ from daimon.core.spend_gate import (
 from daimon.core.stores import agent_owners, mux_state
 from daimon.core.stores.access_policy import (
     PolicyBusyError,
+    configured_providers,
     load_access_policy,
     lock_policy_writes_shared,
 )
@@ -200,6 +201,7 @@ from daimon.core.stores.identity import (
 from daimon.core.stores.neutral_catalog import AgentRevision
 from daimon.core.stores.scoped_config_read import resolve as resolve_config
 from daimon.core.stores.scoped_config_write import clear_agent_references
+from daimon.core.stores.selfhosted_resources import OWNED_PROVIDERS
 from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.thread_sessions import get_thread_session_at
 from daimon.core.thread_models import (
@@ -239,7 +241,7 @@ from mux.contracts.config import BackendConfig, ConfigRevision, ResolvedBackend,
 from mux.contracts.ids import ChannelRef, Provider, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import ScopeViolation
-from mux.profiles import DAIMON_RECORD_PROVIDERS, INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
+from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE, open_models
 from mux.profiles.selfhosted import LOOP
 from mux.state.lease import Slot
 from mux.state.store import StateStore
@@ -654,7 +656,7 @@ def is_direct_mention_admission(admission: Admission, *, thread_id: str) -> bool
         and (
             admission.backend_revision is None
             or admission.backend_revision.profile == MANAGED_AGENTS.profile_id
-            or admission.backend_revision.backend in DAIMON_RECORD_PROVIDERS
+            or admission.backend_revision.backend in OWNED_PROVIDERS
         )
     )
 
@@ -738,26 +740,22 @@ async def counterpart_pin(
 def _backend_refusal(
     revision: ConfigRevision | None,
     origin: Literal["channel", "agent", "default"] | None,
-    enabled_backends: tuple[Provider, ...] | None,
+    providers: tuple[Provider, ...] | None,
     error: Exception | None = None,
 ) -> AdmissionDenied:
     """A `backend_unsupported` refusal naming what to fix, for the refusal copy."""
     if (
         isinstance(error, channel_backend.AgentBackendRefused)
-        and error.reason == "backend_not_allowed"
+        and error.reason == "provider_not_configured"
     ):
-        # The agent's own provider, refused by the allowlist before any revision exists.
+        # The agent's own provider, refused before any revision exists.
         return AdmissionDenied(
-            reason="backend_unsupported", cause="provider_not_allowed", provider=error.provider
+            reason="backend_unsupported", cause="provider_not_configured", provider=error.provider
         )
     provider = revision.backend if revision is not None else None
     cause: BackendRefusalCause | None = None
-    if (
-        provider is not None
-        and enabled_backends is not None
-        and not backend_is_enabled(provider, enabled_backends)
-    ):
-        cause = "provider_not_allowed"
+    if provider is not None and providers is not None and provider not in providers:
+        cause = "provider_not_configured"
     elif origin == "channel":
         cause = "channel_pin"
     elif origin == "agent":
@@ -1329,6 +1327,7 @@ async def _admit_gates(
         hold = TurnHold(platform, channel_id, client) if (client or shared) and not is_dm else None
         # Read after the role commit, so a refused turn still records the role.
         policy = await load_access_policy(session, tenant_id=tenant_id)
+        providers = await configured_providers(session, tenant_id=tenant_id)
         if public_thread:
             policy = with_public_thread_room(policy, channel_id=channel_id, thread_id=thread_id)
         mark("policy_and_admins")
@@ -1578,10 +1577,10 @@ async def _admit_gates(
                 backend_footer_profile = default.profile
             retained_default = ConfigRevision.create(channel, 0, default)
             try:
-                check_backend(retained_default, enabled_backends=policy.enabled_backends)
+                check_backend(retained_default, providers=providers)
             except BackendUnsupported as error:
                 _log_backend_unsupported("retained_default_policy", error)
-                raise _backend_refusal(retained_default, None, policy.enabled_backends) from error
+                raise _backend_refusal(retained_default, None, providers) from error
     mark("config")
 
     # --- Missing config check (before any MA call) ---
@@ -1606,7 +1605,7 @@ async def _admit_gates(
         backend = (
             check_backend(
                 backend_revision,
-                enabled_backends=policy.enabled_backends if selection_enabled else None,
+                providers=providers if selection_enabled else None,
             )
             if backend_revision is not None
             else None
@@ -1616,7 +1615,7 @@ async def _admit_gates(
         raise _backend_refusal(
             backend_revision,
             backend_revision_origin,
-            policy.enabled_backends if selection_enabled else None,
+            providers if selection_enabled else None,
         ) from err
 
     # A channel's self-hosted pin runs a Daimon record, or a Claude agent's source as an
@@ -1652,7 +1651,10 @@ async def _admit_gates(
         )
     selfhosted_harness_id: str | None = None
     if daimon_record:
-        from daimon.core.turn.selfhosted_records import resolve_records
+        from daimon.core.turn.selfhosted_records import (
+            add_environment_record,
+            resolve_records,
+        )
 
         resolve = partial(
             resolve_records,
@@ -1664,22 +1666,31 @@ async def _admit_gates(
         )
         try:
             agent, environment = await resolve()
-        except MAResolverMissError:
-            # A keyless install seeds its defaults as Daimon records on first use.
-            if selfhosted or keyed or dm_agent_name is not None:
+        except MAResolverMissError as first_miss:
+            # What the turn needs is made on first use: the defaults as Daimon records on a
+            # keyless install, the environment's record on a keyed one.
+            if dm_agent_name is not None:
                 raise
-            await reconcile_tenant_defaults(
+            if not keyed:
+                await reconcile_tenant_defaults(
+                    deps.anthropic,
+                    deps.sessionmaker,
+                    deps.defaults_root,
+                    tenant_id=tenant_id,
+                    public_url=deps.public_url,
+                    settings=deps.settings,
+                )
+            elif first_miss.kind != "environment" or not await add_environment_record(
                 deps.anthropic,
                 deps.sessionmaker,
-                deps.defaults_root,
                 tenant_id=tenant_id,
-                public_url=deps.public_url,
-                settings=deps.settings,
-            )
+                name=config.environment_name,
+            ):
+                raise
             try:
                 agent, environment = await resolve()
             except MAResolverMissError as miss:
-                if miss.kind != "agent":
+                if miss.kind != "agent" or selfhosted:
                     raise
                 # Not a Daimon record, so a Managed Agents one the key would reach.
                 raise AdmissionDenied(
@@ -2118,7 +2129,7 @@ async def _admit_gates(
                     ),
                     bound_model=backend_revision.model if backend_revision is not None else None,
                     shared=retained_shared,
-                    enabled_backends=tuple(policy.enabled_backends),
+                    providers=providers,
                     thread=thread_choice,
                     retained_local=retained_revision,
                 )
@@ -2183,15 +2194,13 @@ async def _admit_gates(
                         select, busy_error=PolicyBusyError
                     )
                     backend = (
-                        check_backend(backend_revision, enabled_backends=policy.enabled_backends)
+                        check_backend(backend_revision, providers=providers)
                         if backend_revision is not None
                         else None
                     )
                 except (channel_backend.AgentBackendRefused, BackendUnsupported) as error:
                     _log_backend_unsupported("agent_preference", error)
-                    raise _backend_refusal(
-                        backend_revision, source, policy.enabled_backends, error
-                    ) from error
+                    raise _backend_refusal(backend_revision, source, providers, error) from error
                 backend_revision_origin = source if source != "default" else None
                 if backend_revision is not None:
                     backend_footer_profile = backend_revision.profile
@@ -2225,7 +2234,7 @@ async def _admit_gates(
         try:
             backend = check_backend(
                 backend_revision,
-                enabled_backends=policy.enabled_backends if selection_enabled else None,
+                providers=providers if selection_enabled else None,
             )
         except BackendUnsupported as err:
             _log_backend_unsupported("step_model", err)
@@ -2391,6 +2400,12 @@ async def _admit_gates(
         == effective_model(backend_revision.backend, chosen.model)
     )
     async with deps.sessionmaker() as session:
+        # A self-hosted turn is held to the agent's hosts as it is prepared (`load_turn_setup`);
+        # one on any other provider can't be.
+        if (backend_revision is None or not open_models(backend_revision.backend)) and (
+            await agent_host_rule(session, tenant_id, agent.id) is not None
+        ):
+            raise AdmissionDenied(reason="backend_unsupported", cause="host_rule")
         thread_model = await apply_thread_model(
             session,
             agent=agent,
@@ -3038,6 +3053,7 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
                 or 0.0
             )
         policy = await load_access_policy(session, tenant_id=grant.tenant_id)
+        providers = await configured_providers(session, tenant_id=grant.tenant_id)
         if grant.public_thread:
             policy = with_public_thread_room(
                 policy, channel_id=grant.channel_id, thread_id=grant.thread_id
@@ -3114,13 +3130,13 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
     require_run_agent(policy, grant)
     if deps.backend_selection_enabled and admission.backend_revision is not None:
         try:
-            check_backend(admission.backend_revision, enabled_backends=policy.enabled_backends)
+            check_backend(admission.backend_revision, providers=providers)
         except BackendUnsupported as error:
             _log_backend_unsupported("reauthorize_policy", error)
             raise _backend_refusal(
                 admission.backend_revision,
                 admission.backend_revision_origin,
-                policy.enabled_backends,
+                providers,
             ) from error
     if grant.dm_source is not None and dm_source_limited(
         policy,

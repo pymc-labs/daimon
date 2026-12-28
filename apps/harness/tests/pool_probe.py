@@ -97,6 +97,7 @@ services:
 COMPOSE_ENV = {
     "DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY": TOKEN,
     "HARNESS_POOL_EGRESS_ALLOW": f"{FAKE_HOST}:{FAKE_PORT},{FAKE_HOST}:{GIT_PORT}",
+    "HARNESS_POOL_SPARE": "0",  # the phases count containers and find them by conversation
     "POSTGRES_PASSWORD": "synthetic",
     "DAIMON_MCP__JWT_SECRET": "synthetic",
     "DAIMON_MCP__PUBLIC_URL": "https://daimon.invalid",

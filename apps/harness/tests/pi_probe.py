@@ -26,6 +26,7 @@ from daimon_harness.pi_adapter import (
     pi_files,
     pi_models,
     process_directory,
+    told_files,
 )
 from daimon_harness.providers import Provider
 from daimon_harness.runtime import TurnContext, discard_event
@@ -60,14 +61,13 @@ async def probe(home: Path) -> None:
     binary = shutil.which(os.environ.get("HARNESS_PI_BINARY", "pi"))
     assert binary is not None, "pinned pi binary required"
     models = pi_models(PROVIDER, ENTRY, PROVIDER.base_url, "probe-capability")
-    files = pi_files(
-        models, bridge_manifest(context.work, [], "daimon-continue-probe"), "You are a probe."
-    )
-    with process_directory(home / "pi", files, PI_UID) as directory:
+    manifest = bridge_manifest(context.work, [], "daimon-continue-probe")
+    with process_directory(home / "pi", pi_files(models), PI_UID) as directory:
         pi = await PiProcess.start(
             binary, directory, pi_argv(directory, "probe", "model", None), PI_UID
         )
         try:
+            pi.tell(told_files(manifest, "You are a probe."))
             # "Groups:" ends in a tab and a space even when the list is empty.
             ids = [
                 line.split()[1:]

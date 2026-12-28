@@ -24,12 +24,12 @@ from datetime import datetime
 from typing import Any, Final, Literal, cast
 
 from daimon.core._models import (
-    AccountExternalId,
     GitHubAccessQueue,
     GitHubAccountAccess,
     GitHubRepoFacts,
     TenantGitHubRepo,
 )
+from daimon.core.stores.github_person_identity import rows as identity_rows
 from sqlalchemy import (
     ColumnElement,
     CursorResult,
@@ -50,8 +50,6 @@ from sqlalchemy.orm import InstrumentedAttribute
 
 TABLES: Final[tuple[str, ...]] = ("github_account_access", "github_access_queue")
 """The modelled tables these cover, for the privacy guard (`test_privacy`)."""
-
-_GITHUB: Final = "github"
 
 Level = Literal["none", "read", "write"]
 Visibility = Literal["public", "private", "internal"]
@@ -191,17 +189,10 @@ async def want(
 
 
 def _ties(tenant_id: uuid.UUID) -> Subquery:
+    answer = identity_rows(tenant_id).subquery()
     return (
-        select(
-            AccountExternalId.account_id,
-            AccountExternalId.value.label("number"),
-            AccountExternalId.label.label("login"),
-        )
-        .where(
-            AccountExternalId.tenant_id == tenant_id,
-            AccountExternalId.kind == _GITHUB,
-            AccountExternalId.status == "active",
-        )
+        select(answer.c.account_id, answer.c.number, answer.c.login)
+        .where(answer.c.status == "active", answer.c.number.is_not(None))
         .subquery()
     )
 

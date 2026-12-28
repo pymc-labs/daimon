@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -69,13 +70,14 @@ def test_the_list_says_what_a_call_asking_for_no_thinking_sends() -> None:
     provider = load_registry({"OPENROUTER_API_KEY": "k"}, NOW).providers["openrouter"]
     mandatory = {"mandatory": True, "supported_efforts": ["max", "high", "low"]}
     rows: list[JsonValue] = [
-        {"id": "a/default-on", "reasoning": {"mandatory": False, "default_enabled": True}},
+        {"id": "a/optional", "reasoning": {"mandatory": False, "default_enabled": True}},
         {"id": "a/mandatory", "reasoning": mandatory},
         {"id": "a/off", "reasoning": {"mandatory": False, "default_enabled": False}},
         {"id": "a/silent"},
     ]
     assert quiet_efforts(provider, {"data": rows}) == {
-        "openrouter/a/default-on": "none",
+        "openrouter/a/optional": "none",
+        "openrouter/a/off": "none",
         "openrouter/a/mandatory": "low",
     }
 
@@ -235,7 +237,12 @@ class Clock:
         return self.now
 
 
-def make_catalog(tmp_path: Path, upstream: Upstream, clock: Callable[[], datetime]) -> Catalog:
+def make_catalog(
+    tmp_path: Path,
+    upstream: Callable[[httpx.Request], httpx.Response]
+    | Callable[[httpx.Request], Awaitable[httpx.Response]],
+    clock: Callable[[], datetime],
+) -> Catalog:
     registry = load_registry({"OPENROUTER_API_KEY": "sk-live-key"}, NOW)
     return Catalog(
         registry,
@@ -331,6 +338,145 @@ async def test_cache_file_survives_a_restart_and_follows_the_provider_config(
     )
     assert other.snapshots == {}, "a cache for another base URL is not trusted"
     await other.client.aclose()
+
+
+HOSTED: dict[str, JsonValue] = {
+    "id": "acme/big",
+    "supported_parameters": ["tools"],
+    "context_length": 100_000,
+    "pricing": {"prompt": "0.000001", "completion": "0.000002"},
+}
+
+
+def endpoint(tag: str, **changes: JsonValue) -> dict[str, JsonValue]:
+    return {
+        "tag": tag,
+        "provider_name": tag.partition("/")[0].title(),
+        "service_tier": None,
+        "context_length": 100_000,
+        "max_completion_tokens": None,
+        "supported_parameters": ["tools"],
+        "pricing": {"prompt": "0.000001", "completion": "0.000002"},
+        **changes,
+    }
+
+
+async def test_a_gateways_hosts_are_listed_with_their_limits_and_refreshed(tmp_path: Path) -> None:
+    dear: JsonValue = {"prompt": "0.000015", "completion": "0.000003"}
+    endpoints = [
+        endpoint("plain"),
+        endpoint("clean/fp8", context_length=64_000, max_completion_tokens=8000),
+        endpoint("clean/fast", service_tier="priority", pricing=dear),
+        endpoint("clean/int4", pricing=dear),
+        endpoint("safety/zdr"),
+        endpoint("toolless", supported_parameters=[]),
+        endpoint("mixed/fp8"),
+        endpoint("mixed/unpriced", pricing={}),
+    ]
+    private: list[JsonValue] = [
+        {"model_id": "acme/big", "tag": "clean/fp8", "safety_retention": False},
+        {"model_id": "acme/big", "tag": "safety/zdr", "safety_retention": True},
+        {"model_id": "acme/other", "tag": "plain", "safety_retention": False},
+    ]
+    down = False
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/api/v1")
+        if path == "/models":
+            return httpx.Response(200, json={"data": [HOSTED, {**HOSTED, "id": "acme/alias"}]})
+        assert "authorization" not in request.headers, "a public list is asked without the key"
+        if down:
+            return httpx.Response(500)
+        if path == "/endpoints/zdr":
+            return httpx.Response(200, json={"data": private})
+        if path == "/models/acme/big/endpoints":
+            return httpx.Response(200, json={"data": {"endpoints": endpoints}})
+        return httpx.Response(404, json={"error": {"code": 404}})
+
+    clock = Clock()
+    catalog = make_catalog(tmp_path, upstream, clock)
+    first = await catalog.get()
+    assert first.hosts_pending and [m.hosts for m in first.models] == [None, None], "listed at once"
+    assert catalog.hosting is not None
+    await catalog.hosting
+    listed = await catalog.get()
+    assert not listed.hosts_pending, "every model's hosts are read, or known to have none"
+    alias, big = listed.models
+    assert alias.hosts is None, "a model with no hosts of its own takes no choice"
+    clean, plain, safety = big.hosts or []
+    assert [h.slug for h in (clean, plain, safety)] == ["clean", "plain", "safety"], (
+        "a host with an endpoint nobody can price is not offered"
+    )
+    assert (clean.input_multiplier, clean.output_multiplier) == ("15", "1.5"), "its dearest rate"
+    assert (clean.context_window, clean.max_output_tokens) == (64_000, 8000)
+    assert [h.no_retention for h in (clean, plain, safety)] == [True, False, False]
+
+    down = True
+    for hours, kept in ((2, True), (5, False)):
+        clock.now += timedelta(hours=hours)
+        await catalog.get()
+        assert catalog.background is not None
+        await catalog.background
+        assert catalog.hosting is not None
+        await catalog.hosting
+        found = {m.id: m for m in (await catalog.get()).models}["openrouter/acme/big"].hosts
+        assert (found is not None) is kept, "an unread host list is trusted for six hours"
+    await catalog.close()
+
+
+async def test_a_list_that_lands_while_hosts_are_read_gets_its_hosts_too(tmp_path: Path) -> None:
+    listed, answer = [HOSTED], asyncio.Event()
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/api/v1")
+        if path == "/models":
+            return httpx.Response(200, json={"data": listed})
+        await answer.wait()
+        if path == "/endpoints/zdr":
+            return httpx.Response(200, json={"data": []})
+        return httpx.Response(200, json={"data": {"endpoints": [endpoint("plain")]}})
+
+    clock = Clock()
+    catalog = make_catalog(tmp_path, upstream, clock)
+    await catalog.get()
+    listed.append({**HOSTED, "id": "acme/new"})
+    clock.now += timedelta(hours=2)
+    await catalog.get()
+    assert catalog.background is not None and catalog.hosting is not None
+    await catalog.background
+    assert (await catalog.get()).hosts_pending
+    answer.set()
+    await catalog.hosting
+    models = (await catalog.get()).models
+    assert [[h.slug for h in m.hosts or []] for m in models] == [["plain"], ["plain"]]
+    await catalog.close()
+
+
+async def test_a_host_read_that_breaks_never_stops_the_next_one(tmp_path: Path) -> None:
+    broken = True
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/api/v1")
+        if path == "/models":
+            return httpx.Response(200, json={"data": [HOSTED]})
+        if broken:
+            raise RuntimeError("synthetic: anything a host read may raise")
+        if path == "/endpoints/zdr":
+            return httpx.Response(200, json={"data": []})
+        return httpx.Response(200, json={"data": {"endpoints": [endpoint("plain")]}})
+
+    clock = Clock()
+    catalog = make_catalog(tmp_path, upstream, clock)
+    for expected in (None, ["plain"]):
+        await catalog.get()
+        if catalog.background is not None:
+            await catalog.background
+        assert catalog.hosting is not None
+        await catalog.hosting
+        (model,) = (await catalog.get()).models
+        assert (model.hosts and [h.slug for h in model.hosts]) == expected
+        broken, clock.now = False, clock.now + timedelta(hours=2)
+    await catalog.close()
 
 
 async def test_listed_models_need_no_network(tmp_path: Path) -> None:

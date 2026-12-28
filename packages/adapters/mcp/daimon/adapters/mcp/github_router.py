@@ -41,6 +41,7 @@ from daimon.core import github_router_tokens as router_tokens
 from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, GITHUB_ROUTER_PATH
 from daimon.core.stores import github_router_sessions as router_sessions
+from daimon.core.stores.github_access import AskerNotKnown, asker_or_unknown
 from daimon.core.stores.security_audit import append_event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.background import BackgroundTask
@@ -204,7 +205,10 @@ class CoreRouterBackend:
                 session, caller.router_session_id, fernet=self._fernet, now=now
             )
             grants = await router_tokens.load_grant_view(
-                session, tenant_id=caller.tenant_id, agent_id=caller.agent_id
+                session,
+                tenant_id=caller.tenant_id,
+                agent_id=caller.agent_id,
+                asker=asker_or_unknown(caller.account_id, AskerNotKnown.ROUTER_SESSION),
             )
         scopes = [router_tokens.resolve_call(call.name, call.arguments) for call in calls]
         decision = router_tokens.choose_batch_token(

@@ -12,8 +12,10 @@ from typing import Any
 from unittest.mock import patch
 
 import httpx
+import pytest
 from daimon.adapters.web.card_listener import NoticeListener
 from daimon.core.credential_requests import mint_request_token
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores.agent_files import get_agent_file
@@ -22,11 +24,14 @@ from daimon.core.stores.credential_requests import (
     get_credential_request_by_idempotency_key,
 )
 from daimon.core.stores.domain import CredentialRequestRow, WebMessageBlocks
+from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.web_notices import WebCredentialNotice, send_web_notice
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.prepare import PreparedTurn, bind_session
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
+from mux.contracts.ids import ModelRef, Provider
+from mux.contracts.resources import AgentSpec
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -55,6 +60,7 @@ async def _request(
     ws: Workspace,
     thread_id: uuid.UUID,
     requested_work: str | None = "log my hours",
+    target: str = AGENT_ID,
 ) -> CredentialRequestRow:
     now = datetime.now(UTC)
     async with factory.begin() as session:
@@ -63,7 +69,7 @@ async def _request(
             token=mint_request_token(),
             kind="env",
             tenant_id=ws.tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=ws.tenant_id, ma_agent_id=AGENT_ID),
+            agent_id=derive_agent_uuid(tenant_id=ws.tenant_id, ma_agent_id=target),
             account_id=ws.person.account_id,
             target=KEY,
             mcp_server_url=None,
@@ -71,7 +77,7 @@ async def _request(
             channel_id=f"web:{thread_id}",
             expires_at=now + timedelta(minutes=30),
             idempotency_key=uuid.uuid4(),
-            target_ma_agent_id=AGENT_ID,
+            target_ma_agent_id=target,
             target_name="Daimon",
             requested_work=requested_work,
             responder_name="Daimon",
@@ -88,10 +94,19 @@ async def _chat(
     script: Any,
     requested_work: str | None = "log my hours",
     ran: list[tuple[Admission, dict[str, Any]]] | None = None,
+    record: Provider | None = None,
 ) -> tuple[Any, list[str], Workspace]:
     """Run `script(client, sid, turns)`; the first turn raises a credential card.
-    `ran` gets how each turn was admitted and run."""
+    `ran` gets how each turn was admitted and run; `record` has the card ask for an agent
+    Daimon stores itself, on that provider."""
     ws = await funded_workspace(factory)
+    target = AGENT_ID
+    if record is not None:
+        spec = AgentSpec(name="Own", model=ModelRef(provider=record, id="m"))
+        made = await SelfHostedAgents(factory).create(
+            owned_scope(ws.tenant_id, None), spec, key="a"
+        )
+        target = made.ref.id
     turns = build_turns(factory, build_turn_router(str(ws.tenant_id)), tmp_path)
     token = await signed_in(factory, ws.person)
     asked: list[str] = []
@@ -102,7 +117,7 @@ async def _chat(
             ran.append((prepared.admission, kw))
         if len(asked) == 1:
             thread_id = uuid.UUID(kw["thread_id"].removeprefix("web:"))
-            row = await _request(factory, ws, thread_id, requested_work)
+            row = await _request(factory, ws, thread_id, requested_work, target)
             notice = WebCredentialNotice(thread_id=kw["thread_id"], request_id=row.idempotency_key)
             await turns.credentials.raise_card(notice)
             said = _text("I need a key.")
@@ -179,6 +194,25 @@ async def test_saving_stores_the_value_and_resumes_the_work(
         )
     assert saved is not None and saved.content == VALUE, "the value is in the agent's vault"
     assert leaked == 0, "the value is never in a message"
+
+
+@pytest.mark.parametrize("provider", ["selfhosted", "openai"])
+async def test_a_key_is_saved_for_an_agent_daimon_stores_itself(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    provider: Provider,
+) -> None:
+    async def script(client: httpx.AsyncClient, sid: str, first: httpx.Response) -> Any:
+        card = [e for _, e in sse_frames(first.text)][-1]["message"]["card"]
+        return await client.post(
+            f"/api/chat/sessions/{sid}/cards/{card['id']}", json={"answer": "save", "value": VALUE}
+        )
+
+    saved, asked, _ = await _chat(web_client, db_session_factory, tmp_path, script, record=provider)
+
+    assert saved.status_code == 200, saved.text
+    assert f"[form] {KEY} was saved." in asked[-1], "the work resumes"
 
 
 async def test_the_work_a_saved_key_resumes_is_no_persons_message(

@@ -15,7 +15,6 @@ from collections.abc import Iterable, Mapping
 from functools import cached_property
 from typing import Any, Final, Literal, Self, cast
 
-from mux.contracts.ids import Provider
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 ChannelReaders = Literal["any", "inside", "own"]
@@ -91,6 +90,9 @@ _LEGACY_KEYS = frozenset(
         "agent_channel_pins",
     }
 )
+
+# `dm_memory_read_only` is a feature value now; an older stored policy may still carry it.
+_RETIRED_KEYS = frozenset({"dm_memory_read_only"})
 
 
 def _ids(data: dict[str, Any], key: str) -> list[str]:
@@ -230,10 +232,6 @@ class TenantAccessPolicy(BaseModel):
     agent_rules: dict[str, AgentRule] = Field(default_factory=dict)
     # Agent id -> its own Approvals; it sits between the workspace and the channel rules.
     agent_approvals: dict[str, AgentApprovals] = Field(default_factory=dict)
-    enabled_backends: tuple[Provider, ...] = ("anthropic",)
-    # Whether an admin chose `enabled_backends`. False: the tenant follows the
-    # deployment default (`daimon.core.provider_keys`), resolved when it is loaded.
-    backends_explicit: bool = False
     # Computed from the stored Discord room facts when a policy is loaded, never stored
     # and never dumped (`attach_automatic_rules`). A narrow room reads `inside`; a room
     # known open is `OPEN_RULE`. Read only through `daimon.core.permissions`.
@@ -301,16 +299,11 @@ class TenantAccessPolicy(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _given_backends_are_explicit(cls, data: object) -> object:
+    def _without_retired_fields(cls, data: object) -> object:
+        """An older saved policy may still carry a field that is a feature value now."""
         if not isinstance(data, dict):
             return data
-        # `dm_memory_read_only` is a feature value now; an older stored policy may still carry it.
-        fields = {
-            k: v for k, v in cast("dict[str, Any]", data).items() if k != "dm_memory_read_only"
-        }
-        if "enabled_backends" in fields and "backends_explicit" not in fields:
-            return {**fields, "backends_explicit": True}
-        return fields
+        return {k: v for k, v in cast("dict[str, Any]", data).items() if k not in _RETIRED_KEYS}
 
     @model_validator(mode="before")
     @classmethod
@@ -351,13 +344,6 @@ class TenantAccessPolicy(BaseModel):
         if not set(self.team_role_ids) <= set(self.internal_role_ids):
             raise ValueError("team roles must also be internal roles")
         return self
-
-    @field_validator("enabled_backends")
-    @classmethod
-    def _backend_allowlist(cls, backends: tuple[Provider, ...]) -> tuple[Provider, ...]:
-        if "anthropic" not in backends or len(set(backends)) != len(backends):
-            raise ValueError("backend allowlist requires Anthropic and unique selections")
-        return backends
 
     @model_validator(mode="before")
     @classmethod

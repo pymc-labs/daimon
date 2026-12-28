@@ -1,0 +1,1 @@
+- **GitHub account pairing.** Workspace admins can pair a chat person with a GitHub account from the CLI. A person's own sign-in takes precedence, and removing it leaves an admin pairing in place.

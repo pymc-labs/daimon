@@ -1,0 +1,1 @@
+- **Self-hosted models are shown by name.** The working card, notices and the web app say "DeepSeek V4.1 Flash 1214" instead of the model's full path, and the web app's chat and admin lists name every provider's models the same way.

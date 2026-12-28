@@ -29,6 +29,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..harness import auth_identity, discord_turn_origin
 
+pytestmark = pytest.mark.usefixtures("provider_keys")
+
 _RESPONDER_ID = "agt_daimon"
 _CHAT_SESSION = "chat-session-1"
 
@@ -224,9 +226,8 @@ async def _openai_pick(monkeypatch, sessionmaker, tenant_id, account_id, *, admi
     from daimon.core.thread_model_switch import ThreadPick
 
     service = AgentBackendService(sessionmaker, enabled=True)
-    owner = BackendActor(tenant_id, account_id, Subject(is_admin=True))
-    policy = await service.tenant_policy(tenant_id)
-    await service.set_tenant_allowlist(tenant_id, ("anthropic", "openai"), policy.revision, owner)
+    BackendActor(tenant_id, account_id, Subject(is_admin=True))
+    await service.tenant_policy(tenant_id)
     agent = BackendAgent(
         tenant_id=tenant_id,
         agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=_RESPONDER_ID),
