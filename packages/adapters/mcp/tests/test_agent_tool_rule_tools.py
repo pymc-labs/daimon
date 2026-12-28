@@ -195,6 +195,11 @@ async def test_a_rule_on_a_tool_listed_for_one_person_is_not_named_but_can_be_cl
     for key in hidden:
         await _clear(runtime, admin, "shared", key)
 
+    for change in (_set(runtime, admin, "shared", f"{hidden[0]}0", "deny"),
+                   _clear(runtime, admin, "shared", "records/tool not shown")):  # fmt: skip
+        with pytest.raises(ToolError, match="rule is not here"):
+            await change
+
     assert sorted(key.partition("/")[0] for key in hidden) == ["records", "remote"]
     assert shown.keys() - set(hidden) == {"records/*"}
     assert await keys() == {**dict.fromkeys(hidden), "records/*": "deny"}, "each stays its own"

@@ -1256,14 +1256,14 @@ def _check_rules(
     bound: bool | None = None,
 ) -> None:
     """A tool the step counts on that its agent's own tool rules refuse or ask about (a company
-    data tool's is `_check_data_tools`'s). An
+    data tool's is `_check_data_tools`'s; of one it cannot call, no word of a rule). An
     agent step may ask, and publishing answers for its approved tools, so it only warns. An
     Action cannot ask: a refused tool never runs (even after an approval that binds it), and
     an ask only an approval that binds it answers, so those are errors."""
     rules = catalog.rules.get(agent, {})
     for tool in named_tools(node):
         rule = rules.get(tool)
-        if rule is None or tool in data_tools(catalog):
+        if rule is None or tool in data_tools(catalog) or not offers(catalog.agents[agent], tool):
             continue
         if rule == "ask" and isinstance(node, AgentNode) and preapproved(node, tool):
             continue

@@ -536,6 +536,38 @@ async def test_publishing_tells_nobody_what_a_server_lists_for_another(
     assert [p.code for p in checked.errors if p.node == "a"] == codes, checked.errors
 
 
+@pytest.mark.parametrize(
+    ("only", "ruled", "codes"),
+    [
+        ("u2", False, ["unknown_tool"]),
+        ("u2", True, ["unknown_tool"]),
+        ("u1", True, ["agent_rule"]),
+    ],
+)
+async def test_a_step_that_names_a_tool_not_listed_for_them_learns_of_no_rule_on_it(
+    db_session: AsyncSession, only: str, ruled: bool, codes: list[str]
+) -> None:
+    nodes = _step(tools=["records/search"], next="f") | {"f": {"kind": "finish"}}
+    world, records, _, _ = await _of_people(db_session, nodes, search=only)
+    if ruled:
+        async with world.sm.begin() as session:
+            await agent_tool_rules.set_rule(
+                session, tenant_id=world.tenant_id, agent_id=AGENT, agent_name="helper",
+                tool_key="records/search", channel_id=None, server_url=records.conn.url,
+                rule="deny", set_by="admin", actor=Subject(is_admin=True),
+            )  # fmt: skip
+
+    async def agents() -> list[Any]:
+        return [ma_agent(id=AGENT, name="helper", tenant_id=world.tenant_id)]
+
+    who = Who(world.tenant_id, world.owner)
+    env = service.Env(world.sm, world.settings, who, NOW, agents=agents, connections=records.deps)
+    draft = await service.get_draft(env, world.workflow_id)
+    found = await service.validate(env, world.workflow_id, draft.spec)
+
+    assert [p.code for p in (*found.errors, *found.warnings) if p.node == "a"] == codes
+
+
 @pytest.mark.parametrize(("only", "runs_"), [("u1", True), ("u2", False)])
 async def test_a_step_runs_what_the_server_lists_for_its_person_and_signs_its_workflow(
     db_session: AsyncSession, only: str, runs_: bool

@@ -144,13 +144,14 @@ class Listing(BaseModel):
 
 class Can(BaseModel):
     """`admin`: decide for everyone (tool levels, no question first), for an admin and whoever
-    added it; `stop`: take back the reader's own yes."""
+    added it; `stop`: take back the reader's own yes; `remove`: `manage.remove_refusal`."""
 
     edit: bool
     resume: bool
     stop: bool
     outside: bool
     admin: bool
+    remove: bool
 
 
 class Connection(Row):
@@ -444,6 +445,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                 stop=found.can_stop,
                 outside=rules_over(actor, conn) and not conn.kept_to_spaces and not conn.withdrawn,
                 admin=found.can_set_tools,
+                remove=manage.remove_refusal(actor, conn) is None,
             ),
             note=found.note,
         )

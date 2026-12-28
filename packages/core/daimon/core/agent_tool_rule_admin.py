@@ -19,7 +19,7 @@ from daimon.core.connections.calls import CallDeps, own_tools, tool_names
 from daimon.core.connections.model import lists_per_person
 from daimon.core.connections.people import person_of
 from daimon.core.connections.review import INSTRUCTIONS
-from daimon.core.connections.rule_names import as_shown, key_of
+from daimon.core.connections.rule_names import NoSuchRule, as_shown, key_of
 from daimon.core.stores import agent_tool_rules as store
 from daimon.core.stores import connection_moves
 from daimon.core.stores import connections as connection_store
@@ -122,9 +122,12 @@ async def set_agent_rule(
     target = await load_target(deps, actor=actor, ma_agent_id=ma_agent_id)
     require_setup(target, "Tool rules")
     async with deps.session_factory.begin() as session:
-        key = await key_of(
-            session, tool, tenant_id=actor.tenant_id, agent_id=target.agent.id, channel_id=None
-        )
+        try:
+            key = await key_of(
+                session, tool, tenant_id=actor.tenant_id, agent_id=target.agent.id, channel_id=None
+            )
+        except NoSuchRule as exc:
+            raise AgentEditError(str(exc), kind="not_found") from exc
         existing = await store.get_rule(
             session,
             tenant_id=actor.tenant_id,

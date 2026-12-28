@@ -18,8 +18,9 @@ from daimon.core.call_place import CallPlace
 from daimon.core.connections import calls, declared, manage, review
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, agent_use
 from daimon.core.connections.model import Actor, Done, Person, Refused
+from daimon.core.connections.rule_names import rule_names
 from daimon.core.connections.turn_line import _titles  # pyright: ignore[reportPrivateUsage]
-from daimon.core.connections.views import detail
+from daimon.core.connections.views import detail, listing
 from daimon.core.stores import connection_moves
 from daimon.core.stores import connections as store
 from daimon.core.stores.security_audit import append_event
@@ -173,6 +174,7 @@ async def test_what_no_single_person_reads_names_no_such_tool(office: Office) ->
     shown = repr((page, kinds, titles))
     assert not [secret for secret in SECRETS if secret in shown], shown
     assert named == [], "a guessed name finds nothing"
+    assert [each.kind for each in kinds] == ["Records/share"], "no kind is a tool not shown"
     assert "records" in titles
 
 
@@ -282,3 +284,39 @@ async def test_only_levels_are_stored_and_stay_once_it_answers_everyone_alike(
         RAISE: (None, True), review.INSTRUCTIONS: (None, True),
     }, "a level is stored with no words; the rest is an earlier release's"  # fmt: skip
     assert await stored() == {SHARED: (level, False), PAY: ("none", False)}
+
+
+async def test_one_taken_away_stays_so_that_its_record_names_no_such_tool(office: Office) -> None:
+    """Without its row nothing says its tools were listed per person. An ordinary connection goes,
+    and what was used of it keeps its name."""
+    records, conn, now = office.records, office.records.conn, datetime.now(UTC)
+    sessions, ben = records.sessions, Actor(office.ben, admin=True)
+    async with sessions.begin() as session:
+        docs = await store.create_connection(
+            session, tenant_id=conn.tenant_id, key="docs", name="Docs",
+            url="https://docs.example.com/mcp", sign_in="none", signed_server=None,
+            added_by=office.ben.account_id,
+        )  # fmt: skip
+    await calls.record(
+        sessions, office.ana, connection_key="docs", connection_id=docs.id, tool="search",
+        reason="ran",
+    )  # fmt: skip
+    identity = records.deps.upstream.identity
+    await declared.refresh(sessions, identity.model_copy(update={"servers": []}))
+
+    stays = await manage.remove(records.deps.changes, ben, conn.id)
+    goes = await manage.remove(records.deps.changes, ben, docs.id)
+
+    assert isinstance(stays, Refused) and "records stays here, turned off" in stays.text, stays
+    assert isinstance(goes, Done), goes
+    assert await listing(sessions, Actor(office.ana, admin=False), now=now) == [], "admins only"
+    uses = await record_of_the_workspace(office, office.ben)
+    async with sessions() as session:
+        trail = await audit_trail.list_entries(session, tenant_id=conn.tenant_id)
+        kinds = await audit_trail.list_kinds(session, tenant_id=conn.tenant_id)
+        rules = await rule_names(session, tenant_id=conn.tenant_id)  # the channel history's too
+    shown = repr((uses, trail, kinds, rules.ruled(f"records/{PAY}", conn.url)))
+    assert not [secret for secret in SECRETS if secret in shown], shown
+    assert "docs/search" in {k.kind for k in kinds} and "tool='search'" in repr(uses), (
+        "an ordinary one's"
+    )

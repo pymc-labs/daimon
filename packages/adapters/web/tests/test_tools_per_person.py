@@ -9,7 +9,7 @@ from daimon.core.authz import Subject
 from daimon.core.connections import calls
 from daimon.core.connections.model import Person
 from daimon.core.platform_names import ChannelSighting
-from daimon.core.stores import agent_tool_rules, web_audit
+from daimon.core.stores import agent_tool_rules, connections, web_audit
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.platform_names import upsert_channel_names
 from daimon.core.stores.tenants import get_tenant
@@ -132,6 +132,19 @@ async def test_no_page_shows_one_persons_tools_to_another(
             },
         )  # fmt: skip
         trail = (await a.get("/api/admin/audit")).text
+        # A handle that no rule here has: of another place, and one never given out.
+        number = rule_there["tool"].rpartition(" ")[2]
+        for where in (rules, "/api/channels/c1/tool-rules"):
+            for handle in (f"records/tool not shown {number}0", "records/tool not shown"):
+                gone = await a.put(
+                    where, headers=OWN,
+                    json={"agent": "helper", "tool": handle, "rule": "deny", "expected_revision": 0},
+                )  # fmt: skip
+                assert gone.status_code == 404 and "rule is not here" in gone.text, gone.text
+        async with factory.begin() as session:
+            await connections.withdraw_signed(session, declared=[])
+        removed = await a.delete(f"{BASE}/{records.conn.id}", headers=OWN)
+        left = {page: (await a.get(page)).text for page in pages}
     async with agent_client(
         agents, tenant.id, factory, tokens[0], settings=records.deps.settings, anthropic=None
     ) as alone:
@@ -144,4 +157,8 @@ async def test_no_page_shows_one_persons_tools_to_another(
     assert uses.status_code == 200 and "tool not shown" in uses.text, "with no way to ask it"
     assert "read_pay" not in uses.text
     assert refused.status_code == 422, refused.text
+    assert removed.status_code == 422 and "stays here, turned off" in removed.text, removed.text
+    assert '"remove":false' in left[pages[0]], "so nobody is offered it"
+    assert [p for p in (pages[1], pages[4], pages[6]) if "tool not shown" not in left[p]] == []
+    assert not [p for p, text in left.items() if "read_pay" in text], left
     assert done.status_code == 200, done.text

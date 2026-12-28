@@ -561,12 +561,18 @@ async def _set_paused(
 
 def remove_refusal(actor: Actor, conn: ConnectionRow) -> Refused | None:
     """Why this person may not remove the connection. One the operator's settings name would
-    come back, so it is theirs to take away first."""
+    come back, so it is theirs to take away first. One that lists tools per person stays for good:
+    only its row says that its records and rules may not name a tool (`calls.tool_names`)."""
     if not manages(actor, conn):
         return Refused(NOT_YOURS)
     if conn.signed_server is not None and not conn.withdrawn:
         return Refused(
             f"{conn.name} is set up by whoever runs Daimon. Ask them to take it away, or pause it."
+        )
+    if lists_per_person(conn):
+        return Refused(
+            f"{conn.name} stays here, turned off, so that its record keeps private which tools "
+            "were shown to whom."
         )
     return None
 

@@ -228,7 +228,7 @@ function detail(r: Rec): Connection {
     tools: (manage ? r.tools : hidden ? [] : r.tools.filter((t) => levelOf(t) !== "none" && !t.instructions)).map(({ level, ...t }) => ({ ...t, level: level ?? levelOf({ ...t, level }), default: level === null })),
     skill_list: hidden ? [] : r.skill_list, knowledge: hidden ? [] : r.knowledge, outside: !!r.outside, only_in: rules(r) ? r.only_in ?? null : null,
     can: {
-      edit: manage, resume: rules(r) || (mine && !r.paused), admin: rules(r),
+      edit: manage, remove: manage && (!r.signed_server || !!r.withdrawn), resume: rules(r) || (mine && !r.paused), admin: rules(r),
       stop: reaches(r, m.id) && !(asks || r.preapproved || r.sign_in === "person") && !mine, outside: rules(r) && !r.kept && !r.withdrawn,
     },
     note: connectionsMode() === "down" ? `${r.name} did not answer. Try again in a moment.` : null,

@@ -17,7 +17,7 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_servers import server_url
 from daimon.core.authz import Action, Place, authorize
 from daimon.core.channel_settings import connection_urls, rule_counts
-from daimon.core.connections.rule_names import as_shown, key_of, rule_names
+from daimon.core.connections.rule_names import NoSuchRule, as_shown, key_of, rule_names
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.security_audit import record_authz_denial, record_policy_decision
 from daimon.core.stores import agent_tool_rules as store
@@ -71,6 +71,21 @@ async def _agent(runtime: McpRuntime, auth: AuthIdentity, name: str) -> BetaMana
     if agent is None:
         raise ToolError(f"No agent named {name!r} here.")
     return agent
+
+
+async def _key(
+    session: AsyncSession,
+    auth: AuthIdentity,
+    agent: BetaManagedAgentsAgent,
+    shown: str,
+    channel_id: str | None,
+) -> str:
+    try:
+        return await key_of(
+            session, shown, tenant_id=auth.tenant_id, agent_id=agent.id, channel_id=channel_id
+        )
+    except NoSuchRule as exc:
+        raise ToolError(f"{exc} Nothing was changed.") from exc
 
 
 async def _server_url(
@@ -131,9 +146,7 @@ async def _set(
     agent = await _agent(runtime, auth, agent_name)
     try:
         async with runtime.session_factory.begin() as session:
-            key = await key_of(
-                session, tool_key, tenant_id=auth.tenant_id, agent_id=agent.id, channel_id=channel
-            )
+            key = await _key(session, auth, agent, tool_key, channel)
             url = await _server_url(session, auth.tenant_id, agent, key)
             row = await store.set_rule(
                 session,
@@ -169,9 +182,7 @@ async def _clear(
     agent = await _agent(runtime, auth, agent_name)
     try:
         async with runtime.session_factory.begin() as session:
-            key = await key_of(
-                session, tool_key, tenant_id=auth.tenant_id, agent_id=agent.id, channel_id=channel
-            )
+            key = await _key(session, auth, agent, tool_key, channel)
             existing = await store.get_rule(
                 session,
                 tenant_id=auth.tenant_id,
