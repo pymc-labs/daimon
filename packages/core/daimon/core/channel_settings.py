@@ -398,8 +398,10 @@ def pin_target(value: str, offer: ModelOffer) -> ModelRef:
     try:
         model = catalog_model(value, offer=offer)
         agent_selection(model.provider, model.id)
-    except (AgentBackendRefused, AmbiguousModel) as exc:
-        line = refusal_card(exc)[0] if isinstance(exc, AgentBackendRefused) else str(exc)
+    except AmbiguousModel as named:
+        raise ChannelChangeRefused(f"{named} Nothing was changed.", kind="invalid") from named
+    except AgentBackendRefused as exc:
+        line = refusal_card(exc)[0]
         raise ChannelChangeRefused(f"{line} Nothing was changed.", kind="invalid") from exc
     if model.provider == DEFAULT_BACKEND:
         raise ChannelChangeRefused(
