@@ -511,7 +511,12 @@ async def test_named_delivery_retries_and_uses_captured_recipients(
 
 @pytest.mark.parametrize("kind, named", [("legal", True), ("future", False), (None, False)])
 async def test_only_a_known_model_hold_with_captured_people_uses_private_table(
-    db_nullpool_engine: AsyncEngine, db_clean: None, kind: str | None, named: bool
+    db_nullpool_engine: AsyncEngine,
+    db_clean: None,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    kind: str | None,
+    named: bool,
 ) -> None:
     sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     async with sessions() as session, session.begin():
@@ -574,6 +579,12 @@ async def test_only_a_known_model_hold_with_captured_people_uses_private_table(
         assert "Contract text" not in sealed and "terms.pdf" not in sealed
         assert "model-hold" in sealed
         assert not await due_lead_notices(sessions, fernet, now=datetime.now(UTC))
+        emitted = capsys.readouterr()
+        log_text = caplog.text + emitted.out + emitted.err
+        assert all(
+            secret not in log_text
+            for secret in ("person@example.test", "terms.pdf", "Contract text with secret details")
+        )
     else:
         assert held is None and ordinary is not None
 
