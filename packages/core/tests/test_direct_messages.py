@@ -17,6 +17,7 @@ from daimon.core.stores.domain import Role
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.turn_fakes import deps_for
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -201,19 +202,18 @@ async def _watch(monkeypatch: pytest.MonkeyPatch, db: _FencePing, held: list[boo
     async def fence_held(_session: object, _fence: object) -> bool:
         return held.pop(0)
 
-    monkeypatch.setattr(direct_messages, "_FENCE_CHECK_S", 0.01)
     monkeypatch.setattr(direct_messages, "fence_held", fence_held)
     fence = OwnerDmFence("discord", "42", 1, db)  # type: ignore[arg-type]
-    async with asyncio.timeout(None) as stop:
-        await asyncio.wait_for(
-            direct_messages._watch_fence(SimpleNamespace(sessionmaker=session), fence, stop),  # type: ignore[arg-type]
-            2,
+    async with asyncio.timeout(None) as stop, hang_limit("the direct message fence watcher"):
+        await direct_messages._watch_fence(  # type: ignore[arg-type]
+            SimpleNamespace(sessionmaker=session), fence, stop
         )
     return fence
 
 
 async def test_the_fence_watcher_pings_the_fence_connection_each_check(
     monkeypatch: pytest.MonkeyPatch,
+    fast_dm_fence_check: None,
 ) -> None:
     db = _FencePing()
     fence = await _watch(monkeypatch, db, [True, True, False])
@@ -223,6 +223,7 @@ async def test_the_fence_watcher_pings_the_fence_connection_each_check(
 
 async def test_the_fence_watcher_treats_a_dead_fence_connection_as_lost(
     monkeypatch: pytest.MonkeyPatch,
+    fast_dm_fence_check: None,
 ) -> None:
     fence = await _watch(monkeypatch, _FencePing(OSError("connection closed")), [True])
     assert fence.lost.is_set(), "two failed pings in a row mean the hold is gone"
@@ -230,6 +231,7 @@ async def test_the_fence_watcher_treats_a_dead_fence_connection_as_lost(
 
 async def test_the_fence_watcher_survives_one_failed_ping(
     monkeypatch: pytest.MonkeyPatch,
+    fast_dm_fence_check: None,
 ) -> None:
     db = _FencePing(TimeoutError(), fails=1)
     fence = await _watch(monkeypatch, db, [True, True, False])

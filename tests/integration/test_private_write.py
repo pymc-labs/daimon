@@ -1230,7 +1230,7 @@ class DiscordHTTP:
 
 
 @pytest.fixture
-async def private_chat(world, monkeypatch) -> Callable:
+async def private_chat(world, monkeypatch, approval_card_work_budget) -> Callable:
     """The Discord bot's private-chat entry over the world's sessions, provider and Discord."""
     built = []
 

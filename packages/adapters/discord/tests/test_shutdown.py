@@ -37,6 +37,7 @@ from daimon.core.stores.discord_gateway_lease import GatewayLease
 from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.running import RunningTurns
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.turn_fakes import deps_for
 from discord.ext import commands
 from sqlalchemy import Engine, text
@@ -533,7 +534,7 @@ async def test_drain_keeps_live_approval_edits_until_close(drain_poll, card_case
     await bot.add_cog(ClosingCog())
     bot._processing.add(789)
     try:
-        async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        async with hang_limit("Discord shutdown"), asyncio.TaskGroup() as tasks:
             running = tasks.create_task(card.run())
             await card.ack.wait()
             button = _buttons(card.transport.edits[0])[1]
@@ -574,7 +575,7 @@ async def test_drain_cancels_running_approval_recovery(drain_poll) -> None:
         started.set()
         await asyncio.Event().wait()
 
-    async with asyncio.timeout(4):
+    async with hang_limit("Discord shutdown"):
         recovery = bot._spawn(recover())
         bot._room_write_recovery_task = recovery
         await started.wait()
@@ -615,7 +616,7 @@ async def test_without_a_bot_token_the_process_stays_up_until_it_is_stopped() ->
 
     unhandled = signal.getsignal(signal.SIGTERM)
     running = asyncio.create_task(idle(health_port=0))
-    async with asyncio.timeout(5):
+    async with hang_limit("Discord shutdown"):
         while signal.getsignal(signal.SIGTERM) is unhandled:
             assert not running.done()
             await asyncio.sleep(0)
