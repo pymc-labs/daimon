@@ -493,6 +493,7 @@ async def test_a_budget_refusal_sends_the_notice_unless_the_tenant_opted_out(
         "tenant_id": tenant.id,
         "platform": "discord",
         "external_user_id": "user-1",
+            "event_role_ids": None,
         "requester_org": RequesterOrg.HOST,
     }
     await set_workspace_feature(
@@ -557,6 +558,7 @@ async def test_admit_attributes_the_channel_and_a_dm_to_its_source(
         "tenant_id": tenant.id,
         "platform": "discord",
         "external_user_id": "user-1",
+        "event_role_ids": None,
         "requester_org": RequesterOrg.HOST,
     }
 
@@ -2174,6 +2176,7 @@ async def test_admit_holds_an_isolated_teams_channel_to_its_own_agent(
         "tenant_id": tenant.id,
         "platform": "teams",
         "external_user_id": "anyone",
+        "event_role_ids": None,
         "requester_org": RequesterOrg.HOST,
     }
 
