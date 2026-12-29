@@ -172,9 +172,9 @@ Each setting is a [feature](features.md), set with `daimon features set` or in
 Before every card update, output chunk and file, Daimon checks the person may
 still receive the answer. That check applies the server's DM switch, the
 recipient policy and the agent's rules, with no admin exemption. The first
-refusal ends delivery silently for that turn. When access ended before the reply
-began, a card says the agent can't answer and offers **Change**. When the lookup
-fails, Daimon says that the answer's files were not sent.
+refusal ends delivery for that turn. The reply then says that the agent can't
+answer and offers **Change**. When the lookup itself fails, it says that instead,
+also when only the answer's files were not sent.
 
 ## Membership checks
 
