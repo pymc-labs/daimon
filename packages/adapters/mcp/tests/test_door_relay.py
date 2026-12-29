@@ -541,6 +541,44 @@ async def signed_call(read_setup, wire):
     )
 
 
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+async def test_private_job_drive_search_reaches_the_receiver_as_owner(
+    signed_call, read_setup, wire, monkeypatch
+):
+    from daimon.core.private_job import tools_digest
+    from daimon_door import OwnerRead
+
+    from packages.core.tests.test_door_decision import changed_declaration
+    from packages.core.tests.test_door_routine import start_fire
+
+    setup = read_setup
+    monkeypatch.setattr(door_routine, "database_clock", setup.clock.read)
+    (original,) = signed_call.settings.mcp_identity.doors
+    door = original.door.model_dump(mode="json")
+    door["tools"].append(["google_workspace_read", "read"])
+    settings = changed_declaration(signed_call.settings, door=door)
+    (declaration,) = settings.mcp_identity.doors
+    (registration,) = eligible_door_registrations(settings)
+    (slot,) = setup.snapshot.declared_receivers
+    setup.snapshot = setup.snapshot.model_copy(
+        update={"declared_receivers": (slot.model_copy(update={"digest": registration.digest}),)}
+    )
+    await setup.change_mapping(effective_config=setup.snapshot.model_dump(mode="json"))
+    signed_call.settings = settings
+    signed_call.signer = wire.signer_for(declaration)
+    _, credential = await start_fire(setup, digest=tools_digest(settings))
+    setup.queue()
+    wire.replies.append(_json_reply(RESULT))
+
+    response = await signed_call.request(
+        CALL | {"params": {"name": "google_workspace_read", "arguments": {"find": "plan"}}},
+        credential=credential,
+    )
+    assert (response.status_code, response.content) == (200, RESULT)
+    assert len(wire.calls) == 1
+    assert isinstance(wire.calls[0][2].document.operation, OwnerRead)
+
+
 @pytest.mark.parametrize("read_setup", [True], indirect=True)
 @pytest.mark.parametrize("skew", [False, True], ids=["unchanged", "new-declaration"])
 async def test_relay_lists_writes_installed_in_the_room(signed_call, read_setup, wire, skew):
@@ -2085,6 +2123,7 @@ async def test_signed_read_reply_after_signing_deadline(
     ("change", "released"),
     [
         ("none", True),
+        ("drive", True),
         ("fire-ended", False),
         ("credential-revoked", False),
         ("readers-changed", False),
@@ -2102,6 +2141,24 @@ async def test_room_routine_read_rechecks_after_a_slow_reply(
     from daimon.testing.builders import new_routine_execution
 
     setup = read_setup
+    if change == "drive":
+        from packages.core.tests.test_door_decision import changed_declaration
+
+        (original,) = signed_call.settings.mcp_identity.doors
+        door = original.door.model_dump(mode="json")
+        door["tools"].append(["google_workspace_read", "read"])
+        settings = changed_declaration(signed_call.settings, door=door)
+        (declaration,) = settings.mcp_identity.doors
+        (registration,) = eligible_door_registrations(settings)
+        (slot,) = setup.snapshot.declared_receivers
+        setup.snapshot = setup.snapshot.model_copy(
+            update={
+                "declared_receivers": (slot.model_copy(update={"digest": registration.digest}),)
+            }
+        )
+        await setup.change_mapping(effective_config=setup.snapshot.model_dump(mode="json"))
+        signed_call.settings = settings
+        signed_call.signer = wire.signer_for(declaration)
     now = 100.0
     monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
     monkeypatch.setattr(door_routine, "database_clock", setup.clock.read)
@@ -2127,7 +2184,9 @@ async def test_room_routine_read_rechecks_after_a_slow_reply(
             revision=await revision_now(db, routine),
         )
     signed_call.credential = replace(
-        setup.issued.credential, routine_execution=(routine.id, execution)
+        setup.issued.credential,
+        routine_execution=(routine.id, execution),
+        connection=change == "drive",
     )
     setup.queue(agent_only=True)
 
@@ -2191,8 +2250,16 @@ async def test_room_routine_read_rechecks_after_a_slow_reply(
     _serve_provider(setup)
     wire.replies.append(respond)
     with capture_logs() as logs:
-        response = await signed_call.request(CALL)
+        response = await signed_call.request(
+            CALL
+            if change != "drive"
+            else CALL | {"params": {"name": "google_workspace_read", "arguments": {"find": "plan"}}}
+        )
     assert len(wire.calls) == 1
+    if change == "drive":
+        from daimon_door import Read
+
+        assert isinstance(wire.calls[0][2].document.operation, Read)
     assert len(_read_events(logs, "door.read_released")) == released
     if released:
         assert response.content == RESULT
