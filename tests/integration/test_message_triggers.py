@@ -287,8 +287,13 @@ async def test_a_message_tagging_someone_away_gets_one_reaction_and_costs_nothin
 async def test_a_burst_reacts_to_sixty_a_minute_and_counts_the_rest(
     db_session: AsyncSession,
 ) -> None:
-    """More at once than the trigger's daily cap would let a workflow that spends start."""
-    world, server = await _world(db_session), Server()
+    """More at once than the trigger's daily limit would let a workflow that spends start: the
+    trigger has already spent more today than that limit."""
+    world, server = await _world(db_session, TAGGED | {"spend_cap_usd": 1}), Server()
+    earlier = await world.run(trigger_kind="message", trigger_key="tagged", inputs={"away": True})
+    async with world.sm.begin() as s:
+        await workflow_runs.add_cost(s, run_id=earlier.id, step_id=None, cost_usd=Decimal(5))
+        await workflow_runs.update_run(s, earlier.id, ended_at=datetime.now(UTC))
     await _said(world, server, *(server.message(ALICE, id=n) for n in range(1, 63)))
     async with world.sm() as s:
         [trigger] = await workflow_triggers.list_triggers(s, workflow_id=world.workflow_id)
@@ -296,6 +301,7 @@ async def test_a_burst_reacts_to_sixty_a_minute_and_counts_the_rest(
     taken = [e for e in events if e.status != "rejected"]
     [dropped] = [e for e in events if e.reason == "rate_limited"]
     assert (len(taken), dropped.payload) == (60, {"dropped": 2}), "the other two are counted"
+    assert len([e for e in taken if e.run_id is not None]) > 20, "the daily limit stops none"
 
 
 async def test_a_message_trigger_reads_the_message_it_was_given(db_session: AsyncSession) -> None:
