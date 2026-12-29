@@ -437,6 +437,39 @@ def dm_agent_subject(subject: Subject, *, cold_dm: bool, unattended: bool) -> Su
     return replace(subject, is_admin=False) if cold_dm or unattended else subject
 
 
+async def _claim_refusal(
+    session: AsyncSession, conversation: DirectMessageRow, *, stopped: bool
+) -> str | None:
+    """Why a reply of this conversation may no longer go out, by who holds the DM now.
+
+    A finished reply outlives its conversation: it still goes to the account it was written
+    for after the person started another one. A reply under way, or one they stopped, ends
+    when it is replaced. With no conversation left, the old one was sealed or deleted.
+    """
+    current = await get_conversation(
+        session,
+        platform=conversation.platform,
+        route_key=conversation.route_key,
+        external_user_id=conversation.external_user_id,
+    )
+    if current is None:
+        return "delivery_access_revoked"
+    if conversation.claimed_at is None and not stopped:
+        principal = await find_platform_principal(
+            session,
+            tenant_id=conversation.tenant_id,
+            platform=conversation.platform,
+            external_id=conversation.external_user_id,
+        )
+        same = principal is not None and principal.account_id == conversation.account_id
+        return None if same else "delivery_access_revoked"
+    if current.scope_id != conversation.scope_id or current.account_id != conversation.account_id:
+        return "delivery_access_revoked"
+    if conversation.claimed_at is not None and current.claimed_at != conversation.claimed_at:
+        return "claim_superseded"
+    return None
+
+
 async def private_chat_refusal(
     session: AsyncSession,
     settings: Settings | None,
@@ -450,33 +483,22 @@ async def private_chat_refusal(
     unattended: bool,
     ma_agent_id: str | None = None,
     check_claim: bool = False,
+    stopped: bool = False,
 ) -> str | None:
     """Read whether this conversation can still reach its answering agent.
 
-    Delivery checks its claim before the policy and resolves the conversation's binding.
-    Approval already has a proved conversation and an exact agent id. Resolved roles describe
-    what the membership lookup found, even when delivery has to use admitted roles for policy.
+    Delivery checks its claim (`_claim_refusal`) before the policy and resolves the
+    conversation's binding. Approval already has a proved conversation and an exact agent id.
+    Resolved roles describe what the membership lookup found, even when delivery has to use
+    admitted roles for policy.
     """
     tenant_id = conversation.tenant_id
     tenant = await get_tenant(session, tenant_id)
     enabled = await dm_enabled(session, tenant_id=tenant_id)
     if not enabled or not tenant_ready(tenant) or subject.verified_membership is False:
         return "delivery_access_revoked"
-    if check_claim:
-        current = await get_conversation(
-            session,
-            platform=conversation.platform,
-            route_key=conversation.route_key,
-            external_user_id=conversation.external_user_id,
-        )
-        if (
-            current is None
-            or current.scope_id != conversation.scope_id
-            or current.account_id != conversation.account_id
-        ):
-            return "delivery_access_revoked"
-        if conversation.claimed_at is not None and current.claimed_at != conversation.claimed_at:
-            return "claim_superseded"
+    if check_claim and (held := await _claim_refusal(session, conversation, stopped=stopped)):
+        return held
     if not authorize(policy, subject=subject, action=Action.START_TURN):
         return "delivery_access_revoked"
     if (

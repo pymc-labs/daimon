@@ -36,7 +36,7 @@ from daimon.core.stores.thread_agent_bindings import get_binding
 from daimon.core.turn.admission import Admission, AdmissionGrant
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn_queue import TurnQueue
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.turn_fakes import deps_for
 from mux.contracts.ids import Scope
@@ -141,6 +141,9 @@ async def setup(db_session_factory, monkeypatch, count=1):
         for index in range(count):
             tenant = await make_tenant(session, workspace_id=str(700000101 + index))
             account = await make_account(session, tenant=tenant)
+            await make_platform_principal(
+                session, platform="discord", external_id="999", tenant=tenant, account=account
+            )
             await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
             await set_dm_agent_name(session, tenant_id=tenant.id, agent_name=f"private-{index}")
             tenants.append(tenant)
@@ -1160,14 +1163,16 @@ async def test_a_dm_answer_is_a_new_message_that_never_mentions_the_asker(
 async def _new_in_thread(db_session_factory, monkeypatch, *, enabled: bool, owner_id: int):
     """Run /new in a thread of the first server, with the caller's live session there."""
     from daimon.core.features.service import set_workspace_feature
+    from daimon.core.stores.identity import find_platform_principal
     from daimon.core.stores.thread_sessions import get_thread_session_by_id
-    from daimon.testing.factories import make_platform_principal, make_thread_session
+    from daimon.testing.factories import make_thread_session
 
     cog, tenants, *_ = await setup(db_session_factory, monkeypatch)
     async with db_session_factory.begin() as session:
-        principal = await make_platform_principal(
-            session, platform="discord", external_id="999", tenant=tenants[0]
+        principal = await find_platform_principal(
+            session, tenant_id=tenants[0].id, platform="discord", external_id="999"
         )
+        assert principal is not None, "setup made them"
         row = await make_thread_session(
             session,
             tenant=tenants[0],

@@ -171,6 +171,10 @@ _NOT_STARTED = "I couldn't start a conversation."
 _NOT_CHECKED = "I couldn't check that you're still in the server."
 _DISCOVERY_FAILURE_NOTICE = f"{_NOT_STARTED}\n\nSend your message again in a minute."
 _MEMBERSHIP_NOTICE = f"{_NOT_CHECKED}\n\nSend your message again in a minute."
+_FILES_UNSENT_NOTICE = (
+    "I couldn't check that you're still in the server, so this answer's files weren't sent."
+    "\n\nAsk for them again in a minute."
+)
 _REPLY_FAILED_NOTICE = (
     "Something went wrong, so your message wasn't answered.\n\nSend it again in a minute."
 )
@@ -2154,13 +2158,38 @@ class DirectMessageCog(commands.Cog):
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
 
+    async def _tell_files_unsent(
+        self, message: discord.Message | _DmRequest, card: DiscordTurnLifecycle | None
+    ) -> None:
+        """Say under the answer that its files did not come."""
+        answer = card.answer_message if card is not None else None
+        reference = (
+            discord.MessageReference(
+                message_id=answer.message_id,
+                channel_id=message.channel.id,
+                fail_if_not_exists=False,
+            )
+            if answer is not None
+            else discord.utils.MISSING
+        )
+        with contextlib.suppress(discord.HTTPException):
+            await message.channel.send(
+                view=notice_card(_FILES_UNSENT_NOTICE),
+                allowed_mentions=discord.AllowedMentions.none(),
+                reference=reference,
+            )
+
     def _deliver_files(
         self,
         message: discord.Message | _DmRequest,
         reply: DirectMessageReply,
         card: DiscordTurnLifecycle | None,
     ) -> None:
-        """Send the turn's saved files to the DM, rechecking access before each one."""
+        """Send the turn's saved files to the DM, rechecking access before each one.
+
+        The reply is finished, so its card takes the same check: `still_allowed` ends with
+        the claim, and would keep the files off the answer they belong to.
+        """
         assert isinstance(message.channel, discord.DMChannel)
         outputs = reply.outputs
         if outputs is None:
@@ -2168,17 +2197,30 @@ class DirectMessageCog(commands.Cog):
         runtime = self.bot.runtime
         person = str(message.author.id)
 
-        async def may_post() -> bool:
+        async def still_theirs() -> None:
             policy = env_dm_policy(
                 runtime.settings.direct_message_policies, reply.conversation.tenant_id
             )
             if not policy.allows(person):
                 self._suppress(message, "delivery_recipient_revoked")
-                return False
+                raise AdmissionDenied(reason="invoker_not_allowed")
             try:
                 await require_dm_delivery(runtime.turn_deps, reply)
             except DirectMessageAccessRevoked as exc:
                 await self._suppress_revoked(message, exc)
+                if isinstance(exc, DirectMessageMembershipUnknown):
+                    await self._tell_files_unsent(message, card)
+                raise AdmissionDenied(reason="invoker_not_allowed") from exc
+
+        # One refusal ends the delivery, and is told once.
+        delivery = OutputAuthorization(still_theirs)
+        if card is not None:
+            card.set_output_authorization(delivery)
+
+        async def may_post() -> bool:
+            try:
+                await delivery.check()
+            except AdmissionDenied:
                 return False
             return True
 

@@ -618,12 +618,9 @@ async def test_a_form_that_is_left_turns_back_into_the_card(real_dm, how):
     assert (await active(real_dm)).scope_id == before.scope_id
 
 
-@pytest.mark.parametrize("servers", [1, 2])
-async def test_dm_me_names_who_answers_only_to_someone_with_several_servers(real_dm, servers):
-    if servers == 2:
-        await _second_server(real_dm)
+async def run_dm_me(real_dm, dm):
+    """Run /dm-me in the first server's channel 123, moving the chat to `dm`."""
     tenant = real_dm.tenants[0]
-    dm = message().channel
     member = MagicMock(spec=discord.Member)
     member.id = 999
     member.guild_permissions = discord.Permissions.none()
@@ -644,7 +641,16 @@ async def test_dm_me_names_who_answers_only_to_someone_with_several_servers(real
     run.channel, run.channel_id, run.user = room, room.id, member
     run.response.defer, run.followup.send = AsyncMock(), AsyncMock()
     await real_dm.cog.dm.callback(real_dm.cog, run, "move")
-    source = f"https://discord.com/channels/{guild.id}/123"
+    return run
+
+
+@pytest.mark.parametrize("servers", [1, 2])
+async def test_dm_me_names_who_answers_only_to_someone_with_several_servers(real_dm, servers):
+    if servers == 2:
+        await _second_server(real_dm)
+    dm = message().channel
+    run = await run_dm_me(real_dm, dm)
+    source = f"https://discord.com/channels/{run.guild_id}/123"
     notice = sent_text(dm.send.await_args)
     if servers == 2:
         assert notice == (
