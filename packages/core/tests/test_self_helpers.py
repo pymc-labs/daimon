@@ -230,6 +230,7 @@ async def _ask_self(sm: async_sessionmaker[AsyncSession], origin: TurnOriginRow,
             helper_name="Your copy",
             message=text,
             now=datetime.now(UTC),
+            lane_kind="self",
         )
 
 

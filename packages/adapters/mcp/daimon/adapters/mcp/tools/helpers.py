@@ -25,12 +25,12 @@ from daimon.core.authz import Action, AgentReach, Place, authorize, build_agent_
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
-from daimon.core.helpers import MAX_ASKS
 from daimon.core.scope import ScopeContext
 from daimon.core.self_helpers import SELF
 from daimon.core.stores import helper_asks
 from daimon.core.stores.domain import HelperAskRow, HelperAskStatus, TurnOriginRow
 from daimon.core.stores.file_uploads import list_landed_uploads
+from daimon.core.stores.helper_asks import MAX_ASKS
 from daimon.core.stores.scoped_config_read import resolve
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError

@@ -291,6 +291,7 @@ _KEPT_NAME_COLUMNS = {
     ): "its agent is found by its id, the name is the conversation's own label",
     ("agent_chat_conversation", "agent_revision"): "a digest of the version it runs on, not a name",
     ("turn_origins", "helper_key"): "a helper turn's session key, not a name",
+    ("turn_origins", "helper_folder_token"): "a link's secret, not a name",
     ("usage_reconcile_progress", "agent_chat_grant"): "an agent-chat session's grant, not a name",
     ("usage_reconcile_progress", "agent_chat_channel"): "a channel id, not a name",
     # What preparing a workspace for Spaces saw. A rename moves the room pins, whose
