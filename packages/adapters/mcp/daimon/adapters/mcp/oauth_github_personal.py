@@ -155,8 +155,8 @@ async def _commit_linked_request(
         row = locked.requests[0] if locked.requests else None
         if row is None or row.status not in ("open", "waiting_github"):
             return "gone"
-        # A second transaction reads all decision facts in one repeatable snapshot.
-        # The outer transaction holds the switch and grants through its commit.
+        # This transaction reads the decision facts in one repeatable snapshot
+        # and holds the switch and grants through its commit.
         if row.waits_for == "person":
             facts = await read_person_request_facts_in_session(
                 session,

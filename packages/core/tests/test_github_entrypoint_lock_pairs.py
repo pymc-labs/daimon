@@ -30,6 +30,7 @@ class _EntryPoint:
 ENTRY_POINTS = (
     _EntryPoint("follow-org save", "write", True, True),
     _EntryPoint("non-follow confirm", "share", True, True),
+    _EntryPoint("non-follow confirm, keep", "key_share", True, True),
     _EntryPoint("approve", "share", True, True),
     _EntryPoint("sign-in callback", "share", True, False),
     _EntryPoint("settle/resume", "share", False, False),
@@ -115,7 +116,17 @@ async def test_every_entrypoint_lock_pair_finishes_in_both_orders(
                         await lock_plan(session, entry)
 
                 async with committing_sessionmaker.begin() as holder:
-                    await lock_plan(holder, first)
+                    # Leave the next lock free for the contender to attempt.
+                    # The holder must still be able to finish its later locks.
+                    if first.workspace == "write" or (first.grants and second.grants):
+                        await acquire_github_locks(
+                            holder,
+                            tenant_id=tenant.id,
+                            workspace=first.workspace,
+                            grants=first.grants if first.workspace != "write" else False,
+                        )
+                    else:
+                        await lock_plan(holder, first)
                     holder_pid = int(await holder.scalar(text("SELECT pg_backend_pid()")))
                     task = asyncio.create_task(contender())
                     try:
@@ -132,6 +143,7 @@ async def test_every_entrypoint_lock_pair_finishes_in_both_orders(
                                 )
                                 if blocked:
                                     break
+                        await lock_plan(holder, first)
                     except BaseException:
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)

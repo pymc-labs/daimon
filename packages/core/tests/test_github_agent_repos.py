@@ -485,7 +485,8 @@ async def test_read_only_confirmation_still_connects_the_working_repo_with_write
 
 @pytest.mark.asyncio
 async def test_pinned_agent_refuses_a_server_wide_grant_but_takes_its_own(
-    committing_sessionmaker: async_sessionmaker[AsyncSession], db_clean: None,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    db_clean: None,
 ) -> None:
     async with committing_sessionmaker.begin() as db_session:
         world = await _world(db_session)

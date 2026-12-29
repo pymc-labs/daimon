@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 PRODUCT = Path(__file__).resolve().parents[2]
@@ -21,6 +22,12 @@ def _direct_locks(path: Path, source: str) -> list[int]:
     found: list[int] = []
     github_area = "github" in path.stem
     for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            sql = re.sub(r"\s+", " ", node.value.lower())
+            target = bool(re.search(r"\b(github_access_requests|tenant_github_repos)\b", sql))
+            target |= github_area and bool(re.search(r"\btenants\b", sql))
+            if target and re.search(r"\bfor (?:update|share|key share)\b", sql):
+                found.append(node.lineno)
         if not isinstance(node, ast.Call):
             continue
         method = node.func.attr if isinstance(node.func, ast.Attribute) else None
@@ -52,11 +59,22 @@ def test_github_resource_locks_have_one_owner() -> None:
         if path == LOCK_MODULE or "tests" in path.parts:
             continue
         source = path.read_text()
-        if not any(name in source for name in OLD_LOCKS) and not (
-            "with_for_update" in source
-            and (
-                any(name in source for name in ROW_MODELS)
-                or "github" in path.stem and "Tenant" in source
+        if (
+            not any(name in source for name in OLD_LOCKS)
+            and not (
+                "with_for_update" in source
+                and (
+                    any(name in source for name in ROW_MODELS)
+                    or "github" in path.stem
+                    and "Tenant" in source
+                )
+            )
+            and not (
+                "FOR " in source
+                and any(
+                    table in source
+                    for table in ("github_access_requests", "tenant_github_repos", "tenants")
+                )
             )
         ):
             continue
