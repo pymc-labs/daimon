@@ -257,7 +257,7 @@ async def start_wake(
 
 #: Skips nobody is waiting on: a newer request, a changed target, save-only work.
 _NOT_FAILURES: Final = frozenset(
-    {"skip_save_only", "skip_superseded", "skip_target_changed", "skip_turn_running"}
+    {"skip_save_only", "skip_superseded", "history_cap", "skip_target_changed", "skip_turn_running"}
 )
 #: Reasons a person, a policy or an operator caused rather than a fault: warnings.
 _WARNINGS: Final = ("not_started:", "admission_denied:", "provider_guard_denied", "thread_")

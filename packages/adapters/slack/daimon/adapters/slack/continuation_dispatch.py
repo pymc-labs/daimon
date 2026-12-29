@@ -71,7 +71,7 @@ async def _latest_human_message_at(
         seen.add(next_cursor)
         cursor = next_cursor
     log.warning("continuation.history_cap_reached", thread_id=thread_ts)
-    return RecentMessages(tuple(recent))
+    return RecentMessages(tuple(recent), cap_reached=True)
 
 
 async def dispatch_pending_continuations(

@@ -107,6 +107,7 @@ class RecentMessages:
     """People found after the request within the platform's bounded history read."""
 
     items: tuple[HumanMessage, ...] = ()
+    cap_reached: bool = False
 
 
 class ContinuationContextUnavailable(Exception):
@@ -175,6 +176,7 @@ ContinuationAction = Literal[
     "dispatch",
     "skip_save_only",
     "skip_superseded",
+    "history_cap",
     "skip_target_changed",
     "skip_turn_running",
     "blocked_preparation_failed",
@@ -577,17 +579,20 @@ async def decide_continuation(
     # A timer is the agent's own appointment: the person talking in the
     # meantime is expected, not a newer request that replaces it. A confirmed call
     # was pressed after the person's last message, and its card must still run.
-    if request.reason not in (
+    check_supersession = request.reason not in (
         "timer",
         "watch_fired",
         "watch_report",
         "job_finished",
         "confirmed_call",
-    ) and any(
+    )
+    if check_supersession and any(
         message.author_id == request.requester_external_user_id and message.sent_at > row.created_at
         for message in recent_messages.items
     ):
         return ContinuationDecision(action="skip_superseded")
+    if check_supersession and recent_messages.cap_reached:
+        return ContinuationDecision(action="history_cap")
 
     if active_turn:
         return ContinuationDecision(

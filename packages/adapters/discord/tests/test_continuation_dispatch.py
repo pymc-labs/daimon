@@ -32,7 +32,9 @@ from daimon.core.continuity.wakes import (
     abandon_interrupted_wakes,
     list_due_wake_threads,
 )
+from daimon.core.ops_events import drain_ops_events
 from daimon.core.stores.domain import TaskContinuationRow
+from daimon.core.stores.ops_events import list_issue_groups
 from daimon.core.stores.task_continuations import (
     get_continuation,
     list_pending_continuations,
@@ -156,7 +158,7 @@ async def test_history_scan_cap_returns_messages_for_a_decision() -> None:
 
     thread.history.side_effect = history
     recent = await _latest_human_message_at(thread, after=created)
-    assert recent == RecentMessages()
+    assert recent == RecentMessages(cap_reached=True)
     assert calls == _HISTORY_MAX_PAGES
     assert thread.history.call_args.kwargs["limit"] == _HISTORY_PAGE_SIZE
 
@@ -280,7 +282,7 @@ async def test_unreadable_history_defers_handoff(
     assert row.available_at is not None
 
 
-async def test_history_cap_with_only_another_person_runs_once(
+async def test_history_cap_settles_handoff_instead_of_retrying_forever(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     tenant_id, _account_id, _thread_id, key = await _seed_pending_row(
@@ -309,10 +311,11 @@ async def test_history_cap_with_only_another_person_runs_once(
         may_post=_may_post_open,
     )
 
-    run_follow_up.assert_awaited_once()
+    run_follow_up.assert_not_awaited()
     async with db_session_factory() as session:
         settled = await get_continuation(session, idempotency_key=key)
-    assert settled is not None and settled.status == "delivered"
+    assert settled is not None and settled.status == "skipped"
+    assert settled.skip_reason == "history_cap" and settled.attempts == 1
     await dispatch_pending_continuations(
         db_session_factory,
         anthropic,
@@ -321,7 +324,14 @@ async def test_history_cap_with_only_another_person_runs_once(
         run_follow_up=run_follow_up,
         may_post=_may_post_open,
     )
-    run_follow_up.assert_awaited_once()
+    run_follow_up.assert_not_awaited()
+    thread.send.assert_not_awaited()
+    await drain_ops_events()
+    async with db_session_factory() as session:
+        issues = await list_issue_groups(
+            session, tenant_id=tenant_id, since=datetime.now(UTC) - timedelta(hours=1)
+        )
+    assert not any(issue.latest.code == "wake.failed" for issue in issues)
 
 
 async def test_timer_dispatches_without_reading_thread_history(

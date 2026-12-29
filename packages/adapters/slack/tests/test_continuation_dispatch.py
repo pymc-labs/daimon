@@ -275,7 +275,7 @@ async def _read(
     return row
 
 
-async def test_capped_history_with_only_another_person_runs_once(
+async def test_capped_history_with_only_another_person_settles_once(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
@@ -315,7 +315,8 @@ async def test_capped_history_with_only_another_person_runs_once(
         page_limit=1,
     )
     row = await _read(db_session_factory, request.idempotency_key)
-    assert row.status == "delivered" and len(calls) == 1
+    assert row.status == "skipped" and row.skip_reason == "history_cap"
+    assert row.attempts == 1 and calls == []
     requests = [
         url
         for (method, url), sent in fake_slack_web_client.mock.requests.items()
@@ -332,7 +333,11 @@ async def test_capped_history_with_only_another_person_runs_once(
         run_follow_up=run_follow_up,
         page_limit=1,
     )
-    assert len(calls) == 1
+    assert calls == []
+    assert not any(
+        method == "POST" and url.path == "/api/chat.postMessage"
+        for method, url in fake_slack_web_client.mock.requests
+    )
 
 
 async def test_requester_on_second_history_page_supersedes(

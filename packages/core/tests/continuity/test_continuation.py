@@ -290,6 +290,26 @@ async def test_a_bounded_history_with_only_another_person_runs_the_follow_up(
     assert decision.action == "dispatch"
 
 
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_history_cap_settles_without_superseding_or_running(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    caller: tuple[uuid.UUID, uuid.UUID],
+    platform: str,
+) -> None:
+    request = _request(tenant_id=caller[0], account_id=caller[1]).model_copy(
+        update={"platform": platform}
+    )
+    await record_continuation(db_session_factory, request)
+    later = _NOW + timedelta(days=1)
+    decision = await _decide_continuation(
+        db_session_factory,
+        _live_target(caller[0]),
+        request=request,
+        recent_messages=RecentMessages((HumanMessage("another-person", later),), cap_reached=True),
+    )
+    assert decision.action == "history_cap" and decision.message is None
+
+
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
 async def test_only_the_requesters_newer_message_supersedes_a_follow_up_on_each_platform(
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -314,6 +334,13 @@ async def test_only_the_requesters_newer_message_supersedes_a_follow_up_on_each_
         db_session_factory, _live_target(caller[0]), request=request, recent_messages=alice_later
     )
     assert replaced.action == "skip_superseded"
+    capped = await _decide_continuation(
+        db_session_factory,
+        _live_target(caller[0]),
+        request=request,
+        recent_messages=RecentMessages(alice_later.items, cap_reached=True),
+    )
+    assert capped.action == "skip_superseded"
 
 
 async def _approved_call(
