@@ -74,6 +74,56 @@ def test_personal_link_is_private_on_discord_and_keeps_its_label() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_personal_denial_is_addressed_with_account_bound_link(
+    platform: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account_id = uuid.uuid4()
+    runtime = SimpleNamespace(
+        settings=SimpleNamespace(discord=SimpleNamespace(bot_token=SecretStr("token")))
+    )
+    if platform == "discord":
+
+        class Thread:
+            send = AsyncMock()
+
+        client = SimpleNamespace(fetch_channel=AsyncMock(return_value=Thread()))
+
+        @asynccontextmanager
+        async def rest_client(_token: str):  # type: ignore[no-untyped-def]
+            yield client
+
+        monkeypatch.setattr(delivery_module.discord, "Thread", Thread)
+        monkeypatch.setattr(delivery_module, "rest_client", rest_client)
+    else:
+        client = SimpleNamespace(chat_postEphemeral=AsyncMock())
+        monkeypatch.setattr(delivery_module, "slack_web_client", AsyncMock(return_value=client))
+    assert await delivery_module.deliver_personal_denial_card(
+        runtime,  # type: ignore[arg-type]
+        platform=platform,
+        workspace_id="workspace",
+        parent_channel_id="100",
+        thread_id="200",
+        platform_user_id="person",
+        account_id=account_id,
+        link_url="https://link.test",
+    )
+    if platform == "discord":
+        kwargs = Thread.send.await_args.kwargs
+        words = _card_words(kwargs)
+        assert "doesn't have access to what this request needs" in words
+        assert "repo" not in words and "https://" not in words
+        assert _buttons(kwargs["view"])[0].custom_id == f"github_person_link:{account_id}"
+        assert kwargs["allowed_mentions"].to_dict() == discord.AllowedMentions.none().to_dict()
+    else:
+        kwargs = client.chat_postEphemeral.await_args.kwargs
+        assert kwargs["user"] == "person"
+        assert kwargs["channel"] == "100" and kwargs["thread_ts"] == "200"
+        assert "doesn't have access to what this request needs" in kwargs["text"]
+        assert "https://link.test" in str(kwargs["blocks"])
+
+
+@pytest.mark.asyncio
 async def test_slack_admin_visibility_requires_private_channel_membership(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

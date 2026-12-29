@@ -4,13 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
+from cryptography.fernet import Fernet
+from daimon.adapters.mcp.oauth_github_personal import (
+    _resume_linked_requests,  # pyright: ignore[reportPrivateUsage]
+)
 from daimon.adapters.mcp.tools.github_request_delivery import _discord_card, _slack_blocks
-from daimon.adapters.mcp.tools.github_requests import _person_wait_card, request_github_access_impl
+from daimon.adapters.mcp.tools.github_requests import (
+    _person_wait_card,
+    _person_wait_message,
+    request_github_access_impl,
+)
 from daimon.core.config import DatabaseSettings, GithubAppSettings, McpSettings, Settings
+from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import FeatureTarget, Role
@@ -41,7 +53,70 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ..harness import auth_identity, discord_turn_origin
 
 
-@pytest.mark.parametrize("state", ["no_tie", "broken_sign_in", "unsettled"])
+class _PausedDecisionSession:
+    def __init__(
+        self, session: AsyncSession, entered: asyncio.Event, release: asyncio.Event, pause_at: str
+    ) -> None:
+        self.session = session
+        self.entered = entered
+        self.release = release
+        self.pause_at = pause_at
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.session, name)
+
+    async def scalars(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        rows = await self.session.scalars(statement, *args, **kwargs)
+        if (
+            self.pause_at == "repo"
+            and "FROM tenant_github_repos" in str(statement)
+            and "ORDER BY" in str(statement)
+        ):
+            self.entered.set()
+            await self.release.wait()
+        return rows
+
+    async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        if self.pause_at == "snapshot" and "SET TRANSACTION ISOLATION LEVEL" in str(statement):
+            self.entered.set()
+            await self.release.wait()
+        return await self.session.execute(statement, *args, **kwargs)
+
+
+class _PausedDecisionSessions:
+    def __init__(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        *,
+        pause_at: str = "repo",
+        pause_begin_at: int | None = None,
+    ) -> None:
+        self.sessions = sessions
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.pause_at = pause_at
+        self.pause_begin_at = pause_begin_at
+        self.begin_count = 0
+
+    @asynccontextmanager
+    async def __call__(self) -> AsyncIterator[_PausedDecisionSession]:
+        async with self.sessions() as session:
+            yield _PausedDecisionSession(session, self.entered, self.release, self.pause_at)
+
+    def begin(self) -> Any:
+        @asynccontextmanager
+        async def entered() -> AsyncIterator[AsyncSession]:
+            self.begin_count += 1
+            if self.begin_count == self.pause_begin_at:
+                self.entered.set()
+                await self.release.wait()
+            async with self.sessions.begin() as session:
+                yield session
+
+        return entered()
+
+
+@pytest.mark.parametrize("state", ["no_tie", "broken_sign_in", "unsettled", "settled"])
 def test_person_wait_cards_have_no_admin_controls(state: str) -> None:
     card = _person_wait_card(state)  # type: ignore[arg-type]
     assert card.secondary == ("Cancel request",)
@@ -52,7 +127,8 @@ def test_person_wait_cards_have_no_admin_controls(state: str) -> None:
     for words in (discord_words, slack_words):
         assert "Cancel request" in words
         assert "Approve" not in words and "Connect and add" not in words
-        assert ("Link GitHub" in words) == (state != "unsettled")
+        assert ("Link GitHub" in words) == (state in ("no_tie", "broken_sign_in"))
+    assert ("checking" in _person_wait_message(state)) == (state in ("unsettled", "settled"))  # type: ignore[arg-type]
 
 
 def _settings() -> Settings:
@@ -65,8 +141,8 @@ def _settings() -> Settings:
     )
 
 
-@pytest.mark.parametrize("mode", ["off", "shadow"])
-async def test_off_and_report_only_keep_the_admin_request_path(
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+async def test_request_switch_modes_keep_their_own_wait_kind(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     mode: str,
 ) -> None:
@@ -76,13 +152,13 @@ async def test_off_and_report_only_keep_the_admin_request_path(
         await make_platform_principal(
             session, tenant=tenant, account=account, platform="discord", external_id="person"
         )
-        if mode == "shadow":
+        if mode != "off":
             await set_feature_value(
                 session,
                 tenant_id=tenant.id,
                 target=FeatureTarget("workspace"),
                 key="github_user_access",
-                value="shadow",
+                value=mode,
                 set_by=None,
                 surface="cli",
             )
@@ -109,10 +185,15 @@ async def test_off_and_report_only_keep_the_admin_request_path(
             required_ability="write",
             remaining_work="Continue the task",
         )
-    assert result.status == "waiting" and result.message == "I've asked an admin."
+    assert result.status == "waiting"
+    assert result.message == (
+        "I've asked an admin."
+        if mode != "on"
+        else "I've asked them to link GitHub. The request continues when they have."
+    )
     async with committing_sessionmaker() as session:
         rows = await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
-    assert len(rows) == 1 and rows[0].waits_for is None
+    assert len(rows) == 1 and rows[0].waits_for == ("person" if mode == "on" else None)
 
 
 @pytest.mark.parametrize("admin", [False, True])
@@ -428,6 +509,7 @@ async def test_switch_turns_off_during_reach_then_uses_main_path(
     )
     engine = committing_sessionmaker.kw["bind"]
     waiting = asyncio.Event()
+    epoch_calls = 0
     epoch_key = f"github-person:{tenant.id}:{agent_id}"
 
     def saw_epoch_lock(
@@ -437,7 +519,9 @@ async def test_switch_turns_off_during_reach_then_uses_main_path(
         parameters: object,
         *args: object,
     ) -> None:
+        nonlocal epoch_calls
         if "pg_advisory_xact_lock" in statement and epoch_key in str(parameters):
+            epoch_calls += 1
             waiting.set()
 
     async with discord_turn_origin(
@@ -471,10 +555,15 @@ async def test_switch_turns_off_during_reach_then_uses_main_path(
                     set_by=None,
                     surface="cli",
                 )
-            finally:
+            except BaseException:
                 event.remove(engine.sync_engine, "before_cursor_execute", saw_epoch_lock)
-        result = await running
+                raise
+        try:
+            result = await running
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", saw_epoch_lock)
     assert result.status == "waiting" and result.message == "I've asked an admin."
+    assert epoch_calls == 1, "Off hands over without a second 30-second reach"
     async with committing_sessionmaker() as session:
         rows = await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
     assert len(rows) == 1 and rows[0].waits_for is None
@@ -626,3 +715,232 @@ async def test_current_limit_and_own_answer_win_after_reach_was_started(
         assert rows == []
     else:
         assert len(rows) == 1 and rows[0].waits_for is None
+
+
+@pytest.mark.parametrize(
+    "changed", ["half_states", "stale_answer", "switch_off", "identity_changed"]
+)
+async def test_decision_snapshot_never_mixes_states_or_old_identity(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    changed: str,
+) -> None:
+    now = datetime.now(UTC)
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        account = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, tenant=tenant, account=account, platform="discord", external_id="person"
+        )
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent")
+        await upsert(
+            session,
+            installation_id=71,
+            account_login="sample",
+            repo_full_names=["sample/repo"],
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=101,
+            full_name="sample/repo",
+            installation_id=71,
+        )
+        await make_agent_github_grant(session, tenant_id=tenant.id, agent_id=agent_id, repo_id=101)
+        await pair(
+            session,
+            tenant_id=tenant.id,
+            account_id=account.id,
+            platform=None,
+            platform_user_id=None,
+            github_user_id=42,
+            login="person",
+            made_by=account.id,
+        )
+        await make_github_repo_facts(session, tenant_id=tenant.id, repo_id=101, checked_at=now)
+        await make_github_account_access(
+            session,
+            tenant_id=tenant.id,
+            account_id=account.id,
+            repo_id=101,
+            checked_at=now,
+            level="read",
+            fresh_until=now + timedelta(hours=1),
+        )
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+    paused = _PausedDecisionSessions(
+        committing_sessionmaker, pause_at="repo" if changed == "half_states" else "snapshot"
+    )
+    runtime = SimpleNamespace(session_factory=paused, settings=_settings(), fernet=None)
+    auth = auth_identity(
+        account.id,
+        tenant.id,
+        role=Role.USER,
+        platform="discord",
+        platform_user_id="person",
+        external_id=tenant.external_id,
+        chat_session_id="test-session",
+    )
+    async with discord_turn_origin(
+        committing_sessionmaker, tenant, account, responder_ma_agent_id="agent"
+    ) as origin:
+        running = asyncio.create_task(
+            request_github_access_impl(
+                runtime,  # type: ignore[arg-type]
+                auth,
+                origin_context_id=str(origin.id),
+                repo_name="sample/repo",
+                required_ability="write",
+                remaining_work="Continue the task",
+            )
+        )
+        try:
+            async with hang_limit("decision read to reach its pause"):
+                await paused.entered.wait()
+            async with committing_sessionmaker.begin() as writer:
+                if changed == "half_states":
+                    await writer.execute(
+                        text(
+                            "UPDATE tenant_github_repos SET max_access = 'read' "
+                            "WHERE tenant_id = :tenant_id AND repo_id = 101"
+                        ),
+                        {"tenant_id": tenant.id},
+                    )
+                    await writer.execute(
+                        text(
+                            "UPDATE github_account_access SET level = 'write' "
+                            "WHERE tenant_id = :tenant_id AND account_id = :account_id AND repo_id = 101"
+                        ),
+                        {"tenant_id": tenant.id, "account_id": account.id},
+                    )
+                elif changed == "stale_answer":
+                    await writer.execute(
+                        text(
+                            "UPDATE github_account_access SET checked_at = :old "
+                            "WHERE tenant_id = :tenant_id AND account_id = :account_id AND repo_id = 101"
+                        ),
+                        {
+                            "tenant_id": tenant.id,
+                            "account_id": account.id,
+                            "old": now - timedelta(hours=2),
+                        },
+                    )
+                elif changed == "switch_off":
+                    await set_feature_value(
+                        writer,
+                        tenant_id=tenant.id,
+                        target=FeatureTarget("workspace"),
+                        key="github_user_access",
+                        value="off",
+                        set_by=None,
+                        surface="cli",
+                    )
+                else:
+                    await pair(
+                        writer,
+                        tenant_id=tenant.id,
+                        account_id=account.id,
+                        platform=None,
+                        platform_user_id=None,
+                        github_user_id=43,
+                        login="other",
+                        made_by=account.id,
+                    )
+                    await writer.execute(
+                        text(
+                            "UPDATE github_account_access SET github_user_id = 43, level = 'read' "
+                            "WHERE tenant_id = :tenant_id AND account_id = :account_id AND repo_id = 101"
+                        ),
+                        {"tenant_id": tenant.id, "account_id": account.id},
+                    )
+        finally:
+            paused.release.set()
+        result = await running
+    if changed == "half_states":
+        assert result.status == "unavailable", "neither complete state permits writing"
+    elif changed in ("stale_answer", "identity_changed"):
+        assert result.status == "waiting" and "checking" in result.message
+    else:
+        assert result.status == "waiting" and result.message == "I've asked an admin."
+        async with committing_sessionmaker() as session:
+            rows = await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
+        assert all(row.waits_for is None for row in rows)
+
+
+async def test_sign_in_off_to_on_between_access_and_continuation_keeps_admin_wait(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        account = await make_account(session, tenant=tenant)
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent")
+        await upsert(
+            session,
+            installation_id=71,
+            account_login="sample",
+            repo_full_names=["sample/repo"],
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=101,
+            full_name="sample/repo",
+            installation_id=71,
+        )
+        await make_agent_github_grant(session, tenant_id=tenant.id, agent_id=agent_id, repo_id=101)
+        request = await request_access(
+            session,
+            tenant_id=tenant.id,
+            requester_account_id=account.id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="room",
+            thread_id="thread",
+            agent_id=agent_id,
+            ma_agent_id="agent",
+            agent_name="Helper",
+            repo_name="sample/repo",
+            requested_work="Continue the task",
+            required_ability="write",
+            is_admin=False,
+        )
+    paused = _PausedDecisionSessions(committing_sessionmaker, pause_at="none", pause_begin_at=2)
+    running = asyncio.create_task(
+        _resume_linked_requests(
+            paused,  # type: ignore[arg-type]
+            settings=_settings(),
+            fernet=build_multifernet((Fernet.generate_key().decode(),)),
+            tenant_id=tenant.id,
+            account_id=account.id,
+            pending=[request],
+        )
+    )
+    try:
+        async with hang_limit("sign-in to prepare the continuation"):
+            await paused.entered.wait()
+        async with committing_sessionmaker.begin() as session:
+            await set_feature_value(
+                session,
+                tenant_id=tenant.id,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value="on",
+                set_by=None,
+                surface="cli",
+            )
+    finally:
+        paused.release.set()
+    _, continued = await running
+    assert paused.begin_count == 2, "the pause must be at the continuation transaction"
+    assert continued == set()
+    async with committing_sessionmaker() as session:
+        saved = await get_request(session, tenant_id=tenant.id, request_id=request.id)
+        assert saved is not None and saved.status == "open"
+        assert await get_continuation(session, idempotency_key=request.id) is None

@@ -114,7 +114,12 @@ async def _resume_linked_requests(
         ):
             continue
         async with sessionmaker.begin() as session:
-            if await ready_and_continue(session, tenant_id=tenant_id, request_id=request.id):
+            if await ready_and_continue(
+                session,
+                tenant_id=tenant_id,
+                request_id=request.id,
+                allowed_modes=frozenset(("off", "shadow")),
+            ):
                 ready.add(request.id)
     return pending, ready
 

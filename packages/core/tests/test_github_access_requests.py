@@ -986,8 +986,10 @@ async def test_only_tenant_admin_can_approve_connected_request(db_session: Async
     ).status == "open"
 
 
-async def test_on_approval_wakes_an_unlinked_person_to_decide_again(
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+async def test_approval_tail_wakes_by_switch_mode(
     db_session: AsyncSession,
+    mode: str,
 ) -> None:
     tenant_id, asker_id, admin_id, agent_id = (uuid.uuid4() for _ in range(4))
     db_session.add(Tenant(id=tenant_id, platform="discord", external_id=str(tenant_id)))
@@ -999,15 +1001,16 @@ async def test_on_approval_wakes_an_unlinked_person_to_decide_again(
         ]
     )
     await db_session.flush()
-    await set_feature_value(
-        db_session,
-        tenant_id=tenant_id,
-        target=FeatureTarget("workspace"),
-        key="github_user_access",
-        value="on",
-        set_by=None,
-        surface="cli",
-    )
+    if mode != "off":
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant_id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value=mode,
+            set_by=None,
+            surface="cli",
+        )
     await github_app_installations.upsert(
         db_session,
         installation_id=71,
@@ -1046,12 +1049,14 @@ async def test_on_approval_wakes_an_unlinked_person_to_decide_again(
         db_session, tenant_id=tenant_id, request_id=request.id, account_id=admin_id
     )
     decided = await get_request(db_session, tenant_id=tenant_id, request_id=request.id)
-    assert decided is not None and decided.status == "ready"
-    assert await get_continuation(db_session, idempotency_key=request.id) is not None
+    assert decided is not None and decided.status == ("ready" if mode == "on" else "open")
+    assert (await get_continuation(db_session, idempotency_key=request.id) is not None) is (
+        mode == "on"
+    )
     assert (
         await get_continuation(db_session, idempotency_key=uuid.uuid5(request.id, "agent-grant"))
-        is None
-    )
+        is not None
+    ) is (mode != "on")
 
 
 @pytest.mark.asyncio

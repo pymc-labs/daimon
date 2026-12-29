@@ -22,20 +22,22 @@ from daimon.core._models import (
 )
 from daimon.core.features.staged import github_person_mode
 from daimon.core.github_app_auth import PermissionProfile
+from daimon.core.github_person_decisions import PersonState
 from daimon.core.github_requester_access import Access, person_level
+from daimon.core.stores.github_app_installations import get as get_app_installation
 from daimon.core.stores.github_installation_coverage import (
     installation_covers_repo,
     installation_covers_repo_sql,
 )
 from daimon.core.stores.github_person_identity import GitHubIdentity
 from daimon.core.stores.github_person_identity import resolve as resolve_identity
-from daimon.core.stores.github_user_access import fresh_held_answer
+from daimon.core.stores.github_user_access import fresh_held_answer, person_own_level
 from daimon.core.stores.github_user_access import load as load_person_access
 from daimon.core.stores.security_audit import append_event
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import ColumnElement, and_, delete, func, or_, select, text, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 
@@ -69,6 +71,95 @@ class AgentGrant(BaseModel):
     granted_by_account_id: uuid.UUID | None
     granted_at: datetime
     version: int
+
+
+@dataclass(frozen=True)
+class PersonRequestFacts:
+    """Inputs observed together for one request decision."""
+
+    mode: Literal["off", "shadow", "on"]
+    identity_matches: bool
+    person: PersonState
+    connected: AuthorizedRepo | None
+    grant: AgentGrant | None
+    own_level: Literal["none", "read", "write"] | None
+
+
+async def read_person_request_facts(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    account_id: uuid.UUID,
+    repo_name: str,
+    expected_mode: Literal["off", "shadow", "on"],
+    expected_identity: GitHubIdentity | None,
+) -> PersonRequestFacts:
+    """Read mode, identity, limits, installation, grant and answer in one snapshot."""
+    async with sessions() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        mode = await github_person_mode(session, tenant_id, agent_id)
+        identity = await resolve_identity(session, account_id=account_id)
+        if mode != expected_mode or identity != expected_identity:
+            return PersonRequestFacts(mode, False, "unsettled", None, None, None)
+        if identity is None:
+            return PersonRequestFacts(mode, True, "no_tie", None, None, None)
+        if identity.status == "broken":
+            return PersonRequestFacts(mode, True, "broken_sign_in", None, None, None)
+        reach = await request_repositories(
+            session, tenant_id=tenant_id, agent_id=agent_id, asker=account_id
+        )
+        if reach.state != "known" or not reach.settled:
+            return PersonRequestFacts(mode, True, "unsettled", None, None, None)
+        known_repos = await list_authorized_repos(session, tenant_id=tenant_id, agent_id=agent_id)
+        known = next(
+            (
+                repo
+                for repo in known_repos
+                if repo.repo_full_name.casefold() == repo_name.casefold()
+            ),
+            None,
+        )
+        connected = next(
+            (
+                repo
+                for repo in known_repos
+                if repo.status == "active"
+                and repo.repo_full_name.casefold() == repo_name.casefold()
+            ),
+            None,
+        )
+        installation = (
+            await get_app_installation(session, installation_id=known.installation_id)
+            if known is not None and known.status == "active"
+            else None
+        )
+        if connected is not None and not installation_covers_repo(
+            installation, connected.repo_full_name
+        ):
+            connected = None
+        grant = None
+        own_level = None
+        if connected is not None:
+            grant = next(
+                (
+                    row
+                    for row in await agent_repository_inventory(
+                        session, tenant_id=tenant_id, agent_id=agent_id, raw_grants=True
+                    )
+                    if row.repo_id == connected.repo_id
+                ),
+                None,
+            )
+            if grant is not None:
+                own_level = await person_own_level(
+                    session,
+                    tenant_id=tenant_id,
+                    account_id=account_id,
+                    github_user_id=identity.github_user_id,
+                    repo_id=connected.repo_id,
+                )
+        return PersonRequestFacts(mode, True, "settled", connected, grant, own_level)
 
 
 type AdmissibleGrantRows = tuple[tuple[AgentGrant, AuthorizedRepo, PermissionProfile], ...]

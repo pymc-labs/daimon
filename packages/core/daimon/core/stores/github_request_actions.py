@@ -19,7 +19,12 @@ from daimon.core.stores.github_access import (
     ReadOnlyMultiInstallationError,
     SessionVaultBudgetError,
 )
-from daimon.core.stores.github_access_requests import ready_and_continue, require_admin_wait
+from daimon.core.stores.github_access_requests import (
+    lock_request_mode,
+    lock_request_switch,
+    ready_and_continue,
+    require_admin_wait,
+)
 from daimon.core.stores.github_links import account_link_status
 from daimon.core.stores.github_panel_grants import (
     activate_grants,
@@ -86,6 +91,13 @@ async def approve_connected_request(
 ) -> bool:
     """Add every requested connected repo with today's limits, then resume once."""
     await github_access.lock_tenant_grants(session, tenant_id=tenant_id)
+    agent_id = await session.scalar(
+        select(GitHubAccessRequest.agent_id).where(
+            GitHubAccessRequest.id == request_id, GitHubAccessRequest.tenant_id == tenant_id
+        )
+    )
+    if agent_id is not None:
+        await lock_request_mode(session, tenant_id=tenant_id, agent_id=agent_id)
     actor = await session.get(Account, account_id)
     if actor is None or actor.tenant_id != tenant_id or actor.role != "admin":
         raise ValueError("Only an admin can approve this request.")
@@ -236,6 +248,7 @@ async def finish_confirmed_requests(
 ) -> int:
     """After GitHub confirms, add approved repos with the confirmed abilities."""
     await github_access.lock_tenant_grants(session, tenant_id=tenant_id)
+    await lock_request_switch(session, tenant_id=tenant_id)
     query = select(GitHubAccessRequest).where(
         GitHubAccessRequest.tenant_id == tenant_id,
         GitHubAccessRequest.approved_by_account_id == approved_by_account_id,

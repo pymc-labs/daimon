@@ -18,6 +18,7 @@ from daimon.core._models import (
     GitHubAccessRequest,
     GitHubAccessRequestDelivery,
     PlatformPrincipal,
+    Tenant,
 )
 from daimon.core.config import Settings
 from daimon.core.db import allow_provider_lock_wait
@@ -32,6 +33,21 @@ _ACTIVE = ("open", "waiting_github")
 _REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 _LIFETIME = timedelta(days=7)
 PERSON_WAIT_ERROR = "This request isn't waiting for an admin."
+
+
+async def lock_request_mode(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
+) -> Literal["off", "shadow", "on"]:
+    """Hold the switch revision through the continuation's commit."""
+    from daimon.core.features.staged import github_person_mode
+
+    await lock_request_switch(session, tenant_id=tenant_id)
+    return await github_person_mode(session, tenant_id, agent_id)
+
+
+async def lock_request_switch(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
+    """Share-lock the tenant row that every feature write bumps."""
+    await session.scalar(select(Tenant.id).where(Tenant.id == tenant_id).with_for_update(read=True))
 
 
 def _thread_lock_key(
@@ -323,7 +339,9 @@ async def resume_settled(
                 )
                 settled = reach.mode == "on" and reach.state == "known" and reach.settled
             async with sessions.begin() as session:
-                current_mode = await github_person_mode(session, tenant_id, request.agent_id)
+                current_mode = await lock_request_mode(
+                    session, tenant_id=tenant_id, agent_id=request.agent_id
+                )
                 if (current_mode != "on" or (mode == current_mode and settled)) and (
                     await ready_and_continue(session, tenant_id=tenant_id, request_id=request.id)
                 ):
@@ -464,9 +482,23 @@ async def ready_and_continue(
     tenant_id: uuid.UUID,
     request_id: uuid.UUID,
     now: datetime | None = None,
+    allowed_modes: frozenset[Literal["off", "shadow", "on"]] | None = None,
 ) -> bool:
     """Close one pending request and enqueue its remaining work atomically."""
     current = now or datetime.now(UTC)
+    if allowed_modes is not None:
+        agent_id = await session.scalar(
+            select(GitHubAccessRequest.agent_id).where(
+                GitHubAccessRequest.id == request_id,
+                GitHubAccessRequest.tenant_id == tenant_id,
+            )
+        )
+        if (
+            agent_id is None
+            or await lock_request_mode(session, tenant_id=tenant_id, agent_id=agent_id)
+            not in allowed_modes
+        ):
+            return False
     row = await session.get(GitHubAccessRequest, request_id, with_for_update=True)
     if row is None or row.tenant_id != tenant_id or row.status not in _ACTIVE:
         return False

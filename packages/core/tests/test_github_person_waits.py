@@ -34,7 +34,8 @@ def test_waits_for_production_uses_do_not_grow() -> None:
         if "tests" not in path.parts and re.search(r"\bwaits_for\b", path.read_text())
     }
     assert counts == {
-        "adapters/mcp/daimon/adapters/mcp/oauth_github_personal.py": 3,
+        # The fourth read counts person waits still checking after sign-in.
+        "adapters/mcp/daimon/adapters/mcp/oauth_github_personal.py": 4,
         "adapters/mcp/daimon/adapters/mcp/tools/github_requests.py": 1,
         "core/alembic/versions/0311_github_person_request.py": 2,
         "core/daimon/core/_models.py": 1,

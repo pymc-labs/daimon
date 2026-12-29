@@ -34,6 +34,7 @@ from daimon.core.stores.github_access import (
     AuthorizedRepo,
     agent_repository_inventory,
     list_authorized_repos,
+    read_person_request_facts,
 )
 from daimon.core.stores.github_access_requests import (
     AccessRequest,
@@ -48,7 +49,6 @@ from daimon.core.stores.github_app_installations import get as get_app_installat
 from daimon.core.stores.github_installation_coverage import installation_covers_repo
 from daimon.core.stores.github_links import account_link_is_broken, account_link_status
 from daimon.core.stores.github_personal_links import mint_link
-from daimon.core.stores.github_user_access import person_own_level
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict
@@ -138,8 +138,6 @@ async def request_github_access_impl(
         origin.platform != "teams" and auth.platform_user_id is None
     ):
         raise ToolError("GitHub requests aren't available here.")
-    if len(remaining_work.strip()) < 8:
-        raise ToolError("Describe the unfinished work so it can continue after access is ready.")
     agent_id = derive_agent_uuid(
         tenant_id=origin.tenant_id, ma_agent_id=origin.responder_ma_agent_id
     )
@@ -155,6 +153,8 @@ async def request_github_access_impl(
                 "An admin for this agent can ask me to connect GitHub here."
             ),
         )
+    if len(remaining_work.strip()) < 8:
+        raise ToolError("Describe the unfinished work so it can continue after access is ready.")
     if mode == "on":
         return await _request_as_person(
             runtime,
@@ -515,6 +515,12 @@ def _person_wait_card(state: PersonState) -> RequestCard:
     return RequestCard("Daimon is checking your GitHub access.", None, ("Cancel request",))
 
 
+def _person_wait_message(state: PersonState) -> str:
+    if state in ("no_tie", "broken_sign_in"):
+        return "I've asked them to link GitHub. The request continues when they have."
+    return "Still checking their GitHub access. The request continues when the check is done."
+
+
 async def _request_as_person(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -533,7 +539,9 @@ async def _request_as_person(
         origin.account_id,
         wait=0,
     )
-    if reach.state == "waiting" or reach.state == "known" and not reach.settled:
+    if reach.mode == "on" and (
+        reach.state == "waiting" or reach.state == "known" and not reach.settled
+    ):
         reach = await reach_for_request(
             runtime.session_factory,
             runtime.settings,
@@ -552,68 +560,26 @@ async def _request_as_person(
             repo_name=repo_name,
             remaining_work=remaining_work,
         )
-    person: PersonState = (
-        reach.state
-        if reach.state in ("no_tie", "broken_sign_in")
-        else "settled"
-        if reach.state == "known" and reach.settled
-        else "unsettled"
+    facts = await read_person_request_facts(
+        runtime.session_factory,
+        tenant_id=origin.tenant_id,
+        agent_id=agent_id,
+        account_id=origin.account_id,
+        repo_name=repo_name,
+        expected_mode=reach.mode,
+        expected_identity=reach.identity,
     )
-    connected: AuthorizedRepo | None = None
-    grant: AgentGrant | None = None
-    own_level = None
-    if person == "settled":
-        # A single session holds the repository, grant, limits and person's answer.
-        async with runtime.session_factory() as session:
-            known_repos = await list_authorized_repos(
-                session, tenant_id=origin.tenant_id, agent_id=agent_id
-            )
-            known = next(
-                (
-                    repo
-                    for repo in known_repos
-                    if repo.repo_full_name.casefold() == repo_name.casefold()
-                ),
-                None,
-            )
-            connected = next(
-                (
-                    repo
-                    for repo in known_repos
-                    if repo.status == "active"
-                    and repo.repo_full_name.casefold() == repo_name.casefold()
-                ),
-                None,
-            )
-            installation = (
-                await get_app_installation(session, installation_id=known.installation_id)
-                if known is not None and known.status == "active"
-                else None
-            )
-            if connected is not None and not installation_covers_repo(
-                installation, connected.repo_full_name
-            ):
-                connected = None
-            if connected is not None:
-                grant = next(
-                    (
-                        row
-                        for row in await agent_repository_inventory(
-                            session, tenant_id=origin.tenant_id, agent_id=agent_id, raw_grants=True
-                        )
-                        if row.repo_id == connected.repo_id
-                    ),
-                    None,
-                )
-                if grant is not None:
-                    assert reach.identity is not None
-                    own_level = await person_own_level(
-                        session,
-                        tenant_id=origin.tenant_id,
-                        account_id=origin.account_id,
-                        github_user_id=reach.identity.github_user_id,
-                        repo_id=connected.repo_id,
-                    )
+    if facts.mode != "on":
+        return await _request_as_main(
+            runtime,
+            auth,
+            origin=origin,
+            agent_id=agent_id,
+            repo_name=repo_name,
+            remaining_work=remaining_work,
+        )
+    person = facts.person
+    connected, grant, own_level = facts.connected, facts.grant, facts.own_level
     outcome = decide_request(
         person=person,
         agent_has_repo=connected is not None and grant is not None,
@@ -728,11 +694,7 @@ async def _request_as_person(
         return GitHubRequestResult(
             status="waiting",
             request_id=request.id,
-            message=(
-                "Still checking their GitHub access. The request continues when the check is done."
-                if person == "unsettled"
-                else "I've asked them to link GitHub. The request continues when they have."
-            ),
+            message=_person_wait_message(person),
         )
     return await _deliver_admin_wait(
         runtime, auth, origin=origin, request=request, connected=connected, grant=grant
