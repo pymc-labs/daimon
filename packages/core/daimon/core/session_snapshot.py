@@ -783,6 +783,27 @@ def session_skills(
     return [*(agent.skills if own is None else own), *channel_skills]
 
 
+def narrowed_agent(
+    agent: BetaManagedAgentsAgent, toolset: SessionToolset | None
+) -> BetaManagedAgentsAgent:
+    """`agent` without the servers, and their tools, that `toolset.servers` leaves out."""
+    if toolset is None or toolset.servers is None:
+        return agent
+    out = frozenset(s.name for s in agent.mcp_servers) | frozenset(
+        t.mcp_server_name for t in agent.tools if isinstance(t, BetaManagedAgentsMCPToolset)
+    )
+    out -= toolset.servers
+    return agent.model_copy(
+        update={"mcp_servers": visible_mcp_servers(agent, out), "tools": visible_tools(agent, out)}
+    )
+
+
+def left_serverless(agent: BetaManagedAgentsAgent, toolset: SessionToolset) -> bool:
+    """Whether `toolset.servers` leaves this narrowed `agent` none: only servers read a
+    session's vault, so it then mounts none."""
+    return toolset.servers is not None and not agent.mcp_servers and not toolset.connections
+
+
 def _with_toolset(
     agent: BetaManagedAgentsAgent,
     hidden: frozenset[str],
@@ -792,6 +813,7 @@ def _with_toolset(
     """The agent and hidden servers as the session's features leave them."""
     if toolset is None:
         return agent, hidden
+    agent = narrowed_agent(agent, toolset)
     if toolset.connections and public_url is not None:
         agent = _with_connections_alone(agent, public_url)
     elif not toolset.daimon_tools:

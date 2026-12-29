@@ -423,6 +423,7 @@ async def _with_checkout(
     if (
         runtime.read_only
         or isolated_chat(request.admission)
+        or not request.admission.toolset.repositories
         or fernet is None
         or config is None
         or config.private_key is None

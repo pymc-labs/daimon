@@ -38,12 +38,14 @@ class SessionIdentity:
     (`WORKSPACE_SKILLS`, `GUIDE_SKILLS`) whose capability is Dynamic at the place.
     `carries_platform`: False for a Gemini or OpenAI conversation that goes without the
     platform's and capabilities' skills: one not on the agent's own template copy, or one
-    made before they reached it (`recorded_identity`)."""
+    made before they reached it (`recorded_identity`). `fixed_system`: the whole prompt of a
+    session that takes nothing of its agent's (`temporary_helpers`), whatever the features say."""
 
     values: Mapping[str, str] = field(default_factory=dict[str, str])
     loads_skills: bool = False
     dynamic_skills: frozenset[str] = frozenset()
     carries_platform: bool = True
+    fixed_system: str | None = None
 
     @classmethod
     def of(cls, features: FeatureSnapshot | None) -> SessionIdentity:
@@ -72,6 +74,8 @@ class SessionIdentity:
         """The prompt sent in place of the agent's own (`system_for_platform`), if any."""
         from daimon.core.platform_system import system_for_platform
 
+        if self.fixed_system is not None:
+            return self.fixed_system
         return system_for_platform(agent_system, platform) if self.on("platform_prompt") else None
 
     def leaves(self, skill: MaSkill, key: str) -> bool:

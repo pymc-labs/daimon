@@ -46,6 +46,12 @@ from daimon.core.memory_store import keeps_daimon_memory
 from daimon.core.own_tools import ROOM_WINDOW_TOOLS, list_reads_rooms
 from daimon.core.self_helpers import MULTIAGENT, self_roster_extension, translates_self_roster
 from daimon.core.stores.selfhosted_resources import OWNED_PROVIDERS
+from daimon.core.temporary_helpers import (
+    TOOL_REFUSED,
+    HelperRefused,
+    carries_named,
+    narrowed_target,
+)
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.ceiling import PINNED_CHAT_TOKEN_MAX_TTL_S, remaining_s, turn_deadline
@@ -1048,8 +1054,8 @@ async def _capture_source_capabilities(
                 off |= _EXECUTION_TOOLS
             toolset = request.admission.toolset
             hidden = (
-                toolset.hidden_daimon_tools | (off & {WEB_FETCH_TOOL})
-                if template
+                toolset.hidden_host_tools
+                if template or request.admission.limits is not None
                 else frozenset[str]()
             )
             if isolated:
@@ -2357,6 +2363,14 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
         if target is None:
             raise AdmissionDenied(reason="backend_unsupported")
         target = isolated_target(target)
+    limits = request.admission.limits
+    if limits is not None:
+        if target is None:
+            raise AdmissionDenied(reason="backend_unsupported")
+        target = narrowed_target(target, limits)
+        if limits.bare and not carries_named(target, limits):
+            # It reached here with a tool this provider can't give: never lost in silence.
+            raise HelperRefused(TOOL_REFUSED)
     # A record runs a counterpart built from its representation, as a switched source does.
     retain_native = (
         not owned
@@ -2367,7 +2381,8 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
     )
     missing = (
         frozenset[str]()
-        if runs_itself
+        # What a limited helper goes without is left out on purpose.
+        if runs_itself or limits is not None
         else classify_source_obligations(
             source,
             target,
@@ -2442,6 +2457,8 @@ async def read_preparation_counterpart(
         if target is None or counterpart.agent.spec != target or current_source != source:
             raise UnsupportedCapability(("source_drift",), revision.profile)
         return replace(selected, counterpart=counterpart, verified_counterpart=counterpart)
+    except HelperRefused:
+        raise  # Already in words for the agent that asked.
     except AdmissionDenied as error:
         # A refusal that names its own cause (e.g. GPT still being set up for this
         # tenant, or a self-hosted model the team no longer offers) reaches the

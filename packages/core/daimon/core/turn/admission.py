@@ -192,7 +192,7 @@ from daimon.core.stores.access_policy import (
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.audience_facts import FACTS_WAIT_S, wait_for_usable_facts
 from daimon.core.stores.channel_skills import list_channel_skills
-from daimon.core.stores.domain import AgentBackendRevision, BackendAgent, Role
+from daimon.core.stores.domain import AgentBackendRevision, BackendAgent, HelperSetup, Role
 from daimon.core.stores.identity import (
     find_platform_principal,
     get_or_create_platform_principal,
@@ -203,7 +203,18 @@ from daimon.core.stores.scoped_config_read import resolve as resolve_config
 from daimon.core.stores.scoped_config_write import clear_agent_references
 from daimon.core.stores.selfhosted_resources import OWNED_PROVIDERS
 from daimon.core.stores.shared_channels import mark_channel_shared
+from daimon.core.stores.thread_models import get_thread_choice
 from daimon.core.stores.thread_sessions import get_thread_session_at
+from daimon.core.temporary_helpers import (
+    MODEL_REFUSED,
+    TEMPORARY_PROMPT,
+    HelperLimits,
+    HelperMaker,
+    HelperRefused,
+    helper_limits,
+    refuse_unmet_limits,
+    without_agent_features,
+)
 from daimon.core.thread_models import (
     apply_thread_model,
     conversation_key,
@@ -368,6 +379,10 @@ class HelperCall:
     person: Standing | None = None
     # The asking agent's MA id: its Approvals also decides the helper's writes.
     asked_by: str | None = None
+    # A temporary helper: the model and tools the asking agent gave it.
+    setup: HelperSetup | None = None
+    # What the asking agent has, for an agent made during its turn (`temporary_helpers`).
+    maker: HelperMaker | None = None
 
 
 @dataclass(frozen=True)
@@ -555,16 +570,24 @@ class Admission:
     room: ChannelAudience | None = field(default=None, compare=False, repr=False)
     # Who besides the team can read the room, for the turn controls (`room_cue`).
     room_readers: RoomReaders | None = None
+    # A temporary helper's turn, or one of an agent made while its asker's turn runs.
+    limits: HelperLimits | None = None
 
     @property
     def toolset(self) -> SessionToolset:
-        """What this place's features change in the agent's session tools."""
-        return agent_toolset(self.features, self.agent)
+        """What this place's features, and a helper's limits, change in the agent's session
+        tools: every path that builds, checks or updates a session reads it here."""
+        toolset = agent_toolset(self.features, self.agent)
+        return toolset if self.limits is None else self.limits.narrow(toolset)
 
     @property
     def identity(self) -> SessionIdentity:
         """What a session created now at this place is built with."""
-        return replace(SessionIdentity.of(self.features), dynamic_skills=self.dynamic_skill_ids)
+        return replace(
+            SessionIdentity.of(self.features),
+            dynamic_skills=self.dynamic_skill_ids,
+            fixed_system=TEMPORARY_PROMPT if self.limits and self.limits.bare else None,
+        )
 
     @property
     def history_depth(self) -> HistoryDepth:
@@ -1208,6 +1231,13 @@ async def _admit_gates(
     # A helper's own conversation keys its session and provider slot; the place it
     # runs in (rules, seals, holds) stays the asking turn's thread.
     slot_thread_id = helper.thread_key if helper is not None else thread_id
+    # A model named for a temporary helper is its own conversation's pick.
+    model_named = helper is not None and helper.setup is not None and helper.setup.model is not None
+    model_key = (
+        slot_thread_id
+        if model_named
+        else conversation_key(channel_id=channel_id, thread_id=thread_id, is_dm=is_dm)
+    )
 
     # --- Identity resolution ---
     async with deps.sessionmaker() as session:
@@ -1973,6 +2003,7 @@ async def _admit_gates(
             return None
         return chosen.thread_id
 
+    limits = None if helper is None else helper_limits(helper.setup, helper.maker, agent)
     resolved: dict[tuple[str, str], FeatureSnapshot] = {}
 
     async def features_at(admission: Admission) -> FeatureSnapshot:
@@ -1985,6 +2016,8 @@ async def _admit_gates(
             tenant_id, platform, channel_id, thread_id, agent_id=key[0], backend=key[1]
         )
         features = await place_features(deps, place, admission.agent)
+        if limits is not None and limits.bare:
+            features = without_agent_features(features)
         resolved[key] = without_long_term_memory(features) if relay_agent else features
         return resolved[key]
 
@@ -2023,11 +2056,13 @@ async def _admit_gates(
             backend_revision_origin=origin,
             backend_agent_revision=agent_revision,
             backend_thread_id=_thread_of(agent_revision),
+            limits=limits,
         )
         # The pin reads the turn's own skill lists, as its preparation will.
         provisional = await with_skills(
             replace(provisional, features=await features_at(provisional))
         )
+        await refuse_unmet_limits(deps, provisional)
         try:
             pinned = await counterpart_pin(
                 deps,
@@ -2077,9 +2112,7 @@ async def _admit_gates(
                     thread_session,
                     tenant_id=tenant_id,
                     platform=platform,
-                    conversation_id=conversation_key(
-                        channel_id=channel_id, thread_id=thread_id, is_dm=is_dm
-                    ),
+                    conversation_id=model_key,
                     agent_id=turn_agent,
                     daimon_record=daimon_record,
                 )
@@ -2411,12 +2444,21 @@ async def _admit_gates(
             agent=agent,
             tenant_id=tenant_id,
             platform=platform,
-            conversation_id=conversation_key(
-                channel_id=channel_id, thread_id=thread_id, is_dm=is_dm
-            ),
+            conversation_id=model_key,
             anthropic_backend=backend_revision is None or backend_revision.model is None,
             thread_applied=thread_applied,
         )
+        if model_named and (
+            # The named model runs, or nothing does: never another one in its place.
+            thread_model.fell_back
+            or configured_channel
+            or model_key is None
+            or await get_thread_choice(
+                session, tenant_id=tenant_id, platform=platform, thread_id=model_key
+            )
+            is None
+        ):
+            raise HelperRefused(MODEL_REFUSED)
     agent = thread_model.agent
     mark("thread_model")
 
@@ -2461,9 +2503,11 @@ async def _admit_gates(
         model_effort=thread_model.model_effort,
         model_fell_back=thread_model.fell_back,
         web=await _web_links(deps, tenant_id, account_id, chat_admin=effective_admin),
+        limits=limits,
         **_room_rule(github_mode, None if is_dm or platform != "discord" else audience, person),
     )
     result = await with_skills(replace(result, features=await features_at(result)))
+    await refuse_unmet_limits(deps, result)
     await require_tool_limits_hold(deps, result)
     if (follow_generation is not None or released) and (
         in_place := await _selfhosted_in_place(deps, state_store, own_slot, result)

@@ -130,7 +130,8 @@ def session_identity(
     or live with what it `recorded` (`identity_features`, `recorded_identity`). With nothing
     Dynamic in those the loader is not looked for: `loader_reaches` reads every tool."""
     identity = admission.identity
-    if recorded is not None:
+    # A fixed prompt's session takes nothing of its agent's, whatever a live one was built with.
+    if recorded is not None and identity.fixed_system is None:
         identity = replace(
             identity, values=recorded.values, carries_platform=recorded.carries_platform
         )

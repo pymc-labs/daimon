@@ -1054,6 +1054,7 @@ async def _prepare_session_for_turn_locked(
                 and not admission.memory_read_only
                 and admission.hold is None
                 and not admission.relay_scoped
+                and admission.limits is None
                 and row.budget_channel_id in ("", admission.budget_channel_id)
             ):
                 # No readable configuration to compare: the session is gone or

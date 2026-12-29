@@ -119,6 +119,8 @@ from daimon.core.session_snapshot import (
     MA_METADATA_KEY_GITHUB_TRANSPORT,
     GithubTransport,
     MaSkill,
+    left_serverless,
+    narrowed_agent,
     needs_chat_session,
     session_mcp_servers,
     session_mcp_servers_with_healing,
@@ -930,6 +932,9 @@ async def create_session(
     scope = session_scope(
         tenant_id=tenant_id, account_id=account_id, call_site="sessions:create_session"
     )
+    agent = narrowed_agent(agent, toolset)
+    limited = toolset.servers is not None
+    serverless = left_serverless(agent, toolset)
     resource_agent = agent
     app_mode = False
     if tenant_id is not None and agent_uuid is not None and session_factory is not None:
@@ -937,7 +942,7 @@ async def create_session(
             session_factory, tenant_id=tenant_id, agent_id=agent_uuid
         )
     app_grant_view: EffectiveAppGrantView | None = None
-    if app_mode:
+    if app_mode and toolset.repositories:
         assert tenant_id is not None and agent_uuid is not None and session_factory is not None
         app_grant_view = await effective_app_grant_view(
             session_factory,
@@ -946,17 +951,21 @@ async def create_session(
             fernet=fernet,
             asker=asker_or_unknown(account_id, AskerNotKnown.HEADLESS_SESSION),
         )
-    caller_vault = _caller_mcp_vault_required(
+    caller_vault = not serverless and _caller_mcp_vault_required(
         app_mode=app_mode,
         mcp_settings=mcp_settings,
         account_id=account_id,
         agent_uuid=agent_uuid,
         session_factory=session_factory,
     )
-    shared_vault = app_mode and _shared_mcp_vault_required(
-        account_id=account_id,
-        hide_personal_for=hide_personal_for,
-        fernet=fernet,
+    shared_vault = (
+        app_mode
+        and not serverless
+        and _shared_mcp_vault_required(
+            account_id=account_id,
+            hide_personal_for=hide_personal_for,
+            fernet=fernet,
+        )
     )
     vault_id: str | None = None
     caller_vault_id: str | None = None
@@ -1346,7 +1355,13 @@ async def create_session(
             toolset=toolset,
             has_skills=bool(session_skills(agent, channel_skills, identity=identity)),
         )
-        if session_factory is not None and tenant_id is not None and agent_uuid is not None:
+        if (
+            # The record is the agent's, never a narrowed session's.
+            not limited
+            and session_factory is not None
+            and tenant_id is not None
+            and agent_uuid is not None
+        ):
             await record_enabled_daimon_tools(
                 session_factory,
                 tenant_id=tenant_id,
@@ -1368,6 +1383,7 @@ async def create_session(
         servers_changed = list(servers) != list(visible_mcp_servers(agent, hidden))
         if (
             hidden
+            or limited
             or gated
             or servers_changed
             or reserved_healed
