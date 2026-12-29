@@ -3,12 +3,12 @@
 Long jobs run a human-approved shell command in a separate worker: a Managed
 Agents session, or one turn on a self-hosted conversation's harness. The parent
 conversation ends its turn normally and can be used while the job runs.
-Completion queues a durable wake in that same thread to read the job and report
-its outcome.
+Completion queues a durable wake in that same conversation to read the job and
+report its outcome.
 
-Starting a job is currently supported only from Discord threads. `start_long_job`
-refuses Slack, Teams and other unsupported origins before registration, worker
-launch or spend: “long jobs report back only in Discord threads”.
+A job can be started only in Discord, in a thread or a direct message.
+`start_long_job` refuses Slack, Teams and other unsupported origins before
+registration, worker launch or spend: “long jobs report back only in Discord”.
 
 Jobs are off by default. A server admin turns on the `long_jobs` feature for a
 workspace or one agent; a channel or thread can turn it off again (see
@@ -40,8 +40,8 @@ while the feature is off and launches once it is on again.
 
 ## Starting and inspecting a job
 
-In an attended Discord thread, ask the agent to call `start_long_job` with the exact
-command and title. The approval card shows the command and requested limits.
+In a Discord thread or direct message, ask the agent to call `start_long_job` with
+the exact command and title. The approval card shows the command and requested limits.
 Optional `deadline_minutes` and `max_usd` use the feature limits when omitted. The
 registration binds the owner, tenant, agent version, environment revision, thread,
 and parent session before launching. Replaying the same approved tool call returns

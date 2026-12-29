@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Self, cast
 
 import structlog
 from daimon.adapters.discord.checks import PressRefused, card_presser
+from daimon.adapters.discord.names import server_name_of
 from daimon.adapters.discord.posted_controls.edit import edit_posted_card
 from daimon.adapters.discord.posted_controls.view import build_card_view
 from daimon.adapters.discord.press import tell_presser
@@ -19,6 +20,7 @@ from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.connections import chat_cards, connect
 from daimon.core.connections.model import Refused
 from daimon.core.connections.presser import Presser
+from daimon.core.posted_controls import dm_card
 from daimon.core.stores import connection_run_asks
 
 import discord
@@ -84,8 +86,9 @@ async def press_card(interaction: discord.Interaction, custom_id: str) -> None:
         if isinstance(pressed, Refused):
             await tell_presser(interaction, pressed.text)
         else:
+            card = dm_card(pressed, server_name_of(bot, presser.tenant_id))
             await interaction.edit_original_response(
-                view=build_card_view(pressed), allowed_mentions=_NONE
+                view=build_card_view(card), allowed_mentions=_NONE
             )
     except discord.NotFound:
         log.info(
