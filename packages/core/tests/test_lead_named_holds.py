@@ -146,8 +146,8 @@ def _config() -> IntakeConfig:
 
 
 # Frozen selection from main 266ea6b29c832820a0a0a5d2c6243f5c7a900268,
-# stores/lead_intake.py. An old scanner does list an unexpired settled row again,
-# but its conflict update cannot reopen the row, so waiting/decided stay empty.
+# stores/lead_intake.py. An old scanner must skip the expired tombstone before
+# adding the unread id to its result; even a stale conflict update cannot reopen it.
 async def _main_seen_source(store: IntakeStore, config: IntakeConfig, message_id: str) -> bool:
     digest = store.source_digest(config, message_id)
     async with store.sessions() as session:
@@ -291,14 +291,15 @@ async def test_named_hold_is_private_settled_mail_and_delivery_is_fixed(
             select(LeadMailboxMessageRecord).where(LeadMailboxMessageRecord.tenant_id == tenant.id)
         )
         assert ledger is not None
-        assert ledger.disposition == "rejected" and ledger.intake_id is None
+        assert ledger.disposition == "expired" and ledger.intake_id is None
         assert ledger.encrypted_message_id is None
+        assert ledger.mailbox_key == "" and ledger.expires_at <= datetime.now(UTC)
         assert await session.scalar(select(func.count()).select_from(LeadIntakeRecord)) == 0
         named = await session.scalar(
             select(LeadNamedHold).where(LeadNamedHold.tenant_id == tenant.id)
         )
         assert named is not None and named.recipient_ids == ["8"]
-        assert named.expires_at == ledger.expires_at
+        assert named.expires_at > datetime.now(UTC) + timedelta(days=89)
     assert not await due_lead_notices(sessions, fernet, now=datetime.now(UTC))
     assert await due(sessions, datetime.now(UTC)) == [(tenant.id, store.digest_of(source), "8")]
     item = await claim(sessions, tenant.id, store.digest_of(source), "8", datetime.now(UTC))
@@ -348,9 +349,15 @@ async def test_main_scanner_submit_and_health_cannot_expose_a_named_hold(
     await store.set_policy(IntakePolicy(held_user_ids={"legal": ("10",)}))
     digest = store.digest_of(source)
 
-    assert not await _main_seen_source(store, config, source.message_id), (
-        "main lists unread mail again"
+    assert await _main_seen_source(store, config, source.message_id), (
+        "main must skip the unread mail before making a scan result"
     )
+    new_ids = [
+        message
+        for message in [source.message_id]
+        if not await _main_seen_source(store, config, message)
+    ]
+    assert new_ids == [], "main's scan result has no private message id or extra count"
     await _main_record_discovered(store, config, source.message_id)
     assert await store.waiting(config, [digest]) == set(), "main's next selection cannot decide it"
     assert await store.discovered_message(config, digest) is None

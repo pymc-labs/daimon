@@ -468,6 +468,10 @@ class IntakeStore:
                 if exists is None:
                     raise ValueError("mail_already_settled")
             else:
+                # Main's seen_source treats only an expired ledger row without a record
+                # as seen. Use that ordinary tombstone so an older scanner cannot put
+                # this unread message id in its scan result during a rolling deploy.
+                retains_until = ledger.expires_at
                 session.add(
                     LeadNamedHold(
                         tenant_id=self.tenant_id,
@@ -481,11 +485,13 @@ class IntakeStore:
                         deliveries={},
                         actor_digest=actor_digest(self.tenant_id, actor_id) if actor_id else None,
                         created_at=now,
-                        expires_at=ledger.expires_at,
+                        expires_at=retains_until,
                     )
                 )
-                ledger.disposition = "rejected"
+                ledger.disposition = "expired"
                 ledger.encrypted_message_id = None
+                ledger.mailbox_key = ""
+                ledger.expires_at = now
         return await self.get(existing_id) if existing_id is not None else NamedHoldReceipt()
 
     async def record_failure(
