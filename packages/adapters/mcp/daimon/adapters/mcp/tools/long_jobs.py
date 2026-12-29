@@ -60,7 +60,7 @@ def register_long_job_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         auth = await _auth(ctx)
         origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
         if origin.platform != "discord":
-            raise ToolError("long jobs report back only in Discord threads for now")
+            raise ToolError("long jobs report back only in Discord for now")
         # A self-hosted reply's job runs on its harness, whichever agent answers there.
         selfhosted = auth.anthropic_disabled
         if not selfhosted and origin.responder_ma_agent_id.startswith(DAIMON_ID_PREFIXES):
