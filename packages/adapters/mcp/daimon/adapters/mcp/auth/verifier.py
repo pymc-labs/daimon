@@ -41,8 +41,9 @@ from datetime import UTC, datetime
 import structlog
 from anthropic import AnthropicError, AsyncAnthropic
 from daimon.core.coding_keys import holds_coding_key_standing
-from daimon.core.config import McpSettings
+from daimon.core.config import McpSettings, Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_CONVERTED_FROM
+from daimon.core.features.snapshot import deployment_on
 from daimon.core.mcp_auth import (
     CHAT_TOKEN_TTL,
     chat_token_label,
@@ -158,6 +159,7 @@ def token_row_refusal(
     hold_claim: object = None,
     coding_key_standing: bool = False,
     receiver: str | None = None,
+    dm_facts: bool = False,
 ) -> str | None:
     """Why a registry row does not admit this token, or None when it does.
 
@@ -226,7 +228,12 @@ def token_row_refusal(
                 return "chat_binding_mismatch"
         elif chat is not None:
             if row.scopes or not registered_agent_claims_match(
-                row, claims, now=now, chat_execution=True, allow_session_grant=True
+                row,
+                claims,
+                now=now,
+                chat_execution=True,
+                allow_session_grant=True,
+                dm_facts=dm_facts,
             ):
                 return "chat_binding_mismatch"
         elif claims.get("agent_id") != row.agent_id:
@@ -341,6 +348,7 @@ class DaimonJWTVerifier(JWTVerifier):
         legacy_token_cutoff: datetime | None = None,
         allow_legacy_tokens: bool = False,
         converted_from: ConvertedFrom | None = None,
+        settings: Settings | None = None,
     ) -> None:
         self._converted_from = converted_from
         super().__init__(
@@ -361,6 +369,7 @@ class DaimonJWTVerifier(JWTVerifier):
         )
         self._allow_legacy_tokens = policy.allow_legacy_tokens
         self._sessionmaker = sessionmaker
+        self._settings = settings
 
     async def verify_token(self, token: str) -> AccessToken | None:
         return await self._verify(token, receiver=None)
@@ -469,6 +478,7 @@ class DaimonJWTVerifier(JWTVerifier):
                 hold_claim=hold_claim,
                 coding_key_standing=coding_key_standing,
                 receiver=receiver,
+                dm_facts=deployment_on(self._settings, "provider_dm_signing", row.platform or "*"),
             )
             if refusal == "agent_mismatch" and await self._previous_agent_id(row, access.claims):
                 # One hop only: a token from two conversions back stays refused.
@@ -481,6 +491,9 @@ class DaimonJWTVerifier(JWTVerifier):
                     hold_claim=hold_claim,
                     coding_key_standing=coding_key_standing,
                     receiver=receiver,
+                    dm_facts=deployment_on(
+                        self._settings, "provider_dm_signing", row.platform or "*"
+                    ),
                 )
             if refusal is not None:
                 recorded = await self._audit_refusal(row, identity=identity_row, reason=refusal)
