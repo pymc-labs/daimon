@@ -14,6 +14,7 @@ from typing import Annotated, Final, Literal, cast, get_args
 import click
 import typer
 from daimon.adapters.cli.commands.channels import agent_rule_app
+from daimon.adapters.cli.commands.mcp_signed_pairs import signed_pairs_for_agent
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.flags import (
     GUILD_OPTION,
@@ -62,7 +63,6 @@ from daimon.core.backend_check import (
     accepted_items,
     check_blocks,
     read_backend_inventory,
-    signed_pack_facts,
     unreadable_rows,
 )
 from daimon.core.channel_settings import connection_urls, rule_counts
@@ -72,10 +72,7 @@ from daimon.core.defaults.ma_index import (
     find_agents_by_daimon_tag,
     list_agents_by_tenant,
 )
-from daimon.core.defaults.metadata import (
-    MA_METADATA_KEY_MANAGED,
-    MA_METADATA_KEY_NAME,
-)
+from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.defaults.owned import AgentNameTaken, owned_scope
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.defaults.reconcile_agents import reconcile_agent
@@ -1111,9 +1108,11 @@ def agents_backend_check_command(
     """
     from daimon.core.agent_ownership import own_agent_names
     from daimon.core.db import read_only_session_factory
-    from daimon.core.signed_server_access import mounted_signed_server_names, mounted_signed_servers
+    from daimon.core.defaults.builtin_agent import find_agent_or_builtin
+    from daimon.core.errors import ConfigError
     from daimon.core.stores.agent_backends import current as current_backend_revision
-    from mux.contracts.config import BackendConfig
+    from daimon.core.stores.agent_backends import revision_view
+    from mux.contracts.config import DEFAULT_BACKEND, BackendConfig
     from sqlalchemy.exc import SQLAlchemyError
 
     try:
@@ -1134,8 +1133,24 @@ def agents_backend_check_command(
                 tenant = await get_tenant(session, tenant_id)
                 if tenant is None:
                     raise StoreError("Workspace not found.")
+            actual = await find_agent_or_builtin(
+                rt.anthropic,
+                tenant_id=tenant_id,
+                name=name,
+                records=readonly,
+                surface="load_backend_agent",
+            )
+            canonical = (
+                ((actual.metadata or {}).get(MA_METADATA_KEY_NAME) or actual.name)
+                if actual
+                else name
+            )
             agent = await channel_backend.load_backend_agent(
-                rt.anthropic, readonly, tenant_id=tenant_id, agent_name=name
+                rt.anthropic,
+                readonly,
+                tenant_id=tenant_id,
+                agent_name=canonical,
+                actual_agent=actual,
             )
             if agent.source is None:
                 routing_name = agent.name
@@ -1163,32 +1178,6 @@ def agents_backend_check_command(
                 capture_source=channel_backend.NO_CAPTURE,
                 deployment=settings,
             )
-            public_url = str(settings.mcp.public_url) if settings.mcp.public_url else None
-            packs: tuple[tuple[str, bool | None, str | None], ...]
-            if agent.source is None:
-                packs = (("agent source", None, "signed mounts unreadable"),)
-            elif not settings.mcp_identity.servers:
-                packs = ()
-            elif public_url is None:
-                packs = (("signed mounts", None, "relay address unreadable"),)
-            else:
-                mounted = mounted_signed_servers(
-                    agent.source.spec, public_url, settings.mcp_identity.servers
-                )
-                packs = await signed_pack_facts(
-                    mounted,
-                    workspace=f"{tenant.platform}:{tenant.external_id}",
-                    identity=identity,
-                    seeded=(agent.source.spec.metadata or {}).get(MA_METADATA_KEY_MANAGED)
-                    == "true",
-                )
-                configured = {server.name for server in settings.mcp_identity.servers}
-                packs += tuple(
-                    (server_name, None, "mounted server is unconfigured")
-                    for server_name in sorted(
-                        mounted_signed_server_names(agent.source.spec, public_url) - configured
-                    )
-                )
             async with readonly() as session:
                 current = await current_backend_revision(session, tenant_id, agent.agent_id)
                 planned = None
@@ -1204,6 +1193,28 @@ def agents_backend_check_command(
                         )
                     except channel_backend.AgentBackendRefused as error:
                         refusal = error.reason
+                signed_pairs = ()
+                signed_error = None
+                if target != DEFAULT_BACKEND:
+                    if actual is None:
+                        signed_error = "Agent record is unreadable."
+                    else:
+                        try:
+                            if planned is not None:
+                                async with revision_view(session, planned):
+                                    signed_pairs = tuple(
+                                        await signed_pairs_for_agent(
+                                            rt, tenant, actual, session=session
+                                        )
+                                    )
+                            else:
+                                signed_pairs = tuple(
+                                    await signed_pairs_for_agent(
+                                        rt, tenant, actual, session=session
+                                    )
+                                )
+                        except ConfigError as error:
+                            signed_error = str(error)
                 read = await read_backend_inventory(
                     session,
                     CheckContext(
@@ -1212,7 +1223,8 @@ def agents_backend_check_command(
                         current=current,
                         planned=planned,
                         target_refusal=refusal,
-                        packs=packs,
+                        signed_pairs=signed_pairs,
+                        signed_error=signed_error,
                         settings=settings,
                     ),
                     tenant_id=tenant_id,

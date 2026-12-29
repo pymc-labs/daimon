@@ -15,7 +15,13 @@ import httpx
 import pytest
 from daimon.adapters.cli.commands.agents import agents_backend_check_command
 from daimon.adapters.cli.main import app
-from daimon.core.backend_check import CheckContext, CheckIdentity, target_rows
+from daimon.core.backend_check import (
+    CheckContext,
+    CheckIdentity,
+    accepted_items,
+    check_blocks,
+    target_rows,
+)
 from daimon.core.db import read_only_session_factory
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores import workflows
@@ -43,9 +49,12 @@ def test_target_refusal_is_one_break() -> None:
         ),
         target_refusal="model_not_offered",
     )
-    assert [(item.kind, item.verdict, item.reason) for item in target_rows(context, "openai")] == [
+    rows = target_rows(context, "openai")
+    assert [(item.kind, item.verdict, item.reason) for item in rows] == [
         ("target", "breaks", "model_not_offered")
     ]
+    assert not accepted_items(rows, {"target"})[0].accepted
+    assert check_blocks(rows)
 
 
 async def test_read_only_factory_rejects_writes(db_preflight: DatabasePreflight) -> None:
@@ -65,8 +74,11 @@ def test_check_command_uses_only_read_only_sessions() -> None:
     source = inspect.getsource(agents_backend_check_command)
     assert source.count("rt.sessionmaker") == 1
     assert "readonly = read_only_session_factory(rt.sessionmaker)" in source
-    assert "load_backend_agent(\n                rt.anthropic, readonly," in source
+    assert "load_backend_agent(" in source and "readonly," in source
+    assert "find_agent_or_builtin(" in source and "records=readonly" in source
     assert "capture_source=channel_backend.NO_CAPTURE" in source
+    assert "async with revision_view(session, planned):" in source
+    assert "signed_pairs_for_agent(" in source and "session=session" in source
     assert "async with readonly() as session" in source
     assert "_cli_backend_service(" not in source
     assert "preview_with_source" not in source
@@ -273,12 +285,35 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
                 "--json",
             ],
         )
-        assert accepted.exit_code == 0, (accepted.output, accepted.exception)
+        assert accepted.exit_code == 1, (accepted.output, accepted.exception)
         accepted_rows = json.loads(accepted.output[accepted.output.index('{\n  "sections"') :])[
             "sections"
         ]
         assert accepted_rows["private_job_creation"][0]["verdict"] == "breaks"
         assert accepted_rows["private_job_creation"][0]["accepted"] is True
+        assert accepted_rows["signed_servers"][0]["verdict"] == "unknown"
+        monkeypatch.setenv("DAIMON_MCP__PUBLIC_URL", "https://daimon.example.com/mcp")
+        accepted_with_address = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            [
+                "agents",
+                "--tenant",
+                str(tenant.id),
+                "backend",
+                "check",
+                "Research",
+                "--to",
+                "openai",
+                "--accept",
+                "private-job-create",
+                "--json",
+            ],
+        )
+        assert accepted_with_address.exit_code == 0, (
+            accepted_with_address.output,
+            accepted_with_address.exception,
+        )
         async with sessions.begin() as db:
             await db.execute(
                 text(

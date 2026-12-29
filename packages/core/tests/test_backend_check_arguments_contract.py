@@ -7,10 +7,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 
-# Jobs, private-job saving, and signed servers wait for their shared readers on main.
-# Their current routine_fire_provider, private_job_provider_allowed, and list_refusal
-# calls remain on this branch until those readers are available.
+# Private job creation has no stored row to pass to the save reader. Its separate
+# per-kind predicate is covered by CLI tests until a row-based rule exists.
 DECISIONS: dict[str, tuple[str, ...]] = {
+    "routine_subject": ("row",),
+    "is_routine_parent_unknown": ("row",),
+    "routine_fire_provider": ("session", "row", "platform", "home"),
+    "private_job_save_allowed": ("session", "row"),
+    "signed_pairs_for_agent": ("rt", "tenant", "agent", "session", "revisions"),
+    "revision_view": ("session", "revision"),
     "provider_dm_binding_enabled": ("provider", "settings", "profile"),
     "wake_profile_supported": ("profile", "reason"),
     "watch_report_supported": ("profile",),
@@ -32,6 +37,7 @@ DECISIONS: dict[str, tuple[str, ...]] = {
 # These parameters are documented optional inputs that the check deliberately omits.
 OMITTED: dict[str, frozenset[str]] = {
     "plan_revision": frozenset({"settings", "captured", "preview_out"}),
+    "signed_pairs_for_agent": frozenset({"revisions"}),
 }
 
 
@@ -103,3 +109,14 @@ def test_argument_scan_rejects_built_values_and_missing_defaults() -> None:
     assert argument_violations(defaulted, decisions=decisions, omitted={}, function="check") == [
         "decide:4: missing mode"
     ]
+
+
+def test_shared_reader_calls_reject_built_arguments() -> None:
+    for call in (
+        "private_job_save_allowed(session, row or other)",
+        "signed_pairs_for_agent(rt, tenant, agent, session=session or other)",
+    ):
+        assert any(
+            "argument is built" in problem
+            for problem in argument_violations(f"def check():\n    {call}\n")
+        ), call

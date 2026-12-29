@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from daimon.core._models import LongJobRecord, WorkflowRun, WorkflowStep
+from daimon.core._models import LongJobRecord, Routine, WorkflowRun, WorkflowStep
 from daimon.core.backend_check import (
     CheckContext,
     CheckIdentity,
@@ -15,9 +15,8 @@ from daimon.core.backend_check import (
     check_backend,
     check_blocks,
     complete_rows,
-    signed_pack_facts,
 )
-from daimon.core.config import DoorServer, Settings
+from daimon.core.config import Settings
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_backends, mux_state, watches, workflows
@@ -50,7 +49,6 @@ def _context(
     agent_name: str = "Agent One",
     planned_backend: str | None = None,
     settings: Settings | None = None,
-    packs: tuple[tuple[str, bool | None, str | None], ...] = (),
     now: datetime | None = None,
 ) -> CheckContext:
     planned = (
@@ -75,7 +73,6 @@ def _context(
         ),
         settings=settings,
         planned=planned,
-        packs=packs,
         now=now,
     )
 
@@ -97,6 +94,102 @@ async def test_saved_routine_lists_its_place_and_provider(
     assert "after gemini" in routine.reason
     assert "provider now" in routine.reason
     assert any(item.kind == "provider_storage" and item.verdict == "changes" for item in items)
+
+
+async def test_saved_private_job_refusal_is_exact_and_cannot_be_accepted(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    agent_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-1")
+    routine = await make_routine(db_session, tenant=tenant, agent_id="agent-1")
+    await db_session.execute(
+        update(Routine)
+        .where(Routine.id == routine.id)
+        .values(
+            private=True,
+            destination_kind="dm",
+            destination_id="owner-1",
+            created_by_user_id="owner-1",
+            source_provenance_known=True,
+            source_channel_id="room",
+        )
+    )
+    proposed = AgentBackendRevision(
+        tenant_id=tenant.id,
+        agent_id=agent_uuid,
+        local=1,
+        backend="openai",
+        agent_name="Agent One",
+        preview_digest="after",
+        digest="after",
+        previous_local=None,
+        created_at=datetime.now(UTC),
+    )
+    items = await check_backend(
+        db_session,
+        CheckContext(
+            platform=tenant.platform,
+            identity=CheckIdentity.of(
+                tenant.id, routing_name="Agent One", agent_id="agent-1", names=("Agent One",)
+            ),
+            planned=proposed,
+        ),
+        tenant_id=tenant.id,
+        target="openai",
+    )
+    saved_rows = [
+        item for item in items if item.kind == "private_job" and item.ref == str(routine.id)
+    ]
+    assert saved_rows, [item for item in items if item.section == "jobs"]
+    saved = saved_rows[0]
+    assert saved.verdict == "breaks"
+    assert "private_job_save_allowed" in saved.reason
+    assert not accepted_items([saved], {"private-job-create", "private_job"})[0].accepted
+    assert check_blocks([saved])
+
+
+async def test_job_with_unknown_thread_parent_lists_current_refusal_without_provider(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    routine = await make_routine(db_session, tenant=tenant)
+    await db_session.execute(
+        update(Routine)
+        .where(Routine.id == routine.id)
+        .values(destination_kind="thread", destination_id="thread-1", channel_id=None)
+    )
+    items = await check_backend(
+        db_session,
+        _context(tenant.id, platform="slack", agent_id="agent-1", planned_backend="openai"),
+        tenant_id=tenant.id,
+        target="openai",
+    )
+    job = next(item for item in items if item.kind == "routine" and item.ref == str(routine.id))
+    assert job.verdict == "listed"
+    assert "routine_destination_parent_unknown" in job.reason
+    assert "provider now" not in job.reason
+
+
+async def test_job_provider_uses_workspace_platform_and_saved_channel(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    routine = await make_routine(db_session, tenant=tenant, channel_id="room")
+    channel = ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id="room")
+    await mux_state.put_config_revision(
+        db_session,
+        ConfigRevision.create(channel, 1, backend_selection("openai")),
+        origin="channel",
+    )
+    items = await check_backend(
+        db_session,
+        _context(tenant.id, platform="slack", agent_id="agent-1", planned_backend="gemini"),
+        tenant_id=tenant.id,
+        target="gemini",
+    )
+    job = next(item for item in items if item.kind == "routine" and item.ref == str(routine.id))
+    assert job.verdict == "listed"
+    assert "provider now openai, after openai" in job.reason
 
 
 def test_incomplete_claimed_read_cannot_say_none_or_be_accepted() -> None:
@@ -478,38 +571,3 @@ async def test_running_workflow_step_blocks_by_slug_or_default(
     )
     steps = [item for item in items if item.kind == "step"]
     assert any(item.verdict == step_word for item in steps), steps
-
-
-async def test_signed_server_workspace_refusal_breaks(
-    db_session: AsyncSession,
-) -> None:
-    door = DoorServer.model_validate(
-        {
-            "name": "records",
-            "url": "https://records.example/mcp",
-            "issuer": "issuer",
-            "audience": "records",
-            "agents": ["Agent One"],
-            "workspaces": ["discord:elsewhere"],
-            "channel_scoped": False,
-            "door": {"tools": [["read_record", "read"]]},
-        }
-    )
-    facts = await signed_pack_facts(
-        (door,),
-        workspace="discord:here",
-        identity=CheckIdentity.of(
-            uuid.uuid4(), routing_name="Agent One", agent_id="agent-1", names=("Agent One",)
-        ),
-    )
-    assert facts == (("records", False, "workspace_not_allowed"),)
-    tenant = await make_tenant(db_session)
-    items = await check_backend(
-        db_session,
-        _context(tenant.id, platform="discord", agent_id="agent-1", packs=facts),
-        tenant_id=tenant.id,
-        target="gemini",
-    )
-    pack = next(item for item in items if item.kind == "signed_server")
-    assert pack.verdict == "breaks"
-    assert "workspace_not_allowed" in pack.reason

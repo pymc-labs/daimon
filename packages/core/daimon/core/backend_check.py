@@ -11,11 +11,12 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Literal, Protocol
 
 from daimon.core.channel_backend import revision_selection
-from daimon.core.config import Settings, SignedIdentityServer
+from daimon.core.config import Settings
 from daimon.core.continuity.timers import timer_dispatch_scope
+from daimon.core.fire.subject import routine_subject
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.provider_switch_rules import (
     private_job_provider_allowed,
@@ -25,7 +26,7 @@ from daimon.core.provider_switch_rules import (
 )
 from daimon.core.routine_provider import routine_fire_provider
 from daimon.core.routine_sandbox import opted_in_by_many, provider_pin_matches_provider
-from daimon.core.signed_server_access import list_refusal
+from daimon.core.rule_views import is_routine_parent_unknown
 from daimon.core.stores.agent_backends import revision_view
 from daimon.core.stores.backend_check import list_claimed_agent_work
 from daimon.core.stores.domain import (
@@ -35,8 +36,9 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.stores.feature_values import list_feature_values
 from daimon.core.stores.mux_state import list_agent_binding_facts, list_channel_pin_facts
-from daimon.core.stores.routines import list_routines_for_tenant
+from daimon.core.stores.routines import list_routines_for_tenant, private_job_save_allowed
 from daimon.core.stores.task_continuations import list_agent_switch_wakes
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_models import list_agent_thread_model_choices
 from daimon.core.stores.thread_sessions import list_recent_live_sessions_for_agent
 from daimon.core.stores.watches import list_tenant_watches
@@ -71,7 +73,7 @@ SECTIONS: tuple[Section, ...] = (
     Section(
         "jobs",
         "routines and routine_fire_provider",
-        "private_job_provider_allowed / provider_dm_binding_enabled",
+        "private_job_save_allowed / provider_dm_binding_enabled",
     ),
     Section("private_job_creation", "stored agent provider", "private_job_provider_allowed"),
     Section("opt_ins", "feature values and opted_in_by_many", "provider_pin_matches_provider"),
@@ -79,7 +81,7 @@ SECTIONS: tuple[Section, ...] = (
     Section("pending_wakes", "stored continuations", "wake_profile_supported"),
     Section("watches", "watch activity", "watch_report_supported"),
     Section("workflow_steps", "live workflow versions", None),
-    Section("signed_servers", "mounted signed servers", "list_refusal(must_be_named=True)"),
+    Section("signed_servers", "signed_pairs_for_agent", "closed server"),
     Section("shared_conversations", "stored thread mode and bindings", None),
     Section("conversations", "live conversations", None),
     Section("claimed_work", "claimed-work lister", None),
@@ -100,6 +102,20 @@ class CheckItem:
 class InventoryRead:
     rows: list[CheckItem]
     complete: bool
+
+
+class SignedPairFact(Protocol):
+    @property
+    def server(self) -> str: ...
+
+    @property
+    def answers_on(self) -> str: ...
+
+    @property
+    def closed(self) -> str | None: ...
+
+    @property
+    def private_only(self) -> bool: ...
 
 
 @dataclass(frozen=True)
@@ -138,7 +154,8 @@ class CheckContext:
     planned: AgentBackendRevision | None = None
     target_refusal: str | None = None
     now: datetime | None = None
-    packs: tuple[tuple[str, bool | None, str | None], ...] = ()
+    signed_pairs: tuple[SignedPairFact, ...] = ()
+    signed_error: str | None = None
     settings: Settings | None = None
 
 
@@ -224,32 +241,6 @@ def check_blocks(items: list[CheckItem]) -> bool:
     )
 
 
-async def signed_pack_facts(
-    doors: Sequence[SignedIdentityServer],
-    *,
-    workspace: str,
-    identity: CheckIdentity,
-    seeded: bool = False,
-) -> tuple[tuple[str, bool | None, str | None], ...]:
-    """Use the relay's exact access-list rule for mounted servers."""
-
-    async def is_seeded() -> bool:
-        return seeded
-
-    facts: list[tuple[str, bool | None, str | None]] = []
-    for door in doors:
-        refusal = await list_refusal(
-            door,
-            workspace=workspace,
-            agent_name=identity.routing_name,
-            agent_id=identity.uuid,
-            is_seeded=is_seeded,
-            must_be_named=True,
-        )
-        facts.append((door.name, refusal is None, refusal))
-    return tuple(facts)
-
-
 async def check_backend(
     session: AsyncSession,
     context: CheckContext,
@@ -298,10 +289,31 @@ async def check_backend(
     ]
     jobs: list[CheckItem] = []
     provider_after: dict[uuid.UUID, Provider] = {}
+    workspace = await get_tenant(session, tenant_id)
     for routine in routines:
         place = f"{routine.destination_kind}:{routine.destination_id}"
+        subject = routine_subject(routine)
+        if is_routine_parent_unknown(subject):
+            jobs.append(
+                row(
+                    "jobs",
+                    "routine",
+                    str(routine.id),
+                    "listed",
+                    f"{routine.name}; {place}; routine_destination_parent_unknown; "
+                    "provider not computed because this destination is refused today.",
+                )
+            )
+            continue
+        if workspace is None:
+            jobs.append(
+                row("jobs", "routine", str(routine.id), "unknown", "Team could not be read.")
+            )
+            continue
         try:
-            before = await routine_fire_provider(session, routine, platform=context.platform)
+            before = await routine_fire_provider(
+                session, subject, platform=workspace.platform, home=subject.home_channel_id
+            )
             if proposed is None:
                 jobs.append(
                     row(
@@ -315,7 +327,12 @@ async def check_backend(
                 )
                 continue
             async with revision_view(session, proposed):
-                after = await routine_fire_provider(session, routine, platform=context.platform)
+                after = await routine_fire_provider(
+                    session, subject, platform=workspace.platform, home=subject.home_channel_id
+                )
+                saved_private_allowed = (
+                    await private_job_save_allowed(session, routine) if routine.private else True
+                )
         except (ValueError, KeyError) as error:
             jobs.append(
                 row(
@@ -332,14 +349,14 @@ async def check_backend(
             f"{routine.name}; {place}; enabled {routine.enabled}; "
             f"private {routine.private}; provider now {before}, after {after}."
         )
-        if routine.private and not private_job_provider_allowed(native=after != DEFAULT_BACKEND):
+        if routine.private and not saved_private_allowed:
             jobs.append(
                 row(
                     "jobs",
                     "private_job",
                     str(routine.id),
                     "breaks",
-                    f"private_job_provider_allowed: {facts}",
+                    f"private_job_save_allowed: {facts}",
                 )
             )
         else:
@@ -721,17 +738,47 @@ async def check_backend(
     items.extend(complete_rows("workflow_steps", steps, complete=True))
 
     signed: list[CheckItem] = []
-    for name, allowed, refusal in context.packs:
-        word: Word = "unknown" if allowed is None else "listed" if allowed else "breaks"
+    if context.signed_error is not None:
+        signed.append(
+            row("signed_servers", "read", "signed servers", "unknown", context.signed_error)
+        )
+    elif target == DEFAULT_BACKEND:
         signed.append(
             row(
                 "signed_servers",
-                "signed_server",
-                name,
-                word,
-                f"list_refusal(must_be_named=True): {refusal or 'access list admits this agent'}.",
+                "read",
+                "signed servers",
+                "listed",
+                "Not assessed on this provider.",
             )
         )
+    else:
+        for pair in context.signed_pairs:
+            if proposed is None:
+                word: Word = "listed"
+                reason = (
+                    f"Mounted {pair.server}; provider now {pair.answers_on}; "
+                    "not computed: the target is refused."
+                )
+            elif pair.closed == "unknown_server":
+                word = "unknown"
+                reason = (
+                    f"Mounted {pair.server}; answers on {pair.answers_on}; "
+                    "this install has no such server."
+                )
+            elif pair.closed is not None:
+                word = "breaks"
+                reason = (
+                    f"Mounted {pair.server}; answers on {pair.answers_on}; closed: {pair.closed}."
+                )
+            else:
+                word = "listed"
+                reason = (
+                    f"Mounted {pair.server}; answers on {pair.answers_on}; "
+                    "reader found no closed reason; "
+                    "rehearse access on staging."
+                )
+            signed.append(row("signed_servers", "signed_server", pair.server, word, reason))
     items.extend(complete_rows("signed_servers", signed, complete=True))
 
     stored_mode = (

@@ -58,20 +58,18 @@ An OpenAI, Gemini or self-hosted agent that has them gets short open equivalents
 
 ## Route channels to a backend
 
-With nothing configured, every channel runs on Anthropic using the agent's own
-model. Selecting another backend uses its default model unless you pass
-`--model`.
+Channels default to Anthropic and the agent's model. Another backend uses its
+default model unless you pass `--model`.
 
-Check before switching. `listed` means stored work exists; staging proves whether
-it runs. `breaks` names a live refusal, `unknown` an unread fact. Zero means no
-unaccepted break, unread fact or claimed work. `--accept KIND` acknowledges
+Check before switching. `listed` confirms saved work; rehearse it on staging.
+Zero means complete reads and no known block. `--accept KIND` acknowledges
 eligible breaks once. `backend set --dry-run` shows preparation losses.
 
 ```bash
 daimon agents backend check AGENT --to gemini --model gemini-4-neon
 ```
 
-Route in one of two ways:
+For channels:
 
 ```bash
 docker compose run --rm init "daimon agents backend set <agent-name-or-id> openai"

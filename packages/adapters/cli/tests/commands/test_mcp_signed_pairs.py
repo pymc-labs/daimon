@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
+import inspect
 import io
 import json
 import uuid
@@ -16,6 +18,13 @@ from daimon.adapters.cli.commands.mcp_signed_pairs import (
     signed_pairs_for_agent,
 )
 from daimon.adapters.cli.runtime import CliRuntime
+from daimon.core.backend_check import (
+    CheckContext,
+    CheckIdentity,
+    accepted_items,
+    check_backend,
+    check_blocks,
+)
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
@@ -34,6 +43,7 @@ from daimon.core.defaults.metadata import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores.agent_backends import current as current_backend_revision
 from daimon.core.stores.agent_backends import put_revision, revision_view
 from daimon.core.stores.domain import AgentBackendRevision
 from daimon.core.stores.tenants import list_tenants_by_platform
@@ -215,6 +225,24 @@ async def test_one_agent_reader_agrees_with_the_existing_inventory(
         ]
 
 
+def test_workspace_inventory_uses_one_snapshot_and_bulk_revision_read() -> None:
+    tree = ast.parse(inspect.getsource(signed_pairs))
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    names = [
+        node.func.id if isinstance(node.func, ast.Name) else node.func.attr
+        for node in calls
+        if isinstance(node.func, (ast.Name, ast.Attribute))
+    ]
+    assert names.count("read_only_snapshot") == 1
+    assert names.count("current_many") == 1
+    reader = next(
+        node
+        for node in calls
+        if isinstance(node.func, ast.Name) and node.func.id == "signed_pairs_for_agent"
+    )
+    assert {keyword.arg for keyword in reader.keywords} == {"revisions"}
+
+
 async def test_one_agent_reader_uses_the_callers_snapshot_and_revision_view(
     schema_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -239,9 +267,49 @@ async def test_one_agent_reader_uses_the_callers_snapshot_and_revision_view(
         before = await signed_pairs_for_agent(rt, tenant, agent, session=session)
         async with revision_view(session, proposed):
             after = await signed_pairs_for_agent(rt, tenant, agent, session=session)
+        current = await current_backend_revision(
+            session, tenant.id, derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.id)
+        )
+        inventory = await check_backend(
+            session,
+            CheckContext(
+                platform=tenant.platform,
+                identity=CheckIdentity.of(
+                    tenant.id, routing_name=agent.name, agent_id=agent.id, names=(agent.name,)
+                ),
+                current=current,
+                planned=proposed,
+                signed_pairs=tuple(after),
+                settings=rt.settings,
+            ),
+            tenant_id=tenant.id,
+            target="gemini",
+        )
     assert {pair.answers_on for pair in before} == {"openai"}
     assert {pair.answers_on for pair in after} == {"gemini"}
     assert [pair.closed for pair in after] == [pair.closed for pair in before]
+    signed = [item for item in inventory if item.section == "signed_servers"]
+    assert any(item.ref == "elsewhere" and item.verdict == "breaks" for item in signed)
+    assert any(item.ref == "records" and item.verdict == "listed" for item in signed)
+    assert any(item.ref == "gone" and item.verdict == "unknown" for item in signed)
+    closed = next(item for item in signed if item.ref == "elsewhere")
+    assert "answers on gemini" in closed.reason
+    assert not accepted_items([closed], {"signed_server"})[0].accepted
+    assert check_blocks(accepted_items(signed, {"signed_server"}))
+
+
+async def test_one_agent_reader_refuses_session_and_bulk_revisions_together(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    rt, _ = await _runtime(schema_sessionmaker)
+    tenant = (await list_tenants_by_platform(rt.sessionmaker))[0]
+    agents = await list_agents_by_tenants(
+        rt.anthropic, tenant_ids=[tenant.id], records=rt.sessionmaker
+    )
+    agent = next(agent for agent in agents[tenant.id] if agent.name == "Researcher")
+    async with read_only_snapshot(rt.sessionmaker) as session:
+        with pytest.raises(ValueError, match="session and revisions cannot be combined"):
+            await signed_pairs_for_agent(rt, tenant, agent, session=session, revisions={})
 
 
 async def test_nothing_opens_while_the_connector_relay_is_off(
