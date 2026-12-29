@@ -14,10 +14,7 @@ The card is a components-v2 `LayoutView`, which is why nothing here sends
 is the one and only ping in a request's whole lifecycle — every later edit
 goes out with mentions suppressed.
 
-Reuses `_send_message_impl`'s exact require/resolve/permission-check order
-(`tools/discord/_send.py`) rather than re-implementing any of it, so posting
-a credential card carries the same channel-visibility discipline as
-`send_message`.
+Where it may go is `_card_place`'s to say.
 """
 
 from __future__ import annotations
@@ -29,24 +26,15 @@ import discord
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools.discord._card_place import card_place
 from daimon.adapters.mcp.tools.discord._client import (
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
     _require_discord_identity,  # pyright: ignore[reportPrivateUsage]
-    _require_guild_channel,  # pyright: ignore[reportPrivateUsage]
-    _require_guild_id,  # pyright: ignore[reportPrivateUsage]
-    _resolve_channel,  # pyright: ignore[reportPrivateUsage]
-    _resolve_member,  # pyright: ignore[reportPrivateUsage]
     rest_client,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.discord._posted_card import build_card_view
-from daimon.adapters.mcp.tools.discord._visibility import (
-    _check_send_permission,  # pyright: ignore[reportPrivateUsage]
-    _check_thread_view,  # pyright: ignore[reportPrivateUsage]
-    _ensure_thread_parent_cached,  # pyright: ignore[reportPrivateUsage]
-    _require_discord_channel_writable,  # pyright: ignore[reportPrivateUsage]
-)
 from daimon.core.authz import Place
-from daimon.core.connections.connect_card import CONNECT_KINDS, Shown
+from daimon.core.connections.connect_card import Shown
 from daimon.core.continuity.messages import ConfigurationChange
 from daimon.core.credential_requests import (
     CredentialRequestKind,
@@ -105,7 +93,6 @@ async def _post_credential_button_impl(  # pyright: ignore[reportUnusedFunction]
     `build_posted_card` raises for a request that arrives without it.
     """
     requester_id = _require_discord_identity(auth)
-    guild_id = _require_guild_id(auth)
     bot_token = _require_bot_token(runtime)
 
     card = build_posted_card(
@@ -121,31 +108,14 @@ async def _post_credential_button_impl(  # pyright: ignore[reportUnusedFunction]
         branch=branch,
         shown=None if shown is None else shown.model_dump(mode="json"),
     )
-    view = build_card_view(card)
-
-    mentions = discord.AllowedMentions(users=True, everyone=False, roles=False, replied_user=False)
     async with rest_client(bot_token) as c:
-        _, member = await _resolve_member(c, guild_id, requester_id)
-        raw_channel = await _resolve_channel(c, channel_id)
-        if isinstance(raw_channel, discord.DMChannel) and kind in CONNECT_KINDS:
-            # The chat between the requester and the bot: nobody else is in it to see the card.
-            if raw_channel.recipient is None or str(raw_channel.recipient.id) != requester_id:
-                raise ToolError("this private chat is not the requester's")
-            try:
-                return str((await raw_channel.send(view=view, allowed_mentions=mentions)).id)
-            except discord.HTTPException as err:
-                raise ToolError("could not post in the private chat") from err
-        channel = _require_guild_channel(raw_channel, guild_id)
-        if isinstance(channel, discord.Thread):
-            # Thread.permissions_for needs the parent in the guild cache;
-            # the per-call REST client starts with an empty one.
-            await _ensure_thread_parent_cached(channel)
-            await _check_thread_view(c, channel, member, requester_id)
-        _check_send_permission(channel, member)
-        await _require_discord_channel_writable(runtime, auth, channel, origin=origin)
-        if not isinstance(channel, discord.abc.Messageable):
-            raise ToolError("channel does not support sending messages")
-        sent = await channel.send(view=view, allowed_mentions=mentions)
+        place = await card_place(c, runtime, auth, channel_id=channel_id, origin=origin)
+        sent = await place.send(
+            view=build_card_view(place.shown(card)),
+            allowed_mentions=discord.AllowedMentions(
+                users=True, everyone=False, roles=False, replied_user=False
+            ),
+        )
         return str(sent.id)
 
 

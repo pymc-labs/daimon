@@ -42,6 +42,7 @@ from daimon.core.credential_requests import (
 )
 from daimon.core.env_file import env_shadow_phrase
 from daimon.core.github_repo_auth import normalize_owner_repo
+from daimon.core.notice_facts import fact_lines
 from daimon.core.stores.domain import CredentialRequestRow
 from pydantic import BaseModel, ConfigDict, model_validator
 
@@ -64,6 +65,7 @@ __all__ = [
     "card_for_request",
     "card_text",
     "classify_card_state",
+    "dm_card",
     "expired_message",
 ]
 
@@ -118,6 +120,7 @@ RefusalReason = Literal[
 #: `requester_platform_user_id` and `expires_at_unix`.
 FOOTER_TEMPLATE: Final[str] = "Only {requester} can fill this in. Expires {expires}."
 #: The footer of a card that asks which way to connect a server.
+DIRECT_FOOTER_TEMPLATE: Final[str] = "Expires {expires}."
 CHOICE_FOOTER_TEMPLATE: Final[str] = "Only {requester} can answer this. Expires {expires}."
 #: What an `env_file` card says it keeps; Teams swaps the noun for a pasted file.
 ENV_FILE_KEPT_LINE: Final[str] = "We save the keys, not the file."
@@ -231,6 +234,21 @@ class PostedCard(BaseModel):
         if self.footer is not None and self.state not in ("requested", "received"):
             raise ValueError(f"state={self.state!r} has no footer")
         return self
+
+
+def dm_card(card: PostedCard, server: str | None) -> PostedCard:
+    """`card` as its requester's own direct message shows it: it names the server it is from,
+    since they may be in several, and does not say who may press, since nobody else is there.
+
+    A connection's card is left as it is: it keeps its own words wherever it is shown.
+    """
+    if card.kind in connect_card.CONNECT_KINDS:
+        return card
+    facts = card.facts if server is None else (fact_lines(("Server", server)), *card.facts)
+    direct = card.state == "requested" and "{requester}" in (card.footer or "")
+    return card.model_copy(
+        update={"facts": facts, "footer": DIRECT_FOOTER_TEMPLATE if direct else card.footer}
+    )
 
 
 def card_text(card: PostedCard) -> str:
