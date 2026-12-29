@@ -494,7 +494,18 @@ async def _provider(
         facts,
         platform=platform,
         home=home,
-        agent_provider=agent_providers.get(facts.agent_name) if agent_providers else None,
+        agent_provider=(
+            next(
+                (
+                    provider
+                    for name, provider in agent_providers.items()
+                    if slug(name) == slug(facts.agent_name)
+                ),
+                None,
+            )
+            if agent_providers
+            else None
+        ),
     )
 
 

@@ -11,6 +11,11 @@ ROOT = Path(__file__).resolve().parents[3]
 
 LIVE_CALLERS = (
     ("packages/core/daimon/core/direct_messages.py", "require_private_job_provider"),
+    ("packages/core/daimon/core/direct_messages.py", "dm_turn_profile_supported"),
+    ("packages/core/daimon/core/continuity/timers.py", "wake_profile_supported"),
+    ("packages/core/daimon/core/routine_sandbox.py", "provider_pin_matches_provider"),
+    ("packages/core/daimon/core/turn/unattended.py", "automatic_native_tools_refused"),
+    ("packages/core/daimon/core/turn/unattended_capabilities.py", "session_skills_allowed"),
     ("packages/core/daimon/core/stores/routines.py", "private_job_provider_allowed"),
     ("packages/core/daimon/core/provider_routine.py", "require_routine_sandbox"),
     ("packages/core/daimon/core/turn/run.py", "require_unattended_work"),

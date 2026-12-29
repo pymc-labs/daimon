@@ -224,13 +224,14 @@ async def thread_follow(
     A slot bound by an earlier choice (`retained_local`) that no longer holds
     (cleared, changed, or its consent replaced) moves even to the same model.
     """
-    if thread is not None:
+    explicit_thread = thread is not None and thread.explicit_choice
+    if thread is not None and (agent_provider is None or explicit_thread):
         preference = thread.consent
     elif agent_provider is not None:
         preference = None
     else:
         preference = await current_agent_backend(session, tenant_id, agent_id)
-    if agent_provider is not None and thread is None:
+    if agent_provider is not None and not explicit_thread:
         provider: Provider = agent_provider
     elif preference is not None and preference.backend is not None:
         provider = preference.backend
@@ -239,7 +240,7 @@ async def thread_follow(
     model = effective_model(
         provider,
         agent_model
-        if agent_provider is not None and thread is None
+        if agent_provider is not None and not explicit_thread
         else preference.model
         if preference is not None
         else None,
@@ -267,16 +268,8 @@ async def thread_follow(
     # strands a conversation that still works where it is.
     try:
         proposed = backend_selection(provider, model)
-        if agent_provider is not None:
-            # A proposed provider's key can live in another deployment. The
-            # switch preview validates its offer; this read only needs its route.
-            if provider not in providers:
-                raise BackendUnsupported("provider_not_configured")
-        else:
-            check_backend(ConfigRevision.create(channel, 0, proposed), providers=providers)
+        check_backend(ConfigRevision.create(channel, 0, proposed), providers=providers)
     except (BackendUnsupported, InvalidConfig):
-        if agent_provider is not None:
-            raise
         return None
     return ThreadFollow("stays" if shared else "moved", provider, model)
 
@@ -337,10 +330,12 @@ async def effective_thread_backend(
         agent_id=agent_id,
         daimon_record=daimon_record,
     )
+    if picked is not None and agent_provider is not None and not picked.explicit_choice:
+        # This revision came from the agent's old provider. The switched read
+        # derives an effort-only setting from the new provider instead.
+        picked = None
     if kept is not None:
         providers = await configured_providers(session, tenant_id=tenant_id)
-        if agent_provider is not None and agent_provider not in providers:
-            providers = (*providers, agent_provider)
         follow = await thread_follow(
             session,
             tenant_id=tenant_id,
@@ -719,6 +714,7 @@ class ThreadBackend:
 
     thread_id: str
     consent: AgentBackendRevision | None
+    explicit_choice: bool = True
 
 
 @dataclass(frozen=True)

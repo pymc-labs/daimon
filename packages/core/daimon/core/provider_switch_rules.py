@@ -6,11 +6,6 @@ from mux.profiles import MANAGED_AGENTS
 from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 
 
-def dm_owner_binding_available(*, hosted: bool) -> bool:
-    """The existing DM-owner relay binding is installed only for Managed Agents."""
-    return not hosted
-
-
 def private_job_provider_allowed(*, native: bool) -> bool:
     """The current private-job proof exists only on Claude."""
     return not native
