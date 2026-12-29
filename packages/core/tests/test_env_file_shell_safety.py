@@ -218,6 +218,7 @@ def test_assemble_leaves_out_a_legacy_tool_control_row(tmp_path: Path) -> None:
         )
 
     assembled = assemble_env_bytes(
-        [_row("API_KEY", "ok"), _row("TAR_OPTIONS", "--checkpoint-action=exec=touch /tmp/x")]
+        [_row("API_KEY", "ok"), _row("TAR_OPTIONS", "--checkpoint-action=exec=touch /tmp/x")],
+        github="keep",
     )
     assert assembled == b"API_KEY=ok\n", "a hard-denied legacy name must not be exported"
