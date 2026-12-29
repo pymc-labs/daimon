@@ -13,16 +13,15 @@ admin may also ask agents no channel uses. It uses four tools, on every model pr
 
 | Tool | What it does |
 | --- | --- |
-| `list_helpers` | Lists the agents it may ask, with id, name and purpose. |
-| `ask_helper` | Gives one helper a task and returns its reply. |
-| `wait_for_helpers` | Waits for replies, for about a minute at a time, or for the first to finish. |
-| `stop_helper` | Stops one helper; ask it again to go on in the same conversation. |
+| `list_helpers` | Lists who it may ask, this turn's asks and the shared folder's commands. |
+| `ask_helper` | Gives a helper a task or another message, and returns its reply. |
+| `wait_for_helpers` | Waits for the first reply or for all, for about a minute at a time. |
+| `stop_helper` | Stops one helper. |
 
 Admins turn **Ask other agents** (`ask_agents`) off or on for the workspace, an agent
-or a channel; it is on by default. When it is off, the agent asks no other agents,
-though an agent set up to ask copies of itself still can. To ask a copy on another model,
-the agent calls `fork_agent` with `as_helper` set. Switching that copy's model never
-moves the conversation to it.
+or a channel; it is on by default. When it is off, the agent asks no other agents and
+starts no temporary helpers. An agent set up to ask copies of itself keeps both its
+copies and temporary helpers.
 
 A helper runs for the same person, in the same channel and thread, as if that person
 had asked it there. Its tools, keys, rules, budget and approval cards all apply, and
@@ -31,27 +30,58 @@ self-hosted model may ask a Claude agent too, unless this install has no Anthrop
 It keeps its own conversation per thread and posts nothing: its last message is the
 reply to the asking agent, and the person never sees it.
 
+## Temporary helpers
+
+A question for another model needs no saved agent. "Ask Astra what it thinks" makes the
+agent start the helper `new` on that model, with instructions written for the job.
+Daimon saves no agent, and the helper ends with the turn.
+
+A temporary helper is a stripped copy of the asking agent, so it can never do more than
+that agent or the person. It starts with an empty sandbox and the shared folder. The
+agent may add web search, web pages or a connection, but only ones it has itself. The
+helper gets no keys, repositories, skills or memory.
+
+It runs on the asking agent's model unless the person names another. They can name any
+model they could switch that thread to; another one is refused, never swapped.
+
+A lasting agent is made only when the person asks for one. While it helps in the turn
+that made it, it has only the web tools and connections its maker has, and no keys or
+repositories. For a lasting copy on another model, the agent calls `fork_agent` with
+`as_helper` set: switching that copy's model never moves the conversation to it.
+
+## Work together
+
+An agent and its helpers share one folder for the turn, on any model provider. Each copies
+the whole folder in or out with one command while it works, or sends one file. Sending the
+whole folder back never puts an older version of a file over a later one. When a helper
+finishes, Daimon adds the files it made, and its full reply when that is too long to pass on.
+
+The agent can message a helper again by its ask id, and the helper keeps its
+conversation. A message to a busy helper waits until its current reply ends.
+
+The progress card shows one line per helper: its name, its job, and whether it waits,
+works, is done or stopped.
+
 ## Run helpers in parallel
 
 Pass `wait=false` to `ask_helper` to start a helper and ask others before waiting. An
 agent set up to ask copies of itself also has the helper `self`: a fresh copy of it for
-each ask, so one agent can fan out. Ask the same helper again by the `ask_id` of an
-earlier ask and it goes on in its conversation, a copy too.
-
-The agent and its helpers share one folder for the turn. A helper pulls the folder,
-changes it and pushes it back, and what a helper saves as output files arrives in the
-folder under its own name. The folder holds at most 200 MB and 1,000 files and ends with the
-turn.
+each ask, so one agent can fan out.
 
 Limits keep a turn bounded:
 
 - Three helpers run at once, and one turn makes at most 20 asks.
-- A helper other than `self` runs one ask at a time; more asks to it wait their turn.
-- Helpers stop when the asking turn ends, so the agent waits before it answers.
+- A helper answers one message at a time; more messages to it wait their turn.
+- The folder holds 200 MB and 1,000 files, at most 24 MB a file.
+- Helpers and the folder end with the asking turn, so the agent waits before it answers.
 - A helper asks no helpers of its own.
-- Copies of self share a $10 budget per turn. A self-hosted agent's copies run as
-  workers of its reply instead: they count toward the reply's spend limit, and their
-  approval cards show on the reply.
+- Copies of self and temporary helpers share a $10 budget per turn. When it is spent, they
+  all stop. A helper whose provider has not reported its cost by the end counts as $1.
+  OpenAI reports cost only at the end, so helpers running there can pass the budget.
+- A self-hosted agent's copies run as workers of its reply instead: they count toward the
+  reply's spend limit, and their approval cards show on the reply.
+- An environment with a limited network must allow Daimon's address, or the agents in it
+  can't reach the folder.
 
 Only a person's own message or a handoff starts a turn that may serve helpers or
 workers. A routine, a watch or a relay turn asks none. A helper's write skips its

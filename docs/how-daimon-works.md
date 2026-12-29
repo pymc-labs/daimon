@@ -126,9 +126,10 @@ Both run as an [unattended turn](unattended.md). See [Routines](routines.md) and
 
 ## Helper agents and handoffs
 
-An agent may ask any other agent the person may use for help inside one turn, and a person can
-ask an agent to hand a thread to another agent. Agents can also be asked from outside
-chat, with an agent key. See [Helpers and handoffs](helpers.md).
+An agent may ask other agents the person may use for help inside one turn, or start a
+temporary helper on another model. A person can ask an agent to hand a thread to another
+agent. Agents can also be asked from outside chat, with an agent key. See
+[Helpers and handoffs](helpers.md).
 
 ## Approvals and permissions
 
