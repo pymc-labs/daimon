@@ -62,6 +62,7 @@ from daimon.core.lead_intake_service import (
     SubmitRefused,
     VerifiedSource,
 )
+from daimon.core.lead_source import EmailAttachment
 from daimon.core.membership import Membership
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.lead_intake import IntakeStore, erase_actor, routine_execution
@@ -1910,6 +1911,61 @@ async def test_a_routed_enquiry_keeps_its_route_whatever_another_release_or_the_
     ports.replay_safe = lambda effect: effect.step != "deal"  # type: ignore[method-assign]
     done = await service.resume(stuck.id)
     assert done.status == "completed" and "deal" not in ports.writes
+
+
+@pytest.mark.parametrize(
+    ("classification", "body", "kind", "held"),
+    [
+        ("other", "See attached", "application/pdf", True),
+        ("other", "A long visible explanation " * 12, "application/pdf", False),
+        ("other", "See attached", "image/png", False),
+        ("needs_person", "See attached", "application/pdf", True),
+        ("project", "See attached", "application/pdf", False),
+    ],
+)
+async def test_only_short_document_mail_classed_other_uses_existing_hold(
+    lead_sessions: async_sessionmaker[AsyncSession],
+    classification: str,
+    body: str,
+    kind: str,
+    held: bool,
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+
+    class MailPorts(FakePorts):
+        async def source(
+            self, config: IntakeConfig, source: LeadSource, actor_id: str | None
+        ) -> VerifiedSource:
+            verified = await super().source(config, source, actor_id)
+            return verified.model_copy(
+                update={
+                    "visible_body": body,
+                    "attachments": (
+                        EmailAttachment(
+                            name="terms.pdf" if kind == "application/pdf" else "photo.png",
+                            kind=kind,
+                        ),
+                    ),
+                }
+            )
+
+    mail_ports = MailPorts(ports.source_text)
+    service = IntakeService(store, mail_ports, noop, authorize_read=readable)
+    result = await service.submit(draft(classification), "7")
+    assert is_held(result) is held
+    if classification == "other" and held:
+        assert result.submission is not None and result.submission.reason == (
+            "A document attached to a short mail needs a person"
+        )
+        assert mail_ports.writes == []
+    elif classification == "other":
+        assert mail_ports.writes == ["archive"]
+    elif classification == "needs_person":
+        assert result.submission is not None and result.submission.reason != (
+            "A document attached to a short mail needs a person"
+        )
+    else:
+        assert result.submission is not None and result.submission.needs_person is False
 
 
 async def test_a_route_guards_its_channel_and_the_sales_channel(

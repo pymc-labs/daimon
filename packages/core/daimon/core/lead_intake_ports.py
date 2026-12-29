@@ -350,8 +350,10 @@ class HttpIntakePorts:
             return VerifiedSource(
                 source=source,
                 text=decoded.text,
+                visible_body=decoded.visible_body,
                 raw=raw,
                 recipients=tuple(decoded.recipients),
+                attachments=decoded.attachments,
                 sender_name=decoded.sender_name,
                 sender_address=decoded.sender_address,
                 subject=decoded.subject,

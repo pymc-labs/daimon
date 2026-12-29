@@ -95,11 +95,11 @@ A routine can be restored only from its own published workflow shape. Resume del
 
 ## Review and delivery
 
-The workflow reads new messages with `lead_intake_resume`, then obtains attachment-free original text with `lead_intake_read_source`. It classifies that text and submits the same immutable source ID with literal evidence through `lead_intake_submit`.
+The workflow reads new messages with `lead_intake_resume`, then obtains original text and attachment names and kinds with `lead_intake_read_source`. It never reads attachment contents. It classifies that text and submits the same immutable source ID with literal evidence through `lead_intake_submit`.
 
 The intake skill rejects unrelated or unsafe mail as `other`, with a short reason. Core verifies the source identity, mailbox, and the cited enquirer and company evidence before recording work. Ambiguous identities wait for review. If the sender or company cannot be established from the message, the record waits for a person and is not posted or archived.
 
-Accepted leads are posted in a private channel thread. The dossier may include research, translation and a draft reply. Only configured user IDs can be pinged, and attachments are discarded. Daimon archives email after the dossier is posted. Non-lead messages are marked read and archived when recorded, unless the policy keeps the sender's mail in the inbox.
+Accepted leads are posted in a private channel thread. The dossier may include research, translation and a draft reply. Only configured user IDs can be pinged, and attachments are discarded. Daimon archives email after the dossier is posted. A mail classified as `other` that says little and carries a document is held for a person and left unread, rather than archived. Other non-lead messages are marked read and archived when recorded, unless the policy keeps the sender's mail in the inbox.
 
 A later message from an address already associated with a lead still on record joins that lead's thread and creates no CRM record. A manual registration or another team's enquiry starts a separate thread. Company domains, contact addresses and project descriptions are matched conservatively. Conflicting matches wait for a human selection.
 
