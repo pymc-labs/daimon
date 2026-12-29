@@ -22,6 +22,7 @@ from daimon.core import direct_messages as core_dm
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.config import DirectMessagePolicy
+from daimon.core.dm_routing import DmStart
 from daimon.core.membership import Membership
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import set_dm_enabled
@@ -204,11 +205,8 @@ async def test_a_cold_dm_from_a_person_without_an_internal_role_is_not_admitted(
         tenant = await get_tenant(session, tenant_id)
     assert tenant is not None
     monkeypatch.setattr(direct_messages, "list_routable_dm_agents", AsyncMock(return_value=[]))
-    decision = SimpleNamespace(route=SimpleNamespace(agent="helper"), may_use=lambda _a: True)
+    decision = SimpleNamespace(route=DmStart("helper", "default"), may_use=lambda _a: True)
     monkeypatch.setattr(direct_messages, "decide_dm", AsyncMock(return_value=decision))
-    monkeypatch.setattr(direct_messages, "DmUnchecked", type("U", (), {}))
-    monkeypatch.setattr(direct_messages, "DmRefused", type("R", (), {}))
-    monkeypatch.setattr(direct_messages, "DmChoose", type("C", (), {}))
 
     async def cold(_deps: object, *, requester_org: RequesterOrg, **_k: object) -> object:
         if requester_org is RequesterOrg.OUTSIDER:
@@ -260,7 +258,9 @@ async def test_an_existing_dm_reply_reads_the_roles_of_its_fresh_fetch(
     message.channel.id = 1234
     message.channel.send = AsyncMock()
     message.attachments = []
-    conversation = SimpleNamespace(tenant_id=tenant_id, scope_id="dm:x")
+    conversation = SimpleNamespace(
+        tenant_id=tenant_id, scope_id="dm:x", recent_message_ids=[], card_shown_at=None
+    )
 
     await cog._turn(message, conversation, (message,))  # pyright: ignore[reportPrivateUsage]
 

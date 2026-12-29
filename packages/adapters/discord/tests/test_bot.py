@@ -2288,10 +2288,11 @@ class TestCredentialButtonRegistration:
             "dynamic item after setup_hook runs"
         )
 
-    async def test_setup_hook_registers_the_stale_picture_change_button(
+    async def test_setup_hook_registers_the_change_buttons(
         self, db_session_factory: async_sessionmaker[AsyncSession]
     ) -> None:
         from daimon.adapters.discord.agent_setup.stale_picture import StalePictureChangeButton
+        from daimon.adapters.discord.commands.cold_dm_views import ChangeButton
 
         bot = make_bot(_make_runtime(db_session_factory))
         bot.start_orphan_recovery = MagicMock()  # type: ignore[method-assign]  # the boot sweep is not under test
@@ -2303,6 +2304,8 @@ class TestCredentialButtonRegistration:
         )
         template = StalePictureChangeButton.__discord_ui_compiled_template__
         assert dynamic_items.get(template) is StalePictureChangeButton
+        template = ChangeButton.__discord_ui_compiled_template__
+        assert dynamic_items.get(template) is ChangeButton, "a DM card works after a restart"
 
 
 @pytest.mark.parametrize("enabled", [False, True])

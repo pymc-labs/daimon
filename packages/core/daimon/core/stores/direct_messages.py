@@ -19,7 +19,7 @@ from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.session_fence_retry import FenceUnavailable, try_fence_or_busy
 from daimon.core.stores.thread_sessions import retire_dm_scope
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import delete, func, select, text, union
+from sqlalchemy import delete, func, select, text, union, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -99,6 +99,7 @@ class DirectMessageRow(BaseModel):
     history: list[dict[str, str]]
     recent_message_ids: list[str]
     claimed_at: datetime | None
+    card_shown_at: datetime | None = None
 
     @property
     def is_cold(self) -> bool:
@@ -313,6 +314,22 @@ async def finish_message(
         row.history = history
     await session.flush()
     return True
+
+
+async def mark_card_shown(
+    session: AsyncSession, *, conversation: DirectMessageRow, at: datetime
+) -> None:
+    """Record that the person was shown who answers here, unless the chat was replaced."""
+    await session.execute(
+        update(DirectMessageConversation)
+        .where(
+            DirectMessageConversation.platform == conversation.platform,
+            DirectMessageConversation.route_key == conversation.route_key,
+            DirectMessageConversation.external_user_id == conversation.external_user_id,
+            DirectMessageConversation.scope_id == conversation.scope_id,
+        )
+        .values(card_shown_at=at)
+    )
 
 
 async def quarantine_conversation(
