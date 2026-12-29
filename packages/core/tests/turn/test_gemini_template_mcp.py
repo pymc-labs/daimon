@@ -1060,6 +1060,7 @@ async def test_an_agent_chat_turn_renews_for_its_person_only_while_they_are_a_me
         thread_id=None,
         role=None,
         role_ids=(),
+        event_role_ids=None,
         verified_membership=None,
         is_dm=False,
         dm_source_channel_id=None,
