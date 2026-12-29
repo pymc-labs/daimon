@@ -22,6 +22,10 @@ from daimon.core.discord_card import component_text
 from daimon.core.github_panel import GrantsPanel, RepoChoice
 from daimon.core.roster import RosterAgent
 from daimon.core.stores.github_new_repo_notices import NewRepoNotice, NewRepoNoticeGroup
+from daimon.core.stores.github_personal_links import digest, get_intent
+from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.testing.factories import make_tenant
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 async def test_discord_repo_read_rechecks_external_and_admin_actor(
@@ -137,6 +141,80 @@ def _panel() -> GrantsPanel:
             ),
         ),
         has_pending=True,
+    )
+
+
+@pytest.mark.parametrize("offered", [False, True])
+@pytest.mark.parametrize("admin", [False, True])
+def test_github_home_keeps_app_and_personal_buttons_separate(offered: bool, admin: bool) -> None:
+    state = _helper_state(is_admin=admin, github_link_offered=offered)
+    view = GitHubHomeView(
+        state,
+        runtime=SimpleNamespace(),  # type: ignore[arg-type]
+        allowed_user_id=7,
+        agent_counts=(),
+    )
+    labels = [
+        item.label
+        for component in view.walk_children()
+        if isinstance(component, discord.ui.Button)
+        for item in (component,)
+    ]
+    if offered:
+        assert "Link GitHub" in labels
+        assert ("Connect repos" in labels) is admin
+        assert "Connect GitHub" not in labels
+    else:
+        assert labels == ["Connect GitHub", "◀ Back"]
+
+
+async def test_personal_github_page_button_mints_for_its_viewer_after_switch_off(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, workspace_id="123")
+    principal = await get_or_create_platform_principal(
+        db_session, tenant_id=tenant.id, platform="discord", external_id="7"
+    )
+    await db_session.commit()
+    runtime = SimpleNamespace(
+        sessionmaker=db_session_factory,
+        settings=SimpleNamespace(mcp=SimpleNamespace(app_root_url="https://example.test")),
+    )
+    view = GitHubHomeView(
+        _helper_state(account_id=principal.account_id, github_link_offered=True, is_admin=False),
+        runtime=runtime,  # type: ignore[arg-type]
+        allowed_user_id=7,
+    )
+    interaction = MagicMock(spec=discord.Interaction)
+    interaction.guild_id = 123
+    interaction.user.id = 7
+    interaction.response.send_message = AsyncMock()
+    await view._on_personal_link(interaction)  # pyright: ignore[reportPrivateUsage]
+    interaction.response.send_message.assert_awaited_once()
+    sent = interaction.response.send_message.await_args.kwargs
+    assert sent["ephemeral"] is True
+    components = str(sent["view"].to_components())
+    assert "/oauth/github/link/" in components
+    token = components.split("/oauth/github/link/", 1)[1].split("'", 1)[0]
+    async with db_session_factory() as session:
+        intent = await get_intent(session, token_hash=digest(token))
+    assert intent is not None and intent.account_id == principal.account_id
+
+
+async def test_demoted_viewer_is_refused_at_workspace_connection_press() -> None:
+    view = GitHubHomeView(
+        _helper_state(github_link_offered=True, is_admin=True),
+        runtime=SimpleNamespace(),  # type: ignore[arg-type]
+        allowed_user_id=7,
+    )
+    interaction = MagicMock(spec=discord.Interaction)
+    interaction.guild_id = 123
+    interaction.user.id = 7
+    interaction.response.send_message = AsyncMock()
+    await view._on_connect_repos(interaction)  # pyright: ignore[reportPrivateUsage]
+    interaction.response.send_message.assert_awaited_once()
+    assert "Ask a server admin" in str(
+        interaction.response.send_message.await_args.kwargs["view"].to_components()
     )
 
 

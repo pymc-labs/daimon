@@ -109,6 +109,7 @@ class PanelState:
     last_sync_error: str | None = None
     default_mcp_url: str | None = None
     is_admin: bool = False
+    github_link_offered: bool = False
     can_manage_github_agents: bool = False
     # MA ids of the agents the panel's user owned when their Details last loaded. Shows
     # an owner the buttons only owners get; each click reads ownership again.

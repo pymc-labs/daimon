@@ -426,6 +426,50 @@ def test_only_admins_get_connect_github_on_shared_roster() -> None:
     assert _structure(member) == admin_components
 
 
+async def test_setup_admin_opens_github_as_a_member_when_not_platform_admin(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id=str(GUILD_ID))
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+    agent = ma_agent(id="ag_helper", name="helper", tenant_id=tenant.id)
+    router = MARouter()
+    router.add_agent_list(agent)
+    runtime = _runtime(
+        sessionmaker=db_session_factory,
+        anthropic=build_fake_anthropic(router.dispatch),
+        default=DeploymentDefault(agent_name="helper"),
+    )
+    state = _state(agents=(_agent("helper"),), is_admin=True)
+    state.github_link_offered = True
+    view = RosterView(state, runtime=runtime, allowed_user_id=42)
+    interaction = _clicker(responded=True)
+    interaction.user = MagicMock(spec=discord.User)
+    interaction.user.id = 42
+    interaction.guild = None
+    interaction.channel = MagicMock(spec=discord.TextChannel)
+    interaction.channel.id = CHANNEL_ID
+    interaction.channel.name = "general"
+
+    await view._on_connect_github(interaction)  # pyright: ignore[reportPrivateUsage]
+
+    home = interaction.edit_original_response.call_args.kwargs["view"]
+    assert home.state.is_admin is False
+    assert "Connect repos" not in _text(home)
+    assert ("Button", "Link GitHub", None) in _structure(home)
+
+
 def test_the_webhook_fix_line_renders_only_when_hydrate_supplied_a_link() -> None:
     answering = _agent("research-bot", tier="channel")
     state = _state(agents=(answering,), answering=answering, is_admin=True)

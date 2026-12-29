@@ -41,6 +41,8 @@ from daimon.adapters.slack.agent_setup.panel_views import (
     ACTION_DETAILS,
     ACTION_EXPAND_CONNECTIONS,
     ACTION_EXPAND_KEYS,
+    ACTION_GITHUB_BACK,
+    ACTION_GITHUB_LINK_ACCOUNT,
     ACTION_GITHUB_PERSONAL_LINK,
     ACTION_NEW,
     ACTION_OPERATOR_MINT,
@@ -83,7 +85,7 @@ from mux.testing.drivers.anthropic.ma import (
     combine_handlers,
     make_fake_ma_handler,
 )
-from pydantic import SecretStr
+from pydantic import HttpUrl, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _TEAM_ID = "T_PANEL_TESTS"
@@ -807,6 +809,147 @@ async def test_github_link_from_channel_setup_posts_to_channel(
     assert ephemerals[0]["channel"] == _CHANNEL_ID
     assert ephemerals[0]["user"] == _USER_ID
     assert "https://github.test/link" in json.dumps(ephemerals[0])
+
+
+async def test_personal_github_page_link_still_works_after_switch_turns_off(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    from daimon.adapters.slack.agent_setup import actions as panel_actions
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+    from daimon.core.stores.github_personal_links import digest, get_intent
+
+    tenant_id, fernet_key = await _seed_team(db_session)
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant_id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="on",
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    runtime = _build_runtime(fernet_key, db_session_factory, handler=_ma_handler([]))
+    runtime.settings.mcp.public_url = HttpUrl("https://example.test/mcp")
+    view = await panel_actions.github_home_view(
+        runtime,
+        tenant_id=tenant_id,
+        meta=_meta(view="github_home"),
+        user_id=_USER_ID,
+        is_admin=False,
+    )
+    assert "Link GitHub" in json.dumps(view)
+    async with db_session_factory.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=tenant_id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="off",
+            set_by=None,
+            surface="cli",
+        )
+
+    await handle_agent_setup_action(
+        runtime, _action_payload(ACTION_GITHUB_LINK_ACCOUNT, meta=_meta(view="github_home"))
+    )
+    ephemerals = _sent(
+        fake_slack_web_client.mock,
+        ("POST", yarl.URL(f"{_SLACK_API_BASE}/chat.postEphemeral")),
+    )
+    assert len(ephemerals) == 1
+    assert "Link your GitHub account." in shown_text(ephemerals[0])
+    body = json.dumps(ephemerals[0])
+    assert "/oauth/github/link/" in body
+    token = body.split("/oauth/github/link/", 1)[1].split('"', 1)[0]
+    async with db_session_factory() as session:
+        intent = await get_intent(session, token_hash=digest(token))
+    assert intent is not None
+
+
+async def test_member_can_go_back_from_github_after_switch_turns_off(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    _, fernet_key = await _seed_team(db_session)
+    await db_session.commit()
+    runtime = _build_runtime(fernet_key, db_session_factory, handler=_ma_handler([]))
+    await handle_agent_setup_action(
+        runtime, _action_payload(ACTION_GITHUB_BACK, meta=_meta(view="github_home"))
+    )
+    assert len(_sent(fake_slack_web_client.mock, _VIEWS_UPDATE_KEY)) == 1
+    assert not _sent(
+        fake_slack_web_client.mock,
+        ("POST", yarl.URL(f"{_SLACK_API_BASE}/chat.postEphemeral")),
+    )
+
+
+async def test_member_opens_personal_github_page_without_agent_inventory(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+
+    tenant_id, fernet_key = await _seed_team(db_session)
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant_id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="on",
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    runtime = _build_runtime(
+        fernet_key,
+        db_session_factory,
+        handler=_ma_handler(
+            [_agent_payload(tenant_id=tenant_id, name="helper", agent_id="ag_helper")]
+        ),
+    )
+    await handle_agent_setup_command(
+        runtime,
+        {
+            "team_id": _TEAM_ID,
+            "user_id": _USER_ID,
+            "channel_id": _CHANNEL_ID,
+            "trigger_id": "TRIG_CMD",
+            "command": "/github",
+        },
+    )
+    updated = _sent(fake_slack_web_client.mock, _VIEWS_UPDATE_KEY)
+    assert len(updated) == 1
+    view = updated[0]["view"]
+    assert "Link GitHub" in json.dumps(view)
+    assert "Connect repos" not in json.dumps(view)
+    assert "helper: " not in json.dumps(view)
+
+
+async def test_workspace_github_button_refuses_a_demoted_viewer(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    _, fernet_key = await _seed_team(db_session)
+    await db_session.commit()
+    runtime = _build_runtime(fernet_key, db_session_factory, handler=_ma_handler([]))
+    await handle_agent_setup_action(
+        runtime, _action_payload(ACTION_GITHUB_PERSONAL_LINK, meta=_meta(view="github_home"))
+    )
+    ephemerals = _sent(
+        fake_slack_web_client.mock,
+        ("POST", yarl.URL(f"{_SLACK_API_BASE}/chat.postEphemeral")),
+    )
+    assert len(ephemerals) == 1
+    assert "Only a platform admin" in shown_text(ephemerals[0])
+    assert "/oauth/github/" not in json.dumps(ephemerals[0])
 
 
 async def test_revoke_click_routes_without_a_view_behind_it(

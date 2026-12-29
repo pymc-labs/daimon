@@ -91,6 +91,27 @@ def _button_labels(view: dict[str, Any]) -> list[str]:
     ]
 
 
+@pytest.mark.parametrize("offered", [False, True])
+@pytest.mark.parametrize("admin", [False, True])
+def test_github_home_buttons_and_inventory_follow_offer_and_role(
+    offered: bool, admin: bool
+) -> None:
+    meta = PanelMetadata(team_id="T", channel_id="C", view="github_home")
+    view = build_github_home_view(
+        meta,
+        agent_counts=(("helper", 1),) if admin else (),
+        github_link_offered=offered,
+        is_platform_admin=admin,
+    )
+    labels = _button_labels(view)
+    if offered:
+        assert "Link GitHub" in labels
+        assert ("Connect repos" in labels) is admin
+    else:
+        assert labels == ["Connect GitHub", "◀ Back"]
+    assert ("helper: 1 repo" in _section_text(view)) is admin
+
+
 def test_slack_github_panels_are_read_only() -> None:
     panel = GrantsPanel(
         working_repo="example/work",

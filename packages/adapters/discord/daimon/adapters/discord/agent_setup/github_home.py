@@ -28,6 +28,7 @@ from daimon.core.roster import RosterAgent
 from daimon.core.stores.github_access import list_agent_repos, request_repositories
 from daimon.core.stores.github_access_requests import list_asker_requests
 from daimon.core.stores.github_links import account_link_status
+from daimon.core.stores.github_personal_links import mint_link
 
 import discord
 
@@ -79,12 +80,20 @@ class GitHubHomeView(PanelViewBase):
         status = f"Linked as @{linked_login}" if linked_login else "GitHub isn't linked."
         container.add_item(discord.ui.TextDisplay(f"Personal link\n{status}"))
         actions: CardActionRow = CardActionRow()
-        personal: discord.ui.Button[GitHubHomeView] = discord.ui.Button(
-            label="Connect GitHub",
-            style=discord.ButtonStyle.secondary,
-        )
-        personal.callback = self._on_personal_link  # type: ignore[method-assign]
-        actions.add_item(personal)
+        if state.github_link_offered:
+            personal: discord.ui.Button[GitHubHomeView] = discord.ui.Button(
+                label="Use another GitHub account" if linked_login else "Link GitHub",
+                style=discord.ButtonStyle.secondary,
+            )
+            personal.callback = self._on_personal_link  # type: ignore[method-assign]
+            actions.add_item(personal)
+        if not state.github_link_offered or state.is_admin:
+            connect: discord.ui.Button[GitHubHomeView] = discord.ui.Button(
+                label="Connect repos" if state.github_link_offered else "Connect GitHub",
+                style=discord.ButtonStyle.secondary,
+            )
+            connect.callback = self._on_connect_repos  # type: ignore[method-assign]
+            actions.add_item(connect)
         back: discord.ui.Button[GitHubHomeView] = discord.ui.Button(
             label="◀ Back", style=discord.ButtonStyle.secondary
         )
@@ -112,6 +121,47 @@ class GitHubHomeView(PanelViewBase):
         )
 
     async def _on_personal_link(self, interaction: discord.Interaction) -> None:
+        if (
+            interaction.guild_id != self.state.guild_id
+            or interaction.user.id != self.allowed_user_id
+        ):
+            await interaction.response.send_message(
+                view=notice_card("This panel is private."), ephemeral=True
+            )
+            return
+        tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(self.state.guild_id))
+        root = self.runtime.settings.mcp.app_root_url
+        if root is None:
+            await interaction.response.send_message(
+                view=notice_card("GitHub linking is unavailable here."), ephemeral=True
+            )
+            return
+        try:
+            async with self.runtime.sessionmaker.begin() as session:
+                url = await mint_link(
+                    session,
+                    tenant_id=tenant_id,
+                    account_id=self.state.account_id,
+                    platform="discord",
+                    platform_user_id=str(interaction.user.id),
+                    root_url=str(root),
+                )
+        except ValueError:
+            await interaction.response.send_message(
+                view=notice_card("GitHub linking is unavailable here."), ephemeral=True
+            )
+            return
+        link: discord.ui.Button[discord.ui.View] = discord.ui.Button(
+            label="Use another GitHub account" if self.linked_login else "Link GitHub",
+            style=discord.ButtonStyle.link,
+            url=url,
+        )
+        await interaction.response.send_message(
+            view=github_card("Link your GitHub account.", controls=card_rows([link])),
+            ephemeral=True,
+        )
+
+    async def _on_connect_repos(self, interaction: discord.Interaction) -> None:
         if (
             interaction.guild_id != self.state.guild_id
             or interaction.user.id != self.allowed_user_id
@@ -151,9 +201,17 @@ class GitHubHomeView(PanelViewBase):
                 ephemeral=True,
             )
             return
+        if self.state.github_link_offered:
+            link: discord.ui.Button[discord.ui.View] = discord.ui.Button(
+                label="Connect repos", style=discord.ButtonStyle.link, url=url
+            )
+            controls = card_rows([link])
+            title = "Connect repos."
+        else:
+            controls = connect_controls(url)
+            title = "Connect GitHub."
         await interaction.response.send_message(
-            view=github_card("Connect GitHub.", controls=connect_controls(url)),
-            ephemeral=True,
+            view=github_card(title, controls=controls), ephemeral=True
         )
 
 
