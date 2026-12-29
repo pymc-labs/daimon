@@ -855,10 +855,6 @@ async def requester_membership(guild: discord.Guild, external_user_id: str) -> M
     )
 
 
-# Existing continuation callers retain the same live member lookup.
-_requester_role = requester_role
-
-
 class DaimonBot(commands.Bot):
     """Discord bot process. Slash commands + turn pipeline."""
 
@@ -5449,9 +5445,13 @@ class DaimonBot(commands.Bot):
                 else Role.USER
             )
             _role_ids = member_role_ids(member)
+            event_role_ids = tuple(_role_ids)
             category_id, category_unresolved = access.category_id, False
         else:
-            role, _role_ids = await _requester_role(thread.guild, row.requester_external_user_id)
+            membership = await requester_membership(thread.guild, row.requester_external_user_id)
+            role = Role.ADMIN if membership.is_admin else Role.USER
+            _role_ids = list(membership.role_ids)
+            event_role_ids = None if membership.is_member is None else tuple(_role_ids)
             post_state = await _channel_protection_state(
                 self.runtime.sessionmaker, tenant_id=tenant_id, channel=thread
             )
@@ -5462,9 +5462,9 @@ class DaimonBot(commands.Bot):
             self.runtime.turn_deps,
             tenant_id=tenant_id,
             requester_org=RequesterOrg.HOST,
-            # A failed lookup reads as no roles (`requester_role`): leave it to the member
-            # mirror and one fresh fetch rather than call it an outsider.
-            standing=StandingRequest(tuple(_role_ids) or None),
+            # Only a failed lookup has no event evidence; then the member mirror
+            # and one fresh fetch decide the person's standing.
+            standing=StandingRequest(event_role_ids),
             platform="discord",
             external_user_id=row.requester_external_user_id,
             channel_id=row.parent_channel_id,
