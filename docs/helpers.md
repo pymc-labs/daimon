@@ -9,13 +9,14 @@ with [How Daimon works](how-daimon-works.md).
 
 An agent may ask any other agent the person may use in that place, with no admin
 step: the channel's agent, agents kept to that channel and the person's own agents. An
-admin may also ask agents no channel uses. It uses three tools, on every model provider:
+admin may also ask agents no channel uses. It uses four tools, on every model provider:
 
 | Tool | What it does |
 | --- | --- |
 | `list_helpers` | Lists the agents it may ask, with id, name and purpose. |
 | `ask_helper` | Gives one helper a task and returns its reply. |
-| `wait_for_helpers` | Waits for replies, for about a minute at a time. |
+| `wait_for_helpers` | Waits for replies, for about a minute at a time, or for the first to finish. |
+| `stop_helper` | Stops one helper; ask it again to go on in the same conversation. |
 
 Admins turn **Ask other agents** (`ask_agents`) off or on for the workspace, an agent
 or a channel; it is on by default. When it is off, the agent asks no other agents,
@@ -34,10 +35,13 @@ reply to the asking agent, and the person never sees it.
 
 Pass `wait=false` to `ask_helper` to start a helper and ask others before waiting. An
 agent set up to ask copies of itself also has the helper `self`: a fresh copy of it for
-each ask, so one agent can fan out. Copies share no files with it, except as self-hosted
-workers. Files go both ways by link: the agent
-uploads with `create_file_upload_url`, and a helper's files return as download links
-that expire after an hour.
+each ask, so one agent can fan out. Ask the same helper again by the `ask_id` of an
+earlier ask and it goes on in its conversation, a copy too.
+
+The agent and its helpers share one folder for the turn. A helper pulls the folder,
+changes it and pushes it back, and what a helper saves as output files arrives in the
+folder under its own name. The folder holds at most 200 MB and 1,000 files and ends with the
+turn.
 
 Limits keep a turn bounded:
 

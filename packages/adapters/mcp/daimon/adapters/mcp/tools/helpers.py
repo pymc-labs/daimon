@@ -2,13 +2,16 @@
 
 The tools only record asks and read replies; the process running the asking
 turn runs the helpers. A wait returns before an MCP client's call timeout, and
-the agent waits again with `wait_for_helpers`.
+the agent waits again with `wait_for_helpers`. A turn whose `helper_folder_token`
+is empty is served by the previous release: it has no folder, lanes or stopping,
+and keeps the upload handles and `/helper-files` links.
 """
 
 from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Annotated
@@ -25,26 +28,38 @@ from daimon.core.authz import Action, AgentReach, Place, authorize, build_agent_
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
-from daimon.core.helpers import MAX_ASKS
+from daimon.core.helper_folder import clean_path, file_url, folder_commands
+from daimon.core.helpers import MAX_REPLY_CHARS
 from daimon.core.scope import ScopeContext
 from daimon.core.self_helpers import SELF
-from daimon.core.stores import helper_asks
-from daimon.core.stores.domain import HelperAskRow, HelperAskStatus, TurnOriginRow
-from daimon.core.stores.file_uploads import list_landed_uploads
+from daimon.core.stores import helper_asks, helper_folder
+from daimon.core.stores.domain import (
+    HelperAskRow,
+    HelperAskState,
+    HelperAskStatus,
+    HelperFolderFileRow,
+    TurnOriginRow,
+    UploadedFile,
+)
+from daimon.core.stores.file_uploads import get_upload, list_landed_uploads
+from daimon.core.stores.helper_asks import AskLimitReachedError
 from daimon.core.stores.scoped_config_read import resolve
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
 #: Longest one call waits for replies: well inside an MCP client's call timeout.
 WAIT_S = 50.0
 _POLL_S = 1.0
-#: A longer reply is cut, so one helper cannot fill the asking agent's context.
-MAX_REPLY_CHARS = 20_000
 MAX_MESSAGE_CHARS = 20_000
+#: The card cuts a title at this, as it cuts a plan step; a longer one is cut here.
+MAX_TITLE_CHARS = 60
+#: Most files of one answer listed; the rest are counted.
+MAX_ANSWER_FILES = 50
 #: How a copy of the asking agent is named in its replies and refusals.
 COPY_NAME = "Your copy"
-COPY_PURPOSE = "A fresh copy of you for part of the work. It shares no files with you."
+COPY_PURPOSE = "A fresh copy of you for part of the work."
 ASK_AGENTS = "ask_agents"
 
 
@@ -54,15 +69,30 @@ class HelperAgent(BaseModel):
     purpose: str | None = None
 
 
+class HelperAskLine(BaseModel):
+    ask_id: str
+    helper: str
+    title: str | None = None
+    status: HelperAskStatus
+
+
+class FolderCommands(BaseModel):
+    pull: str
+    push: str
+    push_file: str
+
+
 class HelperList(BaseModel):
     helpers: list[HelperAgent]
+    asks: list[HelperAskLine] = []
+    folder: FolderCommands | None = None
 
 
 class HelperFile(BaseModel):
-    id: str
-    name: str
+    path: str
     size: int
     url: str
+    id: str | None = None
 
 
 class HelperAnswer(BaseModel):
@@ -71,28 +101,61 @@ class HelperAnswer(BaseModel):
     status: HelperAskStatus
     reply: str | None = None
     files: list[HelperFile] = []
+    more_files: int = 0
 
 
 class HelperAnswers(BaseModel):
     answers: list[HelperAnswer]
 
 
-def _answer(ask: HelperAskRow, app_root: str | None) -> HelperAnswer:
+def _title(text: str | None) -> str | None:
+    """A title as the person reads it: one line, cut at what the card shows."""
+    return " ".join((text or "").split())[:MAX_TITLE_CHARS].strip() or None
+
+
+def _folder_base(runtime: McpRuntime, origin: TurnOriginRow) -> str | None:
+    """The link to this turn's folder; None for a turn the previous release serves, or when
+    Daimon has no public URL."""
+    app_root = runtime.settings.mcp.app_root_url
+    if origin.helper_folder_token is None or app_root is None:
+        return None
+    return f"{app_root}/helper-folder/{origin.helper_folder_token}"
+
+
+def _answer(
+    ask: HelperAskRow,
+    app_root: str | None,
+    *,
+    base: str | None = None,
+    folder: list[HelperFolderFileRow] | None = None,
+) -> HelperAnswer:
+    """An ask as the agent reads it. `base` and `folder` are the turn's folder link and files."""
+    mine = [f for f in folder or [] if f.ask_id == ask.id]
     reply = ask.reply
     if reply is not None and len(reply) > MAX_REPLY_CHARS:
-        reply = reply[:MAX_REPLY_CHARS] + "\n[reply cut]"
-    files = [
-        HelperFile(
-            id=f.id,
-            name=f.name,
-            size=f.size,
-            url=f"{app_root}/helper-files/{ask.files_token}/{f.id}",
-        )
-        for f in ask.reply_files
-        if app_root is not None and ask.files_token is not None
-    ]
+        kept = next((f.path for f in mine if f.path.rsplit("/", 1)[-1] == "reply.md"), None)
+        whole = f"; all of it is in {kept}" if kept else ""
+        reply = f"{reply[:MAX_REPLY_CHARS]}\n[reply cut{whole}]"
+    if base is not None:
+        files = [HelperFile(path=f.path, size=f.size, url=file_url(base, f.path)) for f in mine]
+    else:
+        files = [
+            HelperFile(
+                id=f.id,
+                path=f.name,
+                size=f.size,
+                url=f"{app_root}/helper-files/{ask.files_token}/{f.id}",
+            )
+            for f in ask.reply_files
+            if app_root is not None and ask.files_token is not None
+        ]
     return HelperAnswer(
-        ask_id=str(ask.id), helper=ask.helper_name, status=ask.status, reply=reply, files=files
+        ask_id=str(ask.id),
+        helper=ask.helper_name,
+        status=ask.status,
+        reply=reply,
+        files=files[:MAX_ANSWER_FILES],
+        more_files=max(len(files) - MAX_ANSWER_FILES, 0),
     )
 
 
@@ -197,26 +260,121 @@ async def askable_agents(
 
 
 async def _wait(
-    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow, ids: list[uuid.UUID]
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    origin: TurnOriginRow,
+    ids: list[uuid.UUID],
+    *,
+    first: bool = False,
 ) -> list[HelperAnswer]:
+    """The asks' answers once all are over, or with `first` once one is, or after `WAIT_S`."""
     until = monotonic() + WAIT_S
+    base = _folder_base(runtime, origin)
     while True:
         async with runtime.session_factory() as session:
             asks = await helper_asks.list_asks(
                 session, tenant_id=auth.tenant_id, origin_id=origin.id, ids=ids
             )
-        if len(asks) < len(set(ids)):
-            raise ToolError("Use the ask ids ask_helper gave you for this message.")
-        if all(ask.status not in helper_asks.OPEN for ask in asks) or monotonic() >= until:
-            return [_answer(ask, runtime.settings.mcp.app_root_url) for ask in asks]
+            if len(asks) < len(set(ids)):
+                raise ToolError("Use the ask ids ask_helper gave you for this message.")
+            over = [ask.status not in helper_asks.OPEN for ask in asks]
+            if (any(over) if first else all(over)) or monotonic() >= until:
+                folder = (
+                    await helper_folder.list_files(session, origin_id=origin.id)
+                    if base is not None
+                    else None
+                )
+                return [
+                    _answer(ask, runtime.settings.mcp.app_root_url, base=base, folder=folder)
+                    for ask in asks
+                ]
         await asyncio.sleep(_POLL_S)
+
+
+def _line(state: HelperAskState) -> HelperAskLine:
+    return HelperAskLine(
+        ask_id=str(state.id), helper=state.helper_name, title=state.title, status=state.status
+    )
 
 
 async def _list_helpers_impl(
     runtime: McpRuntime, auth: AuthIdentity, *, origin_context_id: str
 ) -> HelperList:
     origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
-    return HelperList(helpers=await askable_agents(runtime, auth, origin))
+    async with runtime.session_factory() as session:
+        states = await helper_asks.list_states(session, origin_id=origin.id)
+    base = _folder_base(runtime, origin)
+    return HelperList(
+        helpers=await askable_agents(runtime, auth, origin),
+        asks=[_line(state) for state in states],
+        folder=None if base is None else FolderCommands(**folder_commands(base)._asdict()),
+    )
+
+
+async def _one(path: str, content: bytes) -> AsyncIterator[tuple[str, bytes]]:
+    yield path, content
+
+
+async def _shown_files(
+    session: AsyncSession,
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    origin: TurnOriginRow,
+    entries: list[str],
+) -> list[UploadedFile]:
+    """The files to show a helper: each entry is a path in the folder, or an upload handle id
+    whose file is copied into the folder under its name."""
+    held = {f.path: f for f in await helper_folder.list_files(session, origin_id=origin.id)}
+    handles = [entry for entry in entries if entry not in held]
+    landed = {
+        f.id: f
+        for f in await list_landed_uploads(session, tenant_id=auth.tenant_id, handle_ids=handles)
+    }
+    missing = [entry for entry in handles if entry not in landed]
+    if missing:
+        raise ToolError(
+            f"No file {', '.join(missing)} in the folder, and no uploaded file with that handle id."
+        )
+    shown: list[UploadedFile] = []
+    for entry in entries:
+        if entry in held:
+            shown.append(UploadedFile(id=entry, name=entry, size=held[entry].size))
+            continue
+        upload = await get_upload(session, tenant_id=auth.tenant_id, handle_id=entry)
+        path = clean_path(landed[entry].name)
+        if upload is None or upload.content is None or path is None:
+            raise ToolError(f"The uploaded file {landed[entry].name} can't be put in the folder.")
+        try:
+            report = await helper_folder.write_files(
+                session,
+                access=helper_folder.FolderAccess(origin.id, auth.tenant_id),
+                files=_one(path, upload.content),
+                keep_newer=False,
+                now=datetime.now(UTC),
+            )
+        except helper_folder.FolderFullError as exc:
+            raise ToolError("The folder is full: it holds at most 200 MB and 1,000 files.") from exc
+        if report.blocked:
+            raise ToolError(f"{path} can't go in the folder: a folder of that name is in the way.")
+        shown.append(UploadedFile(id=path, name=path, size=len(upload.content)))
+    return shown
+
+
+async def _earlier_ask(
+    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow, helper: str
+) -> HelperAskRow | None:
+    """The ask of this message that `helper` names by its ask id; None when it is not one."""
+    try:
+        ask_id = uuid.UUID(helper.strip())
+    except ValueError:
+        return None
+    async with runtime.session_factory() as session:
+        found = await helper_asks.list_asks(
+            session, tenant_id=auth.tenant_id, origin_id=origin.id, ids=[ask_id]
+        )
+    if not found:
+        raise ToolError("No ask with that id in this message. Use an ask_id ask_helper gave you.")
+    return found[0]
 
 
 async def _ask_helper_impl(
@@ -228,12 +386,27 @@ async def _ask_helper_impl(
     message: str,
     wait: bool,
     files: list[str] | None = None,
+    title: str | None = None,
 ) -> HelperAnswer:
     origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
     if not origin.serves_helpers:
         raise ToolError("Helpers can't be asked from this conversation.")
+    base = _folder_base(runtime, origin)
     roster = await askable_agents(runtime, auth, origin)
-    chosen = next((h for h in roster if helper.strip() in (h.agent_id, h.name)), None)
+    earlier = await _earlier_ask(runtime, auth, origin, helper)
+    if earlier is not None and earlier.lane is not None and not earlier.lane.startswith("self~"):
+        raise ToolError("That helper can't be asked again.")
+    # Asked again by ask id, a helper passes the same checks as a first ask: it must still be
+    # on the roster.
+    named = helper.strip()
+    chosen = next(
+        (
+            h
+            for h in roster
+            if (h.agent_id == earlier.helper_agent_id if earlier else named in (h.agent_id, h.name))
+        ),
+        None,
+    )
     if chosen is None:
         if not await _asks_others(runtime, auth, origin):
             raise ToolError(
@@ -245,33 +418,49 @@ async def _ask_helper_impl(
             if names
             else "There is no other agent you can ask here."
         )
+    if earlier is not None and chosen.name == SELF and origin.helper_folder_token is None:
+        # The desk serving this turn would start a new copy, not go on with that one.
+        raise ToolError("A copy can't be asked again in this message. Ask a new copy.")
     if not message.strip():
         raise ToolError("Say what the helper should do.")
-    handles = list(dict.fromkeys(h.strip() for h in files or []))
-    if len(handles) > helper_asks.MAX_FILES:
+    entries = list(dict.fromkeys(h.strip() for h in files or []))
+    if len(entries) > helper_asks.MAX_FILES:
         raise ToolError(f"Give a helper at most {helper_asks.MAX_FILES} files per ask.")
-    if handles and runtime.settings.mcp.app_root_url is None:
+    if entries and runtime.settings.mcp.app_root_url is None:
         raise ToolError("Files can't be passed to helpers here: Daimon has no public URL.")
-    async with runtime.session_factory.begin() as session:
-        if await helper_asks.count_asks(session, origin_id=origin.id) >= MAX_ASKS:
-            raise ToolError(f"You asked helpers {MAX_ASKS} times for this message. Answer now.")
-        landed = await list_landed_uploads(session, tenant_id=auth.tenant_id, handle_ids=handles)
-        missing = set(handles) - {f.id for f in landed}
-        if missing:
-            raise ToolError(
-                f"No uploaded file with handle id {', '.join(sorted(missing))}. Mint one with "
-                "create_file_upload_url and PUT the file first."
+    copy = chosen.name == SELF and origin.self_helpers
+    name = COPY_NAME if copy else chosen.name
+    try:
+        async with runtime.session_factory.begin() as session:
+            if base is None:
+                landed = await list_landed_uploads(
+                    session, tenant_id=auth.tenant_id, handle_ids=entries
+                )
+                if missing := set(entries) - {f.id for f in landed}:
+                    raise ToolError(
+                        f"No uploaded file with handle id {', '.join(sorted(missing))}. Mint one "
+                        "with create_file_upload_url and PUT the file first."
+                    )
+            else:
+                landed = await _shown_files(session, runtime, auth, origin, entries)
+            ask = await helper_asks.create_ask(
+                session,
+                tenant_id=auth.tenant_id,
+                origin_id=origin.id,
+                helper_agent_id=chosen.agent_id,
+                helper_name=earlier.helper_name if earlier else name,
+                message=message,
+                now=datetime.now(UTC),
+                files=landed,
+                lane=earlier.lane if earlier else None,
+                lane_kind="self" if copy and base is not None and earlier is None else None,
+                title=_title(title) or (earlier.title if earlier else None),
+                setup=earlier.setup if earlier else None,
             )
-        ask = await helper_asks.create_ask(
-            session,
-            tenant_id=auth.tenant_id,
-            origin_id=origin.id,
-            helper_agent_id=chosen.agent_id,
-            helper_name=COPY_NAME if chosen.name == SELF and origin.self_helpers else chosen.name,
-            message=message,
-            now=datetime.now(UTC),
-            files=landed,
-        )
+    except AskLimitReachedError as exc:
+        raise ToolError(
+            f"You asked helpers {helper_asks.MAX_ASKS} times for this message. Answer now."
+        ) from exc
     if not wait:
         return _answer(ask, runtime.settings.mcp.app_root_url)
     [answer] = await _wait(runtime, auth, origin, [ask.id])
@@ -279,7 +468,12 @@ async def _ask_helper_impl(
 
 
 async def _wait_for_helpers_impl(
-    runtime: McpRuntime, auth: AuthIdentity, *, origin_context_id: str, ask_ids: list[str]
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    origin_context_id: str,
+    ask_ids: list[str],
+    first: bool = False,
 ) -> HelperAnswers:
     origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
     try:
@@ -288,7 +482,32 @@ async def _wait_for_helpers_impl(
         raise ToolError("Use the ask ids ask_helper gave you for this message.") from exc
     if not ids:
         raise ToolError("Name the asks to wait for.")
-    return HelperAnswers(answers=await _wait(runtime, auth, origin, ids))
+    return HelperAnswers(answers=await _wait(runtime, auth, origin, ids, first=first))
+
+
+async def _stop_helper_impl(
+    runtime: McpRuntime, auth: AuthIdentity, *, origin_context_id: str, ask_id: str
+) -> HelperAnswer:
+    origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
+    if origin.helper_folder_token is None:
+        raise ToolError("Helpers can't be stopped in this message.")
+    try:
+        ids = [uuid.UUID(ask_id)]
+    except ValueError as exc:
+        raise ToolError("Use an ask id ask_helper gave you for this message.") from exc
+    async with runtime.session_factory.begin() as session:
+        found = await helper_asks.list_asks(
+            session, tenant_id=auth.tenant_id, origin_id=origin.id, ids=ids
+        )
+        if not found:
+            raise ToolError("No ask with that id in this message.")
+        await helper_asks.stop_open_asks(
+            session, origin_id=origin.id, now=datetime.now(UTC), conversation=found[0].conversation
+        )
+        [ask] = await helper_asks.list_asks(
+            session, tenant_id=auth.tenant_id, origin_id=origin.id, ids=ids
+        )
+    return _answer(ask, runtime.settings.mcp.app_root_url)
 
 
 def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
@@ -302,7 +521,8 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         These are the other agents the person may use here, and `self` when you may ask
         copies of yourself. If the person names an agent that is not listed (by name, model
         or role, in any spelling), say so in your first reply and ask whether to go on
-        without it.
+        without it. Also returns the helpers you asked in this message (`asks`: id, helper,
+        title, status) and the commands for the folder you share with them (`folder`).
         """
         return await _list_helpers_impl(
             runtime, await _auth(ctx), origin_context_id=origin_context_id
@@ -312,13 +532,21 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def ask_helper(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         origin_context_id: str,
-        helper: Annotated[str, Field(description="A helper's name or agent id from list_helpers.")],
+        helper: Annotated[
+            str,
+            Field(
+                description=(
+                    "A helper's name or agent id from list_helpers, or the ask_id of an earlier "
+                    "ask to message that helper again."
+                )
+            ),
+        ],
         message: Annotated[
             str,
             Field(
                 description=(
                     "Everything the helper needs: the task, the facts and what to send back. "
-                    "It can't see this conversation's history or files you don't pass."
+                    "It can't see this conversation's history or files you don't share."
                 ),
                 max_length=MAX_MESSAGE_CHARS,
             ),
@@ -329,29 +557,41 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         ] = True,
         files: Annotated[
             list[str] | None,
-            Field(description="Handle ids of files to pass to the helper (see below)."),
+            Field(description="Paths in the shared folder to show the helper (see below)."),
+        ] = None,
+        title: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "What this helper is doing, in a few words, for the person. "
+                    f"Cut at {MAX_TITLE_CHARS} characters."
+                )
+            ),
         ] = None,
     ) -> HelperAnswer:
         """Ask another agent (`list_helpers`) to do part of this turn's work, on its own model, and get its reply.
 
         It works for the same person in this conversation, with its own tools, keys and
         rules; nothing it writes is posted, and a write skips its approval card only when
-        both your Approvals setting and its own allow writes. Asking the same agent again
-        continues its conversation in this thread. `self`, when listed, is a fresh copy of you each time:
-        ask it several times without waiting to work in parallel. To ask a copy of yourself
-        on another model, make it with `fork_agent(as_helper=true)` and ask that copy. While
-        `status` is `queued` or `running`, call `wait_for_helpers` with the `ask_id`.
-        Helpers stop when your turn ends, so wait for their replies before you answer.
+        both your Approvals setting and its own allow writes. `self`, when listed, is a
+        fresh copy of you each time: ask it several times without waiting to work in
+        parallel. To ask a copy of yourself on another model, make it with
+        `fork_agent(as_helper=true)` and ask that copy. To message a helper again, pass its
+        `ask_id` as `helper`: it goes on with the same conversation, a copy too. While
+        `status` is `queued` or `running`, call `wait_for_helpers` with the `ask_id`
+        (`first=true` to hear the first to finish); `stop_helper` ends one.
+        Helpers and the folder end with your turn, so wait for replies before you answer.
 
         A helper other than `self` runs one ask at a time; more asks to it wait until it
         finishes. Send each helper one job, and never ask the helper that built something
         to review it.
 
-        To pass it files: for each, call `create_file_upload_url`, PUT the file with the
-        curl it returns, and pass the handle id in `files`. Files the helper sends back
-        are in the answer's `files`: download one with `curl -sS -o <name> "<url>"`, or
-        pass its `id` to another helper's `files`. Deliver one to the person as you would
-        a file you made. The links expire an hour after the ask.
+        You and your helpers share one folder for this message; `list_helpers` gives its
+        commands. Put files in it, and name their paths in `files` to show a helper images
+        or videos directly. Handle ids from `create_file_upload_url` still work in `files`:
+        the file is copied into the folder under its name. What a helper writes in the
+        folder comes back in the answer's `files` (`path`, `size`, `url`): download one with
+        `curl -sS -o <name> "<url>"`. Deliver one to the person as you would a file you made.
         """  # noqa: E501
         return await _ask_helper_impl(
             runtime,
@@ -361,6 +601,7 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             message=message,
             wait=wait,
             files=files,
+            title=title,
         )
 
     @mcp.tool
@@ -368,6 +609,15 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         ctx: Context,
         origin_context_id: str,
         ask_ids: Annotated[list[str], Field(description="ask_id values from ask_helper.")],
+        first: Annotated[
+            bool,
+            Field(
+                description=(
+                    "True to return as soon as one of them has finished. "
+                    "Leave out asks that already finished."
+                )
+            ),
+        ] = False,
     ) -> HelperAnswers:
         """Wait for helpers' replies; returns when all of them finish or after about a minute.
 
@@ -376,5 +626,24 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         and say its work stops with your turn; offer to ask it again in a new message.
         """
         return await _wait_for_helpers_impl(
-            runtime, await _auth(ctx), origin_context_id=origin_context_id, ask_ids=ask_ids
+            runtime,
+            await _auth(ctx),
+            origin_context_id=origin_context_id,
+            ask_ids=ask_ids,
+            first=first,
+        )
+
+    @mcp.tool
+    async def stop_helper(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context,
+        origin_context_id: str,
+        ask_id: Annotated[str, Field(description="The ask_id from ask_helper.")],
+    ) -> HelperAnswer:
+        """Stop a helper: its running ask and any waiting for it end, and its work stops.
+
+        What it already wrote in the folder stays. Ask it again with its `ask_id` to go on
+        in the same conversation.
+        """
+        return await _stop_helper_impl(
+            runtime, await _auth(ctx), origin_context_id=origin_context_id, ask_id=ask_id
         )

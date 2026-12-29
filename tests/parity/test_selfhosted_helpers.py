@@ -86,7 +86,7 @@ async def _asked(
         runner=runner,
     )
     with without_anthropic() if asker_guarded else nullcontext():  # the asking turn's own guard
-        await desk._answer(ask, asyncio.Event(), None)  # pyright: ignore[reportPrivateUsage]
+        await desk._answer(ask, asyncio.Event())  # pyright: ignore[reportPrivateUsage]
     return seen[0], ask
 
 

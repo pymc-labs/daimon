@@ -509,6 +509,7 @@ EXEMPT: dict[str, str] = {
     "start_fresh_task": _TURN,
     "start_long_job": _SCHEDULED,
     "start_turn": _TURN,
+    "stop_helper": _TURN,
     "support_channel_get": _READS,
     "support_channel_set": _TENANT,
     "support_limit_clear": _TENANT,

@@ -16,6 +16,9 @@ import httpx
 from anthropic.types.beta.sessions.beta_managed_agents_agent_message_event import (
     BetaManagedAgentsAgentMessageEvent,
 )
+from anthropic.types.beta.sessions.beta_managed_agents_agent_tool_use_event import (
+    BetaManagedAgentsAgentToolUseEvent,
+)
 from anthropic.types.beta.sessions.beta_managed_agents_session_end_turn import (
     BetaManagedAgentsSessionEndTurn,
 )
@@ -54,17 +57,31 @@ def turn_events(
     output_tokens: int = 50,
     event_id_suffix: str = "",
     now: datetime | None = None,
+    tool_use: str | None = None,
 ) -> list[dict[str, Any]]:
     """The SSE script of one finished turn, as JSON-ready event dicts.
 
-    `agent.message` carrying `agent_text`, then (unless `usage_event_id` is
-    None) the `span.model_request_end` event `usage_record` bills on, then a
+    `agent.message` carrying `agent_text` (after a call of the built-in tool `tool_use`, if
+    given), then (unless `usage_event_id` is None) the `span.model_request_end` event
+    `usage_record` bills on, then a
     terminal `session.status_idle`. `event_id_suffix` is appended to every
     event id so repeated turns on one session do not collapse under the
     `(managed_session_id, event_id)` idempotency key.
     """
     processed_at = now if now is not None else datetime.now(UTC)
-    events: list[dict[str, Any]] = [
+    events: list[dict[str, Any]] = []
+    if tool_use is not None:
+        events.append(
+            BetaManagedAgentsAgentToolUseEvent(
+                id=f"evt_parity_tool{event_id_suffix}",
+                type="agent.tool_use",
+                name=tool_use,
+                input={},
+                processed_at=processed_at,
+                evaluated_permission="allow",
+            ).model_dump(mode="json")
+        )
+    events += [
         BetaManagedAgentsAgentMessageEvent(
             id=f"evt_parity_msg{event_id_suffix}",
             type="agent.message",
@@ -111,6 +128,7 @@ def build_turn_router(
     sent_event_bodies: list[dict[str, Any]] | None = None,
     stream_hits: list[str] | None = None,
     router: MARouter | None = None,
+    tool_use: str | None = None,
 ) -> MARouter:
     """Build a MARouter handling agent/environment resolution + a turn SSE stream.
 
@@ -139,6 +157,7 @@ def build_turn_router(
       `stream_hits`       -- every session id a stream was opened on is
                              appended here.
       `router`            -- add the routes to an existing router.
+      `tool_use`          -- the turn calls this built-in tool before it answers.
 
     The SSE script ends in `session.status_idle`, a real terminal event.
     `run_turn` asks MA for the session's status (`GET /v1/sessions/{id}`)
@@ -170,6 +189,7 @@ def build_turn_router(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             event_id_suffix=suffix,
+            tool_use=tool_use,
         )
         recorded = history.setdefault(match["session_id"], [])
         seen = {event["id"] for event in recorded}

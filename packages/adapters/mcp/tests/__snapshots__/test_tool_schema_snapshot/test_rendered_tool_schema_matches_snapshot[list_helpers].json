@@ -5,7 +5,8 @@
     "These are the other agents the person may use here, and `self` when you may ask",
     "copies of yourself. If the person names an agent that is not listed (by name, model",
     "or role, in any spelling), say so in your first reply and ask whether to go on",
-    "without it."
+    "without it. Also returns the helpers you asked in this message (`asks`: id, helper,",
+    "title, status) and the commands for the folder you share with them (`folder`)."
   ],
   "parameters": {
     "additionalProperties": false,

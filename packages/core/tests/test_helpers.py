@@ -215,6 +215,6 @@ async def test_a_helpers_turn_is_guarded_by_its_own_self_hosted_model(
         origin=SimpleNamespace(thread_id="T"),
         deps=SimpleNamespace(sessionmaker=db_session_factory),
     )
-    ask = SimpleNamespace(helper_agent_id="agent_helper")
-    async with _Desk._provider_context(desk, ask, None):  # type: ignore[arg-type]  # pyright: ignore[reportPrivateUsage, reportArgumentType]
+    ask = SimpleNamespace(helper_agent_id="agent_helper", conversation="agent_helper")
+    async with _Desk._provider_context(desk, ask):  # type: ignore[arg-type]  # pyright: ignore[reportPrivateUsage, reportArgumentType]
         assert anthropic_disabled()

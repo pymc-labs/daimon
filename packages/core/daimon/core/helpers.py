@@ -6,28 +6,34 @@ each ask is a turn of the helper agent, admitted for the same person in the same
 channel and thread, so every rule, seal, hold, budget and confirmation applies as
 if that person had asked the helper there. A helper keeps its own conversation
 per thread (`helper_thread_key`), posts nothing, and its last message is the reply.
-Files go both ways by link (`helper_message`): the helper downloads the ask's files
-and uploads its own with curl, so any backend whose sandbox reaches Daimon works.
+The turn shares one folder with its helpers (`daimon.core.helper_folder`): a helper pulls
+it and pushes back with curl, and what it saves as outputs is added when it finishes.
 Images and videos also ride the helper's turn directly (`helper_media`): images on
 every backend, videos where the helper's backend watches them (`video_input`).
 Everything stops when the asking turn ends; a helper's turn asks no helpers.
 An agent may ask any other agent the person may use there while `ask_agents` is on.
 An agent whose roster is `[self]` on a provider without native multiagent asks
-copies of itself the same way (`daimon.core.self_helpers`), each under its own key.
+copies of itself the same way (`daimon.core.self_helpers`), each in its own lane.
+A turn the previous release serves has no folder (its `helper_folder_token` is empty):
+asks keep their upload links, and `/helper-files` serves them until it goes.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
 import mimetypes
+import secrets
 import shlex
-from collections.abc import AsyncIterator, Awaitable, Callable
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
+from pathlib import PurePosixPath
 
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
@@ -40,6 +46,7 @@ from daimon.core.channel_backend import AnsweringAgent
 from daimon.core.confirmation import ConfirmationHook
 from daimon.core.context_prompt import TurnContext
 from daimon.core.errors import UserFacingError
+from daimon.core.helper_folder import clean_path, folder_commands
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.media.filenames import sanitize_title
 from daimon.core.media.files import WorkspaceFile
@@ -51,22 +58,32 @@ from daimon.core.media.vision import (
     build_image_block,
     fit_replayed_image,
 )
+from daimon.core.output_delivery import (
+    DeliverableFile,
+    OutputPostingUnavailable,
+    SkippedFile,
+    sweep_outputs,
+)
+from daimon.core.output_runtime import OutputRuntime
 from daimon.core.pricing import ProviderPrice, provider_prices
 from daimon.core.scope import HelperTarget
 from daimon.core.self_helpers import (
     TURN_BUDGET_USD,
     WORKERS_PROFILE,
     is_self_roster,
-    self_helper_thread_key,
     translates_self_roster,
 )
 from daimon.core.stores import file_uploads, helper_asks
+from daimon.core.stores import helper_folder as folder_store
 from daimon.core.stores.domain import (
     HelperAskRow,
+    HelperAskState,
     HelperAskStatus,
+    HelperFolderFileRow,
     TurnOriginRow,
     helper_thread_key,
 )
+from daimon.core.stores.helper_folder import FolderAccess, FolderFullError, LinkEndedError
 from daimon.core.stores.turn_origins import get_active_origin, mark_serving_helpers
 from daimon.core.turn.admission import Admission, AdmitRequest, HelperCall
 from daimon.core.turn.ceiling import turn_deadline
@@ -74,12 +91,13 @@ from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied, MissingTurnConfigError
 from daimon.core.turn.host_spend_cap import priced_cents
 from daimon.core.turn.lifecycle import TurnLifecycle
+from daimon.core.turn.outcomes import HelperLine, TurnObservation, current_outcome
 from daimon.core.turn.provider_actions import (
     NativeActionResponse,
     ProviderActionHook,
     ProviderActionPrompt,
 )
-from daimon.core.turn.state import TurnState, extract_final_response
+from daimon.core.turn.state import TurnState, extract_final_response, last_tool_index
 from daimon.core.turn_origin import current_origin_id
 from daimon.core.usage_totals import ProviderUsageTotals
 from mux.profiles import get_profile
@@ -89,8 +107,14 @@ log = structlog.get_logger(__name__)
 
 #: Helpers running at once for one turn; more asks wait their turn.
 MAX_RUNNING = 3
-#: Asks one turn may make, so a looping agent cannot run up the person's bill.
-MAX_ASKS = 20
+#: Longest reply handed back whole; a longer one is cut, and kept whole in the folder.
+MAX_REPLY_CHARS = 20_000
+#: Files of an ask listed to the helper by name; the rest are counted.
+MAX_LISTED = 20
+#: What a copy of the asking agent is called on the card and in the folder.
+COPY_NAME = "Copy"
+#: Longest name of a helper's directory in the folder.
+MAX_DIR_CHARS = 60
 #: How often the asking turn's process looks for new asks while one runs, and while
 #: none does: most turns ask no agent, so an idle turn reads the database less.
 POLL_S = 1.0
@@ -149,31 +173,70 @@ class _Quiet(TurnLifecycle):
 
 
 def helper_message(
-    asker: str, ask: HelperAskRow, app_root: str | None, *, copy: bool = False
+    asker: str,
+    ask: HelperAskRow,
+    app_root: str | None,
+    *,
+    copy: bool = False,
+    folder: Sequence[HelperFolderFileRow] | None = None,
 ) -> str:
     """What a helper reads for one ask: the message, its files and how to send files back.
 
-    Without a public URL there are no links, and `ask_helper` takes no files. A
-    `copy` of the asking agent is told it shares no files with it.
+    Without a public URL there are no links, and `ask_helper` takes no files. With `folder`
+    (the turn's shared folder, as it stands) the helper gets the files it was shown, the
+    commands to pull and push the folder, and is told what it saves as outputs is added.
+    Without it the helper gets the ask's own links, as the previous release gave them.
     """
     text = f"{asker} asks:\n{ask.message}"
     if copy:
-        text = (
-            f"You are a copy of {asker}, asked for help. You share no files with it: "
-            f"files move only by link.\n\n{text}"
-        )
+        # Without the folder a copy shares no files with its asker: they move only by link.
+        apart = " You share no files with it: files move only by link." if folder is None else ""
+        text = f"You are a copy of {asker}, asked for help.{apart}\n\n{text}"
     if app_root is None or ask.files_token is None:
         return text
+    in_folder = {} if folder is None else {file.path: file.size for file in folder}
+    if folder is not None:
+        text += _folder_words(asker, ask, app_root, folder, in_folder)
+    # An upload handle of a previous release's tool: the folder does not hold it.
+    handles = [file for file in ask.files if file.id not in in_folder]
     base = f"{app_root}/helper-files/{ask.files_token}"
-    if ask.files:
+    if handles:
         # The name is a person's or an agent's; the helper pastes this line into a shell.
-        saved_as = {f.id: shlex.quote(sanitize_title(f.name)) for f in ask.files}
+        saved_as = {f.id: shlex.quote(sanitize_title(f.name)) for f in handles}
         fetch = "\n".join(f'  curl -sS -o {name} "{base}/{id_}"' for id_, name in saved_as.items())
         text += f"\n\nFiles {asker} gave you; download each with:\n{fetch}"
+    if folder is not None:
+        return text
     return (
         f"{text}\n\nTo send files back with your reply, upload each with:\n"
         f'  curl -sS -T <file> "{base}/"\n'
         "A file you only save, even under /mnt/session/outputs, is not sent."
+    )
+
+
+def _folder_words(
+    asker: str,
+    ask: HelperAskRow,
+    app_root: str,
+    folder: Sequence[HelperFolderFileRow],
+    shown: dict[str, int],
+) -> str:
+    """The part of a helper's message about the folder it shares with the agent that asked."""
+    pull, push, push_file = folder_commands(f"{app_root}/helper-folder/{ask.files_token}")
+    named = [file for file in ask.files if file.id in shown]
+    # The names are a person's or an agent's; the helper pastes them into a shell.
+    listed = "\n".join(
+        f"  {shlex.quote(file.id)} ({shown[file.id]} bytes)" for file in named[:MAX_LISTED]
+    )
+    if len(named) > MAX_LISTED:
+        listed += f"\n  and {len(named) - MAX_LISTED} more"
+    shown_words = f"\n\nFiles {asker} points you to, in the folder:\n{listed}" if named else ""
+    return (
+        f"{shown_words}\n\nThe folder {asker} shares with you holds {len(folder)} "
+        f"file{'' if len(folder) == 1 else 's'}. Get it with:\n  {pull}\n"
+        f"Put back what you changed or made with:\n  {push}\n"
+        f"Or one file, saved as <path> in the folder:\n  {push_file}\n"
+        "A file you save as an output is added to the folder when you finish."
     )
 
 
@@ -196,12 +259,16 @@ class HelperMedia:
 
 
 async def helper_media(
-    sessionmaker: async_sessionmaker[AsyncSession], ask: HelperAskRow
+    sessionmaker: async_sessionmaker[AsyncSession],
+    ask: HelperAskRow,
+    *,
+    in_folder: Collection[str] = (),
 ) -> HelperMedia:
     """The ask's images, fitted to the vision limits and to the edge a reused session can
     replay (a helper keeps its conversation), and its videos, read lazily.
 
-    A file that is missing, too large or unreadable stays a link only.
+    A file of `ask.files` named in `in_folder` is read from the turn's folder, any other from
+    the uploads. A file that is missing, too large or unreadable stays a link only.
     """
     images: list[BetaManagedAgentsImageBlockParam] = []
     names: list[str] = []
@@ -209,6 +276,10 @@ async def helper_media(
 
     async def read(handle_id: str) -> bytes | None:
         async with sessionmaker() as session:
+            if handle_id in in_folder:
+                return await folder_store.read_file(
+                    session, origin_id=ask.origin_id, path=handle_id
+                )
             row = await file_uploads.get_upload(
                 session, tenant_id=ask.tenant_id, handle_id=handle_id
             )
@@ -262,6 +333,18 @@ def turn_spend(state: TurnState, profile: str, model: str) -> Decimal | None:
     return None if cents is None else cents / 100
 
 
+def _is_copy(lane: str | None, helper_agent_id: str, self_id: str | None) -> bool:
+    """Whether an ask is for a copy of the asking agent: its own lane, or (an ask from the
+    previous release's tool, which has no lanes) its own agent id."""
+    return (lane is not None and lane.startswith("self~")) or (
+        lane is None and self_id is not None and helper_agent_id == self_id
+    )
+
+
+async def _one(path: str, content: bytes) -> AsyncIterator[tuple[str, bytes]]:
+    yield path, content
+
+
 @dataclass
 class _Desk:
     """One asking turn's helpers: what they run on and what is running now."""
@@ -275,13 +358,23 @@ class _Desk:
     provider_action: ProviderActionHook | None
     # The asking agent's id when it may ask copies of itself.
     self_id: str | None = None
+    # The link to the folder shared with the helpers; None without a public URL.
+    folder_token: str | None = None
+    # The turn's record, whose `helpers` the progress card draws.
+    observation: TurnObservation | None = None
     # Runs an ask; `_run` unless a test hands in its own.
     runner: Runner | None = None
-    # Keyed by conversation: a helper's agent id, or a copy's own key.
+    # Keyed by conversation: a helper's agent id, or a copy's lane.
     running: dict[str, asyncio.Task[None]] = field(default_factory=dict[str, asyncio.Task[None]])
+    # The ask each running conversation is on.
+    current: dict[str, uuid.UUID] = field(default_factory=dict[str, uuid.UUID])
     stops: dict[str, list[asyncio.Event]] = field(default_factory=dict[str, list[asyncio.Event]])
-    copies: int = 0
-    # The keys of copies running now.
+    # The conversations whose session this turn bound: only those may be continued. A copy's
+    # lane outlives the turn in the thread, but its session never carries over.
+    bound: set[str] = field(default_factory=set[str])
+    # The folder each conversation's outputs go to, one per conversation.
+    dirs: dict[str, str] = field(default_factory=dict[str, str])
+    # The lanes of copies running now.
     lanes: set[str] = field(default_factory=set[str])
     # What the copies cost so far, and the dearest one: each running copy holds that much
     # of the budget, so a fan-out cannot start past it. Until a copy has cost something,
@@ -298,49 +391,102 @@ class _Desk:
         held = self.copies_spent + self.copy_high * (len(self.lanes) + 1)
         return SELF_BUDGET_SPENT if spend_over_cap(float(held), TURN_BUDGET_USD) else None
 
+    def is_copy(self, ask: HelperAskRow | HelperAskState) -> bool:
+        return _is_copy(ask.lane, ask.helper_agent_id, self.self_id)
+
+    def reuses_session(self, ask: HelperAskRow) -> bool:
+        """A saved agent keeps its conversation across turns; a copy continues only one this
+        turn started, never one an earlier turn left in the thread."""
+        return ask.lane is None or ask.conversation in self.bound
+
     async def serve(self) -> None:
         while True:
-            for helper_id, task in list(self.running.items()):
+            for key, task in list(self.running.items()):
                 if task.done():
-                    del self.running[helper_id]
-                    self.stops.pop(helper_id, None)
-                    self.lanes.discard(helper_id)
-            fan_out = self.copy_high > 0
-            skip = set(self.running.keys())
-            if self.lanes and not fan_out and self.self_id is not None:
-                skip.add(self.self_id)
+                    del self.running[key]
+                    self.current.pop(key, None)
+                    self.stops.pop(key, None)
+                    self.lanes.discard(key)
             try:
                 async with self.deps.sessionmaker.begin() as session:
-                    claimed = await helper_asks.claim_queued(
-                        session,
-                        origin_id=self.origin.id,
-                        skip_helpers=skip,
-                        limit=MAX_RUNNING - len(self.running),
-                        parallel_helper=self.self_id if fan_out else None,
-                    )
-            # One failed poll is retried on the next; it must not end serving.
+                    states = await helper_asks.list_states(session, origin_id=self.origin.id)
+                    claimed = await self._claim(session, states)
+            # One failed poll is retried on the next; it must not end serving, and the card
+            # keeps the lines it has.
             except Exception as error:
                 log.warning("helpers.poll_failed", err_type=type(error).__name__, exc_info=error)
-                claimed = []
-            for ask in claimed:
-                lane = None
-                if ask.helper_agent_id == self.self_id:
-                    refusal = self.copies_refusal()
-                    if refusal is not None:
-                        await self._finish(ask, "failed", refusal)
-                        continue
-                    self.copies += 1
-                    lane = self_helper_thread_key(self.origin.thread_id, self.copies)
-                    self.lanes.add(lane)
-                key = lane or ask.helper_agent_id
-                cancel = asyncio.Event()
-                self.stops[key] = [cancel]
-                # A fresh context: the helper's turn records its own outcome and logs,
-                # never into the asking turn's.
-                self.running[key] = asyncio.create_task(
-                    self._answer(ask, cancel, lane), context=contextvars.Context()
-                )
+            else:
+                self._show(states)
+                await self._follow(states)
+                for ask in claimed:
+                    await self._start(ask, states)
             await asyncio.sleep(POLL_S if self.running else IDLE_POLL_S)
+
+    async def _claim(
+        self, session: AsyncSession, states: list[HelperAskState]
+    ) -> list[HelperAskRow]:
+        queued = [state for state in states if state.status == "queued"]
+        if not queued:
+            return []
+        skip = set(self.running)
+        if self.copy_high <= 0:
+            # Until a copy has cost something, one at a time: the oldest waiting one starts
+            # when none runs.
+            copies = list(dict.fromkeys(s.conversation for s in queued if self.is_copy(s)))
+            skip.update(copies if self.lanes else copies[1:])
+        return await helper_asks.claim_queued(
+            session,
+            origin_id=self.origin.id,
+            skip_conversations=skip,
+            limit=MAX_RUNNING - len(self.running),
+        )
+
+    def _show(self, states: list[HelperAskState]) -> None:
+        """The card's lines: one per conversation, first asked first, as its latest ask stands."""
+        if self.observation is None:
+            return
+        lines: dict[str, HelperLine] = {}
+        for state in states:
+            name = COPY_NAME if self.is_copy(state) else state.helper_name
+            lines[state.conversation] = HelperLine(name, state.title, state.status)
+        self.observation.helpers = tuple(lines.values())
+
+    async def _follow(self, states: list[HelperAskState]) -> None:
+        """Stop the helpers whose asks were stopped, and close an ask no task is serving."""
+        by_id = {state.id: state for state in states}
+        for key, ask_id in self.current.items():
+            if (state := by_id.get(ask_id)) is not None and state.status == "stopped":
+                for event in self.stops.get(key, []):
+                    event.set()
+        serving = set(self.current.values())
+        for state in states:
+            if state.status == "running" and state.id not in serving:
+                await self._finish(
+                    state.id, "failed", refusal_words(RuntimeError(), state.helper_name)
+                )
+
+    async def _start(self, ask: HelperAskRow, states: list[HelperAskState]) -> None:
+        if self.is_copy(ask):
+            refusal = self.copies_refusal()
+            if refusal is not None:
+                await self._finish(ask.id, "failed", refusal)
+                return
+            if ask.lane is None:
+                # The previous release's tool: the copy's lane is its place among the asks.
+                number = next(
+                    (n for n, state in enumerate(states, 1) if state.id == ask.id), len(states) + 1
+                )
+                ask = ask.model_copy(update={"lane": f"self~{number}"})
+            self.lanes.add(ask.conversation)
+        key = ask.conversation
+        cancel = asyncio.Event()
+        self.stops[key] = [cancel]
+        self.current[key] = ask.id
+        # A fresh context: the helper's turn records its own outcome and logs,
+        # never into the asking turn's.
+        self.running[key] = asyncio.create_task(
+            self._answer(ask, cancel), context=contextvars.Context()
+        )
 
     async def stop(self) -> None:
         for events in self.stops.values():
@@ -357,26 +503,27 @@ class _Desk:
                 session, origin_id=self.origin.id, now=datetime.now(UTC)
             )
 
-    async def _answer(self, ask: HelperAskRow, cancel: asyncio.Event, lane: str | None) -> None:
+    async def _answer(self, ask: HelperAskRow, cancel: asyncio.Event) -> None:
         structlog.contextvars.bind_contextvars(
             helper_ask_id=str(ask.id), helper_of=str(self.origin.id)
         )
         status: HelperAskStatus
         spent: Decimal | None = None
         try:
-            async with self._provider_context(ask, lane):
-                status, reply, spent = await (self.runner or self._run)(ask, cancel, lane)
+            async with self._provider_context(ask):
+                status, reply, spent = await (self.runner or self._run)(ask, cancel, ask.lane)
+            await self._keep_long_reply(ask, reply)
         # A helper's turn is a named boundary: whatever stops it is the asking
         # agent's to hear about, and must never end the asking turn.
         except Exception as error:
             log.warning("helpers.ask_failed", err_type=type(error).__name__, exc_info=error)
             status, reply = "failed", refusal_words(error, ask.helper_name)
-        if lane is not None:
-            self._count_copy(lane, spent)
-        await self._finish(ask, status, reply)
+        if ask.conversation in self.lanes:
+            self._count_copy(ask.conversation, spent)
+        await self._finish(ask.id, status, reply)
 
     @asynccontextmanager
-    async def _provider_context(self, ask: HelperAskRow, lane: str | None) -> AsyncIterator[None]:
+    async def _provider_context(self, ask: HelperAskRow) -> AsyncIterator[None]:
         """A helper's turn runs under its own backend's guard, as a wake does, never its asker's.
 
         Whoever asks, a self-hosted helper never calls Anthropic; a helper on another backend
@@ -390,7 +537,7 @@ class _Desk:
                 tenant_id=request.tenant_id,
                 platform=request.platform,
                 channel_id=request.channel_id,
-                thread_id=lane or helper_thread_key(asking.thread_id, ask.helper_agent_id),
+                thread_id=helper_thread_key(asking.thread_id, ask.conversation),
                 caller_id=request.external_user_id,
                 force=ask.helper_agent_id.startswith("sh_agent_"),
                 agent=AnsweringAgent.of(request.tenant_id, ask.helper_agent_id),
@@ -416,11 +563,134 @@ class _Desk:
             for event in self.stops.get(key, []):
                 event.set()
 
-    async def _finish(self, ask: HelperAskRow, status: HelperAskStatus, reply: str) -> None:
-        async with self.deps.sessionmaker.begin() as session:
-            await helper_asks.finish_ask(
-                session, ask_id=ask.id, status=status, reply=reply, now=datetime.now(UTC)
+    async def _finish(self, ask_id: uuid.UUID, status: HelperAskStatus, reply: str) -> None:
+        try:
+            async with self.deps.sessionmaker.begin() as session:
+                await helper_asks.finish_ask(
+                    session, ask_id=ask_id, status=status, reply=reply, now=datetime.now(UTC)
+                )
+        # Left open, the ask is closed by the next poll (`_follow`): its place is freed.
+        except Exception as error:
+            log.warning("helpers.finish_failed", err_type=type(error).__name__, exc_info=error)
+
+    def _access(self, ask: HelperAskRow) -> FolderAccess:
+        return FolderAccess(origin_id=self.origin.id, tenant_id=ask.tenant_id, ask_id=ask.id)
+
+    def _dir(self, ask: HelperAskRow) -> str:
+        """The folder this helper's files go to: its title, or its name; its own, even when
+        another helper has the same title."""
+        if (name := self.dirs.get(ask.conversation)) is None:
+            named = COPY_NAME if self.is_copy(ask) else ask.helper_name
+            stem = sanitize_title(ask.title or named)[:MAX_DIR_CHARS].strip("._-") or "helper"
+            name, number = stem, 2
+            while name in self.dirs.values():
+                name, number = f"{stem}-{number}", number + 1
+            self.dirs[ask.conversation] = name
+        return name
+
+    async def _keep_long_reply(self, ask: HelperAskRow, reply: str) -> None:
+        """A reply too long to hand back whole is kept in the folder too; the cut one names it."""
+        if self.folder_token is None or len(reply) <= MAX_REPLY_CHARS:
+            return
+        path = f"{self._dir(ask)}/reply.md"
+        try:
+            async with self.deps.sessionmaker.begin() as session:
+                report = await folder_store.write_files(
+                    session,
+                    access=self._access(ask),
+                    files=_one(path, reply.encode()),
+                    keep_newer=False,
+                    now=datetime.now(UTC),
+                )
+            if report.blocked:
+                log.warning("helpers.reply_not_kept", reason="blocked")
+        # The finished reply is handed back, cut, whatever stopped its long copy being kept.
+        except Exception as error:
+            log.warning("helpers.reply_not_kept", err_type=type(error).__name__)
+
+    async def _collect(self, ask: HelperAskRow, outputs: OutputRuntime | None) -> str:
+        """Add what the helper saved as outputs to the folder, under its own directory, on every
+        provider. Returns words for the end of its reply when something was left out."""
+        if outputs is None or self.folder_token is None:
+            return ""
+        directory = self._dir(ask)
+        left: list[str] = []
+        too_many = False
+        why: str | None = None
+        used: set[str] = set()
+        async with self.deps.sessionmaker() as session:
+            # Content the helper already put in the folder itself is not added again.
+            held = {
+                file.sha256
+                for file in await folder_store.list_files(session, origin_id=self.origin.id)
+                if file.ask_id == ask.id
+            }
+
+        async def post(file: DeliverableFile) -> None:
+            nonlocal why
+            name = PurePosixPath(file.filename).name
+            if hashlib.sha256(file.content).hexdigest() in held:
+                return
+            # Some providers give whole paths, others only names: two files may share one.
+            path, stem, number = f"{directory}/{name}", PurePosixPath(name).stem, 2
+            while path in used:
+                path = f"{directory}/{stem}-{number}{PurePosixPath(name).suffix}"
+                number += 1
+            if clean_path(path) is None:
+                left.append(name)
+                return
+            used.add(path)
+            try:
+                async with self.deps.sessionmaker.begin() as session:
+                    report = await folder_store.write_files(
+                        session,
+                        access=self._access(ask),
+                        files=_one(path, file.content),
+                        keep_newer=False,
+                        now=datetime.now(UTC),
+                    )
+            except (FolderFullError, LinkEndedError) as error:
+                why = "it is full" if isinstance(error, FolderFullError) else ""
+                raise OutputPostingUnavailable from error
+            # The sweep would drop a file whose save failed without a word.
+            except Exception as error:
+                log.warning("helpers.file_not_added", err_type=type(error).__name__)
+                left.append(name)
+                return
+            if report.blocked:
+                left.append(name)
+
+        async def skip(file: SkippedFile) -> None:
+            nonlocal too_many
+            if file.reason == "oversize":
+                left.append(file.filename)
+            elif file.reason != "link":
+                too_many = True
+
+        try:
+            await sweep_outputs(
+                outputs,
+                post=post,
+                on_skip=skip,
+                max_bytes=file_uploads.MAX_UPLOAD_BYTES,
+                tenant_id=ask.tenant_id,
+                platform=self.request.platform,
             )
+        except OutputPostingUnavailable:
+            pass
+        # Never lose the reply over its files.
+        except Exception as error:
+            log.warning("helpers.collect_failed", err_type=type(error).__name__)
+            why = ""
+        words = ""
+        if left:
+            shown = ", ".join(left[:5]) + (f" and {len(left) - 5} more" if len(left) > 5 else "")
+            words += f"\n\nNot added to the folder: {shown}."
+        if too_many:
+            words += "\n\nSome files were not added to the folder: there were too many at once."
+        if why is not None:
+            words += "\n\nThe folder could not take all its files" + (f": {why}." if why else ".")
+        return words
 
     async def _run(self, ask: HelperAskRow, cancel: asyncio.Event, lane: str | None) -> Answered:
         """One ask as a turn of the helper. It runs in the asking turn's slot, which
@@ -431,22 +701,30 @@ class _Desk:
         from daimon.core.turn_origin import render_turn_origin, turn_origin
 
         deps, request, asking = self.deps, self.request, self.origin
+        copy = self.is_copy(ask)
         call = HelperCall(
             target=HelperTarget(ma_agent_id=ask.helper_agent_id, name=ask.helper_name),
-            thread_key=lane or helper_thread_key(asking.thread_id, ask.helper_agent_id),
+            thread_key=helper_thread_key(asking.thread_id, ask.conversation),
             asked_by=asking.responder_ma_agent_id,
         )
+        reuse = self.reuses_session(ask)
         admission = await admit_helper(
-            deps, request, call, now=datetime.now(UTC), reuse_existing=lane is None
+            deps, request, call, now=datetime.now(UTC), reuse_existing=reuse
         )
         revision = admission.backend_revision
-        if lane is not None and (
+        if copy and (
             revision is None or _price_of(revision.profile, running_on(admission)["model"]) is None
         ):
             # Its cost could not be counted toward the copies' budget: it never starts.
             return "failed", SELF_UNPRICED, Decimal(0)
+        folder: list[HelperFolderFileRow] | None = None
+        if self.folder_token is not None:
+            async with deps.sessionmaker() as session:
+                folder = await folder_store.list_files(session, origin_id=asking.id)
         # Read before the session is bound, so nothing here can skip its cleanup.
-        media = await helper_media(deps.sessionmaker, ask)
+        media = await helper_media(
+            deps.sessionmaker, ask, in_folder=[file.path for file in folder or []]
+        )
         prepared = await bind_session(
             deps,
             admission,
@@ -455,10 +733,10 @@ class _Desk:
             external_user_id=request.external_user_id,
             thread_id=call.thread_key,
             session_account_id=admission.account_id,
-            # Each copy starts fresh; another helper keeps its conversation in the thread.
-            reuse_existing=lane is None,
+            reuse_existing=reuse,
             deadline=self.deadline,
         )
+        self.bound.add(ask.conversation)
         async with turn_origin(
             deps.sessionmaker,
             tenant_id=request.tenant_id,
@@ -473,7 +751,7 @@ class _Desk:
             shared_channel=admission.shared_channel,
             platform_channel_id=asking.platform_channel_id,
             helper_of=asking.id,
-            helper_key=lane,
+            helper_key=call.thread_key if ask.lane else None,
         ) as origin:
             continued = prepared.continuity.state == "continued"
             controls = render_turn_origin(
@@ -483,7 +761,7 @@ class _Desk:
                 effective_is_admin=admission.is_admin,
             )
             asks = helper_message(
-                self.asker_name, ask, deps.mcp.app_root_url, copy=lane is not None
+                self.asker_name, ask, deps.mcp.app_root_url, copy=copy, folder=folder
             )
             message = f"{controls}\n\n{asks}"
             if note := media.note():
@@ -494,7 +772,7 @@ class _Desk:
 
             def recovered(fresh: asyncio.Event) -> TurnLifecycle:
                 # A replaced session's stop switch follows it.
-                self.stops.setdefault(lane or ask.helper_agent_id, []).append(fresh)
+                self.stops.setdefault(ask.conversation, []).append(fresh)
                 if cancel.is_set():
                     fresh.set()
                 return lifecycle
@@ -537,7 +815,10 @@ class _Desk:
                 spent,
             )
         reply = extract_final_response(outcome.state.content).strip()
-        return "done", reply or f"{ask.helper_name} finished without a reply.", spent
+        reply = reply or f"{ask.helper_name} finished without a reply."
+        # A turn that used no tool made no files; on Claude, looking would wait seconds.
+        outputs = outcome.outputs if last_tool_index(outcome.state.content) >= 0 else None
+        return "done", reply + await self._collect(ask, outputs), spent
 
 
 def _in_thread(hook: ProviderActionHook | None, thread_id: str) -> ProviderActionHook | None:
@@ -645,6 +926,8 @@ async def serve_helpers(
     if asking is None or asking.helper_of is not None:
         yield
         return
+    # Without a public URL the folder has no link: nothing is shared, as before.
+    folder_token = secrets.token_urlsafe(24) if deps.mcp.app_root_url else None
     desk = _Desk(
         deps=deps,
         request=admission.request,
@@ -654,9 +937,13 @@ async def serve_helpers(
         confirm_write=confirm_write,
         provider_action=provider_action,
         self_id=admission.agent.id if copies else None,
+        folder_token=folder_token,
+        observation=current_outcome.get(),
     )
     async with deps.sessionmaker.begin() as session:
-        await mark_serving_helpers(session, origin_id=asking.id, self_helpers=copies)
+        await mark_serving_helpers(
+            session, origin_id=asking.id, self_helpers=copies, folder_token=folder_token
+        )
     serving = asyncio.create_task(desk.serve())
     try:
         yield

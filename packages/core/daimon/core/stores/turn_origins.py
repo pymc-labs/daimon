@@ -345,12 +345,18 @@ async def update_origin_target(
 
 
 async def mark_serving_helpers(
-    session: AsyncSession, *, origin_id: uuid.UUID, self_helpers: bool = False
+    session: AsyncSession,
+    *,
+    origin_id: uuid.UUID,
+    self_helpers: bool = False,
+    folder_token: str | None = None,
 ) -> None:
+    """The process running this turn serves its helpers. `folder_token` is the link to the
+    folder it shares with them: set only by a process that knows lanes and the folder."""
     await session.execute(
         update(TurnOrigin)
         .where(TurnOrigin.id == origin_id)
-        .values(serves_helpers=True, self_helpers=self_helpers)
+        .values(serves_helpers=True, self_helpers=self_helpers, helper_folder_token=folder_token)
     )
 
 
