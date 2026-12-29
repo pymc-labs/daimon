@@ -247,6 +247,10 @@ CONNECTION_CARD_TOOLS: Final[frozenset[str]] = CONNECTION_MANAGE_TOOLS | {
     "make_change",
 }
 
+#: The carded tools an agent needs to use a connection. `call_tool` reaches `use_tool` but
+#: refuses these, so a toolset that turns `call_tool` on by name gets them too.
+LISTED_WITH_PROXY: Final[frozenset[str]] = frozenset({"use_my_connections", "make_change"})
+
 #: Daimon's own server's writes that wait for a press and that a routine may run under an
 #: admin's approval at its revision (`routine_approval`): tool name to the input that names
 #: what it acts on. None today. Every session asks on them.
@@ -1777,6 +1781,8 @@ def session_tools_for_policy(
     `call_tool` proxy that reaches most of them; `search_tools` never asks. The
     wildcard `*` (an agent-wide deny of every daimon tool) gates the proxy only. An
     agent with no such rule gets exactly the tools it got before.
+    A trusted toolset that is off by default and turns `call_tool` on by name gets
+    `LISTED_WITH_PROXY` turned on, unless it names one itself.
     Every config written here, and the default of a toolset it changes, is complete
     (`enabled` and `permission_policy`), so the session reports back exactly
     what was sent and its tools hash the same on the next bind.
@@ -1833,8 +1839,11 @@ def session_tools_for_policy(
                     configs.append({**config, "permission_policy": wanted})
                 entry["configs"] = configs
         if server_name in trusted_servers:
+            on = default_config.get("enabled", True)
+            own: Sequence[Mapping[str, Any]] = entry.get("configs") or []
+            proxied = any(c.get("name") == PROXY_TOOL_NAME and c.get("enabled", on) for c in own)
             entry["configs"], asking = _ask_for(
-                entry.get("configs") or [], asked, enabled=default_config.get("enabled", True)
+                own, asked, enabled=on, turned_on=LISTED_WITH_PROXY if proxied else frozenset()
             )
             changed = changed or asking
         if entry != tool:
@@ -1845,11 +1854,16 @@ def session_tools_for_policy(
 
 
 def _ask_for(
-    configs: Sequence[Mapping[str, Any]], names: Sequence[str], *, enabled: bool
+    configs: Sequence[Mapping[str, Any]],
+    names: Sequence[str],
+    *,
+    enabled: bool,
+    turned_on: frozenset[str],
 ) -> tuple[list[dict[str, Any]], bool]:
     """The trusted toolset's per-tool configs with each of `names` on `always_ask`.
 
-    A config added here takes the toolset's own `enabled`, as an omitted one would.
+    A config added here takes the toolset's own `enabled`, as an omitted one would,
+    except that one in `turned_on` is on.
     """
     ask: dict[str, PermissionPolicyType] = {"type": "always_ask"}
     out = [dict(config) for config in configs]
@@ -1857,7 +1871,8 @@ def _ask_for(
     for name in names:
         config = next((c for c in out if c.get("name") == name), None)
         if config is None:
-            out.append({"name": name, "enabled": enabled, "permission_policy": ask})
+            on = enabled or name in turned_on
+            out.append({"name": name, "enabled": on, "permission_policy": ask})
             changed = True
         elif config.get("permission_policy") != ask:
             config["permission_policy"] = ask

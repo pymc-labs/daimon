@@ -40,6 +40,7 @@ from daimon.core.mux_compat import retrieve_agent
 from daimon.core.relay_scope import without_identity_relays
 from daimon.core.session_seal import is_private_conversation, session_facts
 from daimon.core.session_snapshot import MaTool, hash_tools, session_tools, snapshot_has_skills
+from daimon.core.stores.agent_daimon_tools import enabled_daimon_tools
 from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
 from daimon.core.stores.lead_intake import confirmation_tools
 from daimon.core.stores.thread_sessions import get_live_thread_session
@@ -48,6 +49,7 @@ from daimon.core.tool_safety import (
     COMPUTE_APPROVAL_TOOLS,
     DAIMON_SERVER_NAME,
     DELETE_APPROVAL_TOOLS,
+    LISTED_WITH_PROXY,
     PROVIDER_MOVE_TOOLS,
     REACH_APPROVAL_TOOLS,
     ROUTINE_APPROVABLE_TOOLS,
@@ -275,6 +277,23 @@ def _without_configs(tools: Sequence[MaTool], names: frozenset[str]) -> list[MaT
     ]
 
 
+def _turned_off(tools: Sequence[MaTool], names: frozenset[str]) -> list[MaTool]:
+    """`tools` with Daimon's per-tool configs for `names` turned off, still asking."""
+    return [
+        tool.model_copy(
+            update={
+                "configs": [
+                    c.model_copy(update={"enabled": False}) if c.name in names else c
+                    for c in tool.configs or []
+                ]
+            }
+        )
+        if tool.type == "mcp_toolset" and tool.mcp_server_name == DAIMON_SERVER_NAME
+        else tool
+        for tool in tools
+    ]
+
+
 async def _candidate_toolsets(
     runtime: McpRuntime, auth: AuthIdentity, live: ThreadSessionRow, agent: BetaManagedAgentsAgent
 ) -> list[SessionToolset]:
@@ -443,6 +462,9 @@ async def _recorded_as_gated_for(
             for ungated in ({"set_thread_model"}, PROVIDER_MOVE_TOOLS)
             for candidate in candidates
         )
+    listed_by_name = (
+        enabled_daimon_tools([tool.model_dump(mode="json") for tool in agent.tools]) is not None
+    )
     lead_tools = await confirmation_tools(runtime.session_factory, auth.tenant_id)
     # A bind made before the carded tools or the reach card holds neither gated, and
     # the two vary independently. Such a template proves only a call to some other
@@ -521,6 +543,9 @@ async def _recorded_as_gated_for(
                 if asks_before_publishing and tool_name != "artifact_publish":
                     # Bound before a page asked: it proves every other card, never a page's.
                     templates.append(_without_configs(tools, frozenset({"artifact_publish"})))
+                if listed_by_name and tool_name not in LISTED_WITH_PROXY:
+                    # Bound before a toolset listed by name got these: it held them off.
+                    templates += [_turned_off(each, LISTED_WITH_PROXY) for each in templates]
                 for template in templates:
                     if hash_tools(template) == recorded.tools_sha256 and has_confirmation_gate(
                         [tool.model_dump(mode="json") for tool in template], tool_name=tool_name
