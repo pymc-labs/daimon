@@ -129,6 +129,25 @@ def shares_agent_threads(profile: str) -> bool:
     return backend is not None and backend.shares_agent_threads
 
 
+def shared_agent_thread_supported(profile: str, *, shared: bool, agent_choice: bool) -> bool:
+    """Whether this provider admits an agent-origin shared thread."""
+    from mux.profiles import MANAGED_AGENTS
+
+    return (
+        not (shared and agent_choice)
+        or profile == MANAGED_AGENTS.profile_id
+        or shares_agent_threads(profile)
+    )
+
+
+def require_shared_agent_thread(profile: str, *, shared: bool, agent_choice: bool) -> None:
+    """The preparation guard for an agent-origin shared conversation."""
+    from daimon.core.turn.errors import AdmissionDenied
+
+    if not shared_agent_thread_supported(profile, shared=shared, agent_choice=agent_choice):
+        raise AdmissionDenied(reason="backend_unsupported")
+
+
 def import_channel_runtimes() -> None:
     """Import every provider runtime, in a process that has no event loop yet."""
     for profile in hosted_profiles():
