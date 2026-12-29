@@ -17,6 +17,16 @@ import httpx
 import jwt as pyjwt
 import pytest
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
+from daimon.adapters.mcp.connector_relay import (
+    CONNECTOR_ROUTE,
+    build_connector_relay,
+)
+from daimon.adapters.mcp.identity_relay import (
+    RELAY_METHODS,
+    RELAY_ROUTE,
+    SignedServers,
+    build_identity_relay_route,
+)
 from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
 from daimon.adapters.mcp.middleware.mcp_identity import (
     IdentityMiddleware,
@@ -27,8 +37,10 @@ from daimon.adapters.mcp.middleware.mcp_identity import (
     production_subject_resolver,
     production_tenant_resolver,
 )
+from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
+from daimon.core.channel_backend import set_channel_backend
 from daimon.core.company_data_calls import CallLog
 from daimon.core.config import (
     DoorServer,
@@ -36,22 +48,42 @@ from daimon.core.config import (
     Settings,
     SignedIdentityServer,
 )
-from daimon.core.mcp_auth import NO_CONFIRMATION_LABEL, bind_execution_session, mint_agent_mcp_token
-from daimon.core.mcp_identity import DmRoutineRelay, encode_seed, generate_signing_key
+from daimon.core.github_credentials import encrypt_token
+from daimon.core.mcp_auth import (
+    NO_CONFIRMATION_LABEL,
+    OPENAI_TEMPLATE_MCP_LABEL,
+    bind_execution_session,
+    mint_agent_mcp_token,
+)
+from daimon.core.mcp_identity import (
+    DmRoutineRelay,
+    IdentitySigner,
+    encode_seed,
+    generate_signing_key,
+    relay_url,
+)
 from daimon.core.provider_routine import routine_scope_thread
 from daimon.core.routine_approval import revision_now
+from daimon.core.scope import DeploymentDefault
+from daimon.core.stores import connector_tokens as connector_token_store
 from daimon.core.stores import mux_state
 from daimon.core.stores.routines import get_routine
 from daimon.core.turn_origin import execution_origin
 from daimon.testing.asgi import call_mcp_tool
+from daimon.testing.crypto import make_fernet
+from daimon.testing.ma_models import ma_agent
 from fastmcp import FastMCP
-from mux.contracts.ids import Scope, ThreadRef
+from mux.contracts.config import BackendConfig
+from mux.contracts.ids import ChannelRef, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.profiles.openai import PERSISTENT_WORKSPACE
 from mux.state.lease import Slot
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from starlette.applications import Starlette
+from starlette.routing import Route
 
 from packages.core.tests import test_signed_evidence
 from packages.core.tests.conftest import origin_clock as origin_clock
@@ -67,14 +99,14 @@ from .test_door_relay import signed_call as signed_call
 from .test_door_relay import wire as wire
 from .test_door_sender import RESULT, Both, _reply
 from .test_door_sender import both as both
-from .test_identity_relay import OWNER, SECRET, _Person
+from .test_identity_relay import OWNER, QUICK, SECRET, _Person
 from .test_identity_relay import _routine as _make_routine
 from .test_identity_relay import _routine as _relay_routine
 from .test_identity_relay_room import CONTAINED, _facts
 from .test_identity_relay_wake import _continuation
 from .test_personal_decision import evidence_time as evidence_time
 from .test_provider_signing_dm_routine import Fire, _fire
-from .test_signed_servers_parity import KEY, STATIC_KEY, Case, _settings
+from .test_signed_servers_parity import KEY, PUBLIC, STATIC_KEY, Case, _settings
 from .tools.test_connection_use import (
     READ,
     Scene,
@@ -154,7 +186,7 @@ async def _mint(fire: Fire, *, facts: bool) -> str:
             settings=settings,
             dm_routine_relay=relay if facts else None,
             dm_owner=owner,
-            private_kind=True,
+            private_kind=facts,
         )
     with execution_origin(fire.origin.id):
         return await bind_execution_session(
@@ -170,6 +202,123 @@ async def _mint(fire: Fire, *, facts: bool) -> str:
             agent_id=fire.person.agent_id,
             now=now,
         )
+
+
+async def _production_case(
+    fire: Fire,
+    *,
+    server: SignedIdentityServer | None = None,
+    unsigned: bool = False,
+    provider: Literal["claude", "gemini"] = "gemini",
+    permissions: Mapping[str, str] | None = None,
+) -> Case:
+    """Use the saved agent and real connector/key loaders; replace outside transports only."""
+    settings = _settings()
+    settings.features["provider_dm_signing"] = "on"
+    chosen = server or fire.server
+    if chosen.auth == "bearer":
+        chosen = SignedIdentityServer.model_validate(
+            chosen.model_dump(mode="json", exclude={"issuer", "audience"})
+            | {
+                "workspaces": ["discord:guild-1"],
+                "agents": list(chosen.agents),
+            }
+        )
+    case = Case(fire.sessions, provider, fire.person, server=chosen, settings=settings)
+    case.connector_permissions = cast(
+        "Mapping[str, Any]", permissions or {"read": "auto", "write": "ask"}
+    )
+    if unsigned:
+        case.connector_url = "https://records.example.com/mcp"
+    settings.mcp_identity = McpIdentitySettings(
+        signing_key=SecretStr(encode_seed(case.key)),
+        servers=[chosen],
+        bearers={chosen.name: SecretStr(STATIC_KEY)} if chosen.auth == "bearer" else {},
+    )
+    case.auth = DaimonJWTVerifier(secret=SECRET, sessionmaker=fire.sessions, settings=settings)
+    case.signed = SignedServers(
+        servers={chosen.name: chosen},
+        sessionmaker=fire.sessions,
+        tokens=IdentitySigner(case.key, door_names=frozenset()),
+        clients={
+            chosen.name: httpx.AsyncClient(transport=httpx.MockTransport(case.upstream.handle))
+        },
+        clock=lambda: dt.datetime.now(dt.UTC),
+        public_url=PUBLIC,
+        turn_wait=QUICK,
+        bearers=settings.mcp_identity.bearers,
+    )
+    url = case.connector_url or relay_url(PUBLIC, chosen.name)
+    agent = ma_agent(
+        id=fire.origin.responder_ma_agent_id,
+        name=fire.origin.responder_name,
+        tenant_id=fire.person.tenant_id,
+        mcp_servers=[{"type": "url", "name": KEY, "url": url}],
+        tools=[
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": KEY,
+                "default_config": {"enabled": False, "permission_policy": {"type": "always_ask"}},
+                "configs": [
+                    {
+                        "name": name,
+                        "enabled": permission != "disabled",
+                        "permission_policy": {
+                            "type": "always_allow" if permission == "auto" else "always_ask"
+                        },
+                    }
+                    for name, permission in case.connector_permissions.items()
+                ],
+            }
+        ],
+    )
+    router = MARouter()
+    router.add_agent_list(agent)
+    router.add_agent(agent)
+    client = build_fake_anthropic(router.dispatch)
+    fernet = make_fernet()
+    if unsigned:
+        now = dt.datetime.now(dt.UTC)
+        async with fire.sessions.begin() as db:
+            await connector_token_store.upsert_connector_token(
+                db,
+                tenant_id=fire.person.tenant_id,
+                account_id=None,
+                agent_id=fire.person.agent_id,
+                server_url=url,
+                access_token_encrypted=encrypt_token(fernet, "connector-key"),
+                refresh_token_encrypted=encrypt_token(fernet, "refresh-key"),
+                token_endpoint="https://auth.example.com/token",
+                client_id="cid",
+                client_secret_encrypted=None,
+                token_endpoint_auth_method="none",
+                scope="read",
+                resource=url,
+                expires_at=now + dt.timedelta(hours=1),
+                refresh_owner="daimon",
+                now=now,
+            )
+    runtime = McpRuntime(
+        session_factory=fire.sessions,
+        client=client,
+        settings=settings,
+        deployment_default=DeploymentDefault(),
+        fernet=fernet,
+    )
+    relay = build_connector_relay(runtime, case.auth, PUBLIC, signed=case.signed)
+    relay._open = case.ordinary.open  # pyright: ignore[reportPrivateUsage]  # outside transport
+    case.relay = relay
+    case.app = Starlette(
+        routes=[
+            Route(
+                RELAY_ROUTE,
+                build_identity_relay_route(case.signed, auth=case.auth),
+                methods=RELAY_METHODS,
+            ),
+            Route(CONNECTOR_ROUTE, relay.handle, methods=["GET", "POST", "DELETE"]),
+        ]
+    )
+    return case
 
 
 @pytest.fixture(autouse=False)
@@ -201,6 +350,7 @@ async def test_real_door_compares_minted_facts(
     settings.features["provider_dm_signing"] = "on"
     await _hosted_credential(setup, PERSISTENT_WORKSPACE)
     origin = setup.origin
+    room_fire: tuple[uuid.UUID, uuid.UUID] | None = None
     if shape == "owner_fire":
         await setup.change_origin(human_invocation=False, attended=False, platform_message_id=None)
     elif shape == "room_job_thread":
@@ -214,11 +364,21 @@ async def test_real_door_compares_minted_facts(
         )
         room_thread = routine_scope_thread(room_routine)
         old_slot = setup.lease.slot
+        room_channel = ChannelRef(
+            tenant_id=str(origin.tenant_id),
+            platform="discord",
+            channel_id=origin.parent_channel_id,
+        )
         new_slot = Slot(
-            thread=ThreadRef(channel=old_slot.thread.channel, thread_id=room_thread),
+            thread=ThreadRef(channel=room_channel, thread_id=room_thread),
             account_id=old_slot.account_id,
         )
         async with setup.sessions.begin() as db:
+            await set_channel_backend(
+                db,
+                room_channel,
+                BackendConfig(backend="openai", model="gpt-5.2"),
+            )
             await mux_state.put_binding(
                 db,
                 ProviderBinding(
@@ -241,14 +401,23 @@ async def test_real_door_compares_minted_facts(
                 clock=setup.clock.read,
                 ttl=dt.timedelta(seconds=90),
             )
+            room_execution = uuid.uuid4()
+            room_row = await get_routine(db, room_routine, tenant_id=origin.tenant_id)
+            assert room_row is not None
             await db.execute(
                 text(
                     "INSERT INTO lead_intake_executions "
-                    "(tenant_id, id, routine_id, expires_at) "
-                    "VALUES (:tenant, :id, :routine, now() + interval '5 minutes')"
+                    "(tenant_id, id, routine_id, expires_at, routine_revision) "
+                    "VALUES (:tenant, :id, :routine, now() + interval '5 minutes', :revision)"
                 ),
-                {"tenant": origin.tenant_id, "id": uuid.uuid4(), "routine": room_routine},
+                {
+                    "tenant": origin.tenant_id,
+                    "id": room_execution,
+                    "routine": room_routine,
+                    "revision": await revision_now(db, room_row),
+                },
             )
+        room_fire = room_routine, room_execution
         await setup.change_mapping(thread_id=room_thread)
         await setup.change_origin(
             thread_id=room_thread,
@@ -256,28 +425,40 @@ async def test_real_door_compares_minted_facts(
             human_invocation=False,
             attended=False,
             platform_message_id=None,
+            memory_read_only=True,
             lease_holder=room_lease.holder,
             lease_fence=room_lease.fence,
         )
     elif shape == "foreign_sender":
         await setup.change_origin(sender_foreign=True)
     person = _Person(origin.tenant_id, origin.account_id, setup.issued.facts.authority.agent_id)
-    routine = await _make_routine(
-        setup.sessions, person, owner=ASKER, agent_id=AGENT, destination_kind="dm"
-    )
-    execution = uuid.uuid4()
-    async with setup.sessions.begin() as db:
-        row = await get_routine(db, routine, tenant_id=origin.tenant_id)
-        assert row is not None
-        revision = await revision_now(db, row)
-        await db.execute(
-            text(
-                "INSERT INTO lead_intake_executions "
-                "(tenant_id, id, routine_id, expires_at, routine_revision) "
-                "VALUES (:tenant, :id, :routine, now() + interval '5 minutes', :revision)"
-            ),
-            {"tenant": origin.tenant_id, "id": execution, "routine": routine, "revision": revision},
+    if room_fire is None:
+        routine = await _make_routine(
+            setup.sessions, person, owner=ASKER, agent_id=AGENT, destination_kind="dm"
         )
+        execution = uuid.uuid4()
+        async with setup.sessions.begin() as db:
+            row = await get_routine(db, routine, tenant_id=origin.tenant_id)
+            assert row is not None
+            revision = await revision_now(db, row)
+            await db.execute(
+                text(
+                    "INSERT INTO lead_intake_executions "
+                    "(tenant_id, id, routine_id, expires_at, routine_revision) "
+                    "VALUES (:tenant, :id, :routine, now() + interval '5 minutes', :revision)"
+                ),
+                {
+                    "tenant": origin.tenant_id,
+                    "id": execution,
+                    "routine": routine,
+                    "revision": revision,
+                },
+            )
+    else:
+        routine, execution = room_fire
+        async with setup.sessions() as db:
+            row = await get_routine(db, routine, tenant_id=origin.tenant_id)
+            assert row is not None
     tokens: list[str] = []
     for facts in (False, True):
         now = dt.datetime.now(dt.UTC)
@@ -287,7 +468,7 @@ async def test_real_door_compares_minted_facts(
                 account_id=origin.account_id,
                 tenant_id=origin.tenant_id,
                 agent_id=person.agent_id,
-                label=NO_CONFIRMATION_LABEL,
+                label=OPENAI_TEMPLATE_MCP_LABEL,
                 secret=DOOR_SECRET.encode(),
                 now=now,
                 ttl_days=600 / 86400,  # pyright: ignore[reportArgumentType]
@@ -306,7 +487,8 @@ async def test_real_door_compares_minted_facts(
                 if facts
                 else None,
                 dm_owner=ASKER,
-                private_kind=True,
+                private_kind=(shape in {"person_dm", "person_contained"})
+                or (facts and shape == "owner_fire"),
             )
         with execution_origin(origin.id):
             token = await bind_execution_session(
@@ -337,7 +519,7 @@ async def test_real_door_compares_minted_facts(
         await setup.change_origin(expires_at=dt.datetime.now(dt.UTC) - dt.timedelta(minutes=1))
     logged = (
         CallLog(async_sessionmaker(db_nullpool_engine, expire_on_commit=False), gather_s=0.01)
-        if shape == "person_dm"
+        if shape in {"person_dm", "owner_fire"}
         else None
     )
     if logged is None:
@@ -387,7 +569,11 @@ async def test_real_door_compares_minted_facts(
             assert cast("dict[str, object]", paired[0][0][0]["params"])["name"] == "read"
             assert cast("dict[str, object]", paired[1][0][0]["params"])["name"] == "read"
     main_sent = shape in {"person_dm", "person_contained"}
-    assert len(address_calls[0]) == len(connection_calls[0]) == int(main_sent)
+    if shape == "room_job_thread":
+        assert len(address_calls[0]) == 0
+        assert len(connection_calls[0]) == 1, responses
+    else:
+        assert len(address_calls[0]) == len(connection_calls[0]) == int(main_sent)
     if logged is not None:
         await logged.close()
         async with async_sessionmaker(db_nullpool_engine)() as db:
@@ -400,7 +586,12 @@ async def test_real_door_compares_minted_facts(
                     {"tenant": origin.tenant_id},
                 )
             ).all()
-        assert placed == [("private", "routine")] * 6, placed
+        expected_places = (
+            [("private", "routine")] * 6
+            if shape == "person_dm"
+            else [(None, "routine")] * 4 + [("private", "routine")] * 2
+        )
+        assert placed == expected_places, placed
 
 
 ORIGINS: Final = (
@@ -424,6 +615,12 @@ MAIN_SENT: Final[dict[str, set[str]]] = {
         "thread_wake",
         "foreign_sender",
     },
+}
+# The only outbound-call differences in the connector matrix. A room job cannot get
+# DM facts from the production mint; its facts-bearing column probes a refused credential.
+SIGNED_DIFFERENCES: Final[dict[str, tuple[bool, bool]]] = {
+    "owner_fire": (False, True),
+    "room_job_thread": (True, False),
 }
 
 
@@ -525,11 +722,7 @@ async def test_minted_credential_changes_only_the_signed_connector(
         await _origin(fire, shape)
     observed: list[tuple[bool, bool, str]] = []
     for facts, credential in zip((False, True), credentials, strict=True):
-        settings = _settings()
-        settings.features["provider_dm_signing"] = "on"
-        case = Case(fire.sessions, "gemini", fire.person, server=fire.server, settings=settings)
-        if route == "unsigned":
-            case.connector_url = "https://records.example.com/mcp"
+        case = await _production_case(fire, unsigned=route == "unsigned")
         case.credential = credential
         response_text = (await case.rpc("tools/call", {"name": "read", "arguments": {}})).text
         sent = bool(_calls(case) if route == "signed" else case.ordinary.calls)
@@ -543,13 +736,14 @@ async def test_minted_credential_changes_only_the_signed_connector(
             assert case.ordinary.calls == ["read"]
             assert case.ordinary.tokens == {"Bearer connector-key"}
     assert observed[0][1] is (shape in MAIN_SENT[route]), (route, shape, observed)
-    if route == "unsigned":
+    if route == "unsigned" or shape not in SIGNED_DIFFERENCES:
         assert observed[0][2] == observed[1][2], (route, shape, observed)
-    assert observed[1][1] is (shape == "owner_fire" if route == "signed" else observed[0][1]), (
-        route,
-        shape,
-        observed,
+    expected = (
+        SIGNED_DIFFERENCES.get(shape, (observed[0][1], observed[0][1]))
+        if route == "signed"
+        else (observed[0][1], observed[0][1])
     )
+    assert (observed[0][1], observed[1][1]) == expected, (route, shape, observed)
 
 
 @pytest.mark.parametrize("provider", ["claude", "gemini"])
@@ -560,24 +754,25 @@ async def test_proven_dm_fire_sends_the_shared_key_on_calls_and_writes(
     tool: str,
 ) -> None:
     fire = await _fire(db_session_factory)
-    settings = _settings()
-    settings.features["provider_dm_signing"] = "on"
-    settings.tool_safety = settings.tool_safety.model_copy(
+    server = fire.server.model_copy(update={"auth": "bearer"})
+    case = await _production_case(
+        fire, server=server, provider=provider, permissions={"read": "auto", "write": "auto"}
+    )
+    assert case.settings is not None
+    case.settings.tool_safety = case.settings.tool_safety.model_copy(
         update={"enabled": True, "unattended_writes": (f"{KEY}/write",)},
     )
-    server = fire.server.model_copy(update={"auth": "bearer"})
-    case = Case(fire.sessions, provider, fire.person, server=server, settings=settings)
-    case.connector_permissions = {"read": "auto", "write": "auto"}
     case.credential = fire.claude_token if provider == "claude" else await _mint(fire, facts=True)
     answer = await case.rpc("tools/call", {"name": tool, "arguments": {}})
-    assert "company data" in answer.text, answer.text
+    assert "company data" in answer.text, (answer.text, case.refusals())
     assert _calls(case)[-1]["params"] == {"name": tool, "arguments": {}}
     assert {request.headers["authorization"] for request in case.upstream.requests} == {
         f"Bearer {STATIC_KEY}"
     }
     if provider == "gemini":
-        main = Case(fire.sessions, "gemini", fire.person, server=server, settings=settings)
-        main.connector_permissions = case.connector_permissions
+        main = await _production_case(
+            fire, server=server, permissions={"read": "auto", "write": "auto"}
+        )
         main.credential = await _mint(fire, facts=False)
         await main.rpc("tools/call", {"name": tool, "arguments": {}})
         assert _calls(main) == [], "main refuses a hosted fire without DM facts"
@@ -587,10 +782,8 @@ async def test_fixed_key_sends_nothing_when_a_minted_fire_is_disabled(
     db_session_factory: Sessions,
 ) -> None:
     fire = await _fire(db_session_factory)
-    settings = _settings()
-    settings.features["provider_dm_signing"] = "on"
     server = fire.server.model_copy(update={"auth": "bearer"})
-    case = Case(fire.sessions, "gemini", fire.person, server=server, settings=settings)
+    case = await _production_case(fire, server=server)
     case.credential = await _mint(fire, facts=True)
     async with fire.sessions.begin() as db:
         await db.execute(
