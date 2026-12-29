@@ -1359,6 +1359,7 @@ class _AnsweredCard:
         self.model_marked = False
         self.turn_id = built.get("turn_id")
         self.card_message_id = None
+        self.message_ref = None
         self.first_post_attempted = False
         self.card_discard_failed = False
 
