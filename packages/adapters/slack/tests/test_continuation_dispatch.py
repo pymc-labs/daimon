@@ -9,6 +9,7 @@ tests assert claim/skip/dispatch behavior without running a second real turn.
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -254,6 +255,48 @@ async def _read(
         row = await get_continuation(session, idempotency_key=key)
     assert row is not None
     return row
+
+
+async def test_partial_history_with_only_another_person_keeps_the_handoff(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    request = await _seed_request(
+        db_session,
+        db_session_factory,
+        workspace_id="T_CONT_DISPATCH_PARTIAL",
+        thread_id="9200000099.000001",
+    )
+    for key, match in list(fake_slack_web_client.mock._matches.items()):  # pyright: ignore[reportPrivateUsage]
+        if "conversations" in str(getattr(match, "url_or_pattern", "")):
+            del fake_slack_web_client.mock._matches[key]  # pyright: ignore[reportPrivateUsage]
+    fake_slack_web_client.mock.get(  # pyright: ignore[reportUnknownMemberType]
+        re.compile(r"https://slack\.com/api/conversations\.replies.*"),
+        payload={
+            "ok": True,
+            "messages": [
+                {
+                    "user": "U_ANOTHER",
+                    "ts": str((datetime.now(UTC) + timedelta(days=1)).timestamp()),
+                }
+            ],
+            "has_more": True,
+        },
+        repeat=True,
+    )
+    calls, run_follow_up = _recorder()
+    await _dispatch_pending_continuations(
+        db_session_factory,
+        build_fake_anthropic(_fake_target_agent_handler(str(request.tenant_id))),
+        fake_slack_web_client.client,
+        tenant_id=request.tenant_id,
+        thread_id=request.thread_id,
+        run_follow_up=run_follow_up,
+    )
+    row = await _read(db_session_factory, request.idempotency_key)
+    assert row.status == "pending" and row.available_at is not None
+    assert calls == []
 
 
 async def test_a_handoff_survives_any_number_of_busy_binds_as_on_main(

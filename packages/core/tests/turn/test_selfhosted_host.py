@@ -493,7 +493,7 @@ async def test_selfhosted_checks_recorded_answer_before_native_session_reuse(com
         expected_generation=old.generation,
     )
     next_turn = await prepare_selfhosted(request)
-    assert (next_turn.session_ref == first.session_ref) is (recorded is None)
+    assert next_turn.session_ref != first.session_ref
     from daimon.core.stores.agent_notices import take_agent_notices
     from daimon.core.turn.agent_notices import RESPONDER_CHANGED_NOTICE
 
@@ -506,9 +506,8 @@ async def test_selfhosted_checks_recorded_answer_before_native_session_reuse(com
             agent_id=request.admission.agent.id,
             since=datetime.now(UTC) - timedelta(days=1),
         )
-    assert notices == ([RESPONDER_CHANGED_NOTICE] if recorded is not None else [])
-    if recorded is not None:
-        assert next_turn.continuity.crossed_space
+    assert notices == [RESPONDER_CHANGED_NOTICE]
+    assert next_turn.continuity.crossed_space
 
 
 AGENT_SERVER_BUSY = "Daimon's agent server is busy with other conversations."

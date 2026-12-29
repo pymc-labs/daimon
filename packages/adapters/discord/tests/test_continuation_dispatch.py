@@ -155,8 +155,7 @@ async def test_history_scan_cap_counts_as_superseded() -> None:
         return _AsyncIter(posts)
 
     thread.history.side_effect = history
-    # Retrying would rescan the same pages, so the cap resolves the row instead:
-    # an incomplete scan, which the shared decision treats as superseded.
+    # The cap reports incomplete evidence; the shared decision retains the row.
     recent = await _latest_human_message_at(thread, after=created)
     assert not recent.complete
     assert calls == _HISTORY_MAX_PAGES
@@ -282,7 +281,7 @@ async def test_unreadable_history_defers_handoff(
     assert row.available_at is not None
 
 
-async def test_history_cap_settles_handoff_instead_of_retrying_forever(
+async def test_history_cap_with_only_another_person_keeps_the_handoff(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     tenant_id, _account_id, _thread_id, key = await _seed_pending_row(
@@ -294,7 +293,10 @@ async def test_history_cap_settles_handoff_instead_of_retrying_forever(
     newest = row.created_at + timedelta(days=1)
     thread = _make_thread()
     thread.history.side_effect = lambda *, limit, before=None: _AsyncIter(
-        [SimpleNamespace(author=SimpleNamespace(bot=True), created_at=newest) for _ in range(limit)]
+        [
+            SimpleNamespace(author=SimpleNamespace(bot=False, id=999), created_at=newest)
+            for _ in range(limit)
+        ]
     )
     run_follow_up = AsyncMock()
     anthropic = build_stub_anthropic(_reachable_agent_handler(tenant_id, ma_agent_id="ag_target"))
@@ -311,8 +313,8 @@ async def test_history_cap_settles_handoff_instead_of_retrying_forever(
     run_follow_up.assert_not_awaited()
     async with db_session_factory() as session:
         settled = await get_continuation(session, idempotency_key=key)
-    assert settled is not None and settled.status == "skipped"
-    assert settled.skip_reason == "skip_superseded"
+    assert settled is not None and settled.status == "pending"
+    assert settled.available_at is not None
 
 
 async def test_timer_dispatches_without_reading_thread_history(

@@ -583,7 +583,7 @@ async def test_openai_checks_recorded_answer_before_native_session_reuse(compose
         expected_generation=old.generation,
     )
     next_turn = await prepare_openai(request)
-    assert next_turn.reused is (recorded is None)
+    assert not next_turn.reused
     from daimon.core.stores.agent_notices import take_agent_notices
     from daimon.core.turn.agent_notices import RESPONDER_CHANGED_NOTICE
 
@@ -596,9 +596,8 @@ async def test_openai_checks_recorded_answer_before_native_session_reuse(compose
             agent_id=request.admission.agent.id,
             since=datetime.now(UTC) - timedelta(days=1),
         )
-    assert notices == ([RESPONDER_CHANGED_NOTICE] if recorded is not None else [])
-    if recorded is not None:
-        assert next_turn.continuity.crossed_space
+    assert notices == [RESPONDER_CHANGED_NOTICE]
+    assert next_turn.continuity.crossed_space
 
 
 @pytest.mark.parametrize("moved", [False, True])
@@ -1982,7 +1981,7 @@ async def prechange_controls(composed, request):
     return application, wire, store, runtime, spec, slot, digest, key
 
 
-async def test_prechange_binding_reuses_native_session_without_replacement(prechange_controls):
+async def test_prechange_binding_without_a_responder_starts_clean(prechange_controls):
     from daimon.core.stores.mux_state import PostgresStateStore
 
     application, wire, store, runtime, _, slot, digest, _ = prechange_controls
@@ -2009,11 +2008,13 @@ async def test_prechange_binding_reuses_native_session_without_replacement(prech
         store = PostgresStateStore(application.deps.sessionmaker)
         application = replace(application, deps=replace(application.deps, state_store=store))
     prepared = await prepare_openai(application)
-    assert prepared.reused and prepared.session_ref.id == SESSION_ID
+    assert not prepared.reused
+    assert prepared.continuity.crossed_space
+    assert not prepared.continuity.user_prefix and not prepared.continuity.files
     retained = await store.get_binding(slot)
-    assert retained == binding and retained.native_refs["plan_digest"] == digest
-    assert not any(request.method == "POST" for request in wire.requests)
-    assert all(request.method == "GET" for request in wire.requests)
+    assert retained is not None and retained.generation == binding.generation + 1
+    assert retained.native_refs["answers"] == application.admission.agent.id
+    assert any(request.method == "POST" for request in wire.requests)
 
 
 async def test_prechange_processed_creation_receipt_recovers_same_key_and_session(

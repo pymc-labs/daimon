@@ -190,7 +190,11 @@ async def _move(
 
 
 async def _released(
-    store: MemoryStateStore, profile: str, *, space_binding: str | None = None
+    store: MemoryStateStore,
+    profile: str,
+    *,
+    space_binding: str | None = None,
+    legacy_answer: bool = False,
 ) -> None:
     revision = await store.put_config_revision(_revision(profile, 1))
     old = _old_binding(
@@ -199,12 +203,31 @@ async def _released(
         {
             "session": "old-session",
             "account_scope": "scope-1",
-            "answers": "agent-a",
+            **({} if legacy_answer else {"answers": "agent-a"}),
             **({"space_binding": space_binding} if space_binding is not None else {}),
         },
     )
     await store.put_binding(old, expected_generation=0)
     await store.put_binding(released_successor(old, released_at=RELEASED_AT), expected_generation=1)
+
+
+@pytest.mark.parametrize("source", sorted(HOSTS))
+async def test_old_provider_binding_without_a_responder_carries_no_work(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    store = MemoryStateStore()
+    await _released(store, source, legacy_answer=True)
+    carried = await _move(
+        monkeypatch,
+        store,
+        source=source,
+        target=MA,
+        ma_row_at=None,
+        answering_agent="agent-b",
+    )
+    assert carried is not None
+    assert carried.continuity.crossed_space
+    assert not carried.continuity.user_prefix and not carried.mounts
 
 
 @pytest.mark.parametrize(("source", "target"), PAIRS)

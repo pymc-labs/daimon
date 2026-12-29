@@ -26,6 +26,7 @@ from daimon.core.anthropic_guard import (
 from daimon.core.bot_access import BOT_ACCESS_RETRY_DELAY, BotAccessUnavailable
 from daimon.core.channel_backend import AnsweringAgent, backend_refusal_causes
 from daimon.core.continuity.continuation import (
+    ContinuationContextUnavailable,
     ContinuationDecision,
     ContinuationRequest,
     RecentMessages,
@@ -64,10 +65,6 @@ PROVIDER_REFUSED = (
     "This follow-up can't run: its agent runs on Claude, and Claude isn't available "
     "in this conversation."
 )
-
-
-class ContinuationContextUnavailable(Exception):
-    """The adapter could not safely decide whether a queued turn is still current."""
 
 
 __all__ = [

@@ -16,10 +16,11 @@ from daimon.core.roster import load_roster
 from daimon.core.scope import DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.answering import current_answer_name
+from daimon.core.stores.answering import answering, current_answer_name
 from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.turn.admission import StandingRequest, admit
 from daimon.core.turn_hold import RequesterOrg
+from daimon.core.who_answers import NoAnswer, Person, Place
 from daimon.testing.builders import plain_turn_deps
 from daimon.testing.factories import make_ledger_entry, make_tenant, make_tenant_config
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -27,6 +28,21 @@ from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 ROOT = Path(__file__).resolve().parents[3]
+
+
+@pytest.mark.parametrize("kind", ["dm", "web", "mcp"])
+async def test_unknown_person_in_a_private_place_is_not_an_internal_person(
+    db_session: AsyncSession, kind: str
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    answer = await answering(
+        db_session,
+        tenant_id=tenant.id,
+        place=Place(kind, "discord" if kind == "dm" else kind),
+        person=Person(None, None),
+        deployment_agent="room-agent",
+    )
+    assert answer == NoAnswer("not_known")
 
 
 def test_only_the_answer_reader_builds_setup() -> None:
@@ -379,6 +395,41 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
         origin="chat",
     )
     assert fetched_roles.agent.name == "space-agent", "verified roles fill an empty event list"
+    removed_role = await admit(
+        deps,
+        event_role_ids=(),
+        tenant_id=tenant.id,
+        platform="discord",
+        external_user_id="outside-user",
+        channel_id=room,
+        thread_id="730000000000000005",
+        now=datetime.now(UTC),
+        role_ids=(role,),
+        requester_org=RequesterOrg.OUTSIDER,
+        standing=StandingRequest(()),
+        verified_membership=True,
+        origin="chat",
+    )
+    assert removed_role.agent.name == "room-agent", "empty live roles outrank the old mirror"
+
+    async def fetched_mixed(tenant_id, workspace_id, user_id):
+        assert user_id == "mixed-role-user"
+        return Membership(is_member=True, role_ids=(role, "710000000000000002"))
+
+    mixed = await admit(
+        replace(deps, membership_resolver=CachedMembershipResolver(fetched_mixed)),
+        event_role_ids=(),
+        tenant_id=tenant.id,
+        platform="discord",
+        external_user_id="mixed-role-user",
+        channel_id=room,
+        thread_id="730000000000000006",
+        now=datetime.now(UTC),
+        requester_org=RequesterOrg.OUTSIDER,
+        standing=StandingRequest(()),
+        origin="chat",
+    )
+    assert mixed.agent.name == "room-agent", "one fetched membership owns roles and standing"
     assert (
         await current_answer_name(
             db_session_factory,

@@ -110,6 +110,10 @@ class RecentMessages:
     complete: bool = True
 
 
+class ContinuationContextUnavailable(Exception):
+    """The available history cannot prove whether the request is current."""
+
+
 def _selfhosted_runtime_ready() -> bool:
     from daimon.core.turn.runtimes import hosted_backend
 
@@ -580,15 +584,15 @@ async def decide_continuation(
         "watch_report",
         "job_finished",
         "confirmed_call",
-    ) and (
-        not recent_messages.complete
-        or any(
+    ):
+        if any(
             message.author_id == request.requester_external_user_id
             and message.sent_at > row.created_at
             for message in recent_messages.items
-        )
-    ):
-        return ContinuationDecision(action="skip_superseded")
+        ):
+            return ContinuationDecision(action="skip_superseded")
+        if not recent_messages.complete:
+            raise ContinuationContextUnavailable("history ended before the request was reached")
 
     if active_turn:
         return ContinuationDecision(

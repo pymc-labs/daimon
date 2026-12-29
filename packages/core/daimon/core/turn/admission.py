@@ -1240,6 +1240,28 @@ async def _admit_gates(
             if platform == "discord"
             else "off"
         )
+        # A live membership is one observation: use its roles for standing, the
+        # answer, and authorization. An explicit empty event is still evidence.
+        membership_subject = None
+        membership_admin = False
+        if (
+            platform == "discord"
+            and deps.membership_resolver is not None
+            and (is_dm or verified_membership is None)
+        ):
+            membership_subject, membership_admin = await resolve_subject_authority(
+                deps.sessionmaker,
+                deps.membership_resolver,
+                tenant_id=tenant_id,
+                user_id=external_user_id,
+                require_fresh=is_dm,
+                session=session,
+            )
+        turn_role_ids = (
+            membership_subject.role_ids
+            if membership_subject is not None and membership_subject.verified_membership is True
+            else event_role_ids
+        )
         github_mode, person = await _turn_person(
             session,
             deps,
@@ -1250,7 +1272,7 @@ async def _admit_gates(
             requester_org=requester_org,
             foreign=foreign,
             mode=mode,
-            event_role_ids=event_role_ids,
+            event_role_ids=turn_role_ids,
             helper_person=None if helper is None else helper.person,
         )
         if standing is not None and platform == "discord":
@@ -1260,7 +1282,7 @@ async def _admit_gates(
                 user_id=external_user_id,
                 channel_id=channel_id,
                 is_dm=is_dm,
-                event_role_ids=event_role_ids,
+                event_role_ids=turn_role_ids,
                 resolver=deps.membership_resolver,
                 mode=mode,
                 # The same sources, already read; a helper's standing is its asker's.
@@ -1357,7 +1379,9 @@ async def _admit_gates(
             role_ids=role_ids,
             verified_membership=verified_membership,
         )
-        if (
+        if membership_subject is not None:
+            subject, platform_admin = membership_subject, membership_admin
+        elif (
             platform == "discord"
             and (is_dm or verified_membership is None)
             and (is_dm or policy.invoker_role_ids or deps.membership_resolver is not None)
@@ -1412,17 +1436,13 @@ async def _admit_gates(
 
         from daimon.core.stores.answering import person_for_request
 
-        answer_role_ids = event_role_ids
-        if not answer_role_ids and subject.verified_membership is True:
-            answer_role_ids = subject.role_ids
         asking = await person_for_request(
             session,
             tenant_id=tenant_id,
             platform=platform,
             channel_id=channel_id,
             user_id=external_user_id,
-            event_role_ids=answer_role_ids,
-            known_standing=person if platform == "discord" and mode == "on" else None,
+            event_role_ids=turn_role_ids,
             mode=mode,
         )
         scope = ScopeContext(

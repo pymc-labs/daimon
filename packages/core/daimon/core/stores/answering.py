@@ -19,7 +19,7 @@ from daimon.core.who_answers import Answers, NoAnswer, Person, Place, Setup, who
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
-    from daimon.core.channel_audience import AudienceMode, Standing
+    from daimon.core.channel_audience import AudienceMode
 
 
 def setup_from_rows(
@@ -93,7 +93,6 @@ async def person_for_request(
     channel_id: str | None,
     user_id: str,
     event_role_ids: tuple[str, ...] | None = None,
-    known_standing: Standing | None = None,
     mode: AudienceMode | None = None,
 ) -> Person:
     """Use recorded membership and standing for a per-request lookup."""
@@ -114,8 +113,8 @@ async def person_for_request(
         return Person(True, frozenset(roles or ()))
     if roles is None:
         return Person(None, None)
-    standing = known_standing or await person_standing(
-        session, tenant_id=tenant_id, user_id=user_id, event_role_ids=event_role_ids
+    standing = await person_standing(
+        session, tenant_id=tenant_id, user_id=user_id, event_role_ids=roles
     )
     return Person(
         None if standing == "unknown" else standing == "internal",
@@ -150,6 +149,7 @@ async def answering(
     if (
         person is not None
         and (person.internal is None or person.role_ids is None)
+        and place.kind == "room"
         and not any(space.agent for space in spaces)
     ):
         # Without a role-chosen agent, missing mirrored roles cannot change the

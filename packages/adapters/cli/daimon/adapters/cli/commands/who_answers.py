@@ -40,7 +40,9 @@ from daimon.core.stores.direct_messages import get_dm_agent_name
 from daimon.core.stores.discord_raw_facts import read_raw_facts
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.web_workspace_settings import get_settings
-from daimon.core.who_answers import Answers, Person, Place, describe_no_answer
+from daimon.core.turn.admission import require_turn_start
+from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.who_answers import Answers, Place, describe_no_answer
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -84,12 +86,30 @@ async def inspect_answer(
             )
         elif roles:
             mode = await audience_mode(session, FeaturePlace(tenant_id, "discord", room))
-            person = Person(
-                mode != "on" or bool(set(roles) & set(policy.internal_role_ids)),
-                frozenset(roles),
+            person = await person_for_request(
+                session,
+                tenant_id=tenant_id,
+                platform="discord",
+                channel_id=room,
+                user_id="role-preview",
+                event_role_ids=roles,
+                mode=mode,
             )
         else:
             person = None
+        subject = build_subject(
+            is_admin=False,
+            client=person is not None and person.internal is False,
+            # A role preview is a hypothetical member, never a live identity.
+            platform_user_id=user or ("role-preview" if roles else None),
+            role_ids=tuple(person.role_ids or ()) if person else (),
+            verified_membership=person.internal is not None if person else None,
+        )
+        turn_place = build_turn_place(channel_id=room or "", thread_id=None)
+        try:
+            require_turn_start(policy, subject, turn_place, None)
+        except AdmissionDenied as exc:
+            return f"Turn refused: {exc.reason}."
         web_settings = await get_settings(session, tenant_id=tenant_id) if kind == "web" else None
         if (
             web_settings is not None
@@ -119,21 +139,13 @@ async def inspect_answer(
         chosen = by_name.get(answer.agent_name)
         if chosen is None:
             return f'Row {answer.row}: agent "{answer.agent_name}" is not available.'
-        subject = build_subject(
-            is_admin=False,
-            client=person is not None and person.internal is False,
-            # A role preview is a hypothetical member, never a live identity.
-            platform_user_id=user or ("role-preview" if roles else None),
-            role_ids=tuple(person.role_ids or ()) if person else (),
-            verified_membership=person.internal is not None if person else None,
-        )
         surface = {
             "room": Surface.CHANNEL,
             "dm": Surface.DM,
             "web": Surface.WEB,
             "mcp": Surface.HUB,
         }[kind]
-        place = build_turn_place(channel_id=room, thread_id=None) if room else None
+        place = turn_place if room else None
         decision = authorize(
             policy,
             subject=subject,

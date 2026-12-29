@@ -129,9 +129,9 @@ def starts_over(
 
 
 def answering_agent_changed(native_refs: Mapping[str, str], now: str) -> bool:
-    """Only a recorded answer can prove a provider binding belongs to another agent.
+    """Reuse only when the binding proves who answered its previous turn.
 
-    Bindings written before answer identity was stored keep their old reuse and
-    carry-over behavior. Provider-native agent refs are not answer identities.
+    Provider-native agent refs identify a runtime resource, not necessarily the
+    person-facing responder. An old binding without an answer record starts clean.
     """
-    return "answers" in native_refs and starts_over(native_refs["answers"], now)
+    return starts_over(native_refs.get("answers"), now)

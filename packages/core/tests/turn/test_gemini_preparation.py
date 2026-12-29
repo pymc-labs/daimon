@@ -209,7 +209,7 @@ async def test_gemini_checks_recorded_answer_before_inline_session_reuse(
         expected_generation=old.generation,
     )
     next_turn = await prepare(host)
-    assert next_turn.reused is (recorded is None)
+    assert not next_turn.reused
     from daimon.core.stores.agent_notices import take_agent_notices
     from daimon.core.turn.agent_notices import RESPONDER_CHANGED_NOTICE
 
@@ -222,9 +222,8 @@ async def test_gemini_checks_recorded_answer_before_inline_session_reuse(
             agent_id=host.admission.agent.id,
             since=datetime.now(UTC) - timedelta(days=1),
         )
-    assert notices == ([RESPONDER_CHANGED_NOTICE] if recorded is not None else [])
-    if recorded is not None:
-        assert next_turn.continuity.crossed_space
+    assert notices == [RESPONDER_CHANGED_NOTICE]
+    assert next_turn.continuity.crossed_space
 
 
 @pytest.mark.parametrize("final_space", ["south", ""])
