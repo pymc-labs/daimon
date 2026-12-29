@@ -459,24 +459,20 @@ def _workflow_run_shape(claim: Mapping[str, object]) -> bool:
 def _dm_routine_shape(claim: Mapping[str, object]) -> bool:
     """Whether a relay claim is whole as a DM routine's: session, grant, routine, owner,
     the unopened-DM destination, execution, a timezone-aware revision and a channel id."""
-    values = [claim.get(k) for k in ("session", "grant", "routine", "owner", "execution")]
+    values = [claim.get(k) for k in ("session", "grant", "owner")]
     if not all(isinstance(v, str) and v for v in values) or "watch" in claim:
         return False
     if claim.get("destination") != DM_ROUTINE_DESTINATION or "agent_chat" in claim:
         return False
-    if not dm_routine_facts_shape(
+    if not routine_fire_ids_shape(claim.get("routine"), claim.get("execution")):
+        return False
+    return dm_routine_facts_shape(
         {
             "owner": claim.get("owner"),
             "channel": claim.get("dm_channel"),
             "revision": claim.get("revision"),
         }
-    ):
-        return False
-    try:
-        uuid.UUID(cast("str", claim["execution"]))
-    except (TypeError, ValueError):
-        return False
-    return True
+    )
 
 
 def dm_routine_facts_shape(raw: object) -> bool:
@@ -498,6 +494,18 @@ def dm_routine_facts_shape(raw: object) -> bool:
     return at.tzinfo is not None
 
 
+def routine_fire_ids_shape(routine: object, execution: object) -> bool:
+    """A whole routine fire has two UUID strings, on relays and provider credentials."""
+    if not isinstance(routine, str) or not isinstance(execution, str):
+        return False
+    try:
+        uuid.UUID(routine)
+        uuid.UUID(execution)
+    except ValueError:
+        return False
+    return True
+
+
 def _dm_report_shape(claim: Mapping[str, object]) -> bool:
     """Whether a relay claim is whole as a DM watch report's: session, grant, a channel id."""
     channel = claim.get("dm_channel")
@@ -509,15 +517,11 @@ def _dm_report_shape(claim: Mapping[str, object]) -> bool:
 def _routine_fire_shape(claim: Mapping[str, object]) -> bool:
     """Whether a relay claim is whole as a channel or thread routine's run bound to its
     fire: the routine, its owner, its destination and the fire's execution, no session."""
-    if not all(isinstance(claim.get(k), str) and claim.get(k) for k in ("routine", "owner")):
+    if not isinstance(claim.get("owner"), str) or not claim.get("owner"):
         return False
     if not isinstance(claim.get("destination"), str) or {"session", "grant", "watch"} & set(claim):
         return False
-    try:
-        uuid.UUID(cast("str", claim["execution"]))
-    except (TypeError, ValueError):
-        return False
-    return True
+    return routine_fire_ids_shape(claim.get("routine"), claim.get("execution"))
 
 
 @dataclass(frozen=True)

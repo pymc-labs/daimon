@@ -828,6 +828,102 @@ async def test_provider_dm_facts_require_a_whole_fire_and_switch(
         )
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no-fire",
+        "workflow-step",
+        "non-provider-surface",
+        "null-execution",
+        "non-uuid-execution",
+        "empty-routine",
+        "non-uuid-routine",
+        "room-kind",
+    ],
+)
+async def test_dm_facts_need_a_whole_provider_routine_fire(
+    db_session: AsyncSession, case: str
+) -> None:
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+    now = dt.datetime(2026, 12, 29, tzinfo=dt.UTC)
+    token = await mint_agent_mcp_token(
+        db_session,
+        account_id=account_id,
+        tenant_id=tenant_id,
+        agent_id=uuid.uuid4(),
+        label="turn",
+        secret=b"s" * 32,
+        now=now,
+        ttl_days=60 / 86400,
+        chat_execution=True,
+        surface="provider_turn",
+        routine_fire=(uuid.uuid4(), uuid.uuid4()),
+    )
+    claims = pyjwt.decode(token, b"s" * 32, algorithms=["HS256"], options=_NO_EXP)
+    row = await get_mcp_token(db_session, jti=uuid.UUID(claims["jti"]))
+    assert row is not None
+    dm = {
+        **claims,
+        "dm_routine": {"owner": "person", "channel": "123", "revision": now.isoformat()},
+        "session_kind": "private",
+    }
+    if case == "no-fire":
+        dm.pop("routine_id")
+        dm.pop("execution_id")
+    elif case == "workflow-step":
+        dm.pop("routine_id")
+        dm["workflow_run_id"] = str(uuid.uuid4())
+    elif case == "non-provider-surface":
+        row = row.model_copy(update={"surface": None})
+    elif case == "null-execution":
+        dm["execution_id"] = None
+    elif case == "non-uuid-execution":
+        dm["execution_id"] = "not-a-uuid"
+    elif case == "empty-routine":
+        dm["routine_id"] = ""
+    elif case == "non-uuid-routine":
+        dm["routine_id"] = "not-a-uuid"
+    elif case == "room-kind":
+        dm["session_kind"] = "room"
+    if case in {"no-fire", "workflow-step", "non-provider-surface", "room-kind"}:
+        ordinary = {k: v for k, v in dm.items() if k not in {"dm_routine", "session_kind"}}
+        if case == "non-provider-surface":
+            ordinary.pop("routine_id")
+            ordinary.pop("execution_id")
+        assert registered_agent_claims_match(
+            row, ordinary, now=now, chat_execution=True, dm_facts=True
+        )
+    assert not registered_agent_claims_match(row, dm, now=now, chat_execution=True, dm_facts=True)
+
+
+async def test_old_fire_claims_without_dm_facts_keep_their_off_result(
+    db_session: AsyncSession,
+) -> None:
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+    now = dt.datetime(2026, 12, 29, tzinfo=dt.UTC)
+    token = await mint_agent_mcp_token(
+        db_session,
+        account_id=account_id,
+        tenant_id=tenant_id,
+        agent_id=uuid.uuid4(),
+        label="turn",
+        secret=b"s" * 32,
+        now=now,
+        ttl_days=60 / 86400,
+        chat_execution=True,
+        surface="provider_turn",
+        routine_fire=(uuid.uuid4(), uuid.uuid4()),
+    )
+    claims = pyjwt.decode(token, b"s" * 32, algorithms=["HS256"], options=_NO_EXP)
+    row = await get_mcp_token(db_session, jti=uuid.UUID(claims["jti"]))
+    assert row is not None
+    for changed in ({**claims, "execution_id": None}, {**claims, "routine_id": "not-a-uuid"}):
+        assert registered_agent_claims_match(row, changed, now=now, chat_execution=True)
+        assert registered_agent_claims_match(
+            row, changed, now=now, chat_execution=True, dm_facts=False
+        )
+
+
 async def test_provider_dm_facts_are_checked_before_provider_exposure(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -912,6 +1008,26 @@ async def test_provider_dm_facts_are_checked_before_provider_exposure(
         chat_execution=True,
         settings=on,
     )
+    malformed = pyjwt.encode(
+        {
+            **claims,
+            "execution_id": None,
+            "dm_routine": {"owner": "person", "channel": "123", "revision": now.isoformat()},
+        },
+        b"s" * 32,
+        algorithm="HS256",
+    )
+    with pytest.raises(ValueError, match="invalid scoped agent token"):
+        await validate_agent_mcp_token(
+            db_session_factory,
+            token=malformed,
+            secret=b"s" * 32,
+            scope=scope,
+            agent_id=agent_id,
+            now=now,
+            chat_execution=True,
+            settings=on,
+        )
 
 
 async def test_provider_turn_renewal_stops_after_revocation_or_expiry(

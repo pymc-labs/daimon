@@ -716,6 +716,7 @@ def test_a_dm_routines_relay_claim_reads_back_only_whole() -> None:
         {"owner": ""},
         {"destination": "channel:9:"},
         {"destination": "dm:77:"},
+        {"routine": "not-a-uuid"},
         {"execution": "not-a-uuid"},
         {"revision": "2026-10-01T12:00:00"},  # no time zone
         {"revision": "yesterday"},
@@ -965,6 +966,7 @@ def test_a_channel_routines_run_carries_its_fire_through_the_relay_claim() -> No
         with pytest.raises(ValueError):
             parse_relay_claim({k: v for k, v in whole.items() if k != key})
     for wrong in (
+        {"routine": "not-a-uuid"},
         {"execution": "not-a-uuid"},
         {"watch": str(uuid.uuid4())},
         {"grant": "g-1"},

@@ -99,6 +99,12 @@ async def test_provider_dm_credential_is_refused_off_and_accepted_on(
     assert await on_verifier.verify_token(token) is not None
     assert await off_verifier.verify_token(dm_token) is None
     assert await on_verifier.verify_token(dm_token) is not None
+    malformed = pyjwt.encode(
+        {**claims, "execution_id": None, "dm_routine": facts, "session_kind": "private"},
+        SECRET,
+        algorithm="HS256",
+    )
+    assert await on_verifier.verify_token(malformed) is None
 
 
 async def test_verifier_accepts_known_account(
