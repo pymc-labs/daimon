@@ -57,8 +57,10 @@ from daimon.core.mcp_identity import (
     SESSION_KIND_CLAIM,
     RelayBinding,
     SessionKind,
+    dm_routine_facts_shape,
     parse_door_binding,
     parse_session_receiver,
+    routine_fire_ids_shape,
 )
 from daimon.core.operator_tokens import OperatorScope
 from daimon.core.permissions import agent_permissions, effective_channel_rule
@@ -970,6 +972,7 @@ def registered_agent_claims_match(
     chat_execution: bool,
     max_ttl_s: int | None = None,
     allow_session_grant: bool = False,
+    dm_facts: bool = False,
 ) -> bool:
     """Share the remote credential's exact mint shape with server admission.
 
@@ -1016,6 +1019,14 @@ def registered_agent_claims_match(
             # value must be a bool, and no other credential kind may carry it.
             if type(claims.get(ROUTINE_STARTED_PRIVATE_CLAIM)) is bool:
                 expected.add(ROUTINE_STARTED_PRIVATE_CLAIM)
+            if (
+                dm_facts
+                and routine_fire_ids_shape(claims.get("routine_id"), claims.get("execution_id"))
+                and dm_routine_facts_shape(claims.get("dm_routine"))
+            ):
+                expected.add("dm_routine")
+                if claims.get(SESSION_KIND_CLAIM) == "private":
+                    expected.add(SESSION_KIND_CLAIM)
     if allow_session_grant and chat_execution and isinstance(claims.get("chat_session_id"), str):
         expected.add("chat_session_id")
         if isinstance(claims.get("requester_account_id"), str):
@@ -1062,6 +1073,7 @@ async def validate_agent_mcp_token(
     max_ttl_s: int | None = None,
     chat_execution: bool = False,
     surface: McpTokenSurface | None = None,
+    settings: Settings | None = None,
 ) -> None:
     """Check a minted caller-bound token before exposing it to a remote provider.
 
@@ -1074,6 +1086,7 @@ async def validate_agent_mcp_token(
     Any role holds its own token, an admin acting as themselves included, as on
     a native chat turn; another account's or tenant's token is refused.
     """
+    from daimon.core.features.snapshot import deployment_on
     from daimon.core.stores.accounts import get_account_with_tenant
     from daimon.core.stores.mcp_tokens import get_mcp_token
 
@@ -1114,7 +1127,12 @@ async def validate_agent_mcp_token(
             or (surface is not None and row.surface != surface)
             or provider_hold_refusal(row, claims.pop(HOLD_CLAIM, None)) is not None
             or not registered_agent_claims_match(
-                row, claims, now=now, chat_execution=chat_execution, max_ttl_s=max_ttl_s
+                row,
+                claims,
+                now=now,
+                chat_execution=chat_execution,
+                max_ttl_s=max_ttl_s,
+                dm_facts=deployment_on(settings, "provider_dm_signing", row.platform or "*"),
             )
         ):
             raise ValueError("invalid scoped agent token")
