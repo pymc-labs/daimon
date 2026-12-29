@@ -26,6 +26,7 @@ from daimon.adapters.mcp.tools import helpers as tool
 from daimon.adapters.mcp.tools._session_gate import session_card_gap
 from daimon.adapters.mcp.tools.agents import _fork_agent_impl  # pyright: ignore[reportPrivateUsage]
 from daimon.core import helpers, output_delivery
+from daimon.core.authz import Subject
 from daimon.core.channel_backend import record_born_backend
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.defaults.owned import owned_scope
@@ -35,6 +36,8 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ScopeContext, TenantScopeRef
 from daimon.core.stores import (
     agent_owners,
+    agent_tool_rules,
+    connections,
     helper_asks,
     scoped_config_write,
     selfhosted_catalog,
@@ -42,10 +45,13 @@ from daimon.core.stores import (
     thread_models,
     turn_origins,
 )
-from daimon.core.stores.domain import Role, TurnOriginRow, helper_thread_key
+from daimon.core.stores.agent_tool_rules import Rule
+from daimon.core.stores.domain import FeatureTarget, Role, TurnOriginRow, helper_thread_key
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.temporary_helpers import SANDBOX_TOOLS
+from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.admission import admit
 from daimon.core.turn.outcomes import HelperLine, TurnObservation, drain_outcomes
 from daimon.core.turn_hold import RequesterOrg
@@ -66,13 +72,14 @@ from packages.adapters.mcp.tests.harness import auth_identity
 from .selfhosted_e2e import CHANNEL, OTHER_MODEL, PERSON, PLATFORM, THREAD, replying
 from .test_selfhosted_moves import CLAUDE, OPENAI, A, Choice, ClaudeWire, _asks
 from .test_selfhosted_moves import moves as moves
-from .test_temporary_helpers import BACKENDS, DAIMON, GEMINI, SANDBOX, Team, _sent
+from .test_temporary_helpers import BACKENDS, DAIMON, GEMINI, NOTES, SANDBOX, Team, _sent
 from .test_temporary_helpers import team as team
 
 pytestmark = pytest.mark.usefixtures("provider_keys")
 
 GATED = "delete_post"
 """Waits for the person's Approve on every turn."""
+EXTRA = "https://extra.example/mcp"
 LONG_AGO = datetime(2000, 1, 1, tzinfo=UTC)
 
 
@@ -290,7 +297,7 @@ def fast_polls(monkeypatch: pytest.MonkeyPatch) -> None:
 async def _hire(team: Team, agent_id: str, name: str, *, made: datetime) -> None:
     """Another agent of the person's, made at `made`, with Daimon's server and one of its own."""
     wire, e2e = team.moves.claude, team.moves.e2e
-    urls = {"daimon-mcp": str(e2e.deps.mcp.public_url), "extra": "https://extra.example/mcp"}
+    urls = {"daimon-mcp": str(e2e.deps.mcp.public_url), "extra": EXTRA}
     agent = ma_agent(
         id=agent_id,
         name=name,
@@ -682,6 +689,106 @@ async def test_an_agent_made_in_this_turn_is_held_to_its_makers_tools(
     assert (made, older) == (cut, set())
 
 
+async def _rule(team: Team, tool_key: str, rule: Rule, url: str, channel: str | None) -> None:
+    """An admin's rule on one of the asking agent's tools."""
+    agent = team.moves.claude.agent
+    async with team.moves.e2e.sessionmaker.begin() as db:
+        await agent_tool_rules.set_rule(
+            db,
+            tenant_id=team.moves.e2e.tenant_id,
+            agent_id=agent.id,
+            agent_name=agent.name,
+            tool_key=tool_key,
+            channel_id=channel,
+            server_url=url,
+            rule=rule,
+            set_by="admin",
+            actor=Subject(is_admin=True),
+        )
+
+
+async def _made_with(team: Team, *, rules_on: bool = True) -> list[str]:
+    """The servers of an agent made in the turn, whose maker has both of them."""
+    agent, e2e = team.moves.claude.agent, team.moves.e2e
+    agent.mcp_servers[1].url = EXTRA
+    team.serve(DAIMON)
+    e2e.deps = replace(e2e.deps, tool_safety=ToolSafetyPolicy(enabled=True, agent_rules=rules_on))
+    async with _asking(team) as turn:
+        await _hire(team, "agent_made", "Made", made=datetime.now(UTC))
+        answer = await turn.ask("Made")
+    assert answer.status == "done", answer.reply
+    [session] = team.moves.claude.sessions.values()
+    return [server["name"] for server in session["agent"]["mcp_servers"]]
+
+
+@pytest.mark.parametrize(
+    ("limited", "left"),
+    [
+        ("rule on a connector's tool", ["daimon-mcp"]),
+        ("rule on a Daimon tool", ["extra"]),
+        ("rule on a connection's tool", ["extra"]),
+        ("tool off in its toolset", ["daimon-mcp"]),
+        ("feature off for it alone", ["extra"]),
+    ],
+)
+async def test_an_agent_made_in_this_turn_goes_without_a_server_limited_for_its_maker(
+    team: Team, limited: str, left: list[str]
+) -> None:
+    """The limits sit on the maker alone, so the agent it makes would have none of them."""
+    e2e, agent = team.moves.e2e, team.moves.claude.agent
+    if limited == "rule on a connector's tool":
+        await _rule(team, "notes/read", "ask", EXTRA, CHANNEL)
+    elif limited == "rule on a Daimon tool":
+        await _rule(team, f"daimon-mcp/{GATED}", "deny", DAIMON, None)
+    elif limited == "rule on a connection's tool":
+        # Reached through Daimon's own tools, under the agent's rule for it.
+        url = "https://crm.example/mcp"
+        async with e2e.sessionmaker.begin() as db:
+            await connections.create_connection(
+                db,
+                tenant_id=e2e.tenant_id,
+                key="crm",
+                name="CRM",
+                url=url,
+                sign_in="none",
+                signed_server=None,
+                added_by=None,
+            )
+        await _rule(team, "crm/read", "ask", url, None)
+    elif limited == "tool off in its toolset":
+        off = _asks("mcp_toolset", "always_allow", mcp_server_name="notes")
+        off["configs"] = [{**off["default_config"], "name": "read", "enabled": False}]
+        agent.tools[2] = type(agent.tools[2]).model_validate(off)
+    else:
+        async with e2e.sessionmaker.begin() as db:
+            await set_feature_value(
+                db,
+                tenant_id=e2e.tenant_id,
+                target=FeatureTarget("agent", agent_id=agent.id),
+                key="agent_connections",
+                value="off",
+                set_by=None,
+                surface="chat",
+            )
+    assert await _made_with(team) == left
+
+
+async def test_what_does_not_limit_its_maker_alone_leaves_an_agent_made_in_this_turn_whole(
+    team: Team,
+) -> None:
+    await _rule(team, "notes/read", "deny", EXTRA, "elsewhere")
+    await _rule(team, "notes/read", "allow", EXTRA, None)
+    await _switch_off(team, "routines")
+    assert await _made_with(team) == ["daimon-mcp", "extra"]
+
+
+async def test_a_rule_the_deployment_does_not_apply_limits_no_agent_made_in_this_turn(
+    team: Team,
+) -> None:
+    await _rule(team, "notes/read", "deny", EXTRA, None)
+    assert await _made_with(team, rules_on=False) == ["daimon-mcp", "extra"]
+
+
 async def _saved_at(team: Team, at: Choice, tools: tuple[str, ...] | None) -> None:
     """The team's agent is one saved at `at`, listing its provider's own `tools`."""
     e2e, model = team.moves.e2e, at[1]
@@ -760,15 +867,14 @@ async def test_a_helper_copy_of_an_agent_saved_at_its_provider_runs_with_its_san
     assert SANDBOX[at] in "".join(_sent(call) for wire in team.wires() for call in wire)
 
 
-async def test_a_helper_with_daimons_tools_can_ask_the_person_to_approve_a_write(
-    team: Team,
-) -> None:
+def _held_call(server: str, tool: str) -> list[dict[str, Any]]:
+    """A call the session holds until Daimon answers for it."""
     at = datetime.now(UTC).isoformat()
-    write = {
+    call = {
         "type": "agent.mcp_tool_use",
-        "id": "evt_write",
-        "name": GATED,
-        "mcp_server_name": "daimon-mcp",
+        "id": "evt_call",
+        "name": tool,
+        "mcp_server_name": server,
         "input": {"message": "1.1"},
         "evaluated_permission": "ask",
         "processed_at": at,
@@ -777,9 +883,35 @@ async def test_a_helper_with_daimons_tools_can_ask_the_person_to_approve_a_write
         "type": "session.status_idle",
         "id": "evt_held",
         "processed_at": at,
-        "stop_reason": {"type": "requires_action", "event_ids": ["evt_write"]},
+        "stop_reason": {"type": "requires_action", "event_ids": ["evt_call"]},
     }
-    Script(team.moves.claude, {"WRITE": [write, held]})
+    return [call, held]
+
+
+@pytest.mark.parametrize("ruled", [False, True])
+async def test_a_temporary_helper_is_held_to_the_asking_agents_own_rule(
+    team: Team, ruled: bool
+) -> None:
+    e2e = team.moves.e2e
+    e2e.deps = replace(e2e.deps, tool_safety=ToolSafetyPolicy(enabled=True, agent_rules=True))
+    if ruled:
+        await _rule(team, "notes/list_notes", "ask", NOTES, None)
+    Script(team.moves.claude, {"READ": _held_call("notes", "list_notes")})
+    asked: list[ConfirmationPrompt] = []
+
+    async def approve(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        asked.append(prompt)
+        return "approved"
+
+    async with _asking(team, confirm=approve) as turn:
+        assert (await turn.ask("new", "READ", tools=["notes"])).status == "done"
+    assert len(asked) == ruled
+
+
+async def test_a_helper_with_daimons_tools_can_ask_the_person_to_approve_a_write(
+    team: Team,
+) -> None:
+    Script(team.moves.claude, {"WRITE": _held_call("daimon-mcp", GATED)})
     prompts: list[ConfirmationPrompt] = []
     gaps: list[object] = []
 

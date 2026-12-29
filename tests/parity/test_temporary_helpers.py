@@ -344,6 +344,24 @@ async def test_a_temporary_helper_sends_nothing_of_the_asking_agents_it_was_not_
 
 
 @BACKENDS
+async def test_an_agent_whose_maker_passes_on_a_connector_but_not_daimons_server_runs(
+    team: Team, to: Choice
+) -> None:
+    maker = HelperMaker(
+        since=datetime(2000, 1, 1, tzinfo=UTC),
+        server_urls=frozenset({NOTES}),
+        builtins=SANDBOX_TOOLS,
+        daimon_tools=False,
+    )
+    for turn in range(2):
+        _, sent = await team.ask(to, maker=maker)
+        assert NAMED[to] not in sent
+        # Only Claude calls a connector itself. Elsewhere Daimon's server would, so it has none.
+        if turn == 0:
+            assert ("notes.example" in sent) == (to == CLAUDE)
+
+
+@BACKENDS
 async def test_a_bare_helper_starts_and_continues_with_a_sandbox_and_its_own_prompt(
     team: Team, to: Choice
 ) -> None:
