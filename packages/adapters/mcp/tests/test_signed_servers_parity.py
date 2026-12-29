@@ -24,8 +24,10 @@ import httpx
 import jwt as pyjwt
 import pytest
 from anthropic import AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, ConnectorRelay, RelayTurn
+from daimon.adapters.mcp.door_relay import SessionRequest
 from daimon.adapters.mcp.identity_relay import (
     REFUSED_TEXT,
     RELAY_METHODS,
@@ -38,6 +40,7 @@ from daimon.adapters.mcp.identity_relay import (
 from daimon.adapters.mcp.provider_signing import SignedReach, SignedRefused
 from daimon.core import host_calls
 from daimon.core.caller import SessionTurn
+from daimon.core.company_data_calls import CallLog
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
@@ -48,7 +51,7 @@ from daimon.core.config import (
     Settings,
     SignedIdentityServer,
 )
-from daimon.core.connector_relay import Connector
+from daimon.core.connector_relay import Connector, Permission
 from daimon.core.continuity.wakes import claim_wake, list_dispatchable_wakes, start_wake
 from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.ma_identity import derive_agent_uuid
@@ -69,7 +72,7 @@ from daimon.core.mcp_identity import (
     relay_url,
 )
 from daimon.core.routine_approval import revision_now
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import Platform, Role
 from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.tenants import get_tenant
@@ -92,9 +95,11 @@ from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
+from starlette.responses import JSONResponse
 from starlette.routing import Route
 from structlog.testing import capture_logs
 
+from .test_connector_relay_parity import Upstream
 from .test_identity_relay import OWNER, QUICK, SECRET, SERVER, _Person, _person, _routine, _token
 from .test_identity_relay_access import _switch
 from .test_identity_relay_room import BY_MARK, CONTAINED, TEAM, _facts
@@ -139,7 +144,7 @@ class At:
     #: The channel their message is in, and that message.
     channel: str = "thread-1"
     message: str = "msg-thread-1"
-    platform: str = "discord"
+    platform: Platform = "discord"
     #: What the turn a press wakes records as its channel, and as its message (web only).
     woken: str = "thread-1"
     cue: str | None = None
@@ -212,20 +217,52 @@ class Case:
     app: Starlette | None = None
     signed: SignedServers | None = None
     anthropic: AsyncAnthropic | None = None
+    settings: Settings | None = None
+    door: DoorServer | None = None
+    door_requests: list[SessionRequest] = field(default_factory=list[SessionRequest])
+    relay: ConnectorRelay | None = None
+    auth: DaimonJWTVerifier | None = None
+    connector_permissions: Mapping[str, Permission] = field(
+        default_factory=lambda: {"read": "auto", "write": "ask"}
+    )
+    connector_url: str | None = None
+    ordinary: Upstream = field(default_factory=Upstream)
+    calls: CallLog | None = None
 
     def build(self) -> Starlette:
         """Both relays over one server declaration, as the MCP service mounts them."""
-        auth = DaimonJWTVerifier(secret=SECRET, sessionmaker=self.sessions)
+        settings = self.settings or _settings()
+        if self.door is not None:
+            settings = settings.model_copy(
+                update={
+                    "mcp_identity": McpIdentitySettings.model_validate(
+                        {"servers": [self.door.model_dump(mode="json")]}
+                    )
+                }
+            )
+        auth = DaimonJWTVerifier(secret=SECRET, sessionmaker=self.sessions, settings=settings)
+        self.auth = auth
         clients = {
             self.server.name: httpx.AsyncClient(transport=httpx.MockTransport(self.upstream.handle))
         }
 
         async def load(_turn: RelayTurn, _origin: object) -> Mapping[str, Connector]:
-            url = relay_url(PUBLIC, self.server.name)
-            return {KEY: Connector(KEY, url, "ask", {"read": "auto", "write": "ask"})}
+            if self.door is not None:
+                return {}
+            url = self.connector_url or relay_url(PUBLIC, self.server.name)
+            return {KEY: Connector(KEY, url, "ask", self.connector_permissions)}
+
+        async def load_agent(
+            _turn: RelayTurn, _origin: object
+        ) -> tuple[Mapping[str, Connector], BetaManagedAgentsAgent]:
+            return {}, ma_agent(id="agent_a", name="Helper")
+
+        async def signed_door(request: SessionRequest) -> JSONResponse:
+            self.door_requests.append(request)
+            return JSONResponse({"jsonrpc": "2.0", "id": 1, "result": {"signed": True}})
 
         async def no_sign_in(_turn: RelayTurn, _connector: Connector) -> str | None:
-            return None
+            return "connector-key" if self.connector_url is not None else None
 
         async def post_card(_turn: RelayTurn, _origin: object, row: HostCallCardRow) -> bool:
             async def post(_card: object) -> str:
@@ -247,14 +284,19 @@ class Case:
         identity_relay = build_identity_relay_route(signed, auth=auth)
         connectors = ConnectorRelay(
             auth=auth,
-            settings=_settings(),
+            settings=settings,
             sessionmaker=self.sessions,
             public_url=PUBLIC,
             load_connectors=load,
             token_for=no_sign_in,
             post_card=post_card,
+            open_session=self.ordinary.open,
             signed=signed,
+            signed_door=signed_door if self.door is not None else None,
+            load_hosted_agent=load_agent if self.door is not None else None,
+            calls=self.calls,
         )
+        self.relay = connectors
         return Starlette(
             routes=[
                 Route(RELAY_ROUTE, identity_relay, methods=RELAY_METHODS),

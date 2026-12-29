@@ -159,6 +159,7 @@ OpenAI and Gemini memory shows as needing setup.
   the `mcp_connector_relay` feature off keeps both out, self-hosted too.
 - **DM routine credentials.** The `provider_dm_signing` feature is Off by default.
   When On, a hosted turn's credential may carry its DM routine's owner, channel and revision.
+  A signed server attached as the agent's connector receives a request as that routine only while its fire is active and unchanged.
 - **Keys.** The agent's saved keys go with it as a `.env` file in the provider's
   sandbox, at `/workspace/.daimon/.env`, or `~/.daimon/.env` when self-hosted, so
   the provider receives them. Copies and temporary helpers get none, except self-hosted workers. The

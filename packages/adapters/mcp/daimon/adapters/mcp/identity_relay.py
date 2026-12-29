@@ -834,6 +834,7 @@ class SignedServers:
             post=post,
             listing=post and _lists_tools(parsed),
             unreadable=unreadable,
+            on_provider=on_provider,
         )
         if isinstance(who, Pending):
             return NotSent("turn_not_bound", _turn_not_bound(server, tenant_id))

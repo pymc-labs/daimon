@@ -19,8 +19,9 @@ from daimon.core.stores import external_ids, github_user_access, thread_sessions
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.external_ids import ExternalId
 from daimon.core.stores.feature_values import set_feature_value
-from daimon.core.stores.github_access_requests import request_access
+from daimon.core.stores.github_access_requests import get_request, request_access, resume_settled
 from daimon.core.stores.github_user_access import DueAnswer
+from daimon.core.stores.task_continuations import get_continuation
 from daimon.testing.factories import (
     make_account,
     make_github_app_installation,
@@ -101,7 +102,7 @@ async def test_warm_keep_before_sign_in_does_not_pause_the_new_account(
             set_by=None,
             surface="cli",
         )
-        await request_access(
+        saved = await request_access(
             session,
             tenant_id=tenant.id,
             requester_account_id=person.id,
@@ -115,6 +116,7 @@ async def test_warm_keep_before_sign_in_does_not_pause_the_new_account(
             repo_name="example/repo",
             requested_work="Continue task",
             is_admin=False,
+            waits_for="person",
         )
     api = GitHubUsers(
         logins={9001: "account-one"},
@@ -143,6 +145,13 @@ async def test_warm_keep_before_sign_in_does_not_pause_the_new_account(
         )
     assert reach.mode == "on" and reach.state == "known" and reach.settled
     assert any("/collaborators/account-one/permission" in path for _, path, _ in api.seen)
+    pending, continued = await resume_settled(sessions, settings, None, tenant.id, person.id)
+    assert [row.id for row in pending] == [saved.id]
+    assert continued == {saved.id}
+    async with sessions() as session:
+        request = await get_request(session, tenant_id=tenant.id, request_id=saved.id)
+        assert request is not None and request.status == "ready"
+        assert await get_continuation(session, idempotency_key=saved.id) is not None
 
 
 async def test_a_tick_while_the_refresh_is_off_everywhere_is_one_read(

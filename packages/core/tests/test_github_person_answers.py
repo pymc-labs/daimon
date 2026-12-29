@@ -37,9 +37,10 @@ from daimon.core.stores import (
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.external_ids import ExternalId
 from daimon.core.stores.feature_values import set_feature_value
-from daimon.core.stores.github_access_requests import request_access
+from daimon.core.stores.github_access_requests import get_request, request_access, resume_settled
 from daimon.core.stores.github_person_identity import resolve
 from daimon.core.stores.github_user_access import DueAnswer
+from daimon.core.stores.task_continuations import get_continuation
 from daimon.testing.eventually import eventually
 from daimon.testing.factories import (
     make_account,
@@ -205,7 +206,7 @@ async def test_link_soon_after_unlinked_request_still_fetches_and_continues(
             set_by=None,
             surface="cli",
         )
-        await request_access(
+        saved = await request_access(
             session,
             tenant_id=tenant,
             requester_account_id=person,
@@ -219,6 +220,7 @@ async def test_link_soon_after_unlinked_request_still_fetches_and_continues(
             repo_name="example/repo-0",
             requested_work="Continue the task",
             is_admin=False,
+            waits_for="person",
         )
     api = GitHubUsers(
         logins={9001: "account-one"},
@@ -256,6 +258,15 @@ async def test_link_soon_after_unlinked_request_still_fetches_and_continues(
         )
     assert reach.settled and reach.state == "known"
     assert any("/collaborators/account-one/permission" in path for _, path, _ in api.seen)
+    pending, continued = await resume_settled(
+        committing_sessionmaker, _settings(), None, tenant, person
+    )
+    assert [row.id for row in pending] == [saved.id]
+    assert continued == {saved.id}
+    async with committing_sessionmaker() as session:
+        request = await get_request(session, tenant_id=tenant, request_id=saved.id)
+        assert request is not None and request.status == "ready"
+        assert await get_continuation(session, idempotency_key=saved.id) is not None
 
 
 @pytest.mark.asyncio
