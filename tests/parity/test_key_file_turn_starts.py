@@ -32,7 +32,7 @@ POLICY_HELPERS = {
     (CORE + "session_update_ops.py", "_replace_env_file", "upload_env_file"): 1,
     (CORE + "turn/provider_env.py", "agent_env_file", "agent_key_file"): 1,
     (CORE + "turn/provider_env.py", "turn_env_file", "agent_env_file"): 1,
-    (CORE + "turn_keys.py", "list_mounted_key_names", "assemble_env_bytes"): 1,
+    (CORE + "turn_keys.py", "list_mounted_key_names", "decide_key_file"): 1,
     (CORE + "turn/prepare.py", "_env_bytes_sha256", "agent_env_file"): 1,
     (CORE + "turn/prepare.py", "create_ma_session", "_env_bytes_sha256"): 1,
     (CORE + "turn/openai_host.py", "_prepare_with_runtime", "turn_env_file"): 1,

@@ -115,7 +115,10 @@ async def _mounted_hash(session: AsyncSession, *, tenant_id: uuid.UUID) -> str:
 
 @pytest.mark.parametrize(
     ("mode", "github", "expected"),
-    (("shadow", "app", ("GH_PAT", "OPENAI_API_KEY")), ("on", "person", ("OPENAI_API_KEY",))),
+    (
+        ("shadow", "app", ("CUSTOM_KEY", "GH_PAT", "OPENAI_API_KEY")),
+        ("on", "person", ("OPENAI_API_KEY",)),
+    ),
 )
 async def test_mounted_key_names_follow_personal_github_mode(
     db_session: AsyncSession,
@@ -125,6 +128,9 @@ async def test_mounted_key_names_follow_personal_github_mode(
 ) -> None:
     tenant = await make_tenant(db_session)
     await new_agent_file(db_session, tenant, agent_id=tenant.id, key="GH_PAT", content="ordinary")
+    await new_agent_file(
+        db_session, tenant, agent_id=tenant.id, key="CUSTOM_KEY", content="ghs_" + "a" * 20
+    )
     await new_agent_file(
         db_session, tenant, agent_id=tenant.id, key="OPENAI_API_KEY", content="ordinary"
     )

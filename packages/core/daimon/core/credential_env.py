@@ -62,7 +62,7 @@ class KeyFileDecision:
 
 
 def decide_key_file(rows: list[AgentFileRow], *, mode: GitHubKeyMode) -> KeyFileDecision | None:
-    """One delivery decision for new and continued turns on every provider."""
+    """One delivery decision wherever a key file is made or handed over."""
     delivered = tuple(row for row in rows if row.key not in withheld_keys(rows, mode))
     if not delivered:
         return None
@@ -77,7 +77,7 @@ async def agent_key_file(
     agent_id: uuid.UUID,
     exclude_github: bool = True,
 ) -> KeyFileDecision | None:
-    """Read an agent's rows and decide its next turn's mounted key file."""
+    """Read an agent's rows and decide the next key file made or handed over."""
     async with session_factory() as session:
         rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
         mode = await key_mode(session, tenant_id, agent_id) if exclude_github and rows else "keep"

@@ -37,9 +37,8 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 from xml.sax.saxutils import quoteattr
 
-from daimon.core.credential_env import assemble_env_bytes, key_mode, withheld_keys
+from daimon.core.credential_env import decide_key_file, key_mode
 from daimon.core.env_file import env_row_skip_reason
-from daimon.core.session_snapshot import hash_env_bytes
 from daimon.core.stores.agent_files import list_agent_files
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -81,7 +80,7 @@ async def list_mounted_key_names(
 
     `env_sha256` is what the answering session froze
     (`thread_sessions.effective_config.env_sha256`). When it differs from
-    `hash_env_bytes(assemble_env_bytes(rows))` the session runs an older `.env`
+    the shared key-file decision's hash, the session runs an older `.env`
     and naming today's keys would tell the model a key is available that it
     cannot read — returns `()`.
 
@@ -94,15 +93,13 @@ async def list_mounted_key_names(
     if not rows:
         return ()
     github = await key_mode(session, tenant_id, agent_id)
-    if hash_env_bytes(assemble_env_bytes(rows, github=github)) != env_sha256:
+    decided = decide_key_file(rows, mode=github)
+    if decided is None or decided.sha256 != env_sha256:
         return ()
     # A row the assembler leaves out (hard-denied name, NUL value) is not in the
     # mounted file; naming it would promise the model a key it cannot read.
-    withheld = withheld_keys(rows, github)
     return tuple(
-        row.key
-        for row in rows
-        if row.key not in withheld and env_row_skip_reason(row.key, row.content) is None
+        row.key for row in decided.rows if env_row_skip_reason(row.key, row.content) is None
     )
 
 
