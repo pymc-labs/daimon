@@ -20,7 +20,6 @@ _STORE = "core/daimon/core/stores/routines.py"
 # the sole operator requester. Read sites and model/migration declarations also count.
 # Each pair is (save-helper or requester mentions, private-flag mentions).
 _REVIEWED_COUNTS: dict[str, tuple[int, int]] = {
-    "adapters/cli/daimon/adapters/cli/commands/github_people_report.py": (0, 1),
     "adapters/cli/daimon/adapters/cli/commands/routines.py": (2, 18),
     "adapters/cli/daimon/adapters/cli/commands/workflows.py": (0, 1),
     "adapters/discord/daimon/adapters/discord/routine_delivery.py": (0, 2),

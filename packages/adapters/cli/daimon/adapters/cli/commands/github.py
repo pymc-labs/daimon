@@ -17,7 +17,7 @@ from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.flags import JSON_OPTION
 from daimon.adapters.cli.output import emit_rows
 from daimon.core.config import load_settings
-from daimon.core.db import build_engine, build_session_factory
+from daimon.core.db import build_engine, build_session_factory, read_only_snapshot
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.errors import UserFacingError
 from daimon.core.github_app_auth import build_app_jwt
@@ -61,6 +61,7 @@ from daimon.core.stores.github_connect import (
     mint_invitation,
 )
 from daimon.core.stores.security_audit import append_event
+from daimon.core.stores.selfhosted_resources import list_live_agent_facts
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import (
     get_thread_session_by_id,
@@ -893,8 +894,9 @@ def people_report(
         )
         try:
             sessions = build_session_factory(engine)
-            async with sessions() as session:
+            async with read_only_snapshot(sessions) as session:
                 await _people_admin(session, tenant)
+                local_agents = await list_live_agent_facts(session, tenant_id=tenant)
             key = settings.anthropic.resolved_api_key()
             if key:
                 async with AsyncAnthropic(
@@ -904,10 +906,10 @@ def people_report(
                     agents = await list_agents_by_tenant(
                         anthropic,
                         tenant_id=tenant,
-                        records=sessions,
                     )
             else:
-                agents = await list_agents_by_tenant(None, tenant_id=tenant, records=sessions)
+                agents = []
+            agents += local_agents
             selected = [item for item in agents if agent is None or item.name == agent]
             if agent is not None and not selected:
                 raise ValueError("agent must be a current agent in this workspace")

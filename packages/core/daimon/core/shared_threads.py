@@ -29,15 +29,26 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 
+from daimon.core._models import (
+    JournalSession,
+    ProviderBindingSlot,
+    ThreadSession,
+)
+from daimon.core._models import (
+    ProviderBinding as StoredProviderBinding,
+)
 from daimon.core.channel_backend import BackendUnsupported, check_backend
 from daimon.core.stores import mux_state
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import BindingConflict
+from mux.profiles import MANAGED_AGENTS
 from mux.state.lease import Slot
 from mux.state.store import check_binding_successor
+from sqlalchemy import String, and_, func, select, union
 from sqlalchemy.ext.asyncio import AsyncSession
 
 SHARED_OWNER_NAMESPACE = uuid.UUID("6f1c2f1e-7d0a-4b8e-9a51-3c9a2d5e8b41")
@@ -76,6 +87,60 @@ async def bound_shared_owners(
     """The owners of every shared thread that still has a binding slot."""
     keys = await mux_state.shared_thread_keys(session, tenant_id=tenant_id)
     return {str(shared_owner(shared_slot(*key))) for key in keys}
+
+
+async def count_recent_shared_threads(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    since: datetime,
+) -> int:
+    """Count one recent shared conversation per platform, channel, and thread.
+
+    Claude chat has thread rows. Other providers keep the current binding slot
+    and journal, whose binding names the answering agent.
+    """
+    owners = await bound_shared_owners(session, tenant_id=tenant_id)
+    claude = select(
+        ThreadSession.platform.label("platform"),
+        ThreadSession.channel_id.label("channel_id"),
+        ThreadSession.thread_id.label("thread_id"),
+    ).where(
+        ThreadSession.tenant_id == tenant_id,
+        ThreadSession.ma_agent_id == agent_id,
+        ThreadSession.last_turn_at >= since,
+        (ThreadSession.account_id.is_(None) | ThreadSession.account_id.cast(String).in_(owners)),
+    )
+    slot = ProviderBindingSlot
+    binding = StoredProviderBinding
+    provider = (
+        select(
+            slot.platform.label("platform"),
+            slot.channel_id.label("channel_id"),
+            slot.thread_id.label("thread_id"),
+        )
+        .join(
+            binding,
+            and_(binding.binding_id == slot.binding_id, binding.generation == slot.generation),
+        )
+        .join(JournalSession, JournalSession.binding_id == slot.binding_id)
+        .where(
+            slot.tenant_id == tenant_id,
+            slot.account_id.is_(None),
+            binding.provider != MANAGED_AGENTS.provider,
+            binding.binding["native_refs"]["released"].astext.is_distinct_from("1"),
+            JournalSession.session_id == binding.binding["native_refs"]["session"].astext,
+            func.coalesce(
+                binding.binding["native_refs"]["agent"].astext,
+                binding.binding["native_refs"]["answers"].astext,
+            )
+            == agent_id,
+            JournalSession.last_appended_at >= since,
+        )
+    )
+    all_threads = union(claude, provider).subquery()
+    return int(await session.scalar(select(func.count()).select_from(all_threads)) or 0)
 
 
 def may_have_shared_binding(revision: ConfigRevision | None, *, ever_shared: bool) -> bool:

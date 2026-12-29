@@ -20,6 +20,7 @@ from daimon.adapters.cli.commands.github import (
 from daimon.adapters.cli.commands.github_people_report import report_agent
 from daimon.core import github_person_answers
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
+from daimon.core.db import read_only_snapshot
 from daimon.core.github_app_session import effective_app_grant_view
 from daimon.core.github_person_answers import reach_for_request
 from daimon.core.ma_identity import derive_agent_uuid
@@ -50,6 +51,7 @@ from mux.profiles import MANAGED_AGENTS
 from pydantic import PostgresDsn, SecretStr
 from rich.console import Console
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from typer.testing import CliRunner
 
@@ -598,7 +600,7 @@ async def test_report_lists_unseen_person_and_withheld_key_without_secret(
         await put_visibility(
             session,
             tenant_id=tenant.id,
-            visibility={6101: "private"},
+            visibility={6101: "internal"},
             now=now,
             fresh_until=now + timedelta(minutes=75),
         )
@@ -789,6 +791,15 @@ async def test_report_lists_unseen_person_and_withheld_key_without_secret(
         "agent-example",
     )
     assert cross_workspace["load"]["answers_to_keep_warm_by_installation"][4401] == 4
+    async with committing_sessionmaker.begin() as session:
+        await session.execute(
+            text("UPDATE tenants SET retired_at=:now WHERE id=:tenant"),
+            {"now": now, "tenant": other_workspace.id},
+        )
+    after_retirement = await report_agent(
+        committing_sessionmaker, config, None, tenant.id, agent_id, "Example", "agent-example"
+    )
+    assert after_retirement["load"]["answers_to_keep_warm_by_installation"][4401] == 3
 
 
 async def test_report_levels_match_session_admission_across_installations(
@@ -1037,3 +1048,75 @@ async def test_cli_duplicate_pairing_refusal_names_the_resolution(
         "This GitHub account is already held by another person here. "
         "List GitHub pairings or ask them to unlink it first."
     )
+
+
+async def _all_database_rows(session: AsyncSession) -> dict[str, str]:
+    """Keep every stored row byte-for-byte comparable across a report call."""
+    tables = await session.scalars(
+        text("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename")
+    )
+    return {
+        table: str(
+            await session.scalar(
+                text(
+                    "SELECT COALESCE(jsonb_agg(to_jsonb(row) ORDER BY to_jsonb(row)::text)::text, "
+                    f"'[]') FROM \"{table}\" row"
+                )
+            )
+        )
+        for table in tables
+    }
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+async def test_report_read_phase_preserves_every_database_row(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], mode: str
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        await make_account(session, tenant=tenant)
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-example")
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("agent", agent_id="agent-example"),
+            key="github_user_access",
+            value=mode,
+            set_by=None,
+            surface="cli",
+        )
+        if mode != "on":
+            await session.execute(
+                text("""
+                    INSERT INTO github_person_switch (tenant_id, agent_id, on_since)
+                    VALUES (:tenant, :agent, :at)
+                """),
+                {"tenant": tenant.id, "agent": agent_id, "at": datetime.now(UTC)},
+            )
+    config = Settings.model_validate(
+        {
+            "database": DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
+            "github_app": GithubAppSettings(),
+        }
+    )
+    async with committing_sessionmaker() as session:
+        before = await _all_database_rows(session)
+    await report_agent(
+        committing_sessionmaker, config, None, tenant.id, agent_id, "Example", "agent-example"
+    )
+    async with committing_sessionmaker() as session:
+        assert await _all_database_rows(session) == before
+
+
+async def test_report_snapshot_rejects_a_write(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        account = await make_account(session, tenant=tenant)
+    async with read_only_snapshot(committing_sessionmaker) as session:
+        with pytest.raises(DBAPIError, match="read-only transaction"):
+            await session.execute(
+                text("UPDATE accounts SET role = role WHERE id = :account"),
+                {"account": account.id},
+            )

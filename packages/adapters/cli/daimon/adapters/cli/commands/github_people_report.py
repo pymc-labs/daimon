@@ -11,16 +11,18 @@ import httpx
 from cryptography.fernet import MultiFernet
 from daimon.core.config import Settings
 from daimon.core.credential_env import withheld_keys
+from daimon.core.db import read_only_snapshot
 from daimon.core.features.staged import github_person_mode
-from daimon.core.github_person_answers import ensure, reach_for_request
+from daimon.core.github_person_answers import FillMeasurement, ensure
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.shared_threads import bound_shared_owners
+from daimon.core.shared_threads import count_recent_shared_threads
 from daimon.core.stores import github_person_identity, github_user_access, user_skills
 from daimon.core.stores.agent_files import list_agent_files
 from daimon.core.stores.github_access import (
     admissible_grant_rows,
     agent_repository_inventory,
     installation_tenants,
+    request_repositories,
     warm_answer_candidates,
     warm_session_candidates,
 )
@@ -47,6 +49,35 @@ def _losses(today: dict[str, str], on: dict[str, str]) -> list[str]:
         if next_level == "none" or level == "write" and next_level == "read":
             losses.append(f"{name}: {level} to {next_level}")
     return losses
+
+
+async def _fill_report_answers(
+    sessions: async_sessionmaker[AsyncSession],
+    config: Settings,
+    fernet: MultiFernet | None,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    accounts: list[uuid.UUID],
+    http: httpx.AsyncClient | None,
+) -> list[FillMeasurement]:
+    """The report's one allowed write phase: warm GitHub answers within its budget."""
+    measurements: list[FillMeasurement] = []
+    for account_id in accounts:
+        fill = await ensure(
+            sessions,
+            config,
+            fernet,
+            tenant_id,
+            agent_id,
+            account_id,
+            mode="on",
+            wait=None,
+            background=True,
+            http=http,
+        )
+        if fill is not None:
+            measurements.append(fill)
+    return measurements
 
 
 async def _warm_people(
@@ -93,19 +124,28 @@ async def report_agent(
     *,
     http: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
-    """Use the request reader for each person; never put key values in the result."""
+    """Fill answers, then read the report through read-only database snapshots."""
     report_started = time.monotonic()
     now = datetime.now(UTC)
     native_agent_id = agent_ref or agent_name
-    async with sessions() as session:
-        inventory = await agent_repository_inventory(
-            session, tenant_id=tenant_id, agent_id=agent_id
-        )
+    async with read_only_snapshot(sessions) as session:
         accounts = list(
             await session.scalars(
                 text("SELECT id FROM accounts WHERE tenant_id = :tenant ORDER BY id"),
                 {"tenant": tenant_id},
             )
+        )
+    fills = await _fill_report_answers(
+        sessions, config, fernet, tenant_id, agent_id, accounts, http
+    )
+    cold_fill_seconds = sum(fill.elapsed_seconds for fill in fills if fill.answers_fetched)
+    cold_fill_answers = sum(fill.answers_fetched for fill in fills)
+    warm_refreshes = sum(fill.answers_refreshed for fill in fills)
+    incomplete_fill = any(not fill.complete for fill in fills)
+
+    async with read_only_snapshot(sessions) as session:
+        inventory = await agent_repository_inventory(
+            session, tenant_id=tenant_id, agent_id=agent_id
         )
         account_set = set(accounts)
         pairings = await github_person_identity.list_pairings(session, tenant_id=tenant_id)
@@ -148,25 +188,11 @@ async def report_agent(
             .scalars()
             .all()
         )
-        owners = await bound_shared_owners(session, tenant_id=tenant_id)
-        shared_threads = int(
-            (
-                await session.scalar(
-                    text("""
-            SELECT count(DISTINCT (platform, channel_id, thread_id)) FROM thread_sessions
-            WHERE tenant_id = :tenant AND ma_agent_id = :agent
-                AND (account_id IS NULL OR account_id::text = ANY(:owners))
-                AND last_turn_at >= :since
-        """),
-                    {
-                        "tenant": tenant_id,
-                        "agent": native_agent_id,
-                        "owners": sorted(owners),
-                        "since": now - timedelta(days=30),
-                    },
-                )
-            )
-            or 0
+        shared_threads = await count_recent_shared_threads(
+            session,
+            tenant_id=tenant_id,
+            agent_id=native_agent_id,
+            since=now - timedelta(days=30),
         )
         active = await _warm_people(session, tenant_id=tenant_id, now=now, accounts=account_set)
         active_people = len(active.get(agent_id, set()))
@@ -179,50 +205,14 @@ async def report_agent(
     people: list[dict[str, Any]] = []
     not_checked: list[str] = []
     no_account: list[str] = []
-    cold_fill_seconds = 0.0
-    cold_fill_answers = 0
-    warm_refreshes = 0
-    incomplete_fill = False
     for account_id in accounts:
-        fill = await ensure(
-            sessions,
-            config,
-            fernet,
-            tenant_id,
-            agent_id,
-            account_id,
-            mode="on",
-            wait=None,
-            background=True,
-            http=http,
-        )
-        if fill is not None:
-            incomplete_fill |= not fill.complete
-            if fill.answers_fetched:
-                cold_fill_seconds += fill.elapsed_seconds
-            cold_fill_answers += fill.answers_fetched
-            warm_refreshes += fill.answers_refreshed
-        on_reach = await reach_for_request(
-            sessions,
-            config,
-            fernet,
-            tenant_id,
-            agent_id,
-            account_id,
-            wait=0,
-            evaluate="on",
-            http=http,
-        )
-        live_reach = await reach_for_request(
-            sessions,
-            config,
-            fernet,
-            tenant_id,
-            agent_id,
-            account_id,
-            wait=0,
-            http=http,
-        )
+        async with read_only_snapshot(sessions) as session:
+            on_reach = await request_repositories(
+                session, tenant_id=tenant_id, agent_id=agent_id, asker=account_id, evaluate="on"
+            )
+            live_reach = await request_repositories(
+                session, tenant_id=tenant_id, agent_id=agent_id, asker=account_id
+            )
         account = str(account_id)
         if on_reach.state == "no_tie":
             no_account.append(account)
@@ -259,7 +249,7 @@ async def report_agent(
                 "losses": [],
             }
         )
-    async with sessions() as session:
+    async with read_only_snapshot(sessions) as session:
         limits = await hour_limits(session, installation_ids)
         _, facts = await github_user_access.load(
             session,
@@ -310,7 +300,7 @@ async def report_agent(
         fact = facts.get(repo_id) if repo_id is not None else None
         if fact is None or fact.fresh_until <= datetime.now(UTC):
             unknown_skills.add(skill.source_repo_url)
-        elif fact.visibility == "private":
+        elif not github_user_access.is_public(fact.visibility):
             private_skills.add(skill.source_repo_url)
     cold_capacity = {
         installation_id: limit // 2 if limit is not None else None

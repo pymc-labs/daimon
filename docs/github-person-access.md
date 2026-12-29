@@ -34,9 +34,10 @@ Add `--json` for structured output. The report lists each person's current acces
 what On would give, and repositories whose access would drop. People whose GitHub
 answers are incomplete appear as **not checked yet**, separate from losses. It
 also lists paired people, routine owners, agent key makers, workspace workflow
-run-as accounts, shared threads, withheld key names, private repository skills,
+run-as accounts, shared threads, withheld key names, non-public repository skills,
 installation limits, and the answers needed to keep access warm. For agents with
-multiple GitHub installations, the report counts write access only.
+multiple GitHub installations, On counts write access only. The report first
+refreshes GitHub answers within the shared budget, then reads without database writes.
 
 An unknown installation limit appears as `null` in JSON or `None` in the text
 report. An unknown skill source appears as not checked yet.
@@ -50,4 +51,4 @@ fetches. Measured warm capacity and its rollout comparison also say
 
 The detector covers standard GitHub key names and recognizable GitHub token
 values. A token hidden inside another encoding is not detected. Report only
-keeps current key delivery while showing what On would withhold.
+keeps current key delivery; run the report to see which keys On would withhold.
