@@ -19,6 +19,7 @@ from uuid import UUID
 
 import structlog
 from daimon.core.call_place import CallPlace, of_turn
+from daimon.core.caller import is_dm_routine_turn
 from daimon.core.caller_proof import REFUSE_UNVERIFIED_PRIVATE_CHAT
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
 from daimon.core.door_approval import REFUSE_SETUP_THREAD
@@ -389,6 +390,120 @@ class HostedReadPin:
     origin: TurnOriginRow
     binding: ProviderBinding
     lease: Lease
+
+
+async def _hosted_run_origin(session: AsyncSession, credential: SessionCredential) -> TurnOriginRow:
+    origin = await read_execution_origin(
+        session,
+        tenant_id=credential.tenant_id,
+        account_id=credential.account_id,
+        grant=credential.grant,
+        lock="none",
+    )
+    if (
+        isinstance(origin, str)
+        or str(origin.id) != credential.grant
+        or derive_agent_uuid(tenant_id=origin.tenant_id, ma_agent_id=origin.responder_ma_agent_id)
+        != credential.agent_id
+        or not is_dm_routine_turn(origin, now=await mux_state.database_clock(session))
+    ):
+        raise ExecutionRefused("changed")
+    return origin
+
+
+def _hosted_run_binding(
+    binding: ProviderBinding | str, credential: SessionCredential
+) -> ProviderBinding:
+    if (
+        isinstance(binding, str)
+        or binding.provider != credential.provider
+        or binding.provider not in OWNED_PROVIDERS
+    ):
+        raise ExecutionRefused("changed")
+    return binding
+
+
+async def identify_hosted_run(
+    session: AsyncSession, *, credential: SessionCredential
+) -> HostedReadPin:
+    """Find an unattended owner-DM fire through its stamped lease."""
+    with _execution_errors():
+        origin = await _hosted_run_origin(session, credential)
+        channel = await mux_state.held_lease_channel(session, origin=origin)
+        if channel is None:
+            raise ExecutionRefused("changed")
+        slot = Slot(
+            thread=ThreadRef(
+                channel=ChannelRef(
+                    tenant_id=str(origin.tenant_id), platform="discord", channel_id=channel
+                ),
+                thread_id=origin.thread_id,
+            ),
+            account_id=str(origin.account_id),
+        )
+        binding = _hosted_run_binding(
+            await mux_state.read_execution_binding(session, slot, lock=False), credential
+        )
+        active = await mux_state.current_lease(session, slot, lock=False)
+        if isinstance(active, str):
+            raise ExecutionRefused("changed")
+        lease, _ = active
+        await _require_not_cancelled(session, pin=lease)
+        _confirm_private_stamp(
+            origin,
+            pin=PrivateReadPin(origin.id, credential.grant, lease),
+            lease=lease,
+            confirming=False,
+        )
+        return HostedReadPin(origin, binding, lease)
+
+
+async def lock_hosted_run(
+    session: AsyncSession, *, credential: SessionCredential, pin: HostedReadPin
+) -> float:
+    """Lock and recheck the DM fire, its generation, and its live token."""
+    with _execution_errors():
+        slot = pin.lease.slot
+        binding = _hosted_run_binding(
+            await mux_state.read_execution_binding(session, slot, lock=True), credential
+        )
+        if (binding.id, binding.generation, binding.provider, binding.profile) != (
+            pin.binding.id,
+            pin.binding.generation,
+            pin.binding.provider,
+            pin.binding.profile,
+        ):
+            raise ExecutionRefused("changed")
+        active = await mux_state.current_lease(session, slot, lock=True, expected=pin.lease)
+        if isinstance(active, str):
+            raise ExecutionRefused("changed")
+        lease, _ = active
+        await lock_origin_grant(session, grant=credential.grant)
+        await _require_not_cancelled(session, pin=lease)
+        origin = await _hosted_run_origin(session, credential)
+        _confirm_private_stamp(
+            origin,
+            pin=PrivateReadPin(pin.origin.id, credential.grant, lease),
+            lease=lease,
+            confirming=True,
+        )
+        if _origin_read_identity(origin) != _origin_read_identity(pin.origin):
+            raise ExecutionRefused("changed")
+        row = await read_locked_door_token(session, jti=credential.jti)
+        if (
+            row is None
+            or not _hosted_turn_row(row, binding)
+            or not live_session_token_row(
+                row, authority=credential, jti=credential.jti, expires_at=credential.expires_at
+            )
+        ):
+            raise ExecutionRefused("changed")
+        sampled_at = _credential_now()
+        now = await mux_state.database_clock(session)
+        expires_at = min(credential.expires_at, origin.expires_at, lease.expires_at - LEASE_MARGIN)
+        if expires_at <= now:
+            raise ExecutionRefused("expired")
+        return sampled_at + (expires_at - now).total_seconds()
 
 
 async def identify_hosted_read(
