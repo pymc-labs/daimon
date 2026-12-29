@@ -1,0 +1,1 @@
+- **List saved routines before changing a provider.** Operators can see each routine's destination, schedule and provider with `daimon routines list`; `--texts PATH` saves trigger text to a private file when needed.

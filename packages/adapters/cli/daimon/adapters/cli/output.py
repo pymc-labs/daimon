@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from typing import BinaryIO
 
@@ -43,9 +43,11 @@ def render_table(
     console.print(table)
 
 
-def render_json(console: Console, rows: Sequence[BaseModel]) -> None:
-    payload = [row.model_dump(mode="json") for row in rows]
-    console.print(json.dumps(payload), soft_wrap=True, highlight=False, markup=False)
+def render_json(console: Console, rows: Sequence[BaseModel | Mapping[str, object]]) -> None:
+    payload = [
+        row.model_dump(mode="json") if isinstance(row, BaseModel) else dict(row) for row in rows
+    ]
+    console.print(json.dumps(payload), soft_wrap=True, highlight=False, markup=False, emoji=False)
 
 
 def emit_rows(
