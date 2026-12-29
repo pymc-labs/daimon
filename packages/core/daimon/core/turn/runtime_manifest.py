@@ -50,6 +50,7 @@ from daimon.core.temporary_helpers import (
     TOOL_REFUSED,
     HelperRefused,
     carries_named,
+    narrowed_source,
     narrowed_target,
 )
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
@@ -2315,6 +2316,7 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
             # An edit landed between admission and this capture.
             raise AgentBackendRefused("revision_busy")
         raise UnsupportedCapability(("source_context",), revision.profile)
+    agent_ref = source.source.ref
     # Capture is evidence of source intent, not evidence that a target preserved it.
     spec = source.effective_spec
     if spec is None:
@@ -2367,7 +2369,7 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
     if limits is not None:
         if target is None:
             raise AdmissionDenied(reason="backend_unsupported")
-        target = narrowed_target(target, limits)
+        source, target = narrowed_source(source, limits), narrowed_target(target, limits)
         if limits.bare and not carries_named(target, limits):
             # It reached here with a tool this provider can't give: never lost in silence.
             raise HelperRefused(TOOL_REFUSED)
@@ -2386,7 +2388,7 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
         else classify_source_obligations(
             source,
             target,
-            retained_agent=source.source.ref if retain_native else None,
+            retained_agent=agent_ref if retain_native else None,
             environment=source.environment.spec
             if retain_native and source.environment
             else represented.environment
@@ -2450,6 +2452,8 @@ async def read_preparation_counterpart(
             else capture_preparation_source(request),
             timeout=timeout,
         )
+        if request.admission.limits is not None:
+            current_source = narrowed_source(current_source, request.admission.limits)
         remaining_s(request.deadline, now=request.now(), refuse_expired=True)
         if (target is not None) and current_source != source:
             # Edited mid-preparation: the next message builds from the edit.

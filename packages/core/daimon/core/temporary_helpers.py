@@ -21,7 +21,7 @@ from daimon.core.features.model_input import SessionToolset, builtin_enabled
 from daimon.core.features.snapshot import FeatureSnapshot
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, same_mcp_url
-from daimon.core.stores.domain import HelperSetup
+from daimon.core.stores.domain import BackendAgent, HelperSetup
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.profiles.selfhosted import LOOP
@@ -132,7 +132,6 @@ def without_agent_features(snapshot: FeatureSnapshot) -> FeatureSnapshot:
 
 def narrowed_target(target: AgentSpec, limits: HelperLimits) -> AgentSpec:
     """`target`, what a provider other than Claude would run, under `limits`."""
-    from daimon.core.turn.isolated_chat import LEFT_OUT
     from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE
 
     extensions = tuple(
@@ -144,7 +143,7 @@ def narrowed_target(target: AgentSpec, limits: HelperLimits) -> AgentSpec:
         for extension in target.extensions or ()
         if extension.namespace != "anthropic.multiagent"
     )
-    kept = {
+    kept: dict[str, object] = {
         "mcp_servers": tuple(s for s in target.mcp_servers or () if s.name in limits.servers),
         "tools": None
         if target.tools is None
@@ -156,17 +155,44 @@ def narrowed_target(target: AgentSpec, limits: HelperLimits) -> AgentSpec:
         ),
         "extensions": extensions if target.extensions is not None else None,
     }
-    if not limits.bare:
-        return target.model_copy(update=kept)
-    left_out = LEFT_OUT if not kept["mcp_servers"] else ("memory", "skills")
-    drops = tuple(dict.fromkeys((*target.declared_drops, *left_out)))
-    bare = {
-        "system": TEMPORARY_PROMPT,
-        "description": None,
-        "skills": (),
-        "declared_drops": drops,
+    # What goes with Daimon's server, the last server or the agent's own setup is left out on
+    # purpose; in order, as the catalog keeps them.
+    left_out = {
+        "mcp": not kept["mcp_servers"],
+        "memory": limits.bare or DAIMON_SERVER_NAME not in limits.servers,
+        "skills": limits.bare,
     }
-    return target.model_copy(update={**kept, **bare})
+    drops = {*target.declared_drops, *(name for name, gone in left_out.items() if gone)}
+    kept["declared_drops"] = tuple(sorted(drops))
+    if limits.bare:
+        kept.update(system=TEMPORARY_PROMPT, description=None, skills=())
+    return target.model_copy(update=kept)
+
+
+def narrowed_source(source: BackendAgent, limits: HelperLimits) -> BackendAgent:
+    """`source` as a provider other than Claude reads it under `limits`: its spec and each
+    translation of it, so a provider's own checks compare the helper with itself.
+
+    The owner's setup stays whole: consent to a move is pinned to it, not to one job.
+    """
+    spec = source.effective_spec
+    if spec is None:
+        return source
+    return source.model_copy(
+        update={
+            "owner_spec": source.owner_spec or source.ungated_spec or spec,
+            "effective_spec": narrowed_target(spec, limits),
+            "representations": tuple(
+                each.model_copy(
+                    update={
+                        "target": narrowed_target(each.target, limits),
+                        "session_skills": () if limits.bare else each.session_skills,
+                    }
+                )
+                for each in source.representations
+            ),
+        }
+    )
 
 
 def carries_named(target: AgentSpec, limits: HelperLimits) -> bool:
