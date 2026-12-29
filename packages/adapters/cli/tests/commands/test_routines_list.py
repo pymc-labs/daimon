@@ -8,12 +8,33 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from daimon.adapters.cli import main as main_mod
 from daimon.core.errors import UserFacingError
 from daimon.core.stores.routines import create_routine
 from daimon.testing.factories import make_routine, make_tenant
 from rich.console import Console
+from typer.testing import CliRunner
 
 from ..harness import build_cli_runtime
+
+
+def test_list_errors_do_not_write_to_stdout() -> None:
+    result = CliRunner().invoke(
+        main_mod.app,
+        [
+            "routines",
+            "list",
+            "--tenant",
+            "00000000-0000-0000-0000-000000000001",
+            "--json",
+            "--to",
+            "invalid",
+        ],
+        env={"DAIMON_DATABASE__URL": "postgresql+asyncpg://unused:unused@localhost/unused"},
+    )
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "Use --to with --provider" in result.stderr
 
 
 async def test_list_prints_no_text_unless_asked(db_session_factory: Any, tmp_path: Path) -> None:

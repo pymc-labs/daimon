@@ -77,9 +77,16 @@ from daimon.core.routine_service import (
 )
 from daimon.core.routine_service import create_routine as create_routine_checked
 from daimon.core.routines import LEGACY_USE_WORKFLOWS
+from daimon.core.stores import agent_backends
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import dm_enabled
-from daimon.core.stores.domain import SANDBOX_KEY, AnySandboxPin, RoutineRow, stored_pin
+from daimon.core.stores.domain import (
+    SANDBOX_KEY,
+    AgentBackendRevision,
+    AnySandboxPin,
+    RoutineRow,
+    stored_pin,
+)
 from daimon.core.stores.feature_values import list_feature_values
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.routine_move import (
@@ -106,7 +113,8 @@ from daimon.core.stores.routines import (
 from daimon.core.stores.tenants import get_tenant, list_all_tenant_ids
 from daimon.core.workflows import convert
 from daimon.core.workflows.service import WorkflowError
-from mux.contracts.ids import PROVIDERS
+from mux.contracts.ids import PROVIDERS, Provider
+from mux.profiles import backend_profile
 from pydantic import JsonValue, ValidationError
 from rich.console import Console
 from sqlalchemy import text
@@ -171,12 +179,25 @@ async def run_list(
                     session, row, platform=tenant.platform
                 )
                 if target is not None:
-                    item["proposed_provider"] = await routine_fire_provider(
-                        session,
-                        row,
-                        platform=tenant.platform,
-                        agent_provider=target,
+                    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=row.agent_id)
+                    current = await agent_backends.current(session, tenant_id, agent_id)
+                    proposed = AgentBackendRevision(
+                        tenant_id=tenant_id,
+                        agent_id=agent_id,
+                        local=current.local + 1 if current else 1,
+                        backend=cast(Provider, target),
+                        model=None,
+                        profile=backend_profile(cast(Provider, target)),
+                        agent_name=row.agent_name,
+                        preview_digest="routine-list-preview",
+                        digest="routine-list-preview",
+                        previous_local=current.local if current else None,
+                        created_at=datetime.now(UTC),
                     )
+                    async with agent_backends.revision_view(session, proposed):
+                        item["proposed_provider"] = await routine_fire_provider(
+                            session, row, platform=tenant.platform
+                        )
             result.append(item)
     if texts is not None:
         try:
@@ -230,7 +251,7 @@ def list_command(
                 target=to,
             )
 
-    run_cli(work(), console=console)
+    run_cli(work(), console=Console(stderr=True, highlight=False))
 
 
 @routines_app.command("private")
