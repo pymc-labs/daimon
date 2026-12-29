@@ -29,6 +29,14 @@ async def test_due_answers_keep_an_etag_only_for_the_same_github_account(
         now=NOW,
         fresh_until=NOW + timedelta(minutes=75),
     )
+    old_account, _ = await store.load(
+        db_session, tenant_id=tenant.id, accounts={person.id: 9001}, repo_ids={6101}
+    )
+    new_account, _ = await store.load(
+        db_session, tenant_id=tenant.id, accounts={person.id: 9002}, repo_ids={6101}
+    )
+    assert old_account[(person.id, 6101)].level == "write"
+    assert new_account == {}
     assert (
         await store.due_for(
             db_session,
