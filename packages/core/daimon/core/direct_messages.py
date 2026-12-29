@@ -28,7 +28,13 @@ from daimon.core.access_policy import (
 from daimon.core.authz import build_subject
 from daimon.core.confirmation import ConfirmationHook
 from daimon.core.context_prompt import TurnContext
-from daimon.core.continuity.continuation import check_wake_responder
+from daimon.core.continuity.continuation import (
+    HANDOFF_WORK_LEFT_OUT,
+    check_wake_responder,
+    continuation_attended,
+    handoff_work_may_cross,
+    load_asking_agent_id,
+)
 from daimon.core.dm_access import DMS_OFF, dm_agent_of, permits_dm, private_chat_refusal
 from daimon.core.dm_access import SEALED_SINCE_MESSAGE as SEALED_SINCE_MESSAGE
 from daimon.core.dm_access import source_is_sealed as _source_is_sealed
@@ -76,7 +82,7 @@ from daimon.core.stores.direct_messages import (
 )
 from daimon.core.stores.dm_access import set_pick
 from daimon.core.stores.dm_carry_overs import take_carry_over
-from daimon.core.stores.domain import ChatPlatform, Role, TaskContinuationRow
+from daimon.core.stores.domain import ChatPlatform, Role, TaskContinuationRow, ThreadSessionRow
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.slack_turn_contexts import (
     create_slack_turn_context,
@@ -110,7 +116,12 @@ from daimon.core.turn.state import TurnState, extract_final_response
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.turn.unattended import dm_private_run, dm_routine_sandbox, is_provider_turn
 from daimon.core.turn_hold import RequesterOrg
-from daimon.core.turn_origin import render_turn_origin, turn_origin
+from daimon.core.turn_origin import (
+    HandoffNotice,
+    build_handoff_notice,
+    render_turn_origin,
+    turn_origin,
+)
 from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -806,6 +817,7 @@ async def _run_admitted_dm_turn(
     origin: TurnContext = "chat",
     watch_row: TaskContinuationRow | None = None,
     continues: TaskContinuationRow | None = None,
+    handoff: HandoffNotice | None = None,
     confirm_write: ConfirmationHook | None = None,
     approval_host: RoomWriteHost | None = None,
     card_for: DmTurnCard | None = None,
@@ -828,7 +840,8 @@ async def _run_admitted_dm_turn(
     nothing is rendered while the turn runs and the caller delivers the answer;
     with it, the adapter's lifecycle shows progress and may deliver the answer
     itself. A recovery after a dead session renders nothing either way. `continues` is the
-    queued work of the person's own that the turn carries on. Without
+    queued work of the person's own that the turn carries on, unattended when nobody waits on
+    it (`continuation_attended`), and `handoff` says who handed it over. Without
     `confirm_write` a write that needs approval is refused, as on any surface with
     no card. `request_text` is the person's own words, for the turn's MCP context, and
     `request_ref` their message's id; `platform_channel_id` and `platform_message_id`
@@ -837,6 +850,9 @@ async def _run_admitted_dm_turn(
     With `may_end_empty` a turn that ends without text returns empty text, which the
     routine outbox posts nowhere; every other caller gets a placeholder to show.
     """
+    unattended = watch_row is not None or (
+        continues is not None and not continuation_attended(continues)
+    )
     async with (
         destination if destination is not None else nullcontext(),
         turn_origin(
@@ -849,7 +865,7 @@ async def _run_admitted_dm_turn(
             responder_ma_agent_id=prepared.admission.agent.id,
             responder_name=prepared.admission.agent.name,
             role=Role.ADMIN if prepared.admission.is_platform_admin else Role.USER,
-            attended=origin != "routine",
+            attended=origin != "routine" and (continues is None or not unattended),
             sender_foreign=prepared.admission.hold is not None and prepared.admission.hold.client,
             shared_channel=prepared.admission.shared_channel,
             platform_channel_id=platform_channel_id,
@@ -864,6 +880,7 @@ async def _run_admitted_dm_turn(
             features=prepared.admission.features,
             daimon_tools=prepared.admission.toolset.daimon_tools,
             private=origin == "routine" and dm_private_run.get(),
+            handoff=handoff,
         )
         user_message = f"{controls}\n{prompt}"
 
@@ -894,10 +911,15 @@ async def _run_admitted_dm_turn(
                 cancel=cancel,
                 reseed_user_message=reseed,
                 recovery_lifecycle=lambda _: _CollectReply(),
-                origin=origin,
+                origin="handoff" if handoff is not None else origin,
                 deadline=deadline,
-                attended=False if watch_row is not None else None,
+                attended=False if unattended else None,
                 watch_row=watch_row,
+                job_row=(
+                    continues
+                    if continues is not None and continues.reason == "job_finished"
+                    else None
+                ),
                 confirm_write=confirm_write,
                 room_write=approval_host,
             )
@@ -1017,10 +1039,12 @@ async def reply_to_dm_result(
     `groups` (`lookup_dm_groups`); Discord rechecks them in `require_dm_delivery`.
 
     `continues` is the queued work this turn carries on after a request card
-    (`continuity.private_chats`), with `text` its seed and `message_id` its key. The person
-    wrote nothing, so the turn has no message to act for them by, and it runs only as the
-    agent that asked.
+    or a finished job (`continuity.private_chats`), with `text` its seed and `message_id` its
+    key. The person wrote nothing, so the turn has no message to act for them by, it is
+    admitted as that work is in a thread, and it runs only as the agent the work is for.
+    Nobody answers a card in a turn nobody waits on, so that one gets no approvals.
     """
+    attended = None if continues is None else continuation_attended(continues)
     async with owner_dm_turn(deps, platform=platform, owner=external_user_id, wait=True) as fence:
         now = datetime.now(UTC)
         async with deps.sessionmaker.begin() as session:
@@ -1059,7 +1083,8 @@ async def reply_to_dm_result(
                 requester_org=requester_org,
                 platform=platform,
                 external_user_id=external_user_id,
-                origin="chat",
+                origin="chat" if continues is None else continues.reason,
+                attended=attended,
                 channel_id=conversation.channel_id,
                 thread_id=conversation.scope_id,
                 role=role,
@@ -1091,13 +1116,27 @@ async def reply_to_dm_result(
                     user_id=conversation.external_user_id,
                     groups=groups,
                 )
+            left: ThreadSessionRow | None = None
             if continues is not None:
+                # Read before the bind, which supersedes the session of an agent that left.
+                async with deps.sessionmaker() as session:
+                    left = await get_live_thread_session(
+                        session,
+                        tenant_id=conversation.tenant_id,
+                        platform=platform,
+                        thread_id=conversation.scope_id,
+                        account_id=conversation.account_id,
+                    )
+                    asking = await load_asking_agent_id(
+                        session, continues, live_ma_agent_id=left.ma_agent_id if left else None
+                    )
                 check_wake_responder(
                     reason=continues.reason,
                     target_ma_agent_id=continues.target_ma_agent_id,
                     target_name=continues.target_name,
                     admitted_ma_agent_id=admission.agent.id,
                     admitted_name=admission.agent.name,
+                    asking_ma_agent_id=asking,
                 )
             if on_agent is not None:
                 await on_agent(admission.agent.name)
@@ -1134,6 +1173,18 @@ async def reply_to_dm_result(
                 await _quarantine(deps, conversation)
                 raise
             bound = True
+            handoff: HandoffNotice | None = None
+            if continues is not None and continues.reason == "task_handoff":
+                if not handoff_work_may_cross(continues, destination=prepared.space_binding):
+                    text = HANDOFF_WORK_LEFT_OUT
+                config = left.effective_config if left is not None else None
+                handoff = build_handoff_notice(
+                    from_name=config.agent_name if config is not None else None,
+                    from_ma_agent_id=left.ma_agent_id if left is not None else None,
+                    requested_by="the requester",
+                    requested_work=text,
+                    transfer_kind=prepared.continuity.transfer_kind,
+                )
             previous = [
                 TranscriptTurn(
                     role="user" if item["role"] == "user" else "agent", text=item["text"]
@@ -1176,13 +1227,18 @@ async def reply_to_dm_result(
                 destination=_dm_destination(deps, conversation, admission.slack_turn_context_id),
                 on_sealed=lambda: _quarantine(deps, conversation),
                 confirm_write=(
-                    confirmation_for(prepared.admission) if confirmation_for is not None else None
+                    confirmation_for(prepared.admission)
+                    if confirmation_for is not None and attended is not False
+                    else None
                 ),
                 approval_host=(
-                    approval_host_for(conversation) if approval_host_for is not None else None
+                    approval_host_for(conversation)
+                    if approval_host_for is not None and attended is not False
+                    else None
                 ),
                 card_for=card_for(conversation) if card_for is not None else None,
                 continues=continues,
+                handoff=handoff,
                 request_text=text if continues is None else None,
                 request_ref=message_id,
                 platform_channel_id=platform_channel_id,

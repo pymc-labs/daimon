@@ -5,10 +5,12 @@ Every row is real: the conversation, the card, the membership rule. Only Discord
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -21,17 +23,20 @@ from daimon.adapters.discord.posted_controls.host_call import HostCallControl
 from daimon.adapters.discord.posted_controls.view import build_card_view
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.workflow_cards import WorkflowCardControl
+from daimon.core.config import LongJobsSettings, McpSettings
 from daimon.core.connections.model import Person
+from daimon.core.continuity.wakes import poll_wakes_once
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.discord_card import component_text
 from daimon.core.host_calls import card_custom_id, requested_call_card
+from daimon.core.long_job_models import LongJob, LongJobManifest
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.posted_controls import card_for_request
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import host_call_cards
+from daimon.core.stores import host_call_cards, long_jobs
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.agent_files import list_agent_files
 from daimon.core.stores.credential_requests import create_credential_request
@@ -40,13 +45,29 @@ from daimon.core.stores.direct_messages import (
     set_dm_enabled,
     start_conversation,
 )
-from daimon.core.stores.domain import CredentialRequestRow, Role
+from daimon.core.stores.domain import (
+    ContinuationReason,
+    CredentialRequestRow,
+    FeatureTarget,
+    Role,
+)
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.tool_safety import ToolCall
 from daimon.core.workflows import chat_cards
-from daimon.testing.connect_contract import AGENT, PrivateRooms, Who, private_rooms
+from daimon.testing.connect_contract import (
+    AGENT,
+    ANSWER,
+    PrivateRooms,
+    Who,
+    private_rooms,
+)
 from daimon.testing.factories import make_tenant
 from daimon.testing.workflows import make_settings, make_world
+from pydantic import HttpUrl, SecretStr
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import make_bot
@@ -72,6 +93,9 @@ class Dm:
     members: dict[str, Membership]
     #: The edits of pressed messages, as the text they show.
     edits: list[str]
+    #: Maya's direct message as Discord hands it to the bot, and what a notice there says.
+    channel: MagicMock
+    notices: list[str]
 
     @property
     def chat(self) -> DirectMessageRow:
@@ -80,6 +104,19 @@ class Dm:
     @property
     def sessions(self) -> async_sessionmaker[AsyncSession]:
         return self.bot.runtime.sessionmaker
+
+    async def poll(self) -> list[str]:
+        """The answers posted when the bot looks for work that is due."""
+        before = len(self.channel.send.call_args_list)
+        await poll_wakes_once(
+            self.sessions, platform="discord",
+            open_thread=self.bot._open_wake_thread, now=datetime.now(UTC),  # pyright: ignore[reportPrivateUsage]
+        )  # fmt: skip
+        while tasks := list(self.bot._bg_tasks):  # pyright: ignore[reportPrivateUsage]
+            await asyncio.gather(*tasks)
+        sends = self.channel.send.call_args_list[before:]
+        said = [text for call in sends if (text := call.kwargs.get("content") or "")]
+        return [text.split("\n-# ")[0] for text in said]
 
     def interaction(self, user: int, view: discord.ui.LayoutView) -> Any:
         message = posted(view=view, id=MESSAGE)
@@ -136,14 +173,17 @@ async def dm(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> Async
 
     resolver = CachedMembershipResolver(member)
     turns = replace(rooms.turns, membership_resolver=resolver)
+    # A server nobody runs: an approved call reaches for it, and says it could not.
+    mcp = McpSettings(public_url=HttpUrl("http://127.0.0.1:9/mcp"), jwt_secret=SecretStr("s" * 32))
     runtime = DiscordRuntime(
-        settings=make_settings(), anthropic=turns.anthropic, sessionmaker=sessions,
+        settings=make_settings().model_copy(update={"mcp": mcp}), anthropic=turns.anthropic, sessionmaker=sessions,
         notebook_rate_limiter=RateLimiter(max_requests=999), billing_config=None,
         deployment_default=DeploymentDefault(), resolver_cache=new_resolver_cache(),
         turn_deps=turns,
     )  # fmt: skip
     bot = make_bot(runtime)
-    bot.runtime, bot.membership_resolver = runtime, resolver
+    bot.runtime = runtime
+    bot.membership_resolver = resolver  # pyright: ignore[reportAttributeAccessIssue]
     guild = MagicMock(spec=discord.Guild, id=GUILD)
     guild.name = "Acme"
     bot._connection._guilds = {GUILD: guild}  # pyright: ignore[reportPrivateUsage]
@@ -156,7 +196,16 @@ async def dm(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> Async
 
     bot.http.edit_message = edited  # type: ignore[method-assign]
     bot.http.get_message = AsyncMock(return_value=posted_data())  # type: ignore[method-assign]
-    yield Dm(bot, rooms, tenant.id, members, edits)
+    channel, maya = MagicMock(spec=discord.DMChannel, id=CHANNEL), MagicMock(spec=discord.User)
+    maya.id, notices = MAYA, list[str]()
+
+    async def told(*, view: discord.ui.LayoutView, **_: object) -> None:
+        notices.append("\n".join(component_text(view.to_components())))
+
+    channel.send = AsyncMock(return_value=MagicMock(spec=discord.Message, id=555))
+    maya.create_dm, maya.send = AsyncMock(return_value=channel), told
+    bot.fetch_user = AsyncMock(return_value=maya)  # type: ignore[method-assign]
+    yield Dm(bot, rooms, tenant.id, members, edits, channel, notices)
 
 
 async def replaced(dm: Dm) -> None:
@@ -341,3 +390,129 @@ async def test_a_workflow_card_in_a_dm_acts_only_for_someone_in_its_server_now(
         assert sent and "Server: Acme" in sent[0], (dm.edits, sent)
     else:
         assert "Server: Acme" in dm.edits[-1] and "Paused" in dm.edits[-1], dm.edits
+
+
+# --- going on: what a card or a finished job lets the agent do next ---
+
+
+async def queued(dm: Dm, reason: ContinuationReason, *, attended: bool = True) -> uuid.UUID:
+    """Work that waits for Maya's private chat, as the code that queues `reason` writes it."""
+    key = uuid.uuid4()
+    async with dm.sessions.begin() as session:
+        await record_continuation(
+            session, tenant_id=dm.tenant_id, platform="discord", parent_channel_id=str(CHANNEL),
+            thread_id=dm.chat.scope_id, requester_account_id=dm.chat.account_id,
+            requester_external_user_id=str(MAYA), target_ma_agent_id=AGENT, target_name="helper",
+            reason=reason, idempotency_key=key, requested_work="log my hours", attended=attended,
+            available_at=None if reason == "task_handoff" else datetime.now(UTC),
+        )  # fmt: skip
+    return key
+
+
+async def finished_job(dm: Dm) -> None:
+    now = datetime.now(UTC)
+    limits = LongJobsSettings()
+    job = LongJob(
+        id=uuid.uuid4(), tenant_id=dm.tenant_id, owner_account_id=dm.chat.account_id,
+        owner_external_user_id=str(MAYA), agent_id=AGENT, agent_name="helper", agent_version=1,
+        environment_id="env_a", environment_updated_at=now, platform="discord",
+        parent_channel_id=str(CHANNEL), thread_id=dm.chat.scope_id, parent_session_id="ses_a",
+        tool_use_id="tool_a", command="sleep 600", title="fit", deadline_minutes=60,
+        max_usd=Decimal("5"), state="queued", version=0, created_at=now,
+    )  # fmt: skip
+    async with dm.sessions.begin() as session:
+        await set_feature_value(
+            session, tenant_id=dm.tenant_id, target=FeatureTarget("workspace"), key="long_jobs",
+            value="on", set_by=None, surface="chat",
+        )  # fmt: skip
+        await long_jobs.register(session, job, ceilings=limits)
+        [running] = await long_jobs.claim(
+            session, tenant_id=dm.tenant_id, owner="executor", now=now, ceilings=limits
+        )
+        assert await long_jobs.finish(
+            session, running, state="succeeded", now=now,
+            manifest=LongJobManifest(exit_code=0, summary="r2 is 0.93", output_files=[]),
+        ), "the job ends"  # fmt: skip
+
+
+async def pressed_approval(dm: Dm) -> None:
+    await (await approval(dm)).press(MAYA)
+
+
+async def saved_key(dm: Dm) -> None:
+    await (await key_form(dm)).press(MAYA)
+
+
+async def github_ready(dm: Dm) -> None:
+    await queued(dm, "github_access_ready")
+
+
+async def handed_over(dm: Dm) -> None:
+    await queued(dm, "task_handoff")
+
+
+@pytest.mark.parametrize(
+    ("start", "told"),
+    [
+        (pressed_approval, "delete_allowance"),
+        (saved_key, "log my hours"),
+        (github_ready, "log my hours"),
+        (finished_job, "r2 is 0.93"),
+        (handed_over, "log my hours"),
+    ],
+    ids=lambda value: getattr(value, "__name__", ""),
+)
+async def test_the_agent_goes_on_in_the_dm_once_with_what_waited(
+    dm: Dm, start: Callable[[Dm], Awaitable[None]], told: str
+) -> None:
+    await start(dm)
+    answers = await dm.poll()
+    assert answers == [ANSWER], (answers, dm.notices, dm.channel.send.call_args_list)
+    [asked] = dm.rooms.asked()
+    assert told in asked, asked
+    assert await dm.poll() == [] and len(dm.rooms.asked()) == 1, "and only once"
+
+
+async def _left(dm: Dm) -> None:
+    dm.members[str(MAYA)] = Membership(is_member=False)
+
+
+async def _dms_off(dm: Dm) -> None:
+    async with dm.sessions.begin() as session:
+        await set_dm_enabled(session, tenant_id=dm.tenant_id, enabled=False)
+
+
+@pytest.mark.parametrize("start", [pressed_approval, finished_job], ids=lambda s: s.__name__)
+@pytest.mark.parametrize("end", [replaced, _left, _dms_off], ids=lambda end: end.__name__)
+async def test_nothing_goes_on_where_the_person_may_not_read_it_any_more(
+    dm: Dm, start: Callable[[Dm], Awaitable[None]], end: Callable[[Dm], Awaitable[None]]
+) -> None:
+    await start(dm)
+    await end(dm)
+    assert await dm.poll() == [] and dm.rooms.asked() == [], "no turn runs"
+    assert not dm.channel.send.called, "and nothing is posted"
+
+
+@pytest.mark.parametrize("start", [pressed_approval, finished_job], ids=lambda s: s.__name__)
+async def test_work_waits_while_membership_cannot_be_read_and_runs_after(
+    dm: Dm, start: Callable[[Dm], Awaitable[None]]
+) -> None:
+    await start(dm)
+    dm.members[str(MAYA)] = Membership()
+    assert await dm.poll() == [] and dm.rooms.asked() == [], "an unread membership runs nothing"
+    dm.members[str(MAYA)] = Membership(is_member=True)
+    async with dm.sessions.begin() as session:
+        due = {"due": datetime.now(UTC)}  # its wait is over
+        await session.execute(text("UPDATE task_continuations SET available_at = :due"), due)
+    assert await dm.poll() == [ANSWER], dm.notices
+    assert len(dm.rooms.asked()) == 1, "it was not lost, and runs once"
+
+
+async def test_a_finished_jobs_report_may_not_ask_for_an_approval(dm: Dm) -> None:
+    """Nobody waits on it, so a call that needs a yes is refused and no card is posted."""
+    await finished_job(dm)
+    dm.rooms.calls.append(
+        ToolCall(tool_use_id="tu_1", server_name="issues", tool_name="create_issue", input={})
+    )
+    assert await dm.poll() == [ANSWER], dm.notices
+    assert dm.rooms.answers() == ["deny"], dm.rooms.answers()
