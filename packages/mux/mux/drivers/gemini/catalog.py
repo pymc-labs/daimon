@@ -140,6 +140,12 @@ def verify_definition(observed: Object, expected: Object) -> None:
             )
 
 
+def creation_digest(spec: AgentSpec, definition: Object) -> str:
+    return request_digest(
+        {"kind": MODE, "spec": spec.model_dump(mode="json"), "definition": definition}
+    )
+
+
 class GeminiCatalogAdapter(GeminiAgents):
     """Native resource ports plus independent readback for NeutralResourceHost.
 
@@ -218,9 +224,13 @@ class GeminiCatalogAdapter(GeminiAgents):
                 id_,
                 authenticated_mcp=self._mcp_secrets is not None,
             )
-            digest = request_digest(
-                {"kind": MODE, "spec": spec.model_dump(mode="json"), "definition": definition}
-            )
+            digest = creation_digest(spec, definition)
+            begun = records.creations.get((*owner(scope), key))
+            for base in PRIOR_BASE_AGENTS:
+                # Begun before the base agent moved: it goes on with the one it began on.
+                earlier = {**definition, "base_agent": base}
+                if begun is not None and begun[1] == creation_digest(spec, earlier):
+                    definition, digest = earlier, begun[1]
             prior = self._creation(records, scope, key, digest)
             if prior is not None and prior != id_:
                 raise ProviderError(

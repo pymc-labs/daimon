@@ -19,7 +19,9 @@ from mux.contracts.resources import (
     ToolSpec,
 )
 from mux.drivers.gemini import GeminiCatalogAdapter, GeminiManagedAgents
-from mux.drivers.gemini.core import GeminiAgents
+from mux.drivers.gemini.catalog import creation_digest
+from mux.drivers.gemini.core import GeminiAgents, compile_agent
+from mux.drivers.gemini.mcp_auth import validate_intent
 from mux.drivers.gemini.transport import Object
 from mux.errors import OperationConflict, ProviderError, ScopeViolation, UnsupportedCapability
 from mux.profiles.gemini import OPT_IN_MODELS
@@ -412,6 +414,31 @@ async def test_an_agent_made_on_an_earlier_base_agent_keeps_it(
     else:
         with pytest.raises(ProviderError, match="catalog_compiler_drift"):
             await case.driver.agents.retrieve(SCOPE, made.ref)
+
+
+async def test_a_create_begun_on_an_earlier_base_agent_finishes_on_it(case: Case) -> None:
+    """A restart mid-create across the move keeps the base agent Google already holds."""
+    case.wire.lose_post = True
+    with pytest.raises(ProviderError):
+        await case.driver.agents.create(SCOPE, spec(), key="begun")
+    async with case.storage.transaction() as records:
+        ((key, (principal, _, id_)),) = records.creations.items()
+        held = {**case.wire.agents[id_], "base_agent": "antigravity-preview-05-2026"}
+        records.creations[key] = principal, creation_digest(spec(), held), id_
+    case.wire.agents[id_] = held
+    made = await case.driver.agents.create(SCOPE, spec(), key="begun")
+    assert (await case.driver.agents.retrieve(SCOPE, made.ref)).ref == made.ref
+
+
+def test_a_thread_saved_on_an_earlier_base_agent_moves_to_the_current_one() -> None:
+    """Its next turn sends BASE_AGENT. Nothing else may differ, and no unknown agent."""
+    helium = ModelRef(provider="gemini", id="gemini-helium")
+    expected = compile_agent(spec().model_copy(update={"model": helium}))
+    old = {**expected, "agent": "antigravity-preview-05-2026"}
+    validate_intent(old, expected, (), enabled=False)
+    for saved in ({**old, "system_instruction": "changed"}, {**old, "agent": "antigravity-x"}):
+        with pytest.raises(UnsupportedCapability, match="changed_mcp_request_intent"):
+            validate_intent(saved, expected, (), enabled=False)
 
 
 async def test_local_bundle_drift_refuses_before_native_read(case: Case) -> None:

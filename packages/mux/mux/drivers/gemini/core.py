@@ -126,7 +126,7 @@ from mux.state.operations import SendClaimed, request_digest
 from mux.state.store import StateStore
 
 BASE_AGENT = "antigravity-preview-09-2026"
-#: Earlier base agents. A named agent Google holds on one keeps it until it is made again.
+#: Earlier base agents. A named agent Google holds on one keeps it; a thread moves on.
 PRIOR_BASE_AGENTS = ("antigravity-preview-05-2026",)
 INTERACTION_READ_RETRY_DELAYS_S = (0.5, 1.0, 2.0, 4.0, 8.0)
 """Bounded (at most ~15.5s, jittered) backoff for transient 5xx/network failures
