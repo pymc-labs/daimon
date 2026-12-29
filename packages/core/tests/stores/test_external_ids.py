@@ -633,6 +633,9 @@ async def test_pending_pairing_lands_before_an_imported_github_tie(
     answer = await github_person_identity.resolve(db_session, account_id=account.id)
     assert answer is not None and answer.github_user_id == 999
     assert await store.get(db_session, account_id=account.id, kind=GITHUB) is None
+    assert not await store.held(
+        db_session, tenant_id=tenant.id, platform="discord", platform_user_id="person"
+    ), "an imported tie displaced by a pairing must not stay pending"
 
 
 @pytest.mark.parametrize(
