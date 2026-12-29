@@ -105,6 +105,7 @@ def test_an_archive_that_unpacks_past_the_limit_is_refused_as_it_is_read() -> No
 @pytest.mark.parametrize(
     "data",
     [b"", b"not an archive", b"\x1f\x8b" + b"\0" * 20, _archive(("a", b"x")).getvalue()[:-12]],
+    ids=["empty", "plain text", "gzip header only", "cut short"],
 )
 def test_anything_that_is_not_an_archive_raises_the_one_error(data: bytes) -> None:
     with pytest.raises(BadArchiveError):
