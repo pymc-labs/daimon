@@ -321,6 +321,7 @@ async def test_an_expired_form_in_a_dm_says_so_on_the_form_and_loses_its_buttons
     interaction = _interaction(user_id=_REQUESTER_ID, client=_fake_bot(db_session_factory))
     form = card_view("Tell us about it", controls=card_rows([discord.ui.Button(label="Next")]))
     interaction.guild_id, interaction.message = None, posted(view=form, id=int(_MESSAGE_ID))
+    interaction.original_response = AsyncMock(return_value=interaction.message)
     item = await WizardNavButton.from_custom_id(
         interaction, MagicMock(), _nav_match(row.id, "next")
     )

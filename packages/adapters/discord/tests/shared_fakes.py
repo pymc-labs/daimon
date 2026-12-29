@@ -143,8 +143,13 @@ def posted(
 def press(message, *, guild_id=None, acknowledged=False):
     it = MagicMock(spec=discord.Interaction, guild_id=guild_id, message=message)
     it.response.is_done = MagicMock(return_value=acknowledged)
+
+    def taken(*_args, **_kwargs):
+        it.response.is_done.return_value = True
+
     for call in ("defer", "send_message", "edit_message"):
-        setattr(it.response, call, AsyncMock())
+        setattr(it.response, call, AsyncMock(side_effect=taken))
+    it.original_response = AsyncMock(return_value=message)
     it.edit_original_response = AsyncMock()
     it.followup.send = AsyncMock()
     return it

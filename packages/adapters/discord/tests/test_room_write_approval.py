@@ -204,14 +204,17 @@ class PrivateTransport(DiscordTransport, discord.DMChannel):
         self.recipients = []
 
     def click(self, button, *, user=55, guild=None, channel=33, message=None):
+        pressed = self.message if message is None else SimpleNamespace(id=message, content="")
         return SimpleNamespace(
             type=discord.InteractionType.component,
             guild_id=guild,
             channel_id=channel,
-            message=self.message if message is None else SimpleNamespace(id=message, content=""),
+            message=pressed,
             user=SimpleNamespace(id=user),
             data={"custom_id": button.custom_id, "component_type": 2},
             response=_response(),
+            original_response=AsyncMock(return_value=pressed),
+            edit_original_response=AsyncMock(),
         )
 
 
@@ -2148,7 +2151,7 @@ async def test_private_card_is_answered_from_its_own_channel(card_case, answer_i
                 refusal = click.response.send_message.await_args.kwargs
                 assert refusal["ephemeral"] is True and expected in _text(refusal["view"])
             else:  # in a private chat the refusal is a line on the pressed message
-                assert expected in click.response.edit_message.await_args.kwargs["content"]
+                assert expected in click.edit_original_response.await_args.kwargs["content"]
             assert (await card.stored()).status == "pending"
         click = await card.press(enabled[answer_index])
         click.response.defer.assert_awaited_once()
@@ -2194,7 +2197,7 @@ async def test_startup_closes_an_open_private_card(card_case):
     assert "This request has ended." in _text(view) and not _buttons(view)
     click = card.transport.click(_buttons(active)[0])
     assert await restarted.handle_press(click)
-    edit = click.response.edit_message.await_args.kwargs
+    edit = click.edit_original_response.await_args.kwargs
     assert "This request has ended. Ask again." in edit["content"] and edit["view"] is None
     assert (await card.stored()).status == "pending"
 

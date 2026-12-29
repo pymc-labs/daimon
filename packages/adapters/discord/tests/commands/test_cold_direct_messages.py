@@ -63,8 +63,8 @@ class Screen:
         self.edits.append((message_id, view))
         return SimpleNamespace(id=message_id)
 
-    def view(self, message_id=888):
-        return [view for at, view in self.edits if at == message_id][-1]
+    def view(self, message_id=888, before=None):
+        return [before, *(view for at, view in self.edits if at == message_id)][-1]
 
     def said(self, message_id=888):
         """Every text the message showed, in order."""
@@ -290,7 +290,8 @@ def interaction(message_id=888, user=999, route=555, channel=None, guild_id=None
     it.channel = channel if channel is not None else dm_channel(route)
     it.channel.id = route
     it.channel_id = route
-    it.message = None if message_id is None else card_message(message_id, change_card("A card"))
+    posted = change_card("A card")
+    it.message = None if message_id is None else card_message(message_id, posted)
     answered = []
     it.response.is_done = lambda: bool(answered)
     screen = getattr(it.channel, "screen", None)
@@ -307,11 +308,15 @@ def interaction(message_id=888, user=999, route=555, channel=None, guild_id=None
     async def edit(*, view, **_):
         return await screen.put(COMMAND if message_id is None else message_id, view)
 
+    async def now():
+        return card_message(message_id, screen.view(message_id, posted))
+
     it.response.defer = AsyncMock(side_effect=quietly)
     it.response.send_message = AsyncMock(side_effect=quietly)
     it.response.send_modal = AsyncMock(side_effect=quietly)
     it.response.edit_message = AsyncMock(side_effect=respond)
     it.edit_original_response = AsyncMock(side_effect=edit)
+    it.original_response = AsyncMock(side_effect=now)
     it.followup = MagicMock()
     it.followup.send = AsyncMock()
     return it

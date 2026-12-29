@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import discord
 import pytest
@@ -202,7 +203,8 @@ async def test_a_press_that_cannot_go_on_in_a_dm_says_so_under_the_card(
     interaction = SimpleNamespace(
         client=SimpleNamespace(runtime=runtime, _channel_by_id=None, guilds=[]),
         guild_id=None, channel=channel, channel_id=5, user=SimpleNamespace(id=7), message=message,
-        response=SimpleNamespace(is_done=lambda: False, edit_message=edit),
+        response=SimpleNamespace(is_done=lambda: False, defer=AsyncMock()),
+        original_response=AsyncMock(return_value=message), edit_original_response=edit,
     )  # fmt: skip
     button = discord.ui.Button[discord.ui.LayoutView](custom_id=f"wfc:{uuid.uuid4()}:decline")
     await WorkflowCardControl(button).callback(cast("Any", interaction))

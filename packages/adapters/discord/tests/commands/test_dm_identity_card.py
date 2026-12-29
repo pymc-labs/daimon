@@ -590,7 +590,8 @@ async def test_changing_twice_is_never_refused_and_a_flood_is_answered(real_dm):
         await pick(panel, label, msg.channel)
         assert is_card(msg.channel.screen.view(), label)
     refused = await press_change(real_dm.cog, msg.channel)
-    assert msg.channel.screen.said()[-1] == f"A card\n{module._TOO_FAST_NOTICE}"
+    card, told = msg.channel.screen.said()[-2:]
+    assert told == f"{card}\n{module._TOO_FAST_NOTICE}"
     refused.response.send_message.assert_not_awaited()
 
 

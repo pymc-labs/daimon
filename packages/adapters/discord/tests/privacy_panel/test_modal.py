@@ -165,7 +165,6 @@ async def test_on_submit_with_mismatched_username_does_not_call_purge(
         "That isn't your username, so nothing was deleted.\n\n"
         "To try again, press confirm and type `carlos`.",
     )
-    interaction.response.defer.assert_not_awaited()
 
 
 async def test_on_submit_with_matching_username_calls_purge_account_with_anthropic_client(

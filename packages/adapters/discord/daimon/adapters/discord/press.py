@@ -46,24 +46,23 @@ async def tell_presser(
     text: str,
     *,
     title: str | None = None,
-    fresh: bool = False,
     done: bool = False,
     theirs: bool = False,
 ) -> None:
     """Say `text` to the presser: under the pressed message in a direct message, which keeps
     its buttons, and in a server as a notice only they see. `theirs` says that nobody else
     sees the pressed message, so a server's takes the line too. `done` is for the last word
-    of a form that worked: the message then loses its buttons.
-
-    `fresh` is for a press that already changed its message (a card redrawn): the line then
-    goes under the message as it is now, not as the press found it, which would bring the
-    old words back."""
-    message = interaction.message if theirs else pressed_in_dm(interaction)
-    if message is not None:
+    of a form that worked: the message then loses its buttons."""
+    if (interaction.message if theirs else pressed_in_dm(interaction)) is not None:
         try:
-            if fresh and interaction.response.is_done():
-                message = await interaction.original_response()
-            await _edit_pressed(interaction, _with_line(message, text, done=done))
+            if not interaction.response.is_done():
+                await interaction.response.defer()
+            # The message as it is now. It may have changed since the press (an answer, a card
+            # redrawn), and the one the press carries would bring the old words back.
+            now = await interaction.original_response()
+            await interaction.edit_original_response(
+                **_with_line(now, text, done=done), allowed_mentions=_NONE
+            )
             return
         except discord.HTTPException as err:  # too long with the line, or already deleted
             log.info("discord.press.line_not_shown", status=err.status, code=err.code)
@@ -84,13 +83,6 @@ async def tell_expired(interaction: discord.Interaction[Any], text: str) -> None
     else:
         words = f"**{NOT_ANSWERED_HEADLINE}**\n{NOT_ANSWERED_FOOTER}"
         await tell_presser(interaction, words, done=True)
-
-
-async def _edit_pressed(interaction: discord.Interaction[Any], edit: dict[str, Any]) -> None:
-    if interaction.response.is_done():
-        await interaction.edit_original_response(**edit, allowed_mentions=_NONE)
-    else:
-        await interaction.response.edit_message(**edit, allowed_mentions=_NONE)
 
 
 def _with_line(message: discord.Message, text: str, *, done: bool) -> dict[str, Any]:

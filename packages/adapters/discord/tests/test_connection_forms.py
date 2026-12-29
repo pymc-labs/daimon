@@ -150,6 +150,7 @@ class Scene:
             interaction.guild_id = interaction.guild = None
             # A form sent from the card's button still carries the card it came from.
             interaction.message = posted(view=card_view("The card"), id=444)
+            interaction.original_response = AsyncMock(return_value=interaction.message)
             interaction.channel_id = private
             interaction.channel = MagicMock(spec=discord.DMChannel)
         interaction.response.is_done = MagicMock(return_value=False)

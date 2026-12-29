@@ -349,7 +349,7 @@ class _DiscordCredentialPort:
         return is_credential_interaction_valid(self.interaction, row)
 
     async def reply(self, text: str) -> None:
-        await tell_presser(self.interaction, text, fresh=True)
+        await tell_presser(self.interaction, text)
 
     async def edit_card(
         self, row: CredentialRequestRow, state: CardState, **card: Unpack[CardEdit]
@@ -398,18 +398,16 @@ class EnvCredentialModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         if not is_credential_interaction_valid(interaction, self._row):
-            await tell_presser(interaction, _NO_LONGER_VALID, fresh=True)
+            await tell_presser(interaction, _NO_LONGER_VALID)
             return
         raw_value = str(self.value_input.value or "")
 
         if not raw_value.strip():
-            await tell_presser(interaction, "Key value cannot be empty — try again.", fresh=True)
+            await tell_presser(interaction, "Key value cannot be empty — try again.")
             return
         if len(raw_value.encode()) > MAX_SECRET_VALUE_BYTES:
             await tell_presser(
-                interaction,
-                f"Key value is too large. Max {MAX_SECRET_VALUE_BYTES} bytes.",
-                fresh=True,
+                interaction, f"Key value is too large. Max {MAX_SECRET_VALUE_BYTES} bytes."
             )
             return
 
@@ -422,9 +420,7 @@ class EnvCredentialModal(discord.ui.Modal):
         is_admin = await is_guild_admin(interaction, action=None)  # pyright: ignore[reportArgumentType]
         name_problem = env_name_problem(self._row.target, is_admin=is_admin)
         if name_problem is not None:
-            await tell_presser(
-                interaction, _env_name_refusal(self._row.target, name_problem), fresh=True
-            )
+            await tell_presser(interaction, _env_name_refusal(self._row.target, name_problem))
             return
 
         async def replacement_refused() -> bool:
@@ -478,16 +474,14 @@ class EnvFileModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         if not is_credential_interaction_valid(interaction, self._row):
-            await tell_presser(interaction, _NO_LONGER_VALID, fresh=True)
+            await tell_presser(interaction, _NO_LONGER_VALID)
             return
         agent_name = _agent_name(self._row)
 
         uploads = self.file_input.values
         if not uploads:
             await tell_presser(
-                interaction,
-                f"No file arrived. Upload a .env file to add keys to {agent_name}.",
-                fresh=True,
+                interaction, f"No file arrived. Upload a .env file to add keys to {agent_name}."
             )
             return
         upload = uploads[0]
@@ -497,16 +491,13 @@ class EnvFileModal(discord.ui.Modal):
             await tell_presser(
                 interaction,
                 render_env_import_rejected("file_too_large", (), target_name=agent_name),
-                fresh=True,
             )
             return
         try:
             raw = await upload.read()
         except discord.HTTPException:
             _log.warning("credential_modal.env_file_download_failed", size=upload.size)
-            await tell_presser(
-                interaction, "I could not read that file. Upload it again.", fresh=True
-            )
+            await tell_presser(interaction, "I could not read that file. Upload it again.")
             return
         try:
             entries = parse_env_file(
@@ -521,7 +512,6 @@ class EnvFileModal(discord.ui.Modal):
                 render_env_import_rejected(
                     rejected.rejection, rejected.problems, target_name=agent_name
                 ),
-                fresh=True,
             )
             return
 
@@ -584,7 +574,7 @@ class SkillRepoModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         if not is_credential_interaction_valid(interaction, self._row):
-            await tell_presser(interaction, _NO_LONGER_VALID, fresh=True)
+            await tell_presser(interaction, _NO_LONGER_VALID)
             return
 
         if await refuse_if_shared_and_not_admin_for_request(
@@ -605,7 +595,7 @@ class SkillRepoModal(discord.ui.Modal):
 
         pat = str(self.pat_in.value or "").strip()
         if not pat:
-            await tell_presser(interaction, "Enter a GitHub token.", fresh=True)
+            await tell_presser(interaction, "Enter a GitHub token.")
             return
 
         agent = await resolve_credential_target(interaction, runtime=self._runtime, row=self._row)
@@ -621,10 +611,10 @@ class SkillRepoModal(discord.ui.Modal):
                 location_verified=is_credential_interaction_valid(interaction, self._row),
             )
         except FormPinRefused as refused:
-            await tell_presser(interaction, refused.refusal, fresh=True)
+            await tell_presser(interaction, refused.refusal)
             return
         if consumed_row is None:
-            await tell_presser(interaction, _NO_LONGER_VALID, fresh=True)
+            await tell_presser(interaction, _NO_LONGER_VALID)
             return
 
         async with guard_credential_save(
@@ -669,7 +659,6 @@ class SkillRepoModal(discord.ui.Modal):
                             interaction,
                             f"That token cannot read `{normalize_owner_repo(url)}`. "
                             "Nothing was stored. Try again using the same form.",
-                            fresh=True,
                         )
                         return
                     # Reuse the repo kind's resolver rather than calling
@@ -715,9 +704,7 @@ class SkillRepoModal(discord.ui.Modal):
                     else "Could not finish saving the token and importing skills. "
                     "Some changes may have been saved."
                 )
-                await tell_presser(
-                    interaction, f"{progress} Try again using the same form.", fresh=True
-                )
+                await tell_presser(interaction, f"{progress} Try again using the same form.")
                 if is_token_saved:
                     await self._render_import_failed(interaction, consumed_row, repo=owner_repo)
                 return
@@ -733,9 +720,7 @@ class SkillRepoModal(discord.ui.Modal):
                     else "Could not finish saving the token and importing skills. "
                     "Some changes may have been saved."
                 )
-                await tell_presser(
-                    interaction, f"{progress} Try again using the same form.", fresh=True
-                )
+                await tell_presser(interaction, f"{progress} Try again using the same form.")
                 if is_token_saved:
                     await self._render_import_failed(interaction, consumed_row, repo=owner_repo)
                 return
@@ -762,7 +747,6 @@ class SkillRepoModal(discord.ui.Modal):
                     interaction,
                     "Skills imported to the library, but not added to "
                     f"{_agent_name(consumed_row)}. {attach_failure}",
-                    fresh=True,
                 )
                 is_queued = await _settle_spent_request(
                     self._runtime, row=consumed_row, outcome="write_failed", carries_work=False
@@ -963,7 +947,7 @@ class RepoBindModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         if not is_credential_interaction_valid(interaction, self._row):
-            await tell_presser(interaction, _NO_LONGER_VALID, fresh=True)
+            await tell_presser(interaction, _NO_LONGER_VALID)
             return
 
         if await refuse_if_shared_and_not_admin_for_request(
@@ -1002,10 +986,10 @@ class RepoBindModal(discord.ui.Modal):
                 location_verified=is_credential_interaction_valid(interaction, self._row),
             )
         except FormPinRefused as refused:
-            await tell_presser(interaction, refused.refusal, fresh=True)
+            await tell_presser(interaction, refused.refusal)
             return
         if consumed_row is None:
-            await tell_presser(interaction, _NO_LONGER_VALID, fresh=True)
+            await tell_presser(interaction, _NO_LONGER_VALID)
             return
 
         async with guard_credential_save(
@@ -1058,7 +1042,6 @@ class RepoBindModal(discord.ui.Modal):
                 await tell_presser(
                     interaction,
                     "Repository access could not be saved. Try again using the same form.",
-                    fresh=True,
                 )
                 return
             except Exception as err:
@@ -1073,7 +1056,6 @@ class RepoBindModal(discord.ui.Modal):
                     interaction,
                     "Connecting the working repo did not finish. Some changes may have been saved. "
                     "Try again using the same form.",
-                    fresh=True,
                 )
                 return
 

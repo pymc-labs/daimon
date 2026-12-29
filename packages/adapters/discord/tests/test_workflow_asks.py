@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import discord
 import pytest
@@ -181,12 +182,15 @@ def _press(
     async def followup(**kw: Any) -> None:
         said.append(kw)
 
-    message = SimpleNamespace(
-        id=int(asked.message_id),
-        channel=harness.thread,
-        content=asked.content,
-        flags=SimpleNamespace(components_v2=False),
-    )
+    def shown() -> Any:
+        [now] = harness.gateway.surviving_messages()
+        return SimpleNamespace(
+            id=int(now.message_id),
+            channel=harness.thread,
+            content=now.content,
+            flags=SimpleNamespace(components_v2=False),
+        )
+
     it = SimpleNamespace(
         client=SimpleNamespace(
             runtime=_runtime(world, member, broken), get_guild=harness.client.get_guild
@@ -196,7 +200,7 @@ def _press(
         channel=harness.thread,
         channel_id=harness.thread.id,
         user=SimpleNamespace(id=user),
-        message=message,
+        message=shown(),
         response=SimpleNamespace(
             done=False,
             defer=defer,
@@ -205,6 +209,7 @@ def _press(
             send_message=followup,
         ),
         followup=SimpleNamespace(send=followup),
+        original_response=AsyncMock(side_effect=shown),
         edit_original_response=edit,
         modal=None,
     )
