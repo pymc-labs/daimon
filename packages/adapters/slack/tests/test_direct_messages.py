@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
+from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
@@ -23,6 +25,7 @@ from daimon.adapters.slack.blockkit import ERROR_COLOR, NEUTRAL_COLOR
 from daimon.adapters.slack.runtime import new_dm_bursts
 from daimon.core.direct_messages import ColdDmNotices
 from daimon.core.errors import TurnError
+from daimon.core.stores.direct_messages import DirectMessageRow
 from daimon.core.stores.domain import Role
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
@@ -34,6 +37,7 @@ from mux.testing.drivers.anthropic.ma import sse_response
 from pydantic import SecretStr
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from .conftest import shown_text
 from .harness import make_orchestrate_app, streaming_that_never_ends
@@ -801,6 +805,93 @@ async def test_a_dm_turn_takes_the_files_sent_and_delivers_the_files_saved(
         assert (upload["channel"], upload["thread_ts"]) == ("D_FILES", None), "in the chat"
         assert (upload["filename"], upload["content"]) == ("report.csv", b"a,b")
         assert saved.deleted == ["out_1"], "posted once, then cleared"
+
+
+async def test_replacing_the_chat_ends_only_a_reply_under_way(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A finished answer's files are decided as if the person had not started another
+    conversation; nothing more of a reply under way goes out."""
+    from daimon.core.authz import AgentRef, Place, Surface, build_subject
+    from daimon.core.direct_messages import DirectMessageReply, start_cold_dm
+    from daimon.core.membership import CachedMembershipResolver, Membership
+    from daimon.core.output_runtime import ArtifactOutputRuntime
+    from daimon.core.scope import ResolvedConfig
+    from daimon.core.stores.direct_messages import set_dm_enabled
+    from daimon.core.turn.admission import Admission, AdmissionGrant
+    from daimon.testing.factories import make_platform_principal
+    from daimon.testing.ma_models import ma_agent, ma_environment
+    from daimon.testing.turn_fakes import deps_for
+    from mux.contracts.ids import ResourceRef
+
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="slack", workspace_id=_TEAM)
+        person = await make_platform_principal(
+            session, platform="slack", external_id="U1", tenant=tenant
+        )
+        await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
+    found = AsyncMock(return_value=Membership(is_member=True))
+    deps = replace(
+        deps_for(None, db_session_factory), membership_resolver=CachedMembershipResolver(found)
+    )
+    admission = Admission(
+        account_id=person.account_id,
+        agent=ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id),
+        environment=ma_environment(id="env_1", name="default", tenant_id=tenant.id),
+        config=ResolvedConfig(agent_name="daimon", environment_name="default"),
+    )
+
+    async def start(expected: str | None) -> DirectMessageRow:
+        row = await start_cold_dm(
+            deps, admission, tenant_id=tenant.id, workspace_id=_TEAM, platform="slack",
+            route_key=f"{_TEAM}:D_FILES", channel_id="D_FILES", external_user_id="U1",
+            expected_scope_id=expected,
+        )  # fmt: skip
+        assert row is not None, "the chat moved to this conversation"
+        return row
+
+    row = await start(None)
+    grant = AdmissionGrant(
+        tenant_id=tenant.id,
+        subject=build_subject(is_admin=False, platform_user_id="U1", verified_membership=True),
+        surface=Surface.DM,
+        turn_place=Place(),
+        agent=AgentRef.of("daimon"),
+        run_place=Place(),
+        channel_id=row.channel_id,
+        thread_id=row.scope_id,
+        is_dm=True,
+        cold_dm=True,
+        human_invocation=True,
+    )
+
+    async def deliver(conversation: DirectMessageRow) -> tuple[int, list[str]]:
+        """How many files went out, and why any was kept back."""
+        run = ResourceRef(provider="selfhosted", kind="session", id="s1", account_scope_id="t")
+        outputs = ArtifactOutputRuntime(_SavedFiles(), run, scope=MagicMock())  # type: ignore[arg-type]
+        client = MagicMock()
+        client.files_upload_v2 = AsyncMock(return_value={"ok": True, "files": [{"id": "F1"}]})
+        reply = DirectMessageReply(
+            text="done", conversation=conversation, grant=grant, outputs=outputs
+        )
+        with capture_logs() as logs:
+            await dm_module._deliver_files(  # pyright: ignore[reportPrivateUsage]
+                MagicMock(sessionmaker=db_session_factory, turn_deps=deps),
+                client,
+                reply,
+                team_id=_TEAM,
+                channel_id="D_FILES",
+                thread={},
+            )
+        kept = [e["reason"] for e in logs if e["event"] == "slack.dm.output_suppressed"]
+        return client.files_upload_v2.await_count, kept
+
+    # Slack membership is never looked up, so `before` is itself "membership unknown".
+    before = await deliver(row)
+    await start(row.scope_id)
+    assert await deliver(row) == before, "a finished answer keeps its own check"
+    under_way = row.model_copy(update={"claimed_at": datetime.now(UTC)})
+    assert await deliver(under_way) == (0, ["delivery_access_revoked"])
 
 
 async def test_a_steered_message_with_a_file_carries_its_link(
