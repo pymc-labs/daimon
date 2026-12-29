@@ -28,6 +28,7 @@ from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
+from daimon.core.channel_audience import channel_has_outsiders
 from daimon.core.config import McpSettings, ThreadNamingSettings
 from daimon.core.continuity.continuation import (
     ContinuationDecision,
@@ -39,6 +40,7 @@ from daimon.core.discord_card import component_text
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.outside_access import outside_access
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.stores import host_call_cards as host_cards
 from daimon.core.stores import tenant_ledger
@@ -57,6 +59,7 @@ from daimon.core.turn.deps import build_turn_deps
 from daimon.core.turn.prepare import ContinuityOutcome, PreparedTurn
 from daimon.core.turn.run import RunOutcome
 from daimon.core.turn.state import TurnState
+from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -384,7 +387,9 @@ async def _run_continuation(
     prior_role: Role | None = None,
     target_ma_agent_id: str = "ag_test",
     membership_refusal_at: str | None = None,
-    stale_internal_record: bool = False,
+    audience_setup: bool = False,
+    audience_mode_value: str = "on",
+    stored_roles: tuple[str, ...] | None = ("9001",),
 ) -> tuple[str, uuid.UUID]:
     """Run one continuation turn; return its `user_message` and the tenant id.
 
@@ -402,7 +407,7 @@ async def _run_continuation(
             idempotency_key=f"trial:{tenant.id}",
         )
         account = await make_account(session, tenant=tenant)
-        if stale_internal_record:
+        if audience_setup:
             principal = await get_or_create_platform_principal(
                 session, tenant_id=tenant.id, platform="discord", external_id="555"
             )
@@ -420,7 +425,7 @@ async def _run_continuation(
                 tenant_id=tenant.id,
                 platform="discord",
                 key="audience_hold",
-                value="on",
+                value=audience_mode_value,
                 account_id=None,
                 surface="chat",
             )
@@ -432,14 +437,15 @@ async def _run_continuation(
                 now=now,
                 fresh_until=now + timedelta(hours=1),
             )
-            await upsert_member(
-                session,
-                tenant_id=tenant.id,
-                platform_user_id="555",
-                is_admin=False,
-                now=now,
-                role_ids=("9001",),
-            )
+            if stored_roles is not None:
+                await upsert_member(
+                    session,
+                    tenant_id=tenant.id,
+                    platform_user_id="555",
+                    is_admin=False,
+                    now=now,
+                    role_ids=stored_roles,
+                )
         if prior_role is not None:
             principal = await get_or_create_platform_principal(
                 session, tenant_id=tenant.id, platform="discord", external_id="555"
@@ -450,7 +456,7 @@ async def _run_continuation(
     thread = _make_thread(guild=guild)
     bot.get_guild = MagicMock(return_value=thread.guild)
     bot.fetch_guild = AsyncMock(return_value=thread.guild)
-    if stale_internal_record and reason in ("watch_fired", "watch_report", "job_finished"):
+    if audience_setup and reason in ("watch_fired", "watch_report", "job_finished"):
         from .watch_fixtures import WatchDiscordRest
 
         rest = WatchDiscordRest(bot)
@@ -829,6 +835,7 @@ async def test_continuation_uses_known_empty_roles_before_an_older_member_record
     seen_roles: list[tuple[str, ...] | None] = []
     seen_holds: list[bool] = []
     seen_people: list[str] = []
+    seen_authorization: list[tuple[tuple[str, ...], bool | None]] = []
     real_admit = bot_module.admit
     real_person_standing = admission_module.person_standing
 
@@ -839,6 +846,7 @@ async def test_continuation_uses_known_empty_roles_before_an_older_member_record
 
     async def observe_admit(*args: Any, **kwargs: Any) -> Any:
         seen_roles.append(kwargs["standing"].event_role_ids)
+        seen_authorization.append((kwargs["role_ids"], kwargs["verified_membership"]))
         admission = await real_admit(*args, **kwargs)
         seen_holds.append(admission.hold is not None)
         return admission
@@ -849,7 +857,7 @@ async def test_continuation_uses_known_empty_roles_before_an_older_member_record
             workspace_id="710000099",
             reason=reason,
             guild=guild,
-            stale_internal_record=True,
+            audience_setup=True,
         )
 
     with (
@@ -868,9 +876,110 @@ async def test_continuation_uses_known_empty_roles_before_an_older_member_record
         else:
             await run()
     assert seen_roles == ([None] if membership == "lookup_failed" else [()])
+    assert seen_authorization == [
+        ((), True if reason in ("watch_fired", "watch_report", "job_finished") else None)
+    ]
     assert seen_people == (["internal"] if membership == "lookup_failed" else ["not_internal"])
     if membership == "no_roles":
         assert seen_holds == [True]
+
+
+@pytest.mark.parametrize("membership", ["no_roles", "left"])
+@pytest.mark.parametrize(
+    ("mode", "stored_roles"),
+    [("on", ("9001",)), ("shadow", ("9001",)), ("off", ("9001",)), ("on", None)],
+)
+async def test_continuation_empty_roles_change_standing_without_changing_authorization(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    membership: str,
+    mode: str,
+    stored_roles: tuple[str, ...] | None,
+) -> None:
+    from daimon.adapters.discord import bot as bot_module
+    from daimon.core.ma_identity import derive_tenant_uuid
+    from daimon.core.turn import admission as admission_module
+    from daimon.core.turn.errors import AdmissionDenied
+
+    workspace_id = "710000099"
+    guild = _make_guild(member=_make_member(admin=False) if membership == "no_roles" else None)
+    seen_roles: list[tuple[str, ...] | None] = []
+    seen_people: list[str] = []
+    seen_orgs: list[RequesterOrg] = []
+    standing_fetches: list[tuple[int, int]] = []
+    admitted: list[Any] = []
+    real_admit = bot_module.admit
+    real_person_standing = admission_module.person_standing
+    real_requester_standing = admission_module.requester_standing
+
+    async def observe_person(*args: Any, **kwargs: Any) -> Any:
+        before = guild.fetch_member.await_count
+        person = await real_person_standing(*args, **kwargs)
+        standing_fetches.append((before, guild.fetch_member.await_count))
+        seen_people.append(person)
+        return person
+
+    async def observe_requester(*args: Any, **kwargs: Any) -> Any:
+        org = await real_requester_standing(*args, **kwargs)
+        seen_orgs.append(org)
+        return org
+
+    async def observe_admit(*args: Any, **kwargs: Any) -> Any:
+        seen_roles.append(kwargs["standing"].event_role_ids)
+        assert kwargs["role_ids"] == ()
+        assert kwargs["verified_membership"] is None
+        result = await real_admit(*args, **kwargs)
+        admitted.append(result)
+        return result
+
+    async def run() -> None:
+        await _run_continuation(
+            db_session_factory,
+            workspace_id=workspace_id,
+            reason="private_input_applied",
+            guild=guild,
+            prior_role=Role.ADMIN,
+            audience_setup=True,
+            audience_mode_value=mode,
+            stored_roles=stored_roles,
+        )
+
+    with (
+        patch.object(bot_module, "admit", side_effect=observe_admit),
+        patch.object(admission_module, "person_standing", side_effect=observe_person),
+        patch.object(admission_module, "requester_standing", side_effect=observe_requester),
+    ):
+        if membership == "left":
+            with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
+                await run()
+        else:
+            await run()
+
+    assert seen_roles == [()]
+    assert seen_orgs == [RequesterOrg.OUTSIDER if mode == "on" else RequesterOrg.HOST]
+    assert seen_people == ([] if mode == "off" else ["not_internal"])
+    if mode != "off":
+        assert standing_fetches == [(1, 1)], "known empty roles need no standing fetch"
+    assert guild.fetch_member.await_count == 2, "authorization reads membership after admission"
+
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=workspace_id)
+    assert await _requester_account_role(db_session_factory, tenant_id) is (
+        Role.ADMIN if mode == "on" else Role.USER
+    )
+    async with db_session_factory() as session:
+        audience = await channel_has_outsiders(
+            session,
+            tenant_id=tenant_id,
+            platform="discord",
+            channel_id=str(_THREAD_ID - 1),
+            mode=mode,
+        )
+    github = outside_access(
+        mode=mode, audience=audience, standing=seen_people[0] if seen_people else None
+    ).github
+    assert github.answer == ("keep" if mode == "off" else "withhold")
+    if admitted:
+        assert admitted[0].github == github
+        assert (admitted[0].hold is not None) is (mode == "on")
 
 
 async def test_dispatch_skipped_while_processing_runs_when_the_thread_is_released(

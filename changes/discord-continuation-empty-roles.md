@@ -1,1 +1,1 @@
-- **Follow-ups use current Discord roles.** When a member's roles have been removed, a thread follow-up uses the empty role list instead of an older stored role record to decide whether to hold the turn.
+- **Follow-ups use current Discord roles.** A follow-up uses a member's current empty roles, or confirmed departure, instead of an older stored role when deciding room and GitHub access. A departed person is still refused by the membership check.
