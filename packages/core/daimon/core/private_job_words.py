@@ -29,6 +29,9 @@ PRIVATE_PROVIDER_REFUSAL: Final = (
 PRIVATE_JOB_WEB_REFUSAL: Final = (
     "A private job is made in your chat app, not on the web. Ask there."
 )
+PRIVATE_OWNER_REFUSAL: Final = (
+    "Only the owner can make or switch a private job, and only in a chat they started."
+)
 PRIVATE_JOB_PLATFORM: Final = "discord"
 PRIVATE_JOB_PLATFORM_REFUSAL: Final = (
     "This chat app cannot deliver a private job to your private chat. Make it a shared job here."

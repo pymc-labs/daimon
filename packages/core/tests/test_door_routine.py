@@ -40,7 +40,12 @@ from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon.core.stores.external_ids import unlink
 from daimon.core.stores.lead_intake import read_routine_execution, record_tools_digest
-from daimon.core.stores.routines import create_routine, get_routine, update_routine
+from daimon.core.stores.routines import (
+    PrivateRequester,
+    create_routine,
+    get_routine,
+    update_routine,
+)
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import bind_origin_session, create_origin, get_session_origin
 from daimon.core.turn_hold import TurnHold
@@ -670,7 +675,13 @@ async def test_a_private_jobs_answer_is_checked_again_before_it_is_released(
             await record_tools_digest(db, routine.tenant_id, *claim, "other")
     else:
         async with setup.sessions.begin() as db:
-            assert await update_routine(db, routine.id, tenant_id=routine.tenant_id, private=False)
+            assert await update_routine(
+                db,
+                routine.id,
+                tenant_id=routine.tenant_id,
+                private=False,
+                private_asking=PrivateRequester("owner", routine.created_by_user_id or "", True),
+            )
     with pytest.raises(door_decision.ReadRefused) as refused:
         await decision.confirm_release(by)
     assert refused.value.reason == ("access" if change == "switch" else "changed")
