@@ -1,0 +1,1 @@
+- **Follow-ups use current Discord roles.** When a member's roles have been removed, a thread follow-up uses the empty role list instead of an older stored role record to decide whether to hold the turn.
