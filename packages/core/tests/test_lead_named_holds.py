@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -51,7 +52,7 @@ from daimon.testing.factories import make_tenant
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.migrations import load_migration
 from daimon.testing.workflows import make_world
-from sqlalchemy import Connection, and_, case, delete, func, or_, select, text, update
+from sqlalchemy import Connection, and_, case, delete, event, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError, NoResultFound
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -65,8 +66,19 @@ async def ddl_schema_engine(db_preflight: DatabasePreflight) -> AsyncIterator[As
     """Build this file's private DDL schema once per worker."""
     schema = _new_schema_name("f")  # pyright: ignore[reportPrivateUsage]
     engine = build_test_engine(db_preflight.url, schema, poolclass=NullPool)
+
+    @event.listens_for(engine.sync_engine, "do_connect")
+    def private_search_path(
+        _dialect: object, _record: object, _args: object, params: dict[str, object]
+    ) -> None:
+        """Keep even future bare-name migration DDL inside the owned schema."""
+        settings = cast("dict[str, str]", params["server_settings"])
+        settings["search_path"] = schema
+
     try:
         await _create_schema_with_tables(engine, schema)  # pyright: ignore[reportPrivateUsage]
+        async with engine.connect() as connection:
+            assert await connection.scalar(text("SHOW search_path")) == schema
         try:
             yield engine
         finally:
@@ -118,10 +130,12 @@ async def _catalog(engine: AsyncEngine, schema: str) -> tuple[tuple[str, ...], .
 
 @pytest_asyncio.fixture(scope="module", autouse=True)
 async def shared_schema_unchanged(db_engine: AsyncEngine, db_schema: str) -> AsyncIterator[None]:
-    """All tests in this file leave the worker's shared DDL catalog untouched."""
-    before = await _catalog(db_engine, db_schema)
+    """This file leaves both unowned schemas' DDL catalogs untouched."""
+    async with db_engine.connect() as connection:
+        assert await connection.scalar(text("SELECT to_regclass('public.lead_named_holds')"))
+    before = (await _catalog(db_engine, db_schema), await _catalog(db_engine, "public"))
     yield
-    assert await _catalog(db_engine, db_schema) == before
+    assert (await _catalog(db_engine, db_schema), await _catalog(db_engine, "public")) == before
 
 
 def test_capture_has_no_product_callers() -> None:
@@ -936,6 +950,8 @@ async def test_downgrade_waits_for_an_overlapping_capture(ddl_engine: AsyncEngin
     await store.configure(config, {"hubspot_access_token": "synthetic"})
     pause_name = f"pause_named_hold_{uuid4().hex}"
     pause_key = uuid4().int % (2**63 - 1)
+    capture: asyncio.Task[object] | None = None
+    rollback: asyncio.Task[None] | None = None
     async with ddl_engine.begin() as connection:
         await connection.run_sync(_install_named_hold_migration)
         await connection.execute(
@@ -973,8 +989,6 @@ async def test_downgrade_waits_for_an_overlapping_capture(ddl_engine: AsyncEngin
                 downgrade_ready.set()
                 await connection.run_sync(downgrade)
 
-        capture: asyncio.Task[object] | None = None
-        rollback: asyncio.Task[None] | None = None
         async with sessions() as blocker, blocker.begin():
             blocker_pid = await blocker.scalar(text("SELECT pg_backend_pid()"))
             await blocker.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": pause_key})
@@ -1021,6 +1035,12 @@ async def test_downgrade_waits_for_an_overlapping_capture(ddl_engine: AsyncEngin
         async with sessions() as session:
             assert await session.scalar(select(func.count()).select_from(LeadNamedHold)) == 1
     finally:
+        tasks = [task for task in (capture, rollback) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         async with ddl_engine.begin() as connection:
             await connection.execute(text(f'DROP FUNCTION IF EXISTS "{pause_name}"() CASCADE'))
 
