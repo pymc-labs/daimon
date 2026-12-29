@@ -11,7 +11,11 @@ import structlog
 from anthropic import AsyncAnthropic
 from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.context import DEFAULT_PAGE_LIMIT
-from daimon.core.continuity.continuation import HumanMessage, RecentMessages
+from daimon.core.continuity.continuation import (
+    ContinuationContextUnavailable,
+    HumanMessage,
+    RecentMessages,
+)
 from daimon.core.continuity.dispatch import dispatch_pending_continuations as dispatch_core
 from daimon.core.stores.domain import TaskContinuationRow
 from daimon.core.turn.protection import protection_state
@@ -63,8 +67,7 @@ async def _latest_human_message_at(
         metadata = cast(dict[str, Any], response.get("response_metadata") or {})
         next_cursor = str(metadata.get("next_cursor") or "")
         if not next_cursor or next_cursor in seen:
-            log.warning("continuation.history_cursor_unavailable", thread_id=thread_ts)
-            return RecentMessages(tuple(recent))
+            raise ContinuationContextUnavailable("Slack history cursor unavailable")
         seen.add(next_cursor)
         cursor = next_cursor
     log.warning("continuation.history_cap_reached", thread_id=thread_ts)

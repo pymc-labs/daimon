@@ -22,6 +22,7 @@ import yarl
 from daimon.adapters.slack import continuation_dispatch
 from daimon.adapters.slack.continuation_dispatch import dispatch_pending_continuations
 from daimon.core.continuity.continuation import (
+    ContinuationContextUnavailable,
     ContinuationRequest,
     RecentMessages,
     record_continuation,
@@ -66,6 +67,23 @@ async def test_continuation_history_requests_the_configured_window(
         if method == "GET" and url.path == "/api/conversations.replies"
     ]
     assert queries == ["75"], "continuation decisions use the ordinary turn's history window"
+
+
+async def test_history_with_no_next_cursor_is_a_failed_read(fake_slack_web_client: Any) -> None:
+    for key, match in list(fake_slack_web_client.mock._matches.items()):  # pyright: ignore[reportPrivateUsage]
+        if "conversations" in str(getattr(match, "url_or_pattern", "")):
+            del fake_slack_web_client.mock._matches[key]  # pyright: ignore[reportPrivateUsage]
+    fake_slack_web_client.mock.get(  # pyright: ignore[reportUnknownMemberType]
+        re.compile(r"https://slack\.com/api/conversations\.replies.*"),
+        payload={"ok": True, "messages": [], "has_more": True},
+    )
+    with pytest.raises(ContinuationContextUnavailable, match="cursor"):
+        await continuation_dispatch._latest_human_message_at(  # pyright: ignore[reportPrivateUsage]
+            fake_slack_web_client.client,
+            channel="C_TEST",
+            thread_ts="100.0",
+            after=datetime.now(UTC),
+        )
 
 
 class _SimulatedProcessDeath(BaseException):
