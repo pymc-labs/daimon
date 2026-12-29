@@ -16,13 +16,16 @@ from daimon.core._models import (
     CredentialRequest,
     GitHubAccessRequest,
     GitHubAccountAccess,
+    GitHubConnectInvitation,
     GitHubRepoFacts,
     Tenant,
     TenantGitHubRepo,
 )
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
 from daimon.core.credential_requests import mint_request_token
+from daimon.core.github_app_session import effective_repo_state
 from daimon.core.github_request_cards import requester_card
+from daimon.core.github_request_decisions import ConnectOrigin, approve_with_connect
 from daimon.core.github_request_expiry import (
     poll_expired_requests_once,
     retire_expired_forms_once,
@@ -38,6 +41,7 @@ from daimon.core.stores.github_access_requests import (
     get_delivery,
     get_request,
     list_admin_waits,
+    list_linked_admin_waits,
     list_person_waits,
     mark_expiry_notice_sent,
     ready_and_continue,
@@ -60,7 +64,7 @@ from daimon.core.stores.github_request_actions import (
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
 from pydantic import PostgresDsn
-from sqlalchemy import update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
@@ -269,6 +273,106 @@ async def test_scheduler_never_replays_an_admin_wait_after_a_grant(
         )
     pending, resumed = await resume_settled(committing_sessionmaker, settings, fernet, tenant.id)
     assert pending == [] and resumed == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+async def test_legacy_admin_wait_continues_after_person_pairs(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], mode: str
+) -> None:
+    settings = Settings.model_validate(
+        {"database": DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d"))}
+    )
+    fernet = MultiFernet([Fernet(Fernet.generate_key())])
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        asker = await make_account(session, tenant=tenant)
+        admin = await make_account(session, tenant=tenant)
+        await session.execute(update(Account).where(Account.id == admin.id).values(role="admin"))
+        agent_id = uuid.uuid4()
+        await github_app_installations.upsert(
+            session, installation_id=71, account_login="sample", repo_full_names=["sample/repo"]
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=101,
+            full_name="sample/repo",
+            installation_id=71,
+        )
+        session.add(
+            AgentGitHubGrant(
+                tenant_id=tenant.id,
+                agent_id=agent_id,
+                repo_id=101,
+                baseline_access="write",
+                ceiling_access="write",
+                is_working_repo=False,
+            )
+        )
+        if mode == "shadow":
+            await set_feature_value(
+                session,
+                tenant_id=tenant.id,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value="shadow",
+                set_by=None,
+                surface="cli",
+            )
+        request = await request_access(
+            session,
+            tenant_id=tenant.id,
+            requester_account_id=asker.id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="thread",
+            agent_id=agent_id,
+            ma_agent_id="agent",
+            agent_name="Helper",
+            repo_name="sample/repo",
+            requested_work="Continue task",
+            is_admin=False,
+        )
+        assert await approve_connection_request(
+            session, tenant_id=tenant.id, request_id=request.id, account_id=admin.id
+        )
+    async with committing_sessionmaker() as session:
+        assert [
+            row.id
+            for row in await list_linked_admin_waits(
+                session, tenant_id=tenant.id, account_id=asker.id
+            )
+        ] == [request.id]
+    async with committing_sessionmaker.begin() as session:
+        await pair(
+            session,
+            tenant_id=tenant.id,
+            account_id=asker.id,
+            platform=None,
+            platform_user_id=None,
+            github_user_id=42,
+            login="requester",
+            made_by=asker.id,
+        )
+    state = await effective_repo_state(
+        committing_sessionmaker,
+        tenant_id=tenant.id,
+        agent_id=agent_id,
+        account_id=asker.id,
+        config=settings.github_app,
+        fernet=fernet,
+    )
+    assert state.urls == ("https://github.com/sample/repo",)
+    pending, resumed = await resume_settled(
+        committing_sessionmaker, settings, fernet, tenant.id, asker.id
+    )
+    assert [row.id for row in pending] == [request.id]
+    assert resumed == {request.id}
+    async with committing_sessionmaker() as session:
+        wake = await get_continuation(session, idempotency_key=request.id)
+        assert wake is not None and wake.reason == "github_access_ready"
 
 
 @pytest.mark.asyncio
@@ -1129,8 +1233,12 @@ async def test_confirmed_connection_applies_one_admin_decision(db_session: Async
         )
         == []
     )
-    saved = await get_request(db_session, tenant_id=tenant_id, request_id=request.id)
-    assert saved is not None and saved.status == "open" and saved.waits_for is None
+    assert [
+        row.id
+        for row in await list_linked_admin_waits(
+            db_session, tenant_id=tenant_id, account_id=asker_id
+        )
+    ] == [request.id]
     assert await ready_and_continue(
         db_session, tenant_id=tenant_id, request_id=request.id, kind="admin"
     )
@@ -1357,6 +1465,61 @@ async def test_only_tenant_admin_can_approve_connected_request(db_session: Async
     assert not await approve_connection_request(
         db_session, tenant_id=tenant_id, request_id=personal.id, account_id=admin_id
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["person", "expired", "decided"])
+async def test_refused_connection_approval_creates_no_link(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], refusal: str
+) -> None:
+    settings = Settings.model_validate(
+        {"database": DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d"))}
+    )
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        asker = await make_account(session, tenant=tenant)
+        admin_id = uuid.uuid4()
+        session.add(Account(id=admin_id, tenant_id=tenant.id, role="admin"))
+        await session.flush()
+        request = await request_access(
+            session,
+            tenant_id=tenant.id,
+            requester_account_id=asker.id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="thread",
+            agent_id=uuid.uuid4(),
+            ma_agent_id="ag_helper",
+            agent_name="Helper",
+            repo_name="example/repo",
+            requested_work="Continue the request",
+            is_admin=False,
+            waits_for="person" if refusal == "person" else None,
+            now=datetime.now(UTC) - timedelta(days=8) if refusal == "expired" else None,
+        )
+        if refusal == "decided":
+            assert await approve_connection_request(
+                session, tenant_id=tenant.id, request_id=request.id, account_id=admin_id
+            )
+    url, changed = await approve_with_connect(
+        committing_sessionmaker,
+        settings=settings,
+        tenant_id=tenant.id,
+        platform="discord",
+        admin_user_id="admin",
+        is_admin=True,
+        request_id=request.id,
+        account_id=admin_id,
+        origin=ConnectOrigin(None, None, None, None, None, None),
+    )
+    assert (url, changed) == ("", False)
+    async with committing_sessionmaker() as session:
+        assert not await session.scalar(
+            select(func.count(GitHubConnectInvitation.token_hash)).where(
+                GitHubConnectInvitation.tenant_id == tenant.id
+            )
+        )
 
 
 @pytest.mark.asyncio

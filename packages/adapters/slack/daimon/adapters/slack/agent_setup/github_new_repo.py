@@ -15,6 +15,7 @@ from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.github_notice_visibility import new_repo_notice_copy, visible_new_repo_names
 from daimon.core.github_panel import connect_link, sync_connect_admin
+from daimon.core.github_person_decisions import decide_view
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.github_connect import admin_account_for_platform_user
 from daimon.core.stores.github_new_repo_notices import (
@@ -39,6 +40,12 @@ async def send_pending_notice(
     user_id: str,
 ) -> None:
     """Send one queued card to the admin who opened the setup panel."""
+    platform_admin = await resolve_is_platform_admin(client, user_id=user_id, host_team_id=team_id)
+    if not platform_admin:
+        return
+    # Admin notice visibility is the same in every switch mode.
+    if not decide_view(mode="off", role="platform_admin").show_admin_notices:
+        return
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
     async with runtime.sessionmaker.begin() as session:
         group = await claim_notice_group(session, tenant_id=tenant_id, now=datetime.now(UTC))
@@ -46,31 +53,29 @@ async def send_pending_notice(
         return
     visible_names: tuple[str, ...] = ()
     if runtime.settings.crypto.keys:
+        fernet = build_multifernet(
+            tuple(key.get_secret_value() for key in runtime.settings.crypto.keys)
+        )
         async with runtime.sessionmaker() as session:
             try:
                 account_id = await admin_account_for_platform_user(
                     session,
                     tenant_id=tenant_id,
                     external_id=user_id,
-                    is_platform_admin=await resolve_is_platform_admin(
-                        client, user_id=user_id, host_team_id=team_id
-                    ),
+                    is_platform_admin=platform_admin,
                 )
             except ValueError:
                 account_id = None
-            if account_id is not None:
-                fernet = build_multifernet(
-                    tuple(key.get_secret_value() for key in runtime.settings.crypto.keys)
-                )
-                visible_names = await visible_new_repo_names(
-                    session,
-                    group=group,
-                    account_id=account_id,
-                    platform="slack",
-                    platform_user_id=user_id,
-                    fernet=fernet,
-                    http_client=runtime.http_client,
-                )
+        if account_id is not None:
+            visible_names = await visible_new_repo_names(
+                runtime.sessionmaker,
+                group=group,
+                account_id=account_id,
+                platform="slack",
+                platform_user_id=user_id,
+                fernet=fernet,
+                http_client=runtime.http_client,
+            )
     copy = new_repo_notice_copy(visible_names)
     value = json.dumps(
         {"day": group.notices[0].queued_at.strftime("%Y%m%d")}, separators=(",", ":")
@@ -156,44 +161,34 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
             group = await notices_for_day(session, tenant_id=tenant_id, day=day)
             if group is None:
                 return
-            entries: list[tuple[int, str]] = []
-            if runtime.settings.crypto.keys:
-                fernet = build_multifernet(
-                    tuple(key.get_secret_value() for key in runtime.settings.crypto.keys)
-                )
-                visible = await visible_new_repo_names(
-                    session,
-                    group=group,
-                    account_id=account_id,
-                    platform="slack",
-                    platform_user_id=user_id,
-                    fernet=fernet,
-                    http_client=runtime.http_client,
-                )
-                entries = [
-                    (notice.installation_id, notice.repo_full_name)
-                    for notice in group.notices
-                    if notice.repo_full_name in visible
-                ]
+        entries: list[tuple[int, str]] = []
+        if runtime.settings.crypto.keys:
+            fernet = build_multifernet(
+                tuple(key.get_secret_value() for key in runtime.settings.crypto.keys)
+            )
+            visible = await visible_new_repo_names(
+                runtime.sessionmaker,
+                group=group,
+                account_id=account_id,
+                platform="slack",
+                platform_user_id=user_id,
+                fernet=fernet,
+                http_client=runtime.http_client,
+            )
+            entries = [
+                (notice.installation_id, notice.repo_full_name)
+                for notice in group.notices
+                if notice.repo_full_name in visible
+            ]
+        async with runtime.sessionmaker.begin() as session:
             if action_id == ACTION_CONNECT:
-                await sync_connect_admin(
-                    session,
-                    tenant_id=tenant_id,
-                    platform="slack",
-                    platform_user_id=user_id,
-                    is_platform_admin=await resolve_is_platform_admin(
-                        client, user_id=user_id, host_team_id=team_id
-                    ),
-                )
                 url = await connect_link(
                     session,
                     settings=runtime.settings,
                     tenant_id=tenant_id,
                     platform="slack",
                     platform_user_id=user_id,
-                    verified_tenant_admin=await resolve_is_platform_admin(
-                        client, user_id=user_id, host_team_id=team_id
-                    ),
+                    verified_tenant_admin=True,
                     workspace_label=str(team.get("name") or "") or None,
                     requester_label=str(user.get("name") or "") or None,
                     origin_parent_channel_id=channel_id,

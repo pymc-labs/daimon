@@ -12,6 +12,8 @@ from daimon.core._models import (
     GitHubAccessRequest,
     TenantGitHubRepo,
 )
+from daimon.core.features.staged import github_person_mode
+from daimon.core.github_person_decisions import decide_request
 from daimon.core.stores import github_access
 from daimon.core.stores.github_access import (
     InstallationLimitError,
@@ -147,7 +149,14 @@ async def approve_connected_request(
         agent_name=request.agent_name,
     )
     request.approved_by_account_id = account_id
-    if await account_link_status(session, account_id=requester.id):
+    mode = await github_person_mode(session, tenant_id, request.agent_id)
+    linked = await account_link_status(session, account_id=requester.id)
+    outcome = decide_request(
+        mode=mode,
+        grant_covers=True,
+        link_state="waiting" if mode == "on" and linked else "allowed" if linked else "unlinked",
+    )
+    if outcome != "admin_wait":
         await ready_and_continue(session, tenant_id=tenant_id, request_id=request_id, kind="admin")
     elif request.requested_work:
         # Continue the same request once so it can show the personal link card.

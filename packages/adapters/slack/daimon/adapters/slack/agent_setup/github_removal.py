@@ -8,6 +8,7 @@ from daimon.adapters.slack.admin import resolve_is_platform_admin
 from daimon.adapters.slack.agent_setup.github_link import send_link
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.github_panel import connect_link, sync_connect_admin
+from daimon.core.github_person_decisions import decide_view
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.github_removal_notices import claim_notice, finish_notice
 from slack_sdk.web.async_client import AsyncWebClient
@@ -24,6 +25,8 @@ async def send_pending_notice(
 ) -> None:
     """Deliver one queued removal notice ephemerally in the setup channel."""
     if not await resolve_is_platform_admin(client, user_id=user_id):
+        return
+    if not decide_view(mode="off", role="platform_admin").show_admin_notices:
         return
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
     async with runtime.sessionmaker.begin() as session:

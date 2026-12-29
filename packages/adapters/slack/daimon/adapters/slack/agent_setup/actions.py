@@ -139,12 +139,13 @@ from daimon.core.channel_rules import as_readers, as_writers, channel_rule_statu
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.errors import DaimonError
-from daimon.core.features.staged import personal_link_enabled
+from daimon.core.features.staged import github_view_mode
 from daimon.core.github_panel import (
     connect_link,
     safe_github_error,
     sync_connect_admin,
 )
+from daimon.core.github_person_decisions import decide_view
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.model_switch import (
     ModelPicker,
@@ -218,51 +219,47 @@ async def github_home_view(
     is_admin: bool,
 ) -> dict[str, Any]:
     """Show a member only their link; an admin also sees agent inventory."""
-    if not is_admin:
-        async with runtime.sessionmaker.begin() as session:
-            principal = await get_or_create_platform_principal(
-                session, tenant_id=tenant_id, platform="slack", external_id=user_id
-            )
-            linked = await account_link_status(session, account_id=principal.account_id)
-        return panel_views.build_github_home_view(
-            dataclasses.replace(meta, github_step="pick"),
-            linked_login=linked,
-            show_agents=False,
-        )
     available_agents = (
         None
-        if anthropic_disabled() and not anthropic_configured(runtime.anthropic)
+        if not is_admin or (anthropic_disabled() and not anthropic_configured(runtime.anthropic))
         else await list_agents_by_tenant(
             runtime.anthropic, tenant_id=tenant_id, records=runtime.sessionmaker
         )
     )
-    async with runtime.sessionmaker() as session:
-        roster = await load_panel_roster(
-            session,
-            runtime.anthropic,
-            tenant_id=tenant_id,
-            channel_id=meta.channel_id,
-            thread_id=None,
-            default=runtime.deployment_default,
-            is_admin=is_admin,
-            records=runtime.sessionmaker,
-            available_agents=available_agents,
-        )
+    counts: list[tuple[str, int]] = []
+    async with runtime.sessionmaker() as session, session.begin():
+        mode = await github_view_mode(session, tenant_id=tenant_id)
+        decision = decide_view(mode=mode, role="platform_admin" if is_admin else "member")
+        if not decision.can_open:
+            raise ValueError("GitHub is unavailable here.")
         principal = await get_or_create_platform_principal(
             session, tenant_id=tenant_id, platform="slack", external_id=user_id
         )
-        repos = await agent_repo_summary(session, tenant_id=tenant_id)
-        counts: list[tuple[str, int]] = []
-        for row in roster.rows:
-            agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=row.ma_agent_id)
-            count = len(repos.by_agent.get(agent_id, ()))
-            counts.append((row.name, count))
         linked = await account_link_status(session, account_id=principal.account_id)
+        if decision.show_admin_inventory:
+            roster = await load_panel_roster(
+                session,
+                runtime.anthropic,
+                tenant_id=tenant_id,
+                channel_id=meta.channel_id,
+                thread_id=None,
+                default=runtime.deployment_default,
+                is_admin=is_admin,
+                records=runtime.sessionmaker,
+                available_agents=available_agents,
+            )
+            repos = await agent_repo_summary(session, tenant_id=tenant_id)
+            for row in roster.rows:
+                agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=row.ma_agent_id)
+                count = len(repos.by_agent.get(agent_id, ()))
+                counts.append((row.name, count))
     return panel_views.build_github_home_view(
         dataclasses.replace(meta, github_step="pick"),
         agent_counts=tuple(counts),
         linked_login=linked,
-        can_choose_agent=await github_can_choose_agent(
+        decision=decision,
+        can_choose_agent=is_admin
+        and await github_can_choose_agent(
             runtime, tenant_id=tenant_id, user_id=user_id, is_admin=is_admin
         ),
     )
@@ -324,8 +321,17 @@ async def handle_agent_setup_command(runtime: SlackRuntime, payload: dict[str, A
         is_platform_admin = await resolve_is_platform_admin(client, user_id=user_id)
 
         async with runtime.sessionmaker() as session:
-            github_for_members = await personal_link_enabled(session, tenant_id=tenant_id)
-        if payload.get("command") == "/github" and (is_platform_admin or github_for_members):
+            mode = await github_view_mode(session, tenant_id=tenant_id)
+        decision = decide_view(
+            mode=mode,
+            role="platform_admin"
+            if is_platform_admin
+            else "delegated_admin"
+            if is_admin
+            else "member",
+        )
+        github_for_members = mode != "off"
+        if payload.get("command") == "/github" and decision.can_open:
             rendered = await github_home_view(
                 runtime,
                 tenant_id=tenant_id,
@@ -390,7 +396,7 @@ async def handle_agent_setup_command(runtime: SlackRuntime, payload: dict[str, A
             view_id=view_id,
             view=rendered,
         )
-        if is_admin:
+        if decision.show_admin_notices:
             await send_pending_new_repo_notice(
                 runtime, client, team_id=team_id, channel_id=channel_id, user_id=user_id
             )
@@ -572,7 +578,16 @@ async def load_agents_view(
         )
     )
     async with runtime.sessionmaker() as session:
-        github_for_members = await personal_link_enabled(session, tenant_id=tenant_id)
+        mode = await github_view_mode(session, tenant_id=tenant_id)
+        github_view = decide_view(
+            mode=mode,
+            role="platform_admin"
+            if platform_admin
+            else "delegated_admin"
+            if is_admin
+            else "member",
+        )
+        github_for_members = github_view.can_open
         roster = await load_panel_roster(
             session,
             runtime.anthropic,
@@ -1177,12 +1192,14 @@ async def _dispatch_panel_action(
 
     if action_id in {
         panel_views.ACTION_GITHUB_CONNECT,
-        panel_views.ACTION_GITHUB_BACK,
     }:
         is_platform_admin = await resolve_is_platform_admin(client, user_id=user_id)
         async with runtime.sessionmaker() as session:
-            github_for_members = await personal_link_enabled(session, tenant_id=tenant_id)
-        if not is_platform_admin and not github_for_members:
+            mode = await github_view_mode(session, tenant_id=tenant_id)
+        if not decide_view(
+            mode=mode,
+            role="platform_admin" if is_platform_admin else "member",
+        ).can_open:
             await post_ephemeral(
                 client,
                 channel_id=meta.channel_id or user_id,
@@ -1216,8 +1233,11 @@ async def _dispatch_panel_action(
     if action_id == panel_views.ACTION_GITHUB_PERSONAL_LINK:
         is_platform_admin = await resolve_is_platform_admin(client, user_id=user_id)
         async with runtime.sessionmaker() as session:
-            github_for_members = await personal_link_enabled(session, tenant_id=tenant_id)
-        if not is_platform_admin and not github_for_members:
+            mode = await github_view_mode(session, tenant_id=tenant_id)
+        if not decide_view(
+            mode=mode,
+            role="platform_admin" if is_platform_admin else "member",
+        ).show_personal_link:
             await post_ephemeral(
                 client,
                 channel_id=meta.channel_id or user_id,
@@ -1227,7 +1247,7 @@ async def _dispatch_panel_action(
             return
         try:
             async with runtime.sessionmaker.begin() as session:
-                if github_for_members:
+                if mode != "off":
                     root = runtime.settings.mcp.app_root_url
                     if root is None:
                         raise ValueError("GitHub linking is unavailable here.")

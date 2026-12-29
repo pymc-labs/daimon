@@ -9,6 +9,7 @@ from typing import Literal
 from unittest.mock import AsyncMock
 
 import pytest
+from cryptography.fernet import Fernet, MultiFernet
 from daimon.adapters.mcp.tools import github_requests as requests_module
 from daimon.core.config import DatabaseSettings, GithubAppSettings, McpSettings, Settings
 from daimon.core.ma_identity import derive_agent_uuid
@@ -42,6 +43,106 @@ def _settings() -> Settings:
             "mcp": McpSettings(public_url=HttpUrl("https://mcp.test/mcp")),
         }
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+async def test_cli_pair_is_ready_on_the_legacy_request_path(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], mode: str
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        account = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, tenant=tenant, account=account, platform="discord", external_id="person"
+        )
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent")
+        await upsert(
+            session, installation_id=71, account_login="sample", repo_full_names=["sample/repo"]
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=101,
+            full_name="sample/repo",
+            installation_id=71,
+        )
+        await make_agent_github_grant(session, tenant_id=tenant.id, agent_id=agent_id, repo_id=101)
+        await session.execute(
+            text(
+                "UPDATE agent_github_grants SET baseline_access = 'write' "
+                "WHERE tenant_id = :tenant_id AND agent_id = :agent_id"
+            ),
+            {"tenant_id": tenant.id, "agent_id": agent_id},
+        )
+        if mode == "shadow":
+            await set_feature_value(
+                session,
+                tenant_id=tenant.id,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value="shadow",
+                set_by=None,
+                surface="cli",
+            )
+    runtime = SimpleNamespace(
+        session_factory=committing_sessionmaker,
+        settings=_settings(),
+        fernet=MultiFernet([Fernet(Fernet.generate_key())]),
+    )
+    auth = auth_identity(
+        account.id,
+        tenant.id,
+        role=Role.USER,
+        platform="discord",
+        platform_user_id="person",
+        external_id=tenant.external_id,
+        chat_session_id="test-session",
+    )
+    async with discord_turn_origin(
+        committing_sessionmaker, tenant, account, responder_ma_agent_id="agent"
+    ) as origin:
+        unlinked = await requests_module.request_github_access_impl(
+            runtime,  # type: ignore[arg-type]
+            auth,
+            origin_context_id=str(origin.id),
+            repo_name="sample/repo",
+            required_ability="write",
+            remaining_work="Continue the task",
+        )
+        assert unlinked.message == "I've asked an admin."
+        async with committing_sessionmaker() as session:
+            assert (
+                len(
+                    await list_admin_waits(
+                        session, tenant_id=tenant.id, visible_agent_ids=frozenset({agent_id})
+                    )
+                )
+                == 1
+            )
+            assert (
+                await list_person_waits(session, tenant_id=tenant.id, account_id=account.id) == []
+            )
+        async with committing_sessionmaker.begin() as session:
+            await pair(
+                session,
+                tenant_id=tenant.id,
+                account_id=account.id,
+                platform=None,
+                platform_user_id=None,
+                github_user_id=42,
+                login="person",
+                made_by=account.id,
+            )
+        result = await requests_module.request_github_access_impl(
+            runtime,  # type: ignore[arg-type]
+            auth,
+            origin_context_id=str(origin.id),
+            repo_name="sample/repo",
+            required_ability="write",
+            remaining_work="Continue the task",
+        )
+    assert result.status == "ready"
 
 
 @pytest.mark.asyncio

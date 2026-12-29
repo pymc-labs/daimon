@@ -15,7 +15,7 @@ from daimon.core.stores.github_new_repo_notices import (
     NewRepoNoticeGroup,
     prior_connection_installations,
 )
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 @dataclass(frozen=True)
@@ -45,7 +45,7 @@ def new_repo_notice_copy(visible_names: tuple[str, ...]) -> NewRepoNoticeCopy:
 
 
 async def visible_new_repo_names(
-    session: AsyncSession,
+    sessions: async_sessionmaker[AsyncSession],
     *,
     group: NewRepoNoticeGroup,
     account_id: uuid.UUID,
@@ -56,23 +56,24 @@ async def visible_new_repo_names(
     now: datetime | None = None,
 ) -> tuple[str, ...]:
     """Fail closed unless both prior connection and current GitHub reach are proven."""
-    link = await get_account_link(session, account_id=account_id)
-    if link is None or link.platform != platform or link.platform_user_id != platform_user_id:
-        return ()
-    user = await get_user(session, github_user_id=link.github_user_id)
-    current = now or datetime.now(UTC)
-    if user is None or user.status != "active" or user.access_expires_at <= current:
-        return ()
-    try:
-        access_token = decrypt_token(fernet, user.encrypted_access_token)
-    except (InvalidToken, ValueError):
-        return ()
-    prior = await prior_connection_installations(
-        session,
-        tenant_id=group.tenant_id,
-        account_id=account_id,
-        github_user_id=link.github_user_id,
-    )
+    async with sessions() as session:
+        link = await get_account_link(session, account_id=account_id)
+        if link is None or link.platform != platform or link.platform_user_id != platform_user_id:
+            return ()
+        user = await get_user(session, github_user_id=link.github_user_id)
+        current = now or datetime.now(UTC)
+        if user is None or user.status != "active" or user.access_expires_at <= current:
+            return ()
+        try:
+            access_token = decrypt_token(fernet, user.encrypted_access_token)
+        except (InvalidToken, ValueError):
+            return ()
+        prior = await prior_connection_installations(
+            session,
+            tenant_id=group.tenant_id,
+            account_id=account_id,
+            github_user_id=link.github_user_id,
+        )
     if not prior:
         return ()
     visible: list[str] = []

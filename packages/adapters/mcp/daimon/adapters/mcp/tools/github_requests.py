@@ -25,6 +25,7 @@ from daimon.adapters.mcp.tools.slack._client import slack_web_client
 from daimon.core.features.staged import github_person_mode
 from daimon.core.github_app_session import effective_repo_state
 from daimon.core.github_person_answers import reach_for_request
+from daimon.core.github_person_decisions import LinkState, decide_request
 from daimon.core.github_request_cards import RequestCard, requester_card
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.github_access import agent_repository_inventory, list_authorized_repos
@@ -37,7 +38,6 @@ from daimon.core.stores.github_access_requests import (
 )
 from daimon.core.stores.github_app_installations import get as get_app_installation
 from daimon.core.stores.github_installation_coverage import installation_covers_repo
-from daimon.core.stores.github_links import account_link_is_broken, account_link_status
 from daimon.core.stores.github_person_identity import resolve as resolve_person
 from daimon.core.stores.github_personal_links import mint_link
 from fastmcp import Context, FastMCP
@@ -215,23 +215,22 @@ async def request_github_access_impl(
                 ),
                 None,
             )
-        linked_login = await account_link_status(session, account_id=origin.account_id)
-        broken_link = await account_link_is_broken(session, account_id=origin.account_id)
         person = await resolve_person(session, account_id=origin.account_id)
     grant_covers = grant is not None and (
         grant.ceiling_access == "write"
         or (mode == "on" and required_ability == "read" and grant.ceiling_access == "read")
     )
     ability: Literal["read", "write"] = required_ability if mode == "on" else "write"
-    personal_case = grant_covers and not linked_login
     person_case = mode == "on"
     person_reach = None
     person_state: Literal["no_tie", "broken_sign_in", "waiting", "known"] = "no_tie"
+    link_state: LinkState = "unlinked"
     if person_case:
         if person is None:
             person_state = "no_tie"
         elif person.status == "broken":
             person_state = "broken_sign_in"
+            link_state = "broken"
         else:
             person_reach = await reach_for_request(
                 runtime.session_factory,
@@ -253,6 +252,7 @@ async def request_github_access_impl(
                     wait=30,
                 )
             person_state = person_reach.state
+            link_state = "waiting"
         if person_reach is not None and person_reach.state == "known" and person_reach.settled:
             if (
                 connected is not None
@@ -277,44 +277,35 @@ async def request_github_access_impl(
                 and (ability == "read" or level == "write")
                 for _, repo, level in person_reach.rows
             )
-            if allowed:
-                return GitHubRequestResult(
-                    status="ready", message="GitHub access is ready. Continue the request."
+            link_state = "allowed" if allowed else "denied"
+            if not allowed:
+                link_url: str | None = None
+                if origin.platform == "slack":
+                    root = runtime.settings.mcp.app_root_url
+                    if root is not None:
+                        async with runtime.session_factory.begin() as session:
+                            link_url = await mint_link(
+                                session,
+                                tenant_id=origin.tenant_id,
+                                account_id=origin.account_id,
+                                platform=origin.platform,
+                                platform_user_id=auth.platform_user_id,
+                                root_url=str(root),
+                            )
+                await deliver_personal_denial_card(
+                    runtime,
+                    platform=origin.platform,
+                    workspace_id=auth.external_id or "",
+                    parent_channel_id=origin.parent_channel_id,
+                    thread_id=origin.thread_id,
+                    platform_user_id=auth.platform_user_id,
+                    account_id=origin.account_id,
+                    link_url=link_url,
                 )
-            link_url: str | None = None
-            if origin.platform == "slack":
-                root = runtime.settings.mcp.app_root_url
-                if root is not None:
-                    async with runtime.session_factory.begin() as session:
-                        link_url = await mint_link(
-                            session,
-                            tenant_id=origin.tenant_id,
-                            account_id=origin.account_id,
-                            platform=origin.platform,
-                            platform_user_id=auth.platform_user_id,
-                            root_url=str(root),
-                        )
-            await deliver_personal_denial_card(
-                runtime,
-                platform=origin.platform,
-                workspace_id=auth.external_id or "",
-                parent_channel_id=origin.parent_channel_id,
-                thread_id=origin.thread_id,
-                platform_user_id=auth.platform_user_id,
-                account_id=origin.account_id,
-                link_url=link_url,
-            )
-            return GitHubRequestResult(
-                status="unavailable", message="Their GitHub account cannot reach it."
-            )
-    if (
-        not person_case
-        and auth.admin_for()
-        and connected is not None
-        and grant_covers
-        and linked_login
-        and runtime.fernet is not None
-    ):
+                return GitHubRequestResult(
+                    status="unavailable", message="Their GitHub account cannot reach it."
+                )
+    elif person is not None and person.status == "active" and runtime.fernet is not None:
         try:
             state = await effective_repo_state(
                 runtime.session_factory,
@@ -324,20 +315,29 @@ async def request_github_access_impl(
                 config=runtime.settings.github_app,
                 fernet=runtime.fernet,
             )
-            if f"https://github.com/{connected.repo_full_name}" in state.urls and (
-                ability == "read"
-                or state.permissions.get(connected.repo_id, {}).get("contents") == "write"
-            ):
-                return GitHubRequestResult(
-                    status="ready", message="GitHub access is ready. Continue the request."
+            if (
+                connected is not None
+                and (f"https://github.com/{connected.repo_full_name}" in state.urls)
+                and (
+                    ability == "read"
+                    or state.permissions.get(connected.repo_id, {}).get("contents") == "write"
                 )
+            ):
+                link_state = "allowed"
+            else:
+                link_state = "denied"
         except (ValueError, httpx.HTTPError):
             return GitHubRequestResult(
                 status="unavailable", message="GitHub didn't answer. Try again in a minute."
             )
         # The answer for an unusable connected repo must not reveal whether it exists.
+    outcome = decide_request(mode=mode, grant_covers=grant_covers, link_state=link_state)
+    if outcome == "ready":
+        return GitHubRequestResult(
+            status="ready", message="GitHub access is ready. Continue the request."
+        )
     asker_is_admin = auth.admin_for()
-    waits_for: Literal["person"] | None = "person" if person_case else None
+    waits_for: Literal["person"] | None = "person" if outcome == "person_wait" else None
     try:
         async with runtime.session_factory.begin() as session:
             request = await request_access(
@@ -362,8 +362,8 @@ async def request_github_access_impl(
             return GitHubRequestResult(status="waiting", message=str(error))
         raise ToolError(str(error)) from error
     workspace_id = auth.external_id or ""
-    if person_case or personal_case:
-        needs_link = not person_case or person_state in ("no_tie", "broken_sign_in")
+    if outcome == "person_wait":
+        needs_link = person_state in ("no_tie", "broken_sign_in")
         url: str | None = None
         if needs_link:
             root = runtime.settings.mcp.app_root_url
@@ -378,29 +378,7 @@ async def request_github_access_impl(
                     platform_user_id=auth.platform_user_id,
                     root_url=str(root),
                 )
-        if person_case:
-            card = person_wait_card(person_state)
-        else:
-            card = (
-                RequestCard(
-                    "This GitHub account doesn't have access to what this request needs.",
-                    "Use another GitHub account",
-                    ("Cancel request",),
-                )
-                if linked_login
-                else RequestCard(
-                    "Your GitHub link stopped working. Link again?",
-                    "Link GitHub",
-                    ("Cancel request",),
-                )
-                if broken_link
-                else RequestCard(
-                    "Link GitHub so Daimon can check that you have access "
-                    "to what this request needs.",
-                    "Link GitHub",
-                    ("Cancel request",),
-                )
-            )
+        card = person_wait_card(person_state)
         await deliver_private_request_card(
             runtime,
             tenant_id=origin.tenant_id,
@@ -412,12 +390,7 @@ async def request_github_access_impl(
             card=card,
             link_url=url,
         )
-        if (
-            person_case
-            and person is not None
-            and person.status == "active"
-            and runtime.fernet is not None
-        ):
+        if person is not None and person.status == "active" and runtime.fernet is not None:
             await resume_settled(
                 runtime.session_factory,
                 runtime.settings,
@@ -429,13 +402,10 @@ async def request_github_access_impl(
             status="waiting",
             message=(
                 "Still checking their GitHub access. The request continues when the check is done."
-                if person_case
-                and person_state not in ("no_tie", "broken_sign_in")
+                if person_state not in ("no_tie", "broken_sign_in")
                 and person_reach is not None
                 and not person_reach.settled
                 else "I've asked them to link GitHub. The request continues when they have."
-                if person_case
-                else "I've asked an admin."
             ),
             request_id=request.id,
         )

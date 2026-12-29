@@ -100,6 +100,11 @@ async def approve_with_connect(
     Raises `ValueError` with public text.
     """
     async with sessionmaker.begin() as session:
+        changed = await approve_connection_request(
+            session, tenant_id=tenant_id, request_id=request_id, account_id=account_id
+        )
+        if not changed:
+            return "", False
         await sync_connect_admin(
             session,
             tenant_id=tenant_id,
@@ -120,8 +125,5 @@ async def approve_with_connect(
             origin_thread_id=origin.thread_id,
             origin_followup_token=origin.followup_token,
             origin_followup_expires_at=origin.followup_expires_at,
-        )
-        changed = await approve_connection_request(
-            session, tenant_id=tenant_id, request_id=request_id, account_id=account_id
         )
     return url, changed

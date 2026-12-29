@@ -250,6 +250,23 @@ async def list_person_waits(
     return [AccessRequest.model_validate(row) for row in rows]
 
 
+async def list_linked_admin_waits(
+    session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID
+) -> list[AccessRequest]:
+    """The asker's approved admin requests that a sign-in may finish in legacy mode."""
+    rows = await session.scalars(
+        select(GitHubAccessRequest).where(
+            GitHubAccessRequest.tenant_id == tenant_id,
+            GitHubAccessRequest.requester_account_id == account_id,
+            GitHubAccessRequest.waits_for.is_(None),
+            GitHubAccessRequest.approved_by_account_id.is_not(None),
+            GitHubAccessRequest.status.in_(_ACTIVE),
+            GitHubAccessRequest.expires_at > datetime.now(UTC),
+        )
+    )
+    return [AccessRequest.model_validate(row) for row in rows]
+
+
 async def tenants_with_open_requests(session: AsyncSession) -> list[uuid.UUID]:
     return list(
         await session.scalars(
@@ -274,14 +291,20 @@ async def resume_settled(
     *,
     wait: float = 0,
 ) -> tuple[list[AccessRequest], set[uuid.UUID]]:
-    """Continue only requests waiting for the person's GitHub access."""
+    """Continue settled person waits and approved legacy admin waits after sign-in."""
     from daimon.core.features.staged import github_person_mode
+    from daimon.core.github_app_session import effective_repo_state
     from daimon.core.github_person_answers import reach_for_request
+    from daimon.core.github_person_decisions import decide_request
+    from daimon.core.stores.github_access import list_authorized_repos
     from daimon.core.stores.github_person_identity import resolve as resolve_person
 
     async with sessions() as session:
         if account_id is not None:
             pending = await list_person_waits(session, tenant_id=tenant_id, account_id=account_id)
+            pending.extend(
+                await list_linked_admin_waits(session, tenant_id=tenant_id, account_id=account_id)
+            )
         else:
             requests = await session.scalars(
                 select(GitHubAccessRequest).where(
@@ -296,30 +319,76 @@ async def resume_settled(
     for request in pending:
         try:
             async with sessions() as session:
+                mode = await github_person_mode(session, tenant_id, request.agent_id)
                 identity = await resolve_person(session, account_id=request.requester_account_id)
-                if await github_person_mode(session, tenant_id, request.agent_id) != "on":
+            if request.waits_for == "person":
+                if mode != "on" or identity is None or identity.status == "broken":
                     continue
-            if identity is None or identity.status == "broken":
-                continue
-            reach = await reach_for_request(
-                sessions,
-                settings,
-                fernet,
-                tenant_id,
-                request.agent_id,
-                request.requester_account_id,
-                wait=wait,
-            )
-            satisfied = reach.mode == "on" and reach.state == "known" and reach.settled
+                reach = await reach_for_request(
+                    sessions,
+                    settings,
+                    fernet,
+                    tenant_id,
+                    request.agent_id,
+                    request.requester_account_id,
+                    wait=wait,
+                )
+                outcome = decide_request(
+                    mode=mode,
+                    grant_covers=False,
+                    link_state="settled"
+                    if reach.mode == "on" and reach.state == "known" and reach.settled
+                    else "waiting",
+                )
+            else:
+                if mode == "on":
+                    outcome = decide_request(mode=mode, grant_covers=True, link_state="waiting")
+                else:
+                    if identity is None or identity.status == "broken":
+                        continue
+                    state = await effective_repo_state(
+                        sessions,
+                        tenant_id=tenant_id,
+                        agent_id=request.agent_id,
+                        account_id=request.requester_account_id,
+                        config=settings.github_app,
+                        fernet=fernet,
+                    )
+                    async with sessions() as session:
+                        repos = await list_authorized_repos(
+                            session, tenant_id=tenant_id, agent_id=request.agent_id
+                        )
+                    by_name = {repo.repo_full_name.casefold(): repo.repo_id for repo in repos}
+                    available = {
+                        name.removeprefix("https://github.com/").casefold() for name in state.urls
+                    }
+                    grant_covers = all(name.casefold() in available for name in request.repo_names)
+                    if request.required_ability == "write":
+                        grant_covers = grant_covers and all(
+                            state.permissions.get(by_name.get(name.casefold(), -1), {}).get(
+                                "contents"
+                            )
+                            == "write"
+                            for name in request.repo_names
+                        )
+                    outcome = decide_request(
+                        mode=mode, grant_covers=grant_covers, link_state="allowed"
+                    )
         except (ValueError, httpx.HTTPError):
             continue
-        if satisfied:
+        if outcome == "ready" or (request.waits_for is None and outcome == "person_wait"):
             async with sessions.begin() as session:
-                if await github_person_mode(session, tenant_id, request.agent_id) != "on":
+                if await github_person_mode(session, tenant_id, request.agent_id) != mode:
                     continue
-                if await ready_and_continue(
-                    session, tenant_id=tenant_id, request_id=request.id, kind="person"
-                ):
+                if request.waits_for == "person":
+                    continued = await ready_and_continue(
+                        session, tenant_id=tenant_id, request_id=request.id, kind="person"
+                    )
+                else:
+                    continued = await ready_and_continue(
+                        session, tenant_id=tenant_id, request_id=request.id, kind="admin"
+                    )
+                if continued:
                     ready.add(request.id)
     return pending, ready
 

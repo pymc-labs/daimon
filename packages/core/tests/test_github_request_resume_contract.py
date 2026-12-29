@@ -14,6 +14,9 @@ CALLERS = (
 )
 KIND_QUERY_CALLERS = {
     "list_person_waits": {"packages/adapters/mcp/daimon/adapters/mcp/oauth_github_personal.py"},
+    "list_linked_admin_waits": {
+        "packages/adapters/mcp/daimon/adapters/mcp/oauth_github_personal.py"
+    },
     "list_admin_waits": {"packages/core/daimon/core/integration_views.py"},
     "tenants_with_open_requests": {
         "packages/adapters/scheduler/daimon/adapters/scheduler/github_requests_resume.py"
@@ -74,33 +77,54 @@ def test_request_writers_select_admin_or_person_explicitly() -> None:
     assert len(calls) == 1
     assert {keyword.arg for keyword in calls[0].keywords} >= {"waits_for"}
     for file in ROOT.glob("packages/**/daimon/**/*.py"):
-        source = file.read_text(encoding="utf-8")
-        if (
-            "github_access_requests import" not in source
-            and file.name != "github_access_requests.py"
-        ):
-            continue
-        for node in ast.walk(ast.parse(source)):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id in {"cancel_request", "set_status", "ready_and_continue"}
-            ):
+        tree = ast.parse(file.read_text(encoding="utf-8"))
+        functions = set[str]()
+        modules = set[str]()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            if node.module == "daimon.core.stores.github_access_requests":
+                functions.update(alias.asname or alias.name for alias in node.names)
+            elif node.module == "daimon.core.stores":
+                modules.update(
+                    alias.asname or alias.name
+                    for alias in node.names
+                    if alias.name == "github_access_requests"
+                )
+        if file.name == "github_access_requests.py":
+            functions.update({"cancel_request", "set_status", "ready_and_continue"})
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            direct = isinstance(node.func, ast.Name) and node.func.id in functions
+            attribute = (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in modules
+            )
+            if (direct or attribute) and (node.func.id if direct else node.func.attr) in {
+                "cancel_request",
+                "set_status",
+                "ready_and_continue",
+            }:
                 assert any(keyword.arg == "kind" for keyword in node.keywords), str(file)
     for path in (
         "packages/core/daimon/core/stores/github_access_requests.py",
         "packages/core/daimon/core/stores/github_request_actions.py",
     ):
         tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
+        kinds: set[str] = set()
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
                 continue
             if node.func.id == "ready_and_continue":
                 kind = next((kw.value for kw in node.keywords if kw.arg == "kind"), None)
                 assert isinstance(kind, ast.Constant), path
-                assert kind.value == (
-                    "person" if path.endswith("github_access_requests.py") else "admin"
-                ), path
+                assert kind.value in {"person", "admin"}, path
+                kinds.add(kind.value)
+        assert kinds == (
+            {"person", "admin"} if path.endswith("github_access_requests.py") else {"admin"}
+        ), path
 
 
 def test_github_request_resume_has_the_four_event_and_poll_callers() -> None:

@@ -47,6 +47,7 @@ from daimon.core.channel_environments import (
 from daimon.core.channel_rules import READERS_LABELS, WRITERS_LABELS, ChannelRuleStatus
 from daimon.core.channel_skills import remove_label
 from daimon.core.github_connect_cards import repo_count
+from daimon.core.github_person_decisions import GitHubViewDecision
 from daimon.core.github_repo_auth import RepoAccess, normalize_owner_repo
 from daimon.core.model_switch import (
     BACK_LABEL,
@@ -151,15 +152,14 @@ GITHUB_HOME_AGENT_LIMIT: Final = 20
 def build_github_home_view(
     meta: PanelMetadata,
     *,
+    decision: GitHubViewDecision,
     agent_counts: tuple[tuple[str, int], ...] = (),
     linked_login: str | None = None,
     can_choose_agent: bool = False,
-    own_waiting_count: int = 0,
-    show_agents: bool = True,
 ) -> dict[str, Any]:
     """A person's link, with agent inventory only for the admin view."""
     blocks: list[dict[str, Any]] = []
-    if show_agents:
+    if decision.show_admin_inventory:
         blocks.append(
             _section("Each agent uses its own repos." if agent_counts else "No agents here yet.")
         )

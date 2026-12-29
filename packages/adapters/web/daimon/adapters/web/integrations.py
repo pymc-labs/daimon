@@ -222,6 +222,13 @@ def integrations_router(runtime: WebRuntime) -> APIRouter:
     @router.get("/github")
     async def github(caller: Viewer) -> Github:  # pyright: ignore[reportUnusedFunction]
         tenant_id = caller.person.tenant_id
+        async with runtime.sessionmaker() as db:
+            try:
+                await views.github_view_for(
+                    db, tenant_id=tenant_id, subject=await subject_of(db, caller)
+                )
+            except IntegrationsRefused as exc:
+                raise _refused(exc) from exc
         agents = await agents_of(caller)
         named = {agent_uuid: _agent_name(a) for agent_uuid, a in agents}
         ma_ids = {agent_uuid: a.id for agent_uuid, a in agents}

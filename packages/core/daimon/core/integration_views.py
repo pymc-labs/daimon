@@ -16,6 +16,8 @@ from typing import Final, Literal
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Subject, authorize
 from daimon.core.errors import UserFacingError
+from daimon.core.features.staged import github_view_mode
+from daimon.core.github_person_decisions import GitHubViewDecision, decide_view
 from daimon.core.stores import github_access_requests as requests_store
 from daimon.core.stores import integration_reads as reads
 from daimon.core.stores import slack_bot_tokens as slack_store
@@ -38,6 +40,7 @@ __all__ = [
     "TeamInstall",
     "WorkspaceInstall",
     "load_github_overview",
+    "github_view_for",
     "load_workspace_install",
 ]
 
@@ -51,6 +54,21 @@ class IntegrationsRefused(UserFacingError):
 def require_admin(subject: Subject) -> None:
     if not authorize(_OPEN, subject=subject, action=Action.MANAGE_INTEGRATIONS):
         raise IntegrationsRefused("Ask an admin or an owner.")
+
+
+async def github_view_for(
+    session: AsyncSession, *, tenant_id: uuid.UUID, subject: Subject
+) -> GitHubViewDecision:
+    """Authorize the web GitHub overview before any inventory is loaded."""
+    mode = await github_view_mode(session, tenant_id=tenant_id)
+    decision = decide_view(
+        mode=mode,
+        role="platform_admin" if subject.is_admin or subject.operator else "member",
+    )
+    if not decision.show_admin_inventory:
+        raise IntegrationsRefused("Ask an admin or an owner.")
+    require_admin(subject)
+    return decision
 
 
 @dataclass(frozen=True)
@@ -144,7 +162,7 @@ async def load_github_overview(
     now: dt.datetime,
 ) -> GithubOverview:
     """Installations, each agent's repos, requests waiting on an admin, and failed syncs."""
-    require_admin(subject)
+    await github_view_for(session, tenant_id=tenant_id, subject=subject)
     granted = await reads.list_granted_repos(session, tenant_id=tenant_id)
     by_agent: dict[uuid.UUID, list[GrantedRepoRow]] = {}
     for row in granted:

@@ -22,6 +22,7 @@ from daimon.adapters.slack.agent_setup.state import (
     PanelMetadata,
 )
 from daimon.core.github_panel import GrantsPanel, RepoChoice
+from daimon.core.github_person_decisions import decide_view
 from daimon.core.stores.github_new_repo_notices import NewRepoNotice, NewRepoNoticeGroup
 
 
@@ -122,7 +123,12 @@ def test_slack_github_panels_are_read_only() -> None:
     assert "https://example.invalid/connect" in str(view)
     empty = build_view(meta, GrantsPanel(repos=(), working_repo=None))
     assert "No working repo" in _section_text(empty)
-    home = build_github_home_view(meta, agent_counts=(("helper", 1),), can_choose_agent=True)
+    home = build_github_home_view(
+        meta,
+        decision=decide_view(mode="off", role="platform_admin"),
+        agent_counts=(("helper", 1),),
+        can_choose_agent=True,
+    )
     assert "helper: 1 repo" in _section_text(home)
     assert "Add repos" not in str(home) and "Unlink" not in str(home)
 
@@ -179,12 +185,40 @@ async def test_slack_new_repo_card_claim_is_released_on_post_failure(
         settings=SimpleNamespace(crypto=SimpleNamespace(keys=())),
     )
     client = MagicMock()
+    client.users_info = AsyncMock(
+        return_value={
+            "user": {"id": "U", "team_id": "T", "deleted": False, "is_bot": False, "is_admin": True}
+        }
+    )
     client.chat_postEphemeral = AsyncMock(side_effect=RuntimeError("post failed"))
     await notice_module.send_pending_notice(
         runtime, client, team_id="T", channel_id="C", user_id="U"
     )
     assert client.chat_postEphemeral.await_args.kwargs["user"] == "U"
     assert finish.await_args.kwargs["delivered"] is False
+
+
+@pytest.mark.asyncio
+async def test_delegated_admin_cannot_claim_platform_new_repo_notice() -> None:
+    client = MagicMock()
+    client.users_info = AsyncMock(
+        return_value={
+            "user": {
+                "id": "U",
+                "team_id": "T",
+                "deleted": False,
+                "is_bot": False,
+                "is_admin": False,
+            }
+        }
+    )
+    client.chat_postEphemeral = AsyncMock()
+    runtime = SimpleNamespace(sessionmaker=MagicMock(side_effect=AssertionError("claimed notice")))
+    await notice_module.send_pending_notice(
+        runtime, client, team_id="T", channel_id="C", user_id="U"
+    )
+    runtime.sessionmaker.assert_not_called()
+    client.chat_postEphemeral.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -212,6 +246,11 @@ async def test_generic_new_repo_card_does_not_send_name_in_slack_payload(
         settings=SimpleNamespace(crypto=SimpleNamespace(keys=())),
     )
     client = MagicMock()
+    client.users_info = AsyncMock(
+        return_value={
+            "user": {"id": "U", "team_id": "T", "deleted": False, "is_bot": False, "is_admin": True}
+        }
+    )
     client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
     await notice_module.send_pending_notice(
         runtime, client, team_id="T", channel_id="C", user_id="U"

@@ -702,6 +702,16 @@ async def test_load_roster_state_reports_the_parent_channel_and_the_answering_ag
     assert state.guild_account_id == derive_guild_account_uuid(tenant.id), (
         "the guild stamp is needed to recognise agents nobody personally made"
     )
+    delegated_interaction = _interaction(in_thread=False)
+    delegated_interaction.user.guild_permissions = discord.Permissions.none()
+    delegated_interaction.guild.owner_id = 999
+    delegated = await load_roster_state(
+        runtime, delegated_interaction, tenant_id=tenant.id, is_admin=True
+    )
+    assert delegated.is_admin is True
+    assert delegated.github_view is not None
+    assert delegated.github_view.show_admin_inventory is False
+    assert delegated.can_manage_github_agents is False
 
 
 async def test_load_roster_state_reads_the_thread_binding_and_seeds_its_target(

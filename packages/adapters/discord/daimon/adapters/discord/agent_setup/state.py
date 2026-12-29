@@ -9,6 +9,7 @@ from typing import Literal
 from daimon.core.agent_detail_lists import DetailListName
 from daimon.core.agent_details import AgentDetails
 from daimon.core.answering_map import AnsweringMap
+from daimon.core.github_person_decisions import GitHubViewDecision
 from daimon.core.model_switch import ModelPicker
 from daimon.core.roster import RosterAgent
 from daimon.core.scope import (
@@ -109,6 +110,7 @@ class PanelState:
     last_sync_error: str | None = None
     default_mcp_url: str | None = None
     is_admin: bool = False
+    github_view: GitHubViewDecision | None = None
     can_manage_github_agents: bool = False
     # MA ids of the agents the panel's user owned when their Details last loaded. Shows
     # an owner the buttons only owners get; each click reads ownership again.

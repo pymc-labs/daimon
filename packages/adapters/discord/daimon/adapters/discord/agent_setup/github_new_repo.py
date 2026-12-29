@@ -93,9 +93,9 @@ async def handle_dm_notice(interaction: discord.Interaction, runtime: DiscordRun
         fernet = build_multifernet(
             tuple(key.get_secret_value() for key in runtime.settings.crypto.keys)
         )
-        async with runtime.sessionmaker() as session, httpx.AsyncClient(timeout=5) as client:
+        async with httpx.AsyncClient(timeout=5) as client:
             visible = await visible_new_repo_names(
-                session,
+                runtime.sessionmaker,
                 group=group,
                 account_id=account_id,
                 platform="discord",
@@ -325,6 +325,9 @@ async def send_pending_notice(
         return
     visible_names: tuple[str, ...] = ()
     if runtime.settings.crypto.keys:
+        fernet = build_multifernet(
+            tuple(key.get_secret_value() for key in runtime.settings.crypto.keys)
+        )
         async with runtime.sessionmaker() as session:
             try:
                 account_id = await admin_account_for_platform_user(
@@ -335,20 +338,17 @@ async def send_pending_notice(
                 )
             except ValueError:
                 account_id = None
-            if account_id is not None:
-                fernet = build_multifernet(
-                    tuple(key.get_secret_value() for key in runtime.settings.crypto.keys)
+        if account_id is not None:
+            async with httpx.AsyncClient(timeout=5) as client:
+                visible_names = await visible_new_repo_names(
+                    runtime.sessionmaker,
+                    group=group,
+                    account_id=account_id,
+                    platform="discord",
+                    platform_user_id=str(interaction.user.id),
+                    fernet=fernet,
+                    http_client=client,
                 )
-                async with httpx.AsyncClient(timeout=5) as client:
-                    visible_names = await visible_new_repo_names(
-                        session,
-                        group=group,
-                        account_id=account_id,
-                        platform="discord",
-                        platform_user_id=str(interaction.user.id),
-                        fernet=fernet,
-                        http_client=client,
-                    )
     try:
         await interaction.followup.send(
             view=NewRepoCard(runtime, group, interaction.user.id, visible_names=visible_names),

@@ -18,6 +18,7 @@ from daimon.adapters.discord.agent_setup.github_repos import (
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.core.discord_card import component_text
 from daimon.core.github_panel import GrantsPanel
+from daimon.core.github_person_decisions import decide_view
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.native_admins import AdminCaller
 from daimon.core.roster import RosterAgent
@@ -166,9 +167,18 @@ async def test_home_keeps_suspended_repo_count_for_managers_only(
         state.owned_agent_ids = {_AGENT.ma_agent_id} if owned else set()
         home = await load_home(state, runtime=runtime, user_id=user)
         rendered = "\n".join(component_text(home.to_components()))
-        manages = admin or owned
-        assert ("helper: 1 repo" in rendered) == manages
-        assert ("helper: no repos yet" in rendered) != manages
+        assert ("helper: 1 repo" in rendered) == admin
+        if not admin:
+            assert "helper: no repos yet" not in rendered
+            assert "Personal link" in rendered
+    delegated = _state(accounts[2])
+    delegated.roster_agents = (_AGENT,)
+    delegated.is_admin = True
+    delegated.github_view = decide_view(mode="on", role="delegated_admin")
+    home = await load_home(delegated, runtime=runtime, user_id=2)
+    rendered = "\n".join(component_text(home.to_components()))
+    assert "helper:" not in rendered
+    assert delegated.is_admin is True, "Back keeps the delegated setup role"
 
 
 @pytest.mark.asyncio

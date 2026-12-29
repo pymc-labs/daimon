@@ -470,6 +470,47 @@ async def test_github_back_keeps_delegated_admin_roster(
     assert _OTHER_AGENT in json.dumps(updated["view"])
 
 
+async def test_member_github_back_works_after_switch_turns_off(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    tenant_id, key = await _seed_team(db_session)
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant_id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="on",
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant_id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="off",
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    await _mark_tenant_default(db_session_factory, tenant_id=tenant_id, agent_name=_ANSWERING_AGENT)
+    runtime = _build_runtime(
+        key,
+        db_session_factory,
+        handler=_ma_handler(
+            [_agent_payload(tenant_id=tenant_id, name=_ANSWERING_AGENT, agent_id="agent_answering")]
+        ),
+    )
+    await handle_agent_setup_action(
+        runtime, _action_payload(ACTION_GITHUB_BACK, meta=_meta(view="github_home"))
+    )
+    (updated,) = _sent(fake_slack_web_client.mock, _VIEWS_UPDATE_KEY)
+    assert _ANSWERING_AGENT in json.dumps(updated["view"])
+
+
 async def test_command_renders_agents_view_with_answering_agent_first(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],

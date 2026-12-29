@@ -36,6 +36,9 @@ from daimon.adapters.discord.layout import hairline, header
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.errors import DaimonError
+from daimon.core.features.staged import github_view_mode
+from daimon.core.github_person_decisions import decide_view
+from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.roster import Page, RosterAgent, paginate
 from daimon.core.scope import ChannelConfigRow, ConfigTier, DeploymentDefault, TenantConfigRow
 from daimon.core.scope import answering_places as core_answering_places
@@ -288,7 +291,10 @@ class RosterView(PanelViewBase):
         )
         routing_button.callback = self._on_routing  # type: ignore[method-assign]  # per-instance callback
         navigation.add_item(routing_button)
-        if state.is_admin:
+        github_view = state.github_view or decide_view(
+            mode="off", role="platform_admin" if state.is_admin else "member"
+        )
+        if github_view.can_open:
             connect_button: discord.ui.Button[RosterView] = discord.ui.Button(
                 label="🐙 GitHub", style=discord.ButtonStyle.secondary
             )
@@ -307,11 +313,23 @@ class RosterView(PanelViewBase):
         from daimon.adapters.discord.agent_setup.github_home import load_home
         from daimon.adapters.discord.checks import is_platform_admin
 
-        if interaction.guild_id != self.state.guild_id or not is_platform_admin(interaction):  # pyright: ignore[reportArgumentType]
+        if interaction.guild_id != self.state.guild_id:
             await interaction.response.send_message(
-                view=notice_card("Only a server admin can connect GitHub."), ephemeral=True
+                view=notice_card("This panel is private."), ephemeral=True
             )
             return
+        tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(self.state.guild_id))
+        platform_admin = is_platform_admin(interaction)  # pyright: ignore[reportArgumentType]
+        async with self.runtime.sessionmaker() as session:
+            mode = await github_view_mode(session, tenant_id=tenant_id)
+        decision = decide_view(mode=mode, role="platform_admin" if platform_admin else "member")
+        if not decision.can_open:
+            await interaction.response.send_message(
+                view=notice_card("Personal GitHub access is off here. Ask an admin for help."),
+                ephemeral=True,
+            )
+            return
+        self.state.github_view = decision
         await interaction.response.defer()
         home = await load_home(self.state, runtime=self.runtime, user_id=interaction.user.id)
         await self.swap_to(interaction, home)

@@ -26,6 +26,7 @@ from daimon.adapters.discord.agent_setup.state import (
     ThreadContext,
     WebhookBlock,
 )
+from daimon.adapters.discord.checks import is_platform_admin
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import channel_backend
 from daimon.core.access_policy import TenantAccessPolicy
@@ -41,6 +42,8 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.errors import UserFacingError
 from daimon.core.features.snapshot import FeaturePlace
+from daimon.core.features.staged import github_view_mode
+from daimon.core.github_person_decisions import decide_view
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.model_switch import read_picker
 from daimon.core.roster import RosterAgent, load_roster
@@ -362,6 +365,7 @@ async def load_roster_state(
             if thread_id is not None
             else None
         )
+        github_mode = await github_view_mode(session, tenant_id=tenant_id)
 
     thread_context: ThreadContext | None = None
     selected = roster.answering
@@ -377,6 +381,7 @@ async def load_roster_state(
         if target is not None:
             selected = target
 
+    platform_admin = is_platform_admin(interaction)  # pyright: ignore[reportArgumentType]
     state = PanelState(
         roster=[],
         selected=None,
@@ -385,7 +390,10 @@ async def load_roster_state(
         guild_account_id=derive_guild_account_uuid(tenant_id),
         default_mcp_url=public_mcp_url(runtime),
         is_admin=is_admin,
-        can_manage_github_agents=is_admin,
+        github_view=decide_view(
+            mode=github_mode, role="platform_admin" if platform_admin else "member"
+        ),
+        can_manage_github_agents=platform_admin,
         guild_id=interaction.guild_id,
         channel_id=int(channel_id),
         channel_name=channel_name,

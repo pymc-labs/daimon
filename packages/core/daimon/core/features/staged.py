@@ -11,6 +11,7 @@ from __future__ import annotations
 import uuid
 from typing import Final, Literal, get_args
 
+from daimon.core.github_person_decisions import GitHubMode
 from sqlalchemy.ext.asyncio import AsyncSession
 
 StagedSwitch = Literal["spaces", "github_user_access"]
@@ -43,8 +44,8 @@ async def github_person_mode(
     return resolve_feature(spec, values).value  # type: ignore[return-value]
 
 
-async def personal_link_enabled(session: AsyncSession, *, tenant_id: uuid.UUID) -> bool:
-    """Whether the workspace or any of its agents offers a personal GitHub link."""
+async def github_view_mode(session: AsyncSession, *, tenant_id: uuid.UUID) -> GitHubMode:
+    """Resolve the workspace and agent switch rows for GitHub entry views."""
     from daimon.core.features.deployment import deployment_value
     from daimon.core.features.registry import FEATURES
     from daimon.core.features.resolver import TierValue, resolve_feature
@@ -61,9 +62,14 @@ async def personal_link_enabled(session: AsyncSession, *, tenant_id: uuid.UUID) 
             values.append(TierValue("workspace", row.value, row.locked))
         elif row.tier == "agent":
             agents.append(TierValue("agent", row.value, row.locked))
-    if resolve_feature(spec, values).value != "off":
-        return True
-    return any(resolve_feature(spec, [*values, agent]).value != "off" for agent in agents)
+    modes = {resolve_feature(spec, values).value}
+    modes.update(resolve_feature(spec, [*values, agent]).value for agent in agents)
+    return modes.pop() if len(modes) == 1 else "mixed"  # type: ignore[return-value]
+
+
+async def personal_link_enabled(session: AsyncSession, *, tenant_id: uuid.UUID) -> bool:
+    """Whether the workspace or any of its agents offers a personal GitHub link."""
+    return await github_view_mode(session, tenant_id=tenant_id) != "off"
 
 
 async def switch_on(session: AsyncSession, tenant_id: uuid.UUID, key: StagedSwitch) -> bool:

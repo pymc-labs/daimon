@@ -14,7 +14,7 @@ from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.card import card_rows, notice_card
 from daimon.adapters.discord.checks import is_platform_admin
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.core.features.staged import personal_link_enabled
+from daimon.core.features.staged import github_view_mode, personal_link_enabled
 from daimon.core.github_connect_cards import (
     CONNECT_GITHUB_EMOJI,
     repo_count,
@@ -24,9 +24,10 @@ from daimon.core.github_panel import (
     may_read_grant_inventory,
     sync_connect_admin,
 )
+from daimon.core.github_person_decisions import GitHubViewDecision, decide_view
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.roster import RosterAgent
-from daimon.core.stores.github_access import list_agent_repos, request_repositories
+from daimon.core.stores.github_access import list_agent_repos
 from daimon.core.stores.github_links import account_link_status
 from daimon.core.stores.github_personal_links import mint_link
 
@@ -63,29 +64,42 @@ class GitHubHomeView(PanelViewBase):
         allowed_user_id: int,
         agent_counts: tuple[tuple[RosterAgent, int], ...] = (),
         linked_login: str | None = None,
-        own_waiting_count: int = 0,
+        decision: GitHubViewDecision | None = None,
     ) -> None:
         super().__init__(state, runtime=runtime, allowed_user_id=allowed_user_id)
         self.linked_login = linked_login
+        self.decision = decision or decide_view(
+            mode="off", role="platform_admin" if state.is_admin else "member"
+        )
         container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container()
-        shown = agent_counts[:HOME_AGENT_LIMIT]
+        shown = agent_counts[:HOME_AGENT_LIMIT] if self.decision.show_admin_inventory else ()
         lines = [agent_count_line(agent.name, count) for agent, count in shown]
-        if len(agent_counts) > HOME_AGENT_LIMIT:
+        if self.decision.show_admin_inventory and len(agent_counts) > HOME_AGENT_LIMIT:
             lines.append(f"and {len(agent_counts) - HOME_AGENT_LIMIT} more")
         container.add_item(
             discord.ui.TextDisplay(
-                "\n".join(["## GitHub", *lines] if lines else ["## GitHub", "No agents here yet."])
+                "\n".join(
+                    ["## GitHub", *lines]
+                    if lines
+                    else ["## GitHub", "No agents here yet."]
+                    if self.decision.show_admin_inventory
+                    else ["## GitHub"]
+                )
             )
         )
-        status = f"Linked as @{linked_login}" if linked_login else "GitHub isn't linked."
+        if not self.decision.show_personal_link:
+            status = "Personal GitHub access is off here. Ask an admin for help."
+        else:
+            status = f"Linked as @{linked_login}" if linked_login else "GitHub isn't linked."
         container.add_item(discord.ui.TextDisplay(f"Personal link\n{status}"))
         actions: CardActionRow = CardActionRow()
-        personal: discord.ui.Button[GitHubHomeView] = discord.ui.Button(
-            label="Connect GitHub",
-            style=discord.ButtonStyle.secondary,
-        )
-        personal.callback = self._on_personal_link  # type: ignore[method-assign]
-        actions.add_item(personal)
+        if self.decision.show_personal_link:
+            personal: discord.ui.Button[GitHubHomeView] = discord.ui.Button(
+                label="Connect GitHub",
+                style=discord.ButtonStyle.secondary,
+            )
+            personal.callback = self._on_personal_link  # type: ignore[method-assign]
+            actions.add_item(personal)
         back: discord.ui.Button[GitHubHomeView] = discord.ui.Button(
             label="◀ Back", style=discord.ButtonStyle.secondary
         )
@@ -103,6 +117,17 @@ class GitHubHomeView(PanelViewBase):
                 view=notice_card("This panel is private."), ephemeral=True
             )
             return
+        tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(self.state.guild_id))
+        async with self.runtime.sessionmaker() as session:
+            mode = await github_view_mode(session, tenant_id=tenant_id)
+        platform_admin = (
+            self.state.github_view.show_admin_inventory
+            if self.state.github_view is not None
+            else self.state.is_admin
+        )
+        self.state.github_view = decide_view(
+            mode=mode, role="platform_admin" if platform_admin else "member"
+        )
         await self.swap_to(
             interaction,
             RosterView(
@@ -122,6 +147,8 @@ class GitHubHomeView(PanelViewBase):
             )
             return
         tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(self.state.guild_id))
+        refused = False
+        url: str | None = None
         try:
             async with self.runtime.sessionmaker.begin() as session:
                 if await personal_link_enabled(
@@ -141,34 +168,37 @@ class GitHubHomeView(PanelViewBase):
                     )
                 else:
                     if not is_platform_admin(interaction):  # pyright: ignore[reportArgumentType]
-                        await interaction.response.send_message(
-                            view=notice_card("Ask a server admin to connect GitHub."),
-                            ephemeral=True,
+                        refused = True
+                    else:
+                        await sync_connect_admin(
+                            session,
+                            tenant_id=tenant_id,
+                            platform="discord",
+                            platform_user_id=str(interaction.user.id),
+                            is_platform_admin=True,
                         )
-                        return
-                    await sync_connect_admin(
-                        session,
-                        tenant_id=tenant_id,
-                        platform="discord",
-                        platform_user_id=str(interaction.user.id),
-                        is_platform_admin=True,
-                    )
-                    url = await connect_link(
-                        session,
-                        settings=self.runtime.settings,
-                        tenant_id=tenant_id,
-                        platform="discord",
-                        platform_user_id=str(interaction.user.id),
-                        verified_tenant_admin=True,
-                        workspace_label=interaction.guild.name if interaction.guild else None,
-                        requester_label=interaction.user.display_name,
-                    )
+                        url = await connect_link(
+                            session,
+                            settings=self.runtime.settings,
+                            tenant_id=tenant_id,
+                            platform="discord",
+                            platform_user_id=str(interaction.user.id),
+                            verified_tenant_admin=True,
+                            workspace_label=interaction.guild.name if interaction.guild else None,
+                            requester_label=interaction.user.display_name,
+                        )
         except ValueError:
             await interaction.response.send_message(
                 view=notice_card("GitHub didn't answer. Try again in a minute."),
                 ephemeral=True,
             )
             return
+        if refused:
+            await interaction.response.send_message(
+                view=notice_card("Ask a server admin to connect GitHub."), ephemeral=True
+            )
+            return
+        assert url is not None
         await interaction.response.send_message(
             view=github_card("Connect GitHub.", controls=connect_controls(url)),
             ephemeral=True,
@@ -179,27 +209,28 @@ async def load_home(state: PanelState, *, runtime: DiscordRuntime, user_id: int)
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(state.guild_id))
     counts: list[tuple[RosterAgent, int]] = []
     async with runtime.sessionmaker() as session:
-        for agent in state.roster_agents:
-            agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.ma_agent_id)
-            if may_read_grant_inventory(
-                manages=state.is_admin or agent.ma_agent_id in state.owned_agent_ids
-            ):
+        mode = await github_view_mode(session, tenant_id=tenant_id)
+        platform_admin = (
+            state.github_view.show_admin_inventory
+            if state.github_view is not None
+            else state.is_admin
+        )
+        decision = decide_view(mode=mode, role="platform_admin" if platform_admin else "member")
+        if decision.show_admin_inventory:
+            for agent in state.roster_agents:
+                agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.ma_agent_id)
+                if not may_read_grant_inventory(manages=state.is_admin):
+                    continue
                 repos = await list_agent_repos(session, tenant_id=tenant_id, agent_id=agent_id)
                 count = sum(repo.status == "active" for repo in repos)
-            else:
-                count = len(
-                    (
-                        await request_repositories(
-                            session, tenant_id=tenant_id, agent_id=agent_id, asker=state.account_id
-                        )
-                    ).rows
-                )
-            counts.append((agent, count))
+                counts.append((agent, count))
         linked_login = await account_link_status(session, account_id=state.account_id)
+    state.github_view = decision
     return GitHubHomeView(
         state,
         runtime=runtime,
         allowed_user_id=user_id,
         agent_counts=tuple(counts),
         linked_login=linked_login,
+        decision=decision,
     )

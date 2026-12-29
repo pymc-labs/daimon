@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -62,14 +62,29 @@ async def test_notice_names_need_prior_connection_and_current_repo_access(
     prior = AsyncMock(return_value={9})
     monkeypatch.setattr(visibility, "prior_connection_installations", prior)
     session = AsyncMock()
+    sessions = MagicMock()
+    in_transaction = False
+
+    async def enter() -> AsyncMock:
+        nonlocal in_transaction
+        in_transaction = True
+        return session
+
+    async def leave(*_args: object) -> None:
+        nonlocal in_transaction
+        in_transaction = False
+
+    sessions.return_value.__aenter__ = AsyncMock(side_effect=enter)
+    sessions.return_value.__aexit__ = AsyncMock(side_effect=leave)
 
     def answer(request: httpx.Request) -> httpx.Response:
+        assert not in_transaction, "the GitHub call must follow the database read"
         assert request.headers["Authorization"] == "Bearer test-token"
         return httpx.Response(200 if request.url.path.endswith("/visible") else 404)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
         visible = await visibility.visible_new_repo_names(
-            session,
+            sessions,
             group=_group(),
             account_id=account_id,
             platform="discord",
@@ -80,7 +95,7 @@ async def test_notice_names_need_prior_connection_and_current_repo_access(
         assert visible == ("example/visible",)
         assert (
             await visibility.visible_new_repo_names(
-                session,
+                sessions,
                 group=_group(),
                 account_id=account_id,
                 platform="slack",
@@ -93,7 +108,7 @@ async def test_notice_names_need_prior_connection_and_current_repo_access(
         prior.return_value = set()
         assert (
             await visibility.visible_new_repo_names(
-                session,
+                sessions,
                 group=_group(),
                 account_id=account_id,
                 platform="discord",
