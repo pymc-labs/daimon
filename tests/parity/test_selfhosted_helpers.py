@@ -70,7 +70,7 @@ async def _asked(
 
     async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
         seen.append(anthropic_disabled())
-        return "done", "ok", None
+        return "done", "ok"
 
     request = SimpleNamespace(
         tenant_id=tenant.id, platform="slack", channel_id="C1", external_user_id="U1"

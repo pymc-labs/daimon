@@ -3,7 +3,6 @@
 import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -142,10 +141,10 @@ async def test_a_stopped_helper_is_cancelled_and_frees_its_place(
 
     async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
         if ask.message == "quick":
-            return "done", "ok", None
+            return "done", "ok"
         await cancel.wait()
         cancelled.append(ask.message)
-        return "stopped", "stopped", None
+        return "stopped", "stopped"
 
     for number in range(MAX_RUNNING):
         await _ask(sm, origin, f"slow{number}", agent=f"ag_{number}")
@@ -183,7 +182,7 @@ async def test_a_helper_that_fails_frees_its_place_for_its_next_ask(
     async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
         if ask.message == "boom":
             raise RuntimeError("the provider fell over")
-        return "done", "ok", None
+        return "done", "ok"
 
     await _ask(sm, origin, "boom")
     await _ask(sm, origin, "again")
@@ -225,7 +224,7 @@ async def test_the_card_shows_each_conversation_once_first_asked_first(
     observation = TurnObservation(sm, origin.tenant_id, "slack")
 
     async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
-        return "done", "ok", Decimal("0.1")
+        return "done", "ok"
 
     await _ask(sm, origin, "one", name="Ada", title="Check sources")
     await _ask(sm, origin, "two", agent=LEAD, name="Your copy", lane_kind="self")
@@ -250,20 +249,14 @@ async def test_the_card_shows_each_conversation_once_first_asked_first(
 async def test_an_ask_from_the_previous_releases_tool_runs_as_a_fresh_copy(
     db_committing_engine: AsyncEngine,
 ) -> None:
-    """That tool has no lanes: an ask to the asking agent itself is a copy, one at a time."""
+    """That tool has no lanes: each ask to the asking agent itself is a copy of its own."""
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     origin = await _origin(sm)
     lanes: list[tuple[str, str | None]] = []
-    running = 0
 
     async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
-        nonlocal running
-        running += 1
-        assert running == 1, "its asks run one at a time"
         lanes.append((ask.message, ask.lane))
-        await asyncio.sleep(0)
-        running -= 1
-        return "done", "ok", Decimal("0.1")
+        return "done", "ok"
 
     await _ask(sm, origin, "first", agent=LEAD)
     await _ask(sm, origin, "second", agent=LEAD)
@@ -443,7 +436,7 @@ async def test_a_failed_poll_leaves_the_card_as_it_was(db_committing_engine: Asy
     observation = TurnObservation(sm, origin.tenant_id, "slack")
 
     async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
-        return "done", "ok", None
+        return "done", "ok"
 
     await _ask(sm, origin, "one", name="Ada", title="Check sources")
     desk, flaky = _flaky_desk(sm, origin, runner, observation=observation)
@@ -477,7 +470,7 @@ async def test_a_copy_asked_for_between_the_poll_and_the_claim_still_starts(
 
     async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
         lanes.append(lane)
-        return "done", "ok", Decimal("0.1")
+        return "done", "ok"
 
     desk = _desk(sm, origin, runner, folder=True)
     ask = await _running(sm, origin, await _ask(sm, origin, "m", agent=LEAD, name="Your copy"))

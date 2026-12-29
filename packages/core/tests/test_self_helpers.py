@@ -9,9 +9,8 @@ from typing import Any, cast
 
 import pytest
 from daimon.core import helpers
+from daimon.core.helper_spend import BUDGET_SPENT, COST_UNKNOWN
 from daimon.core.helpers import (
-    SELF_BUDGET_SPENT,
-    SELF_COST_UNKNOWN,
     _Desk,  # pyright: ignore[reportPrivateUsage]
     asks_copies,
     copies_as_workers,
@@ -274,49 +273,8 @@ def fast_poll(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(helpers, "IDLE_POLL_S", 0.02)
 
 
-@pytest.mark.usefixtures("fast_poll")
-async def test_a_fan_out_when_no_copy_has_cost_anything_then_runs_one_copy_first(
-    db_committing_engine: AsyncEngine,
-) -> None:
-    """Until a copy's cost is known, nothing bounds the next: the first runs alone."""
-    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    origin = await _desk_origin(sm)
-    for text in ("first", "second", "third"):
-        await _ask_self(sm, origin, text)
-    started: list[str] = []
-    alone: dict[str, int] = {}
-    both = asyncio.Event()
-    desk: _Desk
-
-    async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
-        started.append(ask.message)
-        alone[ask.message] = len(desk.lanes)
-        if ask.message == "first":
-            await asyncio.sleep(0.1)
-            return "done", "ok", Decimal("0.5")
-        if len(started) == 3:
-            both.set()
-        # The later two answer only once both have started: they run at once.
-        await asyncio.wait_for(both.wait(), timeout=5)
-        return "done", f"answer to {ask.message}", Decimal("0.5")
-
-    desk = _desk(sm, origin, runner)
-    serving = asyncio.create_task(desk.serve())
-    try:
-        finished = await _settled(sm, origin, 3)
-    finally:
-        serving.cancel()
-        await asyncio.gather(serving, return_exceptions=True)
-        await desk.stop()
-
-    assert started[0] == "first" and alone["first"] == 1, "the first copy runs alone"
-    assert sorted(started[1:]) == ["second", "third"], started
-    assert [ask.status for ask in finished] == ["done"] * 3, "every copy answers"
-    assert desk.copies_spent == Decimal("1.5"), "each copy's cost is counted"
-
-
 @pytest.mark.parametrize(
-    ("spent", "words"), [(TURN_BUDGET_USD + 1, SELF_BUDGET_SPENT), (None, SELF_COST_UNKNOWN)]
+    ("spent", "words"), [(TURN_BUDGET_USD + 1, BUDGET_SPENT), (None, COST_UNKNOWN)]
 )
 @pytest.mark.usefixtures("fast_poll")
 async def test_the_spend_ceiling_stops_further_copies(
@@ -329,7 +287,8 @@ async def test_the_spend_ceiling_stops_further_copies(
 
     async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
         calls.append(ask.message)
-        return "done", "ok", spent
+        desk.count(ask.conversation, ask.id, spent, ended=True)
+        return "done", "ok"
 
     desk = _desk(sm, origin, runner)
     serving = asyncio.create_task(desk.serve())
@@ -361,13 +320,16 @@ async def test_a_copy_over_the_budget_stops_the_copies_still_running(
 
     async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
         if ask.message == "cheap":
-            return "done", "ok", Decimal(1)
+            desk.count(ask.conversation, ask.id, Decimal(1), ended=True)
+            return "done", "ok"
         if ask.message == "dear":
             await asyncio.wait_for(started.wait(), timeout=5)
-            return "done", "ok", TURN_BUDGET_USD + 1
+            desk.count(ask.conversation, ask.id, TURN_BUDGET_USD, ended=True)
+            assert not cancel.is_set(), "the one that ended keeps its reply"
+            return "done", "ok"
         started.set()
         await asyncio.wait_for(cancel.wait(), timeout=5)
-        return "stopped", "stopped", Decimal(0)
+        return "stopped", "stopped"
 
     desk = _desk(sm, origin, runner)
     serving = asyncio.create_task(desk.serve())
@@ -380,15 +342,7 @@ async def test_a_copy_over_the_budget_stops_the_copies_still_running(
 
     statuses = {ask.message: ask.status for ask in finished}
     assert statuses == {"cheap": "done", "dear": "done", "slow": "stopped"}, statuses
-
-
-def test_running_copies_hold_budget_before_another_starts() -> None:
-    """Each running copy holds the dearest copy's cost, so a fan-out cannot start past it."""
-    desk = _desk(cast(Any, None), cast(TurnOriginRow, None), None)
-    desk.copies_spent = desk.copy_high = Decimal(4)
-    assert desk.copies_refusal() is None, "4 spent plus 4 held is under the budget"
-    desk.lanes.add("lane-2")
-    assert desk.copies_refusal() == SELF_BUDGET_SPENT, "4 spent plus 8 held passes it"
+    assert {ask.message: ask.reply for ask in finished}["slow"] == BUDGET_SPENT, "it says why"
 
 
 async def test_a_desk_polls_fast_only_while_an_ask_runs(
@@ -409,7 +363,7 @@ async def test_a_desk_polls_fast_only_while_an_ask_runs(
     monkeypatch.setattr(asyncio, "sleep", sleep)
 
     async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
-        return "done", "ok", Decimal("0.1")
+        return "done", "ok"
 
     desk = _desk(sm, origin, runner)
     serving = asyncio.create_task(desk.serve())
