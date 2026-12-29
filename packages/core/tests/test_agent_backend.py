@@ -207,6 +207,18 @@ async def test_set_clear_revert_and_independent_audit_readback(owned) -> None:
     assert all(r.account_id == actor.account_id for r in rows)
 
 
+async def test_planned_revision_is_the_row_the_writer_saves(owned) -> None:
+    service, agent, actor, sessions = owned
+    async with sessions() as session:
+        proposed = await service.plan_revision(session, agent, "openai", 0, "set")
+    assert not proposed.born
+    saved = await service.set_backend(agent, "openai", 0, actor)
+    assert proposed.model_dump(exclude={"created_at"}) == saved.model_dump(exclude={"created_at"})
+    async with sessions() as session:
+        unchanged = await service.plan_revision(session, agent, "openai", 1, "set")
+    assert unchanged == saved
+
+
 async def test_a_switch_holds_no_preview_and_checks_the_provider_when_saved(
     owned, monkeypatch
 ) -> None:
