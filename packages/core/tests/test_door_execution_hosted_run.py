@@ -7,11 +7,14 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import cast
 from uuid import uuid4
 
 import pytest
 from daimon.core import door_execution
 from daimon.core.authz import Surface
+from daimon.core.door_private_execution import HOSTED_PRIVATE_EXECUTION, PreparedPrivateExecution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import NO_CONFIRMATION_LABEL, SessionCredential, mint_agent_mcp_token
 from daimon.core.mcp_identity import DmRoutineRelay
@@ -292,9 +295,12 @@ async def test_on_stamps_the_owners_dm_fire_under_its_lease(hosted_fire: FireFix
         assert pin.origin.id == origin.id
         assert pin.lease == lease
         before = asyncio.get_running_loop().time()
-        deadline = await door_execution.lock_hosted_run(db, credential=credential, pin=pin)
+        deadline, locked_lease = await door_execution.lock_hosted_run(
+            db, credential=credential, pin=pin
+        )
         after = asyncio.get_running_loop().time()
         assert before + 60 <= deadline <= after + 60
+        assert locked_lease == lease
 
 
 @pytest.mark.parametrize("difference", ["grant", "agent", "provider"])
@@ -446,3 +452,53 @@ async def test_refused_after_a_takeover_a_new_generation_a_cancel_a_revoked_toke
         async with clock.sessions.begin() as db:
             with pytest.raises(door_execution.ExecutionRefused):
                 await door_execution.lock_hosted_run(db, credential=credential, pin=pin)
+
+
+async def test_stop_committed_between_scope_and_hosted_stamp_is_seen(
+    hosted_fire: FireFixture,
+) -> None:
+    async with hosted_fire() as (clock, credential, origin, _binding, lease):  # noqa: SIM117
+        async with clock.sessions.begin() as first:
+            pin = await door_execution.identify_hosted_run(first, credential=credential)
+            await door_execution.lock_hosted_run(first, credential=credential, pin=pin)
+            async with clock.sessions.begin() as stopping:
+                await turn_origins.revoke_origin_read_stamp(
+                    stopping,
+                    origin_id=origin.id,
+                    expected_binding=(credential.grant, lease.holder, lease.fence),
+                    hosted=True,
+                )
+            execution = cast(
+                PreparedPrivateExecution, SimpleNamespace(pin=pin, credential=credential)
+            )
+            with pytest.raises(door_execution.ExecutionRefused):
+                await HOSTED_PRIVATE_EXECUTION.stamp(first, execution=execution, locked_lease=lease)
+
+
+async def test_hosted_lock_returns_a_lease_renewed_after_identification(
+    hosted_fire: FireFixture,
+) -> None:
+    async with hosted_fire() as (clock, credential, origin, _binding, original):
+        async with clock.sessions.begin() as db:
+            pin = await door_execution.identify_hosted_run(db, credential=credential)
+        await clock.set(NOW + timedelta(seconds=80))
+        async with clock.sessions.begin() as db:
+            renewed = await mux_state.renew_lease(db, original, clock=clock.read, ttl=TTL)
+        assert renewed.expires_at > original.expires_at
+        assert original.expires_at - door_execution.LEASE_MARGIN < clock.now()
+        assert renewed.expires_at - door_execution.LEASE_MARGIN > clock.now()
+        execution = cast(
+            PreparedPrivateExecution,
+            SimpleNamespace(pin=pin, credential=credential, deadline=None),
+        )
+        async with clock.sessions.begin() as db:
+            locked = await HOSTED_PRIVATE_EXECUTION.lock(db, execution=execution)
+            assert locked == renewed
+            stamped = await HOSTED_PRIVATE_EXECUTION.stamp(
+                db, execution=execution, locked_lease=locked
+            )
+            assert stamped.id == origin.id
+            assert (stamped.lease_holder, stamped.lease_fence) == (
+                renewed.holder,
+                renewed.fence,
+            )
