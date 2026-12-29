@@ -333,7 +333,7 @@
           "session_id": "qa-session-a200163f1a16507f",
           "root_id": "qa-gemini-a200163f1a16507f-turn-1",
           "request": {
-            "agent": "antigravity-preview-05-2026",
+            "agent": "antigravity-preview-09-2026",
             "agent_config": {
               "type": "antigravity",
               "model": "gemini-3.8-flash"

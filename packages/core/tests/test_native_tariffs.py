@@ -227,18 +227,26 @@ def test_intro_tariff_prices_cached_input_at_five_percent_of_input(
     )
 
 
-def test_hydrogen_has_one_flat_tariff(monkeypatch: pytest.MonkeyPatch) -> None:
-    for day in (date(2026, 11, 15), date(2026, 12, 1), date(2030, 1, 1)):
+@pytest.mark.parametrize(
+    ("model", "start"),
+    [("gemini-4-hydrogen", date(2026, 11, 15)), ("gemini-helium", date(2026, 12, 18))],
+)
+def test_hydrogen_and_helium_have_one_flat_tariff(
+    monkeypatch: pytest.MonkeyPatch, model: str, start: date
+) -> None:
+    for day in (start, date(2026, 12, 31), date(2030, 1, 1)):
         _clock(monkeypatch, day)
-        price = pricing.provider_prices("gemini.inline_reuse")[("gemini", "gemini-4-hydrogen")]
+        price = pricing.provider_prices("gemini.inline_reuse")[("gemini", model)]
         assert (price.input, price.output, price.cache_read, price.valid_before) == (
             Decimal("1.50"),
             Decimal("7.50"),
             Decimal("0.075"),
             None,
         ), f"flat rates on {day}"
-    _clock(monkeypatch, date(2026, 11, 14))
-    assert ("gemini", "gemini-4-hydrogen") not in pricing.provider_prices("gemini.inline_reuse")
+    _clock(monkeypatch, start - timedelta(days=1))
+    assert ("gemini", model) not in pricing.provider_prices("gemini.inline_reuse"), (
+        "no price before its start date"
+    )
 
 
 def test_neon_has_one_flat_tariff(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -333,7 +341,10 @@ def test_gemini_3_cache_writes_stay_free(monkeypatch: pytest.MonkeyPatch) -> Non
 
 @pytest.mark.parametrize("model", OPT_IN_MODELS)
 def test_an_opt_in_model_never_lapses(monkeypatch: pytest.MonkeyPatch, model: str) -> None:
-    for day in (date(2026, 12, 1), date(2027, 1, 1), date(2035, 1, 1)):
+    released = {"gemini-helium": date(2026, 12, 18)}
+    for day in (date(2026, 12, 1), date(2026, 12, 18), date(2027, 1, 1), date(2035, 1, 1)):
+        if day < released.get(model, day):
+            continue
         _clock(monkeypatch, day)
         assert ("gemini", model) in pricing.provider_prices("gemini.inline_reuse")
         assert pricing.provider_price_expired_on("gemini.inline_reuse", "gemini", model) is None
