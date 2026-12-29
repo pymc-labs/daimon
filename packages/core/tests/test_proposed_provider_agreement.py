@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
@@ -15,15 +16,21 @@ from daimon.core.channel_backend import (
 )
 from daimon.core.continuity.timers import provider_at_fire
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.provider_switch_rules import provider_dm_binding_enabled
 from daimon.core.routine_provider import place_provider, routine_fire_provider
+from daimon.core.scope import ResolvedConfig
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.domain import AgentBackendRevision
 from daimon.core.stores.thread_models import put_thread_consent, set_thread_model
 from daimon.core.thread_models import thread_backend
+from daimon.core.turn.admission import Admission
+from daimon.core.turn.prepare import owner_dm_binding_enabled
 from daimon.core.workflows.preflight import Place, provider_refusals, step_provider
 from daimon.core.workflows.spec import parse_spec
 from daimon.testing.factories import make_platform_principal, make_routine, make_tenant
-from mux.contracts.ids import Provider, ThreadRef
+from daimon.testing.ma_models import ma_agent, ma_environment
+from mux.contracts.config import ConfigRevision, ResolvedBackend
+from mux.contracts.ids import ChannelRef, Provider, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.profiles import MANAGED_AGENTS
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,6 +41,75 @@ async def _answer(call: Any) -> Any:
         return await call
     except Exception as error:
         return type(error), str(error)
+
+
+@pytest.mark.parametrize("provider", ["gemini", "openai", "selfhosted"])
+@pytest.mark.parametrize("signing", [False, True])
+async def test_proposed_owner_dm_binding_equals_live_rule_after_switch(
+    db_session: AsyncSession, provider: Provider, signing: bool
+) -> None:
+    """The switch check asks the same provider-and-feature rule as DM admission."""
+    from daimon.core.config import Settings
+
+    tenant = await make_tenant(db_session)
+    agent = ma_agent(id="agent_binding", tenant_id=tenant.id)
+    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.id)
+    await agent_backends.put_revision(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=agent_id,
+        local=1,
+        backend="anthropic",
+        profile=MANAGED_AGENTS.profile_id,
+        model=None,
+        digest="old",
+        previous_local=None,
+        agent_name=agent.name,
+        preview_digest="old",
+    )
+    settings = Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://example.invalid/example"},
+            "features": {"provider_dm_signing": "on" if signing else "off"},
+        }
+    )
+    proposed = provider_dm_binding_enabled(provider, settings)
+
+    profile, model = {
+        "gemini": ("gemini.inline_reuse", "gemini-3.8-flash"),
+        "openai": ("openai.conversation_only", "gpt-6-luna"),
+        "selfhosted": ("selfhosted.loop", "local-model"),
+    }[provider]
+    await agent_backends.put_revision(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=agent_id,
+        local=2,
+        backend=provider,
+        profile=profile,
+        model=model,
+        digest="switched",
+        previous_local=1,
+        agent_name=agent.name,
+        preview_digest="switched",
+    )
+    switched = await agent_backends.current(db_session, tenant.id, agent_id)
+    assert switched is not None and switched.backend is not None and switched.profile is not None
+    admission = Admission(
+        account_id=uuid.uuid4(),
+        agent=agent,
+        environment=ma_environment(),
+        config=ResolvedConfig(agent_name=agent.name, environment_name="default"),
+    )
+    revision = ConfigRevision.create(
+        ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id="dm:fire"),
+        2,
+        ResolvedBackend(backend=switched.backend, profile=switched.profile, model=switched.model),
+    )
+    live = owner_dm_binding_enabled(
+        replace(admission, backend_revision=revision, backend_revision_origin="agent"), settings
+    )
+    assert proposed is live
 
 
 @pytest.mark.parametrize(

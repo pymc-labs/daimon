@@ -493,15 +493,12 @@ def private_routine_receiver(admission: Admission, thread_id: str) -> bool:
 
 def owner_dm_binding_enabled(admission: Admission, settings: Settings | None) -> bool:
     """Whether this fire opens its owner's DM for a signed relay."""
-    from daimon.core.features.snapshot import deployment_on
-    from daimon.core.mcp_auth import TEMPLATE_TURN_PROVIDERS
+    from daimon.core.provider_switch_rules import provider_dm_binding_enabled
     from daimon.core.turn.unattended import is_provider_turn
 
     revision = admission.backend_revision
     return not is_provider_turn(admission) or (
-        revision is not None
-        and revision.backend in TEMPLATE_TURN_PROVIDERS.values()
-        and deployment_on(settings, "provider_dm_signing", "discord")
+        revision is not None and provider_dm_binding_enabled(revision.backend, settings)
     )
 
 

@@ -2,8 +2,24 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+from mux.contracts.ids import Provider
 from mux.profiles import MANAGED_AGENTS
 from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
+
+if TYPE_CHECKING:
+    from daimon.core.config import Settings
+
+
+def provider_dm_binding_enabled(provider: Provider, settings: Settings | None) -> bool:
+    """Whether a provider can open its owner's DM for a signed routine relay."""
+    from daimon.core.features.snapshot import deployment_on
+    from daimon.core.mcp_auth import TEMPLATE_TURN_PROVIDERS
+
+    return provider in TEMPLATE_TURN_PROVIDERS.values() and deployment_on(
+        settings, "provider_dm_signing", "discord"
+    )
 
 
 def private_job_provider_allowed(*, native: bool) -> bool:
