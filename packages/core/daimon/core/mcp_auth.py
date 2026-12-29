@@ -475,6 +475,7 @@ class SessionCredential:
     workflow_execution: WorkflowExecution | None = None
     provider: Provider = MANAGED_AGENTS.provider
     connection: bool = False
+    seal_ids: frozenset[str] = frozenset()
     """The call came through the server's connection. The person's reach, the agent's setting and
     the room have let it through, so nothing has to be attached to the session."""
     by_rule: bool = False
@@ -497,37 +498,55 @@ def door_token_label(jti: uuid.UUID) -> str:
 async def check_door_authority(
     session: AsyncSession, *, settings: Settings, authority: DoorAuthority
 ) -> None:
+    await check_door_authority_fields(
+        session,
+        settings=settings,
+        registration=authority.registration,
+        tenant_id=authority.tenant_id,
+        account_id=authority.account_id,
+        hold=authority.hold,
+        seal_ids=authority.seal_ids,
+        relay=authority.relay,
+    )
+
+
+async def check_door_authority_fields(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    registration: DoorRegistration,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    hold: TurnHold | None,
+    seal_ids: frozenset[str],
+    relay: RelayBinding | None = None,
+) -> None:
+    """The registration and account rule shared by session and hosted run credentials."""
     from daimon.core.door_registration import eligible_door_registrations
     from daimon.core.evals.eval_tenant import is_eval_tenant
     from daimon.core.stores.accounts import get_account_with_tenant
 
-    if authority.registration not in eligible_door_registrations(settings):
+    if registration not in eligible_door_registrations(settings):
         raise _InvalidDoorCredential("receiver registration is ineligible")
     declaration = next(
-        door for door in settings.mcp_identity.doors if door.name == authority.registration.name
+        door for door in settings.mcp_identity.doors if door.name == registration.name
     )
     try:
         if (
-            parse_door_binding(authority.relay.claim()) != authority.relay
-            or (
-                authority.hold is not None
-                and parse_hold_claim(hold_claim(authority.hold)) != authority.hold
-            )
-            or (
-                authority.seal_ids
-                and parse_seal_claim(seal_claim(authority.seal_ids)) != authority.seal_ids
-            )
+            (relay is not None and parse_door_binding(relay.claim()) != relay)
+            or (hold is not None and parse_hold_claim(hold_claim(hold)) != hold)
+            or (seal_ids and parse_seal_claim(seal_claim(seal_ids)) != seal_ids)
         ):
             raise ValueError
     except (TypeError, ValueError):
         raise _InvalidDoorCredential("invalid receiver restrictions") from None
-    identity = await get_account_with_tenant(session, account_id=authority.account_id)
+    identity = await get_account_with_tenant(session, account_id=account_id)
     if (
         identity is None
-        or identity.tenant_id != authority.tenant_id
+        or identity.tenant_id != tenant_id
         or is_eval_tenant(identity.tenant_id)
         or declaration.workspaces != frozenset({f"{identity.platform}:{identity.external_id}"})
-        or (authority.hold is not None and authority.hold.platform != identity.platform)
+        or (hold is not None and hold.platform != identity.platform)
     ):
         raise _InvalidDoorCredential("receiver account does not match registration")
 
