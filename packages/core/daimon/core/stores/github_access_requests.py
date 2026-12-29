@@ -183,9 +183,7 @@ async def request_access(
     ):
         # Only one live card is allowed per thread. Supersede the old decision
         # so the new card cannot inherit its write access or approve its repo.
-        row.status = "cancelled"
-        row.updated_at = current
-        await session.flush()
+        await _cancel(session, row, now=current)
         row = None
     if row is None:
         if not is_admin and waits_for is None:
@@ -393,10 +391,16 @@ def grant_wake_key(request_id: uuid.UUID) -> uuid.UUID:
     return uuid.uuid5(request_id, "agent-grant")
 
 
+async def _cancel(session: AsyncSession, row: GitHubAccessRequest, *, now: datetime) -> None:
+    """End a request, with any work queued for it that has not started."""
+    row.status = "cancelled"
+    row.updated_at = now
+    await cancel_wake_row(session, tenant_id=row.tenant_id, idempotency_key=grant_wake_key(row.id))
+
+
 async def cancel_request(
     session: AsyncSession, *, tenant_id: uuid.UUID, request_id: uuid.UUID, account_id: uuid.UUID
 ) -> bool:
-    """End the asker's own request, with any work queued for it that has not started."""
     row = await session.get(GitHubAccessRequest, request_id, with_for_update=True)
     if (
         row is None
@@ -405,9 +409,7 @@ async def cancel_request(
         or row.status not in (*_ACTIVE, "declined")
     ):
         return False
-    row.status = "cancelled"
-    row.updated_at = datetime.now(UTC)
-    await cancel_wake_row(session, tenant_id=tenant_id, idempotency_key=grant_wake_key(request_id))
+    await _cancel(session, row, now=datetime.now(UTC))
     return True
 
 
@@ -486,8 +488,7 @@ async def retire_open_request(
     )
     if row is None:
         return False
-    row.status = "cancelled"
-    row.updated_at = current
+    await _cancel(session, row, now=current)
     return True
 
 

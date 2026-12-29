@@ -32,6 +32,7 @@ from daimon.core.stores import github_access, github_app_installations, github_p
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.domain import CredentialRequestRow
 from daimon.core.stores.github_access_requests import (
+    AccessRequest,
     cancel_request,
     claim_due_expiry_group,
     dismiss_delivery,
@@ -1078,9 +1079,11 @@ async def test_an_archived_workspace_gets_no_expiry_notice_until_it_is_back(
     assert {row.tenant_id for row in back} == {archived_id}
 
 
-@pytest.mark.parametrize("before", ["none", "read", "hidden"])
+@pytest.mark.parametrize(
+    ("before", "ended"), [("none", "cancelled"), ("read", "cancelled"), ("hidden", "replaced")]
+)
 async def test_a_direct_message_goes_on_once_its_agent_may_write(
-    db_session: AsyncSession, before: str
+    db_session: AsyncSession, before: str, ended: str
 ) -> None:
     """An admin adds the repo in the server, or gives more of one the agent already had."""
     tenant = await make_tenant(db_session)
@@ -1110,22 +1113,26 @@ async def test_a_direct_message_goes_on_once_its_agent_may_write(
         await grant("read" if before == "read" else "write")
     if before == "hidden":
         await db_session.execute(update(AgentGitHubGrant).values(app_visible=False))
-    request = await request_access(
-        db_session,
-        tenant_id=tenant.id,
-        requester_account_id=asker.id,
-        requester_platform_user_id="person",
-        platform="discord",
-        parent_channel_id="channel",
-        thread_id="dm:1b4e",
-        agent_id=agent_id,
-        ma_agent_id="ag_helper",
-        agent_name="Helper",
-        repo_name="example/repo",
-        requested_work="Fix the footer",
-        is_admin=False,
-        required_ability="write",
-    )
+
+    async def ask(repo_name: str) -> AccessRequest:
+        return await request_access(
+            db_session,
+            tenant_id=tenant.id,
+            requester_account_id=asker.id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="dm:1b4e",
+            agent_id=agent_id,
+            ma_agent_id="ag_helper",
+            agent_name="Helper",
+            repo_name=repo_name,
+            requested_work="Fix the footer",
+            is_admin=False,
+            required_ability="write",
+        )
+
+    request = await ask("example/repo")
     assert await go_on_with_granted_dms(db_session) == 0, "nobody gave it yet"
     await grant("write")
     assert await go_on_with_granted_dms(db_session) == 1
@@ -1136,7 +1143,10 @@ async def test_a_direct_message_goes_on_once_its_agent_may_write(
         return work.status
 
     assert await queued() == "pending", "the asker still has to link GitHub"
-    assert await cancel_request(
-        db_session, tenant_id=tenant.id, request_id=request.id, account_id=asker.id
-    )
-    assert await queued() == "cancelled", "a cancelled request does no work"
+    if ended == "replaced":
+        await ask("example/other")
+    else:
+        assert await cancel_request(
+            db_session, tenant_id=tenant.id, request_id=request.id, account_id=asker.id
+        )
+    assert await queued() == "cancelled", "a request that ended does no work"
