@@ -104,14 +104,13 @@ class HumanMessage:
 
 @dataclass(frozen=True)
 class RecentMessages:
-    """People who spoke after the request; an incomplete scan stays conservative."""
+    """People found after the request within the platform's bounded history read."""
 
     items: tuple[HumanMessage, ...] = ()
-    complete: bool = True
 
 
 class ContinuationContextUnavailable(Exception):
-    """The available history cannot prove whether the request is current."""
+    """The platform history read failed."""
 
 
 def _selfhosted_runtime_ready() -> bool:
@@ -584,15 +583,12 @@ async def decide_continuation(
         "watch_report",
         "job_finished",
         "confirmed_call",
+    ) and any(
+        message.author_id == request.requester_external_user_id
+        and message.sent_at > row.created_at
+        for message in recent_messages.items
     ):
-        if any(
-            message.author_id == request.requester_external_user_id
-            and message.sent_at > row.created_at
-            for message in recent_messages.items
-        ):
-            return ContinuationDecision(action="skip_superseded")
-        if not recent_messages.complete:
-            raise ContinuationContextUnavailable("history ended before the request was reached")
+        return ContinuationDecision(action="skip_superseded")
 
     if active_turn:
         return ContinuationDecision(

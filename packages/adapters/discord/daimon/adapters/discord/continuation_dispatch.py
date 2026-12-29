@@ -44,8 +44,7 @@ _HISTORY_MAX_PAGES = 20
 async def _latest_human_message_at(thread: discord.Thread, *, after: datetime) -> RecentMessages:
     """Human posts after `after`; core matches them to the requester.
 
-    Reaching the page cap leaves the row pending until more history is available;
-    it cannot prove that the requester wrote a newer message.
+    At the page cap, only a requester message actually found can supersede work.
     """
     before: discord.Message | None = None
     recent: list[HumanMessage] = []
@@ -65,8 +64,8 @@ async def _latest_human_message_at(thread: discord.Thread, *, after: datetime) -
     except Exception as exc:
         raise ContinuationContextUnavailable("Discord history read failed") from exc
     assert before is not None
-    log.warning("continuation.history_cap_incomplete", thread_id=thread.id)
-    return RecentMessages(tuple(recent), complete=False)
+    log.warning("continuation.history_cap_reached", thread_id=thread.id)
+    return RecentMessages(tuple(recent))
 
 
 async def dispatch_pending_continuations(

@@ -257,7 +257,7 @@ async def _read(
     return row
 
 
-async def test_partial_history_with_only_another_person_keeps_the_handoff(
+async def test_capped_history_with_only_another_person_runs_once(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
@@ -271,20 +271,21 @@ async def test_partial_history_with_only_another_person_keeps_the_handoff(
     for key, match in list(fake_slack_web_client.mock._matches.items()):  # pyright: ignore[reportPrivateUsage]
         if "conversations" in str(getattr(match, "url_or_pattern", "")):
             del fake_slack_web_client.mock._matches[key]  # pyright: ignore[reportPrivateUsage]
-    fake_slack_web_client.mock.get(  # pyright: ignore[reportUnknownMemberType]
-        re.compile(r"https://slack\.com/api/conversations\.replies.*"),
-        payload={
-            "ok": True,
-            "messages": [
-                {
-                    "user": "U_ANOTHER",
-                    "ts": str((datetime.now(UTC) + timedelta(days=1)).timestamp()),
-                }
-            ],
-            "has_more": True,
-        },
-        repeat=True,
-    )
+    for page in range(20):
+        fake_slack_web_client.mock.get(  # pyright: ignore[reportUnknownMemberType]
+            re.compile(r"https://slack\.com/api/conversations\.replies.*"),
+            payload={
+                "ok": True,
+                "messages": [
+                    {
+                        "user": "U_ANOTHER",
+                        "ts": str((datetime.now(UTC) + timedelta(days=1)).timestamp()),
+                    }
+                ],
+                "has_more": True,
+                "response_metadata": {"next_cursor": f"page-{page + 1}"},
+            },
+        )
     calls, run_follow_up = _recorder()
     await _dispatch_pending_continuations(
         db_session_factory,
@@ -293,10 +294,78 @@ async def test_partial_history_with_only_another_person_keeps_the_handoff(
         tenant_id=request.tenant_id,
         thread_id=request.thread_id,
         run_follow_up=run_follow_up,
+        page_limit=1,
     )
     row = await _read(db_session_factory, request.idempotency_key)
-    assert row.status == "pending" and row.available_at is not None
+    assert row.status == "delivered" and len(calls) == 1
+    requests = [
+        url
+        for (method, url), sent in fake_slack_web_client.mock.requests.items()
+        if method == "GET" and url.path == "/api/conversations.replies"
+        for _ in sent
+    ]
+    assert len(requests) == 20
+    await _dispatch_pending_continuations(
+        db_session_factory,
+        build_fake_anthropic(_fake_target_agent_handler(str(request.tenant_id))),
+        fake_slack_web_client.client,
+        tenant_id=request.tenant_id,
+        thread_id=request.thread_id,
+        run_follow_up=run_follow_up,
+        page_limit=1,
+    )
+    assert len(calls) == 1
+
+
+async def test_requester_on_second_history_page_supersedes(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    request = await _seed_request(
+        db_session,
+        db_session_factory,
+        workspace_id="T_CONT_DISPATCH_SECOND_PAGE",
+        thread_id="9200000098.000001",
+    )
+    for key, match in list(fake_slack_web_client.mock._matches.items()):  # pyright: ignore[reportPrivateUsage]
+        if "conversations" in str(getattr(match, "url_or_pattern", "")):
+            del fake_slack_web_client.mock._matches[key]  # pyright: ignore[reportPrivateUsage]
+    for author, cursor in (("U_ANOTHER", "next"), ("U_REQUESTER", "")):
+        fake_slack_web_client.mock.get(  # pyright: ignore[reportUnknownMemberType]
+            re.compile(r"https://slack\.com/api/conversations\.replies.*"),
+            payload={
+                "ok": True,
+                "messages": [
+                    {
+                        "user": author,
+                        "ts": str((datetime.now(UTC) + timedelta(days=1)).timestamp()),
+                    }
+                ],
+                "has_more": bool(cursor),
+                "response_metadata": {"next_cursor": cursor},
+            },
+        )
+    calls, run_follow_up = _recorder()
+    await _dispatch_pending_continuations(
+        db_session_factory,
+        build_fake_anthropic(_fake_target_agent_handler(str(request.tenant_id))),
+        fake_slack_web_client.client,
+        tenant_id=request.tenant_id,
+        thread_id=request.thread_id,
+        run_follow_up=run_follow_up,
+        page_limit=1,
+    )
+    row = await _read(db_session_factory, request.idempotency_key)
+    assert row.status == "skipped" and row.skip_reason == "skip_superseded"
     assert calls == []
+    requests = [
+        url
+        for (method, url), sent in fake_slack_web_client.mock.requests.items()
+        if method == "GET" and url.path == "/api/conversations.replies"
+        for _ in sent
+    ]
+    assert len(requests) == 2 and requests[1].query["cursor"] == "next"
 
 
 async def test_a_handoff_survives_any_number_of_busy_binds_as_on_main(

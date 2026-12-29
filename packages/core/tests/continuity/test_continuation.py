@@ -32,7 +32,6 @@ from daimon.core.continuity.continuation import (
     sanitize_requested_work,
     settle_continuation,
 )
-from daimon.core.continuity.dispatch import ContinuationContextUnavailable
 from daimon.core.errors import DaimonError
 from daimon.core.host_calls import NOT_RUN_TEXT
 from daimon.core.ma_identity import derive_agent_uuid
@@ -273,7 +272,7 @@ async def test_decide_dispatches_when_the_last_message_predates_the_queued_work(
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack"])
-async def test_incomplete_history_with_only_another_person_keeps_the_follow_up(
+async def test_a_bounded_history_with_only_another_person_runs_the_follow_up(
     db_session_factory: async_sessionmaker[AsyncSession],
     caller: tuple[uuid.UUID, uuid.UUID],
     platform: str,
@@ -282,15 +281,13 @@ async def test_incomplete_history_with_only_another_person_keeps_the_follow_up(
         update={"platform": platform}
     )
     await record_continuation(db_session_factory, request)
-    with pytest.raises(ContinuationContextUnavailable):
-        await _decide_continuation(
-            db_session_factory,
-            _live_target(caller[0]),
-            request=request,
-            recent_messages=RecentMessages(
-                (HumanMessage("another-person", _NOW + timedelta(days=1)),), complete=False
-            ),
-        )
+    decision = await _decide_continuation(
+        db_session_factory,
+        _live_target(caller[0]),
+        request=request,
+        recent_messages=RecentMessages((HumanMessage("another-person", _NOW + timedelta(days=1)),)),
+    )
+    assert decision.action == "dispatch"
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])

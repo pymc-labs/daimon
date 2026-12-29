@@ -137,7 +137,7 @@ async def test_another_persons_newer_message_keeps_the_requesters_follow_up() ->
     )
 
 
-async def test_history_scan_cap_counts_as_superseded() -> None:
+async def test_history_scan_cap_returns_messages_for_a_decision() -> None:
     created = datetime.now(UTC) - timedelta(days=1)
     thread = _make_thread()
     calls = 0
@@ -155,9 +155,8 @@ async def test_history_scan_cap_counts_as_superseded() -> None:
         return _AsyncIter(posts)
 
     thread.history.side_effect = history
-    # The cap reports incomplete evidence; the shared decision retains the row.
     recent = await _latest_human_message_at(thread, after=created)
-    assert not recent.complete
+    assert recent == RecentMessages()
     assert calls == _HISTORY_MAX_PAGES
     assert thread.history.call_args.kwargs["limit"] == _HISTORY_PAGE_SIZE
 
@@ -281,7 +280,7 @@ async def test_unreadable_history_defers_handoff(
     assert row.available_at is not None
 
 
-async def test_history_cap_with_only_another_person_keeps_the_handoff(
+async def test_history_cap_with_only_another_person_runs_once(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     tenant_id, _account_id, _thread_id, key = await _seed_pending_row(
@@ -310,11 +309,19 @@ async def test_history_cap_with_only_another_person_keeps_the_handoff(
         may_post=_may_post_open,
     )
 
-    run_follow_up.assert_not_awaited()
+    run_follow_up.assert_awaited_once()
     async with db_session_factory() as session:
         settled = await get_continuation(session, idempotency_key=key)
-    assert settled is not None and settled.status == "pending"
-    assert settled.available_at is not None
+    assert settled is not None and settled.status == "delivered"
+    await dispatch_pending_continuations(
+        db_session_factory,
+        anthropic,
+        tenant_id=tenant_id,
+        thread=thread,
+        run_follow_up=run_follow_up,
+        may_post=_may_post_open,
+    )
+    run_follow_up.assert_awaited_once()
 
 
 async def test_timer_dispatches_without_reading_thread_history(

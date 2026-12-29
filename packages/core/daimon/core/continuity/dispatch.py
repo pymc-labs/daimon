@@ -269,7 +269,7 @@ async def dispatch_pending_continuations(
                 await release_wake(sessionmaker, claim, retry_at=now() + WAKE_RETRY_DELAY)
                 continue
             except ContinuationContextUnavailable as exc:
-                # An incomplete history must never authorize a stale handoff.
+                # A failed history read cannot decide whether this follow-up is current.
                 log.warning("continuation.context_unavailable", row_id=str(row.id), reason=str(exc))
                 await release_wake(sessionmaker, claim, retry_at=now() + WAKE_RETRY_DELAY)
                 continue

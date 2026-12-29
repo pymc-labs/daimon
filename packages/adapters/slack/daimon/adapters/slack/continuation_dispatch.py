@@ -23,6 +23,7 @@ log = structlog.get_logger(__name__)
 __all__ = ["RunFollowUp", "dispatch_pending_continuations"]
 
 _NO_HISTORY: frozenset[str] = frozenset({"timer", "watch_fired", "job_finished", "confirmed_call"})
+_HISTORY_MAX_PAGES = 20
 RunFollowUp = Callable[[TaskContinuationRow, str], Awaitable[None]]
 
 
@@ -34,32 +35,40 @@ async def _latest_human_message_at(
     after: datetime,
     page_limit: int = DEFAULT_PAGE_LIMIT,
 ) -> RecentMessages:
-    """Human (non-bot) posts after `after`, one page; core matches the requester.
-
-    Mirrors `context.build_delta_xml`'s `conversations.replies` call exactly
-    (`oldest`, `inclusive=False`, `limit=page_limit`): the dispatch
-    decision must never depend on Slack history beyond what an ordinary turn
-    would ever read.
-    """
-    response = await web_client.conversations_replies(  # pyright: ignore[reportUnknownMemberType]
-        channel=channel,
-        ts=thread_ts,
-        oldest=f"{after.timestamp():.6f}",
-        inclusive=False,
-        limit=page_limit,
-    )
-    messages = cast(list[dict[str, Any]], response["messages"])  # pyright: ignore[reportUnknownVariableType]
+    """Human posts after `after`, through at most 20 pages; core matches the requester."""
     recent: list[HumanMessage] = []
-    for msg in messages:
-        if "bot_id" in msg or not msg.get("user"):
-            continue
-        ts_value = cast(str | None, msg.get("ts"))
-        if not ts_value:
-            continue
-        recent.append(
-            HumanMessage(str(msg["user"]), datetime.fromtimestamp(float(ts_value), tz=UTC))
+    cursor: str | None = None
+    seen: set[str] = set()
+    for _ in range(_HISTORY_MAX_PAGES):
+        response = await web_client.conversations_replies(  # pyright: ignore[reportUnknownMemberType]
+            channel=channel,
+            ts=thread_ts,
+            oldest=f"{after.timestamp():.6f}",
+            inclusive=False,
+            limit=page_limit,
+            **({"cursor": cursor} if cursor is not None else {}),
         )
-    return RecentMessages(tuple(recent), complete=not bool(response.get("has_more")))
+        messages = cast(list[dict[str, Any]], response["messages"])  # pyright: ignore[reportUnknownVariableType]
+        for msg in messages:
+            if "bot_id" in msg or not msg.get("user"):
+                continue
+            ts_value = cast(str | None, msg.get("ts"))
+            if not ts_value:
+                continue
+            recent.append(
+                HumanMessage(str(msg["user"]), datetime.fromtimestamp(float(ts_value), tz=UTC))
+            )
+        if not response.get("has_more"):
+            return RecentMessages(tuple(recent))
+        metadata = cast(dict[str, Any], response.get("response_metadata") or {})
+        next_cursor = str(metadata.get("next_cursor") or "")
+        if not next_cursor or next_cursor in seen:
+            log.warning("continuation.history_cursor_unavailable", thread_id=thread_ts)
+            return RecentMessages(tuple(recent))
+        seen.add(next_cursor)
+        cursor = next_cursor
+    log.warning("continuation.history_cap_reached", thread_id=thread_ts)
+    return RecentMessages(tuple(recent))
 
 
 async def dispatch_pending_continuations(
