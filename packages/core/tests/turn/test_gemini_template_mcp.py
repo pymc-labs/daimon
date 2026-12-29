@@ -1401,6 +1401,297 @@ async def test_gemini_provider_routine_renews_without_member_roster(template, mo
     assert renewed == [True]
 
 
+@pytest.mark.parametrize(
+    "switched_request", [{**PARAMS, "dm_signing": True, "platform": "discord"}], indirect=True
+)
+@pytest.mark.parametrize("signing", [False, True], ids=["off", "on"])
+@pytest.mark.parametrize(
+    "kind", ["dm_routine", "dm_timer", "room_timer", "room_job", "watch", "person"]
+)
+async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
+    template, switched_request, monkeypatch, signing: bool, kind: str
+) -> None:
+    """Read the committed origin while the real turn still owns its lease."""
+    from decimal import Decimal
+
+    from daimon.core._models import Account, Tenant, ThreadLease, TurnOrigin
+    from daimon.core.config import McpIdentitySettings
+    from daimon.core.direct_messages import (
+        DirectMessageAccessRevoked,
+        reply_to_dm,
+        run_channel_timer,
+        run_dm_routine,
+        run_dm_timer,
+        run_dm_watch,
+    )
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.mcp_identity import DmRoutineRelay
+    from daimon.core.membership import CachedMembershipResolver, Membership
+    from daimon.core.provider_routine import admit_provider_routine, run_provider_routine
+    from daimon.core.stores import tenant_ledger
+    from daimon.core.stores.direct_messages import set_dm_agent_name, set_dm_enabled
+    from daimon.core.stores.domain import Role
+    from daimon.core.turn_hold import RequesterOrg
+    from daimon.testing.builders import new_routine
+    from daimon.testing.factories import (
+        make_dm_conversation,
+        make_platform_principal,
+        make_task_continuation,
+    )
+    from daimon.testing.shared_helpers import door_settings
+    from sqlalchemy import func, select
+
+    request, *_ = template
+    owner = "555"
+    router = switched_request[5]
+    router.add_agent_list(request.admission.agent)
+    router.add_environment_list(request.admission.environment)
+    await _prepared(request)
+
+    async def member(*_args):
+        return Membership(is_member=True, is_admin=False)
+
+    server = door_settings("company-data").mcp_identity.doors[0]
+    identity = McpIdentitySettings.model_validate(
+        {"servers": [server.model_dump(mode="json") | {"channel_scoped": False}]}
+    )
+    configured = bare_settings().model_copy(
+        update={
+            "features": {"provider_dm_signing": "on" if signing else "off"},
+            "mcp": request.deps.mcp,
+            "mcp_identity": identity,
+        }
+    )
+    assert eligible_door_registrations(configured)
+    deps = replace(
+        request.deps,
+        settings=configured,
+        public_url=str(request.deps.mcp.public_url),
+        membership_resolver=CachedMembershipResolver(member),
+    )
+    async with deps.sessionmaker.begin() as db:
+        tenant = await db.get(Tenant, request.tenant_id)
+        account = await db.get(Account, request.admission.account_id)
+        assert tenant is not None and account is not None
+        await tenant_ledger.insert_entry(
+            db,
+            tenant_id=request.tenant_id,
+            delta_usd=Decimal("10.00"),
+            reason="trial",
+            idempotency_key=f"trial:{request.tenant_id}",
+        )
+        await make_platform_principal(
+            db,
+            platform="discord",
+            external_id=owner,
+            tenant=tenant,
+            account=account,
+        )
+        await set_dm_enabled(db, tenant_id=request.tenant_id, enabled=True)
+        await set_dm_agent_name(
+            db, tenant_id=request.tenant_id, agent_name=request.admission.agent.name
+        )
+        if kind in ("dm_routine", "room_job"):
+            row = await new_routine(
+                db,
+                request.tenant_id,
+                created_by_user_id=owner,
+                agent_id=request.admission.agent.id,
+                agent_name=request.admission.agent.name,
+                destination_kind="dm" if kind == "dm_routine" else "channel",
+                destination_id=owner if kind == "dm_routine" else "room",
+            )
+        elif kind == "person":
+            row = await make_dm_conversation(
+                db,
+                tenant=tenant,
+                account_id=account.id,
+                route_key="456",
+                external_user_id=owner,
+                scope_id=f"dm:{uuid.uuid4()}",
+                source_channel_id=None,
+            )
+        else:
+            row = await make_task_continuation(
+                db,
+                tenant_id=request.tenant_id,
+                platform="discord",
+                parent_channel_id="room" if kind == "room_timer" else "dm",
+                thread_id=f"dm:{uuid.uuid4()}",
+                requester_account_id=request.admission.account_id,
+                requester_external_user_id=owner,
+                target_ma_agent_id=request.admission.agent.id,
+                target_name=request.admission.agent.name,
+                reason="watch_report" if kind == "watch" else "timer",
+                idempotency_key=uuid.uuid4(),
+            )
+    execution_id = uuid.uuid4()
+    relay = (
+        DmRoutineRelay(row.id, owner, execution_id, row.updated_at.isoformat(), None)
+        if kind == "dm_routine"
+        else None
+    )
+    seen: list[tuple[str, str | None, str | None, int | None, bool, bool]] = []
+    binding_rows: list[tuple[object, ...]] = []
+    original = httpx.MockTransport.handle_async_request
+
+    async def inspect(self, call: httpx.Request) -> httpx.Response:
+        if call.method == "POST" and "interactions" in call.url.path:
+            async with deps.sessionmaker() as db:
+                origin = await db.scalar(
+                    select(TurnOrigin)
+                    .where(
+                        TurnOrigin.tenant_id == request.tenant_id,
+                    )
+                    .order_by(TurnOrigin.created_at.desc())
+                )
+                assert origin is not None
+                seen.append(
+                    (
+                        str(origin.id),
+                        origin.chat_session_id,
+                        origin.lease_holder,
+                        origin.lease_fence,
+                        origin.own_dm_reach,
+                        origin.attended,
+                    )
+                )
+                binding_rows.append(
+                    (
+                        origin.chat_session_id == str(origin.id),
+                        origin.lease_holder,
+                        origin.lease_fence,
+                        origin.human_invocation,
+                        origin.memory_read_only,
+                        origin.attended,
+                        await db.scalar(
+                            select(TurnOrigin.hosted_receivers).where(TurnOrigin.id == origin.id)
+                        ),
+                        await db.scalar(
+                            select(TurnOrigin.direct_mention_user_id).where(
+                                TurnOrigin.id == origin.id
+                            )
+                        ),
+                    )
+                )
+                if signing and kind == "dm_routine":
+                    assert origin.chat_session_id == str(origin.id)
+                    held_lease = await db.scalar(
+                        select(ThreadLease).where(
+                            ThreadLease.tenant_id == origin.tenant_id,
+                            ThreadLease.platform == "discord",
+                            ThreadLease.thread_id == origin.thread_id,
+                            ThreadLease.account_id == str(origin.account_id),
+                        )
+                    )
+                    assert held_lease is not None and held_lease.active is not None
+                    assert held_lease.active["holder"] == origin.lease_holder
+                    assert held_lease.last_fence == origin.lease_fence
+        return await original(self, call)
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", inspect)
+
+    async def open_dm() -> str:
+        return "456"
+
+    held = (
+        current_intake_execution.set((row.id, execution_id))
+        if kind in ("dm_routine", "room_job")
+        else None
+    )
+    try:
+        if kind == "dm_routine":
+            await run_dm_routine(
+                deps,
+                tenant_id=request.tenant_id,
+                owner_user_id=owner,
+                agent_name=request.admission.agent.name,
+                prompt="Use a Daimon tool",
+                source=None,
+                budget_channel_id=None,
+                requester_org=RequesterOrg.HOST,
+                relay=relay,
+                open_dm=open_dm,
+            )
+        elif kind == "dm_timer":
+            await run_dm_timer(deps, row, prompt="Use a Daimon tool")
+        elif kind == "room_timer":
+            await run_channel_timer(deps, row, prompt="Use a Daimon tool", role=Role.USER)
+        elif kind == "room_job":
+            from daimon.core.authz import build_subject
+
+            admission = await admit_provider_routine(
+                deps,
+                row,
+                platform="discord",
+                owner=owner,
+                subject=build_subject(
+                    is_admin=False, platform_user_id=owner, verified_membership=True
+                ),
+                sandbox=None,
+            )
+            await run_provider_routine(
+                deps,
+                admission,
+                routine_id=row.id,
+                tenant_id=request.tenant_id,
+                platform="discord",
+                owner=owner,
+                prompt="Use a Daimon tool",
+            )
+        elif kind == "person":
+            await reply_to_dm(
+                deps,
+                platform="discord",
+                route_key="456",
+                external_user_id=owner,
+                message_id="message-1",
+                expected_scope_id=row.scope_id,
+                text="Use a Daimon tool",
+                role=Role.USER,
+                verified_membership=True,
+            )
+        else:
+            with pytest.raises(DirectMessageAccessRevoked):
+                await run_dm_watch(
+                    deps,
+                    row,
+                    owner_user_id=owner,
+                    prompt="Use a Daimon tool",
+                    source=None,
+                    budget_channel_id=None,
+                    open_dm=open_dm,
+                )
+    finally:
+        if held is not None:
+            current_intake_execution.reset(held)
+    if kind == "watch":
+        assert seen == []
+        async with deps.sessionmaker() as db:
+            assert (
+                await db.scalar(
+                    select(func.count(TurnOrigin.id)).where(
+                        TurnOrigin.tenant_id == request.tenant_id
+                    )
+                )
+                == 0
+            )
+        return
+    assert len(seen) == 1
+    # These are the binder-owned columns observed under origin/main for the same turn.
+    if kind == "dm_routine" and not signing:
+        assert binding_rows == [(True, None, None, False, False, False, None, None)]
+    if kind == "person":
+        assert binding_rows == [(True, None, None, True, False, True, None, None)]
+    if signing and kind == "dm_routine":
+        assert seen[0][1] == seen[0][0]
+        assert seen[0][2] is not None and seen[0][3] is not None
+    else:
+        assert seen[0][2:4] == (None, None), seen
+    assert seen[0][5] is (kind == "person")
+
+
 # Without built-in tools, which no provider runs on an agent chat turn.
 @pytest.mark.parametrize(
     "switched_request", [{**PARAMS, "tools": PARAMS["tools"][1:]}], indirect=True
