@@ -37,6 +37,7 @@ POLICY_HELPERS = {
     (CORE + "turn_keys.py", "list_mounted_key_names", "decide_key_file"): 1,
     (CORE + "turn/prepare.py", "_env_bytes_sha256", "agent_env_file"): 1,
     (CORE + "turn/prepare.py", "create_ma_session", "_env_bytes_sha256"): 1,
+    (CORE + "turn/agent_notices.py", "_withheld_for_turn", "decide_key_file"): 1,
     (CORE + "turn/openai_host.py", "_prepare_with_runtime", "turn_env_file"): 1,
     (CORE + "turn/gemini_prepare.py", "_prepare_gemini_turn", "turn_env_file"): 1,
     (CORE + "turn/selfhosted_host.py", "_keys_file", "turn_env_file"): 1,
@@ -84,9 +85,37 @@ EXISTING_SESSION = {
     (CORE + "dm_debounce.py", "offer"),
     (CORE + "turn/thread_queue.py", "offer"),
 }
-EXISTING_REASON = (
-    "file fixed at creation; continued under On only under the recorded switch-on (6a rule 3)"
-)
+EXISTING_REASON = "existing non-chat sessions keep the key file mounted at creation"
+NOTICE_CALLS = {
+    (CORE + "turn/run.py", "run_prepared_turn"): {
+        "access_on",
+        "key_file_mounted",
+        "key_file_enabled",
+        "isolated",
+        "self_helper",
+    },
+    (CORE + "headless_runner.py", "run_turn_impl"): {
+        "access_on",
+        "key_file_mounted",
+        "key_file_enabled",
+        "feature_place",
+    },
+    (CLI + "run/command.py", "run_conversation_observed"): {
+        "key_file_mounted",
+        "key_file_enabled",
+        "feature_place",
+    },
+    (MCP + "tools/agent_chat.py", "_start_turn_impl"): {
+        "key_file_mounted",
+        "key_file_enabled",
+        "isolated",
+    },
+    (MCP + "tools/agent_chat.py", "_continue_turn_impl"): {
+        "key_file_mounted",
+        "key_file_enabled",
+        "feature_place",
+    },
+}
 TURN_IO_IMPORTERS = {
     CORE + path
     for path in (
@@ -442,6 +471,70 @@ def test_each_entry_family_keeps_its_file_boundary() -> None:
         == 1
     )
     assert _calls(modules[CORE + "github_reviews/workers.py"], {"create"})[("run", "create")] == 1
+
+
+def _notice_call_sites(modules: dict[str, ast.Module]) -> dict[tuple[str, str], list[ast.Call]]:
+    found: dict[tuple[str, str], list[ast.Call]] = {}
+    for path, tree in modules.items():
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id != "message_with_github_key_notice":
+                continue
+            owner = next(
+                (
+                    function.name
+                    for function in ast.walk(tree)
+                    if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node in ast.walk(function)
+                ),
+                "<module>",
+            )
+            found.setdefault((path, owner), []).append(node)
+    return found
+
+
+def test_every_key_notice_uses_the_mounted_file_boundary() -> None:
+    calls = _notice_call_sites(_modules())
+    assert calls.keys() == NOTICE_CALLS.keys()
+    for (path, owner), owner_calls in calls.items():
+        assert len(owner_calls) == 1, (path, owner)
+        assert NOTICE_CALLS[path, owner] <= {keyword.arg for keyword in owner_calls[0].keywords}, (
+            path,
+            owner,
+        )
+    notice = _modules()[CORE + "turn/agent_notices.py"]
+    lookup = _function(notice, "github_key_notice_for")
+    assert _calls(lookup, {"_withheld_for_turn"}) == {
+        ("github_key_notice_for", "_withheld_for_turn"): 1
+    }
+    assert _calls(notice, {"github_withheld_keys_notice"}) == {
+        ("github_key_notice_for", "github_withheld_keys_notice"): 1
+    }
+
+
+def test_new_notice_path_without_a_file_decision_is_detected() -> None:
+    changed = {
+        **_modules(),
+        "probe.py": ast.parse(
+            "from daimon.core.turn.agent_notices import message_with_github_key_notice\n"
+            "async def new_turn(): await message_with_github_key_notice('hello', db, tenant, agent)"
+        ),
+    }
+    with pytest.raises(AssertionError):
+        assert _notice_call_sites(changed).keys() == NOTICE_CALLS
+
+
+def test_second_notice_in_an_existing_turn_is_detected() -> None:
+    path = CORE + "turn/run.py"
+    probe = copy.deepcopy(_modules()[path])
+    extra = ast.parse(
+        "async def extra(): await message_with_github_key_notice('hello', db, tenant, agent)"
+    )
+    _function(probe, "run_prepared_turn").body.append(extra.body[0])
+    calls = _notice_call_sites({**_modules(), path: probe})
+    with pytest.raises(AssertionError):
+        assert all(len(owner_calls) == 1 for owner_calls in calls.values())
 
 
 @pytest.mark.parametrize(

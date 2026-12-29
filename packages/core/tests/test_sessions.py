@@ -2816,6 +2816,37 @@ async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
     }
     assert f"agent-env:{tenant.id}:{identity}:GH_TOKEN" in keep_keys
 
+    # A sole old lowercase row is still a resource obligation in both legacy
+    # modes, even though serialization removes its value and uploads empty bytes.
+    async with sessions.begin() as db:
+        await db.execute(
+            text(
+                "DELETE FROM agent_files WHERE tenant_id=:tenant AND agent_id=:agent AND key <> 'gh_token'"
+            ),
+            {"tenant": tenant.id, "agent": identity},
+        )
+    for mode in ("app", "keep"):
+        async with transport.client() as client:
+            only_lowercase = await project_session_resources(
+                source,
+                agent=agent,
+                environment=ma_environment(tenant_id=str(tenant.id)),
+                session_factory=sessions,
+                tenant_id=tenant.id,
+                agent_uuid=identity,
+                account_id=account.id,
+                resource_scope=resource_scope(tenant_id=str(tenant.id), account_id=str(account.id)),
+                memory_read_only=True,
+                tool_safety=OPEN_TOOL_SAFETY,
+                github_mode=mode,
+            )
+        assert {
+            resource.credential_ref
+            for resource in only_lowercase.resource_requirements
+            if resource.credential_ref is not None
+            and resource.credential_ref.startswith("agent-env:")
+        } == {f"agent-env:{tenant.id}:{identity}:gh_token"}
+
 
 async def test_shared_projection_lists_agent_tokens_but_no_caller_vault(
     db_preflight, db_nullpool_engine

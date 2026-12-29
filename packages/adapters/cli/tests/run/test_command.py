@@ -129,6 +129,13 @@ async def test_run_with_a_session_snapshot_names_withheld_keys_without_the_value
         key="GH_PAT",
         content="secret-value",
     )
+    await new_agent_file(
+        db_session,
+        tenant,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_cli"),
+        key="OTHER",
+        content="ordinary",
+    )
     await db_session.commit()
     sent: list[str] = []
     requests: list[tuple[str, str]] = []
@@ -150,7 +157,22 @@ async def test_run_with_a_session_snapshot_names_withheld_keys_without_the_value
         return send_events_response()
 
     router.add("POST", r"/v1/sessions/[^/]+/events", send)
-    snapshot = ma_session(id="s1", agent_id="agent_cli", environment_id="env_cli")
+    stamp = datetime.now(UTC).isoformat()
+    snapshot = ma_session(
+        id="s1",
+        agent_id="agent_cli",
+        environment_id="env_cli",
+        resources=[
+            {
+                "type": "file",
+                "id": "res_env",
+                "file_id": "file_env",
+                "mount_path": ".env",
+                "created_at": stamp,
+                "updated_at": stamp,
+            }
+        ],
+    )
 
     def dispatch(request: httpx.Request) -> httpx.Response:
         requests.append((request.method, request.url.path))

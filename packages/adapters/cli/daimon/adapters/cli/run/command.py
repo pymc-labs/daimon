@@ -26,6 +26,7 @@ from daimon.core.agent_mcp_credentials import sync_session_vault
 from daimon.core.config import Settings, load_settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
 from daimon.core.errors import UserFacingError
+from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.headless_runner import unattended_ceiling_s
 from daimon.core.ma_identity import derive_agent_uuid
@@ -36,7 +37,7 @@ from daimon.core.stores.accounts import get_account
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import session_owner_tenants
-from daimon.core.turn.agent_notices import message_with_github_key_notice
+from daimon.core.turn.agent_notices import message_with_github_key_notice, mounted_key_file
 from daimon.core.turn.ceiling import turn_deadline
 from daimon.core.turn.driver import run_turn, unattended_sends
 from daimon.core.turn.outcomes import current_outcome, observe_turn
@@ -49,6 +50,7 @@ from daimon.core.turn.unattended import (
 )
 from daimon.core.turn.web_search_sources import claude_searches, sources_prefix
 from mux.errors import ScopeViolation
+from mux.profiles import MANAGED_AGENTS
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -288,6 +290,16 @@ async def run_conversation_observed(
                 rt.sessionmaker,
                 tenant_id,
                 derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=snapshot.agent.id),
+                key_file_mounted=mounted_key_file(snapshot.resources),
+                key_file_enabled=None,
+                feature_place=FeaturePlace.of(
+                    tenant_id,
+                    "cli",
+                    None,
+                    agent_id=snapshot.agent.id,
+                    backend=MANAGED_AGENTS.provider,
+                ),
+                feature_settings=rt.settings,
             )
         state = await run_turn(
             anthropic=rt.anthropic,

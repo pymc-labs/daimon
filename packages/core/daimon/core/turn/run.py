@@ -81,6 +81,7 @@ from daimon.core.repo_memory import (
     turn_memory_state,
     with_memory_prefix,
 )
+from daimon.core.self_helpers import is_self_helper_thread
 from daimon.core.session_compat import resolve_space_label, space_binding_changed
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_mutation import SessionRetired, session_mutation_fence
@@ -175,6 +176,7 @@ from daimon.core.turn.driver import (
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError
 from daimon.core.turn.invocation import unattended_invocation
 from daimon.core.turn.io import TurnIO, turn_io
+from daimon.core.turn.isolated_chat import isolated_chat
 from daimon.core.turn.lifecycle import (
     CLEANUP_BUDGET_S,
     Acknowledgment,
@@ -1834,6 +1836,11 @@ async def run_prepared_turn(
             tenant_id,
             derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=prepared.admission.agent.id),
             access_on=True,
+            key_file_mounted=prepared.snapshot is not None
+            and prepared.snapshot.env_sha256 is not None,
+            key_file_enabled=prepared.admission.toolset.env_file,
+            isolated=isolated_chat(prepared.admission),
+            self_helper=is_self_helper_thread(thread_id),
         )
         if github_person_on(features)
         else (user_message, None)

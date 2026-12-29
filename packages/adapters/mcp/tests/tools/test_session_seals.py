@@ -211,6 +211,7 @@ class _World:
             lambda _r, m: httpx.Response(200, json=self.sessions[m.group(1)]),
         )
         settings = MagicMock()
+        settings.features = {}
         settings.mcp.public_url = None
         settings.mcp.jwt_secret = None
         return McpRuntime(
@@ -553,7 +554,18 @@ async def test_mcp_follow_up_names_withheld_keys_without_changing_the_existing_f
     assert tenant is not None
     agent_id = derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id=_AGENT)
     await new_agent_file(world.db, tenant, agent_id=agent_id, key="GH_PAT", content="secret-value")
+    await new_agent_file(world.db, tenant, agent_id=agent_id, key="OTHER", content="ordinary")
     world.add_session("ses_mine", daimon_agent_chat="true")
+    world.sessions["ses_mine"]["resources"] = [
+        {
+            "type": "file",
+            "id": "res_env",
+            "file_id": "file_env",
+            "mount_path": ".env",
+            "created_at": dt.datetime.now(dt.UTC).isoformat(),
+            "updated_at": dt.datetime.now(dt.UTC).isoformat(),
+        }
+    ]
     auth = world.agent_key_auth()
     for mode in ("off", "on", "off"):
         await set_feature_value(
@@ -571,6 +583,27 @@ async def test_mcp_follow_up_names_withheld_keys_without_changing_the_existing_f
         assert ("GH_PAT" in sent) is (mode == "on")
         assert "secret-value" not in sent
     assert world.sent == ["ses_mine"] * 3
+
+
+async def test_mcp_follow_up_without_a_key_file_has_no_key_notice(world: _World) -> None:
+    tenant = await get_tenant(world.db, world.tenant_id)
+    assert tenant is not None
+    agent_id = derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id=_AGENT)
+    await new_agent_file(world.db, tenant, agent_id=agent_id, key="GH_PAT", content="secret-value")
+    await new_agent_file(world.db, tenant, agent_id=agent_id, key="OTHER", content="ordinary")
+    await set_feature_value(
+        world.db,
+        tenant_id=world.tenant_id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="on",
+        set_by=None,
+        surface="cli",
+    )
+    await world.db.commit()
+    world.add_session("ses_bundle", daimon_agent_chat="true")
+    await _continue_turn_impl(world.runtime(), world.agent_key_auth(), "ses_bundle", "next")
+    assert "GH_PAT" not in world.sent_messages[-1]
 
 
 async def test_a_bound_key_cannot_continue_a_conversation_opened_before_the_seal(

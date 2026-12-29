@@ -15,8 +15,11 @@ from collections.abc import Sequence
 from xml.sax.saxutils import escape
 
 import structlog
-from daimon.core.credential_env import key_mode, withheld_keys
+from daimon.core.config import Settings
+from daimon.core.credential_env import decide_key_file, key_mode, withheld_keys
+from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.stores.agent_files import list_agent_file_revisions, list_agent_files
+from daimon.core.stores.domain import AgentFileRow
 from daimon.core.turn.state import McpServerFailure
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -30,6 +33,7 @@ __all__ = [
     "dm_report_notice",
     "github_withheld_keys_notice",
     "github_key_notice_for",
+    "mounted_key_file",
     "message_with_github_key_notice",
     "loadable_skills_notice",
     "mcp_failure_notices",
@@ -136,15 +140,58 @@ def github_withheld_keys_notice(names: Sequence[str]) -> str | None:
     )
 
 
+def mounted_key_file(resources: Sequence[object]) -> bool:
+    """Whether the session's recorded resources include its agent keys file."""
+    return any(
+        getattr(resource, "type", None) == "file"
+        and getattr(resource, "mount_path", None) in (".env", "/mnt/session/uploads/.env")
+        for resource in resources
+    )
+
+
+def _withheld_for_turn(
+    rows: list[AgentFileRow],
+    *,
+    access_on: bool,
+    key_file_mounted: bool,
+    key_file_enabled: bool,
+    isolated: bool,
+    self_helper: bool,
+) -> tuple[str, ...]:
+    """Names withheld from a key file this turn can actually use."""
+    if (
+        not access_on
+        or not key_file_mounted
+        or not key_file_enabled
+        or isolated
+        or self_helper
+        or decide_key_file(rows, mode="person") is None
+    ):
+        return ()
+    return tuple(withheld_keys(rows, "person"))
+
+
 async def github_key_notice_for(
     sessions: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
     *,
     access_on: bool | None = None,
+    key_file_mounted: bool = True,
+    key_file_enabled: bool | None = True,
+    isolated: bool = False,
+    self_helper: bool = False,
+    feature_place: FeaturePlace | None = None,
+    feature_settings: Settings | None = None,
 ) -> str | None:
     """The key notice for this agent's next turn, scoped to its own saved rows."""
-    if access_on is False:
+    if (
+        access_on is False
+        or not key_file_mounted
+        or key_file_enabled is False
+        or isolated
+        or self_helper
+    ):
         return None
     try:
         async with sessions() as session:
@@ -157,7 +204,27 @@ async def github_key_notice_for(
     except SQLAlchemyError as error:
         _log.warning("turn.github_key_notice_failed", error=type(error).__name__)
         return None
-    return github_withheld_keys_notice(tuple(withheld_keys(rows, "person")))
+    if key_file_enabled is None:
+        if feature_place is None:
+            raise ValueError("a feature place is required to resolve the keys file switch")
+        try:
+            features = await resolve_features(
+                sessions, feature_settings, feature_place, keys=("agent_env_file",)
+            )
+        except SQLAlchemyError as error:
+            _log.warning("turn.github_key_notice_failed", error=type(error).__name__)
+            return None
+        key_file_enabled = features.on("agent_env_file")
+    return github_withheld_keys_notice(
+        _withheld_for_turn(
+            rows,
+            access_on=True,
+            key_file_mounted=key_file_mounted,
+            key_file_enabled=key_file_enabled,
+            isolated=isolated,
+            self_helper=self_helper,
+        )
+    )
 
 
 async def message_with_github_key_notice(
@@ -167,13 +234,30 @@ async def message_with_github_key_notice(
     agent_id: uuid.UUID,
     *,
     access_on: bool | None = None,
+    key_file_mounted: bool = True,
+    key_file_enabled: bool | None = True,
+    isolated: bool = False,
+    self_helper: bool = False,
+    feature_place: FeaturePlace | None = None,
+    feature_settings: Settings | None = None,
 ) -> tuple[str, str | None]:
     """Return a new request with any withheld-key notice and its raw notice.
 
     The raw notice lets chat join its existing notice block instead of making
     a second block. Both forms come from the same lookup.
     """
-    notice = await github_key_notice_for(sessions, tenant_id, agent_id, access_on=access_on)
+    notice = await github_key_notice_for(
+        sessions,
+        tenant_id,
+        agent_id,
+        access_on=access_on,
+        key_file_mounted=key_file_mounted,
+        key_file_enabled=key_file_enabled,
+        isolated=isolated,
+        self_helper=self_helper,
+        feature_place=feature_place,
+        feature_settings=feature_settings,
+    )
     if notice is None:
         return message, None
     return f"{render_agent_notices((notice,))}\n\n{message}", notice

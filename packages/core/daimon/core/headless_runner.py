@@ -99,7 +99,7 @@ from daimon.core.sessions import create_session
 from daimon.core.stores import access_policy as policy_store
 from daimon.core.thread_models import with_model_override
 from daimon.core.tool_safety import ToolSafetyPolicy
-from daimon.core.turn.agent_notices import message_with_github_key_notice
+from daimon.core.turn.agent_notices import message_with_github_key_notice, mounted_key_file
 from daimon.core.turn.approvals import daimon_rule_tools_for
 from daimon.core.turn.ceiling import (
     TURN_CEILING_S,
@@ -759,7 +759,7 @@ async def run_turn_impl(
                 keys=("origin_fragments", GITHUB_PERSON_ACCESS_KEY),
             )
             fragments = features.on("origin_fragments")
-            person_access_on = github_person_on(features)
+            person_access_on = toolset.env_file and github_person_on(features)
         in_room = (
             origin == "routine"
             and routine_id is not None
@@ -1103,15 +1103,20 @@ async def run_turn_impl(
                     tenant_id,
                     agent_uuid
                     or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=session.agent.id),
-                    access_on=True if session_id is None else None,
+                    access_on=person_access_on if session_id is None else None,
+                    key_file_mounted=mounted_key_file(session.resources),
+                    key_file_enabled=True if session_id is None else None,
+                    feature_place=FeaturePlace.of(
+                        tenant_id,
+                        platform or "routine",
+                        origin_place.channel_id if origin_place is not None else budget_channel_id,
+                        origin_place.thread_id if origin_place is not None else None,
+                        agent_id=session.agent.id,
+                        backend=MANAGED_AGENTS.provider,
+                    ),
+                    feature_settings=feature_settings,
                 )
-                if session_factory is not None
-                and (
-                    session_id is None
-                    and person_access_on
-                    or session_id is not None
-                    and not (step is not None and step.resume)
-                )
+                if session_factory is not None and not (step is not None and step.resume)
                 else (trigger_message, None)
             )
             state: TurnState = await drive_turn(

@@ -122,6 +122,104 @@ async def test_github_key_notice_database_failure_does_not_stop_turn() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("scope", "kwargs"),
+    (
+        ("ordinary", {}),
+        ("no key file", {"key_file_mounted": False}),
+        ("key file off", {"key_file_enabled": False}),
+        ("bundle", {"isolated": True}),
+        ("self helper", {"self_helper": True}),
+    ),
+)
+@pytest.mark.parametrize("access_on", (False, True))
+async def test_key_notice_only_reaches_turns_with_an_eligible_file(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    scope: str,
+    kwargs: dict[str, bool],
+    access_on: bool,
+) -> None:
+    agent_id = uuid.uuid4()
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        await new_agent_file(db, tenant, agent_id=agent_id, key="GH_PAT", content="saved-secret")
+        await new_agent_file(db, tenant, agent_id=agent_id, key="OTHER", content="ordinary")
+    told, notice = await message_with_github_key_notice(
+        "hello",
+        db_session_factory,
+        tenant.id,
+        agent_id,
+        access_on=access_on,
+        key_file_mounted=kwargs.get("key_file_mounted", True),
+        key_file_enabled=kwargs.get("key_file_enabled", True),
+        isolated=kwargs.get("isolated", False),
+        self_helper=kwargs.get("self_helper", False),
+    )
+    expected = scope == "ordinary" and access_on
+    assert (notice is not None) is expected
+    assert ("GH_PAT" in told) is expected
+    assert "saved-secret" not in told
+
+
+async def test_all_keys_withheld_means_no_file_and_no_notice(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    agent_id = uuid.uuid4()
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        await new_agent_file(db, tenant, agent_id=agent_id, key="GH_PAT", content="saved-secret")
+    assert await message_with_github_key_notice(
+        "hello", db_session_factory, tenant.id, agent_id, access_on=True
+    ) == ("hello", None)
+
+
+async def test_continued_turn_checks_the_current_keys_file_switch(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    agent_id = uuid.uuid4()
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        await new_agent_file(db, tenant, agent_id=agent_id, key="GH_PAT", content="saved-secret")
+        await new_agent_file(db, tenant, agent_id=agent_id, key="OTHER", content="ordinary")
+        await set_feature_value(
+            db,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        await set_feature_value(
+            db,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="agent_env_file",
+            value="off",
+            set_by=None,
+            surface="cli",
+        )
+    place = FeaturePlace.of(tenant.id, "cli", None, agent_id="agent-example")
+    kwargs = {"key_file_enabled": None, "feature_place": place}
+    assert await message_with_github_key_notice(
+        "hello", db_session_factory, tenant.id, agent_id, **kwargs
+    ) == ("hello", None)
+    async with db_session_factory.begin() as db:
+        await set_feature_value(
+            db,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="agent_env_file",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+    told, notice = await message_with_github_key_notice(
+        "hello", db_session_factory, tenant.id, agent_id, **kwargs
+    )
+    assert notice is not None and "GH_PAT" in told and "saved-secret" not in told
+
+
 @pytest.mark.parametrize(("mode", "expected"), (("off", False), ("shadow", False), ("on", True)))
 async def test_prepared_turn_feature_snapshot_carries_personal_github_mode(
     db_session_factory: async_sessionmaker[AsyncSession], mode: str, expected: bool

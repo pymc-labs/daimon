@@ -15,6 +15,7 @@ from anthropic import AsyncAnthropic
 from anthropic.types.beta import FileMetadata
 from daimon.core.credential_env import (
     assemble_env_bytes,
+    decide_key_file,
     github_repo_script_bytes,
     render_git_identity_script,
     render_github_repo_map,
@@ -25,7 +26,12 @@ from daimon.core.credential_env import (
 )
 from daimon.core.env_file import env_row_skip_reason, serialize_env_file
 from daimon.core.github_app_auth import BotIdentity
-from daimon.core.session_snapshot import hash_env_bytes
+from daimon.core.session_compat import (
+    DEFAULT_MA_CAPABILITIES,
+    ReuseAsIs,
+    decide_session_compatibility,
+)
+from daimon.core.session_snapshot import SessionSnapshot, hash_env_bytes
 from daimon.core.stores.domain import AgentFileRow, FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.pending_file_deletes import list_due_pending_file_deletes
@@ -126,7 +132,36 @@ def test_delivery_matrix_matches_mains_prefilter_and_file(
 def test_legacy_lowercase_github_row_keeps_mains_empty_file_bytes(mode: str) -> None:
     rows = [_row("gh_token", "older-token")]
     assert withheld_keys(rows, mode) == set()
-    assert assemble_env_bytes(rows, github=mode) == b""
+    decided = decide_key_file(rows, mode=mode)
+    assert decided is not None
+    assert decided.body == b""
+    assert decided.sha256 == hash_env_bytes(b"")
+    assert tuple(row.key for row in decided.rows) == ("gh_token",)
+    snapshot = SessionSnapshot(
+        ma_agent_id="agent",
+        model_id="claude-sonnet-5",
+        system_sha256="system",
+        skills_sha256="skills",
+        environment_id="environment",
+        repo_url=None,
+        repo_branch=None,
+        memory_store_id=None,
+        vault_id=None,
+        tools_sha256="tools",
+        mcp_servers_sha256="mcp",
+        env_sha256=hash_env_bytes(b""),
+        agent_version=1,
+        agent_name="agent",
+    )
+    assert (
+        decide_session_compatibility(
+            recorded=snapshot,
+            desired=snapshot.model_copy(update={"env_sha256": decided.sha256}),
+            capabilities=DEFAULT_MA_CAPABILITIES,
+            now=_NOW,
+        )
+        == ReuseAsIs()
+    )
     assert withheld_keys(rows, "person") == {"gh_token"}
 
 
