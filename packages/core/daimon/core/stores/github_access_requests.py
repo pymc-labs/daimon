@@ -11,23 +11,46 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
+import httpx
+from cryptography.fernet import MultiFernet
 from daimon.core._models import (
     Account,
     GitHubAccessRequest,
     GitHubAccessRequestDelivery,
     PlatformPrincipal,
 )
+from daimon.core.config import Settings
 from daimon.core.db import allow_provider_lock_wait
 from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, or_, select, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 RequestStatus = Literal["open", "waiting_github", "ready", "cancelled", "declined", "expired"]
 _ACTIVE = ("open", "waiting_github")
 _REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 _LIFETIME = timedelta(days=7)
+PERSON_WAIT_ERROR = "This request isn't waiting for an admin."
+
+
+def _thread_lock_key(
+    tenant_id: uuid.UUID,
+    platform: str,
+    thread_id: str,
+    requester_account_id: uuid.UUID,
+    agent_id: uuid.UUID,
+) -> str:
+    return f"github-access:{tenant_id}:{platform}:{thread_id}:{requester_account_id}:{agent_id}"
+
+
+def is_person_wait(row: GitHubAccessRequest | AccessRequest) -> bool:
+    return getattr(row, "waits_for", None) == "person"
+
+
+def require_admin_wait(row: GitHubAccessRequest) -> None:
+    if is_person_wait(row):
+        raise ValueError(PERSON_WAIT_ERROR)
 
 
 class AccessRequest(BaseModel):
@@ -45,6 +68,7 @@ class AccessRequest(BaseModel):
     agent_name: str
     repo_names: list[str]
     required_ability: Literal["read", "write"]
+    waits_for: Literal["person"] | None
     approved_by_account_id: uuid.UUID | None
     requested_work: str | None
     status: RequestStatus
@@ -118,6 +142,7 @@ async def request_access(
     requested_work: str | None,
     is_admin: bool,
     required_ability: Literal["read", "write"] = "read",
+    waits_for: Literal["person"] | None = None,
     now: datetime | None = None,
 ) -> AccessRequest:
     """Keep each approval card limited to one repo and its own ability."""
@@ -129,7 +154,7 @@ async def request_access(
     account = await session.get(Account, requester_account_id)
     if account is None or account.tenant_id != tenant_id:
         raise ValueError("GitHub requests are unavailable here.")
-    key = f"github-access:{tenant_id}:{platform}:{thread_id}:{requester_account_id}:{agent_id}"
+    key = _thread_lock_key(tenant_id, platform, thread_id, requester_account_id, agent_id)
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
     )
@@ -153,6 +178,7 @@ async def request_access(
     if row is not None and (
         repo_name.casefold() not in {name.casefold() for name in row.repo_names}
         or row.required_ability != required_ability
+        or row.waits_for != waits_for
     ):
         # Only one live card is allowed per thread. Supersede the old decision
         # so the new card cannot inherit its write access or approve its repo.
@@ -161,13 +187,14 @@ async def request_access(
         await session.flush()
         row = None
     if row is None:
-        if not is_admin:
+        if not is_admin and waits_for is None:
             since = current - timedelta(hours=24)
             count = await session.scalar(
                 select(func.count(GitHubAccessRequest.id)).where(
                     GitHubAccessRequest.tenant_id == tenant_id,
                     GitHubAccessRequest.requester_account_id == requester_account_id,
                     GitHubAccessRequest.created_at >= since,
+                    GitHubAccessRequest.waits_for.is_(None),
                 )
             )
             if (count or 0) >= 3:
@@ -185,6 +212,7 @@ async def request_access(
             agent_name=agent_name,
             repo_names=[],
             required_ability=required_ability,
+            waits_for=waits_for,
             created_at=current,
             updated_at=current,
             expires_at=current + _LIFETIME,
@@ -238,6 +266,73 @@ async def list_asker_requests(
     return [AccessRequest.model_validate(row) for row in rows]
 
 
+async def tenants_with_open_requests(session: AsyncSession) -> list[uuid.UUID]:
+    """Find live workspaces with an unexpired personal wait."""
+    return list(
+        await session.scalars(
+            select(GitHubAccessRequest.tenant_id)
+            .where(
+                GitHubAccessRequest.status.in_(_ACTIVE),
+                GitHubAccessRequest.waits_for == "person",
+                GitHubAccessRequest.expires_at > datetime.now(UTC),
+                GitHubAccessRequest.tenant_id.in_(live_tenant_ids()),
+            )
+            .distinct()
+        )
+    )
+
+
+async def resume_settled(
+    sessions: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    fernet: MultiFernet | None,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID | None = None,
+    *,
+    wait: float = 0,
+) -> tuple[list[AccessRequest], set[uuid.UUID]]:
+    """Continue personal waits when access is settled or their switch is no longer On."""
+    from daimon.core.features.staged import github_person_mode
+    from daimon.core.github_person_answers import reach_for_request
+
+    async with sessions() as session:
+        query = select(GitHubAccessRequest).where(
+            GitHubAccessRequest.tenant_id == tenant_id,
+            GitHubAccessRequest.waits_for == "person",
+            GitHubAccessRequest.status.in_(_ACTIVE),
+            GitHubAccessRequest.expires_at > datetime.now(UTC),
+        )
+        if account_id is not None:
+            query = query.where(GitHubAccessRequest.requester_account_id == account_id)
+        pending = [AccessRequest.model_validate(row) for row in await session.scalars(query)]
+    continued: set[uuid.UUID] = set()
+    for request in pending:
+        try:
+            async with sessions() as session:
+                mode = await github_person_mode(session, tenant_id, request.agent_id)
+            settled = mode != "on"
+            if not settled:
+                reach = await reach_for_request(
+                    sessions,
+                    settings,
+                    fernet,
+                    tenant_id,
+                    request.agent_id,
+                    request.requester_account_id,
+                    wait=wait,
+                )
+                settled = reach.mode == "on" and reach.state == "known" and reach.settled
+            async with sessions.begin() as session:
+                current_mode = await github_person_mode(session, tenant_id, request.agent_id)
+                if (current_mode != "on" or (mode == current_mode and settled)) and (
+                    await ready_and_continue(session, tenant_id=tenant_id, request_id=request.id)
+                ):
+                    continued.add(request.id)
+        except httpx.HTTPError:
+            continue
+    return pending, continued
+
+
 async def list_waiting(
     session: AsyncSession,
     *,
@@ -254,6 +349,7 @@ async def list_waiting(
         .where(
             GitHubAccessRequest.tenant_id == tenant_id,
             GitHubAccessRequest.agent_id.in_(visible_agent_ids),
+            GitHubAccessRequest.waits_for.is_(None),
             GitHubAccessRequest.status.in_(_ACTIVE),
             or_(
                 GitHubAccessRequest.status == "waiting_github",
@@ -300,6 +396,64 @@ async def set_status(
         row.updated_at = current
         return False
     row.status = status
+    row.updated_at = current
+    return True
+
+
+async def decline_admin_request(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    request_id: uuid.UUID,
+    expected: RequestStatus,
+    now: datetime | None = None,
+) -> bool:
+    """Decline only an admin wait, after checking the locked row's kind."""
+    row = await session.get(GitHubAccessRequest, request_id, with_for_update=True)
+    if row is None or row.tenant_id != tenant_id:
+        return False
+    require_admin_wait(row)
+    return await set_status(
+        session,
+        tenant_id=tenant_id,
+        request_id=request_id,
+        expected=expected,
+        status="declined",
+        now=now,
+    )
+
+
+async def retire_open_request(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: Literal["discord", "slack"],
+    thread_id: str,
+    requester_account_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    now: datetime | None = None,
+) -> bool:
+    """Cancel an old wait when this turn has already answered the request."""
+    current = now or datetime.now(UTC)
+    key = _thread_lock_key(tenant_id, platform, thread_id, requester_account_id, agent_id)
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
+    )
+    row = await session.scalar(
+        select(GitHubAccessRequest)
+        .where(
+            GitHubAccessRequest.tenant_id == tenant_id,
+            GitHubAccessRequest.platform == platform,
+            GitHubAccessRequest.thread_id == thread_id,
+            GitHubAccessRequest.requester_account_id == requester_account_id,
+            GitHubAccessRequest.agent_id == agent_id,
+            GitHubAccessRequest.status.in_(_ACTIVE),
+        )
+        .with_for_update()
+    )
+    if row is None:
+        return False
+    row.status = "cancelled"
     row.updated_at = current
     return True
 
