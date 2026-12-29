@@ -176,7 +176,17 @@ async def load_dm_access_policy(
         raise DirectMessageAccessRevoked("policy_unreadable", message=str(error)) from error
 
 
-async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None:
+def files_unsent_message(place: str) -> str:
+    """Told once when an answer's files stay behind on `DirectMessageMembershipUnknown`."""
+    return (
+        f"I couldn't check that you're still in {place}, so this answer's files weren't sent."
+        "\n\nAsk for them again in a minute."
+    )
+
+
+async def require_dm_delivery(
+    deps: TurnDeps, reply: DirectMessageReply, *, member_groups: frozenset[str] | None = None
+) -> None:
     """Recheck recipient and exact answering agent immediately before private output.
 
     Cold chats check agent access with member privileges. Moved chats use live
@@ -186,6 +196,9 @@ async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None
     only when everything else passes does it raise `DirectMessageMembershipUnknown`.
     Both refuse this output, as does a claim the conversation no longer holds. A
     finished reply also passes after a switch, for the same person's account.
+
+    `member_groups` are the groups of a person the adapter just found to be a member, for a
+    platform that can't be asked from here (Slack); None proves nothing.
     """
     conversation = reply.conversation
     subject = await resolve_subject(
@@ -195,14 +208,14 @@ async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None
         user_id=conversation.external_user_id,
         require_fresh=True,
     )
-    membership_unknown = subject.verified_membership is None
+    looked_up = subject.verified_membership is not None
     resolved_roles = subject.role_ids
-    if membership_unknown:
+    if not looked_up:
         admitted = reply.grant.subject
         subject = replace(
             subject,
             is_admin=admitted.is_admin,
-            role_ids=admitted.role_ids,
+            role_ids=admitted.role_ids if member_groups is None else tuple(member_groups),
             verified_membership=True,
         )
     async with deps.sessionmaker() as session:
@@ -230,7 +243,7 @@ async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None
         )
     if reason is not None:
         raise DirectMessageAccessRevoked(reason, message=private_delivery_refusal_message(reason))
-    if membership_unknown:
+    if not looked_up and member_groups is None:
         raise DirectMessageMembershipUnknown()
 
 
