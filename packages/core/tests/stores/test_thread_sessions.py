@@ -35,6 +35,7 @@ from daimon.core.stores.thread_session_lineage import (
     request_fresh_start,
 )
 from daimon.core.stores.thread_sessions import (
+    claude_session_origin,
     clear_active_turn,
     clear_active_turn_if_message_id,
     create_thread_session,
@@ -52,6 +53,7 @@ from daimon.core.stores.thread_sessions import (
     update_mutable_fingerprint,
     update_watermark,
 )
+from daimon.core.who_answers import Origin
 from daimon.testing.builders import new_thread_session
 from daimon.testing.factories import make_tenant
 from sqlalchemy import func, select, update
@@ -90,6 +92,40 @@ async def test_create_then_get_live_returns_row(
     assert fetched is not None, "get_live_thread_session must return a row after create"
     assert fetched.ma_session_id == "sess_a", "fetched row must carry the created ma_session_id"
     assert fetched.status == "live", "created row must default to status='live'"
+
+
+@pytest.mark.parametrize("status", ["live", "superseded", "dead", "retired"])
+async def test_claude_origin_uses_its_session_row_in_any_status(
+    db_session: AsyncSession, tenant_id: uuid.UUID, status: str
+) -> None:
+    row = await new_thread_session(
+        db_session,
+        tenant_id=tenant_id,
+        thread_id="origin",
+        ma_session_id="origin-session",
+        ma_agent_id="agent-a",
+    )
+    await db_session.execute(
+        update(ThreadSession)
+        .where(ThreadSession.id == row.id)
+        .values(status=status, effective_config={"space_binding": "north"})
+    )
+    assert await claude_session_origin(
+        db_session, tenant_id=tenant_id, ma_session_id="origin-session"
+    ) == Origin(agent="agent-a", space="north")
+    assert (
+        await claude_session_origin(
+            db_session, tenant_id=uuid.uuid4(), ma_session_id="origin-session"
+        )
+        is None
+    )
+    await db_session.execute(
+        update(ThreadSession).where(ThreadSession.id == row.id).values(ma_agent_id=None)
+    )
+    assert (
+        await claude_session_origin(db_session, tenant_id=tenant_id, ma_session_id="origin-session")
+        is None
+    )
 
 
 @pytest.mark.parametrize("during_lock", [False, True])

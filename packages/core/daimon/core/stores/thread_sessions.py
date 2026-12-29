@@ -45,6 +45,7 @@ from daimon.core.stores.domain import (
     UnsavedWorkChoice,
 )
 from daimon.core.stores.worker_ownership import owner_is_alive
+from daimon.core.who_answers import Origin
 from mux.state.lease import Lease
 from pydantic import JsonValue, ValidationError
 from sqlalchemy import and_, func, or_, select, text, update
@@ -53,6 +54,26 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from daimon.core.github_app_session import AppSessionAccess
+
+
+async def claude_session_origin(
+    session: AsyncSession, *, tenant_id: _uuid.UUID, ma_session_id: str
+) -> Origin | None:
+    """The recorded responder of a Claude session, including a released or dead one."""
+    row = await session.scalar(
+        select(ThreadSession)
+        .where(
+            ThreadSession.tenant_id == tenant_id,
+            ThreadSession.ma_session_id == ma_session_id,
+        )
+        .order_by(ThreadSession.created_at.desc(), ThreadSession.id.desc())
+        .limit(1)
+    )
+    if row is None or row.ma_agent_id is None:
+        return None
+    snapshot = row.effective_config or {}
+    space = snapshot.get("space_binding")
+    return Origin(agent=row.ma_agent_id, space=space if isinstance(space, str) else None)
 
 
 async def live_effective_config_for_ma_session(

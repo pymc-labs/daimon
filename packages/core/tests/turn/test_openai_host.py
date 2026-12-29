@@ -562,7 +562,7 @@ async def test_openai_adopts_room_space_without_losing_its_session(
     assert south.native_refs["space_binding"] == final_space
     assert moved.continuity.user_prefix == ""
     assert moved.continuity.transfer_kind is None
-    assert moved.continuity.crossed_space
+    assert moved.continuity.clean_start
 
 
 @pytest.mark.parametrize("recorded", ["another-agent", None], ids=["changed", "pre-change"])
@@ -597,8 +597,9 @@ async def test_openai_checks_recorded_answer_before_native_session_reuse(compose
             agent_id=request.admission.agent.id,
             since=datetime.now(UTC) - timedelta(days=1),
         )
-    assert notices == [RESPONDER_CHANGED_NOTICE]
-    assert next_turn.continuity.crossed_space
+    assert notices == ([RESPONDER_CHANGED_NOTICE] if recorded is not None else [])
+    assert next_turn.continuity.clean_start
+    assert not next_turn.continuity.user_prefix and not next_turn.continuity.files
 
 
 @pytest.mark.parametrize("moved", [False, True])
@@ -611,7 +612,7 @@ async def test_the_next_slack_dm_message_keeps_the_files_unless_the_space_change
     wire.artifacts["chart"] = b"plot"
     wire.upload_size = 4
     second = await prepare_openai(replace(dm, space_binding="south") if moved else dm)
-    assert not second.reused and second.continuity.crossed_space is moved
+    assert not second.reused and second.continuity.clean_start is moved
     creates = [r for r in wire.requests if r.url.path.endswith("/agents/sessions")]
     files = [f for f in json.loads(creates[-1].content)["environment"].get("files", ())]
     if moved:
@@ -2058,7 +2059,7 @@ async def test_prechange_binding_without_a_responder_starts_clean(prechange_cont
         application = replace(application, deps=replace(application.deps, state_store=store))
     prepared = await prepare_openai(application)
     assert not prepared.reused
-    assert prepared.continuity.crossed_space
+    assert prepared.continuity.clean_start
     assert not prepared.continuity.user_prefix and not prepared.continuity.files
     retained = await store.get_binding(slot)
     assert retained is not None and retained.generation == binding.generation + 1

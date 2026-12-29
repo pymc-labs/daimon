@@ -1,0 +1,202 @@
+"""Every carried-material reader is named, and its origin gate stays at the read.
+
+This name scan also pins the two private-chat readers that do not yet record an
+origin. Synthetic modules prove that a newly added reader cannot hide in the tree.
+"""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2] / "daimon/core"
+READ_NAMES = {
+    "get_pending_carry_over",
+    "take_carry_over",
+    "take_handoff_summary",
+    "read_turns",
+    "carry_workspace",
+    "carry_framing",
+    "PreparedReplacement",
+}
+Key = tuple[str, str, str]
+
+
+@dataclass(frozen=True)
+class Row:
+    reason: str
+    guarded: bool = False
+
+
+ROWS: dict[Key, Row] = {
+    ("direct_messages.py", "start_cold_dm", "take_carry_over"): Row(
+        "Private-chat import has no recorded source origin; its next change owns that reader."
+    ),
+    ("direct_messages.py", "reply_to_dm_result", "conversation.history/context"): Row(
+        "Private-chat rendering has no recorded source origin; its next change owns that reader."
+    ),
+    ("session_preparation.py", "_run_replacement", "PreparedReplacement"): Row(
+        "The transfer is checked before its checkpoint and transcript read.", True
+    ),
+    ("session_preparation.py", "_replaced_outcome", "PreparedReplacement"): Row(
+        "The outcome uses the same predicate as the transfer reader.", True
+    ),
+    ("session_preparation_stages.py", "WorkspaceTransfer.__call__", "PreparedReplacement"): Row(
+        "Protocol return type; _run_replacement gates the implementation before calling it."
+    ),
+    ("turn/carry_over.py", "carry_over", "read_turns"): Row(
+        "The predecessor's origin is checked before its turns or files are read.", True
+    ),
+    ("turn/carry_over.py", "carry_over", "carry_framing"): Row(
+        "Framing is built only after the predecessor's origin check.", True
+    ),
+    ("turn/replace_binding.py", "replace_binding", "read_turns"): Row(
+        "The old binding supplies the origin before any conversation read.", True
+    ),
+    ("turn/replace_binding.py", "replace_binding", "carry_workspace"): Row(
+        "The old binding supplies the origin before any workspace read.", True
+    ),
+    ("turn/replace_binding.py", "replace_binding", "carry_framing"): Row(
+        "Framing is built only after the old binding's origin check.", True
+    ),
+    ("turn/run.py", "_with_handoff_summary", "take_handoff_summary"): Row(
+        "Historical room hand-offs are refused before this read; private chats wait for their change."
+    ),
+    ("turn/run.py", "_with_pending_carry_over", "get_pending_carry_over"): Row(
+        "A predecessor's pending row is checked; the same session's own row is exempt.", True
+    ),
+    ("turn/run.py", "_replay_previous_session", "turn_io.replay"): Row(
+        "Recovery checks the dead session's origin before calling this transcript reader."
+    ),
+    ("turn/selfhosted_host.py", "_prepare_selfhosted", "carry_workspace"): Row(
+        "Defines a reader passed to replace_binding, which gates before calling it."
+    ),
+    ("workspace_transfer.py", "transfer_workspace", "turn_io.replay"): Row(
+        "_run_replacement gates this transfer before its first checkpoint."
+    ),
+    ("workspace_transfer.py", "as_prepared_replacement", "PreparedReplacement"): Row(
+        "Purely formats an already read transfer."
+    ),
+    ("workspace_transfer.py", "WorkspaceTransferRunner.__call__", "PreparedReplacement"): Row(
+        "Transfer hook called only by _run_replacement after its origin check."
+    ),
+}
+
+PINNED_EXCLUSIONS = {
+    "stores/pending_carry_overs.py": "store read and sweep functions never merge material",
+    "stores/dm_carry_overs.py": "store take function is owned by the private-chat reader above",
+    "stores/thread_agent_bindings.py": "store take function is owned by the summary reader above",
+    "turn/run.py": "recovery reuses its own turn's approved calls and built context",
+}
+
+
+def _owners(tree: ast.Module) -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]]:
+    owners: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            owners.append((node.name, node))
+        elif isinstance(node, ast.ClassDef):
+            owners.extend(
+                (f"{node.name}.{method.name}", method)
+                for method in node.body
+                if isinstance(method, ast.FunctionDef | ast.AsyncFunctionDef)
+            )
+    return owners
+
+
+def scan_one(path: str, tree: ast.Module) -> tuple[set[Key], set[tuple[str, str]]]:
+    found: set[Key] = set()
+    guarded: set[tuple[str, str]] = set()
+    for owner, function in _owners(tree):
+        nodes = tuple(ast.walk(function))
+        mentions = {node.id for node in nodes if isinstance(node, ast.Name)} | {
+            node.attr for node in nodes if isinstance(node, ast.Attribute)
+        }
+        for name in READ_NAMES & mentions:
+            found.add((path, owner, name))
+        if "may_carry" in mentions:
+            guarded.add((path, owner))
+        if (
+            path == "workspace_transfer.py"
+            and owner == "transfer_workspace"
+            and any(
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "replay"
+                and isinstance(node.func.value, ast.Call)
+                and isinstance(node.func.value.func, ast.Name)
+                and node.func.value.func.id == "turn_io"
+                for node in nodes
+            )
+        ):
+            found.add((path, owner, "turn_io.replay"))
+        if (
+            path == "turn/run.py"
+            and owner == "_replay_previous_session"
+            and any(
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "replay"
+                for node in nodes
+            )
+        ):
+            found.add((path, owner, "turn_io.replay"))
+        if (
+            path == "direct_messages.py"
+            and owner == "reply_to_dm_result"
+            and {"history", "context"}
+            <= {
+                node.attr
+                for node in nodes
+                if isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "conversation"
+            }
+        ):
+            found.add((path, owner, "conversation.history/context"))
+    return found, guarded
+
+
+def check_table(found: set[Key], guarded: set[tuple[str, str]], rows: dict[Key, Row]) -> None:
+    assert found == rows.keys(), (
+        f"unclassified readers: {sorted(found - rows.keys())}; "
+        f"missing readers: {sorted(rows.keys() - found)}"
+    )
+    assert all(row.reason for row in rows.values())
+    for (path, owner, name), row in rows.items():
+        if row.guarded:
+            assert (path, owner) in guarded, f"{path}:{owner} reads {name} without may_carry"
+
+
+def test_every_carried_material_reader_is_classified_and_guarded() -> None:
+    found: set[Key] = set()
+    guarded: set[tuple[str, str]] = set()
+    for path in sorted(ROOT.rglob("*.py")):
+        relative = path.relative_to(ROOT).as_posix()
+        one, gates = scan_one(relative, ast.parse(path.read_text()))
+        found.update(one)
+        guarded.update(gates)
+    check_table(found, guarded, ROWS)
+    for path, reason in PINNED_EXCLUSIONS.items():
+        assert reason and (ROOT / path).is_file()
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+def test_carried_material_scan_detects_a_synthetic_new_reader(guarded: bool) -> None:
+    source = "async def unexpected():\n"
+    if guarded:
+        source += "    may_carry(source, now)\n"
+    source += "    return await read_turns(scope, old)\n"
+    found, gates = scan_one("synthetic.py", ast.parse(source))
+    with pytest.raises(AssertionError, match="unclassified readers"):
+        check_table(found, gates, {})
+    if not guarded:
+        with pytest.raises(AssertionError, match="without may_carry"):
+            check_table(
+                found,
+                gates,
+                {("synthetic.py", "unexpected", "read_turns"): Row("new reader", True)},
+            )

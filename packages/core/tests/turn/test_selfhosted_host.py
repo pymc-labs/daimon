@@ -508,8 +508,9 @@ async def test_selfhosted_checks_recorded_answer_before_native_session_reuse(com
             agent_id=request.admission.agent.id,
             since=datetime.now(UTC) - timedelta(days=1),
         )
-    assert notices == [RESPONDER_CHANGED_NOTICE]
-    assert next_turn.continuity.crossed_space
+    assert notices == ([RESPONDER_CHANGED_NOTICE] if recorded is not None else [])
+    assert next_turn.continuity.clean_start
+    assert not next_turn.continuity.user_prefix and not next_turn.continuity.files
 
 
 AGENT_SERVER_BUSY = "Daimon's agent server is busy with other conversations."
@@ -644,7 +645,7 @@ async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(
 
     south = await prepare_selfhosted(replace(request, space_binding="south"))
     assert south.session_ref != first.session_ref
-    assert south.continuity.crossed_space
+    assert south.continuity.clean_start
     assert not south.continuity.files
     recorded = await store.get_binding(slot)
     assert recorded is not None and recorded.native_refs.get("space_binding") == "south"

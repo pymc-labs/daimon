@@ -430,7 +430,7 @@ def test_session_state_reports_what_was_applied_and_what_was_lost() -> None:
 def test_space_change_controls_distinguish_visible_room_history_from_old_session_context() -> None:
     from daimon.core.turn.prepare import ContinuityOutcome
 
-    state = ContinuityOutcome(state="replaced", crossed_space=True).session_state()
+    state = ContinuityOutcome(state="replaced", clean_start=True).session_state()
     rendered = render_turn_origin(_origin(), effective_is_admin=False, session_state=state)
     assert "Earlier messages posted in this room that its readers can open now" in rendered
     assert (

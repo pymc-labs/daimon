@@ -104,6 +104,7 @@ from daimon.core.stores.pending_carry_overs import (
 from daimon.core.stores.selfhosted_resources import OWNED_PROVIDERS
 from daimon.core.stores.thread_session_lineage import link_replacement
 from daimon.core.stores.thread_sessions import (
+    claude_session_origin,
     get_live_thread_session,
     get_thread_session_by_id,
     is_github_key_restart,
@@ -266,6 +267,7 @@ from daimon.core.turn_origin import (
 )
 from daimon.core.usage_billing import ObservationBilled, ObservationRecorder
 from daimon.core.usage_sweep import SETTLE_BUDGET_S, settle_session
+from daimon.core.who_answers import Origin, may_carry
 from daimon_door import may_run_under_sitting
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.events import Event
@@ -992,7 +994,7 @@ class _Replacement:
     previous_session: str | None
     adopted: bool
     """True when another turn had already replaced the dead session."""
-    crossed_space: bool = False
+    clean_start: bool = False
     """True when the dead session's known Space no longer fits the room."""
     admission: Admission | None = None
     """The admission as decided again for the replacement (`reauthorize`)."""
@@ -1172,6 +1174,9 @@ async def _replace_dead_session_locked(
                 account_id=session_account_id,
             )
             dead_row = await get_thread_session_by_id(db, id=dead_mapping_id)
+            dead_origin = await claude_session_origin(
+                db, tenant_id=tenant_id, ma_session_id=dead_session_id
+            )
             live = await get_live_thread_session(
                 db,
                 tenant_id=tenant_id,
@@ -1225,7 +1230,7 @@ async def _replace_dead_session_locked(
                         pending_reasons=("space_binding",),
                         retry_after=datetime.now(UTC) + timedelta(seconds=1),
                     )
-                crossed_space = space_binding_changed(recorded_space, live_space)
+                clean_start = space_binding_changed(recorded_space, live_space)
                 writable = snapshot is None or not snapshot.memory_read_only
                 if (
                     current.origin_seal_ids != admission.origin_seal_ids
@@ -1281,7 +1286,7 @@ async def _replace_dead_session_locked(
                     transfer_kind=live.transfer_kind or "history",
                     previous_session=None,
                     adopted=True,
-                    crossed_space=crossed_space,
+                    clean_start=clean_start,
                     snapshot=snapshot,
                     admission=admission,
                 )
@@ -1304,10 +1309,13 @@ async def _replace_dead_session_locked(
                     now=lambda: datetime.now(UTC),
                 )
             )
-            label = resolve_space_label(recorded_space, current_space)
-            crossed_space, successor_space = label.changed, label.value
-            if crossed_space:
-                await delete_pending_carry_over(db, tenant_id=tenant_id, session_id=dead_session_id)
+            label = resolve_space_label(
+                dead_origin.space if dead_origin is not None else None, current_space
+            )
+            clean_start = not may_carry(
+                dead_origin, Origin(agent=admission.agent.id, space=current_space)
+            )
+            successor_space = label.value
             from_agent_name = (
                 dead_snapshot.agent_name if dead_snapshot is not None else admission.agent.name
             )
@@ -1323,7 +1331,7 @@ async def _replace_dead_session_locked(
             )
             previous_session = (
                 None
-                if crossed_space
+                if clean_start
                 else await _replay_previous_session(
                     turn_io(deps.anthropic, dead_session_id, **port_kwargs),
                     session_id=dead_session_id,
@@ -1336,11 +1344,7 @@ async def _replace_dead_session_locked(
             # rung it came in on: `transcript` when the archived log read,
             # `history` when nothing of the old session was left to read.
             loss_transfer_kind: TransferKind | None = (
-                None
-                if crossed_space
-                else "transcript"
-                if previous_session is not None
-                else "history"
+                None if clean_start else "transcript" if previous_session is not None else "history"
             )
             # The upstream session first, then its row IN this locked transaction:
             # a cancel or ceiling landing anywhere up to the commit rolls back the
@@ -1351,7 +1355,7 @@ async def _replace_dead_session_locked(
                 deps,
                 admission,
                 tenant_id=tenant_id,
-                predecessor_session_id=None if crossed_space else dead_session_id,
+                predecessor_session_id=None if clean_start else dead_session_id,
                 platform=platform,
                 space_binding=successor_space,
             )
@@ -1413,7 +1417,7 @@ async def _replace_dead_session_locked(
         transfer_kind=loss_transfer_kind,
         previous_session=previous_session,
         adopted=False,
-        crossed_space=crossed_space,
+        clean_start=clean_start,
         snapshot=fresh.snapshot,
         admission=created.admission or admission,
         skill_notice=created.skill_notice,
@@ -1479,7 +1483,6 @@ async def _with_pending_carry_over(
     """
     continuity = prepared.continuity
     replaced = continuity.state in ("replaced", "replaced_after_loss")
-    crossed_space = continuity.crossed_space
     # Only a replacement's, or a new, session not yet sent to can hold one.
     if not replaced and prepared.watermark is not None:
         return prepared, False
@@ -1495,14 +1498,23 @@ async def _with_pending_carry_over(
     try:
         async with deps.sessionmaker.begin() as db:
             held = continuity.predecessor_session_id if replaced else session_id
-            if crossed_space and held is not None:
-                # The predecessor's unsent framing belongs to its old Space forever.
-                await delete_pending_carry_over(db, tenant_id=tenant_id, session_id=held)
             kept = (
                 await get_pending_carry_over(db, tenant_id=tenant_id, session_id=held)
-                if held is not None and not crossed_space
+                if held is not None
                 else None
             )
+            if (
+                kept is not None
+                and replaced
+                and not may_carry(
+                    Origin(agent=kept.agent_id, space=kept.space_binding),
+                    Origin(agent=prepared.admission.agent.id, space=prepared.space_binding),
+                )
+            ):
+                if held is not None:
+                    await delete_pending_carry_over(db, tenant_id=tenant_id, session_id=held)
+                kept = None
+                continuity = replace(continuity, clean_start=True)
             merged = continuity
             if kept is not None:
                 # A replaced session's skill notice gives way to its replacement's own.
@@ -1525,6 +1537,8 @@ async def _with_pending_carry_over(
                     tenant_id=tenant_id,
                     session_id=session_id,
                     account_id=prepared.admission.account_id,
+                    agent_id=prepared.admission.agent.id,
+                    space_binding=prepared.space_binding,
                     user_prefix=merged.user_prefix,
                     system_blocks=merged.system_blocks,
                 )
@@ -1564,6 +1578,7 @@ async def _keep_recovery_notice(
     tenant_id: uuid.UUID,
     session_id: str,
     account_id: uuid.UUID | None,
+    origin: Origin,
     notice: str,
 ) -> SendClaim | None:
     """Keep a recovery replacement's skill notice until its send claims it, as for a new session.
@@ -1579,6 +1594,8 @@ async def _keep_recovery_notice(
                 tenant_id=tenant_id,
                 session_id=session_id,
                 account_id=account_id,
+                agent_id=origin.agent,
+                space_binding=origin.space,
                 user_prefix=notice,
                 system_blocks=(),
             )
@@ -1623,9 +1640,9 @@ async def _restore_handoff_summary(
         log.warning("turn.handoff_summary_restore_failed", error=type(error).__name__)
 
 
-#: Sent for what approved calls returned before the room changed Space.
+#: Sent for approved calls that ran in the session replaced by a clean start.
 CALL_RESULTS_LEFT_OUT = (
-    "The approved calls ran before this room's data access changed, so their results were "
+    "The approved calls ran before this conversation started fresh, so their results were "
     "left out. Do not run them again unless the person asks."
 )
 
@@ -1633,7 +1650,7 @@ CALL_RESULTS_LEFT_OUT = (
 def _call_results_left_out(
     results: Callable[[], Awaitable[str]],
 ) -> Callable[[], Awaitable[str]]:
-    """The send prefix after a Space change: that approved calls ran, not what they returned."""
+    """The send prefix after a clean start: approved calls ran, but results stay behind."""
 
     async def prefix() -> str:
         return CALL_RESULTS_LEFT_OUT if await results() else ""
@@ -1648,12 +1665,12 @@ OMITTED_SUMMARY_NOTICE = (
     "The hand-off summary was left out because this room's data access changed. "
     "Ask the person for what you need to continue."
 )
-#: Read here as the losses of a Space change, for the same reason.
-CROSSED_SPACE_NOTICE = (
-    "This room's data access changed, so you start fresh here. The earlier conversation, "
+#: Read here as the losses of a clean start, for the same reason.
+CLEAN_START_NOTICE = (
+    "This conversation started fresh. The earlier conversation, "
     "tool results, files, hand-off summary and carried context were left behind."
 )
-_LOSS_NOTICES = frozenset({OMITTED_SUMMARY_NOTICE, CROSSED_SPACE_NOTICE})
+_LOSS_NOTICES = frozenset({OMITTED_SUMMARY_NOTICE, CLEAN_START_NOTICE})
 
 
 async def _with_agent_notices(
@@ -1699,9 +1716,9 @@ async def _with_agent_notices(
         from daimon.core.turn_origin import with_session_loss
 
         continuity = prepared.continuity
-        if CROSSED_SPACE_NOTICE in taken:
+        if CLEAN_START_NOTICE in taken:
             told_as = "replaced" if continuity.state == "continued" else continuity.state
-            continuity = replace(continuity, state=told_as, crossed_space=True)
+            continuity = replace(continuity, state=told_as, clean_start=True)
         state = continuity.session_state()
         omitted = ["hand-off summary"] if OMITTED_SUMMARY_NOTICE in taken else []
         user_message = with_session_loss(user_message, state, omitted)
@@ -1737,7 +1754,7 @@ def _untold_notices(
     if (omitted_summary or OMITTED_SUMMARY_NOTICE in taken) and not succeeded:
         untold.append(OMITTED_SUMMARY_NOTICE)
     if crossings and succeeded <= crossings[-1]:
-        untold.append(CROSSED_SPACE_NOTICE)
+        untold.append(CLEAN_START_NOTICE)
     return untold
 
 
@@ -1879,7 +1896,7 @@ async def run_prepared_turn(
     chat = origin in _CHAT_RENDERED_ORIGINS
     crossings = (
         [0]
-        if chat and (prepared.continuity.crossed_space or CROSSED_SPACE_NOTICE in taken_notices)
+        if chat and (prepared.continuity.clean_start or CLEAN_START_NOTICE in taken_notices)
         else []
     )
     kept = await _keep_question(
@@ -3860,7 +3877,7 @@ async def run_prepared_turn_impl(
             active_persistence_cell[0] = None
             own_card_cell[0] = None
             recovered_cell[0] = True
-            if recovery.crossed_space and crossings is not None:
+            if recovery.clean_start and crossings is not None:
                 crossings.append(len(SEND_SUCCEEDED.get() or ()))
 
             # The session this turn was bound to is gone, so whatever the bind
@@ -3875,7 +3892,7 @@ async def run_prepared_turn_impl(
             # An adopted replacement was framed by the turn that created it;
             # telling it about the same loss a second time would only repeat
             # the quoted conversation, so this turn sends its message bare.
-            if recovery.adopted or recovery.crossed_space:
+            if recovery.adopted or recovery.clean_start:
                 loss_user_prefix = ""
                 loss_system_blocks: tuple[BetaManagedAgentsSystemContentBlockParam, ...] = ()
             else:
@@ -3893,8 +3910,8 @@ async def run_prepared_turn_impl(
                 )
             continuity_cell[0] = replace(
                 prepared.continuity,
-                state="replaced" if recovery.crossed_space else "replaced_after_loss",
-                crossed_space=recovery.crossed_space,
+                state="replaced" if recovery.clean_start else "replaced_after_loss",
+                clean_start=recovery.clean_start,
                 transfer_kind=loss_transfer_kind,
                 user_prefix=loss_user_prefix,
                 system_blocks=loss_system_blocks,
@@ -3907,6 +3924,14 @@ async def run_prepared_turn_impl(
                     tenant_id=tenant_id,
                     session_id=new_session_id,
                     account_id=(recovery.admission or prepared.admission).account_id,
+                    origin=Origin(
+                        agent=(recovery.admission or prepared.admission).agent.id,
+                        space=(
+                            recovery.snapshot.space_binding
+                            if recovery.snapshot is not None
+                            else prepared.space_binding
+                        ),
+                    ),
                     notice=recovery.skill_notice,
                 )
                 if not recovery.adopted and recovery.skill_notice is not None
@@ -3958,14 +3983,14 @@ async def run_prepared_turn_impl(
                 and handoff_work_may_cross(continues, destination=prepared.space_binding)
                 and not handoff_work_may_cross(continues, destination=recovered_space)
             )
-            fresh_controls = recovery.crossed_space or handoff_left_out
+            fresh_controls = recovery.clean_start or handoff_left_out
             told_state = continuity_cell[0].session_state()
             if handoff_left_out:
                 reseed = HANDOFF_WORK_LEFT_OUT
                 told_state = told_state.model_copy(
                     update={"lost": (*told_state.lost, HANDOFF_WORK_LOSS)}
                 )
-            elif recovery.crossed_space:
+            elif recovery.clean_start:
                 reseed = clean_user_message if clean_user_message is not None else user_message
             else:
                 reseed = await reseed_user_message()
@@ -3998,7 +4023,7 @@ async def run_prepared_turn_impl(
             leaving_results = (
                 initial_send_prefix.set(_call_results_left_out(call_results))
                 # An attempted send already ran them; otherwise they run in the room as it is.
-                if recovery.crossed_space and call_results is not None and SEND_ATTEMPTED.get()
+                if recovery.clean_start and call_results is not None and SEND_ATTEMPTED.get()
                 else None
             )
             try:
@@ -4048,7 +4073,7 @@ async def run_prepared_turn_impl(
                     reseeded_message = _frame_user_message(
                         prefix=(
                             await briefing(recovery_admission, fresh_cancel)
-                            if recovery.crossed_space
+                            if recovery.clean_start
                             else plans
                             + sources
                             + loss_user_prefix
@@ -4056,10 +4081,10 @@ async def run_prepared_turn_impl(
                         ),
                         message=(
                             reseed
-                            if recovery.crossed_space
+                            if recovery.clean_start
                             else with_memory_prefix(reseed, recovery_memory)
                         ),
-                        context="" if recovery.crossed_space else context,
+                        context="" if recovery.clean_start else context,
                         origin=origin,
                     )
                     mark = SEND_ATTEMPTED.get()

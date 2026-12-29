@@ -71,6 +71,10 @@ from daimon.core.stores.agent_memory_stores import (
 from daimon.core.stores.channel_skills import add_channel_skill
 from daimon.core.stores.domain import AccountRow, Role, TenantRow, ThreadSessionRow
 from daimon.core.stores.mux_state import PostgresStateStore
+from daimon.core.stores.pending_carry_overs import (
+    get_pending_carry_over,
+    record_pending_carry_over,
+)
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.thread_agent_bindings import create_binding
 from daimon.core.stores.thread_session_lineage import request_fresh_start
@@ -1840,7 +1844,7 @@ async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
     assert retired.status == "retired", "a fresh start retires the old row, it is not superseded"
     assert retired.fresh_start_requested_at is None, "the request is cleared once honoured"
     assert second.continuity.applied == (), "a fresh start is not a configuration change"
-    assert second.continuity.crossed_space is space_change
+    assert second.continuity.clean_start is space_change
 
 
 async def _released_openai(
@@ -2788,6 +2792,48 @@ async def test_a_responder_change_without_a_handoff_binding_starts_a_fresh_works
     assert transport.creates == 2
 
 
+async def test_an_unsent_claude_predecessors_framing_stays_with_its_responder(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.turn.run import _with_pending_carry_over  # pyright: ignore[reportPrivateUsage]
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    first = await _prepare(deps, _admission(account=account), tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn)
+    async with db_session_factory.begin() as session:
+        await record_pending_carry_over(
+            session,
+            tenant_id=tenant.id,
+            session_id=first.ma_session_id,
+            account_id=account.id,
+            agent_id=first.admission.agent.id,
+            space_binding=first.space_binding,
+            user_prefix="PRIVATE UNSENT FRAMING",
+            system_blocks=(),
+        )
+    other = _agent(agent_id="ag_other")
+    _register(transport.state, other)
+    second = await _prepare(
+        deps, _admission(account=account, agent=other), tenant=tenant, account=account
+    )
+    assert isinstance(second, PreparedTurn)
+    restored, waits = await _with_pending_carry_over(deps, second, tenant_id=tenant.id)
+    assert not waits and not restored.continuity.user_prefix
+    assert restored.continuity.clean_start
+    async with db_session_factory() as session:
+        assert (
+            await get_pending_carry_over(
+                session, tenant_id=tenant.id, session_id=first.ma_session_id
+            )
+            is None
+        )
+
+
 @pytest.mark.parametrize("space_change", [False, True])
 async def test_a_responder_change_authorized_by_a_handoff_binding_replaces_the_session(
     db_session: AsyncSession,
@@ -2829,7 +2875,7 @@ async def test_a_responder_change_authorized_by_a_handoff_binding_replaces_the_s
     assert handed.ma_session_id != first.ma_session_id, "under the new agent's own session"
     assert handed.continuity.state == "replaced"
     assert handed.continuity.applied == ("agent_identity",)
-    assert handed.continuity.crossed_space is space_change
+    assert handed.continuity.clean_start, "a different responder starts without private work"
     superseded = await get_thread_session_by_id(db_session, id=old_row.id)
     assert superseded is not None and superseded.status == "superseded"
     assert await _count_live_rows(db_session_factory, tenant=tenant, account=account) == 1
@@ -6528,7 +6574,7 @@ async def test_channel_timer_scope_id_uses_its_room_for_space_lookup(
 
 
 def test_clean_space_change_tells_the_agent_what_was_left_behind() -> None:
-    state = ContinuityOutcome(state="replaced", crossed_space=True).session_state()
+    state = ContinuityOutcome(state="replaced", clean_start=True).session_state()
     assert state.lost == (
         "earlier conversation",
         "tool results",

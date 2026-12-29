@@ -49,6 +49,7 @@ from daimon.core.stores.domain import TransferKind
 from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.persistence import TurnPersistence
 from daimon.core.turn.prepare import ContinuityOutcome
+from daimon.core.who_answers import Origin, may_carry
 from mux.contracts.events import (
     AgentMessagePayload,
     Event,
@@ -581,21 +582,26 @@ async def replace_binding(
     now: datetime,
     model_id: str,
     agent_name: str,
+    now_origin: Origin,
     target_artifacts: Uploads | None = None,
     files_dir: str = CARRIED_FILES_DIR,
     clock: Callable[[], datetime] | None = None,
     abandon: Callable[[ProviderBinding], Awaitable[object]] | None = None,
     carry_workspace: CarryWorkspace | None = None,
-    crossed_space: bool = False,
 ) -> Replacement:
     """Replace `old` with a new session on the same binding, carrying its conversation.
 
     `clock` dates the lease renewal after the slow create. When the binding is lost
     meanwhile, `abandon` ends the session just created and the turn is told busy.
     `carry_workspace` puts the old working files in the successor; when it cannot, the
-    old session's output files are carried instead. With `crossed_space` (the room changed
-    Space), nothing of the old session is read or carried.
+    old session's output files are carried instead. The old binding's recorded
+    origin decides whether any of its work may be read.
     """
+    source = Origin(
+        agent=old.binding.native_refs.get("answers"),
+        space=old.binding.native_refs.get("space_binding"),
+    )
+    clean_start = not may_carry(source, now_origin)
     expected = old.binding
     async with hold_slot(store, slot, now) as lease:
         current = await store.get_binding(slot)
@@ -613,7 +619,7 @@ async def replace_binding(
             store, expected, reading_scope, operation_key=key, session_ref=old.ref
         )
         with reading.holding(lease):
-            conversation = None if crossed_space else await read_turns(reading_scope, old)
+            conversation = None if clean_start else await read_turns(reading_scope, old)
             workspace = (
                 await carry_workspace(old, reading_scope, era)
                 if carry_workspace is not None and conversation is not None
@@ -646,7 +652,7 @@ async def replace_binding(
         terminated = await _terminate(old.scope or scope, old, key + ":terminate")
     carried = (
         None
-        if crossed_space
+        if clean_start
         else carry_framing(
             conversation=conversation,
             files=files,
@@ -686,8 +692,8 @@ async def replace_binding(
         else ContinuityOutcome(
             state="replaced",
             applied=reasons,
-            # Named only so its unsent framing is dropped with it (`crossed_space`).
+            # Named only so its unsent framing is dropped with it (`clean_start`).
             predecessor_session_id=old.session_id,
-            crossed_space=True,
+            clean_start=True,
         ),
     )

@@ -7714,6 +7714,8 @@ class PendingCarryOver(Base):
     account_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("accounts.id", ondelete="CASCADE", name="fk_pending_carry_overs_accounts")
     )
+    agent_id: Mapped[str | None]
+    space_binding: Mapped[str | None]
     user_prefix: Mapped[str]
     system_blocks: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONB, server_default=text("'[]'::jsonb")

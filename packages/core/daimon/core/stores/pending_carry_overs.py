@@ -22,6 +22,8 @@ async def record_pending_carry_over(
     tenant_id: uuid.UUID,
     session_id: str,
     account_id: uuid.UUID | None,
+    agent_id: str | None = None,
+    space_binding: str | None = None,
     user_prefix: str,
     system_blocks: Sequence[BetaManagedAgentsSystemContentBlockParam],
 ) -> None:
@@ -32,6 +34,8 @@ async def record_pending_carry_over(
             tenant_id=tenant_id,
             session_id=session_id,
             account_id=account_id,
+            agent_id=agent_id,
+            space_binding=space_binding,
             user_prefix=user_prefix,
             system_blocks=[dict(block) for block in system_blocks],
         )

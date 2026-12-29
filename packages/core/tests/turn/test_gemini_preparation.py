@@ -222,8 +222,9 @@ async def test_gemini_checks_recorded_answer_before_inline_session_reuse(
             agent_id=host.admission.agent.id,
             since=datetime.now(UTC) - timedelta(days=1),
         )
-    assert notices == [RESPONDER_CHANGED_NOTICE]
-    assert next_turn.continuity.crossed_space
+    assert notices == ([RESPONDER_CHANGED_NOTICE] if recorded is not None else [])
+    assert next_turn.continuity.clean_start
+    assert not next_turn.continuity.user_prefix and not next_turn.continuity.files
 
 
 @pytest.mark.parametrize("final_space", ["south", ""])
@@ -269,7 +270,7 @@ async def test_gemini_adopts_room_space_without_losing_its_session(
     assert changed.native_refs["space_binding"] == final_space
     assert moved.continuity.user_prefix == ""
     assert moved.continuity.transfer_kind is None
-    assert moved.continuity.crossed_space
+    assert moved.continuity.clean_start
     from mux.state.store import released_successor
 
     await host.journal.state_store.put_binding(
@@ -424,7 +425,7 @@ async def test_the_next_slack_dm_message_keeps_the_conversation_unless_the_space
     assert outcome.state.error is None
     second = await next_message("south" if moved else "north")
     assert second.session_ref != first.session_ref
-    assert second.continuity.crossed_space is moved
+    assert second.continuity.clean_start is moved
     if moved:
         assert second.continuity.user_prefix == "" and second.continuity.system_blocks == ()
     else:

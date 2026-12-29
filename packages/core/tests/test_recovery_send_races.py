@@ -126,6 +126,7 @@ async def _dead_session_turn(
         platform="discord",
         thread_id=thread_id,
         ma_session_id="sess_old",
+        ma_agent_id="ag_1",
     )
     await db_session.commit()
     bodies, batches = [], []
@@ -200,6 +201,8 @@ async def test_recovery_checks_the_room_before_replaying_its_predecessor(
             account_id=None,
             user_prefix="old Space context",
             system_blocks=(),
+            agent_id=prepared.admission.agent.id,
+            space_binding="north",
         )
     prepared = replace(prepared, snapshot=old, space_binding="north")
     checks = 0
@@ -230,7 +233,7 @@ async def test_recovery_checks_the_room_before_replaying_its_predecessor(
     assert row.effective_config.space_binding == binding
     async with factory() as db:
         kept = await get_pending_carry_over(db, tenant_id=tenant.id, session_id="sess_old")
-    assert (kept is not None) is carries
+    assert kept is not None, "replacement has not read the pending framing yet"
 
 
 @pytest.mark.parametrize("summary_space", ["north", "west"], ids=["read", "left-out"])
@@ -314,7 +317,7 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
             recovery_space_check=current_space,
         )
     assert outcome.recovered and outcome.state.error is None
-    assert outcome.continuity.crossed_space
+    assert outcome.continuity.clean_start
     assert outcome.continuity.session_state().lost == (
         "earlier conversation",
         "tool results",
@@ -639,7 +642,7 @@ async def test_replacement_keeps_visible_room_history_without_old_session_contex
         prepared,
         space_binding="south",
         continuity=ContinuityOutcome(
-            state="replaced", crossed_space=True, predecessor_session_id="old-predecessor"
+            state="replaced", clean_start=True, predecessor_session_id="old-predecessor"
         ),
     )
     await run_prepared(
@@ -699,7 +702,7 @@ async def test_recovery_adopts_a_clean_successor_with_its_space_boundary(
         dead_mapping_id=prepared.mapping_id,
         space_check=current_space,
     )
-    assert recovery.adopted and recovery.crossed_space
+    assert recovery.adopted and recovery.clean_start
     assert recovery.snapshot is not None and recovery.snapshot.space_binding == "south"
 
 

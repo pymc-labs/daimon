@@ -60,7 +60,7 @@ from daimon.core.turn.session_skills import (
 )
 from daimon.core.turn.unattended_capabilities import routine_builtins_withheld
 from daimon.core.usage_recording import record_provider_usage
-from daimon.core.who_answers import answering_agent_changed
+from daimon.core.who_answers import Origin, answering_agent_changed
 from mux.contracts.config import ConfigRevision
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -371,8 +371,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             scope=scope,
             old=old,
             reasons=reasons,
-            crossed_space=space_label.changed
-            or answering_agent_changed(old.binding.native_refs, admission.agent.id),
+            now_origin=Origin(agent=admission.agent.id, space=request.space_binding),
             create=lambda era, _mounts, _lease: created(era),
             now=datetime.now(UTC),
             clock=lambda: datetime.now(UTC),
@@ -386,6 +385,11 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
 
     answer_changed = prior is not None and answering_agent_changed(
         prior.native_refs, admission.agent.id
+    )
+    answer_notice = (
+        prior is not None
+        and (recorded_answer := prior.native_refs.get("answers")) is not None
+        and recorded_answer != admission.agent.id
     )
     decision = (
         None
@@ -425,7 +429,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         )
         if carried is not None:
             continuity = carried.continuity
-            answer_changed = carried.answer_changed
+            answer_notice = carried.answer_changed
             request = replace(request, space_binding=carried.space_binding)
         binding = await created(era)
         try:
@@ -548,7 +552,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         await _settle_hold(usage.accounting, observation, checked_price(observation))
         return True
 
-    if answer_changed:
+    if answer_notice:
         await record_provider_answer_change(request)
     return PreparedTurn(
         admission=replace(current, backend_revision=config),

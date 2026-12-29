@@ -128,6 +128,29 @@ def starts_over(
     )
 
 
+@dataclass(frozen=True)
+class Origin:
+    """The responder and Space recorded where carried work was made."""
+
+    agent: str | None
+    space: str | None
+    outside: bool | None = None
+
+
+def may_carry(source: Origin | None, now: Origin) -> bool:
+    """Read earlier work only when its recorded origin still answers here."""
+    from daimon.core.session_compat import space_binding_changed
+
+    return (
+        source is not None
+        and source.agent is not None
+        and not starts_over(
+            source.agent, now.agent, was_outside=source.outside, outside=now.outside
+        )
+        and not space_binding_changed(source.space, now.space)
+    )
+
+
 def answering_agent_changed(native_refs: Mapping[str, str], now: str) -> bool:
     """Reuse only when the binding proves who answered its previous turn.
 

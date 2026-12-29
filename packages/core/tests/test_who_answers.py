@@ -13,7 +13,16 @@ from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.answering import current_answer_name, person_for_request
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.workspace_members import upsert_member
-from daimon.core.who_answers import Answers, NoAnswer, Person, Place, Setup, who_answers
+from daimon.core.who_answers import (
+    Answers,
+    NoAnswer,
+    Origin,
+    Person,
+    Place,
+    Setup,
+    may_carry,
+    who_answers,
+)
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -120,6 +129,25 @@ def test_no_space_rule_preserves_room_default() -> None:
         Person(True, frozenset()),
         Setup(workspace_agent="workspace-agent", deployment_agent="deployment-agent"),
     ) == Answers("workspace-agent", 3)
+
+
+@pytest.mark.parametrize(
+    ("source", "now", "allowed"),
+    [
+        (None, Origin("agent-a", None), False),
+        (Origin(None, None), Origin("agent-a", None), False),
+        (Origin("agent-a", None), Origin("agent-a", None), True),
+        (Origin("agent-a", "north"), Origin("agent-a", None), True),
+        (Origin("agent-a", None), Origin("agent-a", "north"), True),
+        (Origin("agent-a", "north"), Origin("agent-a", "south"), False),
+        (Origin("agent-a", "north"), Origin("agent-b", "north"), False),
+        (Origin("agent-a", None, False), Origin("agent-a", None, True), False),
+    ],
+)
+def test_carried_work_requires_a_recorded_matching_responder_and_known_space_boundary(
+    source: Origin | None, now: Origin, allowed: bool
+) -> None:
+    assert may_carry(source, now) is allowed
 
 
 async def test_applied_space_routes_an_outside_person_in_a_room_and_thread(

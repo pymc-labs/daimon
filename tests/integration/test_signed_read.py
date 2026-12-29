@@ -1164,7 +1164,7 @@ async def test_an_existing_thread_reads_only_in_an_eligible_turn(world, place):
     still_open = await world.bind(admission)
     if place == "outside-space":
         assert not still_open.reused and still_open.mapping_id != old.mapping_id
-        assert still_open.continuity.crossed_space
+        assert still_open.continuity.clean_start
         assert len(world.creates) == 2
     else:
         assert still_open.reused and still_open.mapping_id == old.mapping_id
@@ -1241,7 +1241,7 @@ async def test_what_a_space_change_left_behind_is_told_until_a_send_is_accepted(
     if crossing == "at-bind":
         await _set_spaces(world.room, {})
         first = await world.bind()
-        assert first.continuity.crossed_space
+        assert first.continuity.clean_start
     else:
         first = await world.bind()
         assert first.ma_session_id == old.ma_session_id
@@ -1249,7 +1249,7 @@ async def test_what_a_space_change_left_behind_is_told_until_a_send_is_accepted(
     outcome = await turn(first)
     assert (outcome.state.error is not None) is refused
     assert outcome.recovered is (crossing == "at-recovery")
-    assert outcome.continuity.crossed_space
+    assert outcome.continuity.clean_start
     refusing = False
     for _ in range(2):
         again = await world.bind()

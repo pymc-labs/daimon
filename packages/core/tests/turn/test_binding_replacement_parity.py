@@ -25,6 +25,7 @@ from daimon.core.turn.replace_binding import (
     recorded_facts,
     replace_binding,
 )
+from daimon.core.who_answers import Origin
 from mux.contracts.events import (
     AgentMessagePayload,
     ArtifactPart,
@@ -181,6 +182,7 @@ def _binding(facts: BindingFacts) -> ProviderBinding:
         native_refs={
             "session": "old-session",
             "agent": facts.agent,
+            "answers": "agent-1",
             "account_scope": facts.account_scope,
             "model": facts.model,
             "plan_digest": facts.plan_digest,
@@ -258,6 +260,7 @@ async def test_every_binding_field_change_continues_without_raising(
         now=datetime.now(UTC),
         model_id="gpt-5",
         agent_name="Daimon",
+        now_origin=Origin(agent="agent-1", space=recorded.space_binding),
     )
     assert created == [f":g{stored.generation}"]
     assert backend.ended == ["old-session"], "one terminate per replacement"
@@ -277,6 +280,7 @@ async def test_every_binding_field_change_continues_without_raising(
 
 async def test_a_space_replacement_reads_none_of_the_old_conversation() -> None:
     old = _binding(_facts("openai.persistent_workspace"))
+    old = old.model_copy(update={"native_refs": {**old.native_refs, "space_binding": "north"}})
     store = MemoryStateStore()
     await store.put_binding(old, expected_generation=0)
     backend = _Backend(archive_supported=True)
@@ -300,7 +304,7 @@ async def test_a_space_replacement_reads_none_of_the_old_conversation() -> None:
         store=store, slot=SLOT, scope=SCOPE,
         old=OldSession(binding=old, ref=ref, backend=backend),  # pyright: ignore[reportArgumentType]
         reasons=("space_binding",), create=create, now=datetime.now(UTC),
-        model_id="gpt-5", agent_name="Daimon", crossed_space=True, target_artifacts=uploads,
+        model_id="gpt-5", agent_name="Daimon", now_origin=Origin(agent="agent-1", space="south"), target_artifacts=uploads,
     )  # fmt: skip
     assert backend.reads == 0
     assert file_reads == 0
@@ -375,6 +379,7 @@ async def test_an_old_session_that_may_hold_work_says_its_files_did_not_come_acr
         now=datetime.now(UTC),
         model_id="gemini-3.8-flash",
         agent_name="Daimon",
+        now_origin=Origin(agent="agent-1", space=None),
     )
     continuity = replaced.continuity
     assert continuity.state == "replaced" and continuity.transfer_kind == "transcript"
@@ -403,6 +408,7 @@ async def test_unreadable_old_session_gets_the_lost_workspace_framing() -> None:
         now=datetime.now(UTC),
         model_id="gpt-5",
         agent_name="Daimon",
+        now_origin=Origin(agent="agent-1", space=None),
     )
     assert replaced.continuity.state == "replaced_after_loss"
     assert "was lost" in replaced.continuity.user_prefix
@@ -445,6 +451,7 @@ async def test_replacement_when_binding_lost_during_create_then_ends_the_new_ses
             now=datetime.now(UTC),
             model_id="gpt-5",
             agent_name="Daimon",
+            now_origin=Origin(agent="agent-1", space=None),
             clock=clock,
             abandon=abandon,
         )

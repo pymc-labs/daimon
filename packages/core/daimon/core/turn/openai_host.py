@@ -72,7 +72,7 @@ from daimon.core.turn.session_skills import (
     tell_skill_notices,
 )
 from daimon.core.usage_recording import record_provider_usage
-from daimon.core.who_answers import answering_agent_changed
+from daimon.core.who_answers import Origin, answering_agent_changed
 from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -684,6 +684,11 @@ async def _prepare_with_runtime(
     answer_changed = binding is not None and answering_agent_changed(
         binding.native_refs, current.agent.id
     )
+    answer_notice = (
+        binding is not None
+        and (recorded_answer := binding.native_refs.get("answers")) is not None
+        and recorded_answer != current.agent.id
+    )
     decision = (
         None
         if binding is None
@@ -764,8 +769,7 @@ async def _prepare_with_runtime(
                 else None,
             ),
             reasons=decision.reasons,
-            crossed_space=space_label.changed
-            or answering_agent_changed(old.native_refs, current.agent.id),
+            now_origin=Origin(agent=current.agent.id, space=request.space_binding),
             create=successor,
             now=request.now(),
             model_id=revision.model or "",
@@ -796,7 +800,7 @@ async def _prepare_with_runtime(
         planned = spec
         if carried is not None:
             continuity = carried.continuity
-            answer_changed = carried.answer_changed
+            answer_notice = carried.answer_changed
             request = replace(request, space_binding=carried.space_binding)
             if carried.mounts:
                 planned = spec.model_copy(update={"resources": (*spec.resources, *carried.mounts)})
@@ -820,7 +824,7 @@ async def _prepare_with_runtime(
             store, slot, binding, request.space_binding, now=request.now()
         )
         backend = driver(runtime, revision, request.scope, binding)
-    if answer_changed:
+    if answer_notice:
         await record_provider_answer_change(request)
     assert native is not None and backend is not None
     if native.state == "terminated":

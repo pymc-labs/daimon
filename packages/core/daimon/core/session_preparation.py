@@ -68,7 +68,6 @@ from daimon.core.session_compat import (
     UpdateOp,
     decide_session_compatibility,
     resolve_space_label,
-    space_binding_changed,
     tightens_shared_memory,
 )
 from daimon.core.session_fence_retry import retry_fences
@@ -125,6 +124,7 @@ from daimon.core.stores.thread_session_lineage import (
     mark_superseded,
 )
 from daimon.core.stores.thread_sessions import (
+    claude_session_origin,
     get_live_thread_session,
     get_thread_session_by_id,
     record_snapshot,
@@ -152,6 +152,7 @@ from daimon.core.turn.prepare import (
     session_kind,
 )
 from daimon.core.turn.session_identity import check_session_agent
+from daimon.core.who_answers import Origin, may_carry
 from mux.drivers.anthropic import SessionReads
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -425,6 +426,9 @@ async def _run_replacement(
     answer governs exactly one replacement.
     """
     async with deps.sessionmaker() as session, session.begin():
+        source = await claude_session_origin(
+            session, tenant_id=tenant_id, ma_session_id=row.ma_session_id
+        )
         # A failed replacement for B must not put a later C replacement on
         # B's retry schedule when the frozen agent configuration is unchanged.
         target_fingerprint = fingerprint_identity(desired)
@@ -453,7 +457,12 @@ async def _run_replacement(
     replacement: PreparedReplacement | None = None
     stage: PreparationStageName = "create"
     try:
-        if transfer is not None and recorded is not None and not fresh_start:
+        if (
+            transfer is not None
+            and recorded is not None
+            and not fresh_start
+            and may_carry(source, Origin(agent=admission.agent.id, space=desired.space_binding))
+        ):
             stage = "checkpoint"
             await _advance(deps, preparation.id, "checkpointed", now)
             # A checkpoint executes the predecessor, whose MA stamp is also
@@ -560,8 +569,8 @@ async def _run_replacement(
             reasons,
             replacement,
             row.ma_session_id,
-            crossed_space=recorded is not None
-            and space_binding_changed(recorded.space_binding, space_binding),
+            source=source,
+            now=Origin(agent=admission.agent.id, space=desired.space_binding),
         ),
     )
 
@@ -571,7 +580,8 @@ def _replaced_outcome(
     replacement: PreparedReplacement | None,
     predecessor_session_id: str,
     *,
-    crossed_space: bool = False,
+    source: Origin | None,
+    now: Origin,
 ) -> ContinuityOutcome:
     """Describe the switch, using what the transfer actually managed to carry.
 
@@ -583,13 +593,13 @@ def _replaced_outcome(
             state="replaced",
             applied=reasons,
             predecessor_session_id=predecessor_session_id,
-            crossed_space=crossed_space,
+            clean_start=not may_carry(source, now),
         )
     return ContinuityOutcome(
         state="replaced",
         applied=reasons,
         predecessor_session_id=predecessor_session_id,
-        crossed_space=crossed_space,
+        clean_start=not may_carry(source, now),
         transfer_kind=replacement.transfer_kind,
         user_prefix=replacement.user_prefix,
         system_blocks=replacement.system_blocks,
@@ -1235,12 +1245,6 @@ async def _prepare_session_for_turn_locked(
             )
 
         if isinstance(decision, ReplaceSession):
-            # A different agent starts without the predecessor's work. A move
-            # between Spaces also carries nothing from the earlier place.
-            carry = not changed_agent and not (
-                recorded is not None
-                and space_binding_changed(recorded.space_binding, desired.space_binding)
-            )
             await lock_session_mutation(db, row.ma_session_id)
             observed = None
             if source_exists:
@@ -1286,7 +1290,7 @@ async def _prepare_session_for_turn_locked(
                 # A checkpoint executes the old session. Never run it with
                 # a writable mount after the origin has become read-only, and
                 # never carry what it read from a store the place has left.
-                transfer=None if tightening_memory or leaving_memory or not carry else transfer,
+                transfer=None if tightening_memory or leaving_memory else transfer,
                 space_binding=space_binding,
                 tenant_id=tenant_id,
                 platform=platform,
@@ -1297,13 +1301,6 @@ async def _prepare_session_for_turn_locked(
             )
             if isinstance(outcome, PreparationFailure):
                 return outcome
-            if found is not None and outcome.continuity.crossed_space:
-                from daimon.core.stores.pending_carry_overs import delete_pending_carry_over
-
-                async with deps.sessionmaker.begin() as session:
-                    await delete_pending_carry_over(
-                        session, tenant_id=tenant_id, session_id=row.ma_session_id
-                    )
             carried = await found[0](outcome.fresh.ma_session_id) if found is not None else None
             return await from_fresh(outcome.fresh, carried or outcome.continuity, recorded)
 

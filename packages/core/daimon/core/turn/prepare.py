@@ -70,7 +70,6 @@ from daimon.core.session_compat import (
     DEFAULT_MA_CAPABILITIES,
     ChangeReason,
     MaCapabilities,
-    space_binding_changed,
 )
 from daimon.core.session_seal import inherited_seal_ids, origin_stamp, seal_ids
 from daimon.core.session_snapshot import (
@@ -127,7 +126,7 @@ from daimon.core.turn.runtimes import hosted_backend, scope_channel_runtimes
 from daimon.core.turn_origin import SessionState
 from daimon.core.usage_billing import ObservationRecorder
 from daimon.core.usage_recording import record_turn_usage
-from daimon.core.who_answers import answering_agent_changed
+from daimon.core.who_answers import Origin, may_carry
 from mux.contracts.ids import ResourceRef, Revision, Scope
 from mux.contracts.ports import ManagedAgents
 from mux.contracts.resources import AgentSpec, SessionSpec
@@ -183,7 +182,7 @@ class ContinuityOutcome:
     system_blocks: tuple[BetaManagedAgentsSystemContentBlockParam, ...] = ()
     # The replaced session, whose framing may still wait for its first send.
     predecessor_session_id: str | None = None
-    crossed_space: bool = False
+    clean_start: bool = False
     """The known room Space changed, independent of why this session was replaced."""
     # A moved conversation's files for a self-hosted workspace, sent with the first
     # message (`daimon.core.media.files`). Held in memory, never stored.
@@ -207,7 +206,7 @@ class ContinuityOutcome:
                 "hand-off summary",
                 "carried context",
             )
-            if self.crossed_space
+            if self.clean_start
             else _LOST_BY_TRANSFER.get(self.transfer_kind, ())
         )
         return SessionState(state=self.state, applied=self.applied, lost=lost)
@@ -1827,11 +1826,12 @@ async def bind_session_impl(
             if predecessor is None:
                 return None
 
-            answer_changed = answering_agent_changed(predecessor.native_refs, current.agent.id)
-            if (
-                space_binding_changed(predecessor.native_refs.get("space_binding"), space_binding)
-                or answer_changed
-            ):
+            source = Origin(
+                agent=predecessor.native_refs.get("answers"),
+                space=predecessor.native_refs.get("space_binding"),
+            )
+            answer_changed = source.agent is not None and source.agent != current.agent.id
+            if not may_carry(source, Origin(agent=current.agent.id, space=space_binding)):
 
                 async def clean(_session_id: str) -> ContinuityOutcome:
                     if answer_changed:
@@ -1846,7 +1846,7 @@ async def bind_session_impl(
                     return ContinuityOutcome(
                         state="replaced",
                         predecessor_session_id=predecessor.native_refs.get("session"),
-                        crossed_space=True,
+                        clean_start=True,
                     )
 
                 return clean, space_binding

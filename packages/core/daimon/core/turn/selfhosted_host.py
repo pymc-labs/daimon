@@ -83,7 +83,7 @@ from daimon.core.turn.selfhosted_state import (
 )
 from daimon.core.turn.stage_timing import elapsed_ms, stage_timer
 from daimon.core.usage_recording import record_provider_usage
-from daimon.core.who_answers import answering_agent_changed
+from daimon.core.who_answers import Origin, answering_agent_changed
 from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -864,8 +864,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 else None,
             ),
             reasons=reasons,
-            crossed_space=space_label.changed
-            or answering_agent_changed(old.native_refs, current.agent.id),
+            now_origin=Origin(agent=current.agent.id, space=request.space_binding),
             create=successor,
             now=request.now(),
             model_id=runtime.model,
@@ -884,6 +883,11 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
 
     answer_changed = binding is not None and answering_agent_changed(
         binding.native_refs, current.agent.id
+    )
+    answer_notice = (
+        binding is not None
+        and (recorded_answer := binding.native_refs.get("answers")) is not None
+        and recorded_answer != current.agent.id
     )
     decision = (
         None
@@ -920,7 +924,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         )
         if carried is not None:
             continuity = carried.continuity
-            answer_changed = carried.answer_changed
+            answer_notice = carried.answer_changed
             request = replace(request, space_binding=carried.space_binding)
         _, published = await created("")
         binding = await store.put_binding(published, expected_generation=0)
@@ -1004,7 +1008,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         total_ms=elapsed_ms(started),
         stage_ms=stage_ms,
     )
-    if answer_changed:
+    if answer_notice:
         await record_provider_answer_change(request)
     return PreparedTurn(
         admission=current,
