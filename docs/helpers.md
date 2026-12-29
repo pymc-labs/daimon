@@ -45,7 +45,7 @@ It runs on the asking agent's model unless the person names another. They can na
 model they could switch that thread to; another one is refused, never swapped.
 
 A lasting agent is made only when the person asks for one. While it helps in the turn
-that made it, it has only the web tools and connections its maker has, and no keys or
+that made it, it has only its maker's web tools and connections, and no keys or
 repositories. For a lasting copy on another model, the agent calls `fork_agent` with
 `as_helper` set: switching that copy's model never moves the conversation to it.
 
