@@ -1,0 +1,1 @@
+- **Private storage for mail held for named people.** A separate store keeps a sealed mail link and fixed recipients without mail text. Expired undecided mail cannot be submitted directly after its retention ends.

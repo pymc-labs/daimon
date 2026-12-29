@@ -2672,7 +2672,9 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
         ("batch-reversed", True),
     ],
 )
-async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_tools):
+async def test_room_write_from_mention_to_relay(
+    read_setup, wire, action, own_tools, approval_card_work_budget
+):
     from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
     from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier

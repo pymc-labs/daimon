@@ -159,4 +159,6 @@ Lead text, names, research, draft and resolution evidence are encrypted for up t
 
 After expiry, Daimon keeps a tenant-scoped source digest and minimal ledger metadata so the same email is not processed again. Effects, remote IDs and resolution audit are erased with the content. Tenant deletion removes intake storage. Account privacy deletion removes that actor's submitted evidence and local audit/effects while retaining a replay tombstone.
 
+A direct submit of mail that expired before a decision is dropped, even if it was ordinary mail. The expired ledger marks that mail as already seen.
+
 Deleting a local record does not delete its Discord or CRM copy or historical backups. Apply the deployment's backup expiry policy and delete provider copies by their recorded remote IDs before erasing local content. Intake content is not put in memory, cards or public artifacts.

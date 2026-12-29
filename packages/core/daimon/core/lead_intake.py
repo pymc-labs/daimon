@@ -22,6 +22,14 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 TEXT_LIMIT: Final[int] = 100_000
 NonEmptyStr = Annotated[str, Field(min_length=1, max_length=TEXT_LIMIT)]
 
+# Gmail's message id is used unchanged in its message and archive paths.
+GMAIL_MESSAGE_ID_PATTERN: Final[str] = r"[A-Za-z0-9_-]{1,256}"
+_GMAIL_MESSAGE_ID = re.compile(GMAIL_MESSAGE_ID_PATTERN)
+
+
+def is_gmail_message_id(value: str) -> bool:
+    return _GMAIL_MESSAGE_ID.fullmatch(value) is not None
+
 
 def rejected_text(text: str) -> str:
     """The text a record keeps of a source classified `other`.
