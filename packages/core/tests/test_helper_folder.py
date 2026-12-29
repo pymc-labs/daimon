@@ -110,5 +110,5 @@ def test_the_commands_name_the_same_link_for_all_three_moves() -> None:
         pull
         == 'mkdir -p shared && curl -sSf "https://d.example/helper-folder/tok" | tar -xz -C shared'
     )
-    assert 'tar -cz -C shared . | curl -sSf -T - "https://d.example/helper-folder/tok"' == push
+    assert push == 'tar -cz -C shared . | curl -sS -T - "https://d.example/helper-folder/tok"'
     assert push_file.endswith('"https://d.example/helper-folder/tok/<path>"')

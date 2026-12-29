@@ -36,10 +36,10 @@ from starlette.responses import PlainTextResponse, Response, StreamingResponse
 
 log = structlog.get_logger(__name__)
 
-_NOT_FOUND = "unknown or expired link"
+_NOT_FOUND = "unknown or expired link\n"
 _FULL = (
     f"The folder holds at most {MAX_FOLDER_BYTES // 1_000_000} MB and {MAX_FOLDER_FILES:,} "
-    "files, so nothing was saved."
+    "files, so nothing was saved.\n"
 )
 _HEADERS = {
     "Cache-Control": "private, no-store",
@@ -124,7 +124,7 @@ def build_helper_folder_route(
         spool = tempfile.TemporaryFile()  # noqa: SIM115  # streamed, then closed, below
         try:
             async with session_factory() as session:
-                with tarfile.open(fileobj=spool, mode="w:gz") as tar:
+                with tarfile.open(fileobj=spool, mode="w:gz", compresslevel=1) as tar:
                     async for file, content in helper_folder.stream_files(
                         session, origin_id=access.origin_id
                     ):
@@ -173,7 +173,7 @@ def build_helper_folder_route(
         async with session_factory() as session:
             content = await helper_folder.read_file(session, origin_id=access.origin_id, path=path)
         if content is None:
-            return PlainTextResponse("There is no such file in the folder.", status_code=404)
+            return PlainTextResponse("There is no such file in the folder.\n", status_code=404)
         return Response(
             content,
             media_type="application/octet-stream",
@@ -187,7 +187,7 @@ def build_helper_folder_route(
         body = await capped_body(request)
         if body is None:
             return PlainTextResponse(
-                f"A file may be at most {MAX_UPLOAD_BYTES // 1_000_000} MB.", status_code=413
+                f"A file may be at most {MAX_UPLOAD_BYTES // 1_000_000} MB.\n", status_code=413
             )
         try:
             async with session_factory.begin() as session:
@@ -219,7 +219,7 @@ def build_helper_folder_route(
             return await (pull(access) if request.method == "GET" else push(request, access))
         path = clean_path(raw)
         if path is None:
-            return PlainTextResponse("That is not a path in the folder.", status_code=400)
+            return PlainTextResponse("That is not a path in the folder.\n", status_code=400)
         if request.method == "GET":
             return await get_file(access, path)
         return await put_file(request, access, path)

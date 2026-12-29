@@ -127,8 +127,10 @@ def folder_commands(base_url: str) -> FolderCommands:
     the asking agent and its helpers; only the token in the URL differs."""
     return FolderCommands(
         pull=f'mkdir -p shared && curl -sSf "{base_url}" | tar -xz -C shared',
-        push=f'tar -cz -C shared . | curl -sSf -T - "{base_url}"',
-        push_file=f'curl -sSf -T <file> "{base_url}/<path>"',
+        # No -f on an upload: a refusal's own words are the answer; the pull keeps it, so an
+        # error text never reaches tar.
+        push=f'tar -cz -C shared . | curl -sS -T - "{base_url}"',
+        push_file=f'curl -sS -T <file> "{base_url}/<path>"',
     )
 
 

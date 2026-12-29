@@ -256,6 +256,10 @@ async def test_the_commands_the_helpers_are_given_work_with_real_tar_and_curl(
         single = await sh(
             push_file.replace("<file>", "one.txt").replace("<path>", "dir/one.txt"), tmp_path
         )
+        (tmp_path / "huge.bin").write_bytes(b"x" * (MAX_UPLOAD_BYTES + 1))
+        refused = await sh(
+            push_file.replace("<file>", "huge.bin").replace("<path>", "huge.bin"), tmp_path
+        )
         other = tmp_path / "other"
         other.mkdir()
         await sh(pull, other)
@@ -264,5 +268,6 @@ async def test_the_commands_the_helpers_are_given_work_with_real_tar_and_curl(
         await serving
 
     assert first == "Saved 2 files.\n" and single == "Saved dir/one.txt.\n"
+    assert refused == "A file may be at most 24 MB.\n", "a refused upload shows its words"
     assert (other / "shared" / "sub" / "deep.txt").read_text() == "deep"
     assert (other / "shared" / "dir" / "one.txt").read_text() == "one"

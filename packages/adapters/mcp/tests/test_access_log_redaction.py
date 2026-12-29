@@ -105,6 +105,8 @@ def test_production_mcp_app_logs_no_upload_token_or_oauth_query_values(
 ) -> None:
     upload_token, files_token = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
     code, state = secrets.token_urlsafe(16), secrets.token_urlsafe(16)
+    # All lower case, so only the route's own entry can hide them, not their shape.
+    folder_token, file_token = "folderlinkwithoutcapitals", "filelinkwithoutcapitalsat"
 
     with _serve(_production_mcp_app) as base:
         try:
@@ -113,6 +115,10 @@ def test_production_mcp_app_logs_no_upload_token_or_oauth_query_values(
             status = 500  # the server dropped the connection after the handler failed
         with contextlib.suppress(httpx.HTTPError):
             httpx.get(f"{base}/helper-files/{files_token}/h1", timeout=20)
+        with contextlib.suppress(httpx.HTTPError):
+            httpx.get(f"{base}/helper-folder/{folder_token}", timeout=20)
+        with contextlib.suppress(httpx.HTTPError):
+            httpx.get(f"{base}/helper-folder/{file_token}/notes/a.txt", timeout=20)
         for path in ("/oauth/mcp/callback", "/oauth/slack/callback"):
             with contextlib.suppress(httpx.HTTPError):
                 httpx.get(f"{base}{path}", params={"code": code, "state": state}, timeout=20)
@@ -122,7 +128,8 @@ def test_production_mcp_app_logs_no_upload_token_or_oauth_query_values(
     assert status >= 500
     assert "/uploads/" in logged, "the access log line was written"
     assert "/helper-files/" in logged, "the helper-files access line was written"
-    for canary in (upload_token, files_token, code, state):
+    assert "/helper-folder/" in logged, "the helper-folder access lines were written"
+    for canary in (upload_token, files_token, folder_token, file_token, code, state):
         assert canary not in logged
 
 

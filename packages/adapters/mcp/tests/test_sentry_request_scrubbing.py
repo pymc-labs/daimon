@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 import pytest
 import sentry_sdk
 from cryptography.fernet import Fernet, MultiFernet
+from daimon.adapters.mcp.helper_folder_route import build_helper_folder_route
 from daimon.adapters.mcp.slack_file_proxy import build_slack_file_proxy_route
 from daimon.adapters.mcp.uploads import build_helper_files_route, build_upload_route
 from daimon.core.observability import capture_exception_with_scope
@@ -93,6 +94,11 @@ def _routes(database: Callable[[], object], fetch: Callable[..., object]) -> lis
             methods=["GET", "PUT"],
         ),
         Route(
+            "/helper-folder/{token}/{path:path}",
+            build_helper_folder_route(database),  # pyright: ignore[reportArgumentType]
+            methods=["GET"],
+        ),
+        Route(
             "/slack/file/{token}",
             build_slack_file_proxy_route(
                 sessionmaker=database,  # pyright: ignore[reportArgumentType]
@@ -105,7 +111,7 @@ def _routes(database: Callable[[], object], fetch: Callable[..., object]) -> lis
     ]
 
 
-@pytest.mark.parametrize("route", ["upload", "helper-file", "slack-file"])
+@pytest.mark.parametrize("route", ["upload", "helper-file", "helper-folder", "slack-file"])
 def test_capability_tokens_in_paths_never_reach_the_transport_on_errors(
     capturing_sentry: CapturingTransport, route: str
 ) -> None:
@@ -114,12 +120,17 @@ def test_capability_tokens_in_paths_never_reach_the_transport_on_errors(
         token, method, path = secrets.token_urlsafe(24), "PUT", "/uploads/"
     elif route == "helper-file":
         token, method, path = secrets.token_urlsafe(24), "GET", "/helper-files/"
+    elif route == "helper-folder":
+        # All lower case, so only the route's own entry can hide it, not its shape.
+        token, method, path = "folderlinkwithoutcapitals", "GET", "/helper-folder/"
     else:
         token = mint_file_token(team_id="T1", file_id="F1", exp=2000, secret=_FILE_SECRET)
         method, path = "GET", "/slack/file/"
     app = Starlette(routes=_routes(_broken_database, _no_fetch))
     with TestClient(app, raise_server_exceptions=False) as client:
-        response = client.request(method, path + token + ("/h1" if route == "helper-file" else ""))
+        response = client.request(
+            method, path + token + ("/h1" if route.startswith("helper-f") else "")
+        )
     sentry_sdk.flush()
 
     assert response.status_code == 500
