@@ -19,6 +19,16 @@ function Text({ value, onChange, ro, mono, className, placeholder }: { value: st
   return <Input value={v} readOnly={ro} placeholder={placeholder} onChange={(e) => setV(e.target.value)} spellCheck={!mono} className={cn("h-8", mono && "font-mono text-[12px]", className)} />
 }
 
+/** The emoji a step puts on the message that started the run. */
+function Reaction({ value, onChange, ro }: { value: string; onChange: (v: string) => void; ro: boolean }) {
+  const [v, setV] = useLocal(value, onChange)
+  return (
+    <Section title="Reaction">
+      <Input aria-label="Reaction" value={v} readOnly={ro} onChange={(e) => setV(e.target.value)} spellCheck={false} className="h-8 font-mono text-[12px]" />
+    </Section>
+  )
+}
+
 function Prompt({ value, onChange, ro }: { value: string; onChange: (v: string) => void; ro: boolean }) {
   const [tab, setTab] = useState<"write" | "preview">("write")
   const [v, setV] = useLocal(value, onChange)
@@ -356,7 +366,7 @@ export function ForEachEditor(p: EditorProps) {
 export function FinishEditor(p: EditorProps) {
   const { n, set, ro, catalog, spec } = p
   const to = finishDeliver(n)
-  const [msg, setMsg] = useLocal(to?.message ?? "", (v) => set((x) => { x.deliver = { to: finishDeliver(x)?.to ?? "", message: v } }, 500))
+  const [msg, setMsg] = useLocal(to?.message ?? "", (v) => set((x) => { x.deliver = { ...finishDeliver(x), to: finishDeliver(x)?.to ?? "", message: v } }, 500))
   return (
     <>
       <Section>
@@ -367,7 +377,8 @@ export function FinishEditor(p: EditorProps) {
             options={[{ value: "none", label: "Nowhere" }, ...(catalog?.channels ?? []).map((c) => ({ value: `#${c.name}`, label: `#${c.name}` }))]} /></Field>
         </div>
       </Section>
-      {to && (
+      {to?.react !== undefined && <Reaction value={to.react} ro={ro} onChange={(v) => set((x) => { x.deliver = { to: "origin", ...finishDeliver(x), react: v } }, 500)} />}
+      {to && to.react === undefined && (
         <Section title="Message">
           <textarea value={msg} readOnly={ro} onChange={(e) => setMsg(e.target.value)} spellCheck={false} className="min-h-28 w-full resize-y rounded-md border bg-background px-3 py-2 font-mono text-[12.5px] leading-[1.7] outline-none focus-visible:border-ring" />
         </Section>
@@ -381,20 +392,25 @@ export function PostEditor(p: EditorProps) {
   const { n, set, ro, catalog, spec } = p
   const [msg, setMsg] = useLocal(n.message ?? "", (v) => set((x) => { x.message = v || undefined }, 500))
   const to = n.to
+  const reacting = n.react !== undefined
   return (
     <>
       <Section>
         <div className="space-y-3">
           <Field label="Post to"><Pick value={to ?? ""} ro={ro} placeholder="Choose" onChange={(v) => set((x) => { x.to = v })}
             options={placeOptions(catalog, to, true)} /></Field>
-          <Field label="Post as"><Pick value={n.as_agent ?? NOWHERE} ro={ro} onChange={(v) => set((x) => { x.as_agent = v === NOWHERE ? undefined : v })}
-            options={[{ value: NOWHERE, label: "Daimon" }, ...(catalog?.agents ?? []).map((a) => ({ value: a.key, label: a.name }))]} /></Field>
-          <Field label="Thread"><Text value={n.thread ?? ""} ro={ro} placeholder="None" onChange={(v) => set((x) => { x.thread = v || undefined }, 400)} /></Field>
+          {!reacting && <>
+            <Field label="Post as"><Pick value={n.as_agent ?? NOWHERE} ro={ro} onChange={(v) => set((x) => { x.as_agent = v === NOWHERE ? undefined : v })}
+              options={[{ value: NOWHERE, label: "Daimon" }, ...(catalog?.agents ?? []).map((a) => ({ value: a.key, label: a.name }))]} /></Field>
+            <Field label="Thread"><Text value={n.thread ?? ""} ro={ro} placeholder="None" onChange={(v) => set((x) => { x.thread = v || undefined }, 400)} /></Field>
+          </>}
         </div>
       </Section>
-      <Section title="Message">
-        <textarea value={msg} readOnly={ro} onChange={(e) => setMsg(e.target.value)} spellCheck={false} aria-label="Message" className="min-h-28 w-full resize-y rounded-md border bg-background px-3 py-2 font-mono text-[12.5px] leading-[1.7] outline-none focus-visible:border-ring" />
-      </Section>
+      {reacting ? <Reaction value={n.react ?? ""} ro={ro} onChange={(v) => set((x) => { x.react = v }, 500)} /> : (
+        <Section title="Message">
+          <textarea value={msg} readOnly={ro} onChange={(e) => setMsg(e.target.value)} spellCheck={false} aria-label="Message" className="min-h-28 w-full resize-y rounded-md border bg-background px-3 py-2 font-mono text-[12.5px] leading-[1.7] outline-none focus-visible:border-ring" />
+        </Section>
+      )}
       <Section title="Next"><Field label="Then"><TargetSelect spec={spec} self={p.id} value={typeof n.next === "string" ? n.next : undefined} ro={ro} onChange={(to) => set((x) => { x.next = to })} /></Field></Section>
     </>
   )

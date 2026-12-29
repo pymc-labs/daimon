@@ -1,6 +1,6 @@
 import {
   AtSign, Bot, CircleCheck, CircleDashed, CircleDot, CircleHelp, CircleMinus, CircleSlash, CircleX, Clock, Code, Flag, Hand, Hourglass, LoaderCircle, RefreshCw, Repeat, Send, Shuffle, Split, TimerOff, UserCheck, Webhook,
-  Minus, Pencil, Plus, Workflow as WorkflowIcon, Wrench, Zap, type LucideIcon,
+  Minus, MessageSquare, Pencil, Plus, Workflow as WorkflowIcon, Wrench, Zap, type LucideIcon,
 } from "lucide-react"
 
 import { absolute } from "@/lib/format"
@@ -26,7 +26,7 @@ export const KIND: Record<Kind, { icon: LucideIcon; label: string; strip: string
 export const TRIGGER: Record<TriggerKind, { icon: LucideIcon; label: string }> = {
   manual: { icon: Hand, label: "Manual" }, schedule: { icon: Clock, label: "Schedule" }, webhook: { icon: Webhook, label: "Webhook" },
   event: { icon: Zap, label: "Event" }, call: { icon: WorkflowIcon, label: "Called" },
-  mention: { icon: AtSign, label: "Mention" }, poll: { icon: RefreshCw, label: "Poll" },
+  mention: { icon: AtSign, label: "Mention" }, message: { icon: MessageSquare, label: "Message" }, poll: { icon: RefreshCw, label: "Poll" },
 }
 
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
