@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from aioresponses import aioresponses
+from daimon.adapters.slack.admin import WorkspaceWebClient, resolve_is_admin
 from daimon.adapters.slack.agent_setup import actions as panel_actions
 from daimon.adapters.slack.agent_setup import github_new_repo as notice_module
 from daimon.adapters.slack.agent_setup import (
@@ -21,8 +24,14 @@ from daimon.adapters.slack.agent_setup.panel_views import build_github_home_view
 from daimon.adapters.slack.agent_setup.state import (
     PanelMetadata,
 )
+from daimon.core.admin_actions import DelegatedAction
 from daimon.core.github_panel import GrantsPanel, RepoChoice
+from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.stores.daimon_admins import change_grant
 from daimon.core.stores.github_new_repo_notices import NewRepoNotice, NewRepoNoticeGroup
+from daimon.testing.factories import make_platform_principal, make_tenant
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 def test_github_panel_registers_only_read_actions() -> None:
@@ -175,6 +184,100 @@ async def test_stale_slack_edit_action_does_not_reach_a_handler() -> None:
 
 
 @pytest.mark.asyncio
+async def test_setup_admin_leaves_new_repo_notice_for_platform_admin(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    team_id = "T_NEW_REPO_NOTICE"
+    tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
+    queued_at = datetime.now(UTC) - timedelta(days=1)
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, id=tenant_id, platform="slack", workspace_id=team_id)
+        await make_platform_principal(
+            session, tenant=tenant, platform="slack", external_id="U_SETUP"
+        )
+        await change_grant(
+            session,
+            tenant_id=tenant_id,
+            platform="slack",
+            subject_kind="user",
+            subject_id="U_SETUP",
+            actor_user_id="U_PLATFORM",
+            is_platform_admin=True,
+        )
+        await session.execute(
+            text("""INSERT INTO github_new_repo_notices
+                    (tenant_id, installation_id, repo_full_name, queued_at)
+                    VALUES (:tenant_id, 9, 'example/new', :queued_at)"""),
+            {"tenant_id": tenant_id, "queued_at": queued_at},
+        )
+
+    runtime = SimpleNamespace(
+        sessionmaker=committing_sessionmaker,
+        settings=SimpleNamespace(crypto=SimpleNamespace(keys=())),
+    )
+    client = WorkspaceWebClient(token="xoxb-test").bind_workspace(runtime, team_id)
+    with aioresponses() as api:
+        for user_id, platform_admin in (("U_SETUP", False), ("U_PLATFORM", True)):
+            api.get(
+                re.compile(rf"https://slack\.com/api/users\.info\?user={user_id}$"),
+                payload={
+                    "ok": True,
+                    "user": {
+                        "id": user_id,
+                        "team_id": team_id,
+                        "deleted": False,
+                        "is_bot": False,
+                        "is_admin": platform_admin,
+                    },
+                },
+                repeat=True,
+            )
+        api.post(
+            "https://slack.com/api/chat.postEphemeral",
+            payload={"ok": True, "ts": "123.456", "channel": "C1"},
+            repeat=True,
+        )
+        assert await resolve_is_admin(
+            client,
+            user_id="U_SETUP",
+            host_team_id=team_id,
+            action=DelegatedAction.AGENT_SETTINGS,
+        )
+        await notice_module.send_pending_notice(
+            runtime, client, team_id=team_id, channel_id="C1", user_id="U_SETUP"
+        )
+        async with committing_sessionmaker() as session:
+            claim, delivery = (
+                await session.execute(
+                    text("""SELECT claimed_at, delivered_at FROM github_new_repo_notices
+                            WHERE tenant_id = :tenant_id AND installation_id = 9
+                            AND repo_full_name = 'example/new'"""),
+                    {"tenant_id": tenant_id},
+                )
+            ).one()
+            assert claim is None
+            assert delivery is None
+        assert not any(key[1].path.endswith("chat.postEphemeral") for key in api.requests)
+
+        await notice_module.send_pending_notice(
+            runtime, client, team_id=team_id, channel_id="C1", user_id="U_PLATFORM"
+        )
+        async with committing_sessionmaker() as session:
+            claim, delivery = (
+                await session.execute(
+                    text("""SELECT claimed_at, delivered_at FROM github_new_repo_notices
+                            WHERE tenant_id = :tenant_id AND installation_id = 9
+                            AND repo_full_name = 'example/new'"""),
+                    {"tenant_id": tenant_id},
+                )
+            ).one()
+            assert claim is None
+            assert delivery is not None
+        sent = [key for key in api.requests if key[1].path.endswith("chat.postEphemeral")]
+        assert len(sent) == 1
+
+
+@pytest.mark.asyncio
 async def test_slack_new_repo_card_claim_is_released_on_post_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -200,6 +303,11 @@ async def test_slack_new_repo_card_claim_is_released_on_post_failure(
         settings=SimpleNamespace(crypto=SimpleNamespace(keys=())),
     )
     client = MagicMock()
+    client.users_info = AsyncMock(
+        return_value={
+            "user": {"id": "U", "team_id": "T", "deleted": False, "is_bot": False, "is_admin": True}
+        }
+    )
     client.chat_postEphemeral = AsyncMock(side_effect=RuntimeError("post failed"))
     await notice_module.send_pending_notice(
         runtime, client, team_id="T", channel_id="C", user_id="U"
@@ -233,6 +341,11 @@ async def test_generic_new_repo_card_does_not_send_name_in_slack_payload(
         settings=SimpleNamespace(crypto=SimpleNamespace(keys=())),
     )
     client = MagicMock()
+    client.users_info = AsyncMock(
+        return_value={
+            "user": {"id": "U", "team_id": "T", "deleted": False, "is_bot": False, "is_admin": True}
+        }
+    )
     client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
     await notice_module.send_pending_notice(
         runtime, client, team_id="T", channel_id="C", user_id="U"
