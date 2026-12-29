@@ -13,10 +13,16 @@ from anthropic.types.beta import BetaManagedAgentsModelConfig
 from daimon.core.authz import Surface
 from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.lead_intake_execution import WorkflowExecution
-from daimon.core.mcp_auth import mint_agent_mcp_token, validate_agent_mcp_token
+from daimon.core.mcp_auth import (
+    GEMINI_PINNED_MCP_LABEL,
+    OPENAI_PINNED_MCP_LABEL,
+    mint_agent_mcp_token,
+    validate_agent_mcp_token,
+)
 from daimon.core.mcp_identity import DmRoutineRelay
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.prepare import (
+    admitted_session_scope,
     hosted_dm_fire_receiver,
     owner_dm_binding_enabled,
     private_receiver_listing,
@@ -36,6 +42,24 @@ from .test_run_prepared_turn import (
     _admission,  # pyright: ignore[reportPrivateUsage]
     with_invocation,
 )
+
+
+async def hosted_claims_from_prepared(prepared, *, tenant_id: uuid.UUID) -> dict[str, object]:
+    """Resolve the credential installed by a real hosted session preparation."""
+    assert prepared.runtime is not None and prepared._native_spec is not None
+    assert prepared.admission.backend_revision is not None
+    assert prepared.admission.backend_revision.backend in ("gemini", "openai")
+    scope = admitted_session_scope(
+        prepared.admission, tenant_id=tenant_id, session_id=prepared.ma_session_id
+    )
+    (connection,) = prepared._native_spec.mcp_servers
+    resolve = getattr(prepared.runtime, "mcp_secrets", None)
+    if resolve is None:
+        resolve = prepared.runtime.transport_factory(
+            prepared.admission.backend_revision, scope
+        ).mcp_secrets
+    token = await resolve(scope, connection.credential_ref, connection.url)
+    return jwt.decode(token, options={"verify_signature": False})
 
 
 async def hosted_template_mint_case(template, prepared, connection, case: str) -> None:
@@ -73,24 +97,10 @@ async def hosted_template_mint_case(template, prepared, connection, case: str) -
             destination_id=owner,
         )
     fire = (routine.id, uuid.uuid4())
-    execution = (
-        WorkflowExecution(*fire)
-        if case == "workflow_step"
-        else None
-        if case in ("timer", "watch_report", "long_job_wake")
-        else fire
-    )
-    held = current_intake_execution.set(execution)
-    try:
-        selected, runtime = await prepared(request)
-    finally:
-        current_intake_execution.reset(held)
-    target = connection(selected)
     relay = DmRoutineRelay(routine.id, owner, fire[1], routine.updated_at.isoformat(), opened)
     if case == "mismatch":
         relay = replace(relay, execution=uuid.uuid4())
-    elif case == "watch_report":
-        relay = DmRoutineRelay.watch_report(owner)
+    provider = request.admission.backend_revision.backend
     admitted = with_invocation(
         request.admission,
         request.tenant_id,
@@ -104,18 +114,17 @@ async def hosted_template_mint_case(template, prepared, connection, case: str) -
         admitted,
         grant=replace(
             admitted.grant,
-            surface=Surface.CHANNEL if case == "room_job" else Surface.DM,
-            is_dm=case != "room_job",
+            surface=Surface.DM,
+            is_dm=True,
             public_thread=False,
             act_for_creator=True,
         ),
         config=admitted.config.model_copy(update={"responder_ma_agent_id": admitted.agent.id}),
         origin_channel_id=thread,
         origin_thread_id=thread,
-        private_dm_id=None if case == "room_job" else thread,
-        dm_routine_relay=None
-        if case in ("timer", "room_job", "workflow_step", "long_job_wake")
-        else relay,
+        private_dm_id=thread,
+        dm_routine_relay=relay,
+        routine_sandbox_tools=provider == "openai",
     )
     eligible = door_settings("company-data")
     server = eligible.mcp_identity.doors[0]
@@ -127,7 +136,7 @@ async def hosted_template_mint_case(template, prepared, connection, case: str) -
         update={
             "features": {"provider_dm_signing": "on" if on else "off"},
             "mcp": request.deps.mcp,
-            "mcp_identity": identity if case == "eligible" else McpIdentitySettings(),
+            "mcp_identity": McpIdentitySettings() if case == "no_server" else identity,
         }
     )
     request = replace(
@@ -142,13 +151,46 @@ async def hosted_template_mint_case(template, prepared, connection, case: str) -
             public_url=str(request.deps.mcp.public_url),
         ),
     )
+    held = current_intake_execution.set(fire)
+    try:
+        selected, runtime = await prepared(request)
+    finally:
+        current_intake_execution.reset(held)
+    target = connection(selected)
     assert selected.source is not None
+    if case == "room_turn":
+        assert request.admission.grant is not None
+        request = replace(
+            request,
+            admission=replace(
+                request.admission,
+                grant=replace(request.admission.grant, surface=Surface.CHANNEL, is_dm=False),
+                private_dm_id=None,
+            ),
+        )
+    elif case == "other_platform":
+        request = replace(request, platform="slack")
+    elif case == "wrong_provider":
+        other = "gemini" if provider == "openai" else "openai"
+        profile = "gemini.inline_reuse" if other == "gemini" else "openai.conversation_only"
+        model = "gemini-3.8-flash" if other == "gemini" else "gpt-6-luna"
+        request = replace(
+            request,
+            admission=replace(
+                request.admission,
+                backend_revision=ConfigRevision.create(
+                    request.admission.backend_revision.channel,
+                    request.admission.backend_revision.local,
+                    ResolvedBackend(backend=other, profile=profile, model=model),
+                ),
+            ),
+        )
     credential = TemplateMCPCredential(
         request,
         request.scope,
-        label="operator-pinned-turn"
+        label=(GEMINI_PINNED_MCP_LABEL if provider == "gemini" else OPENAI_PINNED_MCP_LABEL)
         if case == "pinned"
-        else f"{request.admission.backend_revision.backend}-agent-turn",
+        else f"{provider}-agent-turn",
     )
     credential.catalogue = consented_catalogue(selected.source, selected.target_spec)
 
@@ -160,9 +202,9 @@ async def hosted_template_mint_case(template, prepared, connection, case: str) -
             ),
         )
 
-    held = current_intake_execution.set(execution)
+    held = current_intake_execution.set(fire)
     try:
-        if case == "mismatch":
+        if case in ("mismatch", "room_turn", "other_platform", "wrong_provider"):
             with pytest.raises(ValueError):
                 await mint()
             await runtime.end_of_turn()
@@ -171,15 +213,7 @@ async def hosted_template_mint_case(template, prepared, connection, case: str) -
     finally:
         current_intake_execution.reset(held)
     claims = jwt.decode(token, options={"verify_signature": False})
-    if case in (
-        "off",
-        "pinned",
-        "timer",
-        "watch_report",
-        "room_job",
-        "workflow_step",
-        "long_job_wake",
-    ):
+    if case in ("off", "pinned"):
         assert "dm_routine" not in claims and "session_kind" not in claims
     else:
         assert claims["dm_routine"] == {

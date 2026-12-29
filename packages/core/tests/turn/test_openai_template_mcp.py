@@ -44,7 +44,7 @@ from .test_gemini_full_source import CUSTOM, UNSEEDED_BUILT_INS, default_skill_b
 from .test_openai_agent_template import KEY, template_row
 from .test_openai_full_source import PARAMS, FullWire
 from .test_openai_runtime_transport import clients_for
-from .test_template_dm_claims import hosted_template_mint_case
+from .test_template_dm_claims import hosted_claims_from_prepared, hosted_template_mint_case
 
 #: The switch and hand-off tools a copy needs on any provider (ROOT, J1/J6).
 HANDOFF_TOOLS = ("fork_agent", "hand_off_task")
@@ -432,11 +432,9 @@ def _dm_connection(selected):
         "no_server",
         "pinned",
         "mismatch",
-        "timer",
-        "watch_report",
-        "room_job",
-        "workflow_step",
-        "long_job_wake",
+        "room_turn",
+        "other_platform",
+        "wrong_provider",
     ],
 )
 async def test_hosted_dm_facts_pass_through_openai_template_mint(template, case):
@@ -1645,9 +1643,32 @@ async def step_binds_on_its_own_pin(request: Any, *, skills: Any = ()) -> None:
     from daimon.adapters.scheduler.workflows.lane_turn import (
         _with_step,  # pyright: ignore[reportPrivateUsage]
     )
+    from daimon.core.config import McpIdentitySettings
+    from daimon.core.door_registration import eligible_door_registrations
     from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
     from daimon.core.turn.admission import counterpart_pin
     from daimon.core.turn.errors import AdmissionDenied
+    from daimon.testing.shared_helpers import door_settings
+
+    server = door_settings("company-data").mcp_identity.doors[0]
+    identity = McpIdentitySettings.model_validate(
+        {"servers": [server.model_dump(mode="json") | {"channel_scoped": False}]}
+    )
+    request = replace(
+        request,
+        deps=replace(
+            request.deps,
+            settings=bare_settings().model_copy(
+                update={
+                    "features": {"provider_dm_signing": "on"},
+                    "mcp": request.deps.mcp,
+                    "mcp_identity": identity,
+                }
+            ),
+            public_url=str(request.deps.mcp.public_url),
+        ),
+    )
+    assert eligible_door_registrations(request.deps.settings)
 
     async def pin(admission: Any) -> Any:
         return await counterpart_pin(
@@ -1681,7 +1702,12 @@ async def step_binds_on_its_own_pin(request: Any, *, skills: Any = ()) -> None:
         assert stale.value.reason == "backend_unsupported"
         pinned = await pin(step)
         assert pinned is not None
-        await bind(replace(step, backend_counterpart=pinned))
+        prepared = await bind(replace(step, backend_counterpart=pinned))
+        claims = await hosted_claims_from_prepared(prepared, tenant_id=request.tenant_id)
+        assert "workflow_run_id" in claims
+        assert "dm_routine" not in claims and "session_kind" not in claims
+        if prepared._finalize is not None:
+            await prepared._finalize()
     finally:
         current_intake_execution.reset(held)
     (connection,) = pinned.agent.spec.mcp_servers

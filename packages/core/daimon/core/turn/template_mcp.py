@@ -172,6 +172,7 @@ class TemplateMCPCredential:
     async def mint(self, destination: str, *, agent_id: UUID) -> str:
         """Mint (once) and check this turn's credential for `agent_id`'s Daimon MCP."""
         from daimon.core.connector_relay import daimon_destination
+        from daimon.core.features.snapshot import deployment_on
         from daimon.core.mcp_auth import (
             TEMPLATE_TURN_LABELS,
             TEMPLATE_TURN_PROVIDERS,
@@ -217,12 +218,30 @@ class TemplateMCPCredential:
         hidden = toolset.hidden_daimon_tools
         fire = current_routine_fire()
         provider = TEMPLATE_TURN_PROVIDERS.get(self._label)
-        private_kind = (
+        hosted_dm_fire = (
             fire is not None
             and provider is not None
+            and admission.hold is None
+            and request.platform == "discord"
             and hosted_dm_fire_receiver(
                 admission, request.thread_id, provider=provider, settings=request.deps.settings
             )
+        )
+        relay = admission.dm_routine_relay
+        if (
+            fire is not None
+            and provider is not None
+            and admission.hold is None
+            and deployment_on(request.deps.settings, "provider_dm_signing", "*")
+            and relay is not None
+            and relay.routine_id is not None
+            and relay.channel is not None
+            and not hosted_dm_fire
+        ):
+            raise ValueError("DM relay is outside the hosted owner-DM fire")
+        private_kind = (
+            hosted_dm_fire
+            and provider is not None
             and session_kind(
                 request.deps,
                 admission,
@@ -271,7 +290,7 @@ class TemplateMCPCredential:
                 routine_fire=fire,
                 template_turn=self._label in TEMPLATE_TURN_LABELS,
                 settings=request.deps.settings,
-                dm_routine_relay=admission.dm_routine_relay,
+                dm_routine_relay=relay if hosted_dm_fire else None,
                 dm_owner=(
                     admission.grant.subject.platform_user_id
                     if admission.grant is not None
