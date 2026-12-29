@@ -113,7 +113,12 @@ from daimon.core.turn.provider_actions import (
     ProviderActionHook,
     ProviderActionPrompt,
 )
-from daimon.core.turn.state import TurnState, extract_final_response, last_tool_index
+from daimon.core.turn.state import (
+    TurnState,
+    UsageTotals,
+    extract_final_response,
+    last_tool_index,
+)
 from daimon.core.turn_origin import current_origin_id
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -171,14 +176,21 @@ def refusal_words(error: Exception, helper_name: str) -> str:
 class _Quiet(TurnLifecycle):
     """A helper's turn draws nothing: its reply goes back to the agent that asked.
 
-    `note` hears what the turn used, as it runs and once it ends."""
+    `seen` is its last state, and `note` hears of each while it runs."""
 
-    def __init__(self, note: Callable[[Hashable, TurnState], None] | None = None) -> None:
+    def __init__(self, note: Callable[[_Quiet, bool], None] | None = None) -> None:
         self._note = note
+        self.seen = TurnState()
+
+    def see(self, state: TurnState) -> None:
+        # A turn past its time limit ends on an empty state: what it used is in the one before.
+        if state.content or state.usage_totals != UsageTotals():
+            self.seen = state
 
     async def on_render(self, state: TurnState) -> None:
+        self.see(state)
         if self._note is not None:
-            self._note(self, state)
+            self._note(self, state.termination is not None)
 
     async def on_terminal_success(self, state: TurnState) -> None:
         await self.on_render(state)
@@ -497,7 +509,13 @@ class _Desk:
                 )
         finally:
             for key in self.picked:
-                await self._forget_model(key)
+                # One left behind must not keep the others, nor end the asking turn.
+                try:
+                    await self._forget_model(key)
+                except Exception as error:
+                    log.warning(
+                        "helpers.forget_model_failed", err_type=type(error).__name__, exc_info=error
+                    )
 
     async def _answer(self, ask: HelperAskRow, cancel: asyncio.Event) -> None:
         structlog.contextvars.bind_contextvars(
@@ -615,7 +633,7 @@ class _Desk:
         ):
             yield
 
-    def count(self, conversation: str, run: Hashable, cost: Decimal | None, *, ended: bool) -> None:
+    def count(self, conversation: str, run: Hashable, cost: Decimal, *, ended: bool) -> None:
         """What `run`, one turn of a copy or temporary helper, cost so far. What spends the
         budget stops them all, but for a turn that just ended, which keeps its reply."""
         already = self.budget.refusal() is not None
@@ -627,7 +645,7 @@ class _Desk:
             for key in self.current
             if _shares_budget(key) and not (ended and key == conversation)
         ]
-        log.warning("helpers.budget_ended", stopped=len(stopped), unpriced=self.budget.unknown)
+        log.warning("helpers.budget_ended", stopped=len(stopped))
         for key in stopped:
             for event in self.stops.get(key, []):
                 event.set()
@@ -849,16 +867,16 @@ class _Desk:
             if note := media.note():
                 message = f"{message}\n\n{note}"
 
+            runs: list[_Quiet] = []
+
             def counted() -> _Quiet:
-                if price is None:
-                    return _Quiet()
-                cost = price.cost
+                def note(run: _Quiet, ended: bool) -> None:
+                    if price is not None:
+                        cost = price.cost(run.seen, ended=False)
+                        self.count(ask.conversation, run, cost, ended=ended)
 
-                def note(run: Hashable, state: TurnState) -> None:
-                    ended = state.termination is not None
-                    self.count(ask.conversation, run, cost(state), ended=ended)
-
-                return _Quiet(note)
+                runs.append(_Quiet(note))
+                return runs[-1]
 
             async def reseed() -> str:
                 return message
@@ -870,28 +888,37 @@ class _Desk:
                     fresh.set()
                 return counted()
 
-            outcome = await run_prepared_turn(
-                deps,
-                prepared,
-                tenant_id=request.tenant_id,
-                platform=request.platform,
-                thread_id=call.thread_key,
-                external_user_id=request.external_user_id,
-                user_message=message,
-                image_blocks=media.image_blocks or None,
-                video_attachments=media.videos,
-                workspace_files=media.files,
-                request_text=ask.message,
-                lifecycle=counted(),
-                cancel=cancel,
-                reseed_user_message=reseed,
-                recovery_lifecycle=recovered,
-                origin="helper",
-                attended=True,
-                deadline=self.deadline,
-                confirm_write=self.confirm_write,
-                provider_action=_in_thread(self.provider_action, asking.thread_id),
-            )
+            try:
+                outcome = await run_prepared_turn(
+                    deps,
+                    prepared,
+                    tenant_id=request.tenant_id,
+                    platform=request.platform,
+                    thread_id=call.thread_key,
+                    external_user_id=request.external_user_id,
+                    user_message=message,
+                    image_blocks=media.image_blocks or None,
+                    video_attachments=media.videos,
+                    workspace_files=media.files,
+                    request_text=ask.message,
+                    lifecycle=counted(),
+                    cancel=cancel,
+                    reseed_user_message=reseed,
+                    recovery_lifecycle=recovered,
+                    origin="helper",
+                    attended=True,
+                    deadline=self.deadline,
+                    confirm_write=self.confirm_write,
+                    provider_action=_in_thread(self.provider_action, asking.thread_id),
+                )
+                # Some providers report what a turn used only after its last render.
+                runs[-1].see(outcome.state)
+            finally:
+                # Also when the turn raised, and for a session that was replaced.
+                if price is not None:
+                    for run in runs:
+                        cost = price.cost(run.seen, ended=True)
+                        self.count(ask.conversation, run, cost, ended=True)
         if cancel.is_set():
             return "stopped", f"{ask.helper_name} was stopped before it finished."
         if outcome.state.error is not None:

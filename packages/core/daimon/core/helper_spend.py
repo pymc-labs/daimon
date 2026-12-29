@@ -1,7 +1,8 @@
 """What an asking turn's copies and temporary helpers cost together, priced as they run.
 
 They share one budget (`TURN_BUDGET_USD`). A helper's price is fixed before it starts, so
-one whose cost can't be counted never runs.
+one on a model with no known price never runs. Usage a provider had not reported when the
+helper's turn ended counts as `UNREPORTED_USD`: never free, and never why the others stop.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from daimon.core.pricing import (
 from daimon.core.self_helpers import TURN_BUDGET_USD
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.host_spend_cap import priced_cents
+from daimon.core.turn.state import TurnState, UsageTotals
 from daimon.core.usage_totals import ProviderUsageTotals
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
@@ -31,13 +33,10 @@ from mux.profiles.selfhosted import LOOP
 if TYPE_CHECKING:
     from daimon.core.turn.admission import Admission
     from daimon.core.turn.deps import TurnDeps
-    from daimon.core.turn.state import TurnState
 
 BUDGET_SPENT: Final = "Your helpers used up their spending limit for this message. Answer now."
-COST_UNKNOWN: Final = (
-    "A helper's cost could not be counted, so no more helpers can run. Answer now."
-)
 UNPRICED: Final = "the price of its model is not known."
+UNREPORTED_USD: Final = Decimal(1)
 
 
 @dataclass(frozen=True)
@@ -47,17 +46,31 @@ class HelperPrice:
     provider: Provider
     rates: ModelRates | ProviderPrice
 
-    def cost(self, state: TurnState) -> Decimal | None:
-        """What the turn cost so far at list price, in US dollars; None when it can't be known."""
+    def cost(self, state: TurnState, *, ended: bool) -> Decimal:
+        """What the turn cost so far at list price, in US dollars. Once it `ended`, whatever it
+        used that was not reported, or can't be priced, adds `UNREPORTED_USD`."""
+        costs = self._costs(state)
+        known = sum((cost for cost in costs if cost is not None), Decimal(0))
+        # Nothing reported and nothing said: the provider was down, which costs nothing.
+        unreported = None in costs or (not costs and bool(state.content))
+        return known + UNREPORTED_USD if ended and unreported else known
+
+    def _costs(self, state: TurnState) -> list[Decimal | None]:
+        """The cost of each reading of the turn's usage; None for one that can't be priced."""
+        used = state.usage_totals
         if isinstance(self.rates, ModelRates):
-            cost = cost_of_totals(state.usage_totals, state.long_prompt_usage_totals, self.rates)
-            return None if cost is None else Decimal(str(cost))
-        if not isinstance(state.usage_totals, ProviderUsageTotals):
-            # Nothing reported: not yet while it runs. Once it ended it cost nothing if nothing
-            # came back (the provider was down), else what nobody can count.
-            return None if state.termination is not None and state.content else Decimal(0)
-        cents = priced_cents(state.usage_totals.selected, self.rates, self.provider)
-        return None if cents is None else cents / 100
+            if used == UsageTotals():
+                return []
+            cost = cost_of_totals(used, state.long_prompt_usage_totals, self.rates)
+            return [None if cost is None else Decimal(str(cost))]
+        costs: list[Decimal | None] = []
+        for each in used.selected if isinstance(used, ProviderUsageTotals) else ():
+            try:
+                cents = priced_cents([each], self.rates, self.provider)
+            except (ValueError, ArithmeticError):
+                cents = None  # e.g. a cache write the tariff does not price
+            costs.append(None if cents is None else cents / 100)
+        return costs
 
 
 async def helper_price(
@@ -98,18 +111,12 @@ class HelperBudget:
     # A run is one turn of one session: a helper asked again, or whose session was
     # replaced, is another run, so what it cost before still counts.
     costs: dict[Hashable, Decimal] = field(default_factory=dict[Hashable, Decimal])
-    unknown: bool = False
 
-    def note(self, run: Hashable, cost: Decimal | None) -> None:
-        """What `run` cost so far; an uncountable cost ends the budget, never counts as free."""
-        if cost is None:
-            self.unknown = True
-        else:
-            self.costs[run] = cost
+    def note(self, run: Hashable, cost: Decimal) -> None:
+        """What `run` cost so far; a later reading that knows less never lowers it."""
+        self.costs[run] = max(cost, self.costs.get(run, cost))
 
     def refusal(self) -> str | None:
         """Why no helper may start, and those running must stop; None while money is left."""
-        if self.unknown:
-            return COST_UNKNOWN
         spent = float(sum(self.costs.values(), Decimal(0)))
         return BUDGET_SPENT if spend_over_cap(spent, TURN_BUDGET_USD) else None

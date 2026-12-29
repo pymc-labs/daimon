@@ -124,6 +124,13 @@ class Wire:
         self.upload_size = 0
         # What the agent saved in the session's workspace, by artifact id.
         self.artifacts: dict[str, bytes] = {}
+        # What each new turn reports it used; None while the provider has not said.
+        self.usage: dict | None = {
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "input_tokens_details": {"cached_tokens": 10},
+            "output_tokens_details": {"reasoning_tokens": 5},
+        }
 
     def session(self):
         return {
@@ -256,12 +263,7 @@ class Wire:
                         "subagent_id": None,
                         "status": "completed",
                         "created_at": 0,
-                        "usage": {
-                            "input_tokens": 100,
-                            "output_tokens": 20,
-                            "input_tokens_details": {"cached_tokens": 10},
-                            "output_tokens_details": {"reasoning_tokens": 5},
-                        },
+                        "usage": self.usage,
                     }
                 )
                 self.items.extend(

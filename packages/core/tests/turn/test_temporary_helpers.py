@@ -21,7 +21,7 @@ from daimon.core.channel_settings import ChannelActor, set_provider_pin
 from daimon.core.config import McpSettings
 from daimon.core.helper_spend import (
     BUDGET_SPENT,
-    COST_UNKNOWN,
+    UNREPORTED_USD,
     HelperBudget,
     HelperPrice,
     helper_price,
@@ -54,7 +54,6 @@ from daimon.core.turn.admission import Admission, HelperCall, admit_helper
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.shown_model import shown_model
 from daimon.core.turn.state import TextBlock, TurnState
-from daimon.core.turn.termination import TerminationReason
 from daimon.core.usage_totals import ProviderUsageTotals, UsageTotals
 from daimon.testing.builders import admit_chat, plain_turn_deps
 from daimon.testing.factories import (
@@ -65,6 +64,7 @@ from daimon.testing.factories import (
 )
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
+from mux.contracts.usage import UsageObservation
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from pydantic import HttpUrl
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -276,28 +276,36 @@ async def test_a_running_helper_is_priced_from_what_it_used(
     price = await helper_price(deps, asking, now=NOW)
     assert price is not None and price.rates == MODEL_PRICING[asking.agent.model.id]
     million = TurnState(usage_totals=UsageTotals(input_tokens=1_000_000))
-    assert price.cost(million) == Decimal(str(price.rates.input))
+    assert price.cost(million, ended=True) == Decimal(str(price.rates.input))
     unpriced = asking.agent.model.model_copy(update={"id": "claude-unknown"})
     unknown = replace(asking, agent=asking.agent.model_copy(update={"model": unpriced}))
     assert await helper_price(deps, unknown, now=NOW) is None, "refused before it starts"
 
     rates = provider_prices("openai.persistent_workspace")["openai", "gpt-6-luna"]
     other = HelperPrice("openai", rates)
-    assert other.cost(TurnState()) == 0, "nothing is reported yet while it runs"
-    used = observation(observed_at=NOW)
-    counted = TurnState(usage_totals=ProviderUsageTotals().add_observation(used))
-    assert (other.cost(counted) or 0) > 0
+
+    def used(*readings: UsageObservation, **state: Any) -> TurnState:
+        totals = ProviderUsageTotals()
+        for each in readings:
+            totals = totals.add_observation(each)
+        return TurnState(usage_totals=totals, **state)
+
+    known = observation(observed_at=NOW)
+    counted = other.cost(used(known), ended=False)
+    assert 0 < counted == other.cost(used(known), ended=True)
     lost = observation(
-        observed_at=NOW, completeness="unknown", input_tokens=None, output_tokens=None
+        observed_at=NOW, id="lost", completeness="unknown", input_tokens=None, output_tokens=None
     )
-    assert other.cost(TurnState(usage_totals=ProviderUsageTotals().add_observation(lost))) is None
-    down = TurnState(termination=TerminationReason.UPSTREAM)
-    assert other.cost(down) == 0, "a provider that never answered cost nothing"
-    answered = replace(down, content=[TextBlock(kind="text", text="Half an answer")])
-    assert other.cost(answered) is None, "what it cost was never told"
+    assert other.cost(used(known, lost), ended=False) == counted, "it may still be reported"
+    assert other.cost(used(known, lost), ended=True) == counted + UNREPORTED_USD
+    said: list[Any] = [TextBlock(kind="text", text="Half an answer")]
+    for each in (price, other):
+        assert each.cost(TurnState(content=said), ended=False) == 0
+        assert each.cost(TurnState(content=said), ended=True) == UNREPORTED_USD, "never free"
+        assert each.cost(TurnState(), ended=True) == 0, "a provider that was down cost nothing"
 
 
-def test_helpers_share_one_budget_and_an_uncountable_cost_ends_it() -> None:
+def test_helpers_share_one_budget_and_a_cost_never_shrinks() -> None:
     budget, half = HelperBudget(), TURN_BUDGET_USD / 2
     budget.note("copy", half)
     budget.note("copy", half + 1)
@@ -305,6 +313,5 @@ def test_helpers_share_one_budget_and_an_uncountable_cost_ends_it() -> None:
     budget.note("temporary", half)
     assert budget.refusal() == BUDGET_SPENT, "a copy and a temporary helper add up"
 
-    unknown = HelperBudget()
-    unknown.note("copy", None)
-    assert unknown.refusal() == COST_UNKNOWN, "never counted as free"
+    budget.note("copy", half - 1)
+    assert budget.refusal() == BUDGET_SPENT, "a later reading that knows less"

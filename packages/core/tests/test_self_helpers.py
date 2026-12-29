@@ -9,7 +9,7 @@ from typing import Any, cast
 
 import pytest
 from daimon.core import helpers
-from daimon.core.helper_spend import BUDGET_SPENT, COST_UNKNOWN
+from daimon.core.helper_spend import BUDGET_SPENT
 from daimon.core.helpers import (
     _Desk,  # pyright: ignore[reportPrivateUsage]
     asks_copies,
@@ -30,6 +30,7 @@ from daimon.core.stores.domain import (
     TurnOriginRow,
     helper_thread_key,
 )
+from daimon.core.stores.thread_models import get_thread_choices, set_thread_model
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.turn.admission import Admission, AdmitRequest
 from daimon.core.turn.runtime_manifest import (
@@ -43,6 +44,7 @@ from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ModelRef, Provider
 from mux.errors import UnsupportedCapability
 from pydantic import JsonValue
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .turn.source_projection_support import captured_source
@@ -273,13 +275,8 @@ def fast_poll(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(helpers, "IDLE_POLL_S", 0.02)
 
 
-@pytest.mark.parametrize(
-    ("spent", "words"), [(TURN_BUDGET_USD + 1, BUDGET_SPENT), (None, COST_UNKNOWN)]
-)
 @pytest.mark.usefixtures("fast_poll")
-async def test_the_spend_ceiling_stops_further_copies(
-    db_committing_engine: AsyncEngine, spent: Decimal | None, words: str
-) -> None:
+async def test_the_spend_ceiling_stops_further_copies(db_committing_engine: AsyncEngine) -> None:
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     origin = await _desk_origin(sm)
     await _ask_self(sm, origin, "first")
@@ -287,7 +284,7 @@ async def test_the_spend_ceiling_stops_further_copies(
 
     async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
         calls.append(ask.message)
-        desk.count(ask.conversation, ask.id, spent, ended=True)
+        desk.count(ask.conversation, ask.id, TURN_BUDGET_USD + 1, ended=True)
         return "done", "ok"
 
     desk = _desk(sm, origin, runner)
@@ -301,9 +298,41 @@ async def test_the_spend_ceiling_stops_further_copies(
         await asyncio.gather(serving, return_exceptions=True)
         await desk.stop()
 
-    assert calls == ["first"], "an over-limit or unpriced copy stops the next one"
+    assert calls == ["first"], "an over-limit copy stops the next one"
     assert first.status == "done"
-    assert (second.status, second.reply) == ("failed", words), "the refusal says why"
+    assert (second.status, second.reply) == ("failed", BUDGET_SPENT), "the refusal says why"
+
+
+async def test_one_model_that_cannot_be_forgotten_keeps_no_other_and_ends_nothing(
+    db_committing_engine: AsyncEngine,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    origin = await _desk_origin(sm)
+    desk = _desk(sm, origin, None)
+    cast(Any, desk.request).tenant_id = origin.tenant_id
+    lanes = ["1.2~helper~new~1", "1.2~helper~new~2"]
+    where: dict[str, Any] = {"tenant_id": origin.tenant_id, "platform": "slack"}
+    async with sm.begin() as db:
+        for lane in lanes:
+            await set_thread_model(db, **where, thread_id=lane, model="m", provider="openai")
+    desk.picked.update(lanes)
+    tried: list[str] = []
+
+    def fail_first(_c: Any, _cur: Any, statement: str, *_: Any) -> None:
+        if statement.startswith("DELETE FROM thread_model_settings"):
+            tried.append(statement)
+            if len(tried) == 1:
+                raise OSError("the connection was lost")
+
+    event.listen(db_committing_engine.sync_engine, "before_cursor_execute", fail_first)
+    try:
+        await desk.stop()
+    finally:
+        event.remove(db_committing_engine.sync_engine, "before_cursor_execute", fail_first)
+
+    async with sm() as db:
+        left = await get_thread_choices(db, **where, thread_ids=lanes)
+    assert len(tried) == 2 and len(left) == 1
 
 
 @pytest.mark.usefixtures("fast_poll")
