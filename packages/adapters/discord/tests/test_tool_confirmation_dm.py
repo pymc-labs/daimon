@@ -20,6 +20,7 @@ from daimon.core.posted_controls import lifecycle
 from daimon.core.posted_controls.confirmation import NOT_ANSWERED_FOOTER, NOT_ANSWERED_HEADLINE
 from daimon.core.posted_controls.lifecycle import STILL_WAITING_MESSAGE
 from daimon.core.tool_safety import ToolCall
+from daimon.testing.hang_limit import hang_limit
 
 from .shared_fakes import posted
 from .test_tool_confirmation import _buttons, _interaction, _prompt, _texts
@@ -44,10 +45,15 @@ def _press_in_dm(user_id: int, view: discord.ui.LayoutView) -> MagicMock:
 
 async def _posted(prompt: ConfirmationPrompt, channel: MagicMock) -> tuple[Any, asyncio.Task[Any]]:
     waiting = asyncio.create_task(discord_confirmation_hook(channel)(prompt))
-    async with asyncio.timeout(2):
+    async with hang_limit("the card"):
         while not channel.send.await_count:
             await asyncio.sleep(0)
     return channel.send.await_args.kwargs["view"], waiting
+
+
+async def _answer(waiting: asyncio.Task[Any]) -> Any:
+    async with hang_limit("the answer"):
+        return await waiting
 
 
 async def test_a_card_in_a_dm_names_nobody_and_says_what_was_decided() -> None:
@@ -60,7 +66,7 @@ async def test_a_card_in_a_dm_names_nobody_and_says_what_was_decided() -> None:
 
     click = _press_in_dm(111, view)
     await _buttons(view)[0].callback(click)
-    assert isinstance(await asyncio.wait_for(waiting, 1), ApprovedConfirmation)
+    assert isinstance(await _answer(waiting), ApprovedConfirmation)
     answered = click.response.edit_message.await_args.kwargs["view"]
     said = _texts(answered)
     assert said[0] == "**Approved**" and not [t for t in said if t.startswith("-#")], said
@@ -73,7 +79,7 @@ async def test_a_denied_card_in_a_dm_says_denied_without_a_name() -> None:
     view, waiting = await _posted(prompt, channel)
     click = _press_in_dm(111, view)
     await _buttons(view)[1].callback(click)
-    assert await asyncio.wait_for(waiting, 1) == "denied"
+    assert await _answer(waiting) == "denied"
     texts = _texts(click.response.edit_message.await_args.kwargs["view"])
     assert texts[0] == "**Denied**" and not [t for t in texts if "<@" in t or "-#" in t]
 
@@ -131,7 +137,7 @@ async def test_the_posted_buttons_still_answer_after_details_could_not_open(line
     assert [b.view for b in on_screen] == [view] * len(on_screen)
     assert [b.custom_id for b in _buttons(view)] == [b.custom_id for b in on_screen]
     await on_screen[0].callback(_press_in_dm(111, view))
-    assert isinstance(await asyncio.wait_for(waiting, 1), ApprovedConfirmation)
+    assert isinstance(await _answer(waiting), ApprovedConfirmation)
 
 
 async def test_a_dm_card_nobody_answers_says_so_when_it_expires(
@@ -150,7 +156,7 @@ async def test_a_dm_card_nobody_answers_says_so_when_it_expires(
         timeout=timedelta(seconds=0.3),
     )
     _view, waiting = await _posted(prompt, channel)
-    assert await asyncio.wait_for(waiting, 2) == "expired"
+    assert await _answer(waiting) == "expired"
 
     reminder = message.reply.await_args.kwargs
     said = "\n".join(_texts(reminder["view"]))

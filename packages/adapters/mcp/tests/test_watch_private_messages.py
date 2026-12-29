@@ -10,8 +10,16 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import watches as tool
-from daimon.core.config import DirectMessagePolicy
+from daimon.core.config import AnthropicSettings, DatabaseSettings, DiscordSettings, Settings
+from daimon.core.scope import DeploymentDefault
+from daimon.core.stores.domain import Role
+from daimon.testing.factories import make_tenant
+from pydantic import SecretStr
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from .harness import auth_identity
 
 
 @asynccontextmanager
@@ -27,7 +35,10 @@ async def _cm(value: Any) -> AsyncIterator[Any]:
     ],
 )
 async def test_the_signing_key_message_names_the_watch_and_the_server(
-    monkeypatch: pytest.MonkeyPatch, instructions: str, phrase: str
+    monkeypatch: pytest.MonkeyPatch,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    instructions: str,
+    phrase: str,
 ) -> None:
     dm = NS(send=AsyncMock())
     member = MagicMock(bot=False, roles=[], create_dm=AsyncMock(return_value=dm))
@@ -35,17 +46,30 @@ async def test_the_signing_key_message_names_the_watch_and_the_server(
     guild.name = "Acme"
     client = MagicMock(fetch_guild=AsyncMock(return_value=guild))
     monkeypatch.setattr(tool, "rest_client", MagicMock(return_value=_cm(client)))
-    monkeypatch.setattr(tool, "_require_bot_token", MagicMock(return_value="token"))
-    monkeypatch.setattr(tool, "require_dm_recipient_allowed", AsyncMock())
-    monkeypatch.setattr(tool, "require_dm_grant", AsyncMock())
-    tenant_id = uuid.uuid4()
-    runtime = NS(
-        settings=NS(direct_message_policies={tenant_id: DirectMessagePolicy(mode="members")})
+    async with sessionmaker.begin() as session:
+        tenant = await make_tenant(session, workspace_id="7")
+    runtime = McpRuntime(
+        settings=Settings(
+            database=DatabaseSettings(url="postgresql+asyncpg://x/y"),  # type: ignore[arg-type]
+            anthropic=AnthropicSettings(api_key=SecretStr("test")),
+            discord=DiscordSettings(bot_token=SecretStr("test")),
+            _env_file=None,  # type: ignore[call-arg]
+        ),
+        session_factory=sessionmaker,
+        client=MagicMock(),
+        deployment_default=DeploymentDefault(),
     )
-    auth = NS(external_id="7")
+    auth = auth_identity(
+        uuid.uuid4(),
+        tenant.id,
+        role=Role.USER,
+        platform="discord",
+        external_id="7",
+        platform_user_id="555",
+    )
     watch = NS(
         id=uuid.uuid4(),
-        tenant_id=tenant_id,
+        tenant_id=tenant.id,
         owner_external_id="555",
         instructions=instructions,
         page_id="page-1",

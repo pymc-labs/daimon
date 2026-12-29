@@ -305,7 +305,7 @@ def secret_share_card_v2() -> Any:
     from daimon.core import secret_shares as words
 
     text = words.card_text(
-        sender="1", recipient="2", label="Toggl", expires_at=datetime(2026, 12, 11, tzinfo=UTC)
+        sender="1", label="Toggl", server="Acme", expires_at=datetime(2026, 12, 11, tzinfo=UTC)
     )
     custom_id = words.build_custom_id(str(uuid.uuid4()), str(uuid.uuid4()))
     return call_in_event_loop(lambda: _layout_body(share_card(text, custom_id, "Reveal")))

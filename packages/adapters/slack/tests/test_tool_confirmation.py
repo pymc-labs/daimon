@@ -38,6 +38,7 @@ from daimon.testing.coordination import (
     ApprovalRace,
     check_rule_shutdown,
 )
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.slack_notices import shown_text
 from slack_sdk.web.async_client import AsyncWebClient
 
@@ -138,7 +139,8 @@ async def test_a_card_in_a_direct_message_names_nobody() -> None:
         posted = json.dumps(client.chat_postMessage.await_args.kwargs["attachments"])
         assert ("<@U1>" in posted) is named, "only a shared room says who may answer"
         await cards.handle_click(_click(approve_id, "U1"))
-        await asyncio.wait_for(waiting, timeout=1)
+        async with hang_limit("the answer"):
+            await waiting
         updated = json.dumps(client.chat_update.await_args.kwargs["attachments"])
         assert ("<@U1>" in updated) is named, "or who answered"
 

@@ -24,6 +24,7 @@ from daimon.core.turn.provider_actions import (
     ProviderActionPrompt,
     ProviderActionRequester,
 )
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.shared_helpers import Clock
 from mux.contracts.events import Event, NativeProvenance, RequiredAction, RequiresActionPayload
 from mux.contracts.ids import Provider, ResourceRef, Scope
@@ -314,7 +315,8 @@ async def test_a_card_in_a_dm_names_nobody_and_says_when_nobody_answered() -> No
     pending = str((await channel.pending_view()).to_components())
     assert "Only" not in pending and "Expires" in pending
 
-    assert await asyncio.wait_for(waiting, timeout=5) is None
+    async with hang_limit("the card to end"):
+        assert await waiting is None
     ended = str(channel.message.views[-1].to_components())
     assert "Not answered in time." in ended and "Ask again if it still matters." in ended
     assert "Expired" not in ended

@@ -455,11 +455,6 @@ TABLE: dict[tuple[str, str, str], Row] = {
         frozenset(["same name, not this"]),
         "Chat adapter sends messages to people; provider turns use the shared turn boundary.",
     ),
-    ("adapters/discord/daimon/adapters/discord/credential_modals.py", "<module>", "send"): Row(
-        0,
-        frozenset(["same name, not this"]),
-        "Chat adapter sends messages to people; provider turns use the shared turn boundary.",
-    ),
     ("adapters/discord/daimon/adapters/discord/provider_actions.py", "<module>", "send"): Row(
         0,
         frozenset(["same name, not this"]),
