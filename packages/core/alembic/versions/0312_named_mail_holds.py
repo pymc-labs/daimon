@@ -40,6 +40,10 @@ def upgrade() -> None:
             ["lead_mailbox_messages.tenant_id", "lead_mailbox_messages.source_digest"],
             ondelete="CASCADE",
         ),
+        sa.CheckConstraint(
+            "jsonb_typeof(recipient_ids) = 'array' AND jsonb_array_length(recipient_ids) > 0",
+            name="ck_lead_named_holds_recipients",
+        ),
         sa.PrimaryKeyConstraint("tenant_id", "source_digest"),
     )
     op.create_index("ix_lead_named_holds_expiry", "lead_named_holds", ["expires_at"])

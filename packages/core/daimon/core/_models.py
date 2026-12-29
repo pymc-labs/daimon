@@ -6257,6 +6257,10 @@ class LeadNamedHold(Base):
             ["lead_mailbox_messages.tenant_id", "lead_mailbox_messages.source_digest"],
             ondelete="CASCADE",
         ),
+        CheckConstraint(
+            "jsonb_typeof(recipient_ids) = 'array' AND jsonb_array_length(recipient_ids) > 0",
+            name="ck_lead_named_holds_recipients",
+        ),
         Index("ix_lead_named_holds_expiry", "expires_at"),
     )
     tenant_id: Mapped[TenantPk]

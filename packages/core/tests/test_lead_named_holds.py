@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from alembic.migration import MigrationContext
@@ -21,23 +22,28 @@ from daimon.core._models import (
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import (
     IntakeConfig,
+    IntakeRecord,
     LeadEvidence,
     LeadSource,
     LeadSourceKind,
     LeadSubmission,
 )
 from daimon.core.lead_intake_notices import due_lead_notices
+from daimon.core.lead_intake_workflow import MailboxClaim
+from daimon.core.stores import workflow_runs
 from daimon.core.stores.lead_intake import (
     IntakeStore,
     count_named_holds_for_user,
     erase_named_holds_for_user,
 )
+from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_tenant
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.migrations import load_migration
-from sqlalchemy import Connection, and_, case, func, or_, select, text, update
+from daimon.testing.workflows import make_world
+from sqlalchemy import Connection, and_, case, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.exc import NoResultFound
+from sqlalchemy.exc import IntegrityError, NoResultFound
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .conftest import wait_for_pg_blocker
@@ -214,6 +220,135 @@ async def _main_public_selection(
     return counts, unclassified, failed, notices, archive, decided
 
 
+@pytest.mark.parametrize("prior_discovery", [False, True])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no_people",
+        "blank_person",
+        "mixed_people",
+        "blank_kind",
+        "manual",
+        "blank_mailbox",
+        "other_mailbox",
+    ],
+)
+async def test_capture_refuses_undeliverable_mail_without_changing_its_ledger(
+    db_nullpool_engine: AsyncEngine, db_clean: None, prior_discovery: bool, case: str
+) -> None:
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    async with sessions() as session, session.begin():
+        tenant = await make_tenant(session)
+    store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
+    config = _config()
+    await store.configure(config, {"hubspot_access_token": "synthetic"})
+    source = LeadSource(
+        kind=LeadSourceKind.MANUAL if case == "manual" else LeadSourceKind.GMAIL,
+        channel_id="2" if case == "manual" else None,
+        mailbox=(
+            " "
+            if case == "blank_mailbox"
+            else "other@example.test"
+            if case == "other_mailbox"
+            else config.gmail_mailbox
+        )
+        if case != "manual"
+        else None,
+        message_id="undeliverable",
+    )
+    people = (
+        ()
+        if case == "no_people"
+        else ("",)
+        if case == "blank_person"
+        else ("8", "")
+        if case == "mixed_people"
+        else ("8",)
+    )
+    kind = " " if case == "blank_kind" else "legal"
+    before: tuple[str, datetime, bytes | None, str, datetime | None, UUID | None] | None = None
+    if prior_discovery:
+        async with sessions() as session, session.begin():
+            row = LeadMailboxMessageRecord(
+                tenant_id=tenant.id,
+                source_digest=store.digest_of(source),
+                mailbox_key="original",
+                encrypted_message_id=b"sealed-id",
+                disposition="discovered",
+                discovered_at=datetime.now(UTC),
+                expires_at=datetime.now(UTC) + timedelta(days=1),
+            )
+            session.add(row)
+            await session.flush()
+            before = (
+                row.disposition,
+                row.expires_at,
+                row.encrypted_message_id,
+                row.mailbox_key,
+                row.discovered_at,
+                row.intake_id,
+            )
+    with pytest.raises(ValueError, match="mail_hold_undeliverable"):
+        await store.capture_named_hold(config, source, kind, people)
+    async with sessions() as session:
+        row = await session.scalar(
+            select(LeadMailboxMessageRecord).where(
+                LeadMailboxMessageRecord.tenant_id == tenant.id,
+                LeadMailboxMessageRecord.source_digest == store.digest_of(source),
+            )
+        )
+        assert (
+            (
+                row.disposition,
+                row.expires_at,
+                row.encrypted_message_id,
+                row.mailbox_key,
+                row.discovered_at,
+                row.intake_id,
+            )
+            if row is not None
+            else None
+        ) == before
+        assert await session.scalar(select(func.count()).select_from(LeadNamedHold)) == 0
+
+
+@pytest.mark.fresh_schema
+async def test_named_hold_table_refuses_an_empty_recipient_list(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    async with db_nullpool_engine.begin() as connection:
+        await connection.run_sync(_install_named_hold_migration)
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    async with sessions() as session, session.begin():
+        tenant = await make_tenant(session)
+        session.add(
+            LeadMailboxMessageRecord(
+                tenant_id=tenant.id,
+                source_digest="mail",
+                mailbox_key="mailbox",
+                encrypted_message_id=b"id",
+                disposition="discovered",
+                discovered_at=datetime.now(UTC),
+                expires_at=datetime.now(UTC) + timedelta(days=1),
+            )
+        )
+    with pytest.raises(IntegrityError, match="ck_lead_named_holds_recipients"):
+        async with sessions() as session, session.begin():
+            session.add(
+                LeadNamedHold(
+                    tenant_id=tenant.id,
+                    source_digest="mail",
+                    encrypted_link=b"sealed",
+                    guild_id="1",
+                    kind="legal",
+                    recipient_ids=[],
+                    deliveries={},
+                    created_at=datetime.now(UTC),
+                    expires_at=datetime.now(UTC) + timedelta(days=1),
+                )
+            )
+
+
 async def test_named_hold_erasure_belongs_to_recipients(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
@@ -258,7 +393,7 @@ async def test_named_hold_erasure_belongs_to_recipients(
 async def test_main_accept_and_named_capture_cannot_both_represent_a_source(
     db_nullpool_engine: AsyncEngine, db_clean: None, first: str
 ) -> None:
-    """`IntakeStore.accept` is the unchanged real acceptance path from main at MAIN."""
+    """`IntakeStore.accept` is the real acceptance path, unchanged from main."""
     sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     async with sessions() as session, session.begin():
         tenant = await make_tenant(session)
@@ -286,7 +421,26 @@ async def test_main_accept_and_named_capture_cannot_both_represent_a_source(
 
     if first == "ordinary":
         await ordinary()
+        async with sessions() as session, session.begin():
+            await session.execute(
+                delete(LeadMailboxMessageRecord).where(
+                    LeadMailboxMessageRecord.tenant_id == tenant.id,
+                    LeadMailboxMessageRecord.source_digest == store.digest_of(source),
+                )
+            )
         await named()
+        async with sessions() as session:
+            assert (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(LeadMailboxMessageRecord)
+                    .where(
+                        LeadMailboxMessageRecord.tenant_id == tenant.id,
+                        LeadMailboxMessageRecord.source_digest == store.digest_of(source),
+                    )
+                )
+                == 0
+            )
     else:
         await named()
         with pytest.raises(NoResultFound):
@@ -309,12 +463,28 @@ async def test_main_accept_and_named_capture_cannot_both_represent_a_source(
 
 @pytest.mark.fresh_schema
 @pytest.mark.parametrize("prior_discovery", [False, True])
-async def test_main_accept_overlaps_named_capture_with_or_without_prior_ledger(
-    db_nullpool_engine: AsyncEngine, db_clean: None, prior_discovery: bool
+@pytest.mark.parametrize("first", ["ordinary", "named"])
+async def test_workflow_claim_keeps_opposite_mail_decisions_in_one_order(
+    db_nullpool_engine: AsyncEngine, db_clean: None, prior_discovery: bool, first: str
 ) -> None:
     sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
-    async with sessions() as session, session.begin():
+    async with sessions() as session:
         tenant = await make_tenant(session)
+        world = await make_world(
+            session,
+            {
+                "a": {"kind": "agent", "instructions": "Decide mail", "next": "f"},
+                "f": {"kind": "finish"},
+            },
+            "a",
+            tenant=tenant,
+        )
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    async with sessions() as session:
+        attempt = await workflow_runs.running_attempt(session, claimed.step.id)
+    assert attempt is not None
+    claim = MailboxClaim(claimed.step, attempt.id)
     fernet = build_multifernet((Fernet.generate_key().decode(),))
     store = IntakeStore(sessions, fernet, tenant.id)
     config = _config()
@@ -333,22 +503,74 @@ async def test_main_accept_overlaps_named_capture_with_or_without_prior_ledger(
         thread_content="Ordinary",
         reason="other",
     )
-    ready = asyncio.Event()
-    calls = 0
+    parked, release = asyncio.Event(), asyncio.Event()
+    first_pid: int | None = None
+    second_pid: int | None = None
 
-    async def start_together(_session: AsyncSession) -> None:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            ready.set()
-        await ready.wait()
+    def admitted(role: str) -> Callable[[AsyncSession], Awaitable[None]]:
+        async def before_decision(session: AsyncSession) -> None:
+            nonlocal first_pid, second_pid
+            pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            assert pid is not None
+            if role == first:
+                first_pid = pid
+            else:
+                second_pid = pid
+            await claim.require(sessions, transaction=session)
+            if role == first:
+                parked.set()
+                await release.wait()
 
-    competing = IntakeStore(sessions, fernet, tenant.id, before_decision=start_together)
-    capture = asyncio.create_task(competing.capture_named_hold(config, source, "legal", ("8",)))
-    ordinary = asyncio.create_task(competing.accept(config, submission, "9"))
-    async with hang_limit("competing mail decisions"):
-        results = await asyncio.gather(capture, ordinary, return_exceptions=True)
-    assert not all(isinstance(result, Exception) for result in results)
+        return before_decision
+
+    ordinary_store = IntakeStore(sessions, fernet, tenant.id, before_decision=admitted("ordinary"))
+    named_store = IntakeStore(sessions, fernet, tenant.id, before_decision=admitted("named"))
+    actions = {
+        "ordinary": lambda: ordinary_store.accept(config, submission, "9"),
+        "named": lambda: named_store.capture_named_hold(config, source, "legal", ("8",)),
+    }
+    second = "named" if first == "ordinary" else "ordinary"
+    first_work = asyncio.create_task(actions[first]())
+    async with hang_limit("first mail decision holds the workflow claim"):
+        await parked.wait()
+    second_work = asyncio.create_task(actions[second]())
+
+    async def workflow_blocked() -> bool:
+        if first_pid is None or second_pid is None:
+            return False
+        async with sessions() as watcher:
+            return bool(
+                await watcher.scalar(
+                    text("SELECT :first = ANY(pg_blocking_pids(:second))"),
+                    {"first": first_pid, "second": second_pid},
+                )
+            )
+
+    source_held = 0
+    try:
+        assert await eventually(workflow_blocked), "the second decision waits on the real claim"
+        assert second_pid is not None
+        async with sessions() as watcher:
+            source_held = await watcher.scalar(
+                text("""
+                    SELECT count(*) FROM pg_locks
+                    WHERE pid = :pid AND locktype = 'advisory' AND granted
+                """),
+                {"pid": second_pid},
+            )
+        assert source_held == 0, "a waiting claim must not hold the source lock"
+    finally:
+        if second_pid is not None and source_held:
+            second_work.cancel()
+            await asyncio.gather(second_work, return_exceptions=True)
+        release.set()
+    async with hang_limit("both mail decisions settle"):
+        results = await asyncio.gather(first_work, second_work, return_exceptions=True)
+    if first == "ordinary":
+        assert all(isinstance(result, IntakeRecord) for result in results), results
+    else:
+        assert results[0] is None
+        assert isinstance(results[1], NoResultFound), results
     async with sessions() as session:
         assert (
             await session.scalar(
@@ -394,6 +616,61 @@ async def test_downgrade_refuses_undelivered_named_holds_before_dropping(
             await connection.run_sync(downgrade)
     async with sessions() as session:
         assert await session.scalar(select(func.count()).select_from(LeadNamedHold)) == 1
+
+
+@pytest.mark.fresh_schema
+@pytest.mark.parametrize("last_state", ["sending", "refused"])
+async def test_downgrade_checks_each_delivery_and_keeps_tombstones(
+    db_nullpool_engine: AsyncEngine, db_clean: None, last_state: str
+) -> None:
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    async with sessions() as session, session.begin():
+        tenant = await make_tenant(session)
+    store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
+    config = _config()
+    await store.configure(config, {"hubspot_access_token": "synthetic"})
+    async with db_nullpool_engine.begin() as connection:
+        await connection.run_sync(_install_named_hold_migration)
+    source = LeadSource(
+        kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="downgrade"
+    )
+    await store.capture_named_hold(config, source, "legal", ("8", "10"))
+    async with sessions() as session, session.begin():
+        await session.execute(
+            update(LeadNamedHold)
+            .where(LeadNamedHold.tenant_id == tenant.id)
+            .values(deliveries={"8": {"state": "sent"}, "10": {"state": last_state}})
+        )
+
+    def downgrade(connection: Connection) -> None:
+        with Operations.context(MigrationContext.configure(connection)):
+            load_migration("named_mail_holds").downgrade()
+
+    if last_state == "sending":
+        with pytest.raises(RuntimeError, match="undelivered"):
+            async with db_nullpool_engine.begin() as connection:
+                await connection.run_sync(downgrade)
+        async with sessions() as session:
+            assert await session.scalar(select(func.count()).select_from(LeadNamedHold)) == 1
+    else:
+        async with db_nullpool_engine.begin() as connection:
+            await connection.run_sync(downgrade)
+        async with sessions() as session:
+            assert (
+                await session.scalar(
+                    text("SELECT to_regclass(current_schema() || '.lead_named_holds')")
+                )
+                is None
+            )
+            ledger = await session.scalar(
+                select(LeadMailboxMessageRecord).where(
+                    LeadMailboxMessageRecord.tenant_id == tenant.id,
+                    LeadMailboxMessageRecord.source_digest == store.digest_of(source),
+                )
+            )
+            assert (
+                ledger is not None and ledger.disposition == "expired" and ledger.intake_id is None
+            )
 
 
 @pytest.mark.fresh_schema
@@ -445,11 +722,13 @@ async def test_downgrade_waits_for_an_overlapping_capture(
             sessions, blocker=blocker_pid, work=capture, boundary="capture insert"
         )
         rollback = asyncio.create_task(run_downgrade())
-        async with hang_limit("downgrade waits for capture"):
-            while True:
-                async with sessions() as watcher:
-                    waiting = await watcher.scalar(
-                        text("""
+        waiting: str | None = None
+
+        async def downgrade_waiting() -> bool:
+            nonlocal waiting
+            async with sessions() as watcher:
+                waiting = await watcher.scalar(
+                    text("""
                         SELECT query FROM pg_stat_activity
                         WHERE wait_event_type = 'Lock'
                           AND (
@@ -460,10 +739,11 @@ async def test_downgrade_waits_for_an_overlapping_capture(
                           )
                         LIMIT 1
                     """)
-                    )
-                if waiting:
-                    break
-                await asyncio.sleep(0.01)
+                )
+            return waiting is not None
+
+        assert await eventually(downgrade_waiting)
+    assert waiting is not None
     assert waiting.startswith("LOCK TABLE lead_named_holds"), waiting
     assert capture is not None and rollback is not None
     async with hang_limit("capture finishes before downgrade checks"):
@@ -543,6 +823,8 @@ async def test_main_scanner_submit_and_health_cannot_expose_a_named_hold(
         )
         assert failed_insert is None, "main's error path cannot put a reason in health"
     assert await store.health() == health, "the blocked old write leaves no public trace"
+    await store.record_failure(source, "old_release_submit_refused")
+    assert await store.health() == health, "main's ORM failure writer leaves no public trace"
     assert await _main_public_selection(store) == ({}, 0, 0, 0, 0, 0)
     await store.purge(datetime.now(UTC) + timedelta(days=91))
     async with sessions() as session:
@@ -631,37 +913,98 @@ async def test_capture_refuses_expired_discovery_before_purge(
             )
             .values(expires_at=datetime(1970, 1, 1, tzinfo=UTC))
         )
+    async with sessions() as session:
+        before = await session.scalar(
+            select(LeadMailboxMessageRecord).where(
+                LeadMailboxMessageRecord.tenant_id == tenant.id,
+                LeadMailboxMessageRecord.source_digest == store.digest_of(source),
+            )
+        )
+        assert before is not None
+        original = (
+            before.disposition,
+            before.expires_at,
+            before.encrypted_message_id,
+            before.mailbox_key,
+        )
     with pytest.raises(ValueError, match="mail_already_settled"):
         await store.capture_named_hold(config, source, "legal", ("8",))
     async with sessions() as session:
         assert await session.scalar(select(func.count()).select_from(LeadNamedHold)) == 0
+        after = await session.scalar(
+            select(LeadMailboxMessageRecord).where(
+                LeadMailboxMessageRecord.tenant_id == tenant.id,
+                LeadMailboxMessageRecord.source_digest == store.digest_of(source),
+            )
+        )
+        assert after is not None
+        assert (
+            after.disposition,
+            after.expires_at,
+            after.encrypted_message_id,
+            after.mailbox_key,
+        ) == original
 
 
-async def test_capture_checks_expiry_after_decision_locks(
+async def test_capture_checks_expiry_after_waiting_for_the_ledger_row(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
     sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     async with sessions() as session, session.begin():
         tenant = await make_tenant(session)
-    fernet = build_multifernet((Fernet.generate_key().decode(),))
-    store = IntakeStore(sessions, fernet, tenant.id)
+    store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
     config = _config()
     await store.configure(config, {"hubspot_access_token": "synthetic"})
     source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="edge")
     await _main_record_discovered(store, config, source.message_id)
-
-    async def expire_during_decision(session: AsyncSession) -> None:
+    instant = datetime.now(UTC)
+    expiry = instant + timedelta(minutes=1)
+    async with sessions() as session, session.begin():
         await session.execute(
             update(LeadMailboxMessageRecord)
             .where(
                 LeadMailboxMessageRecord.tenant_id == tenant.id,
                 LeadMailboxMessageRecord.source_digest == store.digest_of(source),
             )
-            .values(expires_at=datetime.now(UTC))
+            .values(expires_at=expiry)
+        )
+    async with sessions() as scanner, scanner.begin():
+        blocker_pid = await scanner.scalar(text("SELECT pg_backend_pid()"))
+        row = await scanner.scalar(
+            select(LeadMailboxMessageRecord)
+            .where(
+                LeadMailboxMessageRecord.tenant_id == tenant.id,
+                LeadMailboxMessageRecord.source_digest == store.digest_of(source),
+            )
+            .with_for_update()
+        )
+        assert row is not None and blocker_pid is not None
+        capture = asyncio.create_task(
+            store.capture_named_hold(config, source, "legal", ("8",), clock=lambda: instant)
         )
 
-    deciding = IntakeStore(sessions, fernet, tenant.id, before_decision=expire_during_decision)
+        async def waiting_on_scanner() -> bool:
+            async with sessions() as watcher:
+                return bool(
+                    await watcher.scalar(
+                        text("""
+                            SELECT count(*) FROM pg_stat_activity
+                            WHERE :pid = ANY(pg_blocking_pids(pid))
+                        """),
+                        {"pid": blocker_pid},
+                    )
+                )
+
+        assert await eventually(waiting_on_scanner)
+        instant += timedelta(minutes=2)
     with pytest.raises(ValueError, match="mail_already_settled"):
-        await deciding.capture_named_hold(config, source, "legal", ("8",))
+        await capture
     async with sessions() as session:
         assert await session.scalar(select(func.count()).select_from(LeadNamedHold)) == 0
+        row = await session.scalar(
+            select(LeadMailboxMessageRecord).where(
+                LeadMailboxMessageRecord.tenant_id == tenant.id,
+                LeadMailboxMessageRecord.source_digest == store.digest_of(source),
+            )
+        )
+        assert row is not None and row.disposition == "discovered" and row.expires_at == expiry

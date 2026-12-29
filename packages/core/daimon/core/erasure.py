@@ -588,6 +588,7 @@ ERASABLE: tuple[Erasable, ...] = (
     by_user(
         "lead_named_holds",
         lambda s, pp: lead_intake.erase_named_holds_for_user(s, pp.tenant_id, pp.external_id),
+        "discord",
         count=lambda s, pp: lead_intake.count_named_holds_for_user(s, pp.tenant_id, pp.external_id),
     ),
     by_user(

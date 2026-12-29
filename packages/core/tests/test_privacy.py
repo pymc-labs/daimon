@@ -1096,6 +1096,9 @@ async def test_named_hold_preview_and_purge_follow_each_recipient(
         await make_platform_principal(
             db_session, platform="discord", external_id=user, tenant=tenant, account=account
         )
+    await make_platform_principal(
+        db_session, platform="slack", external_id="8", tenant=tenant, account=first
+    )
     digest = uuid.uuid4().hex
     now = datetime.now(UTC)
     db_session.add(

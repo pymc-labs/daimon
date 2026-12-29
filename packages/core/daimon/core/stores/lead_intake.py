@@ -36,6 +36,7 @@ from daimon.core.lead_intake import (
     LeadEffectState,
     LeadProgress,
     LeadSource,
+    LeadSourceKind,
     LeadSubmission,
     captured_here,
     normalize_project,
@@ -418,6 +419,8 @@ class IntakeStore:
         source: LeadSource,
         kind: str,
         people: tuple[str, ...],
+        *,
+        clock: Callable[[], datetime] | None = None,
     ) -> IntakeRecord | None:
         """Settle the ledger and save only a sealed link and fixed people in one transaction."""
         digest = self.digest_of(source)
@@ -426,28 +429,6 @@ class IntakeStore:
             if self._before_decision is not None:
                 await self._before_decision(session)
             await self._lock_source(session, digest)
-            now = datetime.now(UTC)
-            ordinary = (
-                await session.execute(
-                    select(LeadIntakeRecord.id, LeadIntakeRecord.status).where(
-                        LeadIntakeRecord.tenant_id == self.tenant_id,
-                        LeadIntakeRecord.source_digest == digest,
-                    )
-                )
-            ).first()
-            await session.execute(
-                insert(LeadMailboxMessageRecord)
-                .values(
-                    tenant_id=self.tenant_id,
-                    source_digest=digest,
-                    mailbox_key=self.mailbox_key(config),
-                    encrypted_message_id=self.seal(source.message_id),
-                    disposition="discovered",
-                    discovered_at=now,
-                    expires_at=now + timedelta(days=config.retention_days),
-                )
-                .on_conflict_do_nothing(index_elements=["tenant_id", "source_digest"])
-            )
             ledger = (
                 await session.execute(
                     select(LeadMailboxMessageRecord)
@@ -457,13 +438,37 @@ class IntakeStore:
                     )
                     .with_for_update()
                 )
-            ).scalar_one()
+            ).scalar_one_or_none()
+            ordinary = (
+                await session.execute(
+                    select(LeadIntakeRecord.id, LeadIntakeRecord.status).where(
+                        LeadIntakeRecord.tenant_id == self.tenant_id,
+                        LeadIntakeRecord.source_digest == digest,
+                    )
+                )
+            ).first()
+            now = clock() if clock is not None else datetime.now(UTC)
+            if (
+                source.kind != LeadSourceKind.GMAIL
+                or not source.mailbox
+                or not source.mailbox.strip()
+                or source.mailbox.strip().casefold() != config.gmail_mailbox.strip().casefold()
+                or not source.message_id.strip()
+                or not config.guild_id.strip()
+                or not kind.strip()
+                or not people
+                or any(not person.strip() for person in people)
+            ):
+                raise ValueError("mail_hold_undeliverable")
             if ordinary is not None:
                 existing_id = ordinary.id
-                await self._settle(session, digest, ordinary.id, ordinary.status)
-            elif ledger.intake_id is not None:
+                if ledger is not None:
+                    await self._settle(session, digest, ordinary.id, ordinary.status)
+            elif ledger is not None and ledger.intake_id is not None:
                 existing_id = ledger.intake_id
-            elif ledger.disposition != "discovered" or ledger.expires_at <= now:
+            elif ledger is not None and (
+                ledger.disposition != "discovered" or ledger.expires_at <= now
+            ):
                 exists = await session.scalar(
                     select(LeadNamedHold.source_digest).where(
                         LeadNamedHold.tenant_id == self.tenant_id,
@@ -473,10 +478,44 @@ class IntakeStore:
                 if exists is None:
                     raise ValueError("mail_already_settled")
             else:
+                if ledger is None:
+                    retains_until = now + timedelta(days=config.retention_days)
+                    if retains_until <= now:
+                        raise ValueError("mail_hold_undeliverable")
+                    await session.execute(
+                        insert(LeadMailboxMessageRecord)
+                        .values(
+                            tenant_id=self.tenant_id,
+                            source_digest=digest,
+                            mailbox_key=self.mailbox_key(config),
+                            encrypted_message_id=self.seal(source.message_id),
+                            disposition="discovered",
+                            discovered_at=now,
+                            expires_at=retains_until,
+                        )
+                        .on_conflict_do_nothing(index_elements=["tenant_id", "source_digest"])
+                    )
+                    ledger = (
+                        await session.execute(
+                            select(LeadMailboxMessageRecord)
+                            .where(
+                                LeadMailboxMessageRecord.tenant_id == self.tenant_id,
+                                LeadMailboxMessageRecord.source_digest == digest,
+                            )
+                            .with_for_update()
+                        )
+                    ).scalar_one()
+                    now = clock() if clock is not None else datetime.now(UTC)
+                    if (
+                        ledger.disposition != "discovered"
+                        or ledger.intake_id is not None
+                        or ledger.expires_at <= now
+                    ):
+                        raise ValueError("mail_already_settled")
+                retains_until = ledger.expires_at
                 # Main's seen_source treats only an expired ledger row without a record
                 # as seen. Use that ordinary tombstone so an older scanner cannot put
                 # this unread message id in its scan result during a rolling deploy.
-                retains_until = ledger.expires_at
                 session.add(
                     LeadNamedHold(
                         tenant_id=self.tenant_id,
