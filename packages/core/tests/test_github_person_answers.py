@@ -5,12 +5,16 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from daimon.core import github_person_answers
 from daimon.core._models import (
     Account,
     AccountGitHubLink,
@@ -270,6 +274,80 @@ async def test_switching_github_account_fetches_within_pair_pause(
             session, tenant_id=tenant, accounts={person: 9002}, repo_ids={6101}
         )
     assert answers[(person, 6101)].level == "write"
+
+
+async def test_an_earlier_identity_check_cannot_replace_the_new_accounts_answer(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker, repos=1)
+    api = GitHubUsers(
+        logins={9001: "account-one", 9002: "account-two"},
+        installations={INSTALLATION: {6101: "private"}},
+        permissions={(6101, 9001): "read", (6101, 9002): "write"},
+    )
+    instant = datetime.now(UTC)
+    clock = [instant]
+
+    class CheckClock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            assert tz is UTC
+            return clock[0]
+
+    monkeypatch.setattr(github_person_answers, "datetime", CheckClock)
+    first_identity_read = asyncio.Event()
+    resume_first = asyncio.Event()
+    first_session = True
+
+    @asynccontextmanager
+    async def session_after_identity() -> AsyncIterator[AsyncSession]:
+        nonlocal first_session
+        pause = first_session
+        first_session = False
+        async with committing_sessionmaker() as session:
+            yield session
+        if pause:
+            first_identity_read.set()
+            await resume_first.wait()
+
+    class PausingSessions:
+        def __call__(self) -> object:
+            return session_after_identity()
+
+        def begin(self) -> object:
+            return committing_sessionmaker.begin()
+
+    sessions = cast(async_sessionmaker[AsyncSession], PausingSessions())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        first = asyncio.create_task(
+            ensure(
+                sessions, _settings(), None, tenant, agent, person, mode="on", wait=None, http=http
+            )
+        )
+        try:
+            async with hang_limit("first check to read the old identity"):
+                await first_identity_read.wait()
+            async with committing_sessionmaker.begin() as session:
+                await external_ids.link(
+                    session,
+                    tenant_id=tenant,
+                    account_id=person,
+                    tie=ExternalId("github", "9002", "imported", label="account-two"),
+                )
+            clock[0] = instant + timedelta(seconds=1)
+            await ensure(
+                sessions, _settings(), None, tenant, agent, person, mode="on", wait=None, http=http
+            )
+            clock[0] = instant + timedelta(seconds=2)
+        finally:
+            resume_first.set()
+            await first
+    async with committing_sessionmaker() as session:
+        answers, _ = await github_user_access.load(
+            session, tenant_id=tenant, accounts={person: 9002}, repo_ids={6101}
+        )
+    assert answers[(person, 6101)].level == "write"
+    assert answers[(person, 6101)].checked_at == instant + timedelta(seconds=1)
 
 
 async def test_switching_back_to_a_recent_account_fetches_again(

@@ -385,6 +385,7 @@ async def ensure(
     if config.github_app.app_id is None or config.github_app.private_key is None:
         return
     account = asker if isinstance(asker, uuid.UUID) else None
+    instant = now or datetime.now(UTC)
     async with sessions() as session:
         identity = await resolve(session, account_id=account) if account is not None else None
     active_user_id = (
@@ -400,7 +401,6 @@ async def ensure(
     token = current[1]
     key = (pair, token)
     task = _fills.get(key)
-    instant = now or datetime.now(UTC)
     ended = _finished.get(pair)
     if (
         task is None

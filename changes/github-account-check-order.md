@@ -1,0 +1,1 @@
+- **GitHub account checks keep the current answer.** When a person switches GitHub accounts while checks overlap, an earlier check cannot replace the new account's answer and leave the request waiting.
