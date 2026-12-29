@@ -51,10 +51,13 @@ async def _show_failure(interaction: discord.Interaction, error: Exception) -> N
             await interaction.response.edit_message(view=change_card(_CONTROL_FAILED))
 
 
+def bold(name: str) -> str:
+    return f"**{discord.utils.escape_markdown(name)}**"
+
+
 def named(agent: str, server: str) -> str:
     """An agent and its server, as every sentence here says them."""
-    bold = discord.utils.escape_markdown
-    return f"**{bold(agent)}** in **{bold(server)}**"
+    return f"{bold(agent)} in {bold(server)}"
 
 
 def talking_to(agent: str, server: str) -> str:

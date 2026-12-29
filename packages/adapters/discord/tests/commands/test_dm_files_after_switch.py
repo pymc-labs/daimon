@@ -6,7 +6,6 @@ import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
-from daimon.adapters.discord.commands import direct_messages as module
 from daimon.adapters.discord.output_delivery import deliver_session_outputs
 from daimon.core.membership import Membership
 from daimon.testing.hang_limit import hang_limit
@@ -152,7 +151,11 @@ async def test_files_kept_back_by_a_failed_check_are_told_once_under_the_answer(
     before = msg.channel.send.await_count
     await _sweep(real_dm)
     (told,) = msg.channel.send.await_args_list[before:]
-    assert sent_text(told) == module._FILES_UNSENT_NOTICE
+    server = f"**Server {real_dm.tenants[0].external_id}**"
+    assert sent_text(told) == (
+        f"I couldn't check that you're still in {server}, so this answer's files weren't sent."
+        "\n\nAsk for them again in a minute."
+    )
     answer = kept[told.kwargs["reference"].message_id]
     assert answer.content.startswith("private answer"), "under the answer it is about"
     assert not _with_file(kept) and len(files.files) == 2, "nothing goes out unchecked"

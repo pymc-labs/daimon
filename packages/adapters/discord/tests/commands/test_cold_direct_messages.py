@@ -514,6 +514,14 @@ async def test_generic_notice_does_not_skip_later_eligible_discovery(
     )
 
 
+def _unchecked(tenant):
+    """What a person is told when their conversation's server can't be asked about them."""
+    server = f"**Server {tenant.external_id}**"
+    return (
+        f"I couldn't check that you're still in {server}.\n\nSend your message again in a minute."
+    )
+
+
 @pytest.mark.parametrize("checkpoint", ["discovery", "admission"])
 async def test_unknown_prevents_assuming_only_verified_candidate(
     db_session_factory, monkeypatch, checkpoint
@@ -532,7 +540,7 @@ async def test_unknown_prevents_assuming_only_verified_candidate(
         monkeypatch.setattr(module, "admit_cold_dm", unverified)
     msg = message()
     await cog.on_message(msg)
-    assert sent_text(msg.channel.send.await_args) == module._MEMBERSHIP_NOTICE
+    assert sent_text(msg.channel.send.await_args) == module._SERVERS_UNCHECKED_NOTICE
     assert not any(msg.channel.send.await_args.kwargs["allowed_mentions"].to_dict().values())
     reply.assert_not_awaited()
     assert await conversation(db_session_factory) is None
@@ -620,7 +628,7 @@ async def test_unavailable_or_revoked_active_conversation_never_discovers_other_
     msg.channel.send.assert_awaited_once()
     said = sent_text(msg.channel.send.await_args)
     if membership is None:
-        assert said == module._MEMBERSHIP_NOTICE
+        assert said == _unchecked(tenants[0])
     else:
         assert said == module._REFUSED_NOTICE  # which names no server
         view = msg.channel.send.await_args.kwargs["view"]
@@ -632,7 +640,7 @@ async def test_unavailable_or_revoked_active_conversation_never_discovers_other_
 async def test_membership_refusal_ends_the_posted_dm_card_without_a_second_message(
     db_session_factory, monkeypatch
 ):
-    cog, _, _, reply = await setup(db_session_factory, monkeypatch)
+    cog, tenants, _, reply = await setup(db_session_factory, monkeypatch)
     monkeypatch.setattr(module, "debounce_seconds", AsyncMock(return_value=0.0))
     await cog.on_message(message())
     row = await conversation(db_session_factory)
@@ -662,7 +670,7 @@ async def test_membership_refusal_ends_the_posted_dm_card_without_a_second_messa
     assert cards[0].ended
     edited = asked.channel.send.return_value.edit
     edited.assert_awaited_once()
-    assert sent_text(edited.await_args) == module._MEMBERSHIP_NOTICE
+    assert sent_text(edited.await_args) == _unchecked(tenants[0])
 
 
 async def test_switch_creates_empty_scope_without_replaying_text(db_session_factory, monkeypatch):
