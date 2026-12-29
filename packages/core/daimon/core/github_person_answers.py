@@ -277,10 +277,12 @@ async def _list_visibility(github: GitHub, installation_id: int) -> dict[int, Vi
 
 
 _fills: dict[
-    tuple[asyncio.AbstractEventLoop, uuid.UUID, uuid.UUID, uuid.UUID | None], asyncio.Task[None]
+    tuple[asyncio.AbstractEventLoop, uuid.UUID, uuid.UUID, uuid.UUID | None, int | None],
+    asyncio.Task[None],
 ] = {}
 _finished: dict[
-    tuple[asyncio.AbstractEventLoop, uuid.UUID, uuid.UUID, uuid.UUID | None], datetime
+    tuple[asyncio.AbstractEventLoop, uuid.UUID, uuid.UUID, uuid.UUID | None, int | None],
+    datetime,
 ] = {}
 
 
@@ -384,10 +386,20 @@ async def ensure(
     if config.github_app.app_id is None or config.github_app.private_key is None:
         return
     account = asker if isinstance(asker, uuid.UUID) else None
-    key = (asyncio.get_running_loop(), tenant_id, agent_id, account)
+    async with sessions() as session:
+        identity = await resolve(session, account_id=account) if account is not None else None
+    active_user_id = (
+        identity.github_user_id if identity is not None and identity.status == "active" else None
+    )
+    key = (asyncio.get_running_loop(), tenant_id, agent_id, account, active_user_id)
     task = _fills.get(key)
     instant = now or datetime.now(UTC)
-    if task is None and (ended := _finished.get(key)) is not None and instant - ended < _PAIR_PAUSE:
+    if (
+        active_user_id is not None
+        and task is None
+        and (ended := _finished.get(key)) is not None
+        and instant - ended < _PAIR_PAUSE
+    ):
         return
     if task is None:
         started = asyncio.get_running_loop().time()
@@ -405,9 +417,10 @@ async def ensure(
                     now=instant,
                 )
             finally:
-                _finished[key] = instant + timedelta(
-                    seconds=asyncio.get_running_loop().time() - started
-                )
+                if active_user_id is not None:
+                    _finished[key] = instant + timedelta(
+                        seconds=asyncio.get_running_loop().time() - started
+                    )
                 _fills.pop(key, None)
 
         task = asyncio.create_task(run_fill())
