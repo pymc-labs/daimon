@@ -31,6 +31,8 @@ daimon leads policy TENANT_UUID --route course=CHANNEL_ID:USER_ID
 
 A routed enquiry is recorded with its route name and posted in that route's channel. Its email is archived; no CRM record is created. The owner and destination must be able to access the private thread.
 
+If one sender causes repeated held notices for unread mail parts, add that sender with `--inbox-sender`. Their mail stays unread without a notice.
+
 ## Modes and cutover
 
 Intake starts in `capture` mode. It stores verified submissions without posting to Discord, changing CRM records or archiving email. Review the configuration, confirm that no other intake system is processing the same mailbox, then set the mode to `active`.
@@ -99,7 +101,9 @@ The workflow reads new messages with `lead_intake_resume`, then obtains original
 
 The intake skill rejects unrelated or unsafe mail as `other`, with a short reason. Core verifies the source identity, mailbox, and the cited enquirer and company evidence before recording work. Ambiguous identities wait for review. If the sender or company cannot be established from the message, the record waits for a person and is not posted or archived.
 
-Accepted leads are posted in a private channel thread. The dossier may include research, translation and a draft reply. Only configured user IDs can be pinged, and attachments are discarded. Daimon archives email after the dossier is posted. A mail classified as `other` that says little and carries a document is held for a person and left unread, rather than archived. Other non-lead messages are marked read and archived when recorded, unless the policy keeps the sender's mail in the inbox.
+Accepted leads are posted in a private channel thread. The dossier may include research, translation and a draft reply. Only configured user IDs can be pinged, and attachments are discarded. Daimon archives email after the dossier is posted.
+
+A mail classified as `other` is held unread when it contains a part the deciding step could not read. Images, calendar invites, signatures, keys and contact cards do not trigger this hold when their type is known and any file name agrees. A contract sent as a photo is judged from the mail's text alone. Other non-lead mail is marked read and archived when recorded, unless the policy keeps its sender's mail in the inbox.
 
 A later message from an address already associated with a lead still on record joins that lead's thread and creates no CRM record. A manual registration or another team's enquiry starts a separate thread. Company domains, contact addresses and project descriptions are matched conservatively. Conflicting matches wait for a human selection.
 

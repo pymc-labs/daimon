@@ -24,9 +24,9 @@ from daimon.core.lead_intake import (
     PROVIDER_NOTICE,
     ROUTE_CLOSED,
     SENT_ELSEWHERE,
-    SPARSE_DOCUMENT,
     TEXT_LIMIT,
     TOO_LONG,
+    UNREAD_MAIL_PART,
     CapturedRoute,
     DraftClassification,
     IntakeBusy,
@@ -67,7 +67,7 @@ from daimon.core.lead_intake_access import (
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_source import EmailAttachment, is_provider_account_notice
 from daimon.core.stores.lead_intake import IntakeStore
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ValidationError
 
 log = structlog.get_logger()
 
@@ -75,7 +75,6 @@ log = structlog.get_logger()
 class VerifiedSource(BaseModel):
     source: LeadSource
     text: str
-    visible_body: str | None = Field(default=None, exclude=True)
     recipients: tuple[str, ...] = ()
     attachments: tuple[EmailAttachment, ...] = ()
     # Reconstructed headers/text only; attachments are never retained.
@@ -760,13 +759,6 @@ class IntakeService:
         elif draft.outcome == DraftClassification.NEEDS_PERSON:
             held = (draft.reason or "").strip() or "The agent says a person must see it"
         elif (
-            gmail
-            and draft.outcome == DraftClassification.OTHER
-            and any(attachment.is_document for attachment in verified.attachments)
-            and (verified.visible_body is None or len(verified.visible_body.strip()) <= 100)
-        ):
-            held = SPARSE_DOCUMENT
-        elif (
             draft.is_lead
             and draft.outcome != DraftClassification.ROUTED  # another team's own address
             and gmail
@@ -781,6 +773,14 @@ class IntakeService:
             held = TOO_LONG
         lead = draft.is_lead and held is None
         policy = await self.store.policy()
+        if (
+            gmail
+            and draft.outcome == DraftClassification.OTHER
+            and held is None
+            and not policy.keeps_in_inbox(verified.sender_address)
+            and any(attachment.counts_for_hold for attachment in verified.attachments)
+        ):
+            held = UNREAD_MAIL_PART
         route = policy.route(draft.route) if draft.outcome == DraftClassification.ROUTED else None
         if lead and draft.outcome == DraftClassification.ROUTED:
             if route is None:

@@ -7,8 +7,7 @@ from email import policy
 from email.message import Message
 from email.parser import BytesParser
 from email.utils import getaddresses, parseaddr
-from html.parser import HTMLParser
-from typing import Any, cast
+from typing import cast
 
 #: Senders of the mail provider's own notices about the mailbox's account: security alerts,
 #: recovery and sign-in changes. A person must see such mail, whatever the model decides.
@@ -24,117 +23,62 @@ class EmailAttachment:
     kind: str
 
     @property
-    def is_document(self) -> bool:
-        return self.kind in {
-            "application/pdf",
-            "application/msword",
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "application/vnd.oasis.opendocument.text",
-        } or (self.name or "").casefold().endswith((".pdf", ".doc", ".docx", ".odt"))
-
-
-class _VisibleHTML(HTMLParser):
-    """Measure displayed words separately; the model still receives main's exact text."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.parts: list[str] = []
-        self.hidden = 0
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in {"head", "script", "style", "template"}:
-            self.hidden += 1
-        elif tag in {
-            "br",
-            "hr",
-            "p",
-            "div",
-            "li",
-            "tr",
-            "td",
-            "th",
-            "section",
-            "blockquote",
-        } or tag in {f"h{i}" for i in range(1, 7)}:
-            self.parts.append(" ")
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag in {"head", "script", "style", "template"}:
-            self.hidden = max(0, self.hidden - 1)
-        elif tag in {"p", "div", "li", "tr", "td", "th", "section", "blockquote"} or tag in {
-            f"h{i}" for i in range(1, 7)
+    def counts_for_hold(self) -> bool:
+        """Ignore only a listed type with a matching file name, if named."""
+        kind = self.kind.casefold()
+        name = (self.name or "").casefold()
+        ignored: str | None = None
+        if kind.startswith("image/"):
+            ignored = "image"
+        elif kind in {"text/calendar", "text/x-vcalendar", "application/ics"}:
+            ignored = "calendar"
+        elif kind in {
+            "application/pgp-signature",
+            "application/pkcs7-signature",
+            "application/x-pkcs7-signature",
+            "application/pgp-keys",
         }:
-            self.parts.append(" ")
+            ignored = "signature_or_key"
+        elif kind in {"text/vcard", "text/x-vcard", "text/directory"}:
+            ignored = "contact"
+        if ignored is None:
+            return True
+        if not name:
+            return False
+        suffixes = {
+            "image": (
+                ".png",
+                ".jpg",
+                ".jpeg",
+                ".gif",
+                ".webp",
+                ".svg",
+                ".bmp",
+                ".heic",
+                ".avif",
+                ".ico",
+            ),
+            "calendar": (".ics", ".ical"),
+            "signature_or_key": (".asc", ".sig", ".p7s", ".pem", ".key"),
+            "contact": (".vcf", ".vcard"),
+        }
+        return not name.endswith(suffixes[ignored])
 
-    def handle_data(self, data: str) -> None:
-        if not self.hidden:
-            self.parts.append(data)
 
-
-def _text_part(part: Message) -> str | None:
-    payload = part.get_payload(decode=True)
-    if not isinstance(payload, bytes):
-        return None
-    try:
-        return payload.decode(part.get_content_charset() or "utf-8", errors="replace")
-    except LookupError:
-        return payload.decode("utf-8", errors="replace")
-
-
-def _visible_body(part: Message) -> str | None:
-    """One visible body for the sparse-document floor, independent of decoded text."""
-    if (
+def _pruned_from_text(part: Message) -> bool:
+    """The decoder and hold rule share this boundary; pruned content is never read."""
+    return (
         part.get_content_disposition() == "attachment"
         or part.get_filename() is not None
         or part.get_content_maintype() == "message"
-    ):
-        return None
-    if part.is_multipart():
-        children = part.get_payload()
-        if not isinstance(children, list):
-            return None
-        messages = [
-            cast("Message[Any, Any]", child)
-            for child in cast("list[object]", children)
-            if isinstance(child, Message)
-        ]
-        if part.get_content_type() == "multipart/alternative":
-            plain = [
-                value
-                for child in messages
-                if child.get_content_type() == "text/plain"
-                if (value := _visible_body(child)) and value.strip()
-            ]
-            if plain:
-                return plain[0]
-            alternatives = [
-                value
-                for child in messages
-                if child.get_content_type() != "text/plain"
-                if (value := _visible_body(child)) and value.strip()
-            ]
-            return alternatives[0] if alternatives else None
-        pieces = [value for child in messages if (value := _visible_body(child)) is not None]
-        return "\n".join(pieces) if pieces else None
-    kind = part.get_content_type()
-    if kind not in {"text/plain", "text/html"}:
-        return None
-    value = _text_part(part)
-    if value is None or kind == "text/plain":
-        return value
-    try:
-        parser = _VisibleHTML()
-        parser.feed(value)
-        return " ".join("".join(parser.parts).split())
-    except Exception:
-        return None
+        or (not part.is_multipart() and part.get_content_type() not in {"text/plain", "text/html"})
+    )
 
 
 @dataclass(frozen=True)
 class EmailEvidence:
     text: str
     recipients: frozenset[str]
-    visible_body: str | None = None
     attachments: tuple[EmailAttachment, ...] = ()
     #: The outer From display name and address, and the Subject, as the headers say.
     sender_name: str = ""
@@ -175,11 +119,7 @@ def decode_email(raw: str) -> EmailEvidence:
     def collect(part: Message) -> None:
         # Attachment containers must prune their whole subtree, including .eml
         # bodies whose descendants have no disposition or filename themselves.
-        if (
-            part.get_content_disposition() == "attachment"
-            or part.get_filename() is not None
-            or part.get_content_maintype() == "message"
-        ):
+        if _pruned_from_text(part):
             attachment(part)
             return
         if part.is_multipart():
@@ -188,6 +128,10 @@ def decode_email(raw: str) -> EmailEvidence:
                 for child in cast("list[object]", children):
                     if isinstance(child, Message):
                         collect(cast("Message", child))
+                    else:
+                        attachment(part)  # a broken child cannot be decoded
+            else:
+                attachment(part)  # a declared multipart body that cannot be walked
             return
         if part.get_content_type() in ("text/plain", "text/html"):
             payload = part.get_payload(decode=True)
@@ -197,6 +141,8 @@ def decode_email(raw: str) -> EmailEvidence:
                 except LookupError:  # a charset Python does not know: read it as UTF-8
                     text = payload.decode("utf-8", errors="replace")
                 parts.append(text)
+            else:
+                attachment(part)  # an unreadable text payload is not an archive candidate
         else:
             attachment(part)
 
@@ -215,7 +161,6 @@ def decode_email(raw: str) -> EmailEvidence:
     return EmailEvidence(
         text=headers + "\n\n" + "\n\n".join(parts),
         recipients=recipients,
-        visible_body=_visible_body(message),
         attachments=tuple(attachments),
         sender_name=" ".join(sender_name.split()),
         sender_address=sender_address.casefold(),

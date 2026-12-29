@@ -1,1 +1,0 @@
-- **Document-only mail stays unread.** When a mail classified as other says little and carries a document, lead intake holds it for a person instead of archiving it. Leads, existing holds and other mail keep their usual paths.

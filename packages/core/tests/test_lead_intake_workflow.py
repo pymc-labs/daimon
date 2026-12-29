@@ -1914,23 +1914,37 @@ async def test_a_routed_enquiry_keeps_its_route_whatever_another_release_or_the_
 
 
 @pytest.mark.parametrize(
-    ("classification", "body", "kind", "held"),
+    ("classification", "kind", "name", "kept", "held"),
     [
-        ("other", "See attached", "application/pdf", True),
-        ("other", "A long visible explanation " * 12, "application/pdf", False),
-        ("other", "See attached", "image/png", False),
-        ("needs_person", "See attached", "application/pdf", True),
-        ("project", "See attached", "application/pdf", False),
+        ("other", "application/pdf", "terms.pdf", False, True),
+        ("other", "application/rtf", "terms.rtf", False, True),
+        ("other", "application/octet-stream", "terms.rtf", False, True),
+        ("other", "message/rfc822", None, False, True),
+        ("other", "application/x-unknown", "data.bin", False, True),
+        ("other", "image/png", "terms.pdf", False, True),
+        ("other", "application/pdf", "photo.png", False, True),
+        ("other", "image/png", "photo.png", False, False),
+        ("other", "text/calendar", "invite.ics", False, False),
+        ("other", "application/pgp-signature", "signature.asc", False, False),
+        ("other", "application/pgp-keys", "key.asc", False, False),
+        ("other", "text/vcard", "person.vcf", False, False),
+        ("other", None, None, False, False),
+        ("other", "application/pdf", "terms.pdf", True, False),
+        ("needs_person", "application/pdf", "terms.pdf", False, True),
+        ("project", "application/pdf", "terms.pdf", False, False),
     ],
 )
-async def test_only_short_document_mail_classed_other_uses_existing_hold(
+async def test_other_mail_with_an_unread_part_uses_existing_hold_only_if_archive_was_due(
     lead_sessions: async_sessionmaker[AsyncSession],
     classification: str,
-    body: str,
-    kind: str,
+    kind: str | None,
+    name: str | None,
+    kept: bool,
     held: bool,
 ) -> None:
     store, service, ports = await setup(lead_sessions, "active")
+    if kept:
+        await store.set_policy(IntakePolicy(inbox_senders=("@synthetic.example",)))
 
     class MailPorts(FakePorts):
         async def source(
@@ -1939,30 +1953,24 @@ async def test_only_short_document_mail_classed_other_uses_existing_hold(
             verified = await super().source(config, source, actor_id)
             return verified.model_copy(
                 update={
-                    "visible_body": body,
-                    "attachments": (
-                        EmailAttachment(
-                            name="terms.pdf" if kind == "application/pdf" else "photo.png",
-                            kind=kind,
-                        ),
-                    ),
+                    "attachments": (EmailAttachment(name=name, kind=kind),) if kind else (),
                 }
             )
 
-    mail_ports = MailPorts(ports.source_text)
+    mail_ports = MailPorts(ports.source_text + " A detailed ordinary message." * 20)
     service = IntakeService(store, mail_ports, noop, authorize_read=readable)
     result = await service.submit(draft(classification), "7")
     assert is_held(result) is held
     if classification == "other" and held:
         assert result.submission is not None and result.submission.reason == (
-            "A document attached to a short mail needs a person"
+            "A mail part could not be read by lead intake"
         )
         assert mail_ports.writes == []
     elif classification == "other":
-        assert mail_ports.writes == ["archive"]
+        assert mail_ports.writes == ([] if kept else ["archive"])
     elif classification == "needs_person":
         assert result.submission is not None and result.submission.reason != (
-            "A document attached to a short mail needs a person"
+            "A mail part could not be read by lead intake"
         )
     else:
         assert result.submission is not None and result.submission.needs_person is False
