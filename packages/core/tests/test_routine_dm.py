@@ -12,7 +12,12 @@ from daimon.core.routine_delivery import delivery_target, destination_shape_erro
 from daimon.core.routines import has_private_output
 from daimon.core.rule_views import routine_destination_channel
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.routines import create_routine, record_result, update_routine
+from daimon.core.stores.routines import (
+    PrivateRequester,
+    create_routine,
+    record_result,
+    update_routine,
+)
 from daimon.testing.factories import make_tenant
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -148,6 +153,7 @@ async def test_later_restricted_source_allows_leaving_dm(
     )
     if private:
         fields["private"] = False
+        fields["private_asking"] = PrivateRequester("owner", row.created_by_user_id or "", True)
     updated = await update_routine(
         db_session, row.id, tenant_id=row.tenant_id,
         edited_by=row.created_by_user_id, **fields,
@@ -299,6 +305,7 @@ async def test_unknown_legacy_dm_source_cannot_be_switched_to_private(db_session
             edited_by=row.created_by_user_id,
             tenant_id=row.tenant_id,
             private=True,
+            private_asking=PrivateRequester("owner", row.created_by_user_id or "", True),
         )
 
 

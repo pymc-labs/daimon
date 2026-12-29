@@ -491,7 +491,7 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
             )
         return
     try:
-        url, _ = await approve_with_connect(
+        url, changed = await approve_with_connect(
             runtime.sessionmaker,
             settings=runtime.settings,
             tenant_id=tenant_id,
@@ -515,6 +515,9 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
         )
     except ValueError as error:
         await refusal(error)
+        return
+    if not changed:
+        await respond("This request is unavailable.", error=True)
         return
     await respond(WAITING.text, url=url if modal else None)
     if not modal:

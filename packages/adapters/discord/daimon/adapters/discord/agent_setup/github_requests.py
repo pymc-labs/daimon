@@ -458,7 +458,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
             )
         return True
     try:
-        url, _ = await approve_with_connect(
+        url, changed = await approve_with_connect(
             runtime.sessionmaker,
             settings=runtime.settings,
             tenant_id=request.tenant_id,
@@ -478,6 +478,9 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         )
     except ValueError as error:
         await refusal(error)
+        return True
+    if not changed:
+        await reply("This request is unavailable.")
         return True
     from daimon.adapters.discord.agent_setup.github_home import connect_button
 

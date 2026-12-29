@@ -9,8 +9,8 @@ from __future__ import annotations
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0310_github_person_request"
-down_revision: str | None = "0309_github_person_answers"
+revision: str = "0311_github_person_request"
+down_revision: str | None = "0310_dm_card_shown"
 branch_labels: str | None = None
 depends_on: str | None = None
 

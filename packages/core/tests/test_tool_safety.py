@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 from daimon.core.defaults.mcp_merge import DAIMON_MCP_SERVER_NAME
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url
+from daimon.core.stores.agent_daimon_tools import enabled_daimon_tools
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
     COMPUTE_APPROVAL_TOOLS,
@@ -484,6 +485,75 @@ def test_a_disabled_daimon_toolset_keeps_add_skill_disabled() -> None:
             )
         )
     ], "confirmation gates must not enable a disabled toolset"
+
+
+_CONNECTION_ASKS = {"make_change", "use_my_connections"}
+
+
+@pytest.mark.parametrize(
+    ("listed", "added"),
+    [
+        ({"post": True, "call_tool": True}, _CONNECTION_ASKS),
+        ({"post": True}, set[str]()),
+        ({"post": True, "call_tool": False}, set[str]()),
+        ({"call_tool": True, "make_change": False}, {"use_my_connections"}),
+    ],
+    ids=["reaches-the-rest", "sees-only-its-list", "proxy-off", "one-turned-off-by-hand"],
+)
+def test_a_toolset_listed_by_name_with_call_tool_also_lists_the_connection_asks(
+    listed: dict[str, bool], added: set[str]
+) -> None:
+    """`call_tool` reaches `use_tool` but always refuses these two, so an agent that lists
+    its tools by name could find them and never run them."""
+    allow = {"type": "always_allow"}
+    stored = [
+        {
+            "type": "mcp_toolset",
+            "mcp_server_name": DAIMON_SERVER_NAME,
+            "default_config": {"enabled": False, "permission_policy": allow},
+            "configs": [
+                {"name": name, "enabled": enabled, "permission_policy": allow}
+                for name, enabled in listed.items()
+            ],
+        }
+    ]
+    trusted = frozenset({DAIMON_SERVER_NAME})
+    out = session_tools_for_policy(_ON, stored, trusted_servers=trusted)
+    assert out is not None
+    assert enabled_daimon_tools(out) == {name for name, on in listed.items() if on} | added, (
+        "nothing else is turned on, and the server lists exactly these"
+    )
+    assert all(has_confirmation_gate(out, tool_name=name) for name in added)
+    assert session_tools_for_policy(_ON, out, trusted_servers=trusted) is None, "settled"
+
+
+@pytest.mark.parametrize(
+    ("server", "policy"),
+    [(DAIMON_SERVER_NAME, OPEN_TOOL_SAFETY), ("old-alias", _ON)],
+    ids=["tool-safety-off", "an-older-server-name"],
+)
+def test_the_connection_asks_stay_off_where_no_later_step_could_agree(
+    server: str, policy: ToolSafetyPolicy
+) -> None:
+    """With tool safety off only some sessions ask on these tools, and their lists must match.
+    The steps that turn them off (connections off, an unattended run) know one server name."""
+    stored = [
+        {
+            "type": "mcp_toolset",
+            "mcp_server_name": server,
+            "default_config": {"enabled": False},
+            "configs": [{"name": "call_tool", "enabled": True}],
+        }
+    ]
+    out = session_tools_for_policy(
+        policy,
+        stored,
+        trusted_servers=frozenset({server}),
+        confirmed_tools=frozenset(CARDED_TOOLS),
+    )
+    assert out is not None
+    on = {config["name"] for config in out[0]["configs"] if config["enabled"]}
+    assert on == {"call_tool"}
 
 
 def test_publish_tools_ask_only_in_a_session_that_asks_before_publishing() -> None:
