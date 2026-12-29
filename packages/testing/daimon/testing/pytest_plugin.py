@@ -139,6 +139,18 @@ def room_admission_db_budget(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
+def approval_card_work_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Leave room for real database work in tests of approval-card callers."""
+    monkeypatch.setattr("daimon.adapters.discord.room_write_approval._EDIT_BUDGET_S", 60.0)
+
+
+@pytest.fixture
+def fast_dm_fence_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check a lost fence promptly; this also bounds each DB ping and cleanup."""
+    monkeypatch.setattr("daimon.core.direct_messages._FENCE_CHECK_S", 0.05)
+
+
+@pytest.fixture
 def fire_error_write_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     """Give the write of a failed run room on a slow machine; no test waits this limit out."""
     monkeypatch.setattr("daimon.core.fire.failure.FIRE_ERROR_WRITE_TIMEOUT_S", 10.0)

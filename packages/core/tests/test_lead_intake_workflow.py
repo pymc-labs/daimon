@@ -7,6 +7,7 @@ import contextlib
 import json
 from collections.abc import AsyncIterator, Sized
 from datetime import UTC, datetime, timedelta
+from email.message import EmailMessage
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -62,6 +63,7 @@ from daimon.core.lead_intake_service import (
     SubmitRefused,
     VerifiedSource,
 )
+from daimon.core.lead_source import EmailAttachment, _part_counts_for_hold, _part_hold_facts
 from daimon.core.membership import Membership
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.lead_intake import IntakeStore, erase_actor, routine_execution
@@ -1910,6 +1912,143 @@ async def test_a_routed_enquiry_keeps_its_route_whatever_another_release_or_the_
     ports.replay_safe = lambda effect: effect.step != "deal"  # type: ignore[method-assign]
     done = await service.resume(stuck.id)
     assert done.status == "completed" and "deal" not in ports.writes
+
+
+@pytest.mark.parametrize(
+    ("classification", "kind", "name", "kept", "held"),
+    [
+        ("other", "application/pdf", "terms.pdf", False, True),
+        ("other", "application/rtf", "terms.rtf", False, True),
+        ("other", "application/octet-stream", "terms.rtf", False, True),
+        ("other", "message/rfc822", None, False, True),
+        ("other", "application/x-unknown", "data.bin", False, True),
+        ("other", "image/png", "terms.pdf", False, True),
+        ("other", "application/pdf", "photo.png", False, True),
+        ("other", "image/png", "photo.png", False, False),
+        ("other", "text/calendar", "invite.ics", False, False),
+        ("other", "application/pgp-signature", "signature.asc", False, False),
+        ("other", "application/pgp-keys", "key.asc", False, False),
+        ("other", "text/vcard", "person.vcf", False, False),
+        ("other", None, None, False, False),
+        ("other", "application/pdf", "terms.pdf", True, False),
+        ("other", "application/pdf", "provider.pdf", False, True),
+        ("needs_person", "application/pdf", "terms.pdf", False, True),
+        ("project", "application/pdf", "terms.pdf", False, False),
+    ],
+)
+async def test_other_mail_with_an_unread_part_uses_existing_hold_only_if_archive_was_due(
+    lead_sessions: async_sessionmaker[AsyncSession],
+    classification: str,
+    kind: str | None,
+    name: str | None,
+    kept: bool,
+    held: bool,
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    if kept:
+        await store.set_policy(IntakePolicy(inbox_senders=("@synthetic.example",)))
+
+    class MailPorts(FakePorts):
+        async def source(
+            self, config: IntakeConfig, source: LeadSource, actor_id: str | None
+        ) -> VerifiedSource:
+            verified = await super().source(config, source, actor_id)
+            items = (EmailAttachment(name=name, kind=kind),) if kind else ()
+            part = EmailMessage()
+            if kind:
+                part["Content-Type"] = kind
+            if name:
+                part["Content-Disposition"] = f'attachment; filename="{name}"'
+            return verified.model_copy(
+                update={
+                    "attachments": items,
+                    "has_unread_part_to_hold": bool(kind)
+                    and _part_counts_for_hold(_part_hold_facts(part), pruned=True),
+                }
+            )
+
+    mail_ports = MailPorts(ports.source_text + " A detailed ordinary message." * 20)
+    if name == "provider.pdf":
+        mail_ports.sender = ("Provider", "no-reply@accounts.google.com")
+    service = IntakeService(store, mail_ports, noop, authorize_read=readable)
+    result = await service.submit(draft(classification), "7")
+    assert is_held(result) is held
+    if classification == "other" and held:
+        assert result.submission is not None and result.submission.reason == (
+            "A notice from the mail provider about this account"
+            if name == "provider.pdf"
+            else "A mail part could not be read by lead intake"
+        )
+        assert mail_ports.writes == []
+    elif classification == "other":
+        assert mail_ports.writes == ([] if kept else ["archive"])
+    elif classification == "needs_person":
+        assert result.submission is not None and result.submission.reason != (
+            "A mail part could not be read by lead intake"
+        )
+    else:
+        assert result.submission is not None and result.submission.needs_person is False
+
+
+async def test_capture_mode_does_not_hold_or_notify_for_an_unread_part(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, _, ports = await setup(lead_sessions, "capture")
+    await store.set_policy(IntakePolicy(owner_user_ids=("400",)))
+
+    class MailPorts(FakePorts):
+        async def source(
+            self, config: IntakeConfig, source: LeadSource, actor_id: str | None
+        ) -> VerifiedSource:
+            verified = await super().source(config, source, actor_id)
+            return verified.model_copy(
+                update={
+                    "attachments": (EmailAttachment(name="terms.pdf", kind="application/pdf"),),
+                    "has_unread_part_to_hold": True,
+                }
+            )
+
+    service = IntakeService(store, MailPorts(ports.source_text), noop, authorize_read=readable)
+    record = await service.submit(draft("other"), "7")
+    assert not is_held(record)
+    assert record.submission is not None and not record.submission.needs_person
+    assert not record.archive_due
+    assert not await due_lead_notices(lead_sessions, store.fernet, now=datetime.now(UTC))
+
+
+async def test_unread_part_uses_the_real_held_notice_without_mail_details(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, _, ports = await setup(lead_sessions, "active")
+    await store.set_policy(IntakePolicy(owner_user_ids=("400",)))
+    secret_text = "Private mail content that must stay out of the notice"
+    secret_name = "private-contract.pdf"
+
+    class MailPorts(FakePorts):
+        async def source(
+            self, config: IntakeConfig, source: LeadSource, actor_id: str | None
+        ) -> VerifiedSource:
+            verified = await super().source(config, source, actor_id)
+            return verified.model_copy(
+                update={
+                    "attachments": (EmailAttachment(name=secret_name, kind="application/pdf"),),
+                    "has_unread_part_to_hold": True,
+                }
+            )
+
+    service = IntakeService(
+        store, MailPorts(ports.source_text + secret_text), noop, authorize_read=readable
+    )
+    record = await service.submit(draft("other"), "7")
+    assert is_held(record)
+    notices = await due_lead_notices(lead_sessions, store.fernet, now=datetime.now(UTC))
+    assert len(notices) == 1
+    notice = notices[0]
+    assert notice.facts == ("A mail part could not be read by lead intake.",)
+    assert notice.recipient_ids == ("400",)
+    assert notice.link is not None and "immutable-1" in notice.link[1]
+    shown = notice.text + notice.link[0] + notice.link[1]
+    assert secret_text not in shown and secret_name not in shown
 
 
 async def test_a_route_guards_its_channel_and_the_sales_channel(
