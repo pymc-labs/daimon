@@ -122,7 +122,7 @@ async def deliver_personal_denial_card(
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return True
-        if platform == "slack" and link_url:
+        if platform == "slack":
             client = await slack_web_client(runtime, team_id=workspace_id)
             await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
                 channel=parent_channel_id,

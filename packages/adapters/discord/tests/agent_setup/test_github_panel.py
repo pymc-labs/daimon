@@ -21,7 +21,63 @@ from daimon.adapters.discord.commands.github import GitHubCog
 from daimon.core.discord_card import component_text
 from daimon.core.github_panel import GrantsPanel, RepoChoice
 from daimon.core.roster import RosterAgent
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_new_repo_notices import NewRepoNotice, NewRepoNoticeGroup
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("off", "on"))
+async def test_member_personal_link_page_follows_workspace_switch(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    mode: str,
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id="123")
+        account = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, tenant=tenant, account=account, platform="discord", external_id="7"
+        )
+        if mode == "on":
+            await set_feature_value(
+                session,
+                tenant_id=tenant.id,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value="on",
+                set_by=None,
+                surface="cli",
+            )
+    state = PanelState(
+        roster=[],
+        selected=None,
+        account_id=account.id,
+        guild_id=123,
+        channel_id=456,
+        is_admin=False,
+    )
+    runtime = SimpleNamespace(
+        sessionmaker=committing_sessionmaker,
+        settings=SimpleNamespace(mcp=SimpleNamespace(app_root_url="https://mcp.test")),
+    )
+    view = GitHubHomeView(state, runtime=runtime, allowed_user_id=7)  # type: ignore[arg-type]
+    interaction = SimpleNamespace(
+        guild_id=123,
+        guild=None,
+        user=SimpleNamespace(id=7),
+        response=SimpleNamespace(send_message=AsyncMock()),
+    )
+    await view._on_personal_link(interaction)  # type: ignore[arg-type]
+    sent = interaction.response.send_message.await_args.kwargs
+    assert sent["ephemeral"] is True
+    words = "\n".join(component_text(sent["view"].to_components()))
+    if mode == "off":
+        assert "Ask a server admin to connect GitHub." in words
+    else:
+        assert "Connect GitHub." in words
+        assert "/oauth/github/link/" in str(sent["view"].to_components())
 
 
 async def test_discord_repo_read_rechecks_external_and_admin_actor(

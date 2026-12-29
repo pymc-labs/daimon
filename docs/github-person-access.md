@@ -21,5 +21,8 @@ When a request needs a repository Daimon cannot reach for that person, it explai
 the gap in the conversation. In Discord and Slack, the person can choose **Link
 GitHub** and sign in with their own account. Daimon continues the waiting request
 when the check finishes. A person can also open the GitHub page and link before
-making a request. In Teams or the web app, ask an admin to connect the person's
-GitHub username.
+making a request. In Teams, ask an admin to connect the person's GitHub username.
+
+<!-- knowledge: web -->
+In the web app, ask an admin to connect the person's GitHub username.
+<!-- /knowledge -->

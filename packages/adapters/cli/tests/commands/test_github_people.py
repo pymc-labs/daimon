@@ -2,18 +2,140 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import getpass
+import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
+from cryptography.fernet import Fernet
+from daimon.adapters.cli.commands import github as github_command
 from daimon.adapters.cli.commands.github import _pair_target, _pairing_line
+from daimon.core.config import CryptoSettings, DatabaseSettings, GithubAppSettings, Settings
 from daimon.core.stores import github_person_identity
+from daimon.core.stores.accounts import set_role
+from daimon.core.stores.domain import FeatureTarget, Role
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.github_access_requests import get_request, request_access
 from daimon.testing.factories import (
     make_account,
+    make_agent_github_grant,
+    make_cli_principal,
+    make_github_account_access,
+    make_github_app_installation,
+    make_github_repo_facts,
     make_platform_principal,
     make_tenant,
+    make_tenant_github_repo,
     mark_principal_foreign,
 )
-from sqlalchemy.ext.asyncio import AsyncSession
+from pydantic import PostgresDsn, SecretStr
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+@pytest.mark.asyncio
+async def test_cli_pair_continues_a_saved_personal_request(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    fresh = datetime.now(UTC) + timedelta(seconds=2)
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        admin = await make_account(session, tenant=tenant)
+        person = await make_account(session, tenant=tenant)
+        await set_role(session, admin.id, Role.ADMIN)
+        await make_cli_principal(
+            session,
+            os_user=getpass.getuser(),
+            tenant=tenant,
+            account=admin,
+        )
+        await make_platform_principal(
+            session,
+            tenant=tenant,
+            account=person,
+            platform="discord",
+            external_id="member",
+        )
+        agent_id = uuid.uuid4()
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        await make_github_app_installation(
+            session,
+            installation_id=71,
+            account_login="sample",
+            repo_full_names=["sample/repo"],
+            github_repo_full_names=["sample/repo"],
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=101,
+            full_name="sample/repo",
+            installation_id=71,
+        )
+        await make_agent_github_grant(
+            session,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            repo_id=101,
+        )
+        await make_github_repo_facts(
+            session,
+            tenant_id=tenant.id,
+            repo_id=101,
+            checked_at=fresh,
+        )
+        await make_github_account_access(
+            session,
+            tenant_id=tenant.id,
+            account_id=person.id,
+            repo_id=101,
+            checked_at=fresh,
+            github_user_id=42,
+        )
+        request = await request_access(
+            session,
+            tenant_id=tenant.id,
+            requester_account_id=person.id,
+            requester_platform_user_id="member",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="thread",
+            agent_id=agent_id,
+            ma_agent_id="agent",
+            agent_name="Helper",
+            repo_name="sample/repo",
+            requested_work="Continue the task",
+            is_admin=False,
+            waits_for="person",
+        )
+    key = Fernet.generate_key().decode()
+    settings = Settings.model_validate(
+        {
+            "database": DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
+            "github_app": GithubAppSettings(),
+            "crypto": CryptoSettings(keys=(SecretStr(key),)),
+        }
+    )
+    await github_command._pair_verified_person(
+        committing_sessionmaker,
+        settings,
+        tenant=tenant.id,
+        account=None,
+        platform="discord",
+        user="member",
+        github_id=42,
+        login="member-gh",
+    )
+    async with committing_sessionmaker() as session:
+        saved = await get_request(session, tenant_id=tenant.id, request_id=request.id)
+        assert saved is not None and saved.status == "ready"
 
 
 async def test_cli_pair_list_and_unpair_show_a_number_without_a_missing_name(

@@ -3546,6 +3546,9 @@ RUNS_NO_AGENT = frozenset(
         "_drain_pending_usage",
         "_poll_compute_tasks",
         "_refresh_github_app_sessions",
+        # Queues a wake for a settled personal wait; the chat adapter runs the turn.
+        # See test_scheduler_ignores_admin_requests_when_switch_off.
+        "_resume_github_requests",
         "_send_held_owner_notices",
         "_settle_promo_credit",
         "_sweep_compute",

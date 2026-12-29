@@ -254,6 +254,7 @@ async def tenants_with_open_requests(session: AsyncSession) -> list[uuid.UUID]:
             select(GitHubAccessRequest.tenant_id)
             .where(
                 GitHubAccessRequest.status.in_(_ACTIVE),
+                GitHubAccessRequest.waits_for == "person",
                 GitHubAccessRequest.expires_at > datetime.now(UTC),
                 GitHubAccessRequest.tenant_id.in_(live_tenant_ids()),
             )
@@ -281,6 +282,7 @@ async def resume_settled(
                 await session.scalars(
                     select(GitHubAccessRequest).where(
                         GitHubAccessRequest.tenant_id == tenant_id,
+                        GitHubAccessRequest.waits_for == "person",
                         GitHubAccessRequest.status.in_(_ACTIVE),
                         GitHubAccessRequest.expires_at > datetime.now(UTC),
                     )
@@ -299,6 +301,17 @@ async def resume_settled(
     for request in pending:
         try:
             if request.waits_for == "person":
+                from daimon.core.features.staged import github_person_mode
+                from daimon.core.stores.github_person_identity import resolve as resolve_person
+
+                async with sessions() as session:
+                    identity = await resolve_person(
+                        session, account_id=request.requester_account_id
+                    )
+                    if await github_person_mode(session, tenant_id, request.agent_id) != "on":
+                        continue
+                if identity is None or identity.status == "broken":
+                    continue
                 reach = await reach_for_request(
                     sessions,
                     settings,

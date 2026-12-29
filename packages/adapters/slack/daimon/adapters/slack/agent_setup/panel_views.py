@@ -457,6 +457,7 @@ def build_agents_view(
     meta: PanelMetadata,
     is_admin: bool,
     is_platform_admin: bool = False,
+    github_for_members: bool = False,
     attributions: Mapping[uuid.UUID, str],
     channel_id: str,
     routed_agent_names: Collection[str] | None = None,
@@ -501,7 +502,7 @@ def build_agents_view(
     )
     elements.append(_button(action_id=ACTION_NEW, label=NEW_AGENT_LABEL))
     elements.append(_button(action_id=ACTION_ROUTING, label=ROUTING_LABEL))
-    if is_platform_admin:
+    if is_platform_admin or github_for_members:
         elements.append(_button(action_id=ACTION_GITHUB_CONNECT, label="🐙 GitHub"))
     blocks.append({"type": "actions", "elements": elements})
     blocks.extend(_pager_blocks(page, meta=meta))

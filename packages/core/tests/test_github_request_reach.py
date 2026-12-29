@@ -13,7 +13,7 @@ from daimon.core._models import (
     GitHubUserLink,
     TenantGitHubRepo,
 )
-from daimon.core.features.staged import github_person_mode
+from daimon.core.features.staged import github_person_mode, personal_link_enabled
 from daimon.core.github_panel import load_request_grants_panel
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.domain import FeatureTarget
@@ -21,7 +21,6 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access import NoPerson, RequestReach, request_repositories
 from daimon.core.stores.github_app_installations import upsert
 from daimon.core.stores.github_person_identity import pair
-from daimon.core.stores.github_personal_links import personal_link_enabled
 from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -68,8 +67,7 @@ def _levels(reach: RequestReach) -> dict[int, str]:
 
 async def test_personal_link_button_follows_agent_switch(db_session: AsyncSession) -> None:
     tenant = await make_tenant(db_session)
-    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-example")
-    assert not await personal_link_enabled(db_session, tenant_id=tenant.id, agent_ids={agent_id})
+    assert not await personal_link_enabled(db_session, tenant_id=tenant.id)
     await set_feature_value(
         db_session,
         tenant_id=tenant.id,
@@ -79,7 +77,18 @@ async def test_personal_link_button_follows_agent_switch(db_session: AsyncSessio
         set_by=None,
         surface="cli",
     )
-    assert await personal_link_enabled(db_session, tenant_id=tenant.id, agent_ids={agent_id})
+    assert await personal_link_enabled(db_session, tenant_id=tenant.id)
+    workspace = await make_tenant(db_session)
+    await set_feature_value(
+        db_session,
+        tenant_id=workspace.id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="on",
+        set_by=None,
+        surface="cli",
+    )
+    assert await personal_link_enabled(db_session, tenant_id=workspace.id)
 
 
 async def test_switch_off_keeps_grant_levels_without_person_answers(

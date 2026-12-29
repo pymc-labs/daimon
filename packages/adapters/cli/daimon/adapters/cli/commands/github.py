@@ -13,7 +13,7 @@ from anthropic import AsyncAnthropic
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.flags import JSON_OPTION
 from daimon.adapters.cli.output import emit_rows
-from daimon.core.config import load_settings
+from daimon.core.config import Settings, load_settings
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.errors import UserFacingError
@@ -703,6 +703,49 @@ async def _people_admin(session: AsyncSession, tenant: uuid.UUID) -> uuid.UUID:
     return admin_id
 
 
+async def _pair_verified_person(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    *,
+    tenant: uuid.UUID,
+    account: uuid.UUID | None,
+    platform: str | None,
+    user: str | None,
+    github_id: int,
+    login: str,
+) -> None:
+    async with sessionmaker.begin() as session:
+        admin_id = await _people_admin(session, tenant)
+        target = await _pair_target(
+            session,
+            tenant_id=tenant,
+            account_id=account,
+            platform=platform,
+            user_id=user,
+        )
+        await github_person_identity.pair(
+            session,
+            tenant_id=tenant,
+            account_id=target,
+            platform=platform,
+            platform_user_id=user,
+            github_user_id=github_id,
+            login=login,
+            made_by=admin_id,
+        )
+    if target is not None:
+        keys = tuple(secret.get_secret_value() for secret in settings.crypto.keys)
+        if keys:
+            await resume_settled(
+                sessionmaker,
+                settings,
+                build_multifernet(keys),
+                tenant,
+                target,
+                wait=30,
+            )
+
+
 def _run_people_command(
     tenant: uuid.UUID,
     action: Literal["pair", "list", "unpair"],
@@ -772,36 +815,16 @@ def _run_people_command(
                 github_id, login = await github_person_identity.lookup_username(
                     http, username=username, app_token=token
                 )
-            async with sessionmaker.begin() as session:
-                admin_id = await _people_admin(session, tenant)
-                target = await _pair_target(
-                    session,
-                    tenant_id=tenant,
-                    account_id=account,
-                    platform=platform,
-                    user_id=user,
-                )
-                await github_person_identity.pair(
-                    session,
-                    tenant_id=tenant,
-                    account_id=target,
-                    platform=platform,
-                    platform_user_id=user,
-                    github_user_id=github_id,
-                    login=login,
-                    made_by=admin_id,
-                )
-            if target is not None:
-                keys = tuple(secret.get_secret_value() for secret in settings.crypto.keys)
-                if keys:
-                    await resume_settled(
-                        sessionmaker,
-                        settings,
-                        build_multifernet(keys),
-                        tenant,
-                        target,
-                        wait=30,
-                    )
+            await _pair_verified_person(
+                sessionmaker,
+                settings,
+                tenant=tenant,
+                account=account,
+                platform=platform,
+                user=user,
+                github_id=github_id,
+                login=login,
+            )
             console.print(f"Paired GitHub account @{login} ({github_id}).")
         finally:
             await engine.dispose()

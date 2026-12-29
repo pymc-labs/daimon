@@ -314,6 +314,11 @@ def test_agents_view_connect_github_is_admin_only() -> None:
     member_view = build_agents_view(roster, is_admin=False, is_platform_admin=False, **shared)
     delegate_view = build_agents_view(roster, is_admin=True, is_platform_admin=False, **shared)
     assert delegate_view == member_view
+    member_with_personal_link = build_agents_view(
+        roster, is_admin=False, is_platform_admin=False, github_for_members=True, **shared
+    )
+    assert "agent_setup__github_connect" in _action_ids(member_with_personal_link)
+    assert "agent_setup__github_connect" not in _action_ids(member_view)
     admin_actions = admin_view["blocks"][-1]["elements"]
     assert admin_actions[-1]["action_id"] == "agent_setup__github_connect"
     admin_actions.pop()

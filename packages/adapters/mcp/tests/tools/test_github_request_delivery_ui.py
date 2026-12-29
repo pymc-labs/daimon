@@ -128,6 +128,20 @@ async def test_known_denial_delivers_without_a_request(
         sent = client.chat_postEphemeral.await_args.kwargs
         assert sent["user"] == "person"
         assert "https://private.example/link" in str(sent["blocks"])
+        assert await delivery_module.deliver_personal_denial_card(
+            runtime,  # type: ignore[arg-type]
+            platform="slack",
+            workspace_id="workspace",
+            parent_channel_id="100",
+            thread_id="200",
+            platform_user_id="person",
+            account_id=uuid.uuid4(),
+            link_url=None,
+        )
+        assert client.chat_postEphemeral.await_count == 2
+        assert client.chat_postEphemeral.await_args.kwargs["text"] == (
+            delivery_module.person_denial_card().text
+        )
 
 
 @pytest.mark.asyncio
@@ -162,8 +176,10 @@ async def test_slack_admin_visibility_requires_private_channel_membership(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("platform", ["discord", "slack"])
+@pytest.mark.parametrize("card_kind", ["repo", "link"])
 async def test_request_card_stays_at_origin_without_dm(
     platform: str,
+    card_kind: str,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -191,12 +207,13 @@ async def test_request_card_stays_at_origin_without_dm(
         session_factory=committing_sessionmaker,
         settings=SimpleNamespace(discord=SimpleNamespace(bot_token=SecretStr("token"))),
     )
-    card = RequestCard(
+    repo_card = RequestCard(
         "Let ResearchBot use private/repo?\nCan: Read and write.",
         "Connect and add",
         (),
         names_repos=True,
     )
+    card = requests_module.person_wait_card("no_tie") if card_kind == "link" else repo_card
     if platform == "discord":
 
         class Thread:
@@ -229,14 +246,21 @@ async def test_request_card_stays_at_origin_without_dm(
         recipient_account_id=account.id,
         platform_user_id="person",
         card=card,
+        link_url="https://private.example/link" if card_kind == "link" else None,
     )
     if platform == "discord":
         client.fetch_user.assert_not_awaited()
         assert "private/repo" not in _card_words(Thread.send.await_args.kwargs)
+        if card_kind == "link":
+            assert "Link GitHub" in _card_words(Thread.send.await_args.kwargs)
     else:
         client.chat_postEphemeral.assert_awaited_once()
         client.conversations_open.assert_not_awaited()
         client.chat_postMessage.assert_not_awaited()
+        if card_kind == "link":
+            assert "https://private.example/link" in str(
+                client.chat_postEphemeral.await_args.kwargs
+            )
 
 
 @pytest.mark.asyncio

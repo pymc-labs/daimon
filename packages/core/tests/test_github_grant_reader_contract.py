@@ -35,6 +35,7 @@ INVENTORY_PROJECTION_CALLERS = {
 PLATFORM_INVENTORY_GATES = {
     "packages/adapters/discord/daimon/adapters/discord/agent_setup/details_view.py",
     "packages/adapters/discord/daimon/adapters/discord/agent_setup/github_home.py",
+    "packages/adapters/slack/daimon/adapters/slack/agent_setup/actions.py",
     "packages/adapters/slack/daimon/adapters/slack/agent_setup/github_repos_actions.py",
     "packages/adapters/teams/daimon/adapters/teams/setup_panel.py",
 }
@@ -379,6 +380,36 @@ def test_platforms_share_the_manager_inventory_gate() -> None:
         )
     }
     assert observed == PLATFORM_INVENTORY_GATES
+
+
+def test_slack_github_home_fetches_agents_before_its_database_session() -> None:
+    path = ROOT / "packages/adapters/slack/daimon/adapters/slack/agent_setup/actions.py"
+    tree = ast.parse(path.read_text())
+    home = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "github_home_view"
+    )
+    provider_calls = [
+        node.lineno
+        for node in ast.walk(home)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "list_agents_by_tenant"
+    ]
+    database_sessions = [
+        node.lineno
+        for node in ast.walk(home)
+        if isinstance(node, ast.AsyncWith)
+        and any(
+            isinstance(item.context_expr, ast.Call)
+            and isinstance(item.context_expr.func, ast.Attribute)
+            and item.context_expr.func.attr == "sessionmaker"
+            for item in node.items
+        )
+    ]
+    assert len(provider_calls) == 1 and len(database_sessions) == 1
+    assert provider_calls[0] < database_sessions[0]
 
 
 def test_inventory_gate_requires_a_manager_when_a_person_is_present() -> None:

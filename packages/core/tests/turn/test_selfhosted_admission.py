@@ -413,11 +413,15 @@ async def test_a_converted_agents_first_turn_makes_its_environment_record(
     at_anthropic = ma_environment(id="env_ws", name="default", tenant_id=tenant.id)
     assert at_anthropic.config.type == "cloud"
     if network == "limited":
-        at_anthropic.config.networking = BetaLimitedNetwork(
-            type="limited",
-            allowed_hosts=["example.com"],
-            allow_mcp_servers=False,
-            allow_package_managers=False,
+        at_anthropic.config = at_anthropic.config.model_copy(
+            update={
+                "networking": BetaLimitedNetwork(
+                    type="limited",
+                    allowed_hosts=["example.com"],
+                    allow_mcp_servers=False,
+                    allow_package_managers=False,
+                )
+            }
         )
     router = MARouter()
     router.add_environment_list(at_anthropic)

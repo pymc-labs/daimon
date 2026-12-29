@@ -75,6 +75,16 @@ def _back(platform: str, workspace_id: str) -> str:
     return "In Slack, run <code>/github</code>."
 
 
+def checking_request_card(login: str) -> RequestCard:
+    """Keep the waiting request cancellable while GitHub access is checked."""
+    return RequestCard(
+        f"Linked as @{login}. Daimon is checking your access; "
+        "your request continues when that is done.",
+        None,
+        ("Cancel request",),
+    )
+
+
 def build_personal_link_routes(
     *,
     settings: Settings,
@@ -482,11 +492,7 @@ def build_personal_link_routes(
                 link_url: str | None = None
                 card = RequestCard(f"✓ Linked as @{login}", None)
                 if waiting.id not in resumed_ids and waiting.waits_for == "person":
-                    card = RequestCard(
-                        f"Linked as @{login}. Daimon is checking your access; "
-                        "your request continues when that is done.",
-                        None,
-                    )
+                    card = checking_request_card(login)
                 elif waiting.id not in resumed_ids:
                     async with sessionmaker.begin() as session:
                         link_url = await mint_link(

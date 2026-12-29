@@ -48,6 +48,7 @@ from daimon.core.stores.github_access_requests import (
     resume_settled,
     set_status,
     shared_card_mention_allowed,
+    tenants_with_open_requests,
 )
 from daimon.core.stores.github_person_identity import pair
 from daimon.core.stores.github_request_actions import (
@@ -181,6 +182,133 @@ async def test_default_request_keeps_admin_wait_and_limit(db_session: AsyncSessi
             requested_work="Continue task",
             is_admin=False,
         )
+
+
+@pytest.mark.asyncio
+async def test_scheduler_ignores_admin_requests_when_switch_off(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    asker = await make_account(db_session, tenant=tenant)
+    await request_access(
+        db_session,
+        tenant_id=tenant.id,
+        requester_account_id=asker.id,
+        requester_platform_user_id="person",
+        platform="discord",
+        parent_channel_id="channel",
+        thread_id="thread",
+        agent_id=uuid.uuid4(),
+        ma_agent_id="agent",
+        agent_name="Helper",
+        repo_name="one/repo",
+        requested_work="Continue task",
+        is_admin=False,
+    )
+    assert tenant.id not in await tenants_with_open_requests(db_session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+async def test_scheduler_never_replays_an_admin_wait_after_a_grant(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], mode: str
+) -> None:
+    settings = Settings.model_validate(
+        {
+            "database": DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
+            "github_app": GithubAppSettings(),
+        }
+    )
+    fernet = MultiFernet([Fernet(Fernet.generate_key())])
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        asker = await make_account(session, tenant=tenant)
+        agent_id = uuid.uuid4()
+        await github_app_installations.upsert(
+            session, installation_id=71, account_login="sample", repo_full_names=["sample/repo"]
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=101,
+            full_name="sample/repo",
+            installation_id=71,
+        )
+        session.add(
+            AgentGitHubGrant(
+                tenant_id=tenant.id,
+                agent_id=agent_id,
+                repo_id=101,
+                baseline_access="write",
+                ceiling_access="write",
+                is_working_repo=False,
+            )
+        )
+        if mode != "off":
+            await set_feature_value(
+                session,
+                tenant_id=tenant.id,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value=mode,
+                set_by=None,
+                surface="cli",
+            )
+        await request_access(
+            session,
+            tenant_id=tenant.id,
+            requester_account_id=asker.id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="thread",
+            agent_id=agent_id,
+            ma_agent_id="agent",
+            agent_name="Helper",
+            repo_name="sample/repo",
+            requested_work="Continue task",
+            is_admin=False,
+        )
+    pending, resumed = await resume_settled(committing_sessionmaker, settings, fernet, tenant.id)
+    assert pending == [] and resumed == set()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_ignores_cancelled_and_expired_personal_requests(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    asker = await make_account(db_session, tenant=tenant)
+    requests = [
+        await request_access(
+            db_session,
+            tenant_id=tenant.id,
+            requester_account_id=asker.id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id=f"thread-{index}",
+            agent_id=uuid.uuid4(),
+            ma_agent_id="agent",
+            agent_name="Helper",
+            repo_name="sample/repo",
+            requested_work="Continue task",
+            is_admin=False,
+            waits_for="person",
+        )
+        for index in range(2)
+    ]
+    await set_status(
+        db_session,
+        tenant_id=tenant.id,
+        request_id=requests[0].id,
+        expected="open",
+        status="cancelled",
+    )
+    await db_session.execute(
+        update(GitHubAccessRequest)
+        .where(GitHubAccessRequest.id == requests[1].id)
+        .values(expires_at=datetime.now(UTC) - timedelta(seconds=1))
+    )
+    assert tenant.id not in await tenants_with_open_requests(db_session)
 
 
 @pytest.mark.asyncio
@@ -321,6 +449,28 @@ async def test_personal_request_continues_once_when_reach_settles(
         committing_sessionmaker, settings, fernet, tenant.id, account.id
     )
     assert [row.id for row in pending] == [admin_request.id] and resumed == set()
+    async with committing_sessionmaker.begin() as session:
+        late_request = await request_access(
+            session,
+            tenant_id=tenant.id,
+            requester_account_id=account.id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="late-thread",
+            agent_id=agent_id,
+            ma_agent_id="agent",
+            agent_name="Helper",
+            repo_name="sample/repo",
+            requested_work="Continue task",
+            required_ability="write",
+            is_admin=False,
+            waits_for="person",
+        )
+    _, resumed = await resume_settled(
+        committing_sessionmaker, settings, fernet, tenant.id, account.id
+    )
+    assert resumed == {late_request.id}, "a completed fill also settles a request saved later"
 
 
 @pytest.mark.asyncio

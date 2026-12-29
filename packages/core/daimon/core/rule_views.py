@@ -14,7 +14,7 @@ Everything here is pure but `load_rule_viewer` and `is_thread_turn_refused`;
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -356,6 +356,7 @@ async def load_rule_viewer(
     thread_id: str | None = None,
     default: DeploymentDefault | None = None,
     records: async_sessionmaker[AsyncSession] | None = None,
+    available_agents: Sequence[BetaManagedAgentsAgent] | None = None,
 ) -> RuleViewer | None:
     """What a reader at `channel_id` (a thread's parent) sees; None sees everything.
 
@@ -368,9 +369,13 @@ async def load_rule_viewer(
         return None
     policy = await load_access_policy(session, tenant_id=tenant_id)
     agents = (
-        await list_live_agent_facts(session, tenant_id=tenant_id)
-        if anthropic_disabled() and not anthropic_configured(anthropic)
-        else await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=records)
+        available_agents
+        if available_agents is not None
+        else (
+            await list_live_agent_facts(session, tenant_id=tenant_id)
+            if anthropic_disabled() and not anthropic_configured(anthropic)
+            else await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=records)
+        )
     )
     return RuleViewer(
         policy,

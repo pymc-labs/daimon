@@ -9,9 +9,10 @@ the actions.py/submit.py boundary).
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 from anthropic import AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.adapters.slack.web_button import web_links_at
 from daimon.core.agent_details import AgentDetails, GitHubDeploymentFacts, load_agent_details
@@ -78,6 +79,7 @@ async def load_panel_roster(
     default: DeploymentDefault,
     is_admin: bool,
     records: async_sessionmaker[AsyncSession] | None = None,
+    available_agents: Sequence[BetaManagedAgentsAgent] | None = None,
 ) -> Roster:
     """The tenant's agents, answering-here first, for the Agents view.
 
@@ -104,8 +106,10 @@ async def load_panel_roster(
             default=default,
             thread_id=thread_id,
             records=records,
+            available_agents=available_agents,
         ),
         records=records,
+        available_agents=available_agents,
     )
 
 

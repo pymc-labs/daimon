@@ -23,11 +23,14 @@ from anthropic.types.beta.sessions.beta_managed_agents_span_model_usage import (
 from daimon.core import allowance_limits
 from daimon.core._models import (
     Account,
+    AgentGitHubGrant,
     AgentMemoryStore,
     AgentSkillFollow,
     CliPrincipal,
+    GitHubAccountAccess,
     GitHubAppInstallation,
     GitHubRemovalNotice,
+    GitHubRepoFacts,
     PlatformPrincipal,
     PrincipalLink,
     SecurityAuditEvent,
@@ -376,6 +379,71 @@ async def make_tenant_github_repo(
             max_access="write",
             authorized_by_github_user_id=17,
             authorized_by_account_id=authorized_by_account_id,
+        )
+    )
+    await session.flush()
+
+
+async def make_agent_github_grant(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    repo_id: int,
+    ceiling_access: str = "write",
+) -> None:
+    session.add(
+        AgentGitHubGrant(
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            repo_id=repo_id,
+            baseline_access="none",
+            ceiling_access=ceiling_access,
+            is_working_repo=False,
+        )
+    )
+    await session.flush()
+
+
+async def make_github_repo_facts(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    repo_id: int,
+    checked_at: datetime,
+) -> None:
+    session.add(
+        GitHubRepoFacts(
+            tenant_id=tenant_id,
+            repo_id=repo_id,
+            visibility="private",
+            checked_at=checked_at,
+            fresh_until=checked_at + timedelta(minutes=75),
+        )
+    )
+    await session.flush()
+
+
+async def make_github_account_access(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    repo_id: int,
+    checked_at: datetime,
+    level: str = "none",
+    github_user_id: int = 42,
+) -> None:
+    session.add(
+        GitHubAccountAccess(
+            tenant_id=tenant_id,
+            account_id=account_id,
+            repo_id=repo_id,
+            github_user_id=github_user_id,
+            login="person",
+            level=level,
+            checked_at=checked_at,
+            fresh_until=checked_at + timedelta(minutes=75),
         )
     )
     await session.flush()

@@ -63,16 +63,19 @@ from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.agent_lifecycle import AgentDiscardFailedError
 from daimon.core.github_credentials import build_multifernet, encrypt_token
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
-from daimon.core.stores import agent_avatars
+from daimon.core.stores import agent_avatars, github_app_installations
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.thread_agent_bindings import get_binding
 from daimon.core.stores.thread_sessions import create_thread_session
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_agent_github_grant, make_tenant, make_tenant_github_repo
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.slack_notices import shown_text
 from daimon.testing.turn_fakes import deps_for
@@ -277,6 +280,93 @@ async def _mark_tenant_default(
 # ---------------------------------------------------------------------------
 # Slash entry
 # ---------------------------------------------------------------------------
+
+
+async def test_member_opens_github_page_without_admin_inventory(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    tenant_id, key = await _seed_team(db_session)
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant_id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="on",
+        set_by=None,
+        surface="cli",
+    )
+    await github_app_installations.upsert(
+        db_session, installation_id=71, account_login="sample", repo_full_names=["sample/private"]
+    )
+    await make_tenant_github_repo(
+        db_session,
+        tenant_id=tenant_id,
+        repo_id=101,
+        full_name="sample/private",
+        installation_id=71,
+    )
+    await make_agent_github_grant(
+        db_session,
+        tenant_id=tenant_id,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_answering"),
+        repo_id=101,
+    )
+    await db_session.commit()
+    await _mark_tenant_default(db_session_factory, tenant_id=tenant_id, agent_name=_ANSWERING_AGENT)
+    runtime = _build_runtime(
+        key,
+        db_session_factory,
+        handler=_ma_handler(
+            [_agent_payload(tenant_id=tenant_id, name=_ANSWERING_AGENT, agent_id="agent_answering")]
+        ),
+    )
+    await handle_agent_setup_command(
+        runtime,
+        {
+            "team_id": _TEAM_ID,
+            "user_id": _USER_ID,
+            "channel_id": _CHANNEL_ID,
+            "trigger_id": "TRIG_CMD",
+            "command": "/github",
+        },
+    )
+    updates = _sent(fake_slack_web_client.mock, _VIEWS_UPDATE_KEY)
+    assert len(updates) == 1
+    shown = json.dumps(updates[0]["view"])
+    assert "Personal link" in shown
+    assert "no repos yet" in shown
+    assert "1 repo" not in shown
+
+
+async def test_member_personal_link_uses_switch_without_loading_a_roster(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    tenant_id, key = await _seed_team(db_session)
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant_id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="shadow",
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    runtime = _build_runtime(key, db_session_factory, handler=_ma_handler([], fail_list=True))
+    runtime.settings.mcp.app_root_url = "https://mcp.test"
+    await handle_agent_setup_action(
+        runtime, _action_payload(ACTION_GITHUB_PERSONAL_LINK, meta=_meta(view="github_home"))
+    )
+    ephemerals = _sent(
+        fake_slack_web_client.mock,
+        ("POST", yarl.URL(f"{_SLACK_API_BASE}/chat.postEphemeral")),
+    )
+    assert len(ephemerals) == 1
+    assert "https://mcp.test/oauth/github/link/" in json.dumps(ephemerals[0])
 
 
 async def test_command_renders_agents_view_with_answering_agent_first(

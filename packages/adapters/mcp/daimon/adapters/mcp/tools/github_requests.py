@@ -146,18 +146,30 @@ async def request_github_access_impl(
 ) -> GitHubRequestResult:
     """Request access for the verified asker's unfinished work in this thread."""
     origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
+    agent_id = derive_agent_uuid(
+        tenant_id=origin.tenant_id, ma_agent_id=origin.responder_ma_agent_id
+    )
+    async with runtime.session_factory() as session:
+        mode = await github_person_mode(session, origin.tenant_id, agent_id)
     if origin.platform in ("teams", "web"):
-        return GitHubRequestResult(
-            status="unavailable",
-            message="Ask an admin to connect your GitHub username.",
-        )
+        if mode == "on":
+            return GitHubRequestResult(
+                status="unavailable",
+                message="Ask an admin to connect your GitHub username.",
+            )
+        if origin.platform == "teams":
+            return GitHubRequestResult(
+                status="unavailable",
+                message=(
+                    "GitHub access requests aren't available here yet. "
+                    "An admin for this agent can ask me to connect GitHub here."
+                ),
+            )
+        raise ToolError("GitHub requests aren't available here.")
     if origin.platform not in ("discord", "slack") or auth.platform_user_id is None:
         raise ToolError("GitHub requests aren't available here.")
     if len(remaining_work.strip()) < 8:
         raise ToolError("Describe the unfinished work so it can continue after access is ready.")
-    agent_id = derive_agent_uuid(
-        tenant_id=origin.tenant_id, ma_agent_id=origin.responder_ma_agent_id
-    )
     async with runtime.session_factory() as session:
         known_repos = await list_authorized_repos(
             session, tenant_id=origin.tenant_id, agent_id=agent_id
@@ -206,30 +218,21 @@ async def request_github_access_impl(
         linked_login = await account_link_status(session, account_id=origin.account_id)
         broken_link = await account_link_is_broken(session, account_id=origin.account_id)
         person = await resolve_person(session, account_id=origin.account_id)
-        mode = await github_person_mode(session, origin.tenant_id, agent_id)
     grant_covers = grant is not None and (
-        required_ability == "read" or grant.ceiling_access == "write"
+        grant.ceiling_access == "write"
+        or (mode == "on" and required_ability == "read" and grant.ceiling_access == "read")
     )
+    ability: Literal["read", "write"] = required_ability if mode == "on" else "write"
     personal_case = grant_covers and not linked_login
-    person_case = (
-        mode == "on"
-        and connected is not None
-        and grant is not None
-        and (required_ability == "read" or grant.ceiling_access == "write")
-    )
+    person_case = mode == "on"
     person_reach = None
+    person_state: Literal["no_tie", "broken_sign_in", "waiting", "known"] = "no_tie"
     if person_case:
-        assert connected is not None
-        person_reach = await reach_for_request(
-            runtime.session_factory,
-            runtime.settings,
-            runtime.fernet,
-            origin.tenant_id,
-            agent_id,
-            origin.account_id,
-            wait=0,
-        )
-        if person is not None and not person_reach.settled:
+        if person is None:
+            person_state = "no_tie"
+        elif person.status == "broken":
+            person_state = "broken_sign_in"
+        else:
             person_reach = await reach_for_request(
                 runtime.session_factory,
                 runtime.settings,
@@ -237,12 +240,41 @@ async def request_github_access_impl(
                 origin.tenant_id,
                 agent_id,
                 origin.account_id,
-                wait=30,
+                wait=0,
             )
-        if person_reach.state == "known" and person_reach.settled:
+            if not person_reach.settled:
+                person_reach = await reach_for_request(
+                    runtime.session_factory,
+                    runtime.settings,
+                    runtime.fernet,
+                    origin.tenant_id,
+                    agent_id,
+                    origin.account_id,
+                    wait=30,
+                )
+            person_state = person_reach.state
+        if person_reach is not None and person_reach.state == "known" and person_reach.settled:
+            if (
+                connected is not None
+                and grant_covers
+                and ability == "write"
+                and connected.max_access == "read"
+                and any(
+                    repo.repo_id == connected.repo_id and level in ("read", "write")
+                    for _, repo, level in person_reach.rows
+                )
+            ):
+                return GitHubRequestResult(
+                    status="unavailable",
+                    message=(
+                        "This team allows you to read that repository, but not change it. "
+                        "Ask an admin to change the team's limit."
+                    ),
+                )
             allowed = any(
-                repo.repo_id == connected.repo_id
-                and (required_ability == "read" or level == "write")
+                connected is not None
+                and repo.repo_id == connected.repo_id
+                and (ability == "read" or level == "write")
                 for _, repo, level in person_reach.rows
             )
             if allowed:
@@ -293,7 +325,7 @@ async def request_github_access_impl(
                 fernet=runtime.fernet,
             )
             if f"https://github.com/{connected.repo_full_name}" in state.urls and (
-                required_ability == "read"
+                ability == "read"
                 or state.permissions.get(connected.repo_id, {}).get("contents") == "write"
             ):
                 return GitHubRequestResult(
@@ -321,7 +353,7 @@ async def request_github_access_impl(
                 agent_name=origin.responder_name,
                 repo_name=repo_name,
                 requested_work=remaining_work,
-                required_ability=required_ability,
+                required_ability=ability,
                 is_admin=asker_is_admin,
                 waits_for=waits_for,
             )
@@ -331,9 +363,7 @@ async def request_github_access_impl(
         raise ToolError(str(error)) from error
     workspace_id = auth.external_id or ""
     if person_case or personal_case:
-        needs_link = not person_case or (
-            person_reach is not None and person_reach.state in ("no_tie", "broken_sign_in")
-        )
+        needs_link = not person_case or person_state in ("no_tie", "broken_sign_in")
         url: str | None = None
         if needs_link:
             root = runtime.settings.mcp.app_root_url
@@ -348,8 +378,8 @@ async def request_github_access_impl(
                     platform_user_id=auth.platform_user_id,
                     root_url=str(root),
                 )
-        if person_case and person_reach is not None:
-            card = person_wait_card(person_reach.state)
+        if person_case:
+            card = person_wait_card(person_state)
         else:
             card = (
                 RequestCard(
@@ -382,7 +412,12 @@ async def request_github_access_impl(
             card=card,
             link_url=url,
         )
-        if person_case and runtime.fernet is not None:
+        if (
+            person_case
+            and person is not None
+            and person.status == "active"
+            and runtime.fernet is not None
+        ):
             await resume_settled(
                 runtime.session_factory,
                 runtime.settings,
@@ -395,8 +430,8 @@ async def request_github_access_impl(
             message=(
                 "Still checking their GitHub access. The request continues when the check is done."
                 if person_case
+                and person_state not in ("no_tie", "broken_sign_in")
                 and person_reach is not None
-                and person_reach.state not in ("no_tie", "broken_sign_in")
                 and not person_reach.settled
                 else "I've asked them to link GitHub. The request continues when they have."
                 if person_case
@@ -405,7 +440,6 @@ async def request_github_access_impl(
             request_id=request.id,
         )
     connected_names = (connected.repo_full_name,) if connected is not None else ()
-    ability: Literal["read", "write"] = required_ability
     if asker_is_admin:
         card = requester_card(
             request,

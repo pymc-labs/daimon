@@ -8,7 +8,10 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 from cryptography.fernet import Fernet
-from daimon.adapters.mcp.oauth_github_personal import build_personal_link_routes
+from daimon.adapters.mcp.oauth_github_personal import (
+    build_personal_link_routes,
+    checking_request_card,
+)
 from daimon.core.config import (
     AnthropicSettings,
     CryptoSettings,
@@ -19,17 +22,36 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.github_credentials import build_multifernet
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.external_ids import GITHUB, GITHUB_PAIRING, ExternalId
 from daimon.core.stores.external_ids import get as get_external_id
 from daimon.core.stores.external_ids import link as link_external_id
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.github_access_requests import get_request, request_access
+from daimon.core.stores.github_app_installations import upsert as upsert_installation
 from daimon.core.stores.github_links import account_link_status, unlink_verified_identity
 from daimon.core.stores.github_person_identity import resolve as resolve_github_identity
 from daimon.core.stores.github_personal_links import digest, get_intent, mint_link
-from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.factories import (
+    make_account,
+    make_agent_github_grant,
+    make_github_account_access,
+    make_github_repo_facts,
+    make_platform_principal,
+    make_tenant,
+    make_tenant_github_repo,
+)
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.routing import Route
+
+
+def test_checking_sign_in_keeps_cancel_request() -> None:
+    card = checking_request_card("member")
+    assert "checking your access" in card.text
+    assert card.secondary == ("Cancel request",)
 
 
 @pytest.mark.asyncio
@@ -168,6 +190,7 @@ async def test_personal_link_verifies_browser_and_discord_user(
             return
         assert linked.status_code == 200
         assert "Linked as @carlos." in linked.text
+        assert "checking your access" not in linked.text
         repeated = await browser.get(
             "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
         )
@@ -217,8 +240,11 @@ async def test_personal_link_verifies_browser_and_discord_user(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("waiting", "settled"), ((False, False), (True, False), (True, True)))
 async def test_personal_link_signs_in_with_slack_before_github(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
+    waiting: bool,
+    settled: bool,
 ) -> None:
     key = Fernet.generate_key().decode()
     settings = Settings(
@@ -227,9 +253,9 @@ async def test_personal_link_signs_in_with_slack_before_github(
         mcp=McpSettings(jwt_secret=SecretStr("a" * 32), public_url=HttpUrl("https://mcp.test/mcp")),
         crypto=CryptoSettings(keys=(SecretStr(key),)),
         github_app=GithubAppSettings(
-            app_id="42",
-            app_slug="sample-app",
-            private_key=SecretStr("pem"),
+            app_id=None if waiting else "42",
+            app_slug=None if waiting else "sample-app",
+            private_key=None if waiting else SecretStr("pem"),
             client_id="github-client",
             client_secret=SecretStr("github-secret"),
         ),
@@ -241,6 +267,65 @@ async def test_personal_link_signs_in_with_slack_before_github(
         await make_platform_principal(
             session, platform="slack", external_id="U456", tenant=tenant, account=account
         )
+        if waiting:
+            await set_feature_value(
+                session,
+                tenant_id=tenant.id,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value="on",
+                set_by=None,
+                surface="cli",
+            )
+            await upsert_installation(
+                session,
+                installation_id=71,
+                account_login="sample",
+                repo_full_names=["sample/repo"],
+            )
+            await make_tenant_github_repo(
+                session,
+                tenant_id=tenant.id,
+                repo_id=101,
+                full_name="sample/repo",
+                installation_id=71,
+            )
+            agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent")
+            await make_agent_github_grant(
+                session, tenant_id=tenant.id, agent_id=agent_id, repo_id=101
+            )
+            saved_request = await request_access(
+                session,
+                tenant_id=tenant.id,
+                requester_account_id=account.id,
+                requester_platform_user_id="U456",
+                platform="slack",
+                parent_channel_id="C123",
+                thread_id="123.456",
+                agent_id=agent_id,
+                ma_agent_id="agent",
+                agent_name="Helper",
+                repo_name="sample/repo",
+                requested_work="Continue the task",
+                is_admin=False,
+                waits_for="person",
+            )
+            if settled:
+                fresh = datetime.now(UTC) + timedelta(seconds=2)
+                await make_github_repo_facts(
+                    session,
+                    tenant_id=tenant.id,
+                    repo_id=101,
+                    checked_at=fresh,
+                )
+                await make_github_account_access(
+                    session,
+                    tenant_id=tenant.id,
+                    account_id=account.id,
+                    repo_id=101,
+                    checked_at=fresh,
+                    github_user_id=17,
+                )
         link = await mint_link(
             session,
             tenant_id=tenant.id,
@@ -308,8 +393,17 @@ async def test_personal_link_signs_in_with_slack_before_github(
             "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
         )
         assert linked.status_code == 200
-        assert "Linked as @carlos." in linked.text
+        if settled:
+            assert "your request is continuing." in linked.text.lower()
+        elif waiting:
+            assert "Daimon is checking your access" in linked.text
+        else:
+            assert "Linked as @carlos." in linked.text
+            assert "checking your access" not in linked.text
     async with committing_sessionmaker() as session:
+        if waiting:
+            request = await get_request(session, tenant_id=tenant.id, request_id=saved_request.id)
+            assert request is not None and request.status == ("ready" if settled else "open")
         assert await account_link_status(session, account_id=account.id) == "carlos"
         identity = await resolve_github_identity(session, account_id=account.id)
         assert identity is not None

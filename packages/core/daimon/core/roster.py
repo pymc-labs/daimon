@@ -16,6 +16,7 @@ import uuid
 from collections.abc import Sequence
 
 from anthropic import AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.anthropic_guard import anthropic_configured, anthropic_disabled
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import (
@@ -134,6 +135,7 @@ async def load_roster(
     default: DeploymentDefault,
     viewer: RuleViewer | None = None,
     records: async_sessionmaker[AsyncSession] | None = None,
+    available_agents: Sequence[BetaManagedAgentsAgent] | None = None,
 ) -> Roster:
     """Build the tenant's roster, marking whichever agent answers for the caller.
 
@@ -143,9 +145,13 @@ async def load_roster(
     `viewer` leaves out the agents an isolated channel hides from the caller.
     """
     available = (
-        await list_live_agent_facts(session, tenant_id=tenant_id)
-        if anthropic_disabled() and not anthropic_configured(anthropic)
-        else await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=records)
+        available_agents
+        if available_agents is not None
+        else (
+            await list_live_agent_facts(session, tenant_id=tenant_id)
+            if anthropic_disabled() and not anthropic_configured(anthropic)
+            else await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=records)
+        )
     )
     agents = [agent for agent in available if viewer is None or viewer.sees_agent(agent)]
     answering_name: str | None = None

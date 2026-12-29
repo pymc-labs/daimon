@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
+from cryptography.fernet import Fernet, MultiFernet
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from daimon.core._models import (
@@ -33,11 +34,14 @@ from daimon.core.stores import (
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.external_ids import ExternalId
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.github_access_requests import request_access, resume_settled
 from daimon.core.stores.github_user_access import DueAnswer
 from daimon.testing.eventually import eventually
 from daimon.testing.factories import (
     make_account,
+    make_github_account_access,
     make_github_app_installation,
+    make_github_repo_facts,
     make_tenant,
     make_tenant_github_repo,
 )
@@ -149,6 +153,74 @@ async def test_switch_off_keeps_the_existing_grants_without_asking_github(
     ]
     async with committing_sessionmaker() as session:
         assert await session.scalar(select(func.count()).select_from(GitHubInstallationBudget)) == 0
+
+
+@pytest.mark.asyncio
+async def test_link_soon_after_unlinked_request_still_fetches_and_continues(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker, repos=1, linked=False)
+    async with committing_sessionmaker.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=tenant,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        request = await request_access(
+            session,
+            tenant_id=tenant,
+            requester_account_id=person,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="thread",
+            agent_id=agent,
+            ma_agent_id="agent-example",
+            agent_name="Helper",
+            repo_name="example/repo-0",
+            requested_work="Continue the task",
+            is_admin=False,
+            waits_for="person",
+        )
+    settings = _settings()
+    fernet = MultiFernet([Fernet(Fernet.generate_key())])
+    pending, resumed = await resume_settled(
+        committing_sessionmaker, settings, fernet, tenant, person
+    )
+    assert [row.id for row in pending] == [request.id] and not resumed
+    async with committing_sessionmaker.begin() as session:
+        await external_ids.link(
+            session,
+            tenant_id=tenant,
+            account_id=person,
+            tie=ExternalId("github", "9001", "imported", label="account-one"),
+        )
+    api = GitHubUsers(
+        logins={9001: "account-one"},
+        installations={INSTALLATION: {6101: "private"}},
+        permissions={(6101, 9001): "write"},
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        reach = await reach_for_request(
+            committing_sessionmaker,
+            settings,
+            fernet,
+            tenant,
+            agent,
+            person,
+            wait=None,
+            http=http,
+        )
+    assert reach.settled and reach.state == "known"
+    assert any("/collaborators/account-one/permission" in path for _, path, _ in api.seen)
+    pending, resumed = await resume_settled(
+        committing_sessionmaker, settings, fernet, tenant, person
+    )
+    assert [row.id for row in pending] == [request.id] and resumed == {request.id}
 
 
 @pytest.mark.parametrize("before,after", [("off", "on"), ("on", "off")])
@@ -800,6 +872,96 @@ async def test_missing_or_broken_github_sign_in_gets_visibility_without_permissi
             session, tenant_id=tenant, accounts={}, repo_ids=REPOS
         )
     assert facts[6102].visibility == "public"
+
+
+async def test_broken_sign_in_keeps_the_request_until_repaired(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker, linked=False)
+    fresh = datetime.now(UTC) + timedelta(seconds=2)
+    async with committing_sessionmaker.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=tenant,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        session.add(
+            GitHubUserLink(
+                github_user_id=9001,
+                login="account-one",
+                encrypted_access_token=b"encrypted",
+                access_expires_at=fresh + timedelta(hours=1),
+                status="broken",
+            )
+        )
+        await session.flush()
+        session.add(
+            AccountGitHubLink(
+                account_id=person,
+                github_user_id=9001,
+                platform="discord",
+                platform_user_id="person",
+                verified_via="discord_oauth",
+            )
+        )
+        for repo_id in REPOS:
+            await make_github_repo_facts(
+                session,
+                tenant_id=tenant,
+                repo_id=repo_id,
+                checked_at=fresh,
+            )
+            await make_github_account_access(
+                session,
+                tenant_id=tenant,
+                account_id=person,
+                repo_id=repo_id,
+                checked_at=fresh,
+                github_user_id=9001,
+            )
+        request = await request_access(
+            session,
+            tenant_id=tenant,
+            requester_account_id=person,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="thread",
+            agent_id=agent,
+            ma_agent_id="agent-example",
+            agent_name="Helper",
+            repo_name="example/repo-0",
+            requested_work="Continue the task",
+            is_admin=False,
+            waits_for="person",
+        )
+    fernet = MultiFernet([Fernet(Fernet.generate_key())])
+    pending, resumed = await resume_settled(
+        committing_sessionmaker,
+        _settings(),
+        fernet,
+        tenant,
+        person,
+    )
+    assert [row.id for row in pending] == [request.id] and resumed == set()
+    async with committing_sessionmaker.begin() as session:
+        await session.execute(
+            update(GitHubUserLink)
+            .where(GitHubUserLink.github_user_id == 9001)
+            .values(status="active")
+        )
+    _, resumed = await resume_settled(
+        committing_sessionmaker,
+        _settings(),
+        fernet,
+        tenant,
+        person,
+    )
+    assert resumed == {request.id}
 
 
 async def test_a_rate_limited_token_mint_stops_the_fill_before_any_answer(

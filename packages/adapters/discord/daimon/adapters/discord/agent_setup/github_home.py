@@ -14,6 +14,7 @@ from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.card import card_rows, notice_card
 from daimon.adapters.discord.checks import is_platform_admin
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.core.features.staged import personal_link_enabled
 from daimon.core.github_connect_cards import (
     CONNECT_GITHUB_EMOJI,
     repo_count,
@@ -28,7 +29,7 @@ from daimon.core.roster import RosterAgent
 from daimon.core.stores.github_access import list_agent_repos, request_repositories
 from daimon.core.stores.github_access_requests import list_asker_requests
 from daimon.core.stores.github_links import account_link_status
-from daimon.core.stores.github_personal_links import mint_link, personal_link_enabled
+from daimon.core.stores.github_personal_links import mint_link
 
 import discord
 
@@ -127,10 +128,6 @@ class GitHubHomeView(PanelViewBase):
                 if await personal_link_enabled(
                     session,
                     tenant_id=tenant_id,
-                    agent_ids={
-                        derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.ma_agent_id)
-                        for agent in self.state.roster_agents
-                    },
                 ):
                     root = self.runtime.settings.mcp.app_root_url
                     if root is None:
