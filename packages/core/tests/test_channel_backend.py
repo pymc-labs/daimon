@@ -178,7 +178,11 @@ def _lapsing_price(monkeypatch: pytest.MonkeyPatch, model: str) -> None:
 def test_an_opt_in_model_is_admitted_for_channels_before_and_after_a_tariff_change(
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
-    for day in (datetime(2026, 11, 30, tzinfo=UTC), datetime(2026, 12, 1, tzinfo=UTC)):
+    released = {"gemini-helium": datetime(2026, 12, 18, tzinfo=UTC)}
+    days = (datetime(2026, 11, 30, tzinfo=UTC), datetime(2026, 12, 1, tzinfo=UTC))
+    # Helium is checked across its own change: cache writes billed from 2027-01-12.
+    days += (datetime(2027, 1, 11, tzinfo=UTC), datetime(2027, 1, 12, tzinfo=UTC))
+    for day in (d for d in days if d >= released.get(model, d)):
         _pricing_clock(monkeypatch, day)
         check_backend(_revision(_opt_in(model)))
 
