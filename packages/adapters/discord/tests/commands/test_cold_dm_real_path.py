@@ -60,6 +60,7 @@ class _Provider:
         self.submissions = []
         self.streams = []
         self.on_stream = None
+        self.answer = "private answer"
         self.submission_ready = asyncio.Condition()
         self.state = FakeSessionsState(FakeMAState())
         self.state.ma.agents.update({agent.id: agent.model_dump(mode="json") for agent in agents})
@@ -117,7 +118,7 @@ class _Provider:
                         if provider.on_stream is not None:
                             await provider.on_stream()
                         events = turn_events(
-                            agent_text="private answer", event_id_suffix=f"_{turn_number}"
+                            agent_text=provider.answer, event_id_suffix=f"_{turn_number}"
                         )
                         provider.state.events.setdefault(sid, []).extend(events)
                         yield sse_response(events).content
@@ -554,60 +555,9 @@ async def test_message_arriving_during_a_failed_pick_is_not_sent(real_dm, monkey
         assert not said
 
 
-async def test_expired_first_selector_cannot_send_into_a_moved_chat(real_dm):
+async def moved_chat(real_dm, *context):
+    """The conversation that `/dm-me` opens from channel 123 of the first server."""
     from daimon.core.direct_messages import start_dm
-    from daimon.core.stores.domain import Role
-
-    tenant = real_dm.tenants[0]
-    deps = real_dm.cog.bot.runtime.turn_deps
-    async with real_dm.factory.begin() as session:
-        await set_dm_enabled(session, tenant_id=real_dm.tenants[1].id, enabled=True)
-
-    msg = _typed("question for a server I haven't picked", 101)
-    waiting = asyncio.Event()
-    msg.add_reaction.side_effect = lambda _: waiting.set()
-    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
-        async with asyncio.TaskGroup() as tasks:
-            held = tasks.create_task(real_dm.cog.on_message(msg))
-            await clock.finish(waiting.wait())
-            admission = await admit_chat(
-                deps,
-                tenant,
-                external_user_id="999",
-                channel_id="123",
-                now=datetime.now(UTC),
-                role=Role.USER,
-                verified_membership=True,
-                is_dm=True,
-                dm_source_channel_id="123",
-            )
-            moved = await start_dm(
-                deps,
-                admission,
-                tenant_id=tenant.id,
-                platform="discord",
-                workspace_id=tenant.external_id,
-                route_key="555",
-                channel_id="555",
-                external_user_id="999",
-                source_url="https://discord.com/source",
-                source_channel_id="123",
-                source_thread_id=None,
-                context=[],
-            )
-            await clock.advance(module.SELECTION_SECONDS)
-            await clock.finish(held)
-
-    assert (await active(real_dm)).scope_id == moved.scope_id
-    assert not real_dm.provider.submissions
-    msg.channel.send.assert_awaited_once()
-    assert msg.channel.screen.said() == [module._UNANSWERED_NOTICE]
-
-
-@pytest.mark.parametrize("seal_during_turn", [False, True], ids=["turn-start", "delivery"])
-async def test_moved_source_sealed_is_quarantined_with_one_notice(real_dm, seal_during_turn):
-    from daimon.core.direct_messages import start_dm
-    from daimon.core.handoff_context import TranscriptTurn
     from daimon.core.stores.domain import Role
 
     tenant = real_dm.tenants[0]
@@ -623,7 +573,7 @@ async def test_moved_source_sealed_is_quarantined_with_one_notice(real_dm, seal_
         is_dm=True,
         dm_source_channel_id="123",
     )
-    await start_dm(
+    return await start_dm(
         deps,
         admission,
         tenant_id=tenant.id,
@@ -635,8 +585,37 @@ async def test_moved_source_sealed_is_quarantined_with_one_notice(real_dm, seal_
         source_url="https://discord.com/source",
         source_channel_id="123",
         source_thread_id=None,
-        context=[TranscriptTurn(role="user", text="source detail")],
+        context=context,
     )
+
+
+async def test_expired_first_selector_cannot_send_into_a_moved_chat(real_dm):
+    async with real_dm.factory.begin() as session:
+        await set_dm_enabled(session, tenant_id=real_dm.tenants[1].id, enabled=True)
+
+    msg = _typed("question for a server I haven't picked", 101)
+    waiting = asyncio.Event()
+    msg.add_reaction.side_effect = lambda _: waiting.set()
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        async with asyncio.TaskGroup() as tasks:
+            held = tasks.create_task(real_dm.cog.on_message(msg))
+            await clock.finish(waiting.wait())
+            moved = await moved_chat(real_dm)
+            await clock.advance(module.SELECTION_SECONDS)
+            await clock.finish(held)
+
+    assert (await active(real_dm)).scope_id == moved.scope_id
+    assert not real_dm.provider.submissions
+    msg.channel.send.assert_awaited_once()
+    assert msg.channel.screen.said() == [module._UNANSWERED_NOTICE]
+
+
+@pytest.mark.parametrize("seal_during_turn", [False, True], ids=["turn-start", "delivery"])
+async def test_moved_source_sealed_is_quarantined_with_one_notice(real_dm, seal_during_turn):
+    from daimon.core.handoff_context import TranscriptTurn
+
+    tenant = real_dm.tenants[0]
+    await moved_chat(real_dm, TranscriptTurn(role="user", text="source detail"))
 
     async def seal_source():
         async with real_dm.factory.begin() as session:

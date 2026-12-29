@@ -461,20 +461,15 @@ async def test_a_pick_while_the_reply_waits_for_a_slot_asks_only_the_new_agent(r
     assert _agents_used(real_dm) == ["ag_private_0", "ag_maya"]
 
 
-async def test_a_pick_stops_queued_work_and_never_asks_it_again(real_dm):
-    """Work that goes on by itself belongs to the agent that queued it."""
-    cog = real_dm.cog
-    msg = await _talking(real_dm)
-    before, running = await active(real_dm), _Running(real_dm)
-    person = SimpleNamespace(id=999, create_dm=AsyncMock(return_value=msg.channel))
-    cog.bot.get_user = lambda _id: person
-    row = TaskContinuationRow(
+def _queued_work(conversation):
+    """Work that goes on by itself in this DM."""
+    return TaskContinuationRow(
         id=uuid.uuid4(),
-        tenant_id=before.tenant_id,
+        tenant_id=conversation.tenant_id,
         platform="discord",
-        thread_id=before.scope_id,
-        parent_channel_id=before.channel_id,
-        requester_account_id=before.account_id,
+        thread_id=conversation.scope_id,
+        parent_channel_id=conversation.channel_id,
+        requester_account_id=conversation.account_id,
         requester_external_user_id="999",
         target_ma_agent_id="ag_private_0",
         target_name="daimon",
@@ -487,8 +482,17 @@ async def test_a_pick_stops_queued_work_and_never_asks_it_again(real_dm):
         claimed_at=datetime.now(UTC),
         delivered_at=None,
     )
+
+
+async def test_a_pick_stops_queued_work_and_never_asks_it_again(real_dm):
+    """Work that goes on by itself belongs to the agent that queued it."""
+    cog = real_dm.cog
+    msg = await _talking(real_dm)
+    before, running = await active(real_dm), _Running(real_dm)
+    person = SimpleNamespace(id=999, create_dm=AsyncMock(return_value=msg.channel))
+    cog.bot.get_user = lambda _id: person
     async with hang_limit("the DM turn"), asyncio.TaskGroup() as tasks:
-        tasks.create_task(cog.go_on(row, before, "go on with the report"))
+        tasks.create_task(cog.go_on(_queued_work(before), before, "go on with the report"))
         await running.started.wait()
         panel = shown(await press_change(cog, msg.channel))
         await pick(panel, "maya", msg.channel)

@@ -676,6 +676,8 @@ class DiscordTurnLifecycle(OutputGate):
         # A terminal render reached Discord (or there was by design nothing to
         # show), so the card is no longer a pending card with a Stop button.
         self._terminal_shown: bool = False
+        # The card finished for an answer that then did not go up, or only in part.
+        self._answer_lost: bool = False
         self._cancel_view = cancel_view
         self._on_first_post = on_first_post
         self._on_replacement = on_replacement
@@ -899,11 +901,15 @@ class DiscordTurnLifecycle(OutputGate):
         _retain_card_task(asyncio.create_task(close(), name="discord.restart_card_close"))
 
     async def end_card(
-        self, text: str, *, title: str | None = None, settle_progress: bool = True
+        self,
+        said: str | discord.ui.LayoutView,
+        *,
+        title: str | None = None,
+        settle_progress: bool = True,
     ) -> None:
         """Finish a card from the adapter's outer exception/ceiling boundary.
 
-        `text` is Daimon's own fixed error copy, never the agent's, so the edit skips the
+        `said` is Daimon's own fixed copy, never the agent's, so the edit skips the
         room gate (`POST_EXEMPTIONS["turn_notice"]`): a turn whose answer the gate refused
         still ends with its card saying why, not with a pending card that boot recovery
         later calls a restart. The edit only replaces what the card showed.
@@ -916,13 +922,15 @@ class DiscordTurnLifecycle(OutputGate):
                 return
             await self._edit_message(
                 self._message_ref,
-                **card_edit(notice_card(text, title=title)),
+                **card_edit(notice_card(said, title=title) if isinstance(said, str) else said),
                 _allow_replacement=False,
                 recover_missing=False,
                 missing_is_error=True,
                 notice=True,
             )
             self._terminal_shown = True
+            self._answer_lost = False
+            self._summary_ref = None  # a cost priced later has no place on it
         finally:
             self._mark_ended()
             self._card_writes.queue_repair()
@@ -1816,6 +1824,7 @@ class DiscordTurnLifecycle(OutputGate):
                     self._summary_body = _as_delivered(sent, shown, with_summary(chunk, stop))
                     summary_posted = True
         except Exception:
+            self._answer_lost = True
             if not summary_posted:
                 await self._restore_card_summary()
             raise
@@ -2143,6 +2152,12 @@ class DiscordTurnLifecycle(OutputGate):
         including when the terminal edit itself failed.
         """
         return self._terminal_shown
+
+    @property
+    def outcome_shown(self) -> bool:
+        """Whether the person sees how the turn ended. A card can have `ended` for an answer
+        that was then not sent."""
+        return self._terminal_shown and not self._answer_lost
 
     @property
     def first_post_attempted(self) -> bool:

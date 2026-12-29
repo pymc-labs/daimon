@@ -129,7 +129,8 @@ def message(message_id=101):
     msg.id = message_id
     msg.author = SimpleNamespace(id=999, bot=False, mutual_guilds=[])
     msg.channel = dm_channel()
-    msg.channel.send = AsyncMock(return_value=SimpleNamespace(id=888, edit=AsyncMock()))
+    sent = SimpleNamespace(id=888, edit=AsyncMock(), delete=AsyncMock())
+    msg.channel.send = AsyncMock(return_value=sent)
     msg.content = "original private question"
     return msg
 
@@ -1353,15 +1354,19 @@ async def test_recipient_policy_closes_the_dm_turn_card(db_session_factory, monk
 
 
 class _AnsweredCard:
+    output_authorization = None
+    delivered_answer_chunk_ids = ()
+
     def __init__(self, *, answered: bool, ended: bool, **built: object) -> None:
         self.was_answered = answered
-        self.ended = ended
+        self.ended = self.outcome_shown = ended
         self.model_marked = False
         self.turn_id = built.get("turn_id")
         self.card_message_id = None
-        self.message_ref = None
+        self.message_ref = None if ended else SimpleNamespace(id=777)
         self.first_post_attempted = False
         self.card_discard_failed = False
+        self.discard_for_retry = AsyncMock(return_value="777")
 
     def set_output_authorization(self, authorization) -> None:
         self.authorization = authorization
@@ -1377,11 +1382,8 @@ async def test_answer_is_sent_as_text_only_when_the_card_shows_no_outcome(
 ):
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch)
     await cog.on_message(message())
-    monkeypatch.setattr(
-        module,
-        "DiscordTurnLifecycle",
-        lambda **kwargs: _AnsweredCard(answered=answered, ended=ended, **kwargs),
-    )
+    card = _AnsweredCard(answered=answered, ended=ended)
+    monkeypatch.setattr(module, "DiscordTurnLifecycle", lambda **_: card)
 
     async def answer(deps, **kwargs):
         await kwargs["card_for"](await conversation(db_session_factory))(
@@ -1405,6 +1407,9 @@ async def test_answer_is_sent_as_text_only_when_the_card_shows_no_outcome(
     sent = [call.args[0] for call in msg.channel.send.await_args_list if call.args]
     assert ("the answer" in sent) is not ended, (
         "a card that answered or shows the stop is the outcome; text goes out only without one"
+    )
+    assert card.discard_for_retry.await_count == (0 if ended else 1), (
+        "a card the answer did not come from would stay on Working"
     )
 
 

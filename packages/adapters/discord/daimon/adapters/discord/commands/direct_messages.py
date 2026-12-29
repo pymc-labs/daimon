@@ -81,6 +81,7 @@ from daimon.core.direct_messages import (
     SEALED_SINCE_MESSAGE,
     ColdDmNotices,
     DirectMessageAccessRevoked,
+    DirectMessageClaimLost,
     DirectMessageMembershipUnknown,
     DirectMessageReply,
     DmTurnCard,
@@ -193,6 +194,7 @@ _REPLY_FAILED_NOTICE = (
     "Something went wrong, so your message wasn't answered.\n\nSend it again in a minute."
 )
 _WORK_FAILED_NOTICE = "Something went wrong, so Daimon couldn't go on.\n\nAsk Daimon again."
+_REST_UNSENT_NOTICE = "The rest of this answer wasn't sent.\n\nAsk for it again in a minute."
 _FULL_NOTICE = "Daimon is busy, so your message wasn't answered.\n\nSend it again in a minute."
 _REFUSED_NOTICE = (
     "This agent can't answer your DMs right now.\n\nPress Change to choose who answers you."
@@ -274,6 +276,15 @@ def _error_text(exc: Exception, fallback: str, *, settings: Settings) -> str:
         return _BUSY_NOTICE
     # Only these are written for the person; any other error names our own parts.
     return str(exc) if isinstance(exc, (UserFacingError, SessionAgentMismatch)) else fallback
+
+
+def _access_lost(exc: Exception) -> str | None:
+    """Why the person may no longer be answered, when that is what `exc` says."""
+    if isinstance(exc, DirectMessageAccessRevoked):
+        return exc.reason
+    if isinstance(exc, AdmissionDenied) and exc.reason in _ACCESS_DENIALS:
+        return exc.reason
+    return None
 
 
 @dataclass(frozen=True)
@@ -2085,7 +2096,7 @@ class DirectMessageCog(commands.Cog):
                     verified = False
                     return
                 except DirectMessageAccessRevoked as exc:
-                    await self._suppress_revoked(message, exc)
+                    self._suppress(message, exc.reason)
                     raise AdmissionDenied(reason="invoker_not_allowed") from exc
                 verified = True
 
@@ -2169,28 +2180,67 @@ class DirectMessageCog(commands.Cog):
         move = self._moves.get(key)
         return move is not None and move.ask_again
 
+    async def _say_ended(
+        self,
+        message: discord.Message | _DmRequest,
+        cards: list[DiscordTurnLifecycle],
+        said: discord.ui.LayoutView,
+    ) -> None:
+        """Say how a reply ended without its answer: on its card, or below what it sent of one.
+        A card that says so already keeps its words."""
+        card = cards[-1] if cards else None
+        if card is not None and card.outcome_shown:
+            return
+        if (
+            card is not None
+            and card.message_ref is not None
+            and not card.delivered_answer_chunk_ids
+        ):
+            with contextlib.suppress(discord.HTTPException, TimeoutError):
+                await card.end_card(said)
+                return
+        with contextlib.suppress(discord.HTTPException):
+            await self._post(message, said)
+
+    async def _say_failed(
+        self,
+        message: discord.Message | _DmRequest,
+        cards: list[DiscordTurnLifecycle],
+        exc: Exception,
+        fallback: str,
+    ) -> None:
+        if cards and cards[-1].delivered_answer_chunk_ids:
+            fallback = _REST_UNSENT_NOTICE
+        error = _error_text(exc, fallback, settings=self.bot.runtime.settings)
+        await self._say_ended(message, cards, notice_card(error))
+
     async def _tell_refused(
         self,
         message: discord.Message | _DmRequest,
         conversation: DirectMessageRow,
         cards: list[DiscordTurnLifecycle],
-        exc: Exception | None = None,
+        exc: BaseException | None = None,
     ) -> None:
-        """Say that nobody answers `message`, unless its reply had begun: access that ends
-        then only stops it."""
-        if cards and cards[-1].message_ref is not None:
-            return
-        unknown = isinstance(exc, DirectMessageMembershipUnknown)
-        with contextlib.suppress(*_DM_FAILURES):
-            current = await self._conversation(message)
+        """Say why nobody answers `message`. Nothing when its conversation is gone, or when it
+        is queued work whose access ended: the person asked nothing just now."""
+        asked = not isinstance(message, _DmRequest) or message.continues is None
+        latch = cards[-1].output_authorization if cards else None
+        if latch is not None and latch.refusal is not None:
+            exc = latch.refusal.__cause__ or exc  # what refused the card came first
+        reason = exc.reason if isinstance(exc, DirectMessageAccessRevoked) else None
+        if reason == "source_sealed":
+            said = notice_card(SEALED_SINCE_MESSAGE)
+        elif reason == "claim_superseded":
+            said = notice_card(str(DirectMessageClaimLost()))
+        elif isinstance(exc, DirectMessageMembershipUnknown):
+            again = "Send your message again" if asked else "Ask Daimon again"
+            said = notice_card(self._unchecked(conversation, again))
+        else:
+            current = await self._conversation(message) if asked else None
             if current is None or current.scope_id != conversation.scope_id:
-                return  # they switched away, or it was sealed and that said so itself
-            await self._post(
-                message,
-                notice_card(self._unchecked(conversation))
-                if unknown
-                else change_card(_REFUSED_NOTICE),
-            )
+                return
+            said = change_card(_REFUSED_NOTICE)
+        await self._say_ended(message, cards, said)
 
     async def _end_continued(
         self,
@@ -2199,15 +2249,10 @@ class DirectMessageCog(commands.Cog):
         cards: list[DiscordTurnLifecycle],
         exc: Exception,
     ) -> None:
-        """Show why queued work stopped, as a thread does. Its wake retries or tells the rest,
-        and lost access stays silent: the person asked nothing just now."""
-        card = cards[-1] if cards else None
-        if isinstance(exc, DirectMessageAccessRevoked):
-            await self._suppress_revoked(message, exc)
-            return
-        denied = exc if isinstance(exc, AdmissionDenied) else None
-        if denied is not None and denied.reason in _ACCESS_DENIALS:
-            self._suppress(message, denied.reason)
+        """Show why queued work stopped, as a thread does. Its wake retries or tells the rest."""
+        if (lost := _access_lost(exc)) is not None:
+            self._suppress(message, lost)
+            await self._tell_refused(message, conversation, cards, exc)
             return
         log.warning(
             "discord.dm.continuation_failed",
@@ -2215,33 +2260,17 @@ class DirectMessageCog(commands.Cog):
             causes=backend_refusal_causes(exc),
             error_type=type(exc).__name__,
         )
-        with contextlib.suppress(discord.HTTPException):
-            if isinstance(exc, (ResponderChanged, SessionBusyError, TurnNotStarted)) or (
-                denied is not None and is_transient_denial(denied) and not denied.send_attempted
-            ):
-                if card is not None:
-                    await card.discard_for_retry()
-            elif card is None or not card.ended:
-                error = _error_text(exc, _WORK_FAILED_NOTICE, settings=self.bot.runtime.settings)
-                if card is not None and card.message_ref is not None:
-                    await card.end_card(error)
-                else:
-                    await self._post(message, notice_card(error))
+        if isinstance(exc, (ResponderChanged, SessionBusyError, TurnNotStarted)) or (
+            isinstance(exc, AdmissionDenied) and is_transient_denial(exc) and not exc.send_attempted
+        ):
+            return
+        await self._say_failed(message, cards, exc, _WORK_FAILED_NOTICE)
 
-    async def _suppress_revoked(
-        self, message: discord.Message | _DmRequest, exc: DirectMessageAccessRevoked
-    ) -> None:
-        self._suppress(message, exc.reason)
-        if exc.reason == "source_sealed":
-            with contextlib.suppress(discord.HTTPException):
-                await message.channel.send(
-                    view=notice_card(SEALED_SINCE_MESSAGE),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-
-    def _unchecked(self, conversation: DirectMessageRow) -> str:
+    def _unchecked(
+        self, conversation: DirectMessageRow, again: str = "Send your message again"
+    ) -> str:
         said = _not_checked(self._server_name(conversation.workspace_id))
-        return f"{said}\n\nSend your message again in a minute."
+        return f"{said}\n\n{again} in a minute."
 
     async def _tell_files_unsent(
         self,
@@ -2297,7 +2326,10 @@ class DirectMessageCog(commands.Cog):
             try:
                 await require_dm_delivery(runtime.turn_deps, reply)
             except DirectMessageAccessRevoked as exc:
-                await self._suppress_revoked(message, exc)
+                self._suppress(message, exc.reason)
+                if exc.reason == "source_sealed":
+                    with contextlib.suppress(discord.HTTPException):
+                        await self._post(message, notice_card(SEALED_SINCE_MESSAGE))
                 if isinstance(exc, DirectMessageMembershipUnknown):
                     await self._tell_files_unsent(message, reply.conversation, card)
                 raise AdmissionDenied(reason="invoker_not_allowed") from exc
@@ -2623,35 +2655,27 @@ class DirectMessageCog(commands.Cog):
             # Stopped, unless the answer came before the stop took effect.
             return not self._stops[key].is_set() or posted or bool(cards and cards[-1].was_answered)
         except asyncio.CancelledError:
+            # A card still on Working is closed by the drain, else by the next start.
+            closing.update(c for c in cards if c.message_ref is not None and not c.ended)
             if runtime.turn_deps.running_turns.is_drain_cancel():
                 card = cards[-1] if cards else None
                 if card is not None and (card.message_ref is not None or card.ended):
                     if on_interrupted is not None:
                         on_interrupted()
-                    if not card.ended:
-                        closing.add(card)
                     card.close_after_restart(after=partial(self._retire_card, card))
                 elif on_interrupted is None:
                     await self._tell_dropped(
                         message, reason="burst_interrupted", tenant_id=conversation.tenant_id
                     )
             raise
-        except _DM_FAILURES as exc:
+        except Exception as exc:
             if continues is not None:
                 await self._end_continued(message, conversation, cards, exc)
                 raise
+            if not isinstance(exc, _DM_FAILURES):
+                raise  # `on_message` says that the message was dropped
             if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
-                current = cards[-1] if cards else None
-                if current is not None and current.ended:
-                    return False
-                with contextlib.suppress(discord.HTTPException):
-                    if current is not None and current.message_ref is not None:
-                        await current.end_card(self._unchecked(conversation))
-                    else:
-                        await message.channel.send(
-                            view=notice_card(self._unchecked(conversation)),
-                            allowed_mentions=discord.AllowedMentions.none(),
-                        )
+                await self._say_ended(message, cards, notice_card(self._unchecked(conversation)))
                 return False
             log_anthropic_overload(
                 exc,
@@ -2665,22 +2689,13 @@ class DirectMessageCog(commands.Cog):
                 causes=backend_refusal_causes(exc),
                 error_type=type(exc).__name__,
             )
-            if isinstance(exc, DirectMessageAccessRevoked):
-                await self._suppress_revoked(message, exc)
+            if (lost := _access_lost(exc)) is not None:
+                self._suppress(message, lost)
                 await self._tell_refused(message, conversation, cards, exc)
                 return False
-            if isinstance(exc, AdmissionDenied) and exc.reason in _ACCESS_DENIALS:
-                self._suppress(message, exc.reason)
-                await self._tell_refused(message, conversation, cards, exc)
-                return False
-            if cards and cards[-1].ended:
+            if cards and cards[-1].outcome_shown:
                 return False  # the card already shows how the turn ended
-            error = _error_text(exc, _REPLY_FAILED_NOTICE, settings=self.bot.runtime.settings)
-            with contextlib.suppress(discord.HTTPException):
-                await message.channel.send(
-                    view=notice_card(error),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+            await self._say_failed(message, cards, exc, _REPLY_FAILED_NOTICE)
             await self._report(conversation.tenant_id, "reply", message)
             return False
         finally:
@@ -2690,21 +2705,26 @@ class DirectMessageCog(commands.Cog):
                     await self._retire_card(card)
 
     async def _retire_card(self, card: DiscordTurnLifecycle) -> None:
-        """Close the turn's row, however it ended; a card left on Working is then no one's to
-        repair. The row stays while a card may still show Stop, or a post may be in doubt.
+        """Close the turn's row, however it ended. A card still on Working goes first: its turn
+        has nothing more to say. The row stays while a card may still show Stop, or a post may
+        be in doubt.
 
         A DM card often first posts as its end, which never records its ID on the row."""
-        if card.turn_id is None or card.card_discard_failed:
-            return
-        if not (card.ended or (card.message_ref is None and not card.first_post_attempted)):
+        over = card.ended or (card.message_ref is None and not card.first_post_attempted)
+        if not over and card.message_ref is not None:
+            over = await card.discard_for_retry() is not None
+        if card.turn_id is None or card.card_discard_failed or not over:
             return
         sessionmaker = self.bot.runtime.sessionmaker
-        async with sessionmaker() as session:
-            row = await get_turn_card_intent(session, id=card.turn_id)
-        if row is not None:
-            await retire_terminal_turn_card(
-                sessionmaker,
-                intent_id=card.turn_id,
-                expected_message_id=row.message_id,
-                allow_prepared_without_message=True,
-            )
+        try:
+            async with sessionmaker() as session:
+                row = await get_turn_card_intent(session, id=card.turn_id)
+            if row is not None:
+                await retire_terminal_turn_card(
+                    sessionmaker,
+                    intent_id=card.turn_id,
+                    expected_message_id=row.message_id,
+                    allow_prepared_without_message=True,
+                )
+        except SQLAlchemyError as exc:  # the next start closes it; the reply itself is over
+            log.warning("discord.dm.card_retire_failed", error_type=type(exc).__name__)
