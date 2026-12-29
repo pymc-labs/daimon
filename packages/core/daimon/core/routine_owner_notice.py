@@ -19,7 +19,7 @@ from typing import Final, Literal, get_args
 
 from daimon.core.cron import InvalidScheduleError, validated_next_slot
 from daimon.core.cron_words import routine_phrase
-from daimon.core.notice_facts import moment
+from daimon.core.notice_facts import moment, thing_in
 from daimon.core.ops_catalog import reason_label
 from daimon.core.platform_words import words_for
 from daimon.core.stores.domain import ChatPlatform, RoutineRow
@@ -87,6 +87,9 @@ class OwnerNoticeFacts:
     #: How the run ended, for the card: it failed, an update to Daimon cut it short, or it
     #: ran but reported it could not do its task.
     ending: Literal["failed", "cut_short", "unfinished"] = "failed"
+    #: The Discord server the routine belongs to, when it is known; Slack and Teams DMs are
+    #: one workspace's already.
+    server: str | None = None
 
 
 def owner_notice_facts(
@@ -99,6 +102,7 @@ def owner_notice_facts(
     now: datetime,
     link: str | None,
     error: str | None = None,
+    server: str | None = None,
 ) -> OwnerNoticeFacts:
     """`error` is the failed run's recorded error; it only picks words, and is never shown."""
     try:
@@ -127,6 +131,7 @@ def owner_notice_facts(
         link=link,
         to_do=to_do,
         ending="unfinished" if known else "cut_short" if cut_short else "failed",
+        server=server,
     )
 
 
@@ -135,18 +140,19 @@ def owner_notice_prompt(facts: OwnerNoticeFacts) -> str:
     return (
         f"<routine_failure>{json.dumps(asdict(facts))}</routine_failure>\n"
         "A run of one of your routines failed. Write the direct message its owner reads now: "
-        "which routine, what went wrong, when, whether its channel was told, when it runs "
-        "next and how to pause it. Use only the facts above; look nothing up and call no "
-        "tools. Copy the times and the link exactly as they are. At most 600 characters; your "
-        "reply is sent as it is."
+        "which routine and which server (if the facts name one), what went wrong, when, "
+        "whether its channel was told, when it runs next and how to pause it. Use only the "
+        "facts above; look nothing up and call no tools. Copy the times and the link exactly "
+        "as they are. At most 600 characters; your reply is sent as it is."
     )
 
 
 def owner_notice_card(facts: OwnerNoticeFacts) -> tuple[str, str]:
     """The plain error card sent when the agent's turn cannot run: title and body."""
     next_run = f"It runs again {facts.next_run}." if facts.next_run else ""
+    routine = thing_in(f'Your routine "{facts.routine}"', facts.server)
     if facts.ending == "cut_short":
-        title = f'Your routine "{facts.routine}" did not finish'
+        title = f"{routine} did not finish"
         lines = (
             f"An update to Daimon stopped it {facts.failed_at} before it finished.",
             _joined(next_run, facts.to_do),
@@ -154,7 +160,7 @@ def owner_notice_card(facts: OwnerNoticeFacts) -> tuple[str, str]:
             facts.link,
         )
     elif facts.ending == "unfinished":
-        title = f'Your routine "{facts.routine}" could not finish its task'
+        title = f"{routine} could not finish its task"
         lines = (
             f"It ran {facts.failed_at}. {facts.what_failed}",
             _joined(next_run, facts.pause),
@@ -163,7 +169,7 @@ def owner_notice_card(facts: OwnerNoticeFacts) -> tuple[str, str]:
         )
     else:
         told = " Its channel was told." if facts.channel_told else ""
-        title = f'Your routine "{facts.routine}" failed'
+        title = f"{routine} failed"
         lines = (
             f"It stopped {facts.failed_at}: {facts.what_failed.lower()}.{told}",
             _joined(next_run, facts.pause),

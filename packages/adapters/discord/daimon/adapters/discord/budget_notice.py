@@ -12,6 +12,7 @@ from typing import cast
 import aiohttp
 import structlog
 from daimon.adapters.discord.card import notice_card
+from daimon.adapters.discord.names import server_name
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_gate import audience_fact
@@ -24,7 +25,9 @@ from daimon.core.channel_budget_notice import (
     BudgetNotifier,
 )
 from daimon.core.config import env_dm_policy
+from daimon.core.discord_card import card_blocks, component_text
 from daimon.core.dm_access import roles_by_membership, sender_admits
+from daimon.core.notice_facts import thing_in
 from daimon.core.stores.watches import (
     REFUSED,
     UNCLEAR,
@@ -44,9 +47,14 @@ OpenDm = Callable[[int, int], Awaitable[discord.abc.Messageable]]
 
 
 def discord_budget_notifier(
-    runtime: DiscordRuntime, open_dm: OpenDm, is_closed: Callable[[], bool]
+    runtime: DiscordRuntime,
+    open_dm: OpenDm,
+    is_closed: Callable[[], bool],
+    client: discord.Client | None = None,
 ) -> BudgetNotifier:
     """DM each recipient the DM policy allows who is still a human member of the guild.
+
+    With `client` the notice names the server, since an admin may run Daimon in several.
 
     Once the client is closed nothing more can be sent, so the rest count as
     undelivered rather than raising: with none delivered the window is freed.
@@ -54,7 +62,8 @@ def discord_budget_notifier(
 
     async def send(notice: BudgetNotice) -> int:
         policies = runtime.settings.direct_message_policies
-        text = notice.text(f"<#{notice.channel_id}>")
+        server = server_name(client, notice.workspace_id) if client is not None else None
+        text = notice.text(thing_in(f"<#{notice.channel_id}>", server))
         delivered = 0
 
         async def admits(user_id: str) -> bool:
@@ -170,7 +179,7 @@ def with_budget_notifier(
         real,
         turn_deps=replace(
             deps,
-            budget_notifier=discord_budget_notifier(real, open_dm, is_closed),
+            budget_notifier=discord_budget_notifier(real, open_dm, is_closed, client),
         ),
     )
 
@@ -228,6 +237,12 @@ _HISTORY_SKEW = timedelta(minutes=1)
 _UNREACHABLE_CODES = frozenset({10007, 10013, 50007})
 
 
+def _is_notice(message: discord.Message, text: str) -> bool:
+    """Whether `message` is the notice `text`: as a card, or as the plain text it once was."""
+    shown = "\n".join(component_text(message.components))
+    return shown == "\n".join(card_blocks(text)) or message.content == text
+
+
 async def send_watch_notice(
     runtime: DiscordRuntime,
     open_dm: OpenDm,
@@ -268,13 +283,15 @@ async def send_watch_notice(
             if bot_user_id is None:
                 return None
             async for earlier in dm.history(after=attempt.since - _HISTORY_SKEW, limit=50):
-                if earlier.author.id == bot_user_id and earlier.content == text:
+                if earlier.author.id == bot_user_id and _is_notice(earlier, text):
                     return SentNotice(str(earlier.channel.id), str(earlier.id))
     except (discord.HTTPException, LookupError, ValueError):
         return None
     try:
         message = await dm.send(
-            text, allowed_mentions=discord.AllowedMentions.none(), nonce=attempt.nonce
+            view=notice_card(text),
+            allowed_mentions=discord.AllowedMentions.none(),
+            nonce=attempt.nonce,
         )
     except discord.HTTPException as exc:
         # Discord refused a 4xx outright; a 5xx may have been stored before it failed.

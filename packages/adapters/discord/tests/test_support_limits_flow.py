@@ -46,6 +46,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
+from .shared_fakes import posted
+
 _GUILD = "111"
 _THREAD = "333"
 _ANSWER = "444"
@@ -344,6 +346,28 @@ async def test_pick_when_option_has_steps_then_held_until_accepted_at_its_price(
     await view.children[0].callback(click)
     assert _said(click.followup.send) == f"Charged 1 credit. {CLIENT_NOT_NOTIFIED}", "accepted"
     assert "Charged 1 credit by <@8>" in click.edit_original_response.await_args.kwargs["content"]
+
+
+async def test_button_in_a_dm_turns_the_pressed_card_into_the_menu_naming_the_server(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """In a direct message the card that offered the menu becomes it, and names the server."""
+    await _seed(db_session_factory)
+    bot = _bot(db_session_factory)
+    bot.get_guild = MagicMock(return_value=SimpleNamespace(name="Acme"))
+    interaction = _interaction(bot)
+    interaction.guild_id = None
+    interaction.message = posted()
+    interaction.response.edit_message = AsyncMock()
+    await SupportEscalateButton(guild_id=_GUILD, channel_id=_THREAD, message_id=_ANSWER).callback(
+        interaction
+    )
+    interaction.response.defer.assert_not_awaited()
+    interaction.followup.send.assert_not_awaited()
+    view = interaction.response.edit_message.await_args.kwargs["view"]
+    assert " in Acme?" in "\n".join(_blocks(view)), "the menu names the answer's server"
+    (select,) = _controls(view)
+    assert select.custom_id == f"spm:{_GUILD}:{_THREAD}:{_ANSWER}"
 
 
 async def test_pick_when_the_menu_changed_then_options_changed(
@@ -842,14 +866,17 @@ async def test_reaction_when_no_limit_then_dms_the_note_button_with_requests_lef
     user = MagicMock()
     user.send = AsyncMock()
     bot.get_user = MagicMock(return_value=user)
+    bot.get_guild = MagicMock(return_value=MagicMock(spec=discord.Guild))
+    bot.get_guild.return_value.name = "Acme"
     payload = MagicMock(guild_id=int(_GUILD), channel_id=int(_THREAD), message_id=int(_ANSWER))
     payload.user_id = 7
     await FeedbackReactionCog(bot)._offer_support(payload)  # pyright: ignore[reportPrivateUsage]
     kwargs = user.send.await_args.kwargs
     expected = feedback_reactions.support_prompt_card(
-        f"https://discord.com/channels/{_GUILD}/{_THREAD}/{_ANSWER}", remaining=20
+        f"https://discord.com/channels/{_GUILD}/{_THREAD}/{_ANSWER}", remaining=20, server="Acme"
     )
-    assert _blocks(kwargs["view"]) == _blocks(expected), "today's prompt, unchanged"
+    assert _blocks(kwargs["view"]) == _blocks(expected), "today's prompt, naming the server"
+    assert "in Acme" in "\n".join(_blocks(kwargs["view"]))
     assert isinstance(_controls(kwargs["view"])[0], SupportEscalateButton)
 
 
@@ -862,9 +889,11 @@ async def test_reaction_when_nothing_is_affordable_then_dms_the_refusal_without_
     user = MagicMock()
     user.send = AsyncMock()
     bot.get_user = MagicMock(return_value=user)
+    bot.get_guild = MagicMock(return_value=MagicMock(spec=discord.Guild))
+    bot.get_guild.return_value.name = "Acme"
     payload = MagicMock(guild_id=int(_GUILD), channel_id=int(_THREAD), message_id=int(_ANSWER))
     payload.user_id = 7
     await FeedbackReactionCog(bot)._offer_support(payload)  # pyright: ignore[reportPrivateUsage]
     kwargs = user.send.await_args.kwargs
     assert not _controls(kwargs["view"]), "no picker when nothing can be picked"
-    assert _said(user.send) == f"{ALREADY_REQUESTED}\n0 of 0.5 credits left."
+    assert _said(user.send) == f"{ALREADY_REQUESTED}\n0 of 0.5 credits left.\n\nServer: Acme"

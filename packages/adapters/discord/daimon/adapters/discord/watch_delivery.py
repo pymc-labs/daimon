@@ -28,10 +28,12 @@ from datetime import UTC, datetime
 import structlog
 from daimon.adapters.discord.watch_access import require_watch_parent_access
 from daimon.core.config import DirectMessagePolicy
+from daimon.core.continuity.watch_notices import watch_label
 from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.dm_access import roles_by_membership, sender_admission
 from daimon.core.membership import MembershipResolver
 from daimon.core.message_split import split_fenced
+from daimon.core.notice_facts import small_line
 from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX, dm_enabled
 from daimon.core.stores.domain import TaskContinuationRow, WatchRow
@@ -94,9 +96,11 @@ async def deliver_dm_report(
     member_present: MemberPresent,
     dm_policy: DmPolicyLookup,
     membership_resolver: MembershipResolver | None,
+    server_of: Callable[[str], str | None] = lambda _guild_id: None,
 ) -> int:
     """Run the DM turn and send its text to the owner in chunks; how many chunks were sent.
 
+    The report opens with a small line naming the watch and its server (`server_of`).
     Raises `AdmissionDenied` when the report may not start or stops partway.
     """
     watch = await _watch_of(sessionmaker, row)
@@ -155,10 +159,12 @@ async def deliver_dm_report(
     await still_open(before_turn=True)
     text = await run_turn(watch)
     guild = await still_open()
+    label = f'Watch "{watch_label(watch)}"' if watch.instructions.strip() else "Watch"
+    head = f"{small_line(label, server_of(str(guild)))}\n\n"
     posted: list[str] = []
     try:
         dm = await open_dm(guild, int(owner))
-        for chunk in split_fenced(text, _DISCORD_MAX_CHARS, word_boundary=True):
+        for chunk in split_fenced(head + text, _DISCORD_MAX_CHARS, word_boundary=True):
             if posted:
                 await still_open()
             await dm.send(content=chunk, allowed_mentions=discord.AllowedMentions.none())
@@ -179,7 +185,7 @@ async def deliver_dm_report(
                         platform=watch.platform,
                         thread_id=watch.thread_id,
                         agent_id=watch.agent_id,
-                        texts=[dm_report_notice("\n".join(posted))],
+                        texts=[dm_report_notice("\n".join(posted).removeprefix(head))],
                     )
             except SQLAlchemyError as error:  # a lost notice must not re-run the report
                 log.warning("watch_report.notice_failed", error=type(error).__name__)

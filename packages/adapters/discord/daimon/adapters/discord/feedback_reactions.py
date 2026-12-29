@@ -45,6 +45,7 @@ from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.card import card_rows, card_view, notice_card
 from daimon.adapters.discord.feedback_button import FeedbackButton
 from daimon.adapters.discord.feedback_modal import support_channel_for
+from daimon.adapters.discord.names import server_name
 from daimon.adapters.discord.post_transport import DiscordPostTransport, known_webhook_ids
 from daimon.adapters.discord.support_escalation import (
     AnswerOrigin,
@@ -62,6 +63,7 @@ from daimon.core.message_feedback import (
     should_trigger_feedback_dm,
     vote_for_reaction,
 )
+from daimon.core.notice_facts import fact_lines, thing_in
 from daimon.core.stores.agent_posts import get_post
 from daimon.core.stores.direct_messages import get_conversation
 from daimon.core.stores.identity import find_platform_principal
@@ -86,12 +88,23 @@ log = structlog.get_logger()
 _WEBHOOK_LOOKUP_TTL_SECONDS = 600
 
 
+def _this_answer(link: str | None, server: str | None) -> str:
+    """The answer, linked and with its server when it is elsewhere; plain when it is right above."""
+    return "this answer" if link is None else thing_in(f"[this answer]({link})", server)
+
+
 def feedback_prompt_card(
-    link: str, *, shared: bool = False, controls: Sequence[discord.ui.Item[Any]] = ()
+    link: str | None,
+    *,
+    shared: bool = False,
+    controls: Sequence[discord.ui.Item[Any]] = (),
+    server: str | None = None,
 ) -> discord.ui.LayoutView:
-    """The DM after a down-vote: which answer, who sees the feedback, and its button."""
+    """The DM after a down-vote: which answer and server, who sees the feedback, and its button.
+
+    With no `link` the answer is the message this card replies to, in the same DM."""
     return card_view(
-        f"What went wrong with [this answer]({link})?",
+        f"What went wrong with {_this_answer(link, server)}?",
         title="Feedback",
         fields=[
             (
@@ -106,10 +119,13 @@ def feedback_prompt_card(
 
 
 def _prompt_card(
-    link: str, footer: str | None, controls: Sequence[discord.ui.Item[Any]] = ()
+    link: str,
+    footer: str | None,
+    controls: Sequence[discord.ui.Item[Any]] = (),
+    server: str | None = None,
 ) -> discord.ui.LayoutView:
     return card_view(
-        f"Need help with [this answer]({link})?",
+        f"Need help with {thing_in(f'[this answer]({link})', server)}?",
         title="Ask a person",
         footer=footer,
         controls=controls,
@@ -117,23 +133,33 @@ def _prompt_card(
 
 
 def support_prompt_card(
-    link: str, *, remaining: int, controls: Sequence[discord.ui.Item[Any]] = ()
+    link: str,
+    *,
+    remaining: int,
+    controls: Sequence[discord.ui.Item[Any]] = (),
+    server: str | None = None,
 ) -> discord.ui.LayoutView:
     return _prompt_card(
-        link, f"{remaining} {'request' if remaining == 1 else 'requests'} left", controls
+        link, f"{remaining} {'request' if remaining == 1 else 'requests'} left", controls, server
     )
 
 
 def support_offer(
-    origin: AnswerOrigin, view: LimitView, *, asked: AbstractSet[str] = frozenset()
+    origin: AnswerOrigin,
+    view: LimitView,
+    *,
+    asked: AbstractSet[str] = frozenset(),
+    server: str | None = None,
 ) -> discord.ui.LayoutView | str:
-    """The direct message an escalate reaction sends: a menu, the note button, or why not."""
+    """The direct message an escalate reaction sends: a menu, the note button, or why not.
+
+    `server` names the answer's server; a refusal, which names no answer, says it as a fact."""
     if not view.active:
-        return ended_text(view, now=datetime.now(UTC))
+        return _with_server(ended_text(view, now=datetime.now(UTC)), server)
     if (refused := offer_refusal(view, asked=asked)) is not None:
-        return refused
+        return _with_server(refused, server)
     if view.menu is not None:
-        return menu_message(origin, view)
+        return menu_message(origin, view, server)
     # Persistent: the button dispatches by its custom_id (`SupportEscalateButton`).
     controls = card_rows(
         [
@@ -144,9 +170,16 @@ def support_offer(
     )
     available = view.available
     if view.charged_to == "default" and available is not None:
-        return support_prompt_card(origin.link, remaining=int(available), controls=controls)
+        return support_prompt_card(
+            origin.link, remaining=int(available), controls=controls, server=server
+        )
     footer = EXEMPT_OFFER if view.exempt else balance_text(view.balance, view.period)
-    return _prompt_card(origin.link, footer, controls)
+    return _prompt_card(origin.link, footer, controls, server)
+
+
+def _with_server(text: str, server: str | None) -> str:
+    where = fact_lines(("Server", server))
+    return f"{text}\n\n{where}" if where else text
 
 
 # Cap on the per-process memo of resolved author verdicts. The fallback is
@@ -492,7 +525,9 @@ class FeedbackReactionCog(commands.Cog):
                 channel_id=origin.channel_id,
                 message_id=origin.message_id,
             )
-        offer = support_offer(origin, view, asked=asked)
+        offer = support_offer(
+            origin, view, asked=asked, server=server_name(self._bot, origin.guild_id)
+        )
         try:
             user = self._bot.get_user(payload.user_id)
             if user is None:
@@ -524,8 +559,11 @@ class FeedbackReactionCog(commands.Cog):
         here (most commonly `discord.Forbidden` -- direct messages closed)
         costs the reactor nothing but the follow-up prompt.
         """
+        # An answer in this very DM is replied to, not linked, and needs no server.
         link = (
-            f"https://discord.com/channels/{payload.guild_id or '@me'}"
+            None
+            if payload.guild_id is None
+            else f"https://discord.com/channels/{payload.guild_id}"
             f"/{payload.channel_id}/{payload.message_id}"
         )
         # The card exists only to carry the item onto the wire -- dispatch
@@ -545,7 +583,13 @@ class FeedbackReactionCog(commands.Cog):
                 )
                 is not None
             )
-            await user.send(view=feedback_prompt_card(link, shared=shared, controls=controls))
+            server = server_name(self._bot, str(payload.guild_id)) if payload.guild_id else None
+            card = feedback_prompt_card(link, shared=shared, controls=controls, server=server)
+            if link is None:
+                answer = self._bot.get_partial_messageable(payload.channel_id)
+                await answer.get_partial_message(payload.message_id).reply(view=card)
+            else:
+                await user.send(view=card)
         except discord.HTTPException as exc:
             # discord.Forbidden (closed DMs) is the common case -- there is no
             # other channel to reach this person on, so this must never raise.

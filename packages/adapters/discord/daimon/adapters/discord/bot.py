@@ -85,6 +85,7 @@ from daimon.adapters.discord.names import (
     list_guilds_once,
     remember_guild_channels,
     remember_guild_user,
+    server_name,
 )
 from daimon.adapters.discord.output_delivery import Conversation, deliver_session_outputs
 from daimon.adapters.discord.outsiders import is_public_thread
@@ -199,6 +200,7 @@ from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.membership import Membership
 from daimon.core.model_reactions import model_marks
+from daimon.core.notice_facts import fact_lines, thing_in
 from daimon.core.ops_alerts import alert_ops
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.outbound.opt_out import untag_opted_out
@@ -664,6 +666,13 @@ def _build_snag_card() -> discord.ui.LayoutView:
     )
 
 
+def _naming(card: discord.ui.LayoutView, guild: discord.Guild) -> discord.ui.LayoutView:
+    """`card` with its server named at the end, for a card the owner reads in a direct message."""
+    container = next(c for c in card.children if isinstance(c, discord.ui.Container))
+    container.add_item(discord.ui.TextDisplay(fact_lines(("Server", guild.name))))
+    return card
+
+
 def _pick_post_channel(guild: discord.Guild) -> discord.abc.Messageable | None:
     """Channel fallback: system_channel (writable) → first sendable text channel.
 
@@ -801,20 +810,24 @@ _PARTICIPATION_BATCH_MAX_QUIET_PERIODS: Final[int] = BATCH_MAX_QUIET_PERIODS
 PROTECTED_CHANNEL_REACTION: Final[str] = "🔒"
 
 
-def protected_channel_notice(protection: ConfirmedProtection, *, channel_id: str) -> str:
+def protected_channel_notice(
+    protection: ConfirmedProtection, *, channel_id: str, server: str | None = None
+) -> str:
     """The DM telling a mentioner why a Who-can-post-Nobody place stayed quiet.
 
     Names the rule that actually matched: a channel rule is changed from the
-    Permissions screen by a server admin; a category rule only from the CLI.
+    Permissions screen by a server admin; a category rule only from the CLI. A DM is
+    outside the server, so it names the server when it is known.
     """
     if protection.scope == "category":
         return (
-            f"Daimon can't reply in <#{channel_id}>: the **Who can post** rule on its "
-            "category is **Nobody**. Whoever runs Daimon for this server can change it."
+            f"Daimon can't reply in {thing_in(f'<#{channel_id}>', server)}: the **Who can post** "
+            "rule on its category is **Nobody**. Whoever runs Daimon for "
+            f"{server or 'this server'} can change it."
         )
     return (
-        f"Daimon can't reply in <#{protection.rule_id}>: its **Who can post** rule is "
-        "**Nobody**. A server admin can change it in `/agent-setup` → "
+        f"Daimon can't reply in {thing_in(f'<#{protection.rule_id}>', server)}: its "
+        "**Who can post** rule is **Nobody**. A server admin can change it in `/agent-setup` → "
         "**Who answers where** → **Permissions**."
     )
 
@@ -1596,6 +1609,7 @@ class DaimonBot(commands.Bot):
                             self.member_reads_channel,
                             self.is_closed,
                             self.runtime.settings.direct_message_policies,
+                            lambda guild_id: server_name(self, guild_id),
                         ),
                         should_stop=lambda: self.draining or self.is_closed(),
                     )
@@ -1757,7 +1771,7 @@ class DaimonBot(commands.Bot):
                 owner = None
         if owner is not None:
             try:
-                return await owner.send(view=card)
+                return await owner.send(view=_naming(card, guild))
             except discord.HTTPException as exc:
                 log.warning("guild_post_dm_failed", guild_id=str(guild.id), error=str(exc))
         log.warning("guild_post_skipped", guild_id=str(guild.id))
@@ -1775,7 +1789,9 @@ class DaimonBot(commands.Bot):
         welcome = self._welcome_messages.pop(guild.id, None)
         if welcome is not None:
             try:
-                await welcome.edit(**card_edit(card))
+                await welcome.edit(
+                    **card_edit(card if welcome.guild is not None else _naming(card, guild))
+                )
                 return
             except discord.HTTPException as exc:
                 log.warning("guild_welcome_edit_failed", guild_id=str(guild.id), error=str(exc))
@@ -3625,7 +3641,13 @@ class DaimonBot(commands.Bot):
         dm_sent = False
         try:
             await message.author.send(
-                view=notice_card(protected_channel_notice(protection, channel_id=channel_id))
+                view=notice_card(
+                    protected_channel_notice(
+                        protection,
+                        channel_id=channel_id,
+                        server=message.guild.name if message.guild is not None else None,
+                    )
+                )
             )
             dm_sent = True
         except Exception as exc:  # DMs closed, or the author is a bot
@@ -4879,7 +4901,11 @@ class DaimonBot(commands.Bot):
             )
             return sent if sent is not None else False
 
-        await poll_watch_notices(self.runtime.sessionmaker, deliver=deliver)
+        await poll_watch_notices(
+            self.runtime.sessionmaker,
+            deliver=deliver,
+            server_of=lambda workspace_id: server_name(self, workspace_id),
+        )
 
     async def member_reads_channel(self, guild_id: int, channel_id: int, user_id: int) -> bool:
         """Whether a member may view `channel_id` and read its history (a lead's sales channel)."""
@@ -5009,7 +5035,14 @@ class DaimonBot(commands.Bot):
         async def tell(row: TaskContinuationRow, text: str) -> None:
             user_id = int(row.requester_external_user_id)
             user = self.get_user(user_id) or await self.fetch_user(user_id)
-            await user.send(view=notice_card(text), allowed_mentions=discord.AllowedMentions.none())
+            tenant = await get_tenant_liveness(self.runtime.sessionmaker, row.tenant_id)
+            where = fact_lines(
+                ("Server", server_name(self, tenant.external_id) if tenant is not None else None)
+            )
+            await user.send(
+                view=notice_card(f"{text}\n\n{where}" if where else text),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
         await dispatch_private_continuations(
             self.runtime.sessionmaker,
@@ -5161,6 +5194,7 @@ class DaimonBot(commands.Bot):
                 self.runtime.settings.direct_message_policies, tenant_id
             ),
             membership_resolver=self.membership_resolver,
+            server_of=lambda guild_id: server_name(self, guild_id),
         )
 
     async def _open_watch_report(self, row: TaskContinuationRow) -> None:
@@ -5266,6 +5300,7 @@ class DaimonBot(commands.Bot):
                     self.runtime.settings.direct_message_policies, tenant_id
                 ),
                 membership_resolver=self.membership_resolver,
+                server_of=lambda guild_id: server_name(self, guild_id),
             )
             return
         if watch.delivery != "new_thread":
