@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import ast
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -94,6 +95,38 @@ def _install_named_hold_migration(connection: Connection) -> None:
     connection.execute(text("DROP TABLE IF EXISTS lead_named_holds"))
     with Operations.context(MigrationContext.configure(connection)):
         migration.upgrade()
+
+
+@asynccontextmanager
+async def _guard_test_clock(
+    sessions: async_sessionmaker[AsyncSession], initial: datetime
+) -> AsyncIterator[tuple[str, str]]:
+    """Shadow the guard's clock in a disposable schema, even on a reused worker database."""
+    clock_schema = f"lead_clock_{uuid4().hex}"
+    async with sessions.begin() as session:
+        data_schema = await session.scalar(text("SELECT current_schema()"))
+        assert data_schema is not None
+        await session.execute(text(f'CREATE SCHEMA "{clock_schema}"'))
+        await session.execute(
+            text(f'CREATE TABLE "{clock_schema}".lead_test_clock (instant timestamptz NOT NULL)')
+        )
+        await session.execute(
+            text(f'INSERT INTO "{clock_schema}".lead_test_clock (instant) VALUES (:instant)'),
+            {"instant": initial},
+        )
+        await session.execute(
+            text(f'''
+                CREATE FUNCTION "{clock_schema}".clock_timestamp() RETURNS timestamptz
+                LANGUAGE sql VOLATILE AS $$
+                    SELECT instant FROM "{clock_schema}".lead_test_clock
+                $$
+            ''')
+        )
+    try:
+        yield clock_schema, f'"{clock_schema}","{data_schema}",pg_catalog'
+    finally:
+        async with sessions.begin() as session:
+            await session.execute(text(f'DROP SCHEMA IF EXISTS "{clock_schema}" CASCADE'))
 
 
 # Frozen selection from main 266ea6b29c832820a0a0a5d2c6243f5c7a900268,
@@ -838,75 +871,83 @@ async def test_downgrade_waits_for_an_overlapping_capture(
     store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
     config = _config()
     await store.configure(config, {"hubspot_access_token": "synthetic"})
+    pause_name = f"pause_named_hold_{uuid4().hex}"
+    pause_key = uuid4().int % (2**63 - 1)
     async with db_nullpool_engine.begin() as connection:
         await connection.run_sync(_install_named_hold_migration)
         await connection.execute(
-            text("""
-            CREATE FUNCTION pause_named_hold_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+            text(f"""
+            CREATE FUNCTION "{pause_name}"() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
-              PERFORM pg_advisory_xact_lock(884114);
+              PERFORM pg_advisory_xact_lock({pause_key});
               RETURN NEW;
             END $$
         """)
         )
         await connection.execute(
-            text("""
-            CREATE TRIGGER pause_named_hold BEFORE INSERT ON lead_named_holds
-            FOR EACH ROW EXECUTE FUNCTION pause_named_hold_insert()
+            text(f"""
+            CREATE TRIGGER "{pause_name}" BEFORE INSERT ON lead_named_holds
+            FOR EACH ROW EXECUTE FUNCTION "{pause_name}"()
         """)
         )
-    source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="race")
-    migration = load_migration("named_mail_holds")
-
-    def downgrade(connection: Connection) -> None:
-        with Operations.context(MigrationContext.configure(connection)):
-            migration.downgrade()
-
-    async def run_downgrade() -> None:
-        async with db_nullpool_engine.begin() as connection:
-            await connection.run_sync(downgrade)
-
-    capture: asyncio.Task[object] | None = None
-    rollback: asyncio.Task[None] | None = None
-    async with sessions() as blocker, blocker.begin():
-        blocker_pid = await blocker.scalar(text("SELECT pg_backend_pid()"))
-        await blocker.execute(text("SELECT pg_advisory_xact_lock(884114)"))
-        capture = asyncio.create_task(store.capture_named_hold(config, source, "legal", ("8",)))
-        assert blocker_pid is not None
-        await wait_for_pg_blocker(
-            sessions, blocker=blocker_pid, work=capture, boundary="capture insert"
+    try:
+        source = LeadSource(
+            kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="race"
         )
-        rollback = asyncio.create_task(run_downgrade())
-        waiting: str | None = None
+        migration = load_migration("named_mail_holds")
 
-        async def downgrade_waiting() -> bool:
-            nonlocal waiting
-            async with sessions() as watcher:
-                waiting = await watcher.scalar(
-                    text("""
-                        SELECT query FROM pg_stat_activity
-                        WHERE wait_event_type = 'Lock'
-                          AND (
-                            query LIKE 'LOCK TABLE lead_named_holds%'
-                            OR query LIKE 'DROP TRIGGER%'
-                            OR query LIKE 'DROP INDEX%'
-                            OR query LIKE 'DROP TABLE%'
-                          )
-                        LIMIT 1
-                    """)
-                )
-            return waiting is not None
+        def downgrade(connection: Connection) -> None:
+            with Operations.context(MigrationContext.configure(connection)):
+                migration.downgrade()
 
-        assert await eventually(downgrade_waiting)
-    assert waiting is not None
-    assert waiting.startswith("LOCK TABLE lead_named_holds"), waiting
-    assert capture is not None and rollback is not None
-    async with hang_limit("capture finishes before downgrade checks"):
-        await capture
-        with pytest.raises(RuntimeError, match="undelivered"):
-            await rollback
-    async with sessions() as session:
-        assert await session.scalar(select(func.count()).select_from(LeadNamedHold)) == 1
+        async def run_downgrade() -> None:
+            async with db_nullpool_engine.begin() as connection:
+                await connection.run_sync(downgrade)
+
+        capture: asyncio.Task[object] | None = None
+        rollback: asyncio.Task[None] | None = None
+        async with sessions() as blocker, blocker.begin():
+            blocker_pid = await blocker.scalar(text("SELECT pg_backend_pid()"))
+            await blocker.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": pause_key})
+            capture = asyncio.create_task(store.capture_named_hold(config, source, "legal", ("8",)))
+            assert blocker_pid is not None
+            await wait_for_pg_blocker(
+                sessions, blocker=blocker_pid, work=capture, boundary="capture insert"
+            )
+            rollback = asyncio.create_task(run_downgrade())
+            waiting: str | None = None
+
+            async def downgrade_waiting() -> bool:
+                nonlocal waiting
+                async with sessions() as watcher:
+                    waiting = await watcher.scalar(
+                        text("""
+                            SELECT query FROM pg_stat_activity
+                            WHERE wait_event_type = 'Lock'
+                              AND (
+                                query LIKE 'LOCK TABLE lead_named_holds%'
+                                OR query LIKE 'DROP TRIGGER%'
+                                OR query LIKE 'DROP INDEX%'
+                                OR query LIKE 'DROP TABLE%'
+                              )
+                            LIMIT 1
+                        """)
+                    )
+                return waiting is not None
+
+            assert await eventually(downgrade_waiting)
+        assert waiting is not None
+        assert waiting.startswith("LOCK TABLE lead_named_holds"), waiting
+        assert capture is not None and rollback is not None
+        async with hang_limit("capture finishes before downgrade checks"):
+            await capture
+            with pytest.raises(RuntimeError, match="undelivered"):
+                await rollback
+        async with sessions() as session:
+            assert await session.scalar(select(func.count()).select_from(LeadNamedHold)) == 1
+    finally:
+        async with db_nullpool_engine.begin() as connection:
+            await connection.execute(text(f'DROP FUNCTION IF EXISTS "{pause_name}"() CASCADE'))
 
 
 @pytest.mark.fresh_schema
@@ -1065,110 +1106,107 @@ async def test_guard_checks_expiry_after_waiting_for_the_ledger_row(
     early = datetime(2026, 1, 1, tzinfo=UTC)
     expiry = early + timedelta(microseconds=1)
     late = expiry + timedelta(microseconds=1)
-    async with sessions() as session, session.begin():
-        schema = await session.scalar(text("SELECT current_schema()"))
-        assert schema is not None
-        await session.execute(text("CREATE TABLE lead_test_clock (instant timestamptz NOT NULL)"))
-        await session.execute(
-            text("INSERT INTO lead_test_clock (instant) VALUES (:instant)"), {"instant": early}
-        )
-        await session.execute(
-            text("""
-                CREATE FUNCTION clock_timestamp() RETURNS timestamptz
-                LANGUAGE sql VOLATILE AS $$ SELECT instant FROM lead_test_clock $$
-            """)
-        )
-        await session.execute(
-            update(LeadMailboxMessageRecord)
-            .where(
-                LeadMailboxMessageRecord.tenant_id == tenant.id,
-                LeadMailboxMessageRecord.source_digest == digest,
-            )
-            .values(expires_at=expiry)
-        )
-
-    async def database_clock() -> datetime:
-        async with sessions() as watcher:
-            await watcher.scalar(
-                text("SELECT set_config('search_path', :path, true)"),
-                {"path": f"{schema},pg_catalog"},
-            )
-            instant = await watcher.scalar(text("SELECT clock_timestamp()"))
-            assert instant is not None
-            return instant
-
-    waiter_ready = asyncio.Event()
-    waiter_pid: int | None = None
-
-    async def direct_submit() -> UUID | None:
-        nonlocal waiter_pid
+    async with _guard_test_clock(sessions, early) as (clock_schema, clock_path):
         async with sessions() as session, session.begin():
-            await session.scalar(
-                text("SELECT set_config('search_path', :path, true)"),
-                {"path": f"{schema},pg_catalog"},
-            )
-            waiter_pid = await session.scalar(text("SELECT pg_backend_pid()"))
-            waiter_ready.set()
-            return await session.scalar(
-                insert(LeadIntakeRecord)
-                .values(
-                    tenant_id=tenant.id,
-                    id=uuid4(),
-                    source_digest=digest,
-                    status="rejected",
-                    encrypted_payload=b"old",
-                    created_at=datetime.now(UTC),
-                    expires_at=datetime.now(UTC) + timedelta(days=1),
-                    raw_expires_at=datetime.now(UTC) + timedelta(days=1),
-                    destination_guild_id="1",
-                    destination_channel_id="2",
+            await session.execute(
+                update(LeadMailboxMessageRecord)
+                .where(
+                    LeadMailboxMessageRecord.tenant_id == tenant.id,
+                    LeadMailboxMessageRecord.source_digest == digest,
                 )
-                .returning(LeadIntakeRecord.id)
+                .values(expires_at=expiry)
             )
 
-    async with sessions() as blocker, blocker.begin():
-        blocker_pid = await blocker.scalar(text("SELECT pg_backend_pid()"))
-        locked = await blocker.scalar(
-            select(LeadMailboxMessageRecord.source_digest)
-            .where(
-                LeadMailboxMessageRecord.tenant_id == tenant.id,
-                LeadMailboxMessageRecord.source_digest == digest,
-            )
-            .with_for_update()
-        )
-        assert blocker_pid is not None and locked == digest
-        work = asyncio.create_task(direct_submit())
-        try:
-            async with hang_limit("submit reaches the ledger lock"):
-                await waiter_ready.wait()
-            assert waiter_pid is not None
-            await wait_for_pg_blocker(
-                sessions,
-                blocker=blocker_pid,
-                waiter=waiter_pid,
-                work=work,
-                boundary="the submit waits for the ledger lock",
-            )
-            assert await database_clock() < expiry, "the guard is blocked before retention ends"
-            async with sessions() as session, session.begin():
-                await session.execute(
-                    text("UPDATE lead_test_clock SET instant = :instant"), {"instant": late}
+        async def database_clock() -> datetime:
+            async with sessions() as watcher:
+                await watcher.scalar(
+                    text("SELECT set_config('search_path', :path, true)"),
+                    {"path": clock_path},
                 )
-            assert await database_clock() > expiry, "retention ends before the lock is released"
-        except BaseException:
-            work.cancel()
-            await asyncio.gather(work, return_exceptions=True)
-            raise
-    async with hang_limit("guard finishes after the ledger lock"):
-        assert await work is None
+                instant = await watcher.scalar(text("SELECT clock_timestamp()"))
+                assert instant is not None
+                return instant
+
+        waiter_ready = asyncio.Event()
+        waiter_pid: int | None = None
+
+        async def direct_submit() -> UUID | None:
+            nonlocal waiter_pid
+            async with sessions() as session, session.begin():
+                await session.scalar(
+                    text("SELECT set_config('search_path', :path, true)"),
+                    {"path": clock_path},
+                )
+                waiter_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+                waiter_ready.set()
+                return await session.scalar(
+                    insert(LeadIntakeRecord)
+                    .values(
+                        tenant_id=tenant.id,
+                        id=uuid4(),
+                        source_digest=digest,
+                        status="rejected",
+                        encrypted_payload=b"old",
+                        created_at=datetime.now(UTC),
+                        expires_at=datetime.now(UTC) + timedelta(days=1),
+                        raw_expires_at=datetime.now(UTC) + timedelta(days=1),
+                        destination_guild_id="1",
+                        destination_channel_id="2",
+                    )
+                    .returning(LeadIntakeRecord.id)
+                )
+
+        async with sessions() as blocker, blocker.begin():
+            blocker_pid = await blocker.scalar(text("SELECT pg_backend_pid()"))
+            locked = await blocker.scalar(
+                select(LeadMailboxMessageRecord.source_digest)
+                .where(
+                    LeadMailboxMessageRecord.tenant_id == tenant.id,
+                    LeadMailboxMessageRecord.source_digest == digest,
+                )
+                .with_for_update()
+            )
+            assert blocker_pid is not None and locked == digest
+            work = asyncio.create_task(direct_submit())
+            try:
+                async with hang_limit("submit reaches the ledger lock"):
+                    await waiter_ready.wait()
+                assert waiter_pid is not None
+                await wait_for_pg_blocker(
+                    sessions,
+                    blocker=blocker_pid,
+                    waiter=waiter_pid,
+                    work=work,
+                    boundary="the submit waits for the ledger lock",
+                )
+                assert await database_clock() < expiry, "the guard is blocked before retention ends"
+                async with sessions() as session, session.begin():
+                    await session.execute(
+                        text(f'UPDATE "{clock_schema}".lead_test_clock SET instant = :instant'),
+                        {"instant": late},
+                    )
+                assert await database_clock() > expiry, "retention ends before the lock is released"
+            except BaseException:
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+                raise
+        async with hang_limit("guard finishes after the ledger lock"):
+            assert await work is None
+        async with sessions() as session:
+            assert (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(LeadIntakeRecord)
+                    .where(LeadIntakeRecord.tenant_id == tenant.id)
+                )
+                == 0
+            )
     async with sessions() as session:
         assert (
             await session.scalar(
-                select(func.count())
-                .select_from(LeadIntakeRecord)
-                .where(LeadIntakeRecord.tenant_id == tenant.id)
+                text("SELECT 1 FROM pg_namespace WHERE nspname = :name"), {"name": clock_schema}
             )
-            == 0
+            is None
         )
 
 

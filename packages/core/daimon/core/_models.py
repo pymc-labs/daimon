@@ -6248,7 +6248,7 @@ class LeadMailboxMessageRecord(Base):
 
 
 class LeadNamedHold(Base):
-    """Private named-kind mail link and fixed recipients; never a lead-intake record."""
+    """Sealed named-kind mail link and fixed recipients; never a lead-intake record."""
 
     __tablename__ = "lead_named_holds"
     __table_args__ = (
