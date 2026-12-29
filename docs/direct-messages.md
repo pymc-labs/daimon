@@ -160,8 +160,8 @@ Each setting is a [feature](features.md), set with `daimon features set` or in
 ## Inside a Discord DM
 
 - **Progress card.** A DM turn shows the same card as a thread, with Stop,
-  and the answer lands in the card. A restart leaves the card at its last
-  update.
+  and the answer lands in the card. If Daimon restarts, the card ends and asks
+  the person to check what was done before they ask again.
 - **Approvals.** A write that needs approval posts its card in the DM, and
   only the sender can answer. Slack and Teams DMs do the same. See [Approvals](approvals.md#approvals-in-direct-messages).
 - **Files.** Files the agent saves are attached to the answer, under Discord's
