@@ -103,7 +103,9 @@ function apply(sid: string, e: StreamEvent) {
       else steps.push(e.step)
       return { ...m, steps }
     })
-  } else if (e.type === "delta") patchLast(sid, (m) => ({ ...m, content: m.content + e.text }))
+  } else if (e.type === "drop") patchLast(sid, (m) => ({ ...m, steps: m.steps?.filter((s) => !e.ids.includes(s.id)) }))
+  else if (e.type === "helpers") patchLast(sid, (m) => ({ ...m, helpers: e.helpers, more_helpers: e.more }))
+  else if (e.type === "delta") patchLast(sid, (m) => ({ ...m, content: m.content + e.text }))
   else if (e.type === "text") patchLast(sid, (m) => ({ ...m, content: e.text }))
   else if (e.type === "card") patchLast(sid, (m) => ({ ...m, card: e.card }))
   else if (e.type === "done") patchLast(sid, () => e.message)
@@ -194,7 +196,7 @@ async function run(qc: QueryClient, sid: string, path: string, { body, from, ret
     if (signal.aborted) patchLast(sid, (m) => ({ ...m, streaming: false, stopped: true, steps: m.steps?.map((s) => (s.status === "running" ? { ...s, status: "error" as const } : s)) }))
     else patchLast(sid, (m) => ({ ...m, streaming: false, card: refusal(e) }))
   }
-  patchLast(sid, (m) => (m.streaming ? { ...m, streaming: false } : m))
+  patchLast(sid, (m) => (m.streaming ? { ...m, streaming: false, helpers: undefined, more_helpers: undefined } : m))
   if (ctrls.get(sid) === ctrl) ctrls.delete(sid)
   if (threads.has(sid)) set(sid, (t) => ({ ...t, busy: false, reconnecting: false }))
   qc.invalidateQueries({ queryKey: ["chat", "sessions"] })

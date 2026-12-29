@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { Check, ChevronRight, CircleAlert, Download, FileSpreadsheet, FileText, Loader2, Paperclip, ThumbsDown, ThumbsUp } from "lucide-react"
+import { Check, ChevronRight, Circle, CircleAlert, Download, FileSpreadsheet, FileText, Loader2, Paperclip, ThumbsDown, ThumbsUp } from "lucide-react"
 import { useState } from "react"
 import ReactMarkdown from "react-markdown"
 import { Link } from "react-router"
@@ -13,7 +13,7 @@ import { cn } from "@/lib/utils"
 import { ArtifactCard } from "../artifacts/ChatCard"
 import { CardView } from "./Cards"
 import { bytes, inAppPath, secs } from "./format"
-import type { Card, CardAnswer, FileOut, Msg, Step } from "./types"
+import type { Card, CardAnswer, FileOut, HelperRow, Msg, Step } from "./types"
 
 export function UserMessage({ m }: { m: Msg }) {
   return (
@@ -95,6 +95,28 @@ function Activity({ steps, streaming, started }: { steps: Step[]; streaming: boo
   )
 }
 
+/** The helpers the agent asked, one row each, while it works or waits. */
+function Helpers({ rows, more }: { rows: HelperRow[]; more: number }) {
+  return (
+    <div className="mb-2.5 text-sm text-muted-foreground">
+      Helpers
+      <div className="mt-2 space-y-2 rounded-lg border px-3 py-2.5">
+        {rows.map((h, i) => (
+          <div key={`${i}-${h.name}`} className="flex min-w-0 items-center gap-2 text-xs">
+            {h.status === "running" ? <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
+              : h.status === "queued" ? <Circle className="size-3.5 shrink-0 text-faint" />
+                : h.status === "done" ? <Check className="size-3.5 shrink-0 text-success" />
+                  : <CircleAlert className="size-3.5 shrink-0 text-destructive" />}
+            <span className={cn("shrink-0 font-medium", h.status === "running" ? "shimmer" : "text-foreground/80")}>{h.name}</span>
+            {h.title && <span className="min-w-0 truncate text-faint">{h.title}</span>}
+          </div>
+        ))}
+        {more > 0 && <div className="text-xs text-faint">+{more} more</div>}
+      </div>
+    </div>
+  )
+}
+
 function FileCard({ f }: { f: FileOut }) {
   const Icon = f.kind === "csv" || f.kind === "xlsx" ? FileSpreadsheet : FileText
   return (
@@ -143,6 +165,7 @@ export function AssistantMessage({ m, agent, first, last, busy, onAnswer, onSwit
         </div>
       )}
       <Activity steps={m.steps ?? []} streaming={!!m.streaming} started={!!m.content} />
+      {m.streaming && !!m.helpers?.length && <Helpers rows={m.helpers} more={m.more_helpers ?? 0} />}
       {m.content && (
         <div className="text-[15px] leading-6">
           <Markdown text={m.streaming ? settled(m.content) : m.content} />

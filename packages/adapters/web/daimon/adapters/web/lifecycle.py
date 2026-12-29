@@ -25,6 +25,7 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.state import ToolUseBlock, TurnState, extract_final_response, last_tool_index
+from daimon.core.turn.status_lines import turn_helpers
 
 log = structlog.get_logger(__name__)
 
@@ -98,6 +99,7 @@ class WebTurnLifecycle(TurnLifecycle):
                 if last_tool_index(self._state.content) == self._segment_tool_index
                 else ""
             ),
+            helpers=turn_helpers(),
         )
 
     async def _publish_changes(self) -> None:

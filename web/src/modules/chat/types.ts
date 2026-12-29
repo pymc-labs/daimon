@@ -11,6 +11,9 @@ export type Step = {
   tool?: string
 }
 
+/** A helper the agent asked, as its line shows it: only while the turn runs. */
+export type HelperRow = { name: string; title?: string | null; status: "queued" | "running" | "done" | "failed" | "stopped" }
+
 export type FileOut = { id: string; name: string; size: number; kind: "csv" | "xlsx" | "pdf" | "png" }
 
 export type Card =
@@ -26,6 +29,9 @@ export type Msg = {
   content: string
   created_at: string
   steps?: Step[]
+  /** The helpers the agent asked while the reply streams, and how many more than these there are. */
+  helpers?: HelperRow[]
+  more_helpers?: number
   files?: FileOut[]
   /** What the reply could not send, each a line of Markdown. */
   notices?: string[]
@@ -50,6 +56,8 @@ export type SessionDetail = { session: ChatSession; messages: Msg[]; next?: numb
 
 export type StreamEvent =
   | { type: "step"; step: Step }
+  | { type: "drop"; ids: string[] }
+  | { type: "helpers"; helpers: HelperRow[]; more: number }
   | { type: "delta"; text: string }
   | { type: "text"; text: string }
   | { type: "card"; card: Card }
