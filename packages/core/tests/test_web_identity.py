@@ -9,7 +9,8 @@ import pytest
 from daimon.core.stores import external_ids
 from daimon.core.stores import web_identities as identities_store
 from daimon.core.stores.domain import Role
-from daimon.core.stores.external_ids import EMAIL, IMPORTED, ExternalId
+from daimon.core.stores.external_ids import EMAIL, GITHUB_PAIRING, IMPORTED, ExternalId
+from daimon.core.stores.github_person_identity import resolve as resolve_github_identity
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.web_identity import (
     VerifiedIdentity,
@@ -73,6 +74,34 @@ async def test_linking_a_chat_id_to_an_existing_web_account_leaves_its_held_link
             session, tenant_id=tenant.id, platform="discord", platform_user_id="u-1"
         )
     assert [t.value for t in held] == ["held@example.com"]
+
+
+async def test_web_link_applies_a_pending_github_pairing(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="g-link")
+    person = await make_web_person(db_session, tenant=tenant)
+    await external_ids.hold(
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        platform_user_id="u-1",
+        tie=ExternalId(GITHUB_PAIRING, "412", IMPORTED, "github-person"),
+    )
+    await db_session.commit()
+    await link_web_identity(
+        db_session_factory,
+        person=person,
+        identity=_identity(("g-link", "Workspace")),
+        now=datetime(2026, 12, 26, tzinfo=UTC),
+    )
+    async with db_session_factory() as session:
+        identity = await resolve_github_identity(session, account_id=person.account_id)
+        held = await external_ids.held(
+            session, tenant_id=tenant.id, platform="discord", platform_user_id="u-1"
+        )
+    assert identity is not None and (identity.github_user_id, identity.route) == (412, "pairing")
+    assert not held
 
 
 async def test_sign_in_stores_the_email_it_carries_and_keeps_it_when_a_later_one_has_none(
