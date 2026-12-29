@@ -26,6 +26,7 @@ from daimon.core.lead_intake import (
     SENT_ELSEWHERE,
     TEXT_LIMIT,
     TOO_LONG,
+    UNREAD_MAIL_PART,
     CapturedRoute,
     DraftClassification,
     IntakeBusy,
@@ -64,9 +65,9 @@ from daimon.core.lead_intake_access import (
     read_target,
 )
 from daimon.core.lead_intake_execution import WorkflowExecution
-from daimon.core.lead_source import is_provider_account_notice
+from daimon.core.lead_source import EmailAttachment, is_provider_account_notice
 from daimon.core.stores.lead_intake import IntakeStore
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 log = structlog.get_logger()
 
@@ -75,6 +76,8 @@ class VerifiedSource(BaseModel):
     source: LeadSource
     text: str
     recipients: tuple[str, ...] = ()
+    attachments: tuple[EmailAttachment, ...] = ()
+    has_unread_part_to_hold: bool = Field(default=False, exclude=True)
     # Reconstructed headers/text only; attachments are never retained.
     raw: str | None = None
     #: The outer From name and address and the Subject, from the headers; empty for Discord.
@@ -771,6 +774,15 @@ class IntakeService:
             held = TOO_LONG
         lead = draft.is_lead and held is None
         policy = await self.store.policy()
+        if (
+            config.mode != "capture"
+            and gmail
+            and draft.outcome == DraftClassification.OTHER
+            and held is None
+            and not policy.keeps_in_inbox(verified.sender_address)
+            and verified.has_unread_part_to_hold
+        ):
+            held = UNREAD_MAIL_PART
         route = policy.route(draft.route) if draft.outcome == DraftClassification.ROUTED else None
         if lead and draft.outcome == DraftClassification.ROUTED:
             if route is None:

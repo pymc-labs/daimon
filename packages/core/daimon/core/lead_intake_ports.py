@@ -14,11 +14,13 @@ from urllib.parse import quote
 
 import httpx
 from daimon.core.lead_intake import (
+    GMAIL_MESSAGE_ID_PATTERN,
     IntakeConfig,
     LeadDealCandidate,
     LeadProgress,
     LeadSource,
     get_relevant_deals,
+    is_gmail_message_id,
     select_matching_opportunity,
     step_posts_in_thread,
 )
@@ -35,11 +37,9 @@ _DISCORD_LINK = re.compile(
 )
 _GMAIL: Final = "https://gmail.googleapis.com/gmail/v1/users/me/"
 _GMAIL_TOKEN: Final = "https://oauth2.googleapis.com/token"
-#: A Gmail message id as Gmail gives one: checked whole before it goes into a path.
-_ID: Final = r"[A-Za-z0-9_-]{1,256}"
-_MESSAGE_ID: Final = re.compile(_ID)
-_MESSAGE: Final = re.compile(rf"messages/{_ID}")
-_MODIFY: Final = re.compile(rf"messages/{_ID}/modify")
+#: The same Gmail message-id rule checks both the id and the whole request path.
+_MESSAGE: Final = re.compile(rf"messages/{GMAIL_MESSAGE_ID_PATTERN}")
+_MODIFY: Final = re.compile(rf"messages/{GMAIL_MESSAGE_ID_PATTERN}/modify")
 #: A scan's window in Unix seconds, signed: a window from 1970-01-01 starts `after:-1`.
 _WINDOW: Final = re.compile(r"in:anywhere after:-?\d+ before:-?\d+")
 _LISTING: Final = (
@@ -78,7 +78,7 @@ def _deal_for_post(
 
 
 def _message_path(message_id: str) -> str:
-    if _MESSAGE_ID.fullmatch(message_id) is None:
+    if not is_gmail_message_id(message_id):
         raise ValueError("message_id_invalid")
     return f"messages/{message_id}"
 
@@ -352,6 +352,8 @@ class HttpIntakePorts:
                 text=decoded.text,
                 raw=raw,
                 recipients=tuple(decoded.recipients),
+                attachments=decoded.attachments,
+                has_unread_part_to_hold=decoded.has_unread_part_to_hold,
                 sender_name=decoded.sender_name,
                 sender_address=decoded.sender_address,
                 subject=decoded.subject,

@@ -6247,6 +6247,33 @@ class LeadMailboxMessageRecord(Base):
     discovered_at: Mapped[datetime | None]
 
 
+class LeadNamedHold(Base):
+    """Sealed named-kind mail link and fixed recipients; never a lead-intake record."""
+
+    __tablename__ = "lead_named_holds"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "source_digest"],
+            ["lead_mailbox_messages.tenant_id", "lead_mailbox_messages.source_digest"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(recipient_ids) = 'array' AND jsonb_array_length(recipient_ids) > 0",
+            name="ck_lead_named_holds_recipients",
+        ),
+        Index("ix_lead_named_holds_expiry", "expires_at"),
+    )
+    tenant_id: Mapped[TenantPk]
+    source_digest: Mapped[str] = mapped_column(primary_key=True)
+    encrypted_link: Mapped[bytes]
+    guild_id: Mapped[str]
+    kind: Mapped[str]
+    recipient_ids: Mapped[list[str]] = mapped_column(JSONB)
+    deliveries: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    created_at: Mapped[datetime]
+    expires_at: Mapped[datetime]
+
+
 class LeadIntakeFailure(Base):
     """A submit that stored nothing, and why: a reason code, never mail or provider text."""
 
