@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Self, cast
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Final, Self, cast
+from uuid import UUID
 
 import structlog
 from daimon.adapters.discord.card import notice_card
@@ -20,8 +22,10 @@ from daimon.adapters.discord.names import server_name
 from daimon.adapters.discord.press import tell_presser
 from daimon.core.delivery import PLATFORM_LIMITS, fit
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.membership import Membership
 from daimon.core.message_split import split_fenced
 from daimon.core.outbound.mentions import RenderedPost
+from daimon.core.stores import workflow_waits
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.thread_naming import strip_mentions
@@ -42,6 +46,11 @@ log = structlog.get_logger(__name__)
 LIMITS = PLATFORM_LIMITS["discord"]
 MAX_CHARS = 2000
 _NONE = discord.AllowedMentions.none()
+#: What a reply in a direct message reads when Daimon failed on it.
+_NOT_READ: Final = (
+    "Your message was not read, because Daimon had a problem. Send it again in a minute. "
+    "If this happens again, tell an admin or an owner."
+)
 
 
 async def post_words(
@@ -71,6 +80,35 @@ def _runtime(interaction: discord.Interaction) -> DiscordRuntime:
     return cast("Any", interaction.client).runtime
 
 
+async def _asked_in(
+    runtime: DiscordRuntime, client: discord.Client, message_id: str, user_id: int
+) -> tuple[UUID, ...] | str:
+    """The server of the question at `message_id` in a direct message, while the person is in
+    it; none when no question is there, or why this person cannot answer it."""
+    async with runtime.sessionmaker() as session:
+        tenant_id = await workflow_waits.tenant_of_post(
+            session, platform="discord", message_id=message_id
+        )
+        tenant = None if tenant_id is None else await get_tenant(session, tenant_id)
+    if tenant is None:
+        return ()
+    resolver = runtime.turn_deps.membership_resolver
+    found = (
+        Membership()
+        if resolver is None
+        else await resolver.resolve(tenant.id, tenant.external_id, str(user_id))
+    )
+    server = server_name(client, tenant.external_id) or "the server this question is from"
+    if found.is_member is None:
+        return (
+            f"Your answer was not saved, because Daimon could not check that you are in {server}. "
+            "Try again in a minute."
+        )
+    if not found.is_member:
+        return f"You are no longer in {server}, so you can't answer this."
+    return (tenant.id,)
+
+
 async def _failed(interaction: discord.Interaction, err: Exception) -> None:
     log.exception("workflow_ask.press_failed", err_type=type(err).__name__)
     await tell_presser(interaction, answers.NOT_SAVED)
@@ -90,6 +128,12 @@ async def _press(
     try:
         # Silent everywhere: an answer needs no message beside the question.
         await interaction.response.defer()
+        if at.tenant_ids is None:
+            where = await _asked_in(runtime, interaction.client, at.message_id, interaction.user.id)
+            if isinstance(where, str):
+                await tell_presser(interaction, where)
+                return
+            at = replace(at, tenant_ids=where)
         claimed = await answers.press(
             runtime.sessionmaker,
             runtime.settings,
@@ -246,16 +290,32 @@ async def claim_message(
     client: discord.Client | None = None,
 ) -> bool:
     """Answer an ask with `message` when it is in an ask's thread or replies to an ask. In a
-    direct message (`client`) the question it settles changes at once; elsewhere its queued
-    update follows.
+    direct message (`client`) `_claim_direct` does it, for the server the question is from.
 
     True when the message was the ask's (answered, refused or hinted): no turn follows."""
     if message.author.bot:
         return False
     reference = message.reference
-    reply_to = None if reference is None or reference.message_id is None else reference.message_id
+    reply_to = None if reference is None else reference.message_id
+    if client is not None:
+        return reply_to is not None and await _claim_direct(runtime, message, reply_to, client)
+    claimed = await _claim(runtime, message, tenant_ids, reply_to, _files(runtime, message))
+    if claimed is None:
+        return False
+    if claimed.text is not None:
+        await message.reply(view=notice_card(claimed.text), allowed_mentions=_NONE)
+    return True
+
+
+async def _claim(
+    runtime: DiscordRuntime,
+    message: discord.Message,
+    tenant_ids: tuple[UUID, ...],
+    reply_to: int | None,
+    files: answers.Ingest | None,
+) -> answers.Claimed | None:
     in_thread = isinstance(message.channel, discord.Thread)
-    claimed = await answers.claim_reply(
+    return await answers.claim_reply(
         runtime.sessionmaker,
         runtime.settings,
         answers.Reply(
@@ -266,14 +326,49 @@ async def claim_message(
             text=strip_mentions(message.content),
             thread_id=str(message.channel.id) if in_thread else None,
             reply_to=None if reply_to is None else str(reply_to),
-            files=_files(runtime, message),
+            files=files,
         ),
     )
+
+
+async def _claim_direct(
+    runtime: DiscordRuntime, message: discord.Message, reply_to: int, client: discord.Client
+) -> bool:
+    """A reply in a direct message: the question it settles changes at once, and the person
+    reads why when it, or one of its files, was not saved."""
+    replied = None if message.reference is None else message.reference.resolved
+    if isinstance(replied, discord.Message) and replied.reference is not None:
+        # A reminder is itself a reply to its question.
+        reply_to = replied.reference.message_id or reply_to
+    ingest = _files(runtime, message)
+    saved: list[dict[str, JsonValue]] = []
+
+    async def files() -> list[dict[str, JsonValue]]:
+        saved.extend([] if ingest is None else await ingest())
+        return saved
+
+    try:
+        where = await _asked_in(runtime, client, str(reply_to), message.author.id)
+        claimed = (
+            answers.Claimed("refused", where)
+            if isinstance(where, str)
+            else await _claim(runtime, message, where, reply_to, ingest and files)
+        )
+    except Exception as err:  # named boundary: a reply that failed still hears back
+        log.exception("workflow_ask.reply_failed", err_type=type(err).__name__)
+        claimed = answers.Claimed("refused", _NOT_READ)
     if claimed is None:
         return False
-    if claimed.text is not None:
-        await message.reply(view=notice_card(claimed.text), allowed_mentions=_NONE)
-    if claimed.update is not None and client is not None:
+    said = [claimed.text] if claimed.text else []
+    sent = len(message.attachments)
+    if claimed.status == "answered" and len(saved) < sent:
+        said.append(
+            f"{sent - len(saved)} of {sent} files did not go with your answer. An answer takes "
+            f"up to {answers.MAX_FILES} files of {answers.MAX_FILE_BYTES // 1_000_000} MB each."
+        )
+    if said:
+        await message.reply(view=notice_card("\n".join(said)), allowed_mentions=_NONE)
+    if claimed.update is not None:
         try:
             words = await post_words(runtime.sessionmaker, client, claimed.update)
             asked = cast("discord.DMChannel", message.channel).get_partial_message(

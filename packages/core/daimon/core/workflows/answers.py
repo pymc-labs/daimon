@@ -438,6 +438,8 @@ async def claim_reply(
         hint = (
             "Use the Answer button to fill this in."
             if ask.get("shape") == "form"
+            else "Write your answer in words, or use the Answer button."
+            if ask.get("shape") in ("text", "question")
             else f"Use a button, or reply {asks.reply_words(_routes(ask))}."
         )
         return Claimed("hint", hint)

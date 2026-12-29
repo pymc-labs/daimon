@@ -11,7 +11,7 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, Final, Self, cast
 
 import structlog
 from daimon.adapters.discord.checks import guild_admin_of, is_member_guild_admin
@@ -21,6 +21,7 @@ from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.notice_facts import fact_lines
 from daimon.core.posted_controls import PostedCard
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores.tenants import get_tenant
@@ -42,8 +43,26 @@ log = structlog.get_logger()
 #: A Discord modal holds at most five text inputs.
 FORM_LIMIT = 5
 _NONE = discord.AllowedMentions.none()
+#: A press in a direct message that Daimon failed on, or whose presser it could not check.
+_NOT_DONE: Final = (
+    "Daimon could not finish this, or could not check that you are still in the server. Press "
+    "the button again in a minute. If this happens again, ask an admin or an owner."
+)
 
 ChannelFetcher = Callable[[int], Awaitable[object]]
+
+
+def _named(card: PostedCard, client: discord.Client, tenant_id: uuid.UUID) -> PostedCard:
+    """A workflow card as a direct message shows it: with the server it is from."""
+    here = (
+        g.name
+        for g in client.guilds
+        if derive_tenant_uuid(platform="discord", workspace_id=str(g.id)) == tenant_id
+    )
+    line = fact_lines(("Server", next(here, None)))
+    if card.kind != "workflow" or not line:
+        return card
+    return card.model_copy(update={"facts": (line, *card.facts)})
 
 
 async def _dm_presser(
@@ -124,17 +143,30 @@ def card_text(components: Sequence[Any]) -> str:
     return "\n\n".join(p for p in parts if p)
 
 
-async def card_editor(fetch_channel: ChannelFetcher, place: ChatPlace, card: PostedCard) -> None:
-    """Edit the card at `place`; the follower calls it at most every few seconds."""
+async def card_editor(
+    fetch_channel: ChannelFetcher,
+    place: ChatPlace,
+    card: PostedCard,
+    *,
+    client: discord.Client | None = None,
+    tenant_id: uuid.UUID | None = None,
+) -> None:
+    """Edit the card at `place`; the follower calls it at most every few seconds. In a direct
+    message it names the server of `tenant_id`."""
     channel = await fetch_channel(int(place.channel_id))
     if not isinstance(channel, discord.abc.Messageable):
         return
+    if client is not None and tenant_id is not None and isinstance(channel, discord.DMChannel):
+        card = _named(card, client, tenant_id)
     message = cast(Any, channel).get_partial_message(int(place.message_id))
     await message.edit(view=build_card_view(card), allowed_mentions=_NONE)
 
 
 def card_sender(
-    sm: Sessions, open_dm: Callable[[int, int], Awaitable[discord.abc.Messageable]]
+    sm: Sessions,
+    open_dm: Callable[[int, int], Awaitable[discord.abc.Messageable]],
+    *,
+    client: discord.Client | None = None,
 ) -> chat_cards.CardSender:
     """A publish request card to one admin, in a direct message, if still a server member."""
 
@@ -144,6 +176,8 @@ def card_sender(
         if tenant is None:
             return None
         dm = await open_dm(int(tenant.external_id), int(user))
+        if client is not None:
+            card = _named(card, client, tenant_id)
         sent = await dm.send(view=build_card_view(card), allowed_mentions=_NONE)
         return ChatPlace("discord", str(sent.channel.id), str(sent.id))
 
@@ -289,8 +323,9 @@ async def press_card(
         interaction, bot.runtime.sessionmaker, custom_id, comment
     )
     message = interaction.message
+    failed = _NOT_DONE if interaction.guild_id is None else chat_cards.UNAVAILABLE
     if presser is None or message is None:
-        await _say(interaction, chat_cards.UNAVAILABLE)
+        await _say(interaction, failed)
         return
     runtime = bot.runtime
     try:
@@ -309,7 +344,7 @@ async def press_card(
     except Exception:
         # Boundary: a failed press must answer the presser, not leave the click hanging.
         log.exception("workflow_card.press_failed", custom_id=custom_id)
-        await _say(interaction, chat_cards.UNAVAILABLE)
+        await _say(interaction, failed)
         return
     try:
         await _answer(interaction, pressed, presser)
@@ -325,7 +360,10 @@ async def _answer(
     if pressed.form is not None:
         await interaction.response.send_modal(RunFormModal(pressed.form))
     elif pressed.card is not None:
-        view = build_card_view(pressed.card)
+        card = pressed.card
+        if interaction.guild_id is None:
+            card = _named(card, interaction.client, presser.tenant_id)
+        view = build_card_view(card)
         if interaction.response.is_done():
             await interaction.edit_original_response(view=view, allowed_mentions=_NONE)
         else:

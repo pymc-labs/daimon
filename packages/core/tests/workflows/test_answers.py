@@ -77,6 +77,29 @@ async def test_a_thread_answer_keeps_its_files_on_the_wait_and_the_step(
     )
 
 
+async def test_a_reply_with_no_words_to_a_question_is_told_to_write_some(
+    db_session: AsyncSession,
+) -> None:
+    nodes = {"ok": ASK, "f": {"kind": "finish"}}
+    world = await make_world(db_session, nodes, "ok", home="C1")
+    run = await world.run()
+    wait_id = await world.park(run.id, "ok")
+    async with world.sm.begin() as s:
+        await workflow_waits.record_post(
+            s, tenant_id=world.tenant_id, wait_id=wait_id, platform="discord",
+            channel_id="C1", thread_id="T1", message_id="M1",
+            addressee_account_id=None,
+        )  # fmt: skip
+    reply = answers.Reply(
+        platform="discord", tenant_ids=(world.tenant_id,), author="7", message_id="M2",
+        text="", thread_id="T1",
+    )  # fmt: skip
+    claimed = await answers.claim_reply(world.sm, world.settings, reply, now=NOW)
+    assert claimed is not None and claimed.text == (
+        "Write your answer in words, or use the Answer button."
+    ), claimed
+
+
 async def test_a_reply_in_a_thread_of_item_asks_answers_the_ask_it_replies_to(
     db_session: AsyncSession,
 ) -> None:

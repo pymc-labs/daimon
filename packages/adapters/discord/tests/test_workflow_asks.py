@@ -90,7 +90,11 @@ async def _deliver(world: World, harness: DiscordSurfaceHarness, monkeypatch: An
 
 
 def _message(
-    harness: DiscordSurfaceHarness, author: int, text: str, reply_to: str | None
+    harness: DiscordSurfaceHarness,
+    author: int,
+    text: str,
+    reply_to: str | None,
+    more: dict[str, Any] | None = None,
 ) -> discord.Message:
     state = harness.client._connection  # pyright: ignore[reportPrivateUsage]
     data: dict[str, Any] = {
@@ -111,18 +115,42 @@ def _message(
     }
     if reply_to:
         data["message_reference"] = {"message_id": reply_to, "channel_id": str(harness.thread.id)}
+    data |= more or {}
     return discord.Message(state=state, channel=harness.thread, data=cast("Any", data))
 
 
+def _runtime(world: World, member: bool | None = True, broken: bool = False) -> Any:
+    """The bot's runtime, as Discord answers whether the person is in the server."""
+
+    async def membership(tenant_id: object, guild_id: object, user_id: object) -> Membership:
+        return Membership(is_member=member)
+
+    def no_database() -> None:
+        raise ConnectionError("the database is away")
+
+    return SimpleNamespace(
+        sessionmaker=no_database if broken else world.sm,
+        settings=world.settings,
+        turn_deps=SimpleNamespace(membership_resolver=CachedMembershipResolver(membership)),
+    )
+
+
 async def _claims(
-    world: World, harness: DiscordSurfaceHarness, author: int, text: str, reply_to: str | None
+    world: World,
+    harness: DiscordSurfaceHarness,
+    author: int,
+    text: str,
+    reply_to: str | None,
+    *,
+    member: bool | None = True,
+    broken: bool = False,
+    more: dict[str, Any] | None = None,
 ) -> bool:
-    runtime = cast("Any", SimpleNamespace(sessionmaker=world.sm, settings=world.settings))
     # The ask went to a DM, so the bot's client is given, as the DM handler does.
     return await claim_message(
-        runtime,
-        _message(harness, author, text, reply_to),
-        (world.tenant_id,),
+        _runtime(world, member, broken),
+        _message(harness, author, text, reply_to, more),
+        (),
         client=harness.client,
     )
 
@@ -134,14 +162,12 @@ def _press(
     *,
     dm: bool = True,
     broken: bool = False,
+    member: bool | None = True,
 ) -> tuple[Any, list[Any]]:
     """An interaction on the one message posted, whose edits land on it, and what the presser
     alone was sent."""
     [asked] = harness.gateway.surviving_messages()
     said: list[Any] = []
-
-    def no_database() -> None:
-        raise ConnectionError("the database is away")
 
     async def defer() -> None:
         it.response.done = True
@@ -155,9 +181,6 @@ def _press(
     async def followup(**kw: Any) -> None:
         said.append(kw)
 
-    runtime = SimpleNamespace(
-        sessionmaker=no_database if broken else world.sm, settings=world.settings
-    )
     message = SimpleNamespace(
         id=int(asked.message_id),
         channel=harness.thread,
@@ -165,7 +188,9 @@ def _press(
         flags=SimpleNamespace(components_v2=False),
     )
     it = SimpleNamespace(
-        client=SimpleNamespace(runtime=runtime, get_guild=harness.client.get_guild),
+        client=SimpleNamespace(
+            runtime=_runtime(world, member, broken), get_guild=harness.client.get_guild
+        ),
         guild=None if dm else harness.thread.guild,
         guild_id=None if dm else harness.thread.guild.id,
         channel=harness.thread,
@@ -310,6 +335,81 @@ async def test_a_reminder_goes_away_when_the_question_is_settled(
     await _deliver(world, harness, monkeypatch)
     [left] = harness.gateway.surviving_messages()
     assert left.message_id == ask.message_id, "only the settled question is left"
+
+
+async def _asked(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, ask: dict[str, Any] | None = None
+) -> tuple[World, DiscordSurfaceHarness, Any, Any, Any]:
+    """Derick asked in his DM: the world, the surface, the run, its wait and the question."""
+    harness = DiscordSurfaceHarness(evidence_id="wf", session_id="s", root_turn_id="r")
+    to = {"approvers": ["${{ inputs.who }}"]}
+    world, derick = await _world(db_session, harness, to | (ask or {}))
+    run = await world.run(inputs={"who": str(derick)})
+    wait_id = await world.park(run.id, "ok")
+    await _deliver(world, harness, monkeypatch)
+    [question] = harness.gateway.surviving_messages()
+    return world, harness, run, wait_id, question
+
+
+@pytest.mark.parametrize(
+    ("member", "words"),
+    [(False, "You are no longer in offline QA"), (None, "could not check that you are in offline")],
+    ids=["left", "unknown"],
+)
+async def test_only_a_member_of_the_server_answers_from_a_dm(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, member: bool | None, words: str
+) -> None:
+    world, harness, run, wait_id, asked = await _asked(db_session, monkeypatch)
+    it, said = _press(world, harness, DERICK, member=member)
+    await _button(wait_id, "approve").callback(it)
+    [pressed] = harness.gateway.surviving_messages()
+    assert words in pressed.content and said == [], pressed
+    assert await _claims(world, harness, DERICK, "approve", asked.message_id, member=member)
+    [_, reply] = harness.gateway.surviving_messages()
+    assert words in reply.payload_json, "a typed answer hears the same"
+    assert (await world.get(run.id)).status == "waiting", "nothing was decided"
+
+
+async def test_a_reply_to_the_reminder_answers_its_question(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, harness, run, _, asked = await _asked(db_session, monkeypatch)
+    at = {"message_id": asked.message_id, "channel_id": str(harness.thread.id)}
+    reminder = {
+        "id": "777",
+        "channel_id": str(harness.thread.id),
+        "type": 19,
+        "content": "Reminder",
+        "author": {"id": "1", "username": "d", "discriminator": "0", "avatar": None, "bot": True},
+        "timestamp": "2026-10-10T00:00:00+00:00",
+        "edited_timestamp": None,
+        "tts": False,
+        "mention_everyone": False,
+        "mentions": [],
+        "mention_roles": [],
+        "attachments": [],
+        "embeds": [],
+        "pinned": False,
+        "message_reference": at,
+    }
+    more = {"referenced_message": reminder}
+    assert await _claims(world, harness, DERICK, "approve", "777", more=more)
+    assert (await world.get(run.id)).status == "succeeded", "the question is answered"
+
+
+async def test_a_reply_daimon_failed_on_or_a_file_it_left_out_is_said(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, harness, run, _, asked = await _asked(db_session, monkeypatch, {"answer": "text"})
+    assert await _claims(world, harness, DERICK, "Ship it", asked.message_id, broken=True)
+    [_, failed] = harness.gateway.surviving_messages()
+    assert "Your message was not read" in failed.payload_json, failed
+    big = {"id": "5", "filename": "a.zip", "size": 25_000_000, "url": "u", "proxy_url": "u"}
+    more = {"attachments": [big]}
+    assert await _claims(world, harness, DERICK, "Ship it", asked.message_id, more=more)
+    assert (await world.get(run.id)).status == "succeeded", "the words are the answer"
+    [_, _, told] = harness.gateway.surviving_messages()
+    assert "1 of 1 files did not go with your answer." in told.payload_json, told
 
 
 async def test_ask_reviewer_in_a_thread_refuses_strangers_and_leaves_chat_alone(

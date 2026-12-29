@@ -15,6 +15,7 @@ from daimon.adapters.discord.workflow_cards import (
     WorkflowCardControl,
     _dm_presser,  # pyright: ignore[reportPrivateUsage]
     card_editor,
+    card_sender,
     card_text,
     web_at,
 )
@@ -199,7 +200,7 @@ async def test_a_press_that_cannot_go_on_in_a_dm_says_so_under_the_card(
         flags=SimpleNamespace(components_v2=False),
     )  # fmt: skip
     interaction = SimpleNamespace(
-        client=SimpleNamespace(runtime=runtime, _channel_by_id=None),
+        client=SimpleNamespace(runtime=runtime, _channel_by_id=None, guilds=[]),
         guild_id=None, channel=channel, channel_id=5, user=SimpleNamespace(id=7), message=message,
         response=SimpleNamespace(is_done=lambda: False, edit_message=edit),
     )  # fmt: skip
@@ -207,8 +208,39 @@ async def test_a_press_that_cannot_go_on_in_a_dm_says_so_under_the_card(
     await WorkflowCardControl(button).callback(cast("Any", interaction))
     [shown] = edits
     assert shown["content"].startswith("Approve the publish?"), "the card stays"
-    assert len(shown["content"]) > len("Approve the publish?") + 5, "and says why under it"
+    assert "Press the button again in a minute." in shown["content"], "and says what to do"
     assert "view" not in shown, "with its buttons"
+
+
+async def test_a_request_card_in_a_dm_names_its_server_when_sent_and_edited(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f", workspace_id="123")
+    client = cast("Any", SimpleNamespace(guilds=[SimpleNamespace(id=123, name="Acme")]))
+    shown: list[str] = []
+
+    async def show(**sent: Any) -> Any:
+        shown.append(" ".join(getattr(c, "content", "") for c in sent["view"].walk_children()))
+        return SimpleNamespace(channel=SimpleNamespace(id=5), id=9)
+
+    class Dm(discord.DMChannel):
+        def __init__(self) -> None: ...
+
+        send = staticmethod(show)
+
+        def get_partial_message(self, message_id: int, /) -> Any:
+            return SimpleNamespace(edit=show)
+
+    dm = Dm()
+
+    async def open_dm(*_: int) -> Any:
+        return dm
+
+    card = chat_cards.starting_card("Coffee order")
+    place = await card_sender(world.sm, open_dm, client=client)(world.tenant_id, "7", card)
+    assert place is not None, "the card was sent"
+    await card_editor(open_dm, place, card, client=client, tenant_id=world.tenant_id)
+    assert ["Server: Acme" in s for s in shown] == [True, True], shown
 
 
 @pytest.mark.parametrize("dm", [False, True], ids=["guild", "dm"])
@@ -248,10 +280,11 @@ async def test_decline_opens_a_what_to_change_box_and_its_submit_declines_with_t
         return SimpleNamespace(id=user_id, guild_permissions=perms)
 
     guild = SimpleNamespace(
-        owner_id=1, get_member=dict[int, object]().get, fetch_member=fetch_member
-    )
+        id=123, name="Acme",
+        owner_id=1, get_member=dict[int, object]().get, fetch_member=fetch_member,
+    )  # fmt: skip
     interaction = SimpleNamespace(
-        client=SimpleNamespace(runtime=runtime, _channel_by_id=no_channel, get_guild={123: guild}.get),
+        client=SimpleNamespace(runtime=runtime, _channel_by_id=no_channel, get_guild={123: guild}.get, guilds=[guild]),
         guild_id=None if dm else 123, channel=channel, channel_id=5, user=SimpleNamespace(id=7),
         message=SimpleNamespace(channel=channel, id=9, components=[]),
         response=response, edit_original_response=edit_original_response,
@@ -266,6 +299,7 @@ async def test_decline_opens_a_what_to_change_box_and_its_submit_declines_with_t
     box._refresh_state(cast("Any", None), cast("Any", {"value": "Sign the webhook first."}))  # pyright: ignore[reportPrivateUsage]
     await modal.on_submit(cast("Any", interaction))
     assert order[1] == "defer" and "Sign the webhook first." in order[2], order
+    assert ("Server: Acme" in order[2]) is dm, "a DM names the server, also once decided"
     assert looked_up == ([7] if dm else []), "a DM reads the member's standing on submit"
     async with world.sm() as session:
         decided = await publish_requests.latest_request(
