@@ -57,6 +57,7 @@ from daimon.core.door_execution import (
     lock_private_read,
     read_private_stamp,
 )
+from daimon.core.door_operation import private_read_operation
 from daimon.core.door_private import (
     PrivateReadScope,
     confirm_private_scope,
@@ -749,7 +750,11 @@ async def decide_private_read(
             str(attempt.grant_id), edit.op, edit.file, signed_until(attempt.until, now=signing_at)
         )
     else:
-        operation = GateOff("rule", exact.op) if exact else Read()
+        operation = (
+            GateOff("rule", exact.op)
+            if exact
+            else private_read_operation(proof, tool_name, routine_claim=claim is not None)
+        )
     document = private_read_document(scope, operation)
     checked_again = (claim is None and not draft and not edits) or proof.call_place.private_run
     return PrivateReadDecision(

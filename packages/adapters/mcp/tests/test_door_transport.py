@@ -33,6 +33,7 @@ from daimon_door import (
     History,
     LiveCaller,
     MemorySpentIds,
+    OwnerRead,
     Person,
     Placed,
     Read,
@@ -581,6 +582,58 @@ def test_receiver_signer_requires_a_read_for_its_registered_server(document: Doc
     )
     with pytest.raises(ReservedAudience, match="receiver registration differs"):
         signer.door_token(REGISTRATION, "discord:19", NOW, document)
+
+
+@pytest.mark.parametrize(
+    ("tool", "status"),
+    [("google_workspace_read", 200), ("summary", 403)],
+)
+async def test_owner_read_transport_only_sends_drive_search(tool, status):
+    server = REGISTRATION.model_copy(
+        update={
+            "door": REGISTRATION.door.model_copy(
+                update={"tools": (*REGISTRATION.door.tools, ("google_workspace_read", "read"))}
+            )
+        }
+    )
+    key = generate_signing_key()
+    signer = IdentitySigner(key, door_names=frozenset({server.name}), doors=(server,))
+    receiver = Door(
+        server.name,
+        [key.public_key()],
+        workspace="discord:19",
+        spent=MemorySpentIds(NOW.timestamp),
+        tools=server.door.tools,
+        clock=NOW.timestamp,
+    )
+    document = Document(
+        server.name,
+        UnattendedCaller("routine", Person("360fdee0-9f31-4db4-bacc-4e2466ba728d")),
+        OwnerRead(),
+        Placed("private", None, None, 17, (), History(), private_coverage="checked"),
+    )
+    sent = []
+
+    async def answer(request):
+        sent.append(request)
+        envelope = json.loads(request.content)
+        identity = await receiver.token(request.headers["authorization"], envelope["method"])
+        assert receiver.call(identity, envelope["params"]).document == document
+        return httpx.Response(200, content=RESULT, headers={"content-type": "application/json"})
+
+    body = json.loads(CALL)
+    body["params"]["name"] = tool
+    reply = await buffer_door_reply(
+        DoorRequest(body, "2025-06-18"),
+        server,
+        signer,
+        "discord:19",
+        NOW,
+        document,
+        transport=httpx.MockTransport(answer),
+    )
+    assert reply.status == status
+    assert len(sent) == (status == 200)
 
 
 async def test_receiver_disconnect_discards_an_incomplete_answer() -> None:

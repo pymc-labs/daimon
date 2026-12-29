@@ -24,6 +24,7 @@ from daimon.core.db import read_only_snapshot
 from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.dm_access import private_chat_refusal, private_turn_hold_refusal
 from daimon.core.door_document import document_person, member_space
+from daimon.core.door_operation import is_read_operation
 from daimon.core.door_room import current_read_policy
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.membership_subject import live_member_subject
@@ -55,6 +56,7 @@ from daimon_door import (
     History,
     LiveCaller,
     ObserverCaller,
+    OwnerRead,
     Person,
     Placed,
     Read,
@@ -424,7 +426,7 @@ _READ = Read()
 
 def private_read_document(
     scope: PrivateReadScope,
-    operation: Read | GateOff | CardWrite | FileGrantWrite = _READ,
+    operation: Read | OwnerRead | GateOff | CardWrite | FileGrantWrite = _READ,
     *,
     test_run: bool = False,
 ) -> Document:
@@ -436,7 +438,7 @@ def private_read_document(
     elif test_run:
         caller = ObserverCaller("run", person)
     else:
-        caller = UnattendedCaller(kind, person if isinstance(operation, Read) else None)
+        caller = UnattendedCaller(kind, person if is_read_operation(operation) else None)
     return Document(
         scope.server,
         caller,
@@ -449,6 +451,6 @@ def private_read_document(
             scope.spaces,
             scope.history,
             all_readers_internal=False,
-            private_coverage="checked" if isinstance(operation, Read) else None,
+            private_coverage="checked" if is_read_operation(operation) else None,
         ),
     )

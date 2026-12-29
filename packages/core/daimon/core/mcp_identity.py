@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Final, Literal, cast, get_args
 import jwt as pyjwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from daimon.core.door_operation import is_read_operation
 from daimon.core.erasure_wire import erasure_body
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, same_ascii_mcp_url
@@ -46,7 +47,6 @@ from daimon_door import (
     LiveCaller,
     PersonalCaller,
     Placed,
-    Read,
     UnattendedCaller,
     digest,
     document_text,
@@ -874,7 +874,7 @@ class IdentitySigner:
                 == digest(f"{server.name}\n{PRIVATE_DRAFT}\n{draft_arguments}")
             )
             if (draft_arguments is not None and not draft) or (
-                document is not None and not (isinstance(document.operation, Read) or draft)
+                document is not None and not (is_read_operation(document.operation) or draft)
             ):
                 raise ReservedAudience("receiver registration differs")
             return encode_document(server, workspace, now, document)
