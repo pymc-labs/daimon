@@ -4,15 +4,18 @@ reads and calls.
 An agent has no connection of its own: it reaches what the person it works for reaches, once
 they said yes to it (`Reach.needs_yes`). `agent_use` reads that reach, the agent's setting and who
 reads the answer, once per call, and says what runs here now, what waits for a yes and what a list
-may name; `ROOM_RULE` says what who reads the answer allows. A room lists only what everyone there
-has. Another one of the person's works there when it is named, and a name that opens nothing gets
+may name; `ROOM_RULE` says what who reads the answer allows. A room only the team reads lists what
+everyone there has, then what only the asker has, each marked (`AgentUse.theirs`). Where others may
+read, another one of the person's works only when it is named, and a name that opens nothing gets
 one answer, whether the connection is theirs or does not exist.
 """
 
 from __future__ import annotations
 
+import difflib
+import re
 import uuid
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Final, Literal, Protocol
@@ -107,6 +110,16 @@ BY_NAME: Final = (
     "This lists only connections everyone here has. When they name another one of theirs, use "
     "it by that name."
 )
+#: The mark of a connection that the asker has and not everyone in a team room does.
+NOT_EVERYONE: Final = "not everyone here has it"
+#: What ends the list of a team room that has such a connection.
+SOME_HAVE: Final = (
+    "Use a connection that not everyone here has only when the request is about it, and do not "
+    "bring it up otherwise."
+)
+#: What waits for the asker's yes and is not everyone's here.
+WAITING_THEIRS: Final = "These wait for their yes, and not everyone here has them: {names}."
+LISTS_HERE: Final = "Run what_can_i_use to see the connections you have here."
 #: What a team channel is told of what the person has that works only in other channels.
 KEPT_TO_OTHERS: Final = "{names} works only in other channels."
 #: What an agent alone with its person reads of company data where it has none (`AgentUse.away`).
@@ -117,6 +130,9 @@ AWAY: Final = (
 #: What a run reads of its owner's company data where it can use none (`AgentUse.away`).
 NOT_IN_A_RUN: Final = "This kind of run can't use these: {names}."
 _NAMED_AT_MOST: Final = 5
+_SLIP: Final = 0.7  # how alike two spellings are, by `difflib`
+_SLIP_FROM: Final = 4  # a shorter word is matched whole or not at all
+_TEAM_ROOMS: Final[tuple[RoomKind, ...]] = ("open", "space")
 SIGN_IN_FIRST: Final = (
     "They are not signed in to it yet. Call sign_in_to_connection: its card asks for both."
 )
@@ -132,6 +148,11 @@ IN_AN_APP: Final = (
 )
 ROOM_LIST: Final = (
     "This lists only connections everyone here has. Ask me in a private chat for the rest."
+)
+ROOM_LIST_THEIRS: Final = (
+    "This lists what everyone here has, and what only this person has, marked. Use a marked one "
+    "only when the request is about it, and do not bring it up otherwise. Ask me in a private "
+    "chat for the rest."
 )
 OUTSIDERS: Final = (
     "People from outside may read this room, so only what an admin allowed here works. "
@@ -499,11 +520,13 @@ def _only_reads(reach: Reach, room: Room) -> bool:
 class AgentUse:
     """What the agent may use now. `usable` is all that a list or a search may show, `waiting` what
     would be there after the person's yes: only its names are shown. `by_name` is what else works
-    here, or waits, once somebody names it, and is never told of. `closed` is why nothing more of
-    the person's can be used here, the same whatever they have, and `how` how their yes is asked
-    for in this turn. `spaces_unread` is `Reached`'s. `elsewhere` is what they have that never
-    works here, as in the web app's chat, and `app` is the workspace's own chat app, where it
-    does."""
+    here, or waits, because only the asker has it: a team room lists it marked (`theirs`), any
+    other room never tells of it, and a call finds it by its exact name. `closed` is why nothing
+    more of the person's can be used here, the same whatever they have, and `how` how their yes
+    is asked for in this turn. `spaces_unread` is `Reached`'s. `elsewhere` is what they have that
+    never works here, as in the web app's chat, and `app` is the workspace's own chat app, where
+    it does. `lists_theirs` is False for a workflow step and a private job, which list nothing
+    more than they may use."""
 
     room: Room
     usable: tuple[Reach, ...]
@@ -516,11 +539,16 @@ class AgentUse:
     app: str = ""
     kept: tuple[Reach, ...] = field(default=(), repr=False)
     kept_named: tuple[Reach, ...] = field(default=(), repr=False)
+    lists_theirs: bool = True
 
     def named(self, wanted: str, *, missing: str | None = None) -> Reach | Refused:
-        """The connection `wanted` names here, also one that waits for a yes. One that may not be
-        told of is found only by a name that is its own among those, and is else `missing`."""
+        """The connection `wanted` names here, also one that waits for a yes. A handle is its own,
+        whichever list holds it; else one of `by_name` is found by an exact name after those, and
+        is else `missing`."""
         missing = self.missing if missing is None else missing
+        everything = (*self.usable, *self.waiting, *self.by_name)
+        if own := next((reach for reach in everything if reach.handle == wanted), None):
+            return own
         found = pick((*self.usable, *self.waiting), wanted, missing=missing)
         if found != Refused(missing):
             return found
@@ -548,7 +576,26 @@ class AgentUse:
             return self.closed
         if self.room.kind == "private":
             return _said(self.unknown, self.away)
-        return f"{self.unknown} If it is theirs and waits for their yes: {self.how}"
+        look = f" {LISTS_HERE}" if self.room.kind in _TEAM_ROOMS else ""
+        return f"{self.unknown}{look} If it is theirs and waits for their yes: {self.how}"
+
+    @property
+    def theirs(self) -> tuple[Reach, ...]:
+        """What the asker has that not everyone in this team room does and works here now: a list
+        names it marked. Nothing in any other room, a thread people share or a page."""
+        return self._of_theirs(waits=False)
+
+    @property
+    def theirs_waiting(self) -> tuple[Reach, ...]:
+        """What only the asker has, as `theirs`, that waits for their yes: told of by name."""
+        return self._of_theirs(waits=True)
+
+    def _of_theirs(self, *, waits: bool) -> tuple[Reach, ...]:
+        if self.room.kind not in _TEAM_ROOMS or self.closed is not None or not self.lists_theirs:
+            return ()
+        if self.room.reading_space_id is not None or (waits and self.how == THEY_ARE_ASKED):
+            return ()
+        return tuple(r for r in self.by_name if r.needs_yes is waits and not r.connection.paused)
 
     @property
     def closing(self) -> str | None:
@@ -556,7 +603,10 @@ class AgentUse:
         agent alone with its person."""
         if self.closed is not None or self.room.kind != "private":
             kept = KEPT_TO_OTHERS.format(names=_names(self.kept)) if _names(self.kept) else None
-            return _said(self.waits, kept, self.closed or BY_NAME)
+            held = _names(self.theirs_waiting)
+            theirs = WAITING_THEIRS.format(names=held) if held else None
+            some = SOME_HAVE if self.theirs or held else BY_NAME
+            return _said(self.waits, theirs, kept, self.closed or some)
         some = self.usable or self.waiting or self.elsewhere or self.spaces_unread
         return _said(self.waits, self.away) or (
             OFFER_ONE if not some and self.how == ASK_THEM else None
@@ -625,6 +675,24 @@ def pick[T: Named](items: Sequence[T], wanted: str, *, missing: str) -> T | Refu
         case many:
             handles = ", ".join(item.handle for item in many)
             return Refused(f"More than one connection has that name. Use one of: {handles}.")
+
+
+def resembles(wanted: str, words: Iterable[str]) -> bool:
+    """Whether what a person said is part of one of `words`, has one of its words of four letters
+    or more as a whole word, or is close to one of them, in any case, with a small slip in
+    spelling. For a look at what they have, never for a call: a card
+    and the call it approves mean one connection, found by `pick`."""
+    said = wanted.strip().casefold()
+    spoken = set(re.split(r"\W+", said))
+    for text in (word.casefold() for word in words):
+        parts = list(filter(None, re.split(r"\W+", text)))
+        if said and said in text:
+            return True
+        if any(len(part) >= _SLIP_FROM and part in spoken for part in parts):
+            return True
+        if len(said) >= _SLIP_FROM and difflib.get_close_matches(said, [text, *parts], 1, _SLIP):
+            return True
+    return False
 
 
 async def agent_use(
@@ -713,6 +781,7 @@ async def _read(
         app=_app(platform),
         kept=tuple(limited),
         kept_named=tuple(limited_named),
+        lists_theirs=turn.step is None and not turn.place.private_job,
     )
 
 
@@ -916,6 +985,7 @@ async def room_at(
 __all__ = [
     "IN_AN_APP",
     "NO_CARD",
+    "ROOM_LIST_THEIRS",
     "ROOM_RULE",
     "YOUR_OWN",
     "AgentTurn",
@@ -929,6 +999,7 @@ __all__ = [
     "own_turn",
     "owner_turn",
     "pick",
+    "resembles",
     "room_at",
     "room_of",
     "shown_in",

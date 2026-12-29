@@ -2,11 +2,26 @@
   "description": [
     "Show the connections that can be used here: their tools (which change things, and",
     "which ask first), skills, knowledge and server instructions, and what is needed first",
-    "where something is: a sign-in, or the person's yes."
+    "where something is: a sign-in, or the person's yes. `connection` shows only the matching",
+    "ones."
   ],
   "parameters": {
     "additionalProperties": false,
-    "properties": {},
+    "properties": {
+      "connection": {
+        "anyOf": [
+          {
+            "maxLength": 200,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Part of a name or address as the person said it, even misspelled; else all"
+      }
+    },
     "type": "object"
   }
 }

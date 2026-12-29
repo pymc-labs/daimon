@@ -28,6 +28,7 @@ from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
 from daimon.core.connections import approval, calls
 from daimon.core.connections.agent_safety import inner_verdict, runs_alone
 from daimon.core.connections.agent_use import (
+    NOT_EVERYONE,
     SPACES_UNREAD,
     AgentUse,
     agent_use,
@@ -212,8 +213,13 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         return using(found) or Refused(missing)
 
     missing = PRIVATE_CONNECTION_TOOL_REFUSAL if private else use.missing
+    # A team room's list also holds what only the asker has, marked.
+    sources = [source for reach in use.usable if (source := using(reach))]
+    sources += [
+        replace(source, mark=NOT_EVERYONE) for reach in use.theirs if (source := using(reach))
+    ]
     return Found(
-        [source for reach in use.usable if (source := using(reach))],
+        sources,
         missing=missing,
         describe_listed=private,
         empty=PRIVATE_CONNECTION_PROOF_REFUSAL if private and not proven else "",
@@ -295,7 +301,7 @@ async def use_my_connections_impl(
         await require_older_than_card(*card, tool_name="use_my_connections", made=made)
         assert asking.turn.person is not None, "refused above in a turn that is not theirs"
         await _decided(deps, asking.turn.person, reach, approval.approve)
-    return await overview(await look(runtime, auth), app=False)
+    return await overview(await look(runtime, auth), app=False, whole={reach.handle})
 
 
 def register_connection_use_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
@@ -312,8 +318,8 @@ def register_connection_use_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         show what you can use. `connection` is its name or its server's address. They answer on
         a card. Their yes counts for every agent, chat, task and coding tool of theirs until
         they stop it. Call it when a tool says a connection waits for their yes and the request
-        needs it. Where others read the conversation, call it only for a connection the person
-        named. A tool that asks first still asks each time.
+        needs it. Where others read the conversation, call it only for one their request is
+        about. A tool that asks first still asks each time.
 
         With `stop`, end their yes when they ask for that: no card, and the next use asks them
         again."""
