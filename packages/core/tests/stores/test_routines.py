@@ -18,7 +18,8 @@ from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.errors import StoreError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.provider_switch_rules import private_job_provider_allowed
-from daimon.core.stores.agent_backends import put_revision
+from daimon.core.stores.agent_backends import put_revision, revision_view
+from daimon.core.stores.domain import AgentBackendRevision, RoutineRow
 from daimon.core.stores.routines import (
     advance_stale,
     claim_due_fireable,
@@ -139,28 +140,64 @@ async def test_private_job_save_reader_matches_the_inline_provider_check(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session, platform="discord")
-    await put_revision(
-        db_session,
-        tenant_id=tenant.id,
-        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_openai"),
-        local=1,
-        backend="openai",
-        digest="0" * 64,
-        previous_local=None,
-        agent_name="Selected",
-        preview_digest="0" * 64,
-    )
-    for agent_id, agent_name in (
-        ("agent_plain", "Plain"),
-        ("agent_openai", "Selected"),
-        ("agent_stale", "Selected"),
+    stored = await new_routine(db_session, tenant, agent_id="agent_plain", agent_name="Plain")
+    for agent_id, agent_name, backend in (
+        ("agent_first", "Selected", "anthropic"),
+        ("agent_cleared", "Selected", None),
+        ("agent_openai", "Selected", "openai"),
     ):
-        row = Routine(tenant_id=tenant.id, agent_id=agent_id, agent_name=agent_name)
-        provider = await agent_native_provider(
-            db_session, tenant_id=tenant.id, agent_id=agent_id, agent_name=agent_name
+        await put_revision(
+            db_session,
+            tenant_id=tenant.id,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id),
+            local=1,
+            backend=backend,
+            digest="0" * 64,
+            previous_local=None,
+            agent_name=agent_name,
+            preview_digest="0" * 64,
         )
-        expected = private_job_provider_allowed(native=provider is not None)
-        assert await private_job_save_allowed(db_session, row) is expected
+
+    async def inline_answer(row: Routine | RoutineRow) -> bool:
+        provider = await agent_native_provider(
+            db_session,
+            tenant_id=row.tenant_id,
+            agent_id=row.agent_id,
+            agent_name=row.agent_name,
+        )
+        return private_job_provider_allowed(native=provider is not None)
+
+    # Current verdict, proposed backend, and proposed verdict. An explicit first-provider
+    # or cleared id wins over the same name's OpenAI revision; a stale id falls back to name.
+    cases = (
+        ("agent_plain", "Plain", True, None, True),
+        ("agent_first", "Selected", True, "openai", False),
+        ("agent_cleared", "Selected", True, "openai", False),
+        ("agent_openai", "Selected", False, "anthropic", True),
+        ("agent_stale", "Selected", False, None, True),
+    )
+    for agent_id, agent_name, before, proposal_backend, after in cases:
+        rows: tuple[Routine | RoutineRow, ...] = (
+            Routine(tenant_id=tenant.id, agent_id=agent_id, agent_name=agent_name),
+            stored.model_copy(update={"agent_id": agent_id, "agent_name": agent_name}),
+        )
+        proposed = AgentBackendRevision(
+            tenant_id=tenant.id,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id),
+            local=1 if agent_id in ("agent_plain", "agent_stale") else 2,
+            backend=proposal_backend,
+            agent_name=agent_name,
+            digest="1" * 64,
+            previous_local=None if agent_id in ("agent_plain", "agent_stale") else 1,
+            preview_digest="1" * 64,
+            created_at=datetime.now(UTC),
+        )
+        for row in rows:
+            assert await inline_answer(row) is before
+            assert await private_job_save_allowed(db_session, row) is before
+            async with revision_view(db_session, proposed):
+                assert await inline_answer(row) is after
+                assert await private_job_save_allowed(db_session, row) is after
 
 
 @pytest.mark.parametrize("platform", ["slack", "teams"])

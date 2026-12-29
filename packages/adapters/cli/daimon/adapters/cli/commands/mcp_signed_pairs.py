@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
@@ -27,11 +28,12 @@ from daimon.core.stores import agent_backends
 from daimon.core.stores.tenants import list_tenants_by_platform
 from rich.console import Console
 from rich.table import Table
+from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
     from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.core.config import SignedIdentityServer
-    from daimon.core.stores.domain import TenantRow
+    from daimon.core.stores.domain import AgentBackendRevision, TenantRow
 
 #: Why a pair stays closed, in the operator's words.
 _WHY = {
@@ -68,6 +70,7 @@ async def signed_pairs(rt: CliRuntime) -> list[SignedPair]:
     settings = rt.settings
     if settings.mcp.public_url is None:
         raise ConfigError("DAIMON_MCP__PUBLIC_URL is unset, so no signed address can be told.")
+    public_url = str(settings.mcp.public_url)
     tenants = [
         tenant
         for tenant in await list_tenants_by_platform(rt.sessionmaker)
@@ -78,15 +81,34 @@ async def signed_pairs(rt: CliRuntime) -> list[SignedPair]:
     )
     pairs: list[SignedPair] = []
     for tenant in tenants:
-        for agent in agents[tenant.id]:
-            pairs.extend(await signed_pairs_for_agent(rt, tenant, agent))
+        attached = [agent for agent in agents[tenant.id] if _attached(agent, public_url)]
+        ids = {
+            agent.id: derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.id)
+            for agent in attached
+        }
+        async with read_only_snapshot(rt.sessionmaker) as session:
+            chosen = await agent_backends.current_many(session, tenant.id, list(ids.values()))
+            for agent in attached:
+                pairs.extend(
+                    await signed_pairs_for_agent(
+                        rt, tenant, agent, session=session, revisions=chosen
+                    )
+                )
     return sorted(pairs, key=lambda p: (p.closed is not None, p.workspace, p.agent, p.server))
 
 
 async def signed_pairs_for_agent(
-    rt: CliRuntime, tenant: TenantRow, agent: BetaManagedAgentsAgent
+    rt: CliRuntime,
+    tenant: TenantRow,
+    agent: BetaManagedAgentsAgent,
+    *,
+    session: AsyncSession | None = None,
+    revisions: Mapping[uuid.UUID, AgentBackendRevision] | None = None,
 ) -> list[SignedPair]:
-    """Inventory one agent's attached signed servers under the current stored revision."""
+    """Inventory one agent's signed servers in the caller's snapshot, or open one for a lone read.
+
+    `revisions` is a bulk read from that same snapshot; absent it, read this agent there.
+    """
     settings = rt.settings
     if settings.mcp.public_url is None:
         raise ConfigError("DAIMON_MCP__PUBLIC_URL is unset, so no signed address can be told.")
@@ -95,8 +117,13 @@ async def signed_pairs_for_agent(
     if not names:
         return []
     agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.id)
-    async with read_only_snapshot(rt.sessionmaker) as session:
+    if revisions is not None:
+        revision = revisions.get(agent_id)
+    elif session is not None:
         revision = await agent_backends.current(session, tenant.id, agent_id)
+    else:
+        async with read_only_snapshot(rt.sessionmaker) as own_session:
+            revision = await agent_backends.current(own_session, tenant.id, agent_id)
     # Admission's own rule: one channel-scoped server holds the agent for all of them.
     held_in_rooms = agent_has_identity_relay(
         (server.url for server in agent.mcp_servers),

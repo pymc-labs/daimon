@@ -18,6 +18,7 @@ LIVE_CALLERS = (
     ("packages/core/daimon/core/turn/unattended.py", "automatic_native_tools_refused"),
     ("packages/core/daimon/core/turn/unattended_capabilities.py", "session_skills_allowed"),
     ("packages/core/daimon/core/stores/routines.py", "private_job_provider_allowed"),
+    ("packages/core/daimon/core/stores/routines.py", "private_job_save_allowed"),
     ("packages/core/daimon/core/provider_routine.py", "require_routine_sandbox"),
     ("packages/core/daimon/core/turn/run.py", "require_unattended_work"),
     ("packages/core/daimon/core/turn/run.py", "wake_profile_supported"),
@@ -41,6 +42,10 @@ SWITCH_EXPORTS = {
     (CORE + "provider_switch_rules.py", "private_job_provider_allowed"): (
         CORE + "stores/routines.py",
         "private_job_save_allowed",
+    ),
+    (CORE + "stores/routines.py", "private_job_save_allowed"): (
+        CORE + "stores/routines.py",
+        "_private_can_run",
     ),
     (CORE + "provider_switch_rules.py", "require_private_job_provider"): (
         CORE + "direct_messages.py",
