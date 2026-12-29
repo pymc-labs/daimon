@@ -67,15 +67,13 @@ from daimon.core.workflows.preflight import (
 )
 from daimon.core.workflows.runs import MAX_CHAIN_DEPTH, Sessions
 from daimon.core.workflows.spec import (
+    MACHINE_TRIGGERS,
     ActionNode,
     AgentNode,
     ApprovalNode,
     CallTrigger,
     CodeNode,
-    EventTrigger,
     ForEachNode,
-    PollTrigger,
-    ScheduleTrigger,
     Spec,
     WebhookTrigger,
     WorkflowNode,
@@ -323,8 +321,6 @@ def _calls_workflow(spec: dict[str, Any]) -> bool:
     )
 
 
-#: The triggers that start a run with nobody there.
-_AUTOMATIC: Final = (ScheduleTrigger, WebhookTrigger, EventTrigger, PollTrigger)
 #: What publish only warns about: what it can't know (the scheduler's keys, a platform read
 #: that didn't answer), which the run refuses.
 _UNKNOWABLE: Final = frozenset(
@@ -698,7 +694,7 @@ async def _publisher_refusals(
     account = await accounts.get_account(session, publisher)
     if account is None or await who_of(session, account.tenant_id, publisher) is None:
         return [Refusal("run_as_not_allowed", "The person who publishes this is not on the team.")]
-    automatic = any(isinstance(t, _AUTOMATIC) for t in spec.triggers or [])
+    automatic = any(t.kind in MACHINE_TRIGGERS for t in spec.triggers or [])
     if not automatic or platform not in ("discord", "slack", "teams"):
         return []
     linked = await identity.list_platform_principals_for_account(session, account_id=publisher)

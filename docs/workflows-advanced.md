@@ -127,9 +127,9 @@ nodes:
       react: "${{ inputs.away ? '🏖️' : '🐢' }}"
 ```
 
-A trigger takes 60 messages a minute. Daimon drops the rest and counts them on the trigger.
-A workflow with no agent, code or tool step costs nothing, so an empty balance or a daily
-limit does not stop it.
+A trigger takes 60 messages a minute. The message and webhook triggers of one workspace take
+600 a minute together. Daimon drops the rest. A workflow that runs no agent, code, tool or
+other workflow costs nothing, so an empty balance or a daily limit does not stop it.
 
 ## Polls
 

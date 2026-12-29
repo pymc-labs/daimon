@@ -247,6 +247,15 @@ async def test_publish_shows_each_rule_a_run_applies(
     assert reason in errors + warnings, f"{reason}: {errors} {warnings}"
 
 
+async def test_a_message_trigger_needs_a_publisher_with_an_account_on_the_chat_platform(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It fires only where its publisher can read, so without one it would never fire."""
+    seen = {"triggers": [{"id": "m", "kind": "message", "channels": ["111"]}]}
+    errors, _ = await _codes(db_session, monkeypatch, seen)
+    assert "run_as_unlinked" in errors, errors
+
+
 async def test_a_step_on_a_selfhosted_place_publishes_as_on_other_providers(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:

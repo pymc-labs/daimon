@@ -677,7 +677,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         f"{_V}[a message trigger needs channels or a match]",
     ),
     "Its `message` has `text`": _MSG + "test_a_message_trigger_reads_the_message_it_was_given",
-    "A workflow with no agent, code or tool step costs nothing.": (
+    "A workflow that runs no agent, code, tool or other workflow costs nothing.": (
         _MSG + _AWAY_TEST,
         _W + "test_spec.py::test_a_spec_spends_only_through_a_step_that_costs",
     ),
@@ -719,8 +719,9 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "Daimon gives `away` only in rooms": _MSG + _AWAY_TEST,
     "A trigger takes 60 messages a minute": _MSG
     + "test_a_burst_reacts_to_sixty_a_minute_and_counts_the_rest",
-    "Daimon drops the rest and counts them": _MSG
-    + "test_a_burst_reacts_to_sixty_a_minute_and_counts_the_rest",
+    "The message and webhook triggers of one workspace": _MSG
+    + "test_a_workspaces_messages_and_webhooks_share_one_limit",
+    "Daimon drops the rest": _MSG + "test_a_burst_reacts_to_sixty_a_minute_and_counts_the_rest",
     "costs nothing, so an empty balance": (
         _MSG + _AWAY_TEST,
         _MSG + "test_a_burst_reacts_to_sixty_a_minute_and_counts_the_rest",

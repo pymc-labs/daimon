@@ -107,10 +107,10 @@ and an approval left with too few people fails (`tolerate_failures` keeps a For 
 Triggers also include `mention` (`channels` or `match`), `message` and `poll` (`agent`, a read
 `tool`, `every`, `key`, and `items`). A `message` trigger is Discord only, fires on each new
 message a person writes and takes `channels`, `match` or both. Its `message` has `text`, `author`,
-`files`, `link` and `mentions`, each with `id` and `away` (`away`, `limited` or null). A workflow with no
-agent, code or tool step costs nothing. A wait can `poll` too. A schedule takes a cron with
-`every_weeks` and an `anchor`, or one `at` time. A duration like `2bd` counts business
-days in waits and approvals only.
+`files`, `link` and `mentions`, each with `id` and `away` (`away`, `limited` or null). A workflow
+that runs no agent, code, tool or other workflow costs nothing. A wait can `poll` too. A schedule
+takes a cron with `every_weeks` and an `anchor`, or one `at` time. A duration like `2bd` counts
+business days in waits and approvals only.
 
 ## State, scopes and boards
 

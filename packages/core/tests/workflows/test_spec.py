@@ -88,6 +88,7 @@ def test_nested_properties_required_and_spend_cap_parse_and_are_checked() -> Non
 
 
 POLL = {"agent": "helper", "tool": "x/y", "every": "5m", "until": "true"}
+EACH = {"kind": "for_each", "items": "${{ [] }}", "next": "f"}
 
 
 @pytest.mark.parametrize(
@@ -97,15 +98,10 @@ POLL = {"agent": "helper", "tool": "x/y", "every": "5m", "until": "true"}
         ({"kind": "wait", "for": "1h", "next": "f"}, False),
         ({"kind": "wait", "poll": POLL, "next": "f"}, True),
         ({"kind": "code", "source": "pass", "next": "f"}, True),
-        (
-            {
-                "kind": "for_each",
-                "items": "${{ [] }}",
-                "next": "f",
-                "do": {"kind": "agent", "instructions": "x"},
-            },
-            True,
-        ),
+        ({"kind": "workflow", "workflow": "w", "next": "f"}, True),
+        (EACH | {"do": {"kind": "agent", "instructions": "x"}}, True),
+        (EACH | {"do": {"kind": "post", "to": "home", "message": "x"}}, False),
+        (EACH | {"do": {"kind": "approval", "approvers": ["owner"]}}, False),
     ],
 )
 def test_a_spec_spends_only_through_a_step_that_costs(node: dict[str, Any], spends: bool) -> None:

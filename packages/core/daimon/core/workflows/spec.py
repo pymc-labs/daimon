@@ -593,9 +593,9 @@ _FREE: Final = frozenset({"branch", "transform", "wait", "post", "finish", "appr
 
 def can_spend(spec: Spec) -> bool:
     """Whether a run may cost money. One that can't skips the spend gate and daily caps."""
+    steps = (n.do if isinstance(n, ForEachNode) else n for n in spec.nodes.values())
     return any(
-        node.kind not in _FREE or (isinstance(node, WaitNode) and node.poll is not None)
-        for node in spec.nodes.values()
+        s.kind not in _FREE or (isinstance(s, WaitNode) and s.poll is not None) for s in steps
     )
 
 
