@@ -50,7 +50,7 @@ _REVIEWED_COUNTS: dict[str, tuple[int, int]] = {
     "core/daimon/core/scheduler.py": (0, 3),
     "core/daimon/core/stores/file_uploads.py": (0, 1),
     "core/daimon/core/stores/retention.py": (0, 1),
-    "core/daimon/core/stores/routines.py": (8, 36),
+    "core/daimon/core/stores/routines.py": (8, 37),
     # Historical room owner bindings cannot choose an answer, so their private-copy
     # access branch was removed. The remaining mentions are unrelated read sites.
     "core/daimon/core/stores/scoped_config_read.py": (0, 2),

@@ -190,9 +190,18 @@ async def _private_can_run(
 
 
 async def private_job_save_allowed(session: AsyncSession, row: Routine | RoutineRow) -> bool:
-    """Apply the saved private job's provider lookup and admission rule to its row."""
-    provider = await agent_native_provider(
+    """Check whether a saved private job's agent may hold that job."""
+    return await agent_may_hold_private_job(
         session, tenant_id=row.tenant_id, agent_id=row.agent_id, agent_name=row.agent_name
+    )
+
+
+async def agent_may_hold_private_job(
+    session: AsyncSession, *, tenant_id: _uuid.UUID, agent_id: str, agent_name: str
+) -> bool:
+    """Check whether an agent may hold a private job, with or without a saved job."""
+    provider = await agent_native_provider(
+        session, tenant_id=tenant_id, agent_id=agent_id, agent_name=agent_name
     )
     return private_job_provider_allowed(native=provider is not None)
 
