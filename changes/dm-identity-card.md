@@ -8,4 +8,5 @@
   `/dm-settings` opens the same form and names the agent that answers this
   conversation; before, it named the server's default. `/new` keeps the agent
   you are talking to. With one server, your first DM gets its answer with no
-  opening message.
+  opening message. An agent that can't answer you any more says so and offers
+  **Change**; before, your message got no reply.

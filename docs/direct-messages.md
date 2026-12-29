@@ -172,7 +172,8 @@ Each setting is a [feature](features.md), set with `daimon features set` or in
 Before every card update, output chunk and file, Daimon checks the person may
 still receive the answer. That check applies the server's DM switch, the
 recipient policy and the agent's rules, with no admin exemption. The first
-refusal ends delivery silently for that turn.
+refusal ends delivery silently for that turn. When access ended before the reply
+began, a card says the agent can't answer and offers **Change**.
 
 ## Membership checks
 
@@ -182,7 +183,7 @@ read members, roles and server details.
 
 A positive answer is cached for at most 30 seconds and a negative one for
 five. Private delivery always does a live lookup. A failed or slow lookup
-never grants access; discovery asks the person to try again instead.
+never grants access; discovery asks the person to send the message again instead.
 
 Slack user groups need the `usergroups:read` scope, so reinstall the app
 after adding it. Teams teams are read from the team's roster. A group lookup

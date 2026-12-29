@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 from daimon.adapters.discord.commands import direct_messages as module
+from daimon.adapters.discord.commands.cold_dm_views import ChangeButton
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.config import AllowedWorkspacesSettings, TurnSettings
 from daimon.core.direct_messages import SEALED_SINCE_MESSAGE
@@ -299,11 +300,13 @@ async def test_policy_changed_during_real_turn_suppresses_transport(real_dm, adm
     )
     assert len(real_dm.provider.submissions) == 1
     assert not answers(msg)
-    assert not any(call.args[0] == "private answer" for call in msg.channel.send.await_args_list)
+    # The one message says that nobody answered, not what the answer was.
+    msg.channel.send.assert_awaited_once()
+    assert sent_text(msg.channel.send.await_args) == module._REFUSED_NOTICE
 
 
 @pytest.mark.parametrize("unavailable", ["archived", "deleted", "foreign", "policy_unreadable"])
-async def test_active_route_unavailable_authority_is_silent_no_model_no_rediscovery(
+async def test_active_route_unavailable_authority_says_so_with_no_model_and_no_rediscovery(
     real_dm, unavailable
 ):
     await real_dm.cog.on_message(message())
@@ -328,7 +331,10 @@ async def test_active_route_unavailable_authority_is_silent_no_model_no_rediscov
         entry.get("event") == "discord.dm.suppressed" and entry.get("reason") == reason
         for entry in logs
     )
-    msg.channel.send.assert_not_awaited()
+    msg.channel.send.assert_awaited_once()
+    assert sent_text(msg.channel.send.await_args) == module._REFUSED_NOTICE
+    view = msg.channel.send.await_args.kwargs["view"]
+    assert any(isinstance(i, ChangeButton) for i in view.walk_children())
     assert len(real_dm.provider.submissions) == 1
     assert (await active(real_dm)).scope_id == before.scope_id
     assert len(real_dm.provider.state.sessions) == 1
@@ -400,7 +406,7 @@ async def test_waiting_messages_follow_only_the_selected_scope(real_dm, monkeypa
         if outcome == "expired":
             assert said == module._UNANSWERED_NOTICE
         elif outcome in ("cancelled", "unconfirmed", "stopped"):
-            assert "Try again in a minute." in said
+            assert said.startswith(module._NOT_CHECKED)
             assert said.endswith(module._DROPPED_NOTICE)
         else:
             assert said == module._DROPPED_NOTICE
@@ -539,7 +545,7 @@ async def test_message_arriving_during_a_failed_pick_is_not_sent(real_dm, monkey
     assert question.endswith(module._DROPPED_NOTICE)
     assert real_dm.fetch.await_args.args[1] == target.external_id
     if cancelled:  # the burst ended first, before the pick could say so
-        assert said == [module._DROPPED_NOTICE] and "Try again in a minute." in question
+        assert said == [module._DROPPED_NOTICE] and question.startswith(module._NOT_CHECKED)
     else:
         assert not said
 

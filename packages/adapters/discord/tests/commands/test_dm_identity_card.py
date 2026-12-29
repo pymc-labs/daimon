@@ -394,7 +394,9 @@ async def test_a_pick_during_a_reply_stops_it_and_asks_the_new_agent_once(real_d
     assert asked == (["a question\n\nand a detail"] if steered else ["a question", "and a detail"])
     assert not after.context and "original private question" not in prompts[-1]
     assert _agents_used(real_dm) == ["ag_private_0", "ag_maya"]
-    assert not any("wasn't sent" in (sent_text(c) or "") for c in one.channel.send.await_args_list)
+    assert not any(
+        "wasn't answered" in (sent_text(c) or "") for c in one.channel.send.await_args_list
+    )
 
 
 async def test_messages_held_for_a_first_pick_follow_a_later_change(real_dm):
@@ -550,7 +552,10 @@ async def test_a_finished_reply_is_not_asked_again(real_dm):
     assert len(model_prompts(real_dm.provider)) == 2 and answers(msg) == ["private answer"]
 
 
-async def test_a_switch_that_fails_after_the_stop_says_the_message_was_not_sent(real_dm):
+@pytest.mark.parametrize("shown_on_card", [True, False])
+async def test_a_switch_that_fails_after_the_stop_says_the_message_was_not_sent(
+    real_dm, shown_on_card
+):
     cog = real_dm.cog
     await _talking(real_dm)
     before, msg = await active(real_dm), _typed("a question", 101)
@@ -564,12 +569,17 @@ async def test_a_switch_that_fails_after_the_stop_says_the_message_was_not_sent(
         await posted.wait()
         # Access changes between the check and the switch: `start_cold_dm` still decides.
         await _route_everyone(real_dm, "daimon", locked=True)
+        if not shown_on_card:
+            msg.channel.screen.refuse = discord.HTTPException(MagicMock(status=503), "no")
         release.set()
         await picking
     assert (await active(real_dm)).scope_id == before.scope_id
-    assert any(isinstance(i, ChangeButton) for i in msg.channel.screen.view().walk_children())
     assert not is_card_named(msg, "maya")
-    assert sent_text(msg.channel.send.await_args) == module._DROPPED_NOTICE
+    if shown_on_card:  # the card that was pressed says both; nothing else is posted
+        assert any(isinstance(i, ChangeButton) for i in msg.channel.screen.view().walk_children())
+        assert msg.channel.screen.said()[-1].endswith(module._DROPPED_NOTICE)
+    posted_too = [sent_text(c) == module._DROPPED_NOTICE for c in msg.channel.send.await_args_list]
+    assert any(posted_too) != shown_on_card
     assert not answers(msg)
 
 
@@ -640,7 +650,7 @@ async def test_dm_me_names_who_answers_only_to_someone_with_several_servers(real
             f"You're talking to **daimon** in **{FIRST}**\n-# Continuing from {source}"
         )
     else:
-        assert notice.startswith(f"Continuing from {source}.") and "daimon" not in notice
+        assert notice.startswith(f"Continuing from {source}\n") and "daimon" not in notice
     assert sent_text(run.followup.send.await_args) == "Ready in your DMs."
 
 

@@ -524,7 +524,7 @@ async def test_unknown_prevents_assuming_only_verified_candidate(
         monkeypatch.setattr(module, "admit_cold_dm", unverified)
     msg = message()
     await cog.on_message(msg)
-    assert "Try again in a minute." in sent_text(msg.channel.send.await_args)
+    assert sent_text(msg.channel.send.await_args) == module._MEMBERSHIP_NOTICE
     assert not any(msg.channel.send.await_args.kwargs["allowed_mentions"].to_dict().values())
     reply.assert_not_awaited()
     assert await conversation(db_session_factory) is None
@@ -609,11 +609,14 @@ async def test_unavailable_or_revoked_active_conversation_never_discovers_other_
     fetch.return_value = Membership(is_member=membership)
     msg = message(102)
     await cog.on_message(msg)
+    msg.channel.send.assert_awaited_once()
+    said = sent_text(msg.channel.send.await_args)
     if membership is None:
-        msg.channel.send.assert_awaited_once()
-        assert "Try again in a minute." in sent_text(msg.channel.send.await_args)
+        assert said == module._MEMBERSHIP_NOTICE
     else:
-        msg.channel.send.assert_not_awaited()
+        assert said == module._REFUSED_NOTICE  # which names no server
+        view = msg.channel.send.await_args.kwargs["view"]
+        assert any(isinstance(i, ChangeButton) for i in view.walk_children())
     assert reply.await_count == 1
     assert (await conversation(db_session_factory)).scope_id == first.scope_id
 
@@ -651,7 +654,7 @@ async def test_membership_refusal_ends_the_posted_dm_card_without_a_second_messa
     assert cards[0].ended
     edited = asked.channel.send.return_value.edit
     edited.assert_awaited_once()
-    assert "Try again in a minute." in sent_text(edited.await_args)
+    assert sent_text(edited.await_args) == module._MEMBERSHIP_NOTICE
 
 
 async def test_switch_creates_empty_scope_without_replaying_text(db_session_factory, monkeypatch):
@@ -713,7 +716,7 @@ async def test_new_conversation_rechecks_access(db_session_factory, monkeypatch,
     asked = command(msg.channel)
     await cog.new.callback(cog, asked)
     assert msg.channel.screen.said(COMMAND) == [
-        f"Couldn't start a new conversation.\n\n{module._CHANGE_AGAIN}"
+        f"I couldn't start a new conversation.\n\n{module._CHANGE_AGAIN}"
     ]
     assert any(isinstance(i, ChangeButton) for i in shown(asked).walk_children())
     assert (await conversation(db_session_factory)).scope_id == old.scope_id
@@ -869,7 +872,7 @@ async def test_failed_selector_send_does_not_leave_an_unanswerable_pending_choic
     ],
 )
 @pytest.mark.parametrize("active_route", [False, True])
-async def test_admission_denials_preserve_notices_and_silence_access_failures(
+async def test_admission_denials_preserve_notices_and_give_no_reason_for_access(
     db_session_factory, monkeypatch, reason, active_route
 ):
     from structlog.testing import capture_logs
@@ -893,7 +896,8 @@ async def test_admission_denials_preserve_notices_and_silence_access_failures(
             "own_agents_only",
         }:
             if active_route:
-                msg.channel.send.assert_not_awaited()
+                msg.channel.send.assert_awaited_once()
+                assert sent_text(msg.channel.send.await_args) == module._REFUSED_NOTICE
             elif reason == "invoker_not_allowed":
                 msg.channel.send.assert_awaited_once()
                 assert sent_text(msg.channel.send.await_args) == module.dm_permission_text(
@@ -995,7 +999,7 @@ async def test_selector_recheck_operational_failure_is_generic_and_consumes_sele
         await asyncio.wait_for(task, 5)
         msg.channel.send.assert_not_awaited()
         assert msg.channel.screen.said()[-1] == (
-            f"{module._DISCOVERY_FAILURE_NOTICE}\n\n{module._DROPPED_NOTICE}"
+            f"{module._NOT_STARTED}\n\n{module._DROPPED_NOTICE}"
         )
         assert (999, 555) not in cog._pending
         assert await conversation(db_session_factory) is None

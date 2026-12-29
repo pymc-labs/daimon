@@ -21,7 +21,6 @@ from daimon.adapters.discord.attachments import (
     workspace_files,
 )
 from daimon.adapters.discord.bot import (
-    GLOBAL_CAP_NOTICE,
     DaimonBot,
     admission_refusal_message,
     log_anthropic_overload,
@@ -101,7 +100,7 @@ from daimon.core.dm_failures import DmStage, report_dm_issue
 from daimon.core.dm_reminder import reminder_due
 from daimon.core.dm_routing import DmDecision, DmRefused, DmStart, DmUnchecked
 from daimon.core.dm_settings import DmActor, set_default
-from daimon.core.errors import DaimonError
+from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.features.snapshot import FeaturePlace, place_feature
 from daimon.core.handoff_context import TranscriptTurn
 from daimon.core.logging_setup import is_shutting_down
@@ -112,6 +111,7 @@ from daimon.core.platform_words import DESCRIPTIONS
 from daimon.core.setup_conversations import BoundAgentUnavailable
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.direct_messages import (
+    DirectMessageBusy,
     DirectMessageRow,
     dm_enabled,
     get_conversation,
@@ -129,11 +129,10 @@ from daimon.core.stores.thread_sessions import (
     record_model_marks,
 )
 from daimon.core.turn.admission import Admission, admit
-from daimon.core.turn.errors import AdmissionDenialReason, AdmissionDenied
+from daimon.core.turn.errors import AdmissionDenialReason, AdmissionDenied, SessionAgentMismatch
 from daimon.core.turn.notices import ai_service_copy
 from daimon.core.turn.output import OutputAuthorization
 from daimon.core.turn.shown_model import shown_model
-from daimon.core.turn.slots import QUEUE_TIMED_OUT_TEXT
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.workspace_settings import set_dms
 from mux.errors import MuxError
@@ -168,15 +167,27 @@ _DM_FAILURES = (
     anthropic.APIError,
     SQLAlchemyError,
 )
-_DISCOVERY_FAILURE_NOTICE = "Couldn't open a private conversation. Please retry or ask an admin."
-_BUSY_NOTICE = "I'm still answering your last message.\nTry again once it's done, or press Stop."
-_DROPPED_NOTICE = "Your message wasn't sent. Please send it again."
+_NOT_STARTED = "I couldn't start a conversation."
+_NOT_CHECKED = "I couldn't check that you're still in the server."
+_DISCOVERY_FAILURE_NOTICE = f"{_NOT_STARTED}\n\nSend your message again in a minute."
+_MEMBERSHIP_NOTICE = f"{_NOT_CHECKED}\n\nSend your message again in a minute."
+_REPLY_FAILED_NOTICE = (
+    "Something went wrong, so your message wasn't answered.\n\nSend it again in a minute."
+)
+_FULL_NOTICE = "Daimon is busy, so your message wasn't answered.\n\nSend it again in a minute."
+_REFUSED_NOTICE = (
+    "This agent can't answer your DMs right now.\n\nPress Change to choose who answers you."
+)
+"""Names no server and gives no reason: the person may not be in that server any more."""
+_BUSY_NOTICE = "I'm still answering your last message.\n\nTry again once it's done, or press Stop."
+_DROPPED_NOTICE = "Your message wasn't answered. Send it again."
 _UNANSWERED_NOTICE = "No agent chosen, so your message wasn't answered. Send it again to choose."
 _CHANGE_AGAIN = "Press Change to choose again."
+_TRY_CHANGE = "Press Change to try again."
 _MOVED_NOTICE = f"This conversation changed meanwhile.\n\n{_CHANGE_AGAIN}"
-_PICK_FIRST_NOTICE = "Choose who to talk to in the message above first."
-_UNCHECKED_NOTICE = "I can't check who answers you here right now.\n\nPress Change to try again."
-_UNLISTED_NOTICE = "I couldn't load your agents.\n\nPress Change to try again."
+_PICK_FIRST_NOTICE = "Your last message is waiting.\n\nFirst choose who should answer it."
+_UNCHECKED_NOTICE = f"I can't check who answers you here right now.\n\n{_TRY_CHANGE}"
+_UNLISTED_NOTICE = f"I couldn't load your agents.\n\n{_TRY_CHANGE}"
 _NO_CONVERSATION_NOTICE = "There is no conversation yet.\n\nSend a message to start one."
 _WHO = "Who should answer?"
 _REMIND_SECONDS = 2.0
@@ -184,7 +195,7 @@ _REMIND_SECONDS = 2.0
 _TOO_FAST_NOTICE = "That was a lot of changes at once.\n\nTry again in a minute."
 _RESTARTING_NOTICE = "Daimon is restarting.\n\nTry again in a minute."
 _NOBODY_NOTICE = "No agent can answer your DMs right now.\n\nAsk an admin to check your access."
-_EMPTY_NOTICE = "Send a text message to continue this conversation."
+_EMPTY_NOTICE = "I can't read that kind of message.\n\nSend text or a file."
 _SEEN_REACTION = "👀"
 
 PrivateAnswerStart = Literal[
@@ -237,7 +248,10 @@ def _error_text(exc: Exception, fallback: str, *, settings: Settings) -> str:
         )
     if (service := ai_service_copy(exc)) is not None:
         return "\n\n".join(service)
-    return str(exc) if isinstance(exc, DaimonError) else fallback
+    if isinstance(exc, DirectMessageBusy):
+        return _BUSY_NOTICE
+    # Only these are written for the person; any other error names our own parts.
+    return str(exc) if isinstance(exc, (UserFacingError, SessionAgentMismatch)) else fallback
 
 
 @dataclass(frozen=True)
@@ -290,6 +304,8 @@ class _Move:
     """The forms it was picked in; each ends as the card of what came of it."""
     ask_again: bool = True
     """Whether the reply it stops is asked again; not one the person had stopped already."""
+    told: bool = False
+    """Whether one of `messages` shows what came of it."""
 
 
 class DirectMessageCog(commands.Cog):
@@ -546,7 +562,7 @@ class DirectMessageCog(commands.Cog):
             )
             try:
                 if tell_failure is not None:
-                    await tell_failure(_DISCOVERY_FAILURE_NOTICE)
+                    await tell_failure(_NOT_STARTED)
                 else:
                     await self._post(message, notice_card(_DISCOVERY_FAILURE_NOTICE))
             finally:
@@ -587,12 +603,7 @@ class DirectMessageCog(commands.Cog):
         if self._unloaded:
             return None
         if unknown:
-            await self._post(
-                message,
-                notice_card(
-                    admission_refusal_message("membership_unavailable", self.bot.runtime.settings)
-                ),
-            )
+            await self._post(message, notice_card(_MEMBERSHIP_NOTICE))
             return None
         if not admitted and not asking:
             self._suppress(message, "no_eligible_tenant")
@@ -644,9 +655,7 @@ class DirectMessageCog(commands.Cog):
                 tenant, message, agent=row.agent, tell_failure=tell_failure
             )
             if found.unknown:
-                await tell_failure(
-                    admission_refusal_message("membership_unavailable", self.bot.runtime.settings)
-                )
+                await tell_failure(_NOT_CHECKED)
             if found.admission is None:
                 return
             started = await self._start(
@@ -1103,6 +1112,9 @@ class DirectMessageCog(commands.Cog):
             async def close(text: str) -> None:
                 await self._show(message, change_card(text))
 
+            async def tell_failure(failure: str) -> None:
+                await close(f"{failure}\n\n{_TRY_CHANGE}")
+
             if self._unloaded or self.bot.draining:
                 await close(_RESTARTING_NOTICE)
                 return
@@ -1112,14 +1124,14 @@ class DirectMessageCog(commands.Cog):
             found = (
                 _Eligibility()
                 if tenant is None
-                else await self._eligible(tenant, request, agent=row.agent, tell_failure=close)
+                else await self._eligible(
+                    tenant, request, agent=row.agent, tell_failure=tell_failure
+                )
             )
             if found.failed:
                 return
             if found.unknown:
-                await close(
-                    admission_refusal_message("membership_unavailable", self.bot.runtime.settings)
-                )
+                await tell_failure(_NOT_CHECKED)
                 return
             if tenant is None or found.admission is None:
                 await close(f"{who} can't answer your DMs right now.\n\n{_CHANGE_AGAIN}")
@@ -1155,13 +1167,15 @@ class DirectMessageCog(commands.Cog):
 
     async def _finish(self, move: _Move, card: discord.ui.LayoutView) -> None:
         for message in move.messages:
-            await self._show(message, card)
+            move.told |= await self._show(message, card)
 
     async def _make_move(
-        self, message: discord.Message | _DmRequest, move: _Move
+        self, message: discord.Message | _DmRequest, move: _Move, *, dropped: bool = False
     ) -> DirectMessageRow | None:
-        """Start the conversation a pick asked for; None when it failed, as its message says."""
-        moved, card = None, identity_card(move.row.name, move.row.server)
+        """Start the conversation a pick asked for; None when it failed, as its message says.
+
+        `dropped` when the reply it stopped then goes unanswered, which it says too."""
+        moved, failure = None, _MOVED_NOTICE
         try:
             current = await self._conversation(message)
             moved = await self._start(
@@ -1171,20 +1185,25 @@ class DirectMessageCog(commands.Cog):
                 expected_scope_id=current.scope_id if current is not None else None,
                 remember_pick=move.remember,
             )
-            if moved is None:
-                card = change_card(_MOVED_NOTICE)
         except _DM_FAILURES as exc:
             log.warning(
                 "discord.dm.switch_failed",
                 causes=backend_refusal_causes(exc),
                 error_type=type(exc).__name__,
             )
-            card = change_card(
-                _error_text(
-                    exc, f"Couldn't switch.\n\n{_CHANGE_AGAIN}", settings=self.bot.runtime.settings
-                )
+            failure = _error_text(
+                exc,
+                f"I couldn't switch to {named(move.row.name, move.row.server)}.\n\n{_CHANGE_AGAIN}",
+                settings=self.bot.runtime.settings,
             )
-        await self._finish(move, card)
+        if moved is None and dropped:
+            failure += f"\n\n{_DROPPED_NOTICE}"
+        await self._finish(
+            move,
+            change_card(failure)
+            if moved is None
+            else identity_card(move.row.name, move.row.server),
+        )
         return moved
 
     async def _restart_from_form(self, interaction: discord.Interaction, form: AgentPicker) -> None:
@@ -1248,11 +1267,11 @@ class DirectMessageCog(commands.Cog):
         """Start the person's conversation over and say how it went; None when the agent they
         had is gone and nothing chooses another, so they must."""
         request = _DmRequest(id=interaction.id, author=interaction.user, channel=channel)
-        text = f"Couldn't start a new conversation.\n\n{_CHANGE_AGAIN}"
+        text = f"I couldn't start a new conversation.\n\n{_CHANGE_AGAIN}"
 
         async def tell_failure(failure: str) -> None:
             nonlocal text
-            text = failure
+            text = f"{failure}\n\n{_TRY_CHANGE}"
 
         try:
             current = await self._conversation(request)
@@ -1268,9 +1287,7 @@ class DirectMessageCog(commands.Cog):
             if found.agents:
                 return None
             if found.unknown:
-                text = admission_refusal_message(
-                    "membership_unavailable", self.bot.runtime.settings
-                )
+                await tell_failure(_NOT_CHECKED)
             elif found.admission is not None:
                 started = await self._start(
                     request, tenant, found.admission, expected_scope_id=current.scope_id
@@ -1534,13 +1551,17 @@ class DirectMessageCog(commands.Cog):
                 if not permitted:
                     await interaction.followup.send(
                         view=notice_card(
-                            "Only a platform admin can turn Daimon DMs on or off here."
+                            "Only a server admin can change Daimon's DMs here.\n\n"
+                            "Ask one of them to run this command."
                         ),
                         ephemeral=True,
                     )
                     return
                 if action == "agent" and not agent_name:
-                    raise DaimonError("Choose a tenant-owned agent name.")
+                    raise UserFacingError(
+                        "You didn't say which agent.\n\n"
+                        "Run /dm-me again and fill in its name under agent_name."
+                    )
                 async with runtime.sessionmaker.begin() as session:
                     principal = await get_or_create_platform_principal(
                         session,
@@ -1574,7 +1595,13 @@ class DirectMessageCog(commands.Cog):
                         )
                 if action in {"agent", "clear-agent"}:
                     await interaction.followup.send(
-                        view=notice_card("DM default agent updated."), ephemeral=True
+                        view=notice_card(
+                            f"**{discord.utils.escape_markdown(agent_name)}** answers DMs "
+                            "from this server by default."
+                            if action == "agent" and agent_name
+                            else "This server has no default agent for DMs."
+                        ),
+                        ephemeral=True,
                     )
                     return
                 await interaction.followup.send(
@@ -1589,7 +1616,10 @@ class DirectMessageCog(commands.Cog):
             await require_dm_enabled(runtime.turn_deps, tenant_id=tenant_id)
             permissions = channel.permissions_for(member)
             if not permissions.view_channel or not permissions.read_message_history:
-                raise DaimonError("You need access to this channel's history to move it to DMs.")
+                raise UserFacingError(
+                    "You can't read this channel's earlier messages, so it can't move to a DM."
+                    "\n\nAsk an admin for access to its history."
+                )
             parent_id = channel.parent_id if isinstance(channel, discord.Thread) else channel.id
             source_channel_id = str(parent_id or channel.id)
             async with runtime.sessionmaker() as session:
@@ -1620,8 +1650,9 @@ class DirectMessageCog(commands.Cog):
                     else None
                 )
             if room is not None and room.source == "facts" and room.contained:
-                raise DaimonError(
-                    "This room has people outside the team, so it can't move to a DM."
+                raise UserFacingError(
+                    "This channel has people outside the team, so it can't move to a DM."
+                    "\n\nKeep working here."
                 )
             if room is not None and room.shadow is not None and room.shadow.contained:
                 log_shadow(
@@ -1680,8 +1711,7 @@ class DirectMessageCog(commands.Cog):
                 view=await self._identity_card(moved, source_url=source_url)
                 if named
                 else notice_card(
-                    f"Continuing from {source_url}.\n\nSend your next message here. "
-                    "To start a new private conversation, run /dm-me in a channel.",
+                    f"Continuing from {source_url}\n\nSend your next message here.",
                 ),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -1694,7 +1724,11 @@ class DirectMessageCog(commands.Cog):
             )
             message = _error_text(
                 exc,
-                "Couldn't open the conversation. Check that your DMs are open and retry.",
+                "I couldn't open your DMs.\n\n"
+                "Allow direct messages from this server, then run /dm-me again."
+                if isinstance(exc, discord.Forbidden)
+                else "Something went wrong, so I couldn't finish that.\n\n"
+                "Run /dm-me again in a minute.",
                 settings=self.bot.runtime.settings,
             )
             await interaction.followup.send(view=notice_card(message), ephemeral=True)
@@ -1904,7 +1938,7 @@ class DirectMessageCog(commands.Cog):
                 user_id=str(first.author.id),
             )
             with contextlib.suppress(discord.HTTPException):
-                await self._post(first, notice_card(_DISCOVERY_FAILURE_NOTICE))
+                await self._post(first, notice_card(_REPLY_FAILED_NOTICE))
             await self._report(tenant_id, "reply", first)
             return scope_id
 
@@ -1936,7 +1970,7 @@ class DirectMessageCog(commands.Cog):
 
         A deploy stopping the process is not an issue, and an interrupted burst only
         warns: the error that interrupted it is reported where it happened.
-        A failed pick only needs a notice; None when its question says it already."""
+        A failed pick only needs a notice; None when its message says it already."""
         stopping = is_shutting_down()
         (log.info if stopping else log.warning)(
             "discord.dm.dropped_on_stop" if stopping else "discord.dm.dropped",
@@ -2090,6 +2124,29 @@ class DirectMessageCog(commands.Cog):
         move = self._moves.get(key)
         return move is not None and move.ask_again
 
+    async def _tell_refused(
+        self,
+        message: discord.Message | _DmRequest,
+        conversation: DirectMessageRow,
+        cards: list[DiscordTurnLifecycle],
+        exc: Exception | None = None,
+    ) -> None:
+        """Say that nobody answers `message`, unless its reply had begun: access that ends
+        then only stops it. Work that went on by itself answers no message."""
+        if (cards and cards[-1].message_ref is not None) or (
+            isinstance(message, _DmRequest) and message.continues is not None
+        ):
+            return
+        unknown = isinstance(exc, DirectMessageMembershipUnknown)
+        with contextlib.suppress(*_DM_FAILURES):
+            current = await self._conversation(message)
+            if current is None or current.scope_id != conversation.scope_id:
+                return  # they switched away, or it was sealed and that said so itself
+            await self._post(
+                message,
+                notice_card(_MEMBERSHIP_NOTICE) if unknown else change_card(_REFUSED_NOTICE),
+            )
+
     async def _suppress_revoked(
         self, message: discord.Message | _DmRequest, exc: DirectMessageAccessRevoked
     ) -> None:
@@ -2183,10 +2240,13 @@ class DirectMessageCog(commands.Cog):
         stopped = False
         while True:
             if (move := self._moves.pop(key, None)) is not None:
-                moved = await self._make_move(message, move)
+                moved = await self._make_move(message, move, dropped=stopped)
                 if moved is None and stopped:
                     await self._tell_dropped(
-                        message, reason="switch_failed", tenant_id=conversation.tenant_id
+                        message,
+                        reason="switch_failed",
+                        tenant_id=conversation.tenant_id,
+                        notice=None if move.told else _DROPPED_NOTICE,
                     )
                     return conversation
                 conversation = moved or conversation
@@ -2236,6 +2296,7 @@ class DirectMessageCog(commands.Cog):
                 or not recipient_policy.allows(str(message.author.id))
             ):
                 self._suppress(message, "active_access_revoked")
+                await self._tell_refused(message, conversation, cards)
                 return False
             refusal = membership_refusal(subject)
             if refusal == "membership_unavailable":
@@ -2244,6 +2305,7 @@ class DirectMessageCog(commands.Cog):
                 policy, subject=subject, action=Action.START_TURN
             ):
                 self._suppress(message, "active_access_revoked")
+                await self._tell_refused(message, conversation, cards)
                 return False
             role = Role.ADMIN if subject.is_admin else Role.USER
             # The stand-in after a server pick has no content, files or snapshots; a
@@ -2277,7 +2339,7 @@ class DirectMessageCog(commands.Cog):
                 )
                 try:
                     await message.channel.send(
-                        view=notice_card(GLOBAL_CAP_NOTICE),
+                        view=notice_card(_FULL_NOTICE),
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                 finally:
@@ -2299,7 +2361,7 @@ class DirectMessageCog(commands.Cog):
                         return False
                     if waited != "started":
                         await message.channel.send(
-                            view=notice_card(QUEUE_TIMED_OUT_TEXT),
+                            view=notice_card(_FULL_NOTICE),
                             allowed_mentions=discord.AllowedMentions.none(),
                         )
                         return False
@@ -2437,13 +2499,12 @@ class DirectMessageCog(commands.Cog):
                 current = cards[-1] if cards else None
                 if current is not None and current.ended:
                     return False
-                text = admission_refusal_message(exc.reason, runtime.settings, in_dm=True)
                 with contextlib.suppress(discord.HTTPException):
                     if current is not None and current.message_ref is not None:
-                        await current.end_card(text)
+                        await current.end_card(_MEMBERSHIP_NOTICE)
                     else:
                         await message.channel.send(
-                            view=notice_card(text),
+                            view=notice_card(_MEMBERSHIP_NOTICE),
                             allowed_mentions=discord.AllowedMentions.none(),
                         )
                 return False
@@ -2461,17 +2522,15 @@ class DirectMessageCog(commands.Cog):
             )
             if isinstance(exc, DirectMessageAccessRevoked):
                 await self._suppress_revoked(message, exc)
+                await self._tell_refused(message, conversation, cards, exc)
                 return False
             if isinstance(exc, AdmissionDenied) and exc.reason in _ACCESS_DENIALS:
                 self._suppress(message, exc.reason)
+                await self._tell_refused(message, conversation, cards, exc)
                 return False
             if cards and cards[-1].ended:
                 return False  # the card already shows how the turn ended
-            error = _error_text(
-                exc,
-                "Couldn't verify or complete this private conversation. Please retry.",
-                settings=self.bot.runtime.settings,
-            )
+            error = _error_text(exc, _REPLY_FAILED_NOTICE, settings=self.bot.runtime.settings)
             with contextlib.suppress(discord.HTTPException):
                 await message.channel.send(
                     view=notice_card(error),
