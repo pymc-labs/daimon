@@ -208,7 +208,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         [tool.model_dump(mode="json") for tool in request.admission.agent.tools],
         request.admission.toolset,
     )
-    if limits is not None and limits.bare and "web_search" in limits.web and not searches:
+    if limits is not None and limits.bare and "web_search" in limits.builtins and not searches:
         raise HelperRefused("the model it would run on can't search the web here.")
     charged_to = ChargedTo(
         platform_user_id=request.external_user_id,

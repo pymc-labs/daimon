@@ -41,6 +41,7 @@ from daimon.core.stores import (
 )
 from daimon.core.stores.domain import Role, TurnOriginRow, helper_thread_key
 from daimon.core.stores.scoped_config_read import resolve
+from daimon.core.temporary_helpers import SANDBOX_TOOLS
 from daimon.core.turn.admission import admit
 from daimon.core.turn.outcomes import HelperLine, TurnObservation, drain_outcomes
 from daimon.core.turn_hold import RequesterOrg
@@ -290,7 +291,10 @@ async def _hire(team: Team, agent_id: str, name: str, *, made: datetime) -> None
         model=wire.agent.model.id,
         tenant_id=e2e.tenant_id,
         mcp_servers=[{"name": n, "type": "url", "url": url} for n, url in urls.items()],
-        tools=[_asks("mcp_toolset", "always_allow", mcp_server_name=n) for n in urls],
+        tools=[
+            _asks("agent_toolset_20260401", "always_allow"),
+            *(_asks("mcp_toolset", "always_allow", mcp_server_name=n) for n in urls),
+        ],
         created_at=made,
     )
     helper, served = wire.agent, MARouter()
@@ -626,7 +630,22 @@ async def test_a_cost_known_only_once_the_turn_ended_stops_the_others(team: Team
         assert (stopped.status, stopped.reply) == ("stopped", BUDGET_SPENT)
 
 
-async def test_an_agent_made_in_this_turn_is_held_to_its_makers_tools(team: Team) -> None:
+@pytest.mark.parametrize(
+    ("maker", "cut"),
+    [(CLAUDE, {"grep"}), (GEMINI, SANDBOX_TOOLS)],
+    ids=["claude", "one-tool-for-all-six"],
+)
+async def test_an_agent_made_in_this_turn_is_held_to_its_makers_tools(
+    team: Team, maker: Choice, cut: set[str]
+) -> None:
+    """Of what its maker has on, the agent made on Claude has what the maker's model runs."""
+    agent = team.moves.claude.agent
+    off = _asks("agent_toolset_20260401", "always_allow")
+    off["configs"] = [{**off["default_config"], "name": "grep", "enabled": False}]
+    agent.tools[1] = type(agent.tools[1]).model_validate(off)
+    team.serve(DAIMON)
+    if maker != CLAUDE:
+        await team.moves.choose("setting", maker)
     async with _asking(team) as turn:
         await _hire(team, "agent_made", "Made", made=datetime.now(UTC))
         assert (await turn.ask("Made")).status == "done"
@@ -638,6 +657,17 @@ async def test_an_agent_made_in_this_turn_is_held_to_its_makers_tools(team: Team
         for session in team.moves.claude.sessions.values()
     ]
     assert servers == [["daimon-mcp"], ["daimon-mcp", "extra"]]
+    made, older = (
+        {
+            tool["name"]
+            for toolset in session["agent"]["tools"]
+            if toolset["type"].startswith("agent_toolset")
+            for tool in toolset["configs"]
+            if not tool["enabled"]
+        }
+        for session in team.moves.claude.sessions.values()
+    )
+    assert (made, older) == (cut, set())
 
 
 async def test_a_helper_with_daimons_tools_can_ask_the_person_to_approve_a_write(

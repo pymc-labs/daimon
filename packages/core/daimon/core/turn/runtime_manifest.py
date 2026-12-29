@@ -47,6 +47,7 @@ from daimon.core.own_tools import ROOM_WINDOW_TOOLS, list_reads_rooms
 from daimon.core.self_helpers import MULTIAGENT, self_roster_extension, translates_self_roster
 from daimon.core.stores.selfhosted_resources import OWNED_PROVIDERS
 from daimon.core.temporary_helpers import (
+    SANDBOX_TOOLS,
     TOOL_REFUSED,
     HelperRefused,
     carries_named,
@@ -127,8 +128,6 @@ _WILDCARD = "*"
 #: Built-in web tools an agent template never carries off Anthropic: named losses.
 #: Web search maps to the provider's own search, metered per search.
 _WEB_TOOLS = frozenset({"web_fetch"})
-_EXECUTION_TOOLS = frozenset({"bash", "read", "edit", "write", "grep", "glob"})
-"""Source tools the provider's one execution tool carries: any one off cuts them all."""
 """Reserved sentinel for 'every value' on `platform`, `channel_id` and
 `account_id` only. Never accepted for `tenant_id` or `profile`: a manifest
 row always authorizes resources for exactly one tenant, so the one hard
@@ -1051,8 +1050,8 @@ async def _capture_source_capabilities(
             # pinned install keeps its exact allowlist; the server refuses them on call.
             # A built-in a place switched off leaves this reply, as on Claude.
             off = {name for name, on in request.admission.toolset.builtins.items() if not on}
-            if off & _EXECUTION_TOOLS:
-                off |= _EXECUTION_TOOLS
+            if off & SANDBOX_TOOLS:
+                off |= SANDBOX_TOOLS
             toolset = request.admission.toolset
             hidden = (
                 toolset.hidden_host_tools

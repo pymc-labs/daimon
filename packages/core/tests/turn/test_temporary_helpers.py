@@ -19,6 +19,7 @@ from daimon.core.authz import Subject
 from daimon.core.channel_backend import BackendActor
 from daimon.core.channel_settings import ChannelActor, set_provider_pin
 from daimon.core.config import McpSettings
+from daimon.core.features.registry import BUILTIN_TOOLS
 from daimon.core.helper_spend import (
     BUDGET_SPENT,
     UNREPORTED_USD,
@@ -201,21 +202,26 @@ async def test_an_agent_made_during_the_turn_gets_no_more_than_its_maker_has(
     deps, _, made = await _asking(db_session, db_session_factory, tmp_path)
     since = made.agent.created_at
     maker = HelperMaker(
-        since=since, server_urls=frozenset({DOCS + "/"}), web=frozenset(), daimon_tools=False
+        since=since,
+        server_urls=frozenset({DOCS + "/"}),
+        builtins=frozenset({"read"}),
+        daimon_tools=False,
     )
     helper = await _helper(deps, made, maker=maker)
     toolset = helper.toolset
     assert toolset.servers == {"docs"}, "a server is its maker's by address"
     assert not (toolset.daimon_tools or toolset.env_file or toolset.repositories)
-    assert toolset.builtins == {"web_search": False, "web_fetch": False}
+    assert toolset.builtins == dict.fromkeys({*BUILTIN_TOOLS} - {"read"}, False)
     assert helper.limits is not None and not helper.limits.bare, "it keeps its own prompt"
 
-    earlier = replace(maker, since=since + timedelta(seconds=1))
+    ours = replace(maker, since=since + timedelta(seconds=30))
+    assert (await _helper(deps, made, maker=ours)).limits, "its provider's clock may be behind"
+    earlier = replace(maker, since=since + timedelta(minutes=2))
     assert (await _helper(deps, made, maker=earlier)).limits is None, "an older agent is untouched"
 
     has = await helper_maker(deps, made, since=since)
     assert has.server_urls == {DAIMON, DOCS}, "what the person can't use is not passed on"
-    assert (has.web, has.daimon_tools) == ({"web_search"}, True)
+    assert has.daimon_tools and has.builtins == {*BUILTIN_TOOLS} - {"web_fetch"}
 
 
 async def test_a_helpers_model_is_kept_for_it_alone_or_refused_in_plain_words(switching) -> None:

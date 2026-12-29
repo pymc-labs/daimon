@@ -27,7 +27,12 @@ from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.scope import HelperTarget
 from daimon.core.stores.agent_files import put_agent_file
 from daimon.core.stores.domain import HelperSetup, helper_thread_key
-from daimon.core.temporary_helpers import TEMPORARY_PROMPT, HelperMaker
+from daimon.core.temporary_helpers import (
+    SANDBOX_TOOLS,
+    TEMPORARY_PROMPT,
+    HelperMaker,
+    HelperRefused,
+)
 from daimon.core.thread_model_flow import build_thread_pick
 from daimon.core.thread_model_switch import HelperModel, pick_helper_model
 from daimon.core.turn.admission import HelperCall, admit, admit_helper
@@ -304,6 +309,18 @@ def _carried(to: Choice, sent: str) -> list[str]:
     ]
 
 
+def _created(sent: str) -> dict[str, Any]:
+    """The session Claude was asked to create."""
+    create = next(line for line in sent.splitlines() if line.startswith("/v1/sessions {"))
+    return json.loads(create.removeprefix("/v1/sessions "))
+
+
+def _off(sent: str) -> set[str]:
+    """The built-ins off in the session Claude was asked to create."""
+    [builtins] = [t for t in _created(sent)["agent"]["tools"] if t["type"].startswith("agent_")]
+    return {tool["name"] for tool in builtins["configs"] if not tool["enabled"]}
+
+
 @BACKENDS
 async def test_a_temporary_helper_sends_nothing_of_the_asking_agents_it_was_not_given(
     team: Team, to: Choice
@@ -338,13 +355,11 @@ async def test_a_bare_helper_starts_and_continues_with_a_sandbox_and_its_own_pro
     assert TEMPORARY_PROMPT in started and to[1] in started and SANDBOX[to] in started
     if to == CLAUDE:
         # Whatever a session leaves out here, Claude fills in from the saved agent.
-        create = next(line for line in started.splitlines() if line.startswith("/v1/sessions {"))
-        session = json.loads(create.removeprefix("/v1/sessions "))
+        session = _created(started)
         agent = session["agent"]
         assert agent["system"] == TEMPORARY_PROMPT
         assert agent["skills"] == agent["mcp_servers"] == []
-        off = {tool["name"] for tool in agent["tools"][0]["configs"] if not tool["enabled"]}
-        assert off == {"web_search", "web_fetch"} and len(agent["tools"]) == 1
+        assert _off(started) == {"web_search", "web_fetch"} and len(agent["tools"]) == 1
         assert not {"resources", "vault_ids"} & session.keys()
 
 
@@ -354,11 +369,23 @@ async def test_an_agent_made_this_turn_keeps_its_prompt_and_only_its_makers_tool
 ) -> None:
     long_ago = datetime(2000, 1, 1, tzinfo=UTC)
     maker = HelperMaker(
-        since=long_ago, server_urls=frozenset(), web=frozenset(), daimon_tools=False
+        since=long_ago,
+        server_urls=frozenset(),
+        builtins=SANDBOX_TOOLS - {"bash"},
+        daimon_tools=False,
     )
-    for _ in range(2):
+    if to == OPENAI:
+        # Its sandbox is part of every session, whatever the agent lists.
+        with pytest.raises(HelperRefused, match="always comes with a sandbox"):
+            await team.ask(to, maker=maker)
+        maker = replace(maker, builtins=SANDBOX_TOOLS)
+    for turn in range(2):
         _, sent = await team.ask(to, maker=maker)
         # Its memory is its own; Claude mounts it, the others reach it through Daimon's server.
         left = {*_carried(to, sent)} - {PROMPT, MEMORY, "/v1/memory_stores"}
         assert not left, f"a maker without these must not hand them on: {left}"
+        if to == CLAUDE and turn == 0:
+            assert _off(sent) == {"bash", "web_search", "web_fetch"}
+        elif to in (GEMINI, A):
+            assert SANDBOX[to] not in sent, "a maker with bash off must not hand it on"
         assert TEMPORARY_PROMPT not in sent, "it keeps its own instructions"

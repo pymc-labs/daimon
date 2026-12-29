@@ -11,19 +11,21 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.agent_create_params import Tool
 from daimon.core.errors import UserFacingError
 from daimon.core.features.model_input import SessionToolset, builtin_enabled
+from daimon.core.features.registry import BUILTIN_TOOLS
 from daimon.core.features.snapshot import FeatureSnapshot
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, same_mcp_url
 from daimon.core.stores.domain import BackendAgent, HelperSetup
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from mux.contracts.config import DEFAULT_BACKEND
+from mux.profiles import backend_profile, get_profile
 from mux.profiles.selfhosted import LOOP
 from pydantic import JsonValue
 
@@ -40,6 +42,10 @@ TEMPORARY_PROMPT: Final = (
     "you need is missing, say what it is instead of guessing."
 )
 WEB_TOOLS: Final = ("web_search", "web_fetch")
+SANDBOX_TOOLS: Final = frozenset(BUILTIN_TOOLS).difference(WEB_TOOLS)
+"""What other providers than Claude and self-hosted run as one tool: any one off cuts all."""
+MADE_LEEWAY: Final = timedelta(minutes=1)
+"""How far an agent's `created_at`, its provider's clock, may be behind ours."""
 OFF_FEATURES: Final[tuple[str, ...]] = (
     "platform_prompt", "platform_skills", "agent_skills", "channel_skills",
     "memory_personal", "memory_shared", "memory_channel", "agent_env_file",
@@ -64,6 +70,10 @@ FIXED_AGENT_REFUSED: Final = (
 MODEL_REFUSED: Final = (
     "the model you named can't run it here. Name another model, or none for your own."
 )
+SANDBOX_REFUSED: Final = (
+    "the model it runs on always comes with a sandbox, and yours is off or cut down. "
+    "Make it on another model."
+)
 TOOL_REFUSED: Final = "the model it would run on can't use every tool you named here."
 
 
@@ -73,7 +83,7 @@ class HelperMaker:
 
     since: datetime
     server_urls: frozenset[str]
-    web: frozenset[str]
+    builtins: frozenset[str]
     daimon_tools: bool
 
 
@@ -83,8 +93,12 @@ class HelperLimits:
     the agent it runs as but its model and sandbox."""
 
     servers: frozenset[str]
-    web: frozenset[str]
+    builtins: frozenset[str]
     bare: bool = True
+
+    @property
+    def cut_builtins(self) -> frozenset[str]:
+        return frozenset(BUILTIN_TOOLS) - self.builtins
 
     def narrow(self, toolset: SessionToolset) -> SessionToolset:
         daimon = DAIMON_SERVER_NAME in self.servers
@@ -92,7 +106,7 @@ class HelperLimits:
             toolset,
             daimon_tools=daimon and toolset.daimon_tools,
             connections=daimon and toolset.connections,
-            builtins={**toolset.builtins, **{t: False for t in WEB_TOOLS if t not in self.web}},
+            builtins={**toolset.builtins, **dict.fromkeys(self.cut_builtins, False)},
             env_file=False,
             repositories=False,
             own_memory=not self.bare,
@@ -106,8 +120,9 @@ def helper_limits(
     """The limits a helper's turn as `agent` runs under; None for a saved agent or a copy."""
     if setup is not None:
         named = frozenset(setup.tools)
-        return HelperLimits(servers=named - {*WEB_TOOLS}, web=named & {*WEB_TOOLS})
-    if maker is None or agent.created_at < maker.since:
+        web = named.intersection(WEB_TOOLS)
+        return HelperLimits(servers=named - web, builtins=SANDBOX_TOOLS | web)
+    if maker is None or agent.created_at < maker.since - MADE_LEEWAY:
         return None
     kept = {
         server.name
@@ -119,7 +134,7 @@ def helper_limits(
     elif all(server.name != DAIMON_SERVER_NAME for server in agent.mcp_servers):
         # Providers other than Claude add Daimon's server to an agent that doesn't list it.
         kept.add(DAIMON_SERVER_NAME)
-    return HelperLimits(servers=frozenset(kept), web=maker.web, bare=False)
+    return HelperLimits(servers=frozenset(kept), builtins=maker.builtins, bare=False)
 
 
 def without_agent_features(snapshot: FeatureSnapshot) -> FeatureSnapshot:
@@ -135,6 +150,9 @@ def narrowed_target(target: AgentSpec, limits: HelperLimits) -> AgentSpec:
     from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE
     from mux.profiles.anthropic import MULTIAGENT_NAMESPACE
 
+    cut = limits.cut_builtins
+    if cut & SANDBOX_TOOLS and target.model.provider not in (DEFAULT_BACKEND, LOOP.provider):
+        cut |= get_profile(backend_profile(target.model.provider)).execution_tools
     extensions = tuple(
         extension
         if extension.namespace != AGENT_TOOLS_NAMESPACE
@@ -152,7 +170,7 @@ def narrowed_target(target: AgentSpec, limits: HelperLimits) -> AgentSpec:
             tool
             for tool in target.tools
             if (tool.name in limits.servers if tool.kind == "mcp_toolset" else True)
-            and not (tool.kind == "builtin" and tool.name in {*WEB_TOOLS} - limits.web)
+            and not (tool.kind == "builtin" and tool.name in cut)
         ),
         "extensions": extensions if target.extensions is not None else None,
     }
@@ -204,7 +222,9 @@ def carries_named(target: AgentSpec, limits: HelperLimits) -> bool:
     if target.model.provider == LOOP.provider:
         # The harness adds Daimon's server itself, and searches by its model's abilities.
         return limits.servers <= servers | {DAIMON_SERVER_NAME}
-    return limits.servers <= servers and ("web_search" not in limits.web or native_searches(target))
+    return limits.servers <= servers and (
+        "web_search" not in limits.builtins or native_searches(target)
+    )
 
 
 def _kept_native(value: Mapping[str, JsonValue], limits: HelperLimits) -> list[Any]:
@@ -216,8 +236,8 @@ def _kept_native(value: Mapping[str, JsonValue], limits: HelperLimits) -> list[A
         for tool in cast("list[Any]", value.get("tools") or [])
         if tool.get("type") != "mcp_toolset" or tool.get("mcp_server_name") in limits.servers
     ]
-    for name in WEB_TOOLS:
-        if name not in limits.web and builtin_enabled(cast(list[Tool], tools), name):
+    for name in sorted(limits.cut_builtins):
+        if builtin_enabled(cast(list[Tool], tools), name):
             tools = with_builtin(cast(list[Tool], tools), name, False)
     return list(tools)
 
@@ -231,10 +251,7 @@ async def offered_tools(deps: TurnDeps, admission: Admission) -> tuple[str, ...]
     from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
     from daimon.core.features.snapshot import deployment_on
 
-    agent, toolset = admission.agent, admission.toolset
-    tools = toolset.apply_builtins(
-        [tool.model_dump(mode="json", exclude_none=True) for tool in agent.tools]
-    )
+    agent, toolset, tools = admission.agent, admission.toolset, _tools_here(admission)
     web = [name for name in WEB_TOOLS if builtin_enabled(cast(list[Tool], tools), name)]
     tenant_id = _tenant_of(admission)
     claude = _provider(admission) == DEFAULT_BACKEND
@@ -281,6 +298,13 @@ async def tools_refusal(deps: TurnDeps, admission: Admission, tools: Collection[
     return None
 
 
+def _tools_here(admission: Admission) -> list[dict[str, Any]]:
+    """The agent's own toolsets with what this place's switches change."""
+    return admission.toolset.apply_builtins(
+        [tool.model_dump(mode="json", exclude_none=True) for tool in admission.agent.tools]
+    )
+
+
 async def helper_maker(deps: TurnDeps, admission: Admission, *, since: datetime) -> HelperMaker:
     """What the agent of the asking turn `admission`, begun at `since`, has to share."""
     offered = frozenset(await offered_tools(deps, admission))
@@ -288,16 +312,24 @@ async def helper_maker(deps: TurnDeps, admission: Admission, *, since: datetime)
     daimon = DAIMON_SERVER_NAME in offered and admission.toolset.daimon_tools
     if daimon and deps.mcp.public_url is not None:
         urls.add(str(deps.mcp.public_url))
+    tools = cast(list[Tool], _tools_here(admission))
+    builtins = frozenset(name for name in BUILTIN_TOOLS if builtin_enabled(tools, name))
+    if _provider(admission) not in (DEFAULT_BACKEND, LOOP.provider) and not (
+        builtins >= SANDBOX_TOOLS
+    ):
+        builtins -= SANDBOX_TOOLS
     return HelperMaker(
         since=since,
         server_urls=frozenset(urls),
-        web=offered & {*WEB_TOOLS},
+        builtins=builtins,
         daimon_tools=daimon,
     )
 
 
 async def refuse_unmet_limits(deps: TurnDeps, admission: Admission) -> None:
     """Raise `HelperRefused` where `admission`'s limits can't hold, or give what was named."""
+    from daimon.core.turn.unattended import shell_always_on
+
     limits, provider = admission.limits, _provider(admission)
     if limits is None:
         return
@@ -310,8 +342,12 @@ async def refuse_unmet_limits(deps: TurnDeps, admission: Admission) -> None:
         LOOP.provider,
     ):
         raise HelperRefused(FIXED_AGENT_REFUSED)
+    revision = admission.backend_revision
+    always = revision is not None and shell_always_on(revision.profile)
+    if always and limits.cut_builtins & SANDBOX_TOOLS:
+        raise HelperRefused(SANDBOX_REFUSED)
     if limits.bare:
-        named = limits.servers | limits.web
+        named = limits.servers | limits.builtins.intersection(WEB_TOOLS)
         # Judged on what the agent itself has here, before its limits.
         whole = replace(admission, limits=None)
         if named and (why := await tools_refusal(deps, whole, sorted(named))) is not None:
