@@ -753,8 +753,7 @@ def register_task_continuity_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """Start this conversation's work over with an empty workspace: "let's start fresh", "start over", "clear the workspace and begin a new task".
 
         Only when someone asks for a clean slate. A key, model, repo or instruction
-        change keeps the task; `hand_off_task` moves it to another agent. Neither needs
-        this.
+        change keeps the task and does not need this.
 
         From the next message here, the agent works in a new empty workspace. It leaves
         behind this task's working files and unfinished work. It keeps everything
