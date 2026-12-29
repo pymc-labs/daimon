@@ -6,7 +6,7 @@ import {
 import { absolute } from "@/lib/format"
 import { finishDeliver } from "./spec"
 import type { Effect } from "./review"
-import type { Catalog, GrantKind, Kind, Node, RunStatus, Spec, StepAnswer, StepStatus, Trigger, TriggerKind } from "./types"
+import type { Catalog, Deliver, GrantKind, Kind, Node, RunStatus, Spec, StepAnswer, StepStatus, Trigger, TriggerKind } from "./types"
 
 /** Each step kind: its icon, name and color (a strip on the card, the icon tint). */
 export const KIND: Record<Kind, { icon: LucideIcon; label: string; strip: string; text: string }> = {
@@ -88,6 +88,14 @@ export function approverLabel(a: string, catalog?: Catalog) {
 /** What a step is called: an approval that takes anything but approve or reject is a question. */
 export const kindLabel = (n: Node) => (n.kind === "approval" && n.answer && n.answer !== "approve" ? "Question" : KIND[n.kind].label)
 
+/** Where a post or a Finish result lands, in a card's words. */
+function landing(d: Partial<Deliver> | null, spec: Spec, catalog?: Catalog) {
+  if (d?.react !== undefined) return "Reaction"
+  const to = d?.to === "home" ? spec.home?.channel : d?.to
+  const channel = catalog?.channels.find((c) => c.id === to)?.name
+  return channel ? `#${channel}` : to === "origin" ? "Where it started" : to
+}
+
 /** The facts on the line under a card's title: what the step does, in a few words. */
 export function factsOf(n: Node, spec: Spec, catalog?: Catalog): string[] {
   switch (n.kind) {
@@ -111,15 +119,10 @@ export function factsOf(n: Node, spec: Spec, catalog?: Catalog): string[] {
     case "transform": { const k = Object.keys(n.set ?? {}).length; return [`${k} ${k === 1 ? "field" : "fields"}`] }
     case "code": return ["Python", `Network ${n.network ?? "off"}`]
     case "workflow": return [n.workflow || "No workflow"]
-    case "post": {
-      const to = n.to === "home" ? spec.home?.channel : typeof n.to === "string" ? n.to : undefined
-      const channel = catalog?.channels.find((c) => c.id === to)?.name
-      return [channel ? `#${channel}` : to || "No target"]
-    }
+    case "post": return [landing(n, spec, catalog) || "No target"]
     case "finish": {
-      const to = finishDeliver(n)?.to === "home" ? spec.home?.channel : finishDeliver(n)?.to
-      const channel = catalog?.channels.find((c) => c.id === to)?.name
-      return [n.outcome === "failed" ? "Fail" : "Succeed", ...(to ? [channel ? `#${channel}` : to] : [])]
+      const at = landing(finishDeliver(n), spec, catalog)
+      return [n.outcome === "failed" ? "Fail" : "Succeed", ...(at ? [at] : [])]
     }
   }
 }
