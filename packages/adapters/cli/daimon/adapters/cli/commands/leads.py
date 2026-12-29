@@ -9,9 +9,10 @@ from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import build_runtime
 from daimon.core.config import load_settings
 from daimon.core.github_credentials import build_multifernet
-from daimon.core.lead_intake import IntakeConfig, IntakePolicy, IntakeRoute
+from daimon.core.lead_intake import HeldKind, IntakeConfig, IntakePolicy, IntakeRoute
 from daimon.core.mcp_auth import read_private_credential_bytes
 from daimon.core.stores.lead_intake import IntakeStore
+from daimon.core.stores.lead_named_holds import issues as named_hold_issues
 from pydantic import TypeAdapter
 from rich.console import Console
 
@@ -98,6 +99,14 @@ def policy(
         list[str] | None,
         typer.Option(help="A Discord user id lead intake tells; the routine's owner if none."),
     ] = None,
+    held_owner: Annotated[
+        list[str] | None,
+        typer.Option(
+            help="KIND=USER_ID[,USER_ID]: privately send only a mailbox link to these people "
+            "when the kind is held. Daimon keeps no mail text. KIND= clears the choice. "
+            "Only the leads-policy operator can see failed delivery."
+        ),
+    ] = None,
     route: Annotated[
         list[str] | None,
         typer.Option(
@@ -118,11 +127,25 @@ def policy(
     """
     settings = load_settings()
     console = Console(highlight=False)
-    changing = bool(inbox_sender or owner or route or no_route) or deals_from_posts is not None
+    changing = (
+        bool(inbox_sender or owner or held_owner or route or no_route)
+        or deals_from_posts is not None
+    )
     try:
         routes = [_route(spec) for spec in route or ()]
+        held_changes = {}
+        for spec in held_owner or ():
+            kind, separator, users = spec.partition("=")
+            if not separator or kind not in HeldKind:
+                raise ValueError("unknown held kind")
+            recipients = tuple(user.strip() for user in users.split(",") if user.strip())
+            if any(not user.isdigit() for user in recipients):
+                raise ValueError("invalid held recipient")
+            held_changes[kind] = recipients
     except ValueError:
-        console.print("A route is NAME=CHANNEL_ID or NAME=CHANNEL_ID:USER_ID,USER_ID.")
+        console.print(
+            "A route is NAME=CHANNEL_ID[:USER_ID,USER_ID]; a held owner is legal=USER_ID."
+        )
         raise typer.Exit(2) from None
     if clear and changing:
         console.print("Use --clear alone.")
@@ -141,6 +164,7 @@ def policy(
                 current = IntakePolicy(
                     inbox_senders=(*current.inbox_senders, *(inbox_sender or ())),
                     owner_user_ids=tuple(dict.fromkeys((*current.owner_user_ids, *(owner or ())))),
+                    held_user_ids={**current.held_user_ids, **held_changes},
                     deals_from_posts=current.deals_from_posts
                     if deals_from_posts is None
                     else deals_from_posts,
@@ -168,9 +192,29 @@ def policy(
             + ("made by another tool for each post" if current.deals_from_posts else "lead intake")
         )
         console.print(f"Told: {', '.join(current.owner_user_ids) or 'the routine owner'}")
+        for kind in HeldKind:
+            people = ", ".join(current.held_user_ids.get(kind.value, ()))
+            console.print(f"Held {kind.value}: {people or 'the usual recipients'}")
         for each in current.routes:
             tagged = ", ".join(each.notifier_user_ids) or "nobody"
             console.print(f"Route {each.name}: channel {each.channel_id}, tags {tagged}")
+
+    run_cli(run(), console=console)
+
+
+@leads_app.command("held-issues")
+def held_issues(tenant_id: UUID) -> None:
+    """Show failed private deliveries to the operator who may run leads policy."""
+    settings = load_settings()
+    console = Console(highlight=False)
+
+    async def run() -> None:
+        async with build_runtime(settings) as runtime:
+            rows = await named_hold_issues(runtime.sessionmaker, tenant_id)
+        for kind, at, person, reason in rows:
+            console.print(f"{kind} | {at.isoformat()} | {person} | {reason}")
+        if not rows:
+            console.print("No failed private deliveries.")
 
     run_cli(run(), console=console)
 

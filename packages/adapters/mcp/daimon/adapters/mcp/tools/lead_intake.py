@@ -52,6 +52,7 @@ from daimon.core.lead_intake import (
     IntakeResolution,
     LeadDraft,
     LeadSource,
+    NamedHoldReceipt,
     SubmitResult,
     authorize_intake_actor,
     decision_words,
@@ -944,9 +945,10 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         consulting or project lead adds `opportunity_description`, `thread_content` (the
         dossier) and the quoted evidence. The service names the thread from the mail, posts
         it, archives the mail after the dossier and creates CRM records. Submitting the same
-        mail again returns its first record. The result names any field it ignored. Only
-        people who can read the sales channel configured now, and the lead's thread, can
-        read the record later.
+        mail again returns its first decision. A named held kind sends its named people a
+        private mailbox link and keeps no lead record or mail text. The result names any
+        field it ignored. Lead records can be read only by people who can read the sales
+        channel configured now and the lead's thread.
         """
         auth = await _auth(ctx)
         async with _in_words():
@@ -981,13 +983,14 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def lead_intake_read_source(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, message_id: str = "", step: UUID | None = None, mail: str | None = None
     ) -> VerifiedSource:
-        """Read attachment-free original Gmail text for an unexpired discovered message.
+        """Read original Gmail text and attachment names and kinds for a discovered message.
 
         In a routine, run resume to discover mail, read each source here, then
         classify and submit its message id. A workflow's step reads only the mail it
         decides: give `step`, the step id its brief names, and `mail`, the mail its item
         names, then decide it with lead_intake_decide.
-        The result names the sender and subject. Uses the configured tenant mailbox;
+        Attachment content is never read. The result names the sender and subject.
+        Uses the configured tenant mailbox;
         credentials never enter the result. Does not post, archive or change CRM.
         Readers are those of the sales channel configured now.
         """
@@ -1052,8 +1055,9 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         draft. The lead-intake skill, written out in the step's brief, says what counts as
         a lead and what a lead's draft holds; any other mail needs only its classification
         and a short reason. The decision is stored with no effect yet, and the workflow
-        delivers it. This ends the step, even when the mail was decided already or can no
-        longer be decided.
+        delivers it. A named held kind sends its named people only a private mailbox link;
+        Daimon keeps no lead record or mail text for it. This ends the step, even when the
+        mail was decided already or can no longer be decided.
         """
         auth = await _auth(ctx)
         try:
@@ -1075,7 +1079,9 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 # checked as any record's; a mail gone, or one this caller may not read,
                 # ends the step as failed, in fixed words.
                 record = await intake.service.store.decided(mail)
-                if record is None or not await intake.visible([record]):
+                if record is None or (
+                    not isinstance(record, NamedHoldReceipt) and not await intake.visible([record])
+                ):
                     await _end_step(runtime, auth, intake.step, failed=CANNOT_DECIDE)
                     raise ToolError(f"{CANNOT_DECIDE} The step has ended.")
             else:

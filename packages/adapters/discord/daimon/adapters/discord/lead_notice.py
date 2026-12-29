@@ -11,6 +11,7 @@ from daimon.adapters.discord.card import card_rows, card_view
 from daimon.core.config import DirectMessagePolicy, env_admits
 from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.lead_intake_notices import LeadNotice, SendNotice
+from daimon.core.lead_named_hold_notices import Send as SendNamedHold
 from daimon.core.stores.lead_intake_notices import Outcome
 
 import discord
@@ -71,5 +72,50 @@ def discord_lead_notifier(
         except (LookupError, ValueError) as exc:  # not a member, or not a user id at all
             log.info("lead_intake.notice_refused", err_type=type(exc).__name__)
             return "refused"
+
+    return send
+
+
+def discord_named_hold_notifier(
+    open_dm: OpenDm,
+    is_closed: Callable[[], bool],
+    policies: Mapping[uuid.UUID, DirectMessagePolicy],
+) -> SendNamedHold:
+    """The captured recipient needs no permission to read the sales channel."""
+
+    async def send(
+        tenant_id: uuid.UUID, guild_id: str, recipient: str, url: str
+    ) -> tuple[str, str | None]:
+        if is_closed():
+            return "retry", None
+        if not env_admits(policies, tenant_id, recipient):
+            return "retry", None
+        try:
+            dm = await open_dm(int(guild_id), int(recipient))
+            await dm.send(
+                view=card_view(
+                    "A mail in the shared inbox needs you.\n"
+                    "Open it in Gmail and act on it; Daimon leaves it unread.",
+                    controls=card_rows(
+                        [
+                            discord.ui.Button[discord.ui.LayoutView](
+                                label="Open it in Gmail", url=url
+                            )
+                        ]
+                    ),
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return "sent", None
+        except discord.HTTPException as exc:
+            if (
+                exc.code in _UNREACHABLE
+                or exc.status == 403
+                or classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member"
+            ):
+                return "refused", "Discord could not deliver a private message"
+            return "retry", None
+        except (LookupError, ValueError):
+            return "refused", "Recipient is unavailable"
 
     return send

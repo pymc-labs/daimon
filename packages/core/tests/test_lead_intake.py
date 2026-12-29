@@ -35,6 +35,9 @@ def test_fake_model_replay_matches_default_guidance(row: dict[str, str]) -> None
     assert "The service itself tells the owners" in skill
     # test_a_routed_enquiry_posts_in_its_routes_channel_and_makes_no_crm_records proves it.
     assert "`routed`" in skill and "`route`" in skill
+    assert "A document is attached and was not read." in skill
+    assert "`held_kind` is `legal` for a contract or legal document sent for review" in skill
+    assert 'A short mail such as "please see' in skill
     if row["classification"] == "other":
         assert row["kind"] in skill
     else:
@@ -122,6 +125,7 @@ def test_raw_decode_omits_attachments() -> None:
     decoded = decode_email(base64.urlsafe_b64encode(raw).decode())
     assert "Genuine enquiry" in decoded.text
     assert "PRIVATE ATTACHMENT" not in decoded.text
+    assert [(a.name, a.kind) for a in decoded.attachments] == [("private.txt", "text/plain")]
     assert "intake@example.test" in decoded.recipients
     assert (decoded.sender_name, decoded.subject) == ("Google", "Security alert")
     odd = b"From: a@b.example\nContent-Type: text/plain; charset=x-unknown-9\n\nStill read"
@@ -159,6 +163,7 @@ def test_attachment_container_prunes_all_descendants(container: str) -> None:
     assert "PRIVATE ATTACHMENT" not in decoded.text
     assert "secret@private.test" not in decoded.text
     assert "identity verified" not in decoded.text
+    assert len(decoded.attachments) == 1
 
 
 def test_a_wrong_form_names_fields_and_never_crashes_on_its_source() -> None:

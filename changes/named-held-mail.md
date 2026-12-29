@@ -1,0 +1,1 @@
+- **Private held mail.** Operators can name private recipients for a held mail kind. Daimon sends them only a mailbox link and keeps no lead record or mail text for that mail.

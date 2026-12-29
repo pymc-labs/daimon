@@ -8,9 +8,10 @@
     "consulting or project lead adds `opportunity_description`, `thread_content` (the",
     "dossier) and the quoted evidence. The service names the thread from the mail, posts",
     "it, archives the mail after the dossier and creates CRM records. Submitting the same",
-    "mail again returns its first record. The result names any field it ignored. Only",
-    "people who can read the sales channel configured now, and the lead's thread, can",
-    "read the record later."
+    "mail again returns its first decision. A named held kind sends its named people a",
+    "private mailbox link and keeps no lead record or mail text. The result names any",
+    "field it ignored. Lead records can be read only by people who can read the sales",
+    "channel configured now and the lead's thread."
   ],
   "parameters": {
     "additionalProperties": false,
@@ -121,6 +122,21 @@
               }
             ],
             "default": null
+          },
+          "held_kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "legal"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "For needs_person: legal for a contract or legal document sent for review. An unknown kind uses the usual recipients."
           },
           "message_id": {
             "anyOf": [

@@ -27,9 +27,12 @@ The policy command can keep selected senders' mail in the inbox, indicate that a
 ```bash
 daimon leads policy TENANT_UUID --inbox-sender example.org --deals-from-posts --owner USER_ID
 daimon leads policy TENANT_UUID --route course=CHANNEL_ID:USER_ID
+daimon leads policy TENANT_UUID --held-owner legal=USER_ID
 ```
 
 A routed enquiry is recorded with its route name and posted in that route's channel. Its email is archived; no CRM record is created. The owner and destination must be able to access the private thread.
+
+A named held kind sends the named people a private mailbox link. Daimon keeps no mail text or lead record for that mail. The link is the only way to read it. The named people need not read the intake channel. Use `--held-owner legal=` to restore the usual held-mail recipients. Existing mail keeps the recipients chosen when it was held.
 
 ## Modes and cutover
 
@@ -121,6 +124,14 @@ Intake sends notices by DM to configured owners. A notice contains no email text
 | Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. The message remains in the inbox while it waits. |
 
 Owners receive a notice only if they can read the relevant channel. Notices wait while [Direct messages](direct-messages.md) is disabled for the workspace. A workflow sends one failure card for a failing streak; inspect the run and intake health before retrying:
+
+For a named held kind, only the people named by policy receive the mailbox link. If a private message is refused, the operator who may run `daimon leads policy` can inspect the kind, time, recipient and reason:
+
+```bash
+daimon leads held-issues TENANT_UUID
+```
+
+Health and intake channel readers do not see these failures. A rollback must keep the database migration; older code cannot turn the private row into a lead record or send a notice for it.
 
 ```bash
 daimon workflows runs --tenant TENANT_UUID --workflow WORKFLOW_UUID

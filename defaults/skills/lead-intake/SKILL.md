@@ -20,14 +20,22 @@ A supplier mentioning a project or consulting is still a sales pitch.
 In a routine, begin every email-triage run with lead_intake_resume. Inspect
 mailbox coverage, errors, pending/review work and remaining discovered messages
 separately; a successful routine run does not prove intake completion. Fetch each
-ID with lead_intake_read_source to read attachment-free original text using the
+ID with lead_intake_read_source to read original text and attachment names and kinds, never
+attachment content, using the
 configured mailbox; this does not expose service credentials. Classify
 every discovered message, including archived mail and the last page, and submit
 each one once. A message that is not a lead needs only its `message_id`,
 classification `other` and a short `reason`. Choose `needs_person` for a message
 a person must see, such as an account or security notice or a legal or payment
 demand: the service never archives it, so leave it unread in the inbox. The
-service marks the provider's own account notices `needs_person` whatever you
+`held_kind` is `legal` for a contract or legal document sent for review, whether the
+request is in the text or a document is attached. A short mail such as "please see
+attached" with a document needs a person even if its purpose is unclear. Keep
+payment demands as `needs_person` without `held_kind`. A genuine consulting or
+project enquiry remains a lead when a document is attached; its dossier must say
+"A document is attached and was not read." Do not quote attachment names or
+contract text in a room for mail held for a person. The service marks the provider's
+own account notices `needs_person` whatever you
 choose. When the routine's instructions send an enquiry kind to a named route,
 submit it as `routed` with that `route` and a dossier: the service posts it in
 the route's channel, with no CRM records. The submit result names any field it

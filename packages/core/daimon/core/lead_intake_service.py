@@ -24,10 +24,12 @@ from daimon.core.lead_intake import (
     PROVIDER_NOTICE,
     ROUTE_CLOSED,
     SENT_ELSEWHERE,
+    SPARSE_DOCUMENT,
     TEXT_LIMIT,
     TOO_LONG,
     CapturedRoute,
     DraftClassification,
+    HeldKind,
     IntakeBusy,
     IntakeConfig,
     IntakeRecord,
@@ -39,6 +41,7 @@ from daimon.core.lead_intake import (
     LeadSource,
     LeadSourceKind,
     LeadSubmission,
+    NamedHoldReceipt,
     captured_here,
     delivered_here,
     dossier_content,
@@ -64,7 +67,7 @@ from daimon.core.lead_intake_access import (
     read_target,
 )
 from daimon.core.lead_intake_execution import WorkflowExecution
-from daimon.core.lead_source import is_provider_account_notice
+from daimon.core.lead_source import EmailAttachment, is_provider_account_notice
 from daimon.core.stores.lead_intake import IntakeStore
 from pydantic import BaseModel, ValidationError
 
@@ -74,7 +77,9 @@ log = structlog.get_logger()
 class VerifiedSource(BaseModel):
     source: LeadSource
     text: str
+    visible_body: str | None = None
     recipients: tuple[str, ...] = ()
+    attachments: tuple[EmailAttachment, ...] = ()
     # Reconstructed headers/text only; attachments are never retained.
     raw: str | None = None
     #: The outer From name and address and the Subject, from the headers; empty for Discord.
@@ -592,15 +597,21 @@ class IntakeService:
             raise ValueError("source_identity_mismatch")
         return verified.model_copy(update={"raw": None})
 
-    async def submit(self, draft: LeadDraft, actor_id: str | None) -> IntakeRecord:
+    async def submit(
+        self, draft: LeadDraft, actor_id: str | None
+    ) -> IntakeRecord | NamedHoldReceipt:
         """Store the decision on one mail, then deliver a lead (`decide`, then `resume`).
 
         A submit that stores nothing is recorded with its reason and raises `SubmitRefused`.
         """
         record = await self.decide(draft, actor_id)
+        if isinstance(record, NamedHoldReceipt):
+            return record
         return await self.resume(record.id)
 
-    async def decide(self, draft: LeadDraft, actor_id: str | None) -> IntakeRecord:
+    async def decide(
+        self, draft: LeadDraft, actor_id: str | None
+    ) -> IntakeRecord | NamedHoldReceipt:
         """Store the decision on one mail, with no effect yet: `resume` delivers it.
 
         A decision that stores nothing is recorded with its reason and raises `SubmitRefused`.
@@ -617,8 +628,10 @@ class IntakeService:
                 raise SubmitRefused("message_id_required")
             await self.reauthorize(IntakeAccess(source=source))
             # A replay returns the first record, whatever this draft says or the mail now is.
-            record = await self.store.existing(source) or await self._accept(
-                config, source, draft, actor_id
+            record = (
+                await self.store.existing(source)
+                or await self.store.named_receipt(source)
+                or await self._accept(config, source, draft, actor_id)
             )
         except Exception as exc:
             refused = (
@@ -743,7 +756,7 @@ class IntakeService:
 
     async def _accept(
         self, config: IntakeConfig, source: LeadSource, draft: LeadDraft, actor_id: str | None
-    ) -> IntakeRecord:
+    ) -> IntakeRecord | NamedHoldReceipt:
         if draft.outcome is None:
             raise SubmitRefused("classification_unknown")
         verified = await self.ports.source(config, source, actor_id)
@@ -752,10 +765,19 @@ class IntakeService:
         gmail = source.kind == LeadSourceKind.GMAIL
         # Why a person must see this mail rather than the model's lead or non-lead.
         held: str | None = None
+        held_kind: HeldKind | None = None
         if gmail and is_provider_account_notice(verified.sender_address):
             held = PROVIDER_NOTICE
         elif draft.outcome == DraftClassification.NEEDS_PERSON:
             held = (draft.reason or "").strip() or "The agent says a person must see it"
+            held_kind = draft.known_held_kind
+        elif (
+            gmail
+            and draft.outcome == DraftClassification.OTHER
+            and any(attachment.is_document for attachment in verified.attachments)
+            and (verified.visible_body is None or len(verified.visible_body.strip()) <= 100)
+        ):
+            held = SPARSE_DOCUMENT
         elif (
             draft.is_lead
             and draft.outcome != DraftClassification.ROUTED  # another team's own address
@@ -771,6 +793,11 @@ class IntakeService:
             held = TOO_LONG
         lead = draft.is_lead and held is None
         policy = await self.store.policy()
+        named_people = policy.named_for(held_kind)
+        if gmail and held_kind is not None and named_people:
+            return await self.store.capture_named_hold(
+                config, verified.source, held_kind, named_people, actor_id
+            )
         route = policy.route(draft.route) if draft.outcome == DraftClassification.ROUTED else None
         if lead and draft.outcome == DraftClassification.ROUTED:
             if route is None:

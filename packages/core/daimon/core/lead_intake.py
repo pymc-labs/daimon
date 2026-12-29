@@ -47,6 +47,12 @@ class LeadClassification(StrEnum):
     OTHER = "other"
 
 
+class HeldKind(StrEnum):
+    """The bounded model choices that can have named private recipients."""
+
+    LEGAL = "legal"
+
+
 # A mail a person must see is stored as `other`, status `rejected`, with
 # `LeadSubmission.needs_person`: the release before this one treats it as final.
 class DraftClassification(StrEnum):
@@ -344,12 +350,13 @@ class IntakeConfig(BaseModel):
 #: Why the service itself holds a mail for a person. A notice shows only these, never an
 #: agent's own words, which may quote the mail.
 PROVIDER_NOTICE = "A notice from the mail provider about this account"
+SPARSE_DOCUMENT = "A document attached to a short mail needs a person"
 SENT_ELSEWHERE = "A lead not sent to the intake addresses"
 TOO_LONG = "A lead too long to record whole"
 NOT_IN_MAIL = "The lead's sender or company is not in the mail"
 ROUTE_CLOSED = "Daimon may not post in its team's channel"
 SERVICE_HOLD_REASONS: Final = frozenset(
-    {PROVIDER_NOTICE, SENT_ELSEWHERE, TOO_LONG, NOT_IN_MAIL, ROUTE_CLOSED}
+    {PROVIDER_NOTICE, SPARSE_DOCUMENT, SENT_ELSEWHERE, TOO_LONG, NOT_IN_MAIL, ROUTE_CLOSED}
 )
 
 
@@ -388,6 +395,8 @@ class IntakePolicy(BaseModel):
     #: Discord user ids lead intake tells about mail a person must see, leads waiting for
     #: review, mail undecided for hours and failing runs. Empty: the bound routine's owner.
     owner_user_ids: tuple[str, ...] = ()
+    #: A kind's private recipients. Unknown stored keys remain inert in this release.
+    held_user_ids: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     #: Enquiries posted to another private channel instead of the sales channel.
     routes: tuple[IntakeRoute, ...] = ()
 
@@ -399,6 +408,17 @@ class IntakePolicy(BaseModel):
         object.__setattr__(self, "inbox_senders", rules)
         if any(not owner.isdigit() for owner in self.owner_user_ids):
             raise ValueError("An owner is a user id, a number")
+        if any(not user.isdigit() for users in self.held_user_ids.values() for user in users):
+            raise ValueError("A held mail recipient is a user id, a number")
+        object.__setattr__(
+            self,
+            "held_user_ids",
+            {
+                kind: tuple(dict.fromkeys(users))
+                for kind, users in self.held_user_ids.items()
+                if users
+            },
+        )
         if len({r.name for r in self.routes}) != len(self.routes):
             raise ValueError("Each route has its own name")
         if len({r.channel_id for r in self.routes}) != len(self.routes):
@@ -407,6 +427,9 @@ class IntakePolicy(BaseModel):
 
     def route(self, name: str | None) -> IntakeRoute | None:
         return next((r for r in self.routes if r.name == (name or "").strip().casefold()), None)
+
+    def named_for(self, kind: HeldKind | None) -> tuple[str, ...]:
+        return self.held_user_ids.get(kind.value, ()) if kind is not None else ()
 
     def keeps_in_inbox(self, sender_address: str) -> bool:
         address = sender_address.strip().casefold()
@@ -491,6 +514,13 @@ class LeadDraft(BaseModel):
     reason: str | None = Field(
         default=None, description="For other or needs_person: why, in a few words."
     )
+    held_kind: (
+        Annotated[str, Field(json_schema_extra={"enum": [kind.value for kind in HeldKind]})] | None
+    ) = Field(
+        default=None,
+        description="For needs_person: legal for a contract or legal document sent for review."
+        " An unknown kind uses the usual recipients.",
+    )
     route: str | None = Field(
         default=None,
         description="For routed: the route's name, from the routine's instructions.",
@@ -550,6 +580,11 @@ class LeadDraft(BaseModel):
             DraftClassification.PROJECT,
             DraftClassification.ROUTED,
         )
+
+    @property
+    def known_held_kind(self) -> HeldKind | None:
+        value = (self.held_kind or "").strip().casefold()
+        return HeldKind(value) if value in HeldKind else None
 
 
 def draft_source(draft: LeadDraft, mailbox: str) -> LeadSource | None:
@@ -641,7 +676,8 @@ def lead_thread_title(*candidates: str | None) -> str:
 class SubmitResult(BaseModel):
     """What a submit did, for the agent: no mail text comes back."""
 
-    intake_id: UUID
+    #: A named held mail has no lead-intake record or intake id.
+    intake_id: UUID | None
     #: rejected (not a lead), held (a person must see it), pending, review, completed or
     #: expired (handled before; its record is gone).
     status: str
@@ -716,8 +752,19 @@ def is_held(record: IntakeRecord) -> bool:
     )
 
 
-def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
+class NamedHoldReceipt(BaseModel):
+    """Content-free result of a named hold; there is no lead-intake record to read."""
+
+    model_config = ConfigDict(frozen=True)
+
+
+def submit_outcome(record: IntakeRecord | NamedHoldReceipt, *, capture: bool) -> str:
     """The sentence the agent gets for a stored record, by what will become of it."""
+    if isinstance(record, NamedHoldReceipt):
+        return (
+            "Recorded: a person must see this mail. "
+            "Leave it unread in the inbox and do not archive it."
+        )
     gmail = record.submission is not None and record.submission.source.kind == "gmail"
     if record.status == "expired":
         return "This was handled before and its record has expired; nothing more happens."
@@ -774,8 +821,10 @@ def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
     return f"Recorded as {kind}; the service delivers it. Do not post or archive it yourself."
 
 
-def decision_words(record: IntakeRecord) -> str:
+def decision_words(record: IntakeRecord | NamedHoldReceipt) -> str:
     """A decision as a person reads it on a workflow run's page."""
+    if isinstance(record, NamedHoldReceipt):
+        return "A person must see this mail."
     if record.status == "expired":
         return "Decided before; its record has expired."
     if is_held(record):
@@ -791,7 +840,16 @@ def decision_words(record: IntakeRecord) -> str:
     return "A lead."
 
 
-def submit_result(record: IntakeRecord, draft: LeadDraft, *, capture: bool) -> SubmitResult:
+def submit_result(
+    record: IntakeRecord | NamedHoldReceipt, draft: LeadDraft, *, capture: bool
+) -> SubmitResult:
+    if isinstance(record, NamedHoldReceipt):
+        return SubmitResult(
+            intake_id=None,
+            status="held",
+            outcome=submit_outcome(record, capture=capture),
+            notes=draft_notes(draft),
+        )
     return SubmitResult(
         intake_id=record.id,
         status="held" if is_held(record) else record.status,

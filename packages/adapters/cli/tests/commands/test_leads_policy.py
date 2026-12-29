@@ -57,6 +57,13 @@ def test_options_merge_and_clear_stands_alone() -> None:
     assert "Told: 400" in shown.output
     assert "Kept in the inbox: @github.com" in shown.output
     assert "made by another tool for each post" in shown.output
+    held = run(leads.leads_app, ["policy", tenant, "--held-owner", "legal=800,801"])
+    assert held.exit_code == 0
+    assert _Store.stored.held_user_ids == {"legal": ("800", "801")}
+    assert "Held legal: 800, 801" in held.output
+    assert run(leads.leads_app, ["policy", tenant, "--held-owner", "unknown=800"]).exit_code == 2
+    assert run(leads.leads_app, ["policy", tenant, "--held-owner", "legal="]).exit_code == 0
+    assert _Store.stored.held_user_ids == {}
     refused = run(leads.leads_app, ["policy", tenant, "--clear", "--own-deals"])
     assert refused.exit_code == 2 and _Store.stored.deals_from_posts
     run(leads.leads_app, ["policy", tenant, "--route", "course=77:500"])
