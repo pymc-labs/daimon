@@ -505,6 +505,7 @@ async def test_c14_normal_current_config_retains_native_binding(
                 requester_org=RequesterOrg.HOST,
                 platform="slack",
                 external_user_id="caller",
+                event_role_ids=None,
                 channel_id="channel",
                 thread_id=thread,
                 now=datetime.now(UTC),
