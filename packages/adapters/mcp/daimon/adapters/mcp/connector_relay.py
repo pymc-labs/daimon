@@ -823,7 +823,7 @@ class ConnectorRelay:
                     key,
                     request_id,
                     method,
-                    "connection_required",
+                    direct.reason if isinstance(direct, SignedRefused) else "connection_required",
                     text=REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
                 )
         # A harness has no address of a data server: its turn reads one by connection alone.

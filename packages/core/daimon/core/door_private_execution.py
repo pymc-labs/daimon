@@ -512,10 +512,10 @@ class HostedPrivateExecution:
 
     async def lock(self, db: AsyncSession, *, execution: PreparedPrivateExecution) -> Lease:
         prepared = cast(HostedPreparedExecution, execution)
-        prepared.deadline = await lock_hosted_run(
+        prepared.deadline, locked_lease = await lock_hosted_run(
             db, credential=prepared.credential, pin=prepared.pin
         )
-        return prepared.pin.lease
+        return locked_lease
 
     async def token_deadline(
         self, db: AsyncSession, *, settings: Settings, execution: PreparedPrivateExecution

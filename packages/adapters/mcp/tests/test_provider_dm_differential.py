@@ -65,6 +65,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     NO_CONFIRMATION_LABEL,
     OPENAI_TEMPLATE_MCP_LABEL,
+    SESSION_KIND_CLAIM,
     SessionCredential,
     bind_execution_session,
     mint_agent_mcp_token,
@@ -103,6 +104,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.routing import Route
+from structlog.testing import capture_logs
 
 from packages.core.tests import test_signed_evidence
 from packages.core.tests.conftest import origin_clock as origin_clock
@@ -740,6 +742,31 @@ async def test_real_door_compares_minted_facts(
             ),
             SessionCredential,
         )
+        direct_relay = build_connector_relay(
+            McpRuntime(
+                session_factory=setup.sessions,
+                client=both.client,
+                settings=settings,
+                deployment_default=DeploymentDefault(),
+            ),
+            DaimonJWTVerifier(
+                secret=DOOR_SECRET.encode(), sessionmaker=setup.sessions, settings=settings
+            ),
+            PUBLIC,
+        )
+        direct_message: dict[str, JsonValue] = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        for altered, reason in (
+            (good_payload | {"dm_routine": []}, "routine_malformed"),
+            (good_payload | {SESSION_KIND_CLAIM: "room"}, "caller_not_proven"),
+            (good_payload, "connection_required"),
+        ):
+            before = len(receiver.calls)
+            with capture_logs() as logs:
+                await direct_relay.answer("tools", altered, direct_message, b"{}")
+            assert [
+                event["reason"] for event in logs if event["event"] == "door.hosted_request_refused"
+            ] == [reason]
+            assert receiver.calls[before:] == []
         for malformed in ([], "", [""], "true", 123):
             payload = pyjwt.decode(tokens[1], DOOR_SECRET.encode(), algorithms=["HS256"])
             payload[SEAL_CLAIM] = malformed
