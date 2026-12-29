@@ -14,11 +14,12 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, replace
 from time import perf_counter
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 import structlog
 from daimon.core.agent_editing import AgentEditError
 from daimon.core.agent_model_names import AmbiguousModel, model_name
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.channel_backend import (
     AgentBackendRefused,
     AgentBackendService,
@@ -26,6 +27,7 @@ from daimon.core.channel_backend import (
     BackendUnsupported,
     load_backend_agent,
 )
+from daimon.core.channel_settings import provider_pin
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.model_switch import (
@@ -39,6 +41,7 @@ from daimon.core.models_catalog import catalog_model, list_model_choices
 from daimon.core.roster import load_roster
 from daimon.core.stores import security_audit
 from daimon.core.stores.thread_models import (
+    clear_thread_model,
     get_thread_choice,
     put_thread_consent,
     set_thread_model,
@@ -228,6 +231,68 @@ async def pick_thread(
             else "failed",
             total_ms=elapsed_ms(started),
             stage_ms=stage_ms,
+        )
+
+
+HELPER_CHANNEL_PINNED: Final = (
+    "This channel answers on one model an admin picked, so a helper can't run on another."
+)
+HELPER_NOT_ON_CLAUDE: Final = (
+    "This agent can't run on Claude, so its helpers can't either. Name another model."
+)
+
+
+@dataclass(frozen=True)
+class HelperModel:
+    """The model a temporary helper was given."""
+
+    value: str
+    """`provider:id`, what `HelperSetup.model` keeps."""
+    label: str
+    """Its name as people say it."""
+
+
+async def pick_helper_model(
+    pick: ThreadPick, model: str, *, channel_id: str, thread_key: str, admin: bool
+) -> HelperModel | str:
+    """Keep `model` for the temporary helper at `thread_key`, through a thread pick's own
+    gates; else why not, in plain words. `pick` is the asking agent's, in `channel_id`."""
+    async with pick.sessionmaker() as session:
+        pin = await provider_pin(
+            session, tenant_id=pick.agent.tenant_id, platform=pick.platform, channel_id=channel_id
+        )
+    if pin is not None:
+        return HELPER_CHANNEL_PINNED
+    value = pick_value(model)
+    if pick.ma_agent_id.startswith(DAIMON_ID_PREFIXES):
+        try:
+            shown, _runs = await _gated(pick, value)
+        except (AgentBackendRefused, AmbiguousModel):
+            shown = None  # Refused below, in the same words.
+        if shown is not None and shown.model.provider == DEFAULT_BACKEND:
+            return HELPER_NOT_ON_CLAUDE
+    done = await pick_thread(pick, value, thread_id=thread_key, admin=admin)
+    if isinstance(done, SwitchRefusal):
+        return done.line
+    async with pick.sessionmaker() as session:
+        kept = await get_thread_choice(
+            session, tenant_id=pick.agent.tenant_id, platform=pick.platform, thread_id=thread_key
+        )
+    assert kept is not None, "an applied pick is stored"
+    return HelperModel(value=f"{kept.provider}:{kept.id}", label=model_name(kept))
+
+
+async def clear_helper_model(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    thread_key: str,
+) -> None:
+    """Forget a helper's model, once its asking turn is over."""
+    async with sessionmaker.begin() as session:
+        await clear_thread_model(
+            session, tenant_id=tenant_id, platform=platform, thread_id=thread_key
         )
 
 
