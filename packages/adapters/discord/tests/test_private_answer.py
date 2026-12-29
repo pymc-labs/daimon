@@ -449,7 +449,7 @@ async def test_a_press_during_an_existing_dm_conversation_starts_a_fresh_private
     bot, cog = _world(db_session_factory)
     fakes = _admitted(monkeypatch, cog)
     order: list[str] = []
-    fakes["turn"].side_effect = lambda *_a: order.append("turn")
+    fakes["turn"].side_effect = lambda *_a, **_k: order.append("turn")
     token = cog.private_offers.add(_offer(tenant_id))
     asker = _member(ASKER, INTERNAL)
     interaction = _interaction(bot, asker)

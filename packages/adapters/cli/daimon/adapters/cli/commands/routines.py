@@ -86,13 +86,17 @@ from daimon.core.stores.routine_move import (
 )
 from daimon.core.stores.routines import (
     NO_ROUTINE_TO_REWORD,
+    PrivateRequester,
     create_routine,
     get_routine,
     link_source_routine,
     list_routines_for_tenant,
     operator_reword_routine,
+    pause_routine,
     prompt_sha256,
+    resume_routine,
     reword_blocked_by,
+    update_routine,
     validate_dm_source,
 )
 from daimon.core.stores.tenants import get_tenant, list_all_tenant_ids
@@ -104,6 +108,177 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 routines_app = typer.Typer(help=f"{LEGACY_USE_WORKFLOWS} (daimon workflows). Routines admin tasks.")
+
+
+@routines_app.command("private")
+def private_command(
+    *,
+    tenant: Annotated[uuid.UUID, typer.Option("--tenant")],
+    routine: Annotated[uuid.UUID, typer.Option("--routine")],
+    on: Annotated[bool, typer.Option("--on")] = False,
+    off: Annotated[bool, typer.Option("--off")] = False,
+    apply: Annotated[bool, typer.Option("--apply")] = False,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Operator only: switch a job's owner-only private delivery on or off."""
+    if on == off:
+        raise typer.BadParameter("Choose exactly one of --on and --off.")
+    settings = load_settings()
+
+    async def run() -> None:
+        async with build_runtime(settings) as rt:
+            await run_private_change(
+                rt=rt,
+                console=Console(highlight=False),
+                tenant_id=tenant,
+                routine_id=routine,
+                private=on,
+                apply=apply,
+                json_output=json_output,
+            )
+
+    run_cli(run(), console=Console(stderr=True, highlight=False))
+
+
+async def run_private_change(
+    *,
+    rt: CliRuntime,
+    console: Console,
+    tenant_id: uuid.UUID,
+    routine_id: uuid.UUID,
+    private: bool,
+    apply: bool,
+    json_output: bool,
+) -> None:
+    """Preview or apply through the owner's store edit and its private refusals."""
+    try:
+        async with rt.sessionmaker() as session, session.begin():
+            tenant = await get_tenant(session, tenant_id)
+            if tenant is None or tenant.archived_at is not None:
+                raise UserFacingError("Select an active tenant.")
+            before = await get_routine(session, routine_id, tenant_id=tenant_id)
+            if before is None:
+                raise UserFacingError(f"{routine_id}: routine does not exist in the selected team.")
+            after = await update_routine(
+                session,
+                routine_id,
+                tenant_id=tenant_id,
+                expected_updated_at=before.updated_at,
+                private=private,
+                private_asking=PrivateRequester("operator", rt.settings.cli.local_user),
+            )
+            assert after is not None
+            changed = before.private != after.private
+            result = {
+                "routine": str(routine_id),
+                "tenant": str(tenant_id),
+                "private_before": before.private,
+                "private_after": after.private,
+                "changed": changed,
+                "applied": apply and changed,
+            }
+            if not apply:
+                await session.rollback()
+        if json_output:
+            console.print(json.dumps(result), soft_wrap=True, highlight=False, markup=False)
+        else:
+            action = "Applied" if apply else "Would apply"
+            console.print(
+                f"{action}: private {'on' if private else 'off'} for {routine_id} "
+                f"({'changed' if changed else 'already set'})."
+            )
+            if not apply:
+                console.print("Dry run: nothing written.")
+    except StoreError as exc:
+        raise UserFacingError(str(exc)) from exc
+
+
+def _enabled_command(*, tenant: uuid.UUID, routine: uuid.UUID, apply: bool, enabled: bool) -> None:
+    settings = load_settings()
+
+    async def run() -> None:
+        async with build_runtime(settings) as rt:
+            await run_enabled_change(
+                rt=rt,
+                console=Console(highlight=False),
+                tenant_id=tenant,
+                routine_id=routine,
+                enabled=enabled,
+                apply=apply,
+            )
+
+    run_cli(run(), console=Console(stderr=True, highlight=False))
+
+
+@routines_app.command("enable")
+def enable_command(
+    *,
+    tenant: Annotated[uuid.UUID, typer.Option("--tenant")],
+    routine: Annotated[uuid.UUID, typer.Option("--routine")],
+    apply: Annotated[bool, typer.Option("--apply")] = False,
+) -> None:
+    """Operator only: resume a job from its next scheduled slot."""
+    _enabled_command(tenant=tenant, routine=routine, apply=apply, enabled=True)
+
+
+@routines_app.command("disable")
+def disable_command(
+    *,
+    tenant: Annotated[uuid.UUID, typer.Option("--tenant")],
+    routine: Annotated[uuid.UUID, typer.Option("--routine")],
+    apply: Annotated[bool, typer.Option("--apply")] = False,
+) -> None:
+    """Operator only: pause a job and clear its next scheduled slot."""
+    _enabled_command(tenant=tenant, routine=routine, apply=apply, enabled=False)
+
+
+async def run_enabled_change(
+    *,
+    rt: CliRuntime,
+    console: Console,
+    tenant_id: uuid.UUID,
+    routine_id: uuid.UUID,
+    enabled: bool,
+    apply: bool,
+) -> None:
+    """Use the same pause and resume store functions as the web switch."""
+    try:
+        async with rt.sessionmaker() as session, session.begin():
+            tenant = await get_tenant(session, tenant_id)
+            if tenant is None or tenant.archived_at is not None:
+                raise UserFacingError("Select an active tenant.")
+            before = await get_routine(session, routine_id, tenant_id=tenant_id)
+            if before is None:
+                raise UserFacingError(f"{routine_id}: routine does not exist in the selected team.")
+            if enabled:
+                after = await resume_routine(
+                    session,
+                    routine_id,
+                    tenant_id=tenant_id,
+                    now=datetime.now(UTC),
+                    expected_updated_at=before.updated_at,
+                )
+            else:
+                after = await pause_routine(
+                    session,
+                    routine_id,
+                    tenant_id=tenant_id,
+                    expected_updated_at=before.updated_at,
+                )
+            assert after is not None
+            changed = before.enabled != after.enabled or (
+                before.handback_paused_at != after.handback_paused_at
+            )
+            if not apply:
+                await session.rollback()
+        console.print(
+            f"{'Applied' if apply else 'Would apply'}: {'enable' if enabled else 'disable'} "
+            f"{routine_id} ({'changed' if changed else 'already set'})."
+        )
+        if not apply:
+            console.print("Dry run: nothing written.")
+    except StoreError as exc:
+        raise UserFacingError(str(exc)) from exc
 
 
 @routines_app.command("create")
