@@ -8,7 +8,8 @@ listed context name, or a raw provider call that has no listed name.
 from __future__ import annotations
 
 import ast
-import re
+import io
+import tokenize
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -72,19 +73,91 @@ IO = {
 KEYWORDS = {"kw:keys_file", "kw:key_file", "kw:provider_keys_file", "kw:env_file"}
 
 
-CANDIDATE = re.compile(
-    r"\b(?:"
-    + "|".join(
-        re.escape(n.removeprefix("kw:")) for n in NAMES | {"send", "offer", "download", "resources"}
+_WORDS = {name.removeprefix("kw:") for name in NAMES} | {
+    "send",
+    "offer",
+    "download",
+}
+_STRING_TARGETS = _WORDS | NAMES | {"resources.add", "resources.delete"}
+_SCOPES = IO | {"mux", "steering", "_steer", "credential_env", "resources", "add", "delete"}
+_TOKEN_TARGETS = _WORDS | _SCOPES
+_STRING_OR_SCOPE = _STRING_TARGETS | _SCOPES
+_FSTRING_MIDDLE = getattr(tokenize, "FSTRING_MIDDLE", -1)
+_PRESERVE_ADJACENT = {
+    tokenize.NL,
+    tokenize.COMMENT,
+    tokenize.ENCODING,
+    getattr(tokenize, "FSTRING_START", -1),
+    getattr(tokenize, "FSTRING_END", -1),
+}
+
+
+def _could_mention(source: str, path: str) -> bool:
+    """Keep every AST mention using lexical names and decoded string literals."""
+    adjacent = ""
+    seen: set[str] = set()
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == tokenize.NAME:
+                if token.string in _TOKEN_TARGETS:
+                    seen.add(token.string)
+            elif token.type == tokenize.STRING:
+                try:
+                    literal = token.string
+                    if "\\" in literal:
+                        value = ast.literal_eval(literal)
+                    else:
+                        quote_at = next(
+                            (
+                                index
+                                for index, character in enumerate(literal)
+                                if character in "\"'"
+                            ),
+                            -1,
+                        )
+                        if quote_at < 0 or "b" in literal[:quote_at].lower():
+                            value = None
+                        else:
+                            quote = literal[quote_at]
+                            width = 3 if literal[quote_at : quote_at + 3] == quote * 3 else 1
+                            value = literal[quote_at + width : -width]
+                except (SyntaxError, ValueError):
+                    # F-strings and unfamiliar literals may contain AST constants.
+                    return True
+                if isinstance(value, str):
+                    adjacent += value
+                    if adjacent in _STRING_OR_SCOPE:
+                        seen.add(adjacent)
+                else:
+                    adjacent = ""
+            elif token.type == _FSTRING_MIDDLE:
+                if "\\" in token.string:
+                    return True
+                adjacent += token.string
+                if adjacent in _STRING_OR_SCOPE:
+                    seen.add(adjacent)
+            elif token.type not in _PRESERVE_ADJACENT:
+                adjacent = ""
+    except (tokenize.TokenError, IndentationError):
+        return True
+    return bool(
+        seen & (NAMES | (_WORDS - {"send", "offer", "download"}))
+        or seen & {"resources.add", "resources.delete"}
+        or "resources" in seen
+        and bool(seen & {"add", "delete"})
+        or "send" in seen
+        and (path.startswith("mux/mux/drivers/") or "mux" in seen or bool(IO & seen))
+        or "offer" in seen
+        and bool({"steering", "_steer"} & seen)
+        or "download" in seen
+        and "credential_env" in seen
     )
-    + r")\b"
-)
 
 
-def files() -> Iterator[tuple[str, ast.Module]]:
-    for base in (PACKAGES / "core/daimon", PACKAGES / "adapters", PACKAGES / "mux"):
+def files(root: Path = PACKAGES) -> Iterator[tuple[str, ast.Module]]:
+    for base in (root / "core/daimon", root / "adapters", root / "mux"):
         for path in sorted(base.rglob("*.py")):
-            rel = path.relative_to(PACKAGES).as_posix()
+            rel = path.relative_to(root).as_posix()
             if (
                 "/tests/" in rel
                 or rel.startswith("mux/mux/testing/")
@@ -92,63 +165,19 @@ def files() -> Iterator[tuple[str, ast.Module]]:
             ):
                 continue
             source = path.read_text()
-            if not CANDIDATE.search(source):
-                continue
-            if not any(n.removeprefix("kw:") in source for n in NAMES):
-                if (
-                    "send" in source
-                    and (
-                        rel.startswith("mux/mux/drivers/")
-                        or "mux" in source
-                        or any(n in source for n in IO)
-                    )
-                    or "offer" in source
-                    and ("steering" in source or "_steer" in source)
-                    or "download" in source
-                    and "credential_env" in source
-                    or "resources." in source
-                ):
-                    pass
-                else:
-                    continue
-            yield rel, ast.parse(source)
+            if rel == "core/daimon/core/github_reviews/workers.py" or _could_mention(source, rel):
+                yield rel, ast.parse(source)
 
 
 def scan_one(path: str, tree: ast.Module) -> Counter[tuple[str, str, str]]:
     aliases: dict[str, str] = {}
     mentions: set[str] = set()
     imports_mux = False
-    imports_credential = False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for entry in node.names:
-                components = entry.name.split(".")
-                mentions.update(components)
-                imports_mux |= "mux" in components
-                imports_credential |= "credential_env" in components
-                if entry.asname and components[-1] in NAMES:
-                    aliases[entry.asname] = components[-1]
-        elif isinstance(node, ast.ImportFrom):
-            components = (node.module or "").split(".")
-            mentions.update(components)
-            imports_mux |= "mux" in components
-            imports_credential |= "credential_env" in components
-            for entry in node.names:
-                imported = entry.name.split(".")
-                mentions.update(imported)
-                imports_mux |= "mux" in imported
-                imports_credential |= "credential_env" in imported
-                if entry.asname and imported[-1] in NAMES:
-                    aliases[entry.asname] = imported[-1]
-        elif isinstance(node, ast.Name):
-            mentions.add(aliases.get(node.id, node.id))
-        elif isinstance(node, ast.Attribute):
-            mentions.add(node.attr)
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            mentions.add(node.value)
-    send_scope = path.startswith("mux/mux/drivers/") or imports_mux or bool(IO & mentions)
-    offer_scope = bool({"steering", "_steer"} & mentions)
+    events: list[tuple[str, str]] = []
     result: Counter[tuple[str, str, str]] = Counter()
+
+    def normalize(name: str) -> str:
+        return aliases.get(name, name)
 
     class Walker(ast.NodeVisitor):
         def __init__(self) -> None:
@@ -174,38 +203,18 @@ def scan_one(path: str, tree: ast.Module) -> Counter[tuple[str, str, str]]:
             self._visit_function(node)
 
         def emit(self, name: str) -> None:
-            if name in NAMES or name in {
-                "send",
-                "offer",
-                "download",
-                "resources.add",
-                "resources.delete",
-            }:
-                # Config model fields reuse these keyword names for settings,
-                # not for a provider key-file argument.
-                if path == "core/daimon/core/config.py" and name in KEYWORDS:
-                    return
-                if name == "send" and not send_scope:
-                    return
-                if name == "offer" and not offer_scope:
-                    return
-                if name == "download" and not imports_credential:
-                    return
-                if name == "send" and path.startswith(
-                    ("adapters/discord/", "adapters/slack/", "adapters/teams/")
-                ):
-                    result[path, "<module>", "send"] = 0
-                    return
-                result[path, self.owner, name] += 1
+            events.append((self.owner, name))
 
         def visit_Name(self, node: ast.Name) -> None:
-            name = aliases.get(node.id, node.id)
+            name = node.id
+            mentions.add(name)
             if name not in {"send", "offer", "download"} or (
                 name == "send" and path.startswith("mux/mux/drivers/")
             ):
                 self.emit(name)
 
         def visit_Attribute(self, node: ast.Attribute) -> None:
+            mentions.add(node.attr)
             self.emit(node.attr)
             if (
                 node.attr in {"add", "delete"}
@@ -233,6 +242,8 @@ def scan_one(path: str, tree: ast.Module) -> Counter[tuple[str, str, str]]:
             self.generic_visit(node)
 
         def visit_Constant(self, node: ast.Constant) -> None:
+            if isinstance(node.value, str):
+                mentions.add(node.value)
             if isinstance(node.value, str) and (
                 node.value not in {"send", "offer", "download"}
                 or path.startswith("mux/mux/drivers/")
@@ -240,27 +251,64 @@ def scan_one(path: str, tree: ast.Module) -> Counter[tuple[str, str, str]]:
                 self.emit(node.value)
 
         def visit_Import(self, node: ast.Import) -> None:
+            nonlocal imports_mux
             for entry in node.names:
-                for component in entry.name.split("."):
+                components = entry.name.split(".")
+                mentions.update(components)
+                imports_mux |= "mux" in components
+                if entry.asname and components[-1] in NAMES:
+                    aliases[entry.asname] = components[-1]
+                for component in components:
                     if component not in {"send", "offer", "download"} or path.startswith(
                         "mux/mux/drivers/"
                     ):
                         self.emit(component)
 
         def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-            for component in (node.module or "").split("."):
+            nonlocal imports_mux
+            components = (node.module or "").split(".")
+            mentions.update(components)
+            imports_mux |= "mux" in components
+            for component in components:
                 if component not in {"send", "offer", "download"} or path.startswith(
                     "mux/mux/drivers/"
                 ):
                     self.emit(component)
             for entry in node.names:
-                for component in entry.name.split("."):
+                imported = entry.name.split(".")
+                mentions.update(imported)
+                imports_mux |= "mux" in imported
+                if entry.asname and imported[-1] in NAMES:
+                    aliases[entry.asname] = imported[-1]
+                for component in imported:
                     if component not in {"send", "offer", "download"} or path.startswith(
                         "mux/mux/drivers/"
                     ):
                         self.emit(component)
 
     Walker().visit(tree)
+    mentions = {normalize(name) for name in mentions}
+    send_scope = path.startswith("mux/mux/drivers/") or imports_mux or bool(IO & mentions)
+    offer_scope = bool({"steering", "_steer"} & mentions)
+    for owner, raw_name in events:
+        name = normalize(raw_name)
+        if name not in NAMES | {"send", "offer", "download", "resources.add", "resources.delete"}:
+            continue
+        # Config fields reuse key-file keyword names for settings.
+        if path == "core/daimon/core/config.py" and name in KEYWORDS:
+            continue
+        if name == "send" and not send_scope:
+            continue
+        if name == "offer" and not offer_scope:
+            continue
+        if name == "download" and "credential_env" not in mentions:
+            continue
+        if name == "send" and path.startswith(
+            ("adapters/discord/", "adapters/slack/", "adapters/teams/")
+        ):
+            result[path, "<module>", "send"] = 0
+            continue
+        result[path, owner, name] += 1
     return result
 
 
@@ -494,8 +542,8 @@ TABLE: dict[tuple[str, str, str], Row] = {
     ): Row(1, frozenset(["chat turn"]), "Chat turn binds the session before sending."),
     ("adapters/mcp/daimon/adapters/mcp/resource_ports.py", "send_session_events", "send"): Row(
         1,
-        frozenset(["same name, not this"]),
-        "This operation uses the same name but does not make or change an agent key file.",
+        frozenset(["forwarding"]),
+        "Forwards MCP events to the managed session port.",
     ),
     ("adapters/mcp/daimon/adapters/mcp/tools/_agent_chat_safety.py", "<module>", "turn_io"): Row(
         1,
@@ -644,15 +692,15 @@ TABLE: dict[tuple[str, str, str], Row] = {
         "adapters/slack/daimon/adapters/slack/direct_messages.py",
         "go_on_in_private",
         "run_turn",
-    ): Row(1, frozenset(["forwarding"]), "Forwards to the headless turn runner."),
+    ): Row(1, frozenset(["same name, not this"]), "A local DM continuation callback."),
     (
         "adapters/slack/daimon/adapters/slack/direct_messages.py",
         "handle_direct_message",
         "offer",
     ): Row(
         1,
-        frozenset(["same name, not this"]),
-        "This operation uses the same name but does not make or change an agent key file.",
+        frozenset(["same turn, already running"]),
+        "Offers the message to a running DM burst.",
     ),
     ("adapters/slack/daimon/adapters/slack/tool_confirmation.py", "<module>", "send"): Row(
         0,
@@ -773,7 +821,7 @@ TABLE: dict[tuple[str, str, str], Row] = {
         "core/daimon/core/continuity/private_chats.py",
         "dispatch_private_continuations",
         "run_turn",
-    ): Row(1, frozenset(["forwarding"]), "Forwards to the headless turn runner."),
+    ): Row(1, frozenset(["same name, not this"]), "Calls the supplied DM continuation callback."),
     ("core/daimon/core/credential_env.py", "agent_key_file", "decide_key_file"): Row(
         1, frozenset(["policy helper"]), "Makes, uploads, mounts, or compares a key file."
     ),
@@ -1109,7 +1157,7 @@ TABLE: dict[tuple[str, str, str], Row] = {
         1, frozenset(["forwarding"]), "Forwards a provider event or owns the provider boundary."
     ),
     ("core/daimon/core/turn/gemini_prepare.py", "<module>", "agent_notices"): Row(
-        2, frozenset(["policy helper"]), "Makes, uploads, mounts, or compares a key file."
+        2, frozenset(["same name, not this"]), "Imports skill notices for provider preparation."
     ),
     ("core/daimon/core/turn/gemini_prepare.py", "<module>", "turn_env_file"): Row(
         1, frozenset(["policy helper"]), "Makes, uploads, mounts, or compares a key file."
@@ -1447,7 +1495,18 @@ FAMILIES = {
     "same name, not this",
 }
 MAKERS = {"create_session", "create_isolated_session", "create_ma_session"}
-SEND_NAMES = {"run_turn", "run_prepared_turn", "send_session_events", "_send_billed", "send"}
+SEND_NAMES = {
+    "run_turn",
+    "run_turn_impl",
+    "run_prepared_turn",
+    "run_prepared_turn_impl",
+    "send_session_events",
+    "_send_billed",
+    "_run_admitted_dm_turn",
+    "_run_unattended_turn",
+    "kw:initial",
+    "send",
+}
 
 
 def check_family(
@@ -1460,6 +1519,8 @@ def check_family(
     """Apply every declared family to one complete outermost function."""
     assert row.families and row.families <= FAMILIES
     assert row.reason
+    if "held by callers" in row.reason:
+        assert owner.rsplit(".", 1)[-1] in START
     own = {name for path, function, name in found if path == module and function == owner}
     module_names = {name for path, _, name in found if path == module}
     if "chat turn" in row.families:
@@ -1503,6 +1564,13 @@ def test_every_key_file_turn_boundary_is_classified() -> None:
     check_table(found, TABLE)
 
 
+def _synthetic_table(found: Counter[tuple[str, str, str]]) -> dict[tuple[str, str, str], Row]:
+    return {
+        key: Row(count, frozenset({"same name, not this"}), "A pinned synthetic mention.")
+        for key, count in found.items()
+    }
+
+
 @pytest.mark.parametrize(
     ("source", "owner", "name", "count"),
     [
@@ -1520,12 +1588,113 @@ def test_every_key_file_turn_boundary_is_classified() -> None:
 )
 def test_each_mention_form_is_detected(source: str, owner: str, name: str, count: int) -> None:
     path = "core/daimon/core/synthetic.py"
-    found = scan_one(path, ast.parse(source))
+    baseline = scan_one(path, ast.parse("def baseline():\n    run_turn()\n"))
+    table = _synthetic_table(baseline)
+    check_table(baseline, table)
+    found = scan_one(path, ast.parse("def baseline():\n    run_turn()\n" + source))
     row = Row(count, frozenset({"same name, not this"}), "Synthetic name mention.")
     check_family(path, owner, row, found, {(path, owner, name): row})
     assert found[path, owner, name] == count
     with pytest.raises(AssertionError, match="added"):
-        check_table(found, {})
+        check_table(found, table)
+
+
+@pytest.mark.parametrize("use", ["worker.drive_turn()", 'item = "drive_turn"', "drive_turn()"])
+def test_import_alias_uses_are_pinned_in_every_mention_form(use: str) -> None:
+    path = "core/daimon/core/synthetic.py"
+    imported = "from daimon.core.turn import run_turn as drive_turn\n"
+    baseline = scan_one(path, ast.parse(imported + "def baseline():\n    pass\n"))
+    table = _synthetic_table(baseline)
+    check_table(baseline, table)
+    found = scan_one(path, ast.parse(imported + f"def f():\n    {use}\n"))
+    row = Row(1, frozenset({"same name, not this"}), "Alias use is a pinned mention.")
+    check_family(path, "f", row, found, {(path, "f", "run_turn"): row})
+    with pytest.raises(AssertionError, match="added"):
+        check_table(found, table)
+
+
+def test_import_alias_in_module_export_is_pinned() -> None:
+    path = "core/daimon/core/synthetic.py"
+    imported = "from daimon.core.turn import run_turn as drive_turn\n"
+    baseline = scan_one(path, ast.parse(imported))
+    table = _synthetic_table(baseline)
+    check_table(baseline, table)
+    found = scan_one(path, ast.parse(imported + '__all__ = ["drive_turn"]\n'))
+    row = Row(2, frozenset({"same name, not this"}), "Import and module export.")
+    check_family(path, "<module>", row, found, {(path, "<module>", "run_turn"): row})
+    with pytest.raises(AssertionError, match="changed"):
+        check_table(found, table)
+
+
+def test_held_by_callers_requires_its_own_name_on_the_list() -> None:
+    path = "core/daimon/core/synthetic.py"
+    found = scan_one(path, ast.parse("def unlisted():\n    run_prepared_turn()\n"))
+    row = Row(1, frozenset({"chat turn"}), "Chat binding is held by callers.")
+    with pytest.raises(AssertionError):
+        check_table(found, {(path, "unlisted", "run_prepared_turn"): row})
+
+
+def test_download_scope_uses_a_credential_env_mention() -> None:
+    path = "core/daimon/core/synthetic.py"
+    baseline_source = "from daimon import core\ndef baseline():\n    run_turn()\n"
+    baseline = scan_one(path, ast.parse(baseline_source))
+    table = _synthetic_table(baseline)
+    check_table(baseline, table)
+    found = scan_one(
+        path,
+        ast.parse(baseline_source + "def f():\n    core.credential_env\n    files.download(id)\n"),
+    )
+    row = Row(1, frozenset({"same name, not this"}), "Download is a pinned mention.")
+    check_family(path, "f", row, found, {(path, "f", "download"): row})
+    with pytest.raises(AssertionError, match="added"):
+        check_table(found, table)
+
+
+@pytest.mark.parametrize(
+    ("source", "name"),
+    [
+        (
+            "async def f():\n    await (client.beta.sessions.resources\n        .add(session_id))\n",
+            "resources.add",
+        ),
+        ('def f():\n    value = "\\x72un_turn"\n', "run_turn"),
+        ('def f():\n    value = f"ru" "n_turn"\n', "run_turn"),
+        ('def f():\n    value = "kw:env_file"\n', "kw:env_file"),
+    ],
+)
+def test_file_selection_keeps_every_ast_mention(tmp_path: Path, source: str, name: str) -> None:
+    path = tmp_path / "core/daimon/core/probe.py"
+    path.parent.mkdir(parents=True)
+    path.write_text(source)
+    found_modules = dict(files(tmp_path))
+    relative = "core/daimon/core/probe.py"
+    assert relative in found_modules
+    found = scan_one(relative, found_modules[relative])
+    row = Row(1, frozenset({"same name, not this"}), "A selected AST mention.")
+    table = {(relative, "f", name): row}
+    check_family(relative, "f", row, found, table)
+    check_table(found, table)
+
+
+@pytest.mark.parametrize(
+    "send",
+    [
+        "run_turn_impl()",
+        "run_prepared_turn_impl()",
+        "_run_admitted_dm_turn()",
+        "_run_unattended_turn()",
+        "x(initial=1)",
+    ],
+)
+def test_every_send_primitive_rejects_a_wrong_new_session_family(send: str) -> None:
+    path = "core/daimon/core/synthetic.py"
+    found = scan_one(path, ast.parse(f"def f():\n    create_session()\n    {send}\n"))
+    table = {
+        key: Row(count, frozenset({"forwarding"}), "Wrong family for this turn.")
+        for key, count in found.items()
+    }
+    with pytest.raises(AssertionError):
+        check_table(found, table)
 
 
 @pytest.mark.parametrize(
@@ -1533,7 +1702,7 @@ def test_each_mention_form_is_detected(source: str, owner: str, name: str, count
     [
         ("def f():\n    run_prepared_turn()\n", "chat turn"),
         ("def f():\n    run_turn()\n", "provider turn"),
-        ("def f():\n    create_session()\n", "new Claude session made here"),
+        ("def f():\n    run_turn()\n", "new Claude session made here"),
         ("def f():\n    agent_key_file()\n", "a turn on an existing Claude session outside chat"),
         ("def f():\n    agent_key_file()\n", "holds no agent keys"),
     ],
@@ -1543,7 +1712,7 @@ def test_wrong_family_is_rejected(source: str, family: str) -> None:
     found = scan_one(path, ast.parse(source))
     row = Row(1, frozenset({family}), "Synthetic boundary.")
     with pytest.raises(AssertionError):
-        check_family(path, "f", row, found, {})
+        check_family(path, "f", row, found, {(path, "f", name): row for _, _, name in found})
 
 
 def test_empty_family_is_rejected() -> None:
@@ -1618,27 +1787,41 @@ def test_existing_session_rejects_resource_mutation(action: str) -> None:
 
 def test_provider_owned_bare_send_is_pinned() -> None:
     path = "mux/mux/drivers/synthetic.py"
-    found = scan_one(path, ast.parse("def f():\n    send(x)\n"))
+    baseline_source = "def baseline():\n    run_turn()\n"
+    baseline = scan_one(path, ast.parse(baseline_source))
+    table = _synthetic_table(baseline)
+    check_table(baseline, table)
+    found = scan_one(path, ast.parse(baseline_source + "def f():\n    send(x)\n"))
     row = Row(1, frozenset({"forwarding"}), "Provider wire send.")
-    check_family(path, "f", row, found, {(path, "f", "send"): row})
+    check_family(path, "f", row, found, {**table, (path, "f", "send"): row})
     assert found[path, "f", "send"] == 1
+    with pytest.raises(AssertionError, match="added"):
+        check_table(found, table)
 
 
 def test_download_is_scanned_with_credential_module() -> None:
     path = "core/daimon/core/synthetic.py"
-    found = scan_one(
-        path, ast.parse("from daimon.core import credential_env\ndef f():\n    x.download()\n")
-    )
+    baseline_source = "from daimon.core import credential_env\ndef baseline():\n    run_turn()\n"
+    baseline = scan_one(path, ast.parse(baseline_source))
+    table = _synthetic_table(baseline)
+    check_table(baseline, table)
+    found = scan_one(path, ast.parse(baseline_source + "def f():\n    x.download()\n"))
     row = Row(1, frozenset({"policy helper"}), "Download mention is forbidden here.")
-    check_family(path, "f", row, found, {(path, "f", "download"): row})
+    check_family(path, "f", row, found, {**table, (path, "f", "download"): row})
     assert found[path, "f", "download"] == 1
     with pytest.raises(AssertionError, match="added"):
-        check_table(found, {})
+        check_table(found, table)
 
 
 def test_offer_is_scanned_with_steering_context() -> None:
     path = "core/daimon/core/synthetic.py"
-    found = scan_one(path, ast.parse("from x import steering\ndef f():\n    steering.offer(x)\n"))
+    baseline_source = "from x import steering\ndef baseline():\n    run_turn()\n"
+    baseline = scan_one(path, ast.parse(baseline_source))
+    table = _synthetic_table(baseline)
+    check_table(baseline, table)
+    found = scan_one(path, ast.parse(baseline_source + "def f():\n    steering.offer(x)\n"))
     row = Row(1, frozenset({"same turn, already running"}), "Steers a live turn.")
-    check_family(path, "f", row, found, {(path, "f", "offer"): row})
+    check_family(path, "f", row, found, {**table, (path, "f", "offer"): row})
     assert found[path, "f", "offer"] == 1
+    with pytest.raises(AssertionError, match="added"):
+        check_table(found, table)
