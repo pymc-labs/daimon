@@ -18,6 +18,7 @@ from daimon.adapters.cli.commands.github import (
     render_people_reports,
 )
 from daimon.adapters.cli.commands.github_people_report import report_agent
+from daimon.core import github_person_answers
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
 from daimon.core.github_app_session import effective_app_grant_view
 from daimon.core.github_person_answers import reach_for_request
@@ -112,6 +113,7 @@ def test_people_report_json_and_text_survive_narrow_terminal_and_markup() -> Non
 
 async def test_first_people_report_reads_facts_its_check_just_fetched(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async with committing_sessionmaker.begin() as session:
         tenant = await make_tenant(session)
@@ -212,6 +214,9 @@ async def test_first_people_report_reads_facts_its_check_just_fetched(
             http=http,
         )
         sent = len(api.seen)
+        # A fresh CLI invocation has no process-local pairing pause. Reach the
+        # fill again so this assertion covers cached database answers.
+        monkeypatch.setattr(github_person_answers, "_PAIR_PAUSE", timedelta(0))
         cached = await report_agent(
             committing_sessionmaker,
             config,
@@ -230,6 +235,31 @@ async def test_first_people_report_reads_facts_its_check_just_fetched(
     assert result["load"]["cold_arithmetic_ceiling_per_hour"] == {4401: 6250}
     assert cached["load"]["measured_cold_fill_answers_fetched"] == "not measured"
     assert cached["load"]["measured_cold_fill_seconds"] == "not measured"
+    async with committing_sessionmaker.begin() as session:
+        await session.execute(
+            text(
+                "UPDATE github_account_access SET fresh_until = :fresh_until "
+                "WHERE tenant_id = :tenant_id"
+            ),
+            {
+                "fresh_until": datetime.now(UTC) + timedelta(minutes=20),
+                "tenant_id": tenant.id,
+            },
+        )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        conditional = await report_agent(
+            committing_sessionmaker,
+            config,
+            None,
+            tenant.id,
+            agent_id,
+            "Example",
+            "agent-example",
+            http=http,
+        )
+    assert conditional["load"]["measured_cold_fill_answers_fetched"] == "not measured"
+    assert conditional["load"]["measured_cold_fill_seconds"] == "not measured"
+    assert conditional["load"]["measured_warm_answer_refreshes"] == 1
     assert result["private_repository_skills"] == ["https://github.com/example/repo"]
     assert result["private_repository_skills_not_checked"] == ["https://github.com/example/unseen"]
 

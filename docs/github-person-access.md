@@ -29,11 +29,13 @@ answers are incomplete appear as **not checked yet**, separate from losses. It
 also lists paired people, routine owners, agent key makers,
 workspace workflow run-as accounts, shared threads, withheld key names, private
 repository skills, installation limits, and the answers needed to keep access warm.
-An unknown installation limit or skill source appears as not checked yet.
+An unknown installation limit appears as `null` in JSON or `None` in the text report.
+An unknown skill source appears as not checked yet.
 
 The 13,500-answer warm limit and half the GitHub-reported hourly limit for cold
 answers are arithmetic ceilings. Cold-fill time and fetched answers appear only
-after a fill completes during the report. Otherwise, they say **not measured**.
+after a fill with cold fetches completes during the report. Otherwise, they say **not measured**.
+The report counts conditional refreshes separately from cold fetches.
 Measured warm capacity and its rollout comparison also say **not measured**.
 
 With the switch On, a session's keys file omits GitHub credentials. This covers

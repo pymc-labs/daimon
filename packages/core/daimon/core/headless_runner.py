@@ -95,6 +95,7 @@ from daimon.core.routine_sandbox import builtins_allowed as _routine_builtins_al
 from daimon.core.rule_views import RoutineOrigin
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.session_snapshot import MaSkill
+from daimon.core.session_update_ops import sync_session_key_file
 from daimon.core.sessions import create_session
 from daimon.core.stores import access_policy as policy_store
 from daimon.core.thread_models import with_model_override
@@ -838,6 +839,16 @@ async def run_turn_impl(
         A turn already under way (`StepTurn.resume`) keeps the vault it started with."""
         try:
             session = await retrieve_session_record(anthropic, session_id, scope=turn_scope)
+            if session_factory is not None and not (step is not None and step.resume):
+                await sync_session_key_file(
+                    anthropic,
+                    session_factory,
+                    session=session,
+                    tenant_id=tenant_id,
+                    agent_uuid=agent_uuid
+                    or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=session.agent.id),
+                    scope=turn_scope,
+                )
             if session.vault_ids and not (step is not None and step.resume):
                 await sync_session_vault(
                     anthropic,

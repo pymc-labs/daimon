@@ -181,6 +181,7 @@ async def report_agent(
     no_account: list[str] = []
     cold_fill_seconds = 0.0
     cold_fill_answers = 0
+    warm_refreshes = 0
     incomplete_fill = False
     for account_id in accounts:
         fill = await ensure(
@@ -197,8 +198,10 @@ async def report_agent(
         )
         if fill is not None:
             incomplete_fill |= not fill.complete
-            cold_fill_seconds += fill.elapsed_seconds
+            if fill.answers_fetched:
+                cold_fill_seconds += fill.elapsed_seconds
             cold_fill_answers += fill.answers_fetched
+            warm_refreshes += fill.answers_refreshed
         on_reach = await reach_for_request(
             sessions,
             config,
@@ -354,6 +357,9 @@ async def report_agent(
             else "not measured",
             "measured_cold_fill_answers_fetched": cold_fill_answers
             if measured_fill
+            else "not measured",
+            "measured_warm_answer_refreshes": warm_refreshes
+            if warm_refreshes and not incomplete_fill
             else "not measured",
         },
     }

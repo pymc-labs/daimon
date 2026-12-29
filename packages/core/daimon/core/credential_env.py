@@ -18,6 +18,7 @@ import importlib.resources
 import re
 import shlex
 import uuid
+from dataclasses import dataclass, field
 from typing import Literal
 
 import structlog
@@ -48,6 +49,39 @@ GITHUB_REPO_SCRIPT_MOUNT_PATH = "github-repo.sh"
 _REPOSITORY_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 _TOKEN_VARIABLE = re.compile(r"GH_TOKEN_I[0-9]+_[0-9]+\Z")
 GitHubKeyMode = Literal["keep", "app", "person"]
+
+
+@dataclass(frozen=True)
+class KeyFileDecision:
+    """The exact file a turn may read, including an empty mounted file."""
+
+    body: bytes = field(repr=False)
+    sha256: str
+    rows: tuple[AgentFileRow, ...] = field(repr=False)
+    mode: GitHubKeyMode
+
+
+def decide_key_file(rows: list[AgentFileRow], *, mode: GitHubKeyMode) -> KeyFileDecision | None:
+    """One delivery decision for new and continued turns on every provider."""
+    delivered = tuple(row for row in rows if row.key not in withheld_keys(rows, mode))
+    if not delivered:
+        return None
+    body = assemble_env_bytes(list(delivered), github=mode)
+    return KeyFileDecision(body, hashlib.sha256(body).hexdigest(), delivered, mode)
+
+
+async def agent_key_file(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    exclude_github: bool = True,
+) -> KeyFileDecision | None:
+    """Read an agent's rows and decide its next turn's mounted key file."""
+    async with session_factory() as session:
+        rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
+        mode = await key_mode(session, tenant_id, agent_id) if exclude_github and rows else "keep"
+    return decide_key_file(rows, mode=mode)
 
 
 async def key_mode(
@@ -288,20 +322,22 @@ async def upload_env_and_mount(
     The requested mount_path is ".env"; MA serves it at
     `/mnt/session/uploads/.env` (skills read from there).
     """
-    async with session_factory() as session:
-        rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
-        github = await key_mode(session, tenant_id, agent_id) if exclude_github and rows else "keep"
-    rows = [row for row in rows if row.key not in withheld_keys(rows, github)]
-    if not rows:
+    decision = await agent_key_file(
+        session_factory,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        exclude_github=exclude_github,
+    )
+    if decision is None:
         return None
 
     file_id = await upload_env_file(
         anthropic,
         session_factory,
-        rows=rows,
-        github=github,
+        rows=list(decision.rows),
+        github=decision.mode,
         ttl_hours=ttl_hours,
         scope=resource_scope(tenant_id=str(tenant_id)),
     )
-    _log.info("credential_env.mounted", file_id=file_id, key_count=len(rows))
+    _log.info("credential_env.mounted", file_id=file_id, key_count=len(decision.rows))
     return {"type": "file", "file_id": file_id, "mount_path": _MOUNT_PATH}

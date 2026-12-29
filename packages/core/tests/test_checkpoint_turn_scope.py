@@ -42,6 +42,7 @@ def factory() -> async_sessionmaker[AsyncSession]:
 async def test_checkpoint_passes_real_scope_and_preserves_the_existing_read(
     account_id: uuid.UUID | None,
     monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     monkeypatch.setattr(
         "daimon.core.stores.access_policy.load_access_policy",
@@ -84,7 +85,7 @@ async def test_checkpoint_passes_real_scope_and_preserves_the_existing_read(
         ]
         result = await workspace_transfer.transfer_workspace(
             client,
-            factory(),
+            db_session_factory,
             old_session_id="sess_old",
             old_snapshot=snapshot(),
             tenant_id=TENANT,

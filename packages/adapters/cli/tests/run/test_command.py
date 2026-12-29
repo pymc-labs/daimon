@@ -26,6 +26,7 @@ from daimon.core.turn.ceiling import CEILING_MESSAGE
 from daimon.core.turn.io import TurnIO
 from daimon.core.turn.state import TurnState
 from mux.testing.drivers.anthropic.ma import MARouter, sse_response
+from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy.ext.asyncio import AsyncSession
 from typer.testing import CliRunner
 
@@ -35,7 +36,12 @@ from packages.adapters.cli.tests.run.conftest import (
     cli_principal_count,
 )
 
-_run_conversation = partial(run_conversation, session_id="s1", user_message="hello")
+_run_conversation = partial(
+    run_conversation,
+    session_id="s1",
+    user_message="hello",
+    snapshot=ma_session(id="s1", agent_id="agent_x"),
+)
 
 
 def _install_run_turn(
@@ -209,6 +215,7 @@ async def test_run_conversation_past_deadline_exits_nonzero_with_a_ceiling_termi
     exit_code = await _run_conversation(
         rt=make_rt(client),
         session_id="sess_ceiling",
+        snapshot=ma_session(id="sess_ceiling", agent_id="agent_x"),
         deadline=datetime.now(UTC) - timedelta(seconds=5),
     )
 

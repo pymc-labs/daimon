@@ -67,6 +67,7 @@ class FillMeasurement:
 
     elapsed_seconds: float
     answers_fetched: int
+    answers_refreshed: int
     complete: bool
 
 
@@ -215,7 +216,7 @@ async def _ask(
     github: GitHub,
     due: DueAnswer,
     now: datetime,
-) -> None:
+) -> Literal["cold", "warm", "absent"]:
     login = due.login or await _login(github, due.installation_id, due.github_user_id)
     etag = due.etag if due.login else None
     for attempt in range(2):
@@ -231,7 +232,7 @@ async def _ask(
                     now=now,
                     fresh_until=now + FRESH_FOR,
                 )
-            return
+            return "absent"
         reply = await github.get(
             due.installation_id,
             f"/repositories/{due.repo_id}/collaborators/{login}/permission",
@@ -242,7 +243,7 @@ async def _ask(
                 await github_user_access.keep_answer(
                     session, tenant_id=tenant_id, due=due, now=now, fresh_until=now + FRESH_FOR
                 )
-            return
+            return "warm"
         if reply.status == 200 and _user_id(reply) == due.github_user_id:
             async with sessions.begin() as session:
                 await github_user_access.put_answer(
@@ -255,7 +256,7 @@ async def _ask(
                     now=now,
                     fresh_until=now + FRESH_FOR,
                 )
-            return
+            return "cold"
         if attempt == 0:
             login, etag = await _login(github, due.installation_id, due.github_user_id), None
     raise LookupError("the login does not name this GitHub account")
@@ -304,7 +305,7 @@ async def _fill(
     background: bool,
     http: httpx.AsyncClient | None,
     now: datetime,
-) -> tuple[int, bool]:
+) -> tuple[int, int, bool]:
     async with sessions.begin() as session:
         rows = await github_access.agent_repository_inventory(
             session, tenant_id=tenant_id, agent_id=agent_id
@@ -335,6 +336,7 @@ async def _fill(
     owned = http is None
     client = http or httpx.AsyncClient(timeout=20.0, follow_redirects=False)
     answers_fetched = 0
+    answers_refreshed = 0
     complete = True
     try:
         github = GitHub(client, sessions, config.github_app, background=background, now=now)
@@ -359,12 +361,13 @@ async def _fill(
             queue.put_nowait(item)
 
         async def worker() -> None:
-            nonlocal answers_fetched, complete
+            nonlocal answers_fetched, answers_refreshed, complete
             while not queue.empty():
                 item = queue.get_nowait()
                 try:
-                    await _ask(sessions, tenant_id, github, item, now)
-                    answers_fetched += 1
+                    kind = await _ask(sessions, tenant_id, github, item, now)
+                    answers_fetched += kind == "cold"
+                    answers_refreshed += kind == "warm"
                 except Stop:
                     complete = False
                     continue
@@ -375,7 +378,7 @@ async def _fill(
                     queue.task_done()
 
         await asyncio.gather(*(worker() for _ in range(min(10, len(due)))))
-        return answers_fetched, complete
+        return answers_fetched, answers_refreshed, complete
     finally:
         if owned:
             await client.aclose()
@@ -413,7 +416,7 @@ async def ensure(
 
         async def run_fill() -> FillMeasurement:
             try:
-                answers_fetched, complete = await _fill(
+                answers_fetched, answers_refreshed, complete = await _fill(
                     sessions,
                     config,
                     tenant_id,
@@ -426,6 +429,7 @@ async def ensure(
                 return FillMeasurement(
                     elapsed_seconds=asyncio.get_running_loop().time() - started,
                     answers_fetched=answers_fetched,
+                    answers_refreshed=answers_refreshed,
                     complete=complete,
                 )
             finally:

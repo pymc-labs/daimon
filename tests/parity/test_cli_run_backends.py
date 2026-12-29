@@ -18,6 +18,7 @@ from daimon.core.agent_chat_turns import conversation_of
 from daimon.core.errors import TurnError
 from daimon.core.turn.state import TurnState
 from daimon.testing.factories import make_tenant
+from mux.testing.drivers.anthropic.ma_models import ma_session
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -68,7 +69,12 @@ async def test_a_run_ends_alike_on_a_claude_session_and_a_self_hosted_conversati
         return TurnState(error=error)
 
     monkeypatch.setattr(command, "run_turn", claude_turn)
-    claude_code = await command.run_conversation(rt=rt, session_id="sesn_1", user_message="hi")
+    claude_code = await command.run_conversation(
+        rt=rt,
+        session_id="sesn_1",
+        user_message="hi",
+        snapshot=ma_session(id="sesn_1", agent_id="ag_helper"),
+    )
     claude = _terminals(capsys.readouterr().out)
 
     from daimon.adapters.cli.commands.sessions import sessions_create

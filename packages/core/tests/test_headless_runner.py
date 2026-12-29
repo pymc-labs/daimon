@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import io
 import json
 import uuid
 from collections.abc import Awaitable, Callable
@@ -84,11 +85,15 @@ from daimon.core.turn.unattended_capabilities import StepTools
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from mux.errors import ScopeViolation
 from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
     MARouter,
     build_fake_anthropic,
+    combine_handlers,
     list_response,
+    make_fake_ma_handler,
     session_response,
     sse_response,
 )
@@ -2218,14 +2223,21 @@ async def test_a_steps_memory_file_tools_follow_the_built_ins_guardrail(
 
 
 @pytest.mark.parametrize(
-    ("mode", "resume", "notice"),
-    (("off", False, False), ("shadow", False, False), ("on", False, True), ("on", True, False)),
+    ("started", "mode", "resume", "notice"),
+    (
+        ("off", "off", False, False),
+        ("off", "shadow", False, False),
+        ("off", "on", False, True),
+        ("off", "on", True, False),
+        ("on", "off", False, False),
+    ),
 )
 async def test_continued_workflow_step_gets_key_notice_only_for_a_new_on_turn(
     run_turn: RunTurn,
     headless_identity: HeadlessIdentity,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    started: str,
     mode: str,
     resume: bool,
     notice: bool,
@@ -2246,20 +2258,50 @@ async def test_continued_workflow_step_gets_key_notice_only_for_a_new_on_turn(
         tenant_id=tenant_id,
         target=FeatureTarget("workspace"),
         key="github_user_access",
+        value=started,
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    state = FakeSessionsState(ma=FakeMAState())
+    state.ma.agents["agent_x"] = ma_agent(
+        id="agent_x", name="test-agent", model=_MODEL_ID, created_at=_NOW
+    ).model_dump(mode="json")
+    client = build_fake_anthropic(
+        combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
+    )
+    original = b"gh_pat=older-secret\n"
+    initial_resources = None
+    if started == "off":
+        uploaded = await client.beta.files.upload(file=(".env", io.BytesIO(original), "text/plain"))
+        initial_resources = [{"type": "file", "file_id": uploaded.id, "mount_path": ".env"}]
+    created = await client.beta.sessions.create(
+        agent="agent_x",
+        environment_id="env_x",
+        resources=initial_resources,
+    )
+    assert state.sandbox[created.id].get("/mnt/session/uploads/.env") == (
+        original if started == "off" else None
+    )
+    original_resource_id = state.resources[created.id][0].id if started == "off" else None
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant_id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
         value=mode,
         set_by=None,
         surface="cli",
     )
     await db_session.commit()
-    sent: list[dict[str, Any]] = []
     await run_turn(
-        anthropic=_build_client(_idle_events(), send_capture=sent, terminal_less_script=resume),
+        anthropic=client,
         agent_id="agent_x",
         environment_id="env_x",
         trigger_message="next step",
         agent_uuid=agent_uuid,
         session_factory=db_session_factory,
-        session_id=_SESSION_ID,
+        session_id=created.id,
         step=headless_runner.StepTurn(
             tools=StepTools(),
             decide=lambda base: base,
@@ -2269,9 +2311,14 @@ async def test_continued_workflow_step_gets_key_notice_only_for_a_new_on_turn(
             resume=resume,
         ),
     )
+    sent = [event for _, events in state.sent_batches for event in events]
     message = str(sent)
     assert ("gh_pat" in message) is notice
     assert "older-secret" not in message
+    mounted = state.sandbox[created.id].get("/mnt/session/uploads/.env")
+    assert mounted == (original if not notice else None)
+    if started == "off" and mode in ("off", "shadow"):
+        assert state.resources[created.id][0].id == original_resource_id
 
 
 async def test_a_workflow_step_session_is_stamped_and_settles_through_usage_recording(

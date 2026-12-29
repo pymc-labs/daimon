@@ -7,6 +7,7 @@ from io import StringIO
 from typing import cast
 from uuid import UUID
 
+import httpx
 import pytest
 from daimon.adapters.cli import main as main_mod
 from daimon.adapters.cli.run import command
@@ -22,6 +23,7 @@ from daimon.testing.factories import make_tenant, make_thread_session
 from daimon.testing.shared_helpers import NOW
 from mux.contracts.ids import Scope
 from mux.errors import ScopeViolation
+from mux.testing.drivers.anthropic.ma_models import ma_session
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -103,6 +105,11 @@ async def test_cli_scope_drives_a_real_turn(
     deadline = datetime.now(UTC) + timedelta(seconds=30)
     transport = ScriptedTransport()
     transport.queue(
+        ScriptedReply(
+            "GET",
+            "/v1/sessions/session1",
+            httpx.Response(200, json=ma_session(id="session1").model_dump(mode="json")),
+        ),
         ScriptedReply.stream(
             "/v1/sessions/session1/events/stream",
             [
@@ -132,7 +139,7 @@ async def test_cli_scope_drives_a_real_turn(
     assert [entry["reason"] for entry in logs if entry["event"] == "turn.billing_exempt"] == [
         "cli-operator-run"
     ]
-    assert sm.calls == 1
+    assert sm.calls == 2
     transport.assert_consumed()
 
 
@@ -166,6 +173,13 @@ async def test_cli_mux_threads_the_real_scope_deadline_and_exempt_billing(
 
     monkeypatch.setattr(command, "run_turn", driver)
     transport = ScriptedTransport()
+    transport.queue(
+        ScriptedReply(
+            "GET",
+            "/v1/sessions/session1",
+            httpx.Response(200, json=ma_session(id="session1").model_dump(mode="json")),
+        )
+    )
     rt = runtime(transport, Sessionmaker(db_session_factory))
     deadline = NOW + timedelta(minutes=20)
     async with rt.anthropic:
@@ -183,7 +197,7 @@ async def test_cli_mux_threads_the_real_scope_deadline_and_exempt_billing(
     )
     assert captured["deadline"] is deadline
     assert captured["billing"] == BillingExempt(reason="cli-operator-run")
-    assert transport.requests == []
+    transport.assert_consumed()
 
 
 # Decision D2: `daimon run` acts only inside the CLI's own tenant. A session
@@ -198,6 +212,11 @@ def idle_transport(session_id: str) -> ScriptedTransport:
 
     transport = ScriptedTransport()
     transport.queue(
+        ScriptedReply(
+            "GET",
+            f"/v1/sessions/{session_id}",
+            httpx.Response(200, json=ma_session(id=session_id).model_dump(mode="json")),
+        ),
         ScriptedReply.stream(
             f"/v1/sessions/{session_id}/events/stream",
             [

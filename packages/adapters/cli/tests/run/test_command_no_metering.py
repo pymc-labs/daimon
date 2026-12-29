@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import httpx
 import structlog.testing
 from anthropic.types.beta.sessions.beta_managed_agents_session_end_turn import (
     BetaManagedAgentsSessionEndTurn,
@@ -32,6 +33,7 @@ from mux.testing.drivers.anthropic.ma import (
     send_events_response,
     sse_response,
 )
+from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.adapters.cli.tests.run.conftest import (
@@ -78,6 +80,13 @@ async def test_cli_turn_writes_no_usage_events(
     idle_event_dict = idle_event.model_dump(mode="json")
 
     router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/sessions/test-session-abc",
+        lambda _request, _match: httpx.Response(
+            200, json=ma_session(id="test-session-abc").model_dump(mode="json")
+        ),
+    )
     router.add(
         "GET",
         r"/v1/sessions/[^/]+/events/stream",

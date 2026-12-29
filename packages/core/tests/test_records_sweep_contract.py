@@ -61,6 +61,7 @@ PORT_ALLOWED = {
     "core/daimon/core/output_ports_compat.py": SESSIONS,
     "core/daimon/core/workspace_ports_compat.py": SESSIONS,
     "core/daimon/core/session_preparation.py": SESSIONS,
+    "core/daimon/core/session_update_ops.py": SESSIONS,
     "core/daimon/core/turn/": SESSIONS,
     "core/daimon/core/headless_runner.py": SESSIONS,
     "core/daimon/core/long_jobs_ma.py": SESSIONS,
