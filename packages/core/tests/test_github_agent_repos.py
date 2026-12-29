@@ -31,7 +31,7 @@ from daimon.core.stores.github_panel_grants import (
 )
 from daimon.testing.factories import make_tenant
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 DEFAULT = DeploymentDefault()
 INSTALLATION = 77
@@ -485,28 +485,30 @@ async def test_read_only_confirmation_still_connects_the_working_repo_with_write
 
 @pytest.mark.asyncio
 async def test_pinned_agent_refuses_a_server_wide_grant_but_takes_its_own(
-    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession], db_clean: None,
 ) -> None:
-    world = await _world(db_session)
-    team_a = world.agent("ma_team_a")
-    await _server_wide(db_session, world, 102)
-    await github_access.stage_grant(
-        db_session,
-        tenant_id=world.tenant_id,
-        agent_id=team_a,
-        repo_id=102,
-        baseline_access="read",
-        ceiling_access="read",
-        granted_by_account_id=world.admin_id,
-    )
-    with pytest.raises(github_connect.PinnedAgentConnectionError):
-        await github_connect.require_app_eligible_agent(
-            db_session, tenant_id=world.tenant_id, agent_id=team_a, agent_name="TeamA"
+    async with committing_sessionmaker.begin() as db_session:
+        world = await _world(db_session)
+        team_a = world.agent("ma_team_a")
+        await _server_wide(db_session, world, 102)
+        await github_access.stage_grant(
+            db_session,
+            tenant_id=world.tenant_id,
+            agent_id=team_a,
+            repo_id=102,
+            baseline_access="read",
+            ceiling_access="read",
+            granted_by_account_id=world.admin_id,
         )
-    await github_access.remove_grant(
-        db_session, tenant_id=world.tenant_id, agent_id=team_a, repo_id=102
-    )
-    assert await _connect_with(db_session, world, requester_id=world.member_id)
+        with pytest.raises(github_connect.PinnedAgentConnectionError):
+            await github_connect.require_app_eligible_agent(
+                db_session, tenant_id=world.tenant_id, agent_id=team_a, agent_name="TeamA"
+            )
+        await github_access.remove_grant(
+            db_session, tenant_id=world.tenant_id, agent_id=team_a, repo_id=102
+        )
+    async with committing_sessionmaker.begin() as db_session:
+        assert await _connect_with(db_session, world, requester_id=world.member_id)
 
 
 @pytest.mark.asyncio

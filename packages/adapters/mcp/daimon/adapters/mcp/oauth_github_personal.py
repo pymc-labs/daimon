@@ -9,7 +9,9 @@ import logging
 import secrets
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from datetime import UTC, datetime
+from typing import Literal
 from urllib.parse import urlencode
 
 import httpx
@@ -18,24 +20,34 @@ from daimon.adapters.mcp.branded_pages import branded_page
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.github_request_delivery import deliver_private_request_card
 from daimon.adapters.mcp.web_icons import icon
+from daimon.core._models import GitHubAccessRequest
 from daimon.core.config import Settings
+from daimon.core.db_transient import sqlstate
 from daimon.core.features.staged import github_person_mode
-from daimon.core.github_app_session import effective_repo_state
 from daimon.core.github_connect_views import host_cookie
 from daimon.core.github_credentials import decrypt_token, encrypt_token
+from daimon.core.github_person_answers import reach_for_request
+from daimon.core.github_person_decisions import decide_request
 from daimon.core.github_request_cards import RequestCard
-from daimon.core.stores.github_access import list_authorized_repos
+from daimon.core.stores.github_access import (
+    admissible_grant_rows,
+    read_person_request_facts_in_session,
+    request_repositories,
+)
 from daimon.core.stores.github_access_requests import (
     AccessRequest,
     get_delivery,
     list_asker_requests,
-    ready_and_continue_outcome,
-    resume_settled,
+    ready_and_continue,
 )
 from daimon.core.stores.github_links import save_verified_link, verified_platform_account
-from daimon.core.stores.github_person_identity import GitHubNumberHeld
+from daimon.core.stores.github_lock_order import acquire_github_locks
+from daimon.core.stores.github_person_identity import GitHubIdentity, GitHubNumberHeld
+from daimon.core.stores.github_person_identity import resolve as resolve_identity
 from daimon.core.stores.github_personal_links import digest, find_by_state, get_intent, mint_link
 from daimon.core.stores.security_audit import append_event
+from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
@@ -80,52 +92,107 @@ def _back(platform: str, workspace_id: str) -> str:
     return "In Slack, run <code>/github</code>."
 
 
-async def _resume_linked_requests(
+LinkedOutcome = Literal["resumed", "checking", "no_access", "ask_again", "gone"]
+
+
+async def _decide_linked_request(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
     settings: Settings,
     fernet: MultiFernet,
     tenant_id: uuid.UUID,
     account_id: uuid.UUID,
-    pending: list[AccessRequest],
-) -> tuple[list[AccessRequest], set[uuid.UUID], set[uuid.UUID]]:
-    async with sessionmaker() as session:
-        repos = await list_authorized_repos(session, tenant_id=tenant_id)
-    by_name = {repo.repo_full_name.casefold(): repo.repo_id for repo in repos}
-    ready: set[uuid.UUID] = set()
-    mode_refused: set[uuid.UUID] = set()
-    for request in pending:
+    request: AccessRequest,
+    linked_identity: GitHubIdentity | None,
+) -> LinkedOutcome:
+    """Retry a snapshot aborted by a simultaneous switch commit."""
+    if request.waits_for == "person":
+        with suppress(httpx.HTTPError):
+            await reach_for_request(
+                sessionmaker,
+                settings,
+                fernet,
+                tenant_id,
+                request.agent_id,
+                account_id,
+                wait=0,
+            )
+    for attempt in range(3):
         try:
-            state = await effective_repo_state(
+            return await _commit_linked_request(
                 sessionmaker,
                 tenant_id=tenant_id,
-                agent_id=request.agent_id,
                 account_id=account_id,
-                config=settings.github_app,
-                fernet=fernet,
+                request=request,
+                linked_identity=linked_identity,
             )
-        except (ValueError, httpx.HTTPError):
-            continue
-        available = {name.removeprefix("https://github.com/").casefold() for name in state.urls}
-        if not all(name.casefold() in available for name in request.repo_names):
-            continue
-        if request.required_ability == "write" and not all(
-            state.permissions.get(by_name.get(name.casefold(), -1), {}).get("contents") == "write"
-            for name in request.repo_names
-        ):
-            continue
-        async with sessionmaker.begin() as session:
-            outcome = await ready_and_continue_outcome(
+        except DBAPIError as error:
+            if sqlstate(error) not in ("40001", "40P01") or attempt == 2:
+                raise
+    raise AssertionError("unreachable snapshot retry")
+
+
+async def _commit_linked_request(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    request: AccessRequest,
+    linked_identity: GitHubIdentity | None,
+) -> LinkedOutcome:
+    """Commit one outcome from a snapshot under the workspace and grant locks."""
+    async with sessionmaker.begin() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
+        locked = await acquire_github_locks(
+            session,
+            tenant_id=tenant_id,
+            request_query=select(GitHubAccessRequest).where(
+                GitHubAccessRequest.id == request.id,
+                GitHubAccessRequest.tenant_id == tenant_id,
+            ),
+        )
+        row = locked.requests[0] if locked.requests else None
+        if row is None or row.status not in ("open", "waiting_github"):
+            return "gone"
+        # A second transaction reads all decision facts in one repeatable snapshot.
+        # The outer transaction holds the switch and grants through its commit.
+        if row.waits_for == "person":
+            facts = await read_person_request_facts_in_session(
                 session,
                 tenant_id=tenant_id,
-                request_id=request.id,
-                allowed_modes=frozenset(("off", "shadow")),
+                agent_id=row.agent_id,
+                account_id=account_id,
+                repo_name=row.repo_names[0],
+                expected_mode="on",
+                expected_identity=linked_identity,
             )
-            if outcome == "ready":
-                ready.add(request.id)
-            elif outcome == "mode_changed":
-                mode_refused.add(request.id)
-    return pending, ready, mode_refused
+            if facts.mode == "on":
+                outcome = decide_request(
+                    person=facts.person,
+                    agent_has_repo=facts.connected is not None and facts.grant is not None,
+                    workspace_limit=facts.connected.max_access if facts.connected else "write",
+                    grant_ceiling=facts.grant.ceiling_access if facts.grant else "write",
+                    own_level=facts.own_level,
+                )
+                if outcome == "person_wait":
+                    return "checking"
+        else:
+            if await github_person_mode(session, tenant_id, row.agent_id) == "on":
+                return "ask_again"
+            reach = await request_repositories(
+                session, tenant_id=tenant_id, agent_id=row.agent_id, asker=account_id
+            )
+            accepted, _ = admissible_grant_rows(reach.rows)
+            available = {repo.repo_full_name.casefold(): profile for _, repo, profile in accepted}
+            if not all(
+                (profile := available.get(name.casefold())) is not None
+                and (row.required_ability != "write" or profile == "write")
+                for name in row.repo_names
+            ):
+                return "no_access"
+        resumed = await ready_and_continue(session, tenant_id=tenant_id, request_id=row.id)
+        return "resumed" if resumed else "gone"
 
 
 def _linked_request_card(
@@ -151,17 +218,6 @@ def _linked_request_card(
         ),
         True,
     )
-
-
-def _split_linked_requests(
-    pending: list[AccessRequest], modes: dict[uuid.UUID, str]
-) -> tuple[list[AccessRequest], set[uuid.UUID]]:
-    """Keep old admin waits on their old sign-in path after a switch change."""
-    main_rows = [row for row in pending if row.waits_for is None and modes[row.agent_id] != "on"]
-    ask_again_ids = {
-        row.id for row in pending if row.waits_for is None and modes[row.agent_id] == "on"
-    }
-    return main_rows, ask_again_ids
 
 
 def _linked_page_message(
@@ -558,6 +614,7 @@ def build_personal_link_routes(
                     refresh_expires_in=refresh_expires_in,
                     fernet=fernet,
                 )
+                linked_identity = await resolve_identity(session, account_id=intent.account_id)
                 intent.phase = "used"
                 await append_event(
                     session,
@@ -580,31 +637,21 @@ def build_personal_link_routes(
             pending = await list_asker_requests(
                 session, tenant_id=intent.tenant_id, account_id=intent.account_id
             )
-            modes = {
-                row.agent_id: await github_person_mode(session, intent.tenant_id, row.agent_id)
-                for row in pending
-            }
-        main_rows, ask_again_ids = _split_linked_requests(pending, modes)
-        _, main_resumed, mode_refused_ids = await _resume_linked_requests(
-            sessionmaker,
-            settings=settings,
-            fernet=fernet,
-            tenant_id=intent.tenant_id,
-            account_id=intent.account_id,
-            pending=main_rows,
-        )
-        ask_again_ids |= mode_refused_ids
-        main_rows = [row for row in main_rows if row.id not in mode_refused_ids]
-        _, person_resumed = await resume_settled(
-            sessionmaker, settings, fernet, intent.tenant_id, intent.account_id
-        )
-        resumed_ids = main_resumed | person_resumed
-        checking_ids = {
-            row.id for row in pending if row.waits_for == "person" and row.id not in resumed_ids
+        outcomes = {
+            waiting.id: await _decide_linked_request(
+                sessionmaker,
+                settings=settings,
+                fernet=fernet,
+                tenant_id=intent.tenant_id,
+                account_id=intent.account_id,
+                request=waiting,
+                linked_identity=linked_identity,
+            )
+            for waiting in pending
         }
         if runtime is not None:
             for waiting in pending:
-                if waiting.id in ask_again_ids:
+                if outcomes[waiting.id] in ("ask_again", "gone"):
                     continue
                 async with sessionmaker() as session:
                     delivery = await get_delivery(
@@ -616,7 +663,7 @@ def build_personal_link_routes(
                 if delivery is None or delivery.message_id is None:
                     continue
                 card, needs_link = _linked_request_card(
-                    waiting, login=login, resumed=waiting.id in resumed_ids
+                    waiting, login=login, resumed=outcomes[waiting.id] == "resumed"
                 )
                 link_url: str | None = None
                 if needs_link:
@@ -642,10 +689,10 @@ def build_personal_link_routes(
                 )
         message = _linked_page_message(
             login,
-            continuing=bool(resumed_ids),
-            checking=bool(checking_ids),
-            no_access=bool(main_rows),
-            ask_again=bool(ask_again_ids),
+            continuing="resumed" in outcomes.values(),
+            checking="checking" in outcomes.values(),
+            no_access="no_access" in outcomes.values(),
+            ask_again="ask_again" in outcomes.values(),
         )
         response = _page(
             message,

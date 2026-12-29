@@ -236,9 +236,21 @@ def test_cli_pair_command_calls_the_same_resumer() -> None:
         for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name == "_run_people_command"
     )
-    assert any(
-        isinstance(node, ast.Call)
+    calls = [
+        node
+        for node in ast.walk(command)
+        if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and node.func.id == "resume_settled"
+    ]
+    assert len(calls) == 1
+    guards = [
+        node
         for node in ast.walk(command)
-    )
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and isinstance(node.test.left, ast.Name)
+        and node.test.left.id == "target"
+        and any(isinstance(item, ast.IsNot) for item in node.test.ops)
+    ]
+    assert len(guards) == 1 and calls[0] in list(ast.walk(guards[0]))

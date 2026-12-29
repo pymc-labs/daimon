@@ -18,10 +18,10 @@ from daimon.core._models import (
     GitHubAccessRequest,
     GitHubAccessRequestDelivery,
     PlatformPrincipal,
-    Tenant,
 )
 from daimon.core.config import Settings
 from daimon.core.db import allow_provider_lock_wait
+from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
@@ -42,7 +42,7 @@ async def lock_request_mode(
     """Hold the switch revision through the continuation's commit."""
     from daimon.core.features.staged import github_person_mode
 
-    await lock_request_switch(session, tenant_id=tenant_id)
+    await acquire_github_locks(session, tenant_id=tenant_id, workspace="share")
     return await github_person_mode(session, tenant_id, agent_id)
 
 
@@ -52,7 +52,7 @@ async def lock_request_switch(session: AsyncSession, *, tenant_id: uuid.UUID) ->
     A transaction that also writes a feature takes this row FOR UPDATE first;
     read-only mode checks take FOR SHARE here and never upgrade that lock.
     """
-    await session.scalar(select(Tenant.id).where(Tenant.id == tenant_id).with_for_update(read=True))
+    await acquire_github_locks(session, tenant_id=tenant_id, workspace="share")
 
 
 def _thread_lock_key(
@@ -175,22 +175,26 @@ async def request_access(
     account = await session.get(Account, requester_account_id)
     if account is None or account.tenant_id != tenant_id:
         raise ValueError("GitHub requests are unavailable here.")
+    await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
     key = _thread_lock_key(tenant_id, platform, thread_id, requester_account_id, agent_id)
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
     )
-    row = await session.scalar(
-        select(GitHubAccessRequest)
-        .where(
-            GitHubAccessRequest.tenant_id == tenant_id,
-            GitHubAccessRequest.platform == platform,
-            GitHubAccessRequest.thread_id == thread_id,
-            GitHubAccessRequest.requester_account_id == requester_account_id,
-            GitHubAccessRequest.agent_id == agent_id,
-            GitHubAccessRequest.status.in_(_ACTIVE),
-        )
-        .with_for_update()
+    locked = await acquire_github_locks(
+        session,
+        tenant_id=tenant_id,
+        request_query=(
+            select(GitHubAccessRequest).where(
+                GitHubAccessRequest.tenant_id == tenant_id,
+                GitHubAccessRequest.platform == platform,
+                GitHubAccessRequest.thread_id == thread_id,
+                GitHubAccessRequest.requester_account_id == requester_account_id,
+                GitHubAccessRequest.agent_id == agent_id,
+                GitHubAccessRequest.status.in_(_ACTIVE),
+            )
+        ),
     )
+    row = locked.requests[0] if locked.requests else None
     if row is not None and row.expires_at <= current:
         row.status = "expired"
         row.updated_at = current
@@ -388,7 +392,12 @@ async def list_waiting(
 async def cancel_request(
     session: AsyncSession, *, tenant_id: uuid.UUID, request_id: uuid.UUID, account_id: uuid.UUID
 ) -> bool:
-    row = await session.get(GitHubAccessRequest, request_id, with_for_update=True)
+    locked = await acquire_github_locks(
+        session,
+        tenant_id=tenant_id,
+        request_query=select(GitHubAccessRequest).where(GitHubAccessRequest.id == request_id),
+    )
+    row = locked.requests[0] if locked.requests else None
     if (
         row is None
         or row.tenant_id != tenant_id
@@ -411,7 +420,12 @@ async def set_status(
     now: datetime | None = None,
 ) -> bool:
     current = now or datetime.now(UTC)
-    row = await session.get(GitHubAccessRequest, request_id, with_for_update=True)
+    locked = await acquire_github_locks(
+        session,
+        tenant_id=tenant_id,
+        request_query=select(GitHubAccessRequest).where(GitHubAccessRequest.id == request_id),
+    )
+    row = locked.requests[0] if locked.requests else None
     if row is None or row.tenant_id != tenant_id or row.status != expected:
         return False
     if row.expires_at <= current and status not in ("expired", "cancelled"):
@@ -432,7 +446,12 @@ async def decline_admin_request(
     now: datetime | None = None,
 ) -> bool:
     """Decline only an admin wait, after checking the locked row's kind."""
-    row = await session.get(GitHubAccessRequest, request_id, with_for_update=True)
+    locked = await acquire_github_locks(
+        session,
+        tenant_id=tenant_id,
+        request_query=select(GitHubAccessRequest).where(GitHubAccessRequest.id == request_id),
+    )
+    row = locked.requests[0] if locked.requests else None
     if row is None or row.tenant_id != tenant_id:
         return False
     require_admin_wait(row)
@@ -462,18 +481,21 @@ async def retire_open_request(
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
     )
-    row = await session.scalar(
-        select(GitHubAccessRequest)
-        .where(
-            GitHubAccessRequest.tenant_id == tenant_id,
-            GitHubAccessRequest.platform == platform,
-            GitHubAccessRequest.thread_id == thread_id,
-            GitHubAccessRequest.requester_account_id == requester_account_id,
-            GitHubAccessRequest.agent_id == agent_id,
-            GitHubAccessRequest.status.in_(_ACTIVE),
-        )
-        .with_for_update()
+    locked = await acquire_github_locks(
+        session,
+        tenant_id=tenant_id,
+        request_query=(
+            select(GitHubAccessRequest).where(
+                GitHubAccessRequest.tenant_id == tenant_id,
+                GitHubAccessRequest.platform == platform,
+                GitHubAccessRequest.thread_id == thread_id,
+                GitHubAccessRequest.requester_account_id == requester_account_id,
+                GitHubAccessRequest.agent_id == agent_id,
+                GitHubAccessRequest.status.in_(_ACTIVE),
+            )
+        ),
     )
+    row = locked.requests[0] if locked.requests else None
     if row is None:
         return False
     row.status = "cancelled"
@@ -514,6 +536,7 @@ async def ready_and_continue_outcome(
     current = now or datetime.now(UTC)
     current_mode = None
     if allowed_modes is not None:
+        await acquire_github_locks(session, tenant_id=tenant_id, workspace="share")
         agent_id = await session.scalar(
             select(GitHubAccessRequest.agent_id).where(
                 GitHubAccessRequest.id == request_id,
@@ -523,7 +546,12 @@ async def ready_and_continue_outcome(
         if agent_id is None:
             return "not_ready"
         current_mode = await lock_request_mode(session, tenant_id=tenant_id, agent_id=agent_id)
-    row = await session.get(GitHubAccessRequest, request_id, with_for_update=True)
+    locked = await acquire_github_locks(
+        session,
+        tenant_id=tenant_id,
+        request_query=select(GitHubAccessRequest).where(GitHubAccessRequest.id == request_id),
+    )
+    row = locked.requests[0] if locked.requests else None
     if row is None or row.tenant_id != tenant_id or row.status not in _ACTIVE:
         return "not_ready"
     if row.expires_at <= current:
@@ -585,8 +613,10 @@ async def claim_due_expiry_group(
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
     )
-    rows = await session.scalars(
-        select(GitHubAccessRequest)
+    locked = await acquire_github_locks(
+        session,
+        tenant_id=tenant_id,
+        request_query=select(GitHubAccessRequest)
         .where(
             GitHubAccessRequest.tenant_id == tenant_id,
             GitHubAccessRequest.platform == platform,
@@ -595,10 +625,9 @@ async def claim_due_expiry_group(
             GitHubAccessRequest.expiry_notice_sent_at.is_(None),
             GitHubAccessRequest.status.in_((*_ACTIVE, "expired")),
         )
-        .order_by(GitHubAccessRequest.expires_at, GitHubAccessRequest.id)
-        .with_for_update()
+        .order_by(GitHubAccessRequest.expires_at, GitHubAccessRequest.id),
     )
-    group = list(rows)
+    group = list(locked.requests)
     for row in group:
         row.status = "expired"
         row.updated_at = now
@@ -665,7 +694,12 @@ async def shared_card_mention_allowed(session: AsyncSession, *, request: AccessR
 async def record_shared_card(
     session: AsyncSession, *, request: AccessRequest, message_id: str, mentioned: bool
 ) -> None:
-    row = await session.get(GitHubAccessRequest, request.id, with_for_update=True)
+    locked = await acquire_github_locks(
+        session,
+        tenant_id=request.tenant_id,
+        request_query=select(GitHubAccessRequest).where(GitHubAccessRequest.id == request.id),
+    )
+    row = locked.requests[0] if locked.requests else None
     if row is None or row.tenant_id != request.tenant_id:
         return
     row.admin_card_message_id = message_id
@@ -682,7 +716,12 @@ async def record_delivery(
     platform_user_id: str,
     message_id: str,
 ) -> bool:
-    request = await session.get(GitHubAccessRequest, request_id, with_for_update=True)
+    locked = await acquire_github_locks(
+        session,
+        tenant_id=tenant_id,
+        request_query=select(GitHubAccessRequest).where(GitHubAccessRequest.id == request_id),
+    )
+    request = locked.requests[0] if locked.requests else None
     recipient = await session.get(Account, recipient_account_id)
     if (
         request is None

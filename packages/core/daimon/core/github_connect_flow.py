@@ -85,11 +85,11 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import github_access, github_app_installations, github_connect
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import AccountIdentityRow, Role
-from daimon.core.stores.feature_values import lock_tenant
 from daimon.core.stores.github_access import list_agent_repos
 from daimon.core.stores.github_follow_org import FEATURE_KEY as FOLLOW_ORG_FEATURE
 from daimon.core.stores.github_follow_org import agent_follows
 from daimon.core.stores.github_installation_reconciliation import enqueue as enqueue_reconciliation
+from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.github_request_actions import (
     finish_confirmed_requests,
     lock_confirmed_request_repos,
@@ -966,11 +966,15 @@ class GitHubConnectFlow:
                     return _error(_NO_LONGER_MANAGES, 403, retry_confirm_url)
             try:
                 async with self._sessionmaker.begin() as session:
+                    await acquire_github_locks(
+                        session, tenant_id=invitation.tenant_id, workspace="share", grants=True
+                    )
                     prelocked_request_ids = await lock_confirmed_request_repos(
                         session,
                         tenant_id=invitation.tenant_id,
                         approved_by_account_id=invitation.requester_account_id,
                         extra_repo_ids={repo.repo_id for repo in repos},
+                        workspace="share",
                     )
                     saved = await github_connect.confirm(
                         session,
@@ -1422,14 +1426,26 @@ class GitHubConnectFlow:
                     transaction_requester is None or transaction_requester.role is not Role.ADMIN
                 ):
                     return _error("Ask an admin to turn this on.", 403)
-                if follow_id is not None:
-                    await lock_tenant(session, invitation.tenant_id)
+                workspace_lock = (
+                    "write"
+                    if follow_id is not None
+                    else "share"
+                    if repos or working_choice != "keep"
+                    else "key_share"
+                )
+                await acquire_github_locks(
+                    session,
+                    tenant_id=invitation.tenant_id,
+                    workspace=workspace_lock,
+                    grants=True,
+                )
                 save_stage = "lock_requests"
                 prelocked_request_ids = await lock_confirmed_request_repos(
                     session,
                     tenant_id=invitation.tenant_id,
                     approved_by_account_id=invitation.requester_account_id,
-                    extra_repo_ids={repo.repo_id for repo in repos},
+                    extra_repo_ids=set(old) | {repo.repo_id for repo in repos},
+                    workspace=workspace_lock,
                 )
                 save_stage = "confirm"
                 saved = await github_connect.confirm(

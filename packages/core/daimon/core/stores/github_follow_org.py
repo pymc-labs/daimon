@@ -43,6 +43,7 @@ from daimon.core.stores import github_access
 from daimon.core.stores.feature_values import list_agent_rows_with_value
 from daimon.core.stores.github_app_installations import lock_for_reconciliation
 from daimon.core.stores.github_connect import RepoConfirmation, write_repo_confirmation
+from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.tenants import get_tenant
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -300,11 +301,14 @@ async def _follow_in_tenant(
         return
     # Lock order: tenant, repository ids ascending, then the installation (as the connect
     # page's save takes them), then each agent ascending inside `stage_grant`.
-    await github_access.lock_tenant_grants(session, tenant_id=tenant_id)
-    await github_access.lock_repo_grants_batch(
+    await acquire_github_locks(
         session,
         tenant_id=tenant_id,
-        repo_ids={repo.repo_id for gap in gaps.values() for repo in gap if repo.repo_id},
+        workspace="share",
+        grants=True,
+        repository_ids=frozenset(
+            repo.repo_id for gap in gaps.values() for repo in gap if repo.repo_id
+        ),
     )
     installation = await lock_for_reconciliation(session, installation_id=installation_id)
     if installation is None:

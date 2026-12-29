@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
+import asyncpg
 import httpx
 import pytest
 from cryptography.fernet import Fernet
@@ -51,55 +52,122 @@ from daimon.testing.factories import (
 from daimon.testing.hang_limit import hang_limit
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.routing import Route
 
 
 class _PausedContinuationSession:
-    def __init__(
-        self, session: AsyncSession, entered: asyncio.Event, release: asyncio.Event
-    ) -> None:
+    def __init__(self, session: AsyncSession, pauses: _PausedContinuationSessions) -> None:
         self.session = session
-        self.entered = entered
-        self.release = release
+        self.pauses = pauses
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.session, name)
 
     async def scalar(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
-        if "SELECT github_access_requests.agent_id" in str(
-            statement
-        ) and "FROM github_access_requests" in str(statement):
-            self.entered.set()
-            await self.release.wait()
+        if "FROM tenants" in str(statement) and "FOR UPDATE" in str(statement):
+            self.pauses.workspace_seen = True
+            if self.pauses.pause_at in ("before_workspace", "during_workspace"):
+                await self.pauses.pause()
         return await self.session.scalar(statement, *args, **kwargs)
+
+    async def scalars(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        sql = str(statement)
+        if "FROM github_access_requests" in sql and "FOR UPDATE" in sql:
+            self.pauses.row_reads += 1
+            if self.pauses.pause_at == "before_request" and self.pauses.row_reads == 1:
+                await self.pauses.pause()
+            if self.pauses.pause_at == "before_continuation" and self.pauses.row_reads == 2:
+                await self.pauses.pause()
+        if (
+            self.pauses.pause_at == "before_mode"
+            and self.pauses.row_reads >= 1
+            and "FROM feature_values" in sql
+        ):
+            await self.pauses.pause()
+        return await self.session.scalars(statement, *args, **kwargs)
+
+    async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        sql = str(statement)
+        if self.pauses.pause_at == "before_snapshot" and sql.startswith(
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+        ):
+            await self.pauses.pause()
+        if (
+            self.pauses.pause_at == "before_grants"
+            and self.pauses.workspace_seen
+            and args
+            and isinstance(args[0], dict)
+            and str(args[0].get("key", "")).startswith("github-tenant-grants:")
+        ):
+            await self.pauses.pause()
+        if (
+            self.pauses.pause_at == "before_repo_read"
+            and self.pauses.row_reads >= 1
+            and "FROM agent_github_grants" in sql
+        ):
+            await self.pauses.pause()
+        return await self.session.execute(statement, *args, **kwargs)
 
 
 class _PausedContinuationSessions:
-    def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(self, sessions: async_sessionmaker[AsyncSession], pause_at: str) -> None:
         self.sessions = sessions
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
+        self.pause_at = pause_at
+        self.workspace_seen = False
+        self.row_reads = 0
+        self.paused_once = False
+
+    async def pause(self) -> None:
+        if self.paused_once:
+            return
+        self.paused_once = True
+        self.entered.set()
+        await self.release.wait()
 
     @asynccontextmanager
     async def __call__(self) -> AsyncIterator[_PausedContinuationSession]:
         async with self.sessions() as session:
-            yield _PausedContinuationSession(session, self.entered, self.release)
+            yield _PausedContinuationSession(session, self)
 
     @asynccontextmanager
     async def begin(self) -> AsyncIterator[_PausedContinuationSession]:
         async with self.sessions.begin() as session:
-            yield _PausedContinuationSession(session, self.entered, self.release)
+            yield _PausedContinuationSession(session, self)
+            if self.pause_at == "before_commit" and self.row_reads >= 1:
+                await self.pause()
+
+
+_EARLY_PAUSES = ("before_snapshot", "before_workspace", "during_workspace")
+_LOCKED_PAUSES = ("before_grants", "before_request", "before_mode", "before_commit")
+_OFF_ONLY_PAUSES = ("before_repo_read", "before_continuation")
+_SIGN_IN_RACES = [("none", True, "before_workspace")] + [
+    (direction, stored, pause)
+    for direction in ("off_to_on", "on_to_off")
+    for stored in (True, False)
+    for pause in _EARLY_PAUSES
+    + _LOCKED_PAUSES
+    + (_OFF_ONLY_PAUSES if direction == "off_to_on" else ())
+]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("flip_off_to_on", [False, True])
+@pytest.mark.parametrize(("mode_change", "stored_access", "pause_at"), _SIGN_IN_RACES)
 async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
+    db_committing_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
-    flip_off_to_on: bool,
+    mode_change: str,
+    stored_access: bool,
+    pause_at: str,
 ) -> None:
+    flip_requested = mode_change != "none"
+    decision_is_on = (
+        mode_change == "off_to_on" if pause_at in _EARLY_PAUSES else mode_change == "on_to_off"
+    )
     key = Fernet.generate_key().decode()
     settings = Settings(
         database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
@@ -138,7 +206,7 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
             tenant_id=tenant.id,
             target=FeatureTarget("agent", agent_id="off-agent"),
             key="github_user_access",
-            value="off",
+            value="on" if mode_change == "on_to_off" else "off",
             set_by=None,
             surface="cli",
         )
@@ -160,16 +228,17 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
         await make_github_repo_facts(
             session, tenant_id=tenant.id, repo_id=101, checked_at=datetime.now(UTC)
         )
-        await make_github_account_access(
-            session,
-            tenant_id=tenant.id,
-            account_id=account.id,
-            repo_id=101,
-            github_user_id=17,
-            checked_at=datetime.now(UTC),
-            level="write",
-        )
-        agents = ("off-agent",) if flip_off_to_on else ("off-agent", "shadow-agent", "on-agent")
+        if stored_access:
+            await make_github_account_access(
+                session,
+                tenant_id=tenant.id,
+                account_id=account.id,
+                repo_id=101,
+                github_user_id=17,
+                checked_at=datetime.now(UTC),
+                level="write",
+            )
+        agents = ("off-agent",) if flip_requested else ("off-agent", "shadow-agent", "on-agent")
         for name in agents:
             await make_agent_github_grant(
                 session,
@@ -179,7 +248,7 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
             )
         cases = (
             (("off-agent", None),)
-            if flip_off_to_on
+            if flip_requested
             else (
                 ("off-agent", None),
                 ("shadow-agent", None),
@@ -269,8 +338,8 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
     def factory() -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(api))
 
-    paused = _PausedContinuationSessions(committing_sessionmaker)
-    callback_sessions = paused if flip_off_to_on else committing_sessionmaker
+    paused = _PausedContinuationSessions(committing_sessionmaker, pause_at)
+    callback_sessions = paused if flip_requested else committing_sessionmaker
     runtime.session_factory = callback_sessions
     start, platform_callback, github_callback = build_personal_link_routes(
         settings=settings,
@@ -298,7 +367,7 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
         )
         assert verified.status_code == 307
         github_state = parse_qs(urlparse(verified.headers["location"]).query)["state"][0]
-        if flip_off_to_on:
+        if flip_requested:
             running = asyncio.create_task(
                 browser.get(
                     "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
@@ -307,26 +376,85 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
             try:
                 async with hang_limit("sign-in to reach continuation's mode check"):
                     await paused.entered.wait()
-                async with committing_sessionmaker.begin() as session:
-                    await set_feature_value(
-                        session,
-                        tenant_id=tenant.id,
-                        target=FeatureTarget("agent", agent_id="off-agent"),
-                        key="github_user_access",
-                        value="on",
-                        set_by=None,
-                        surface="cli",
+
+                async def flip_mode() -> None:
+                    async with committing_sessionmaker.begin() as session:
+                        if pause_at not in _EARLY_PAUSES:
+                            flip_pid.set_result(
+                                int(await session.scalar(text("SELECT pg_backend_pid()")))
+                            )
+                        await set_feature_value(
+                            session,
+                            tenant_id=tenant.id,
+                            target=FeatureTarget("agent", agent_id="off-agent"),
+                            key="github_user_access",
+                            value="off" if mode_change == "on_to_off" else "on",
+                            set_by=None,
+                            surface="cli",
+                        )
+
+                if pause_at == "during_workspace":
+                    async with committing_sessionmaker.begin() as writer:
+                        await set_feature_value(
+                            writer,
+                            tenant_id=tenant.id,
+                            target=FeatureTarget("agent", agent_id="off-agent"),
+                            key="github_user_access",
+                            value="off" if mode_change == "on_to_off" else "on",
+                            set_by=None,
+                            surface="cli",
+                        )
+                        writer_pid = int(await writer.scalar(text("SELECT pg_backend_pid()")))
+                        paused.release.set()
+                        watcher = await asyncpg.connect(
+                            dsn=db_committing_engine.url.set(
+                                drivername="postgresql"
+                            ).render_as_string(hide_password=False)
+                        )
+                        try:
+                            async with hang_limit("callback to wait on the switch update"):
+                                while not await watcher.fetchval(
+                                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE "
+                                    "$1::integer = ANY(pg_blocking_pids(pid)) "
+                                    "AND query LIKE '%FOR SHARE%')",
+                                    writer_pid,
+                                ):
+                                    assert not running.done(), "callback ended before lock release"
+                        finally:
+                            await watcher.close()
+                elif pause_at in ("before_snapshot", "before_workspace"):
+                    await flip_mode()
+                else:
+                    flip_pid: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+                    flip_task = asyncio.create_task(flip_mode())
+                    watcher = await asyncpg.connect(
+                        dsn=db_committing_engine.url.set(drivername="postgresql").render_as_string(
+                            hide_password=False
+                        )
                     )
+                    try:
+                        async with hang_limit("switch to wait for the callback's workspace lock"):
+                            pid = await flip_pid
+                            while not await watcher.fetchval(
+                                "SELECT cardinality(pg_blocking_pids($1::integer)) > 0", pid
+                            ):
+                                assert not flip_task.done(), (
+                                    "switch finished before callback commit"
+                                )
+                    finally:
+                        await watcher.close()
             finally:
                 paused.release.set()
             linked = await running
+            if pause_at not in _EARLY_PAUSES:
+                await flip_task
         else:
             linked = await browser.get(
                 "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
             )
         assert linked.status_code == 200
         assert (
-            "Ask again in your thread" if flip_off_to_on else "request is continuing"
+            "Ask again in your thread" if decision_is_on else "request is continuing"
         ) in linked.text
         repeated = await browser.get(
             "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
@@ -337,7 +465,7 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
             name: (await get_request(session, tenant_id=tenant.id, request_id=row_id)).status
             for name, row_id in saved.items()
         }
-        if flip_off_to_on:
+        if flip_requested and decision_is_on:
             assert statuses == {"off-agent": "open"}
             assert await get_continuation(session, idempotency_key=saved["off-agent"]) is None
             assert (
@@ -347,6 +475,9 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
                 )
                 == 1
             )
+        elif flip_requested:
+            assert statuses == {"off-agent": "ready"}
+            assert await get_continuation(session, idempotency_key=saved["off-agent"]) is not None
         else:
             assert statuses == {
                 "off-agent": "ready",
@@ -357,5 +488,5 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
             for name in ("off-agent", "shadow-agent", "on-agent"):
                 assert await get_continuation(session, idempotency_key=saved[name]) is not None
             assert await get_continuation(session, idempotency_key=saved["on-admin"]) is None
-    assert len(edits) == (0 if flip_off_to_on else 3)
+    assert len(edits) == (0 if flip_requested and decision_is_on else 1 if flip_requested else 3)
     assert all("Linked as @carlos" in text for text in edits)

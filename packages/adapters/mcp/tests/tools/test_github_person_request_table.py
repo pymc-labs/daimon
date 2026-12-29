@@ -11,10 +11,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from cryptography.fernet import Fernet
-from daimon.adapters.mcp.oauth_github_personal import (
-    _resume_linked_requests,  # pyright: ignore[reportPrivateUsage]
-)
 from daimon.adapters.mcp.tools.github_request_delivery import _discord_card, _slack_blocks
 from daimon.adapters.mcp.tools.github_requests import (
     _person_wait_card,
@@ -22,7 +18,6 @@ from daimon.adapters.mcp.tools.github_requests import (
     request_github_access_impl,
 )
 from daimon.core.config import DatabaseSettings, GithubAppSettings, McpSettings, Settings
-from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import FeatureTarget, Role
@@ -890,76 +885,3 @@ async def test_decision_snapshot_never_mixes_states_or_old_identity(
         async with committing_sessionmaker() as session:
             rows = await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
         assert all(row.waits_for is None for row in rows)
-
-
-async def test_sign_in_off_to_on_between_access_and_continuation_keeps_admin_wait(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-) -> None:
-    async with committing_sessionmaker.begin() as session:
-        tenant = await make_tenant(session, platform="discord")
-        account = await make_account(session, tenant=tenant)
-        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent")
-        await upsert(
-            session,
-            installation_id=71,
-            account_login="sample",
-            repo_full_names=["sample/repo"],
-        )
-        await make_tenant_github_repo(
-            session,
-            tenant_id=tenant.id,
-            repo_id=101,
-            full_name="sample/repo",
-            installation_id=71,
-        )
-        await make_agent_github_grant(session, tenant_id=tenant.id, agent_id=agent_id, repo_id=101)
-        request = await request_access(
-            session,
-            tenant_id=tenant.id,
-            requester_account_id=account.id,
-            requester_platform_user_id="person",
-            platform="discord",
-            parent_channel_id="room",
-            thread_id="thread",
-            agent_id=agent_id,
-            ma_agent_id="agent",
-            agent_name="Helper",
-            repo_name="sample/repo",
-            requested_work="Continue the task",
-            required_ability="write",
-            is_admin=False,
-        )
-    paused = _PausedDecisionSessions(committing_sessionmaker, pause_at="none", pause_begin_at=2)
-    running = asyncio.create_task(
-        _resume_linked_requests(
-            paused,  # type: ignore[arg-type]
-            settings=_settings(),
-            fernet=build_multifernet((Fernet.generate_key().decode(),)),
-            tenant_id=tenant.id,
-            account_id=account.id,
-            pending=[request],
-        )
-    )
-    try:
-        async with hang_limit("sign-in to prepare the continuation"):
-            await paused.entered.wait()
-        async with committing_sessionmaker.begin() as session:
-            await set_feature_value(
-                session,
-                tenant_id=tenant.id,
-                target=FeatureTarget("workspace"),
-                key="github_user_access",
-                value="on",
-                set_by=None,
-                surface="cli",
-            )
-    finally:
-        paused.release.set()
-    _, continued, mode_refused = await running
-    assert paused.begin_count == 2, "the pause must be at the continuation transaction"
-    assert continued == set()
-    assert mode_refused == {request.id}
-    async with committing_sessionmaker() as session:
-        saved = await get_request(session, tenant_id=tenant.id, request_id=request.id)
-        assert saved is not None and saved.status == "open"
-        assert await get_continuation(session, idempotency_key=request.id) is None

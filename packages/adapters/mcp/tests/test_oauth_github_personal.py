@@ -12,7 +12,6 @@ from cryptography.fernet import Fernet
 from daimon.adapters.mcp.oauth_github_personal import (
     _linked_page_message,  # pyright: ignore[reportPrivateUsage]
     _linked_request_card,  # pyright: ignore[reportPrivateUsage]
-    _split_linked_requests,  # pyright: ignore[reportPrivateUsage]
     build_personal_link_routes,
 )
 from daimon.core.config import (
@@ -95,13 +94,7 @@ async def test_sign_in_page_request_table(
         is_admin=False,
         waits_for=kind,  # type: ignore[arg-type]
     )
-    main_rows, ask_again_ids = _split_linked_requests([row], {agent_id: mode})
-    if kind is None and mode == "on":
-        assert main_rows == [] and ask_again_ids == {row.id}
-    elif kind is None:
-        assert main_rows == [row] and ask_again_ids == set()
-    else:
-        assert main_rows == [] and ask_again_ids == set()
+    ask_again = kind is None and mode == "on"
     if card_text is not None:
         card, link = _linked_request_card(row, login="carlos", resumed=resumed)
         assert card_text in card.text
@@ -110,8 +103,8 @@ async def test_sign_in_page_request_table(
         "carlos",
         continuing=resumed,
         checking=kind == "person" and not resumed,
-        no_access=bool(main_rows) and not resumed,
-        ask_again=bool(ask_again_ids),
+        no_access=kind is None and not resumed and not ask_again,
+        ask_again=ask_again,
     )
     assert page_text in message
 

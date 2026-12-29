@@ -680,114 +680,123 @@ async def test_ready_request_enqueues_one_unfinished_turn(db_session: AsyncSessi
 
 
 @pytest.mark.asyncio
-async def test_confirmed_connection_applies_one_admin_decision(db_session: AsyncSession) -> None:
+async def test_confirmed_connection_applies_one_admin_decision(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], db_clean: None
+) -> None:
     tenant_id, asker_id, admin_id, agent_id = (uuid.uuid4() for _ in range(4))
-    db_session.add(Tenant(id=tenant_id, platform="discord", external_id=str(tenant_id)))
-    await db_session.flush()
-    db_session.add(Account(id=asker_id, tenant_id=tenant_id, role="user"))
-    db_session.add(Account(id=admin_id, tenant_id=tenant_id, role="admin"))
-    await db_session.flush()
-    await github_app_installations.upsert(
-        db_session,
-        installation_id=700,
-        account_login="first",
-        repo_full_names=["first/repo"],
-    )
-    db_session.add(
-        TenantGitHubRepo(
-            tenant_id=tenant_id,
-            repo_id=700,
-            owner_id=7,
+    async with committing_sessionmaker.begin() as db_session:
+        db_session.add(Tenant(id=tenant_id, platform="discord", external_id=str(tenant_id)))
+        await db_session.flush()
+        db_session.add(Account(id=asker_id, tenant_id=tenant_id, role="user"))
+        db_session.add(Account(id=admin_id, tenant_id=tenant_id, role="admin"))
+        await db_session.flush()
+        await github_app_installations.upsert(
+            db_session,
             installation_id=700,
-            repo_full_name="first/repo",
-            max_access="write",
-            authorized_by_github_user_id=7,
-            status="active",
-            version=1,
+            account_login="first",
+            repo_full_names=["first/repo"],
         )
-    )
-    await db_session.flush()
-    await github_access.stage_grant(
-        db_session,
-        tenant_id=tenant_id,
-        agent_id=agent_id,
-        repo_id=700,
-        baseline_access="write",
-        ceiling_access="write",
-        granted_by_account_id=None,
-    )
-    request = await request_access(
-        db_session,
-        tenant_id=tenant_id,
-        requester_account_id=asker_id,
-        requester_platform_user_id="person",
-        platform="discord",
-        parent_channel_id="channel",
-        thread_id="thread",
-        agent_id=agent_id,
-        ma_agent_id="ag_helper",
-        agent_name="Helper",
-        repo_name="example/repo",
-        requested_work="Finish the remaining report steps",
-        required_ability="write",
-        is_admin=False,
-    )
-    assert await approve_connection_request(
-        db_session, tenant_id=tenant_id, request_id=request.id, account_id=admin_id
-    )
-    await github_app_installations.upsert(
-        db_session,
-        installation_id=701,
-        account_login="example",
-        repo_full_names=["example/repo"],
-    )
-    db_session.add(
-        TenantGitHubRepo(
+        db_session.add(
+            TenantGitHubRepo(
+                tenant_id=tenant_id,
+                repo_id=700,
+                owner_id=7,
+                installation_id=700,
+                repo_full_name="first/repo",
+                max_access="write",
+                authorized_by_github_user_id=7,
+                status="active",
+                version=1,
+            )
+        )
+        await db_session.flush()
+        await github_access.stage_grant(
+            db_session,
             tenant_id=tenant_id,
-            repo_id=701,
-            owner_id=7,
+            agent_id=agent_id,
+            repo_id=700,
+            baseline_access="write",
+            ceiling_access="write",
+            granted_by_account_id=None,
+        )
+        request = await request_access(
+            db_session,
+            tenant_id=tenant_id,
+            requester_account_id=asker_id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="thread",
+            agent_id=agent_id,
+            ma_agent_id="ag_helper",
+            agent_name="Helper",
+            repo_name="example/repo",
+            requested_work="Finish the remaining report steps",
+            required_ability="write",
+            is_admin=False,
+        )
+        assert await approve_connection_request(
+            db_session, tenant_id=tenant_id, request_id=request.id, account_id=admin_id
+        )
+    async with committing_sessionmaker.begin() as db_session:
+        await github_app_installations.upsert(
+            db_session,
             installation_id=701,
-            repo_full_name="example/repo",
-            max_access="write",
-            authorized_by_github_user_id=7,
-            status="active",
-            version=1,
+            account_login="example",
+            repo_full_names=["example/repo"],
         )
-    )
-    await db_session.flush()
-    assert (
-        await finish_confirmed_requests(
-            db_session, tenant_id=tenant_id, approved_by_account_id=admin_id
+        db_session.add(
+            TenantGitHubRepo(
+                tenant_id=tenant_id,
+                repo_id=701,
+                owner_id=7,
+                installation_id=701,
+                repo_full_name="example/repo",
+                max_access="write",
+                authorized_by_github_user_id=7,
+                status="active",
+                version=1,
+            )
         )
-        == 1
-    )
-    assert (
-        await finish_confirmed_requests(
-            db_session, tenant_id=tenant_id, approved_by_account_id=admin_id
+        await db_session.flush()
+    async with committing_sessionmaker.begin() as db_session:
+        assert (
+            await finish_confirmed_requests(
+                db_session, tenant_id=tenant_id, approved_by_account_id=admin_id
+            )
+            == 1
         )
-        == 0
-    )
-    grants = await github_access.list_agent_grants(
-        db_session, tenant_id=tenant_id, agent_id=agent_id
-    )
-    assert {grant.repo_id for grant in grants} == {700, 701}
-    assert all(grant.baseline_access == "write" for grant in grants)
-    assert await get_continuation(db_session, idempotency_key=request.id) is None
-    grant_wake = await get_continuation(
-        db_session, idempotency_key=uuid.uuid5(request.id, "agent-grant")
-    )
-    assert grant_wake is not None and grant_wake.reason == "github_access_ready"
-    assert (
-        await list_waiting(db_session, tenant_id=tenant_id, visible_agent_ids=frozenset({agent_id}))
-        == []
-    )
-    assert [
-        row.id
-        for row in await list_asker_requests(db_session, tenant_id=tenant_id, account_id=asker_id)
-    ] == [request.id]
-    assert await ready_and_continue(db_session, tenant_id=tenant_id, request_id=request.id)
-    wake = await get_continuation(db_session, idempotency_key=request.id)
-    assert wake is not None and wake.reason == "github_access_ready"
+        assert (
+            await finish_confirmed_requests(
+                db_session, tenant_id=tenant_id, approved_by_account_id=admin_id
+            )
+            == 0
+        )
+        grants = await github_access.list_agent_grants(
+            db_session, tenant_id=tenant_id, agent_id=agent_id
+        )
+        assert {grant.repo_id for grant in grants} == {700, 701}
+        assert all(grant.baseline_access == "write" for grant in grants)
+        assert await get_continuation(db_session, idempotency_key=request.id) is None
+        grant_wake = await get_continuation(
+            db_session, idempotency_key=uuid.uuid5(request.id, "agent-grant")
+        )
+        assert grant_wake is not None and grant_wake.reason == "github_access_ready"
+        assert (
+            await list_waiting(
+                db_session, tenant_id=tenant_id, visible_agent_ids=frozenset({agent_id})
+            )
+            == []
+        )
+        assert [
+            row.id
+            for row in await list_asker_requests(
+                db_session, tenant_id=tenant_id, account_id=asker_id
+            )
+        ] == [request.id]
+        assert await ready_and_continue(db_session, tenant_id=tenant_id, request_id=request.id)
+        wake = await get_continuation(db_session, idempotency_key=request.id)
+        assert wake is not None and wake.reason == "github_access_ready"
 
 
 @pytest.mark.asyncio

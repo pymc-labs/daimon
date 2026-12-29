@@ -791,7 +791,8 @@ def _run_people_command(
                     login=login,
                     made_by=admin_id,
                 )
-            await resume_settled(sessionmaker, settings, None, tenant, target)
+            if target is not None:
+                await resume_settled(sessionmaker, settings, None, tenant, target)
             console.print(f"Paired GitHub account @{login} ({github_id}).")
         finally:
             await engine.dispose()
