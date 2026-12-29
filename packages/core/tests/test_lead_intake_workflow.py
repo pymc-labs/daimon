@@ -1930,6 +1930,7 @@ async def test_a_routed_enquiry_keeps_its_route_whatever_another_release_or_the_
         ("other", "text/vcard", "person.vcf", False, False),
         ("other", None, None, False, False),
         ("other", "application/pdf", "terms.pdf", True, False),
+        ("other", "application/pdf", "provider.pdf", False, True),
         ("needs_person", "application/pdf", "terms.pdf", False, True),
         ("project", "application/pdf", "terms.pdf", False, False),
     ],
@@ -1951,19 +1952,25 @@ async def test_other_mail_with_an_unread_part_uses_existing_hold_only_if_archive
             self, config: IntakeConfig, source: LeadSource, actor_id: str | None
         ) -> VerifiedSource:
             verified = await super().source(config, source, actor_id)
+            items = (EmailAttachment(name=name, kind=kind),) if kind else ()
             return verified.model_copy(
                 update={
-                    "attachments": (EmailAttachment(name=name, kind=kind),) if kind else (),
+                    "attachments": items,
+                    "has_unread_part_to_hold": any(item.counts_for_hold for item in items),
                 }
             )
 
     mail_ports = MailPorts(ports.source_text + " A detailed ordinary message." * 20)
+    if name == "provider.pdf":
+        mail_ports.sender = ("Provider", "no-reply@accounts.google.com")
     service = IntakeService(store, mail_ports, noop, authorize_read=readable)
     result = await service.submit(draft(classification), "7")
     assert is_held(result) is held
     if classification == "other" and held:
         assert result.submission is not None and result.submission.reason == (
-            "A mail part could not be read by lead intake"
+            "A notice from the mail provider about this account"
+            if name == "provider.pdf"
+            else "A mail part could not be read by lead intake"
         )
         assert mail_ports.writes == []
     elif classification == "other":
@@ -1974,6 +1981,67 @@ async def test_other_mail_with_an_unread_part_uses_existing_hold_only_if_archive
         )
     else:
         assert result.submission is not None and result.submission.needs_person is False
+
+
+async def test_capture_mode_does_not_hold_or_notify_for_an_unread_part(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, _, ports = await setup(lead_sessions, "capture")
+    await store.set_policy(IntakePolicy(owner_user_ids=("400",)))
+
+    class MailPorts(FakePorts):
+        async def source(
+            self, config: IntakeConfig, source: LeadSource, actor_id: str | None
+        ) -> VerifiedSource:
+            verified = await super().source(config, source, actor_id)
+            return verified.model_copy(
+                update={
+                    "attachments": (EmailAttachment(name="terms.pdf", kind="application/pdf"),),
+                    "has_unread_part_to_hold": True,
+                }
+            )
+
+    service = IntakeService(store, MailPorts(ports.source_text), noop, authorize_read=readable)
+    record = await service.submit(draft("other"), "7")
+    assert not is_held(record)
+    assert record.submission is not None and not record.submission.needs_person
+    assert not record.archive_due
+    assert not await due_lead_notices(lead_sessions, store.fernet, now=datetime.now(UTC))
+
+
+async def test_unread_part_uses_the_real_held_notice_without_mail_details(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, _, ports = await setup(lead_sessions, "active")
+    await store.set_policy(IntakePolicy(owner_user_ids=("400",)))
+    secret_text = "Private mail content that must stay out of the notice"
+    secret_name = "private-contract.pdf"
+
+    class MailPorts(FakePorts):
+        async def source(
+            self, config: IntakeConfig, source: LeadSource, actor_id: str | None
+        ) -> VerifiedSource:
+            verified = await super().source(config, source, actor_id)
+            return verified.model_copy(
+                update={
+                    "attachments": (EmailAttachment(name=secret_name, kind="application/pdf"),),
+                    "has_unread_part_to_hold": True,
+                }
+            )
+
+    service = IntakeService(
+        store, MailPorts(ports.source_text + secret_text), noop, authorize_read=readable
+    )
+    record = await service.submit(draft("other"), "7")
+    assert is_held(record)
+    notices = await due_lead_notices(lead_sessions, store.fernet, now=datetime.now(UTC))
+    assert len(notices) == 1
+    notice = notices[0]
+    assert notice.facts == ("A mail part could not be read by lead intake.",)
+    assert notice.recipient_ids == ("400",)
+    assert notice.link is not None and "immutable-1" in notice.link[1]
+    shown = notice.text + notice.link[0] + notice.link[1]
+    assert secret_text not in shown and secret_name not in shown
 
 
 async def test_a_route_guards_its_channel_and_the_sales_channel(

@@ -67,7 +67,7 @@ from daimon.core.lead_intake_access import (
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_source import EmailAttachment, is_provider_account_notice
 from daimon.core.stores.lead_intake import IntakeStore
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 log = structlog.get_logger()
 
@@ -77,6 +77,7 @@ class VerifiedSource(BaseModel):
     text: str
     recipients: tuple[str, ...] = ()
     attachments: tuple[EmailAttachment, ...] = ()
+    has_unread_part_to_hold: bool = Field(default=False, exclude=True)
     # Reconstructed headers/text only; attachments are never retained.
     raw: str | None = None
     #: The outer From name and address and the Subject, from the headers; empty for Discord.
@@ -774,11 +775,12 @@ class IntakeService:
         lead = draft.is_lead and held is None
         policy = await self.store.policy()
         if (
-            gmail
+            config.mode != "capture"
+            and gmail
             and draft.outcome == DraftClassification.OTHER
             and held is None
             and not policy.keeps_in_inbox(verified.sender_address)
-            and any(attachment.counts_for_hold for attachment in verified.attachments)
+            and verified.has_unread_part_to_hold
         ):
             held = UNREAD_MAIL_PART
         route = policy.route(draft.route) if draft.outcome == DraftClassification.ROUTED else None

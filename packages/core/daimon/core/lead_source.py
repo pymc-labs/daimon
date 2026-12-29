@@ -7,7 +7,7 @@ from email import policy
 from email.message import Message
 from email.parser import BytesParser
 from email.utils import getaddresses, parseaddr
-from typing import cast
+from typing import Any, cast
 
 #: Senders of the mail provider's own notices about the mailbox's account: security alerts,
 #: recovery and sign-in changes. A person must see such mail, whatever the model decides.
@@ -17,6 +17,32 @@ _PROVIDER_ACCOUNT_SENDERS = frozenset(
 )
 
 
+# A declared type and file suffix agree only within one row. The same suffixes
+# admit generic octet-stream and missing types; all other unknown types count.
+_IGNORED_PART_TYPES: dict[str, tuple[str, ...]] = {
+    "image/png": (".png",),
+    "image/jpeg": (".jpg", ".jpeg"),
+    "image/gif": (".gif",),
+    "image/webp": (".webp",),
+    "image/svg+xml": (".svg",),
+    "image/bmp": (".bmp",),
+    "image/tiff": (".tif", ".tiff"),
+    "image/heic": (".heic",),
+    "image/avif": (".avif",),
+    "image/x-icon": (".ico",),
+    "text/calendar": (".ics", ".ical"),
+    "text/x-vcalendar": (".vcs",),
+    "application/ics": (".ics",),
+    "application/pgp-signature": (".asc", ".sig"),
+    "application/pkcs7-signature": (".p7s",),
+    "application/x-pkcs7-signature": (".p7s",),
+    "application/pgp-keys": (".asc", ".pem", ".key"),
+    "text/vcard": (".vcf", ".vcard"),
+    "text/x-vcard": (".vcf", ".vcard"),
+    "text/directory": (".vcf", ".vcard"),
+}
+
+
 @dataclass(frozen=True)
 class EmailAttachment:
     name: str | None
@@ -24,45 +50,17 @@ class EmailAttachment:
 
     @property
     def counts_for_hold(self) -> bool:
-        """Ignore only a listed type with a matching file name, if named."""
+        """Ignore a listed type with a matching suffix, or a generic type with one."""
         kind = self.kind.casefold()
         name = (self.name or "").casefold()
-        ignored: str | None = None
-        if kind.startswith("image/"):
-            ignored = "image"
-        elif kind in {"text/calendar", "text/x-vcalendar", "application/ics"}:
-            ignored = "calendar"
-        elif kind in {
-            "application/pgp-signature",
-            "application/pkcs7-signature",
-            "application/x-pkcs7-signature",
-            "application/pgp-keys",
-        }:
-            ignored = "signature_or_key"
-        elif kind in {"text/vcard", "text/x-vcard", "text/directory"}:
-            ignored = "contact"
-        if ignored is None:
-            return True
-        if not name:
-            return False
-        suffixes = {
-            "image": (
-                ".png",
-                ".jpg",
-                ".jpeg",
-                ".gif",
-                ".webp",
-                ".svg",
-                ".bmp",
-                ".heic",
-                ".avif",
-                ".ico",
-            ),
-            "calendar": (".ics", ".ical"),
-            "signature_or_key": (".asc", ".sig", ".p7s", ".pem", ".key"),
-            "contact": (".vcf", ".vcard"),
-        }
-        return not name.endswith(suffixes[ignored])
+        if kind in {"", "application/octet-stream"}:
+            return not name or not any(
+                name.endswith(suffix)
+                for suffixes in _IGNORED_PART_TYPES.values()
+                for suffix in suffixes
+            )
+        suffixes = _IGNORED_PART_TYPES.get(kind)
+        return suffixes is None or bool(name and not name.endswith(suffixes))
 
 
 def _pruned_from_text(part: Message) -> bool:
@@ -71,8 +69,16 @@ def _pruned_from_text(part: Message) -> bool:
         part.get_content_disposition() == "attachment"
         or part.get_filename() is not None
         or part.get_content_maintype() == "message"
+        # A declared multipart body with a missing boundary is not walkable and
+        # reaches this branch as a non-multipart, non-text part.
         or (not part.is_multipart() and part.get_content_type() not in {"text/plain", "text/html"})
     )
+
+
+def _ignored_report(part: Message) -> bool:
+    return part.get_content_type() == "multipart/report" and str(
+        part.get_param("report-type") or ""
+    ).casefold() in {"delivery-status", "disposition-notification"}
 
 
 @dataclass(frozen=True)
@@ -80,6 +86,7 @@ class EmailEvidence:
     text: str
     recipients: frozenset[str]
     attachments: tuple[EmailAttachment, ...] = ()
+    has_unread_part_to_hold: bool = False
     #: The outer From display name and address, and the Subject, as the headers say.
     sender_name: str = ""
     sender_address: str = ""
@@ -107,46 +114,65 @@ def decode_email(raw: str) -> EmailEvidence:
     parts: list[str] = []
     attachments: list[EmailAttachment] = []
 
-    def attachment(part: Message) -> None:
-        name = part.get_filename() or part.get_param("name")
-        attachments.append(
-            EmailAttachment(
-                name=" ".join(str(name).split())[:255] if name else None,
-                kind=part.get_content_type(),
-            )
-        )
+    doubtful = False
 
-    def collect(part: Message) -> None:
-        # Attachment containers must prune their whole subtree, including .eml
+    def attachment(part: Message) -> bool:
+        name = part.get_filename() or part.get_param("name")
+        item = EmailAttachment(
+            name=" ".join(str(name).split())[:255] if name else None,
+            kind=part.get_content_type() if part.get("Content-Type") is not None else "",
+        )
+        attachments.append(item)
+        return item.counts_for_hold
+
+    def collect(part: Message) -> tuple[bool, bool]:
+        nonlocal doubtful
+        if part.defects:
+            doubtful = True
+        # Attachment containers prune their whole subtree, including forwarded
         # bodies whose descendants have no disposition or filename themselves.
         if _pruned_from_text(part):
-            attachment(part)
-            return
+            counts = attachment(part)
+            return False, counts and not _ignored_report(part)
         if part.is_multipart():
-            children = part.get_payload()
-            if isinstance(children, list):
-                for child in cast("list[object]", children):
-                    if isinstance(child, Message):
-                        collect(cast("Message", child))
-                    else:
-                        attachment(part)  # a broken child cannot be decoded
-            else:
-                attachment(part)  # a declared multipart body that cannot be walked
-            return
-        if part.get_content_type() in ("text/plain", "text/html"):
-            payload = part.get_payload(decode=True)
-            if isinstance(payload, bytes):
-                try:
-                    text = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
-                except LookupError:  # a charset Python does not know: read it as UTF-8
-                    text = payload.decode("utf-8", errors="replace")
-                parts.append(text)
-            else:
-                attachment(part)  # an unreadable text payload is not an archive candidate
-        else:
-            attachment(part)
+            # Message.is_multipart() means its payload is a list. Visit each child
+            # once, even when its report or alternative context excludes a hold.
+            children = cast("list[object]", part.get_payload())
+            results: list[tuple[Message[Any, Any], bool, bool]] = []
+            for child in children:
+                if isinstance(child, Message):
+                    message_child = cast("Message[Any, Any]", child)
+                    read, counts = collect(message_child)
+                    results.append((message_child, read, counts))
+                else:
+                    doubtful = True
+            read_any = any(read for _, read, _ in results)
+            if _ignored_report(part):
+                return read_any, False
+            if part.get_content_type() == "multipart/alternative" and read_any:
+                return read_any, any(
+                    counts
+                    and not (
+                        child.get_content_maintype() == "text"
+                        and child.get_filename() is None
+                        and child.get_content_disposition() != "attachment"
+                    )
+                    for child, _, counts in results
+                )
+            return read_any, any(counts for _, _, counts in results)
+        payload = part.get_payload(decode=True)
+        if part.defects:
+            doubtful = True  # decoding can reveal corrupt transfer encoding
+        if not isinstance(payload, bytes):
+            return False, attachment(part)
+        try:
+            text = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+        except LookupError:  # a charset Python does not know: read it as UTF-8
+            text = payload.decode("utf-8", errors="replace")
+        parts.append(text)
+        return bool(text.strip()), False
 
-    collect(message)
+    _, countable = collect(message)
     recipients = frozenset(
         address.casefold()
         for _, address in getaddresses(
@@ -162,6 +188,7 @@ def decode_email(raw: str) -> EmailEvidence:
         text=headers + "\n\n" + "\n\n".join(parts),
         recipients=recipients,
         attachments=tuple(attachments),
+        has_unread_part_to_hold=countable or doubtful,
         sender_name=" ".join(sender_name.split()),
         sender_address=sender_address.casefold(),
         subject=" ".join(str(message.get("Subject", "")).split()),

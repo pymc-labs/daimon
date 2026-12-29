@@ -353,6 +353,7 @@ class HttpIntakePorts:
                 raw=raw,
                 recipients=tuple(decoded.recipients),
                 attachments=decoded.attachments,
+                has_unread_part_to_hold=decoded.has_unread_part_to_hold,
                 sender_name=decoded.sender_name,
                 sender_address=decoded.sender_address,
                 subject=decoded.subject,

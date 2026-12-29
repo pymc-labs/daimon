@@ -12,10 +12,69 @@ import httpx
 import pytest
 from daimon.core.lead_intake import IntakeConfig, LeadSource, LeadSourceKind
 from daimon.core.lead_intake_ports import HttpIntakePorts
-from daimon.core.lead_source import decode_email
+from daimon.core.lead_source import EmailAttachment, decode_email
 
 
 def _mail(shape: str) -> str:
+    if shape.startswith("report_"):
+        named = shape.startswith("report_named_")
+        report_type = shape.removeprefix("report_named_" if named else "report_").replace("_", "-")
+        raw = (
+            "From: Person <person@example.test>\nTo: sales@example.test\n"
+            "MIME-Version: 1.0\n"
+            f"Content-Type: multipart/report; report-type={report_type}; boundary=x\n"
+            + ('Content-Disposition: attachment; filename="bounce.eml"\n' if named else "")
+            + "\n"
+            "--x\nContent-Type: text/plain\n\nDelivery details\n"
+            "--x\nContent-Type: message/delivery-status\n\nFinal-Recipient: rfc822; user@example.test\n\n"
+            "--x\nContent-Type: message/rfc822\n\nFrom: Other <other@example.test>\n"
+            "Content-Type: text/plain\n\nReturned message\n--x--\n"
+        ).encode()
+        return base64.urlsafe_b64encode(raw).decode()
+    if shape.startswith("alternative_"):
+        other = {
+            "alternative_amp": "Content-Type: text/x-amp-html",
+            "alternative_named_amp": 'Content-Type: text/x-amp-html; name="copy.amp"',
+            "alternative_pdf": "Content-Type: application/pdf",
+            "alternative_calendar": "Content-Type: text/calendar",
+            "alternative_only_amp": "Content-Type: text/x-amp-html",
+        }[shape]
+        plain = (
+            ""
+            if shape == "alternative_only_amp"
+            else "--x\nContent-Type: text/plain\n\nReadable copy\n"
+        )
+        raw = (
+            "From: Person <person@example.test>\nTo: sales@example.test\n"
+            "MIME-Version: 1.0\nContent-Type: multipart/alternative; boundary=x\n\n"
+            f"{plain}--x\n{other}\n\nOther copy\n--x--\n"
+        ).encode()
+        return base64.urlsafe_b64encode(raw).decode()
+    if shape in {
+        "inline_pdf",
+        "inline_image",
+        "missing_image",
+        "generic_image",
+        "unnamed_generic",
+        "truncated",
+        "corrupt",
+    }:
+        part = {
+            "inline_pdf": "Content-Type: application/pdf\nContent-Disposition: inline\n\nPDF",
+            "inline_image": "Content-Type: image/png\nContent-Disposition: inline\n\nPNG",
+            "missing_image": 'Content-Disposition: attachment; filename="photo.png"\n\nPNG',
+            "generic_image": 'Content-Type: application/octet-stream\nContent-Disposition: attachment; filename="photo.png"\n\nPNG',
+            "unnamed_generic": "Content-Type: application/octet-stream\nContent-Disposition: inline\n\nunknown",
+            "truncated": "Content-Type: text/plain\n\nReadable text without a closing boundary",
+            "corrupt": "Content-Type: text/plain\nContent-Transfer-Encoding: base64\n\n%%%bad%%%",
+        }[shape]
+        raw = (
+            "From: Person <person@example.test>\nTo: sales@example.test\nMIME-Version: 1.0\n"
+            + ("Content-Type: multipart/mixed; boundary=x\n\n--x\n" if shape == "truncated" else "")
+            + part
+            + ("" if shape == "truncated" else "\n")
+        ).encode()
+        return base64.urlsafe_b64encode(raw).decode()
     if shape == "unwalkable":
         raw = (
             b"From: Person <person@example.test>\nTo: sales@example.test\n"
@@ -55,6 +114,8 @@ def _mail(shape: str) -> str:
             "unknown": ("application/x-unknown", "data.bin"),
             "image": ("image/png", "photo.png"),
             "calendar": ("text/calendar", "invite.ics"),
+            "vcalendar": ("text/x-vcalendar", "invite.vcs"),
+            "tiff": ("image/tiff", "scan.tiff"),
             "signature": ("application/pgp-signature", "signature.asc"),
             "key": ("application/pgp-keys", "key.asc"),
             "contact": ("text/vcard", "person.vcf"),
@@ -89,19 +150,37 @@ def _main_text(raw: str) -> str:
         ("unknown", True),
         ("image", False),
         ("calendar", False),
+        ("vcalendar", False),
+        ("tiff", False),
         ("signature", False),
         ("key", False),
         ("contact", False),
         ("type_disagrees", True),
         ("name_disagrees", True),
         ("unwalkable", True),
+        ("report_delivery_status", False),
+        ("report_named_delivery_status", False),
+        ("report_disposition_notification", False),
+        ("report_feedback_report", True),
+        ("alternative_amp", False),
+        ("alternative_named_amp", True),
+        ("alternative_pdf", True),
+        ("alternative_calendar", False),
+        ("alternative_only_amp", True),
+        ("inline_pdf", True),
+        ("inline_image", False),
+        ("missing_image", False),
+        ("generic_image", False),
+        ("unnamed_generic", True),
+        ("truncated", True),
+        ("corrupt", True),
     ],
 )
 def test_pruned_part_rule_preserves_original_text(shape: str, counts: bool) -> None:
     raw = _mail(shape)
     decoded = decode_email(raw)
     assert decoded.text == _main_text(raw)
-    assert any(part.counts_for_hold for part in decoded.attachments) is counts
+    assert decoded.has_unread_part_to_hold is counts
     assert "unread payload" not in decoded.text
     if shape == "forwarded_pdf":
         assert [(part.name, part.kind) for part in decoded.attachments] == [
@@ -109,6 +188,29 @@ def test_pruned_part_rule_preserves_original_text(shape: str, counts: bool) -> N
         ], "the forwarded message itself is unread"
     if shape == "unwalkable":
         assert decoded.attachments, "an unwalkable MIME part stays visible to the hold rule"
+    if shape == "truncated":
+        assert decoded.attachments == ()
+        assert "Readable text without a closing boundary" in decoded.text
+    if shape == "corrupt":
+        assert decoded.attachments == ()
+        assert "%%%bad%%%" not in decoded.text
+
+
+def test_every_ignored_type_and_suffix_pair_is_consistent() -> None:
+    from daimon.core.lead_source import _IGNORED_PART_TYPES
+
+    assert not EmailAttachment(name="invite.ical", kind="text/calendar").counts_for_hold
+    for kind, suffixes in _IGNORED_PART_TYPES.items():
+        assert not EmailAttachment(name=None, kind=kind).counts_for_hold
+        assert EmailAttachment(name="file.pdf", kind=kind).counts_for_hold
+        for suffix in suffixes:
+            assert not EmailAttachment(name=f"file{suffix}", kind=kind).counts_for_hold
+            assert not EmailAttachment(
+                name=f"file{suffix}", kind="application/octet-stream"
+            ).counts_for_hold
+            assert not EmailAttachment(name=f"file{suffix}", kind="").counts_for_hold
+            assert EmailAttachment(name=f"file{suffix}", kind="application/pdf").counts_for_hold
+    assert EmailAttachment(name=None, kind="application/octet-stream").counts_for_hold
 
 
 @pytest.mark.parametrize("shape", ["long_pdf", "forwarded_pdf", "unwalkable"])
@@ -153,5 +255,4 @@ async def test_mail_port_passes_only_pruned_part_metadata(shape: str) -> None:
     assert [(part.name, part.kind) for part in verified.attachments] == [
         (part.name, part.kind) for part in decode_email(raw).attachments
     ]
-    assert not hasattr(verified, "visible_body")
-    assert "visible_body" not in verified.model_dump()
+    assert verified.has_unread_part_to_hold == decode_email(raw).has_unread_part_to_hold
