@@ -41,7 +41,7 @@ from starlette.responses import PlainTextResponse, Response
 log = structlog.get_logger(__name__)
 
 
-async def _capped_body(request: Request) -> bytes | None:
+async def capped_body(request: Request) -> bytes | None:
     """The request body, or None once it passes `MAX_UPLOAD_BYTES`.
 
     Counts as it reads: a chunked body has no Content-Length to refuse on up front.
@@ -79,7 +79,7 @@ def build_upload_route(
             log.info("upload.token_unusable")
             return PlainTextResponse("unknown or expired upload token", status_code=404)
 
-        body = await _capped_body(request)
+        body = await capped_body(request)
         if body is None:
             return _too_large()
         async with session_factory() as session:
@@ -108,6 +108,9 @@ def build_helper_files_route(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> Callable[[Request], Awaitable[Response]]:
     """Build `GET|PUT /helper-files/{token}/{name}`: one helper ask's files.
+
+    Only turns the previous release serves still use it; it goes next release, with its sweep
+    (`helper_asks.delete_expired_reply_uploads`), in favour of `/helper-folder`.
 
     The ask's `files_token` is the authorization, as the upload token is above.
     GET downloads a file passed to or returned by that ask (`name` is its handle
@@ -140,7 +143,7 @@ def build_helper_files_route(
             ask = await get_ask_by_files_token(session, token=token, now=now)
         if ask is None or ask.status != "running":
             return PlainTextResponse(_NOT_FOUND, status_code=404)
-        body = await _capped_body(request)
+        body = await capped_body(request)
         if body is None:
             return _too_large()
         filename = sanitize_title(name)

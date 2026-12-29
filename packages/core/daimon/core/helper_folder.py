@@ -13,7 +13,7 @@ import tarfile
 import zlib
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import IO, BinaryIO, NamedTuple, Protocol, cast
+from typing import IO, NamedTuple, Protocol, cast
 from urllib.parse import quote
 
 from daimon.core.stores.file_uploads import MAX_UPLOAD_BYTES
@@ -86,7 +86,7 @@ class _Capped:
 
 
 def read_archive(
-    source: BinaryIO, limit: int = MAX_UNPACKED_BYTES
+    source: IO[bytes], limit: int = MAX_UNPACKED_BYTES
 ) -> Iterator[ArchiveFile | LeftOut]:
     """The plain files of a tar.gz, one at a time; links, devices, paths outside the folder and
     files over `MAX_UPLOAD_BYTES` come out as `LeftOut`. Only one file is held at once."""

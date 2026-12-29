@@ -66,7 +66,9 @@ async def _ask(
             files=[UploadedFile(id=row.id, name="in.csv", size=3)],
         )
         if running:
-            await helper_asks.claim_queued(session, origin_id=origin.id, skip_helpers=(), limit=1)
+            await helper_asks.claim_queued(
+                session, origin_id=origin.id, skip_conversations=(), limit=1
+            )
     return ask
 
 
@@ -241,7 +243,9 @@ async def test_a_hostile_file_name_downloads_with_a_safe_header(
             now=now,
         )
         await store_upload_content(session, upload_token=token, data=b"%PDF", now=now)
-        await helper_asks.claim_queued(session, origin_id=ask.origin_id, skip_helpers=(), limit=1)
+        await helper_asks.claim_queued(
+            session, origin_id=ask.origin_id, skip_conversations=(), limit=1
+        )
         await helper_asks.add_reply_file(
             session,
             ask_id=ask.id,

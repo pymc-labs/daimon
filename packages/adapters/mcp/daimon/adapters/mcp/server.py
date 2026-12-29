@@ -33,6 +33,7 @@ from daimon.adapters.mcp.eval_mcp import (
     EVAL_WORLD_TAG,
     build_eval_mcp_route,
 )
+from daimon.adapters.mcp.helper_folder_route import build_helper_folder_route
 from daimon.adapters.mcp.hub.app import mount_hub_apps
 from daimon.adapters.mcp.middleware.call_origin import CallOriginMiddleware
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
@@ -819,6 +820,9 @@ def create_mcp_app(
         build_helper_files_route(effective_sessionmaker),
         methods=["GET", "PUT"],
     )
+    folder_route = build_helper_folder_route(effective_sessionmaker)
+    for pattern in ("/helper-folder/{token}", "/helper-folder/{token}/{path:path}"):
+        app.add_route(pattern, folder_route, methods=["GET", "PUT"])
     if effective_settings.mcp.jwt_secret is not None:
         app.add_route(
             "/skill-files/{token}",
