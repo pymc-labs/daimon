@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Final
+from typing import TYPE_CHECKING, Final, cast
 from uuid import UUID
 
 from anthropic import AnthropicError, APIStatusError, AsyncAnthropic
@@ -136,6 +136,42 @@ from mux.errors import ProviderError, ScopeViolation
 from mux.profiles import DAIMON_RECORD_PROVIDERS
 from mux.profiles.anthropic import MANAGED_AGENTS
 from sqlalchemy.ext.asyncio import AsyncSession
+
+if TYPE_CHECKING:
+    # This file is in strict Pyright's source set. Keep the alternate port's
+    # client and saved-agent call valid without relying on excluded test files.
+    class _OtherClient: ...
+
+    class _OtherSavedAgent:
+        name: str
+        metadata: dict[str, str]
+
+    async def typecheck_other_private_port_call(
+        sessions: Sessions,
+        settings: Settings,
+        discord: DiscordAdmission,
+        credential: SessionCredential,
+        registration: DoorRegistration,
+        port: PrivateExecutionPort,
+        client: _OtherClient,
+        saved: _OtherSavedAgent,
+    ) -> PrivateReadDecision:
+        return await decide_private_read(
+            sessions,
+            settings=settings,
+            discord=discord,
+            client=client,
+            credential=credential,
+            registration=registration,
+            tool_name="read",
+            arguments={},
+            arguments_json=b"{}",
+            ready_by=0.0,
+            utc_now=lambda: datetime.now(UTC),
+            saved=saved,
+            port=port,
+        )
+
 
 EDIT_REFUSED: Final = {
     "none": "Nothing changed. You haven't allowed me to edit this file here yet.",
@@ -297,7 +333,7 @@ async def decide_private_read(
     *,
     settings: Settings,
     discord: DiscordAdmission,
-    client: AsyncAnthropic,
+    client: object,
     credential: SessionCredential,
     registration: DoorRegistration,
     tool_name: str,
@@ -305,7 +341,7 @@ async def decide_private_read(
     arguments_json: bytes,
     ready_by: float,
     utc_now: Callable[[], datetime],
-    saved: BetaManagedAgentsAgent | None = None,
+    saved: object | None = None,
     port: PrivateExecutionPort | None = None,
 ) -> PrivateReadDecision:
     """Check a live or routine read with the private session's committed execution."""
@@ -736,14 +772,14 @@ async def _decide_unattended_room(
     *,
     settings: Settings,
     discord: DiscordAdmission,
-    client: AsyncAnthropic,
+    client: object,
     credential: SessionCredential,
     registration: DoorRegistration,
     tool_name: str,
     arguments: dict[str, JsonValue],
     arguments_json: bytes,
     ready_by: float,
-    saved: BetaManagedAgentsAgent | None,
+    saved: object | None,
 ) -> PrivateReadDecision:
     """A routine's read in the room it reports to, or a workflow step's read or approved write
     in the room it works in, or in the private place of the person it runs as if it works
@@ -795,10 +831,12 @@ async def _decide_unattended_room(
     try:
         if hosted:
             assert saved is not None
-            agent, agent_id = saved, saved.id
+            agent = cast(BetaManagedAgentsAgent, saved)
+            agent_id = agent.id
         else:
-            require_anthropic(client)
-            provider = client.with_options(max_retries=0)
+            managed_client = cast(AsyncAnthropic, client)
+            require_anthropic(managed_client)
+            provider = managed_client.with_options(max_retries=0)
             if routine is not None:
                 agent_id = routine.agent_id
             else:

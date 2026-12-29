@@ -67,32 +67,20 @@ class Tree:
         )
         return done.stdout if done.returncode == 0 else ""
 
-    def _load(self, module: str) -> tuple[dict[str, str], set[str], dict[str, str]]:
+    def _load(self, module: str) -> tuple[dict[str, str], set[str]]:
         path = self.modules[module]
         defined: set[str] = set()
-        instances: dict[str, str] = {}
         try:
             tree = ast.parse(self.text(path))
         except SyntaxError:  # the lint job says so
-            return {}, defined, instances
+            return {}, defined
         for node in tree.body:
             if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
                 defined.add(node.name)
-            if isinstance(node, ast.ClassDef):
-                defined.update(
-                    f"{node.name}.{method.name}"
-                    for method in node.body
-                    if isinstance(method, ast.FunctionDef | ast.AsyncFunctionDef)
-                )
             targets = node.targets if isinstance(node, ast.Assign) else []
             targets = [node.target] if isinstance(node, ast.AnnAssign) else targets
             defined.update(t.id for t in targets if isinstance(t, ast.Name))
-            value = node.value if isinstance(node, ast.Assign | ast.AnnAssign) else None
-            if isinstance(value, ast.Call) and (constructor := dotted(value.func)):
-                for target in targets:
-                    if isinstance(target, ast.Name):
-                        instances[target.id] = constructor
-        return imports(tree, module, path.endswith("/__init__.py")), defined, instances
+        return imports(tree, module, path.endswith("/__init__.py")), defined
 
     def home(self, name: str) -> str:
         """Follow re-exports: `a.app.bind_session` to the module that defines it."""
@@ -103,19 +91,15 @@ class Tree:
             )
             if not cut or cut == len(parts):
                 return name
-            imported, defined, instances = self._read(".".join(parts[:cut]))
-            if parts[cut] in instances:
-                name = ".".join([*parts[:cut], instances[parts[cut]], *parts[cut + 1 :]])
-                continue
+            imported, defined = self._read(".".join(parts[:cut]))
             if parts[cut] in defined or parts[cut] not in imported:
                 return name
             name = ".".join([imported[parts[cut]], *parts[cut + 1 :]])
         return name
 
     def defines(self, name: str) -> bool:
-        parts = name.split(".")
-        cut = next((i for i in range(len(parts), 0, -1) if ".".join(parts[:i]) in self.modules), 0)
-        return bool(cut and ".".join(parts[cut:]) in self._read(".".join(parts[:cut]))[1])
+        module, _, last = name.rpartition(".")
+        return module in self.modules and last in self._read(module)[1]
 
 
 def git(root: Path, *args: str) -> str:
@@ -215,31 +199,6 @@ def kind_of(node: ast.AST | None, name: str, local: dict[str, list[ast.AST]], li
     return "unclear"
 
 
-def patch_owner(
-    owner: str, names: dict[str, str], local: dict[str, list[ast.AST]], line: int
-) -> str:
-    """Resolve an imported owner or a local alias of an instance or class."""
-    for _ in range(8):
-        head, _, tail = owner.partition(".")
-        before = [
-            node
-            for node in local.get(head, [])
-            if isinstance(node, ast.Assign) and node.lineno < line
-        ]
-        if before:
-            assigned = max(before, key=lambda node: node.lineno)
-            value = assigned.value
-            alias = dotted(value.func if isinstance(value, ast.Call) else value)
-            if alias and alias != head:
-                owner = f"{alias}.{tail}" if tail else alias
-                line = assigned.lineno
-                continue
-        if head in names:
-            return names[head] + (f".{tail}" if tail else "")
-        return ""
-    return ""
-
-
 def patches(tree: Tree, path: str, text: str) -> list[Patch]:
     """Each patch of a named attribute in one test file; `# patch-ok:` lines are left out."""
     try:
@@ -269,7 +228,9 @@ def patches(tree: Tree, path: str, text: str) -> list[Patch]:
             target = str(literal[0]) if args and isinstance(literal[0], str) else ""
             rest = args[1:]
         elif how.endswith((".setattr", "patch.object")) and len(args) >= 2:
-            owner = patch_owner(dotted(args[0]), names, local, call.lineno)
+            owner = dotted(args[0])
+            head, _, tail = owner.partition(".")
+            owner = names[head] + (f".{tail}" if tail else "") if head in names else ""
             target = f"{owner}.{literal[1]}" if owner and isinstance(literal[1], str) else ""
             rest = args[2:]
         else:

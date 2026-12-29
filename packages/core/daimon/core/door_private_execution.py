@@ -150,6 +150,143 @@ class ClaudeRecords:
     session: BetaManagedAgentsSession
 
 
+async def prepare_private_execution(
+    db: AsyncSession,
+    *,
+    identified: IdentifiedPrivateExecution,
+    settings: Settings,
+    credential: SessionCredential,
+    registration: DoorRegistration,
+    edits: bool,
+) -> ClaudePreparedExecution:
+    claude_identified = cast(ClaudeIdentifiedExecution, identified)
+    pin, origin, mapping = (
+        claude_identified.pin,
+        claude_identified.origin,
+        claude_identified.mapping,
+    )
+    snapshot = mapping.effective_config
+    agent_id = mapping.ma_agent_id
+    if (
+        snapshot is None
+        or not agent_id
+        or snapshot.agent_name != origin.responder_name
+        or agent_id != origin.responder_ma_agent_id
+        or derive_agent_uuid(tenant_id=credential.tenant_id, ma_agent_id=agent_id)
+        != credential.agent_id
+        or mapping.seal_ids is None
+        or not (credential.connection or snapshot.uses_receiver_session_credentials)
+        or (edits and (snapshot.mcp_hold is not None or snapshot.memory_scope is not None))
+        or (installed := called_door_registration(settings, snapshot, registration, credential))
+        is None
+    ):
+        raise ReadRefused("access")
+    facts = await session_door_facts(
+        db,
+        settings=settings,
+        registration=registration,
+        credential=credential,
+        agent_name=origin.responder_name,
+        session_key=mapping.id,
+        seal_ids=frozenset(mapping.seal_ids),
+    )
+    if facts is None:
+        raise ReadRefused("access")
+    connections = await door_connections(
+        db,
+        tenant_id=credential.tenant_id,
+        agent_id=credential.agent_id,
+        account_id=credential.account_id,
+    )
+    return ClaudePreparedExecution(pin, origin, mapping, agent_id, installed, facts, connections)
+
+
+async def read_private_execution_records(
+    client: object,
+    *,
+    saved: object | None,
+    settings: Settings,
+    credential: SessionCredential,
+    registration: DoorRegistration,
+    declaration: DoorServer,
+    tool_name: str,
+    draft: bool,
+    edits: bool,
+    private: bool,
+    own_run: bool,
+    execution: PreparedPrivateExecution,
+) -> ClaudeRecords:
+    claude_execution = cast(ClaudePreparedExecution, execution)
+    claude_client = cast(AsyncAnthropic, client)
+    try:
+        require_anthropic(claude_client)
+        provider = claude_client.with_options(max_retries=0)
+        provider_scope = resource_scope(
+            tenant_id=str(credential.tenant_id),
+            account_id=str(credential.account_id),
+            authorization_id="admitted-turn",
+        )
+        # The provider's agent record and connector conflicts are checked at the start only.
+        provider_saved = await retrieve_agent(
+            provider, claude_execution.agent_id, scope=provider_scope, records=None
+        )
+        if not saved_agent_matches(
+            provider_saved,
+            tenant_id=credential.tenant_id,
+            ma_agent_id=claude_execution.agent_id,
+            agent_name=claude_execution.origin.responder_name,
+        ):
+            raise ReadRefused("changed")
+        provider_session = await retrieve_session_record(
+            provider, claude_execution.mapping.ma_session_id, scope=provider_scope
+        )
+    except ScopeViolation:
+        raise ReadRefused("access") from None
+    except APIStatusError as failure:
+        raise ReadRefused(
+            "changed" if failure.status_code in (400, 404) else "unavailable"
+        ) from None
+    except (AnthropicDisabled, AnthropicError, ProviderError, TimeoutError):
+        raise ReadRefused("unavailable") from None
+    except ValueError:
+        raise ReadRefused("invalid") from None
+    if not private_session_matches(
+        provider_session, claude_execution.pin, claude_execution.mapping
+    ):
+        raise ReadRefused("access")
+    installed_tool_present = installed_write_present if draft or edits else installed_read_present
+    if not (
+        credential.connection
+        or installed_tool_present(
+            provider_session, declaration, claude_execution.installed, tool_name
+        )
+    ):
+        raise ReadRefused("access")
+    choice = replace(
+        declared_door_choice(
+            registration,
+            declaration,
+            private=private,
+            own_run=own_run,
+        ),
+        registration=claude_execution.installed,
+    )
+    if not ordinary_connections_clear(
+        provider_session,
+        provider_saved,
+        choice,
+        tool_name,
+        claude_execution.connections,
+        installed=not credential.connection,
+    ):
+        raise ReadRefused("access")
+    snapshot = claude_execution.mapping.effective_config
+    assert snapshot is not None
+    if not relay_scope_clear(settings, snapshot, provider_saved, provider_session):
+        raise ReadRefused("access")
+    return ClaudeRecords(provider_saved, provider_session)
+
+
 class ClaudePrivateExecution:
     """Read and confirm the provider records for one private execution."""
 
@@ -168,47 +305,13 @@ class ClaudePrivateExecution:
         registration: DoorRegistration,
         edits: bool,
     ) -> ClaudePreparedExecution:
-        claude_identified = cast(ClaudeIdentifiedExecution, identified)
-        pin, origin, mapping = (
-            claude_identified.pin,
-            claude_identified.origin,
-            claude_identified.mapping,
-        )
-        snapshot = mapping.effective_config
-        agent_id = mapping.ma_agent_id
-        if (
-            snapshot is None
-            or not agent_id
-            or snapshot.agent_name != origin.responder_name
-            or agent_id != origin.responder_ma_agent_id
-            or derive_agent_uuid(tenant_id=credential.tenant_id, ma_agent_id=agent_id)
-            != credential.agent_id
-            or mapping.seal_ids is None
-            or not (credential.connection or snapshot.uses_receiver_session_credentials)
-            or (edits and (snapshot.mcp_hold is not None or snapshot.memory_scope is not None))
-            or (installed := called_door_registration(settings, snapshot, registration, credential))
-            is None
-        ):
-            raise ReadRefused("access")
-        facts = await session_door_facts(
+        return await prepare_private_execution(
             db,
+            identified=identified,
             settings=settings,
-            registration=registration,
             credential=credential,
-            agent_name=origin.responder_name,
-            session_key=mapping.id,
-            seal_ids=frozenset(mapping.seal_ids),
-        )
-        if facts is None:
-            raise ReadRefused("access")
-        connections = await door_connections(
-            db,
-            tenant_id=credential.tenant_id,
-            agent_id=credential.agent_id,
-            account_id=credential.account_id,
-        )
-        return ClaudePreparedExecution(
-            pin, origin, mapping, agent_id, installed, facts, connections
+            registration=registration,
+            edits=edits,
         )
 
     async def records(
@@ -227,77 +330,20 @@ class ClaudePrivateExecution:
         own_run: bool,
         execution: PreparedPrivateExecution,
     ) -> ClaudeRecords:
-        claude_execution = cast(ClaudePreparedExecution, execution)
-        claude_client = cast(AsyncAnthropic, client)
-        try:
-            require_anthropic(claude_client)
-            provider = claude_client.with_options(max_retries=0)
-            provider_scope = resource_scope(
-                tenant_id=str(credential.tenant_id),
-                account_id=str(credential.account_id),
-                authorization_id="admitted-turn",
-            )
-            # The provider's agent record and connector conflicts are checked at the start only.
-            provider_saved = await retrieve_agent(
-                provider, claude_execution.agent_id, scope=provider_scope, records=None
-            )
-            if not saved_agent_matches(
-                provider_saved,
-                tenant_id=credential.tenant_id,
-                ma_agent_id=claude_execution.agent_id,
-                agent_name=claude_execution.origin.responder_name,
-            ):
-                raise ReadRefused("changed")
-            provider_session = await retrieve_session_record(
-                provider, claude_execution.mapping.ma_session_id, scope=provider_scope
-            )
-        except ScopeViolation:
-            raise ReadRefused("access") from None
-        except APIStatusError as failure:
-            raise ReadRefused(
-                "changed" if failure.status_code in (400, 404) else "unavailable"
-            ) from None
-        except (AnthropicDisabled, AnthropicError, ProviderError, TimeoutError):
-            raise ReadRefused("unavailable") from None
-        except ValueError:
-            raise ReadRefused("invalid") from None
-        if not private_session_matches(
-            provider_session, claude_execution.pin, claude_execution.mapping
-        ):
-            raise ReadRefused("access")
-        installed_tool_present = (
-            installed_write_present if draft or edits else installed_read_present
+        return await read_private_execution_records(
+            client,
+            saved=saved,
+            settings=settings,
+            credential=credential,
+            registration=registration,
+            declaration=declaration,
+            tool_name=tool_name,
+            draft=draft,
+            edits=edits,
+            private=private,
+            own_run=own_run,
+            execution=execution,
         )
-        if not (
-            credential.connection
-            or installed_tool_present(
-                provider_session, declaration, claude_execution.installed, tool_name
-            )
-        ):
-            raise ReadRefused("access")
-        choice = replace(
-            declared_door_choice(
-                registration,
-                declaration,
-                private=private,
-                own_run=own_run,
-            ),
-            registration=claude_execution.installed,
-        )
-        if not ordinary_connections_clear(
-            provider_session,
-            provider_saved,
-            choice,
-            tool_name,
-            claude_execution.connections,
-            installed=not credential.connection,
-        ):
-            raise ReadRefused("access")
-        snapshot = claude_execution.mapping.effective_config
-        assert snapshot is not None
-        if not relay_scope_clear(settings, snapshot, provider_saved, provider_session):
-            raise ReadRefused("access")
-        return ClaudeRecords(provider_saved, provider_session)
 
     async def lock(self, db: AsyncSession, *, execution: PreparedPrivateExecution) -> Lease:
         identified = cast(ClaudePreparedExecution, execution)
