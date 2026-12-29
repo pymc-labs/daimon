@@ -1,0 +1,1 @@
+- **DM routine facts on hosted providers.** With DM credentials enabled, a routine posting to its owner's DM opens that DM and puts its owner, channel and revision in the turn credential. A private kind is added only when an eligible data server is present. With the switch Off, turns mint the same claims as before.

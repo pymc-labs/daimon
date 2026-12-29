@@ -157,6 +157,7 @@ _SEALED_RESPONSE_MIN_CHARS = 500
 _OUTPUT_COLLAPSED_NOTICE = "Additional output was combined into the attached answer.txt."
 _STOPPED_TITLE = "Stopped."
 _STOPPED_NEXT_STEP = "Send a message to start again."
+_SWITCHED_TITLE = "Stopped to switch agents."
 _TOOL_MARKUP_NOTICE = "The model returned tool-call markup without an answer."
 _TOOL_CALL_MARKUP = re.compile(
     r"<(?P<tag>invoke_[\w:.-]+|tool_call|tool_use|function_call)\b[^>]*>"
@@ -525,10 +526,13 @@ class DiscordTurnLifecycle(OutputGate):
         budget_channel_id: str | None = None,
         alert_webhook_url: SecretStr | None = None,
         thread_stopped: Callable[[], bool] | None = None,
+        stopped_for_switch: Callable[[], bool] | None = None,
     ) -> None:
         # Once the turn's thread is gone or closed, nothing more is written:
         # no progress edit, no terminal card, no replacement for a missing card.
         self._thread_stopped = thread_stopped or (lambda: False)
+        # A stop that makes way for another agent: the message is asked again by itself.
+        self._stopped_for_switch = stopped_for_switch or (lambda: False)
         self._requester_id = requester_id
         # Only an admin sees the request ref on a stop or failure notice.
         self._requester_is_admin = requester_is_admin
@@ -1445,6 +1449,14 @@ class DiscordTurnLifecycle(OutputGate):
         """`body` above a small line saying how the turn ended and how long it ran."""
         return f"{body}\n\n-# {ended_label(reason, self._clock() - self._state.started_at)}"
 
+    def _stopped_text(self) -> tuple[str, str]:
+        """The title and body of a stopped turn's card; a switch leaves nothing to do."""
+        if self._stopped_for_switch():
+            return _SWITCHED_TITLE, self._with_ended_line("", TerminationReason.INTERRUPTED).strip()
+        return _STOPPED_TITLE, self._with_ended_line(
+            _STOPPED_NEXT_STEP, TerminationReason.INTERRUPTED
+        )
+
     async def _show_card_error(self, title: str, body: str | None = None) -> None:
         """End the turn's card as the error card; `body` defaults to the usual retry step."""
         if body is None:
@@ -1631,12 +1643,9 @@ class DiscordTurnLifecycle(OutputGate):
             return
         if cancelled:
             # Any partial text stays as the agent wrote it; the card says it stopped.
-            self._state = update(self._state, EmbedEvent(kind="error", label=_STOPPED_TITLE))
-            self._state = dataclasses.replace(
-                self._state,
-                notice=self._with_ended_line(_STOPPED_NEXT_STEP, TerminationReason.INTERRUPTED),
-                notice_title=_STOPPED_TITLE,
-            )
+            title, body = self._stopped_text()
+            self._state = update(self._state, EmbedEvent(kind="error", label=title))
+            self._state = dataclasses.replace(self._state, notice=body, notice_title=title)
         else:
             self._state = update(self._state, EmbedEvent(kind="done", label=""))
         # An answer is fresh plain messages with the summary; the card goes.
@@ -1664,10 +1673,7 @@ class DiscordTurnLifecycle(OutputGate):
                 self._summary_on_card = True
                 log.info("turn.terminal_success", has_text=False, tool_only=True)
                 return
-            await self._show_card_error(
-                _STOPPED_TITLE,
-                self._with_ended_line(_STOPPED_NEXT_STEP, TerminationReason.INTERRUPTED),
-            )
+            await self._show_card_error(*self._stopped_text())
             log.info("turn.terminal_success", has_text=False)
             return
 

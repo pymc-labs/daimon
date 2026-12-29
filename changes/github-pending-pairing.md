@@ -1,0 +1,1 @@
+- **Waiting GitHub pairings apply after sign-in.** When a person links their chat account on the web, Daimon applies a GitHub pairing held for that account. A pairing also clears an older imported GitHub link left waiting for the same person.
