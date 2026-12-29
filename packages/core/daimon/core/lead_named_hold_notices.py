@@ -13,6 +13,7 @@ import structlog
 from cryptography.fernet import MultiFernet
 from daimon.core.github_credentials import decrypt_token
 from daimon.core.stores import lead_named_holds as data
+from daimon.core.stores.direct_messages import dm_enabled
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
@@ -24,8 +25,14 @@ async def poll_named_holds_once(
     sessions: async_sessionmaker[AsyncSession], fernet: MultiFernet, send: Send, *, now: datetime
 ) -> int:
     sent = 0
+    dm_allowed: dict[UUID, bool] = {}
     for tenant, digest, person in await data.due(sessions, now):
         try:
+            if tenant not in dm_allowed:
+                async with sessions() as session:
+                    dm_allowed[tenant] = await dm_enabled(session, tenant_id=tenant)
+            if not dm_allowed[tenant]:
+                continue
             item = await data.claim(sessions, tenant, digest, person, now)
             if item is None:
                 continue

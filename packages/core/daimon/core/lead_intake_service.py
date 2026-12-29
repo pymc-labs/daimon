@@ -69,7 +69,7 @@ from daimon.core.lead_intake_access import (
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_source import EmailAttachment, is_provider_account_notice
 from daimon.core.stores.lead_intake import IntakeStore
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 log = structlog.get_logger()
 
@@ -77,7 +77,7 @@ log = structlog.get_logger()
 class VerifiedSource(BaseModel):
     source: LeadSource
     text: str
-    visible_body: str | None = None
+    visible_body: str | None = Field(default=None, exclude=True)
     recipients: tuple[str, ...] = ()
     attachments: tuple[EmailAttachment, ...] = ()
     # Reconstructed headers/text only; attachments are never retained.

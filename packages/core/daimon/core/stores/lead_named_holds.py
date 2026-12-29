@@ -12,6 +12,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 STALE = timedelta(minutes=5)
 RETRY = timedelta(minutes=1)
+REFUSAL_REASONS = frozenset(
+    {"Discord could not deliver a private message", "Recipient is unavailable"}
+)
 
 
 @dataclass(frozen=True)
@@ -28,18 +31,23 @@ async def due(
     sessions: async_sessionmaker[AsyncSession], now: datetime
 ) -> list[tuple[UUID, str, str]]:
     async with sessions() as session:
-        rows = list(
-            await session.scalars(
-                select(LeadNamedHold)
+        rows = (
+            await session.execute(
+                select(
+                    LeadNamedHold.tenant_id,
+                    LeadNamedHold.source_digest,
+                    LeadNamedHold.recipient_ids,
+                    LeadNamedHold.deliveries,
+                )
                 .where(LeadNamedHold.expires_at > now)
                 .order_by(LeadNamedHold.created_at)
             )
-        )
+        ).all()
     return [
-        (row.tenant_id, row.source_digest, person)
-        for row in rows
-        for person in row.recipient_ids
-        if row.deliveries.get(person, {}).get("state") not in ("sent", "refused")
+        (tenant_id, digest, person)
+        for tenant_id, digest, recipients, deliveries in rows
+        for person in recipients
+        if deliveries.get(person, {}).get("state") not in ("sent", "refused")
     ]
 
 
@@ -94,7 +102,9 @@ async def settle(
             return
         entry = {"state": state, "at": now.isoformat()}
         if state == "refused":
-            entry["reason"] = reason or "Delivery refused"
+            entry["reason"] = (
+                reason if reason in REFUSAL_REASONS else "Private message could not be delivered"
+            )
         row.deliveries = {**row.deliveries, item.recipient: entry}
 
 

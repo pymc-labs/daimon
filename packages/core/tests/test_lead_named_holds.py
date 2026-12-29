@@ -37,6 +37,7 @@ from daimon.core.lead_intake_ports import HttpIntakePorts
 from daimon.core.lead_intake_service import IntakeAccess, IntakeService, VerifiedSource
 from daimon.core.lead_named_hold_notices import poll_named_holds_once
 from daimon.core.lead_source import EmailAttachment, decode_email
+from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.lead_intake import (
     IntakeStore,
     count_named_holds_for_user,
@@ -302,10 +303,9 @@ async def test_named_hold_is_private_settled_mail_and_delivery_is_fixed(
     assert await due(sessions, datetime.now(UTC)) == [(tenant.id, store.digest_of(source), "8")]
     item = await claim(sessions, tenant.id, store.digest_of(source), "8", datetime.now(UTC))
     assert item is not None
-    await settle(
-        sessions, item, "refused", "Discord could not deliver a private message", datetime.now(UTC)
-    )
-    assert await issues(sessions, tenant.id) and not await due(sessions, datetime.now(UTC))
+    await settle(sessions, item, "refused", "Subject: private contract", datetime.now(UTC))
+    assert (await issues(sessions, tenant.id))[0][3] == "Private message could not be delivered"
+    assert not await due(sessions, datetime.now(UTC))
     async with sessions() as session, session.begin():
         await session.execute(
             update(LeadNamedHold)
@@ -437,6 +437,8 @@ async def test_real_mime_through_port_and_coordinator_uses_visible_body_only_for
         source = LeadSource(
             kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id=shape
         )
+        verified = await ports.source(config, source, "8")
+        assert "visible_body" not in verified.model_dump(), "the measure is service-only"
         if shape == "long_enquiry":
             draft = dict(
                 classification="project",
@@ -485,6 +487,12 @@ async def test_named_delivery_retries_and_uses_captured_recipients(
         return ("retry", None) if len(calls) == 1 else ("sent", None)
 
     now = datetime.now(UTC)
+    async with sessions() as session, session.begin():
+        await set_dm_enabled(session, tenant_id=tenant.id, enabled=False)
+    assert await poll_named_holds_once(sessions, fernet, send, now=now) == 0
+    assert calls == []
+    async with sessions() as session, session.begin():
+        await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
     assert await poll_named_holds_once(sessions, fernet, send, now=now) == 0
     assert await poll_named_holds_once(sessions, fernet, send, now=now + timedelta(seconds=10)) == 0
     assert len(calls) == 1
@@ -642,9 +650,9 @@ async def test_service_decided_holds_ignore_the_models_legal_kind(
     )
     record = await IntakeService(
         store,
-        SourcePort(),
+        SourcePort(),  # pyright: ignore[reportArgumentType]
         allow,
-        authorize_read=allow_read,  # pyright: ignore[reportArgumentType]
+        authorize_read=allow_read,
     ).decide(draft, "9")
     assert not isinstance(record, NamedHoldReceipt)
     assert record.submission is not None and record.submission.needs_person

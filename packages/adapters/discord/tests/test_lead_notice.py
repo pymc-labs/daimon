@@ -92,6 +92,26 @@ async def test_named_hold_link_reaches_a_person_without_sales_channel_access() -
     assert "embed" not in sent
 
 
+async def test_named_hold_delivery_retries_transient_failures_and_records_fixed_refusals() -> None:
+    tenant = uuid.uuid4()
+    dm = MagicMock(send=AsyncMock())
+    transient = discord.NotFound(MagicMock(status=404, reason="Not Found"), "unknown")
+    closed = discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "closed")
+    open_dm = AsyncMock(side_effect=[transient, closed, dm])
+    send = discord_named_hold_notifier(open_dm, lambda: False, {})
+    link = "https://mail.google.com/mail/u/owner@example.test/#all/private-1"
+    assert await send(tenant, "1", "400", link) == ("retry", None)
+    assert await send(tenant, "1", "400", link) == (
+        "refused",
+        "Discord could not deliver a private message",
+    )
+    assert await send(tenant, "1", "400", link) == ("sent", None)
+    blocked = {tenant: DirectMessagePolicy(mode="disabled")}
+    assert await discord_named_hold_notifier(open_dm, lambda: False, blocked)(
+        tenant, "1", "400", link
+    ) == ("retry", None)
+
+
 @pytest.mark.parametrize("stage", ["read", "open"])
 @pytest.mark.parametrize(
     ("payload", "outcome"),
