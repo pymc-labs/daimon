@@ -180,6 +180,37 @@ async def test_a_request_press_in_a_dm_reads_membership_and_admin_standing_now(
         assert pressed is not None and pressed.admin is administrator, pressed
 
 
+async def test_a_press_that_cannot_go_on_in_a_dm_says_so_under_the_card(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f", workspace_id="123")
+    edits: list[dict[str, Any]] = []
+
+    async def edit(**sent: Any) -> None:
+        edits.append(sent)
+
+    channel = SimpleNamespace(id=5)
+    runtime = SimpleNamespace(
+        sessionmaker=world.sm, settings=world.settings, anthropic=None,
+        deployment_default=DeploymentDefault(), resolver_cache=new_resolver_cache(),
+    )  # fmt: skip
+    message = SimpleNamespace(
+        channel=channel, id=9, components=[], content="Approve the publish?",
+        flags=SimpleNamespace(components_v2=False),
+    )  # fmt: skip
+    interaction = SimpleNamespace(
+        client=SimpleNamespace(runtime=runtime, _channel_by_id=None),
+        guild_id=None, channel=channel, channel_id=5, user=SimpleNamespace(id=7), message=message,
+        response=SimpleNamespace(is_done=lambda: False, edit_message=edit),
+    )  # fmt: skip
+    button = discord.ui.Button[discord.ui.LayoutView](custom_id=f"wfc:{uuid.uuid4()}:decline")
+    await WorkflowCardControl(button).callback(cast("Any", interaction))
+    [shown] = edits
+    assert shown["content"].startswith("Approve the publish?"), "the card stays"
+    assert len(shown["content"]) > len("Approve the publish?") + 5, "and says why under it"
+    assert "view" not in shown, "with its buttons"
+
+
 @pytest.mark.parametrize("dm", [False, True], ids=["guild", "dm"])
 async def test_decline_opens_a_what_to_change_box_and_its_submit_declines_with_that_comment(
     db_session: AsyncSession, dm: bool

@@ -514,7 +514,11 @@ async def test_an_agents_publish_reaches_its_person_and_the_picked_admin(
     done = await chat.press("u1", _ids(card)[-2], dm)
     assert done.card is not None and done.card.headline == "✅ T: version 2 is live", done
     assert await chat.follow() == 2 and {p for p, _ in chat.edited} == {dm, chat.to("a1")[0]}
-    assert {c.facts for _, c in chat.edited} == {("Approved by u1.",)}
+    assert done.card.facts == ("Approved.",), "their own answer does not name them"
+    assert {p: c.facts for p, c in chat.edited} == {
+        dm: ("Approved.",),
+        chat.to("a1")[0]: ("Approved by u1.",),
+    }, "everyone else reads who"
     assert len(chat.sent) == 2, "they decided it themself: no answer to send them"
     assert await chat.follow() == 0, "each card hears once"
 
@@ -531,7 +535,7 @@ async def test_the_answer_to_an_agents_publish_reaches_its_person_with_the_comme
     pending = (await service.get(env, world.workflow_id)).pending_request
     assert pending is not None and pending.told == views.TOLD_BY_DM, pending
     await chat.follow()
-    dm, asked = chat.to("a1")
+    (dm, asked), (theirs, _) = chat.to("a1"), chat.to("u1")
     decline = _ids(asked)[0]
     opened = await chat.press("a1", decline, dm)
     assert opened.form is not None and opened.form.submit_id == decline, opened
@@ -540,7 +544,10 @@ async def test_the_answer_to_an_agents_publish_reaches_its_person_with_the_comme
     comment = "Sign the webhook first."
     await chat.press("a1", decline, dm, comment=comment)
     assert await chat.follow() == 3, "both cards edited, the answer sent"
-    assert {c.facts for _, c in chat.edited} == {("Declined by a1.", f"“{comment}”")}
+    assert {p: c.facts for p, c in chat.edited} == {
+        dm: ("Declined.", f"“{comment}”"),
+        theirs: ("Declined by a1.", f"“{comment}”"),
+    }
     _, card = chat.to("u1")
     assert card.headline == "🚫 T: not published", chat.sent
     assert card.facts == (

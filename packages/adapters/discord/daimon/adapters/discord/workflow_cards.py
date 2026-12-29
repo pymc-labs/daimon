@@ -14,9 +14,9 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import structlog
-from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import guild_admin_of, is_member_guild_admin
 from daimon.adapters.discord.posted_controls.view import build_card_view
+from daimon.adapters.discord.press import tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace
@@ -160,11 +160,7 @@ def _expired(custom_id: str) -> None:
 
 
 async def _say(interaction: discord.Interaction, text: str, link: str | None = None) -> None:
-    body = f"{text}\n{link}" if link else text
-    if interaction.response.is_done():
-        await interaction.followup.send(view=notice_card(body), ephemeral=True)
-    else:
-        await interaction.response.send_message(view=notice_card(body), ephemeral=True)
+    await tell_presser(interaction, f"{text}\n{link}" if link else text)
 
 
 async def _open(
