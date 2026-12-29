@@ -27,18 +27,16 @@ def test_a_value_fits_the_one_time_code_block() -> None:
 
 
 def test_a_label_cannot_mention_or_break_out_of_bold() -> None:
-    text = words.card_text(
-        sender="1", recipient="2", label="**x** <@3> @everyone", expires_at=datetime.now(UTC)
-    )
-    assert "<@3>" not in text and re.findall(r"<@(\d+)>", text) == ["2", "1"]
+    text = words.card_text(sender="1", label="**x** <@3> @everyone", expires_at=datetime.now(UTC))
+    assert "<@3>" not in text and re.findall(r"<@(\d+)>", text) == ["1"]
     assert "\\*\\*x\\*\\*" in text
 
 
 def test_the_cards_say_which_server_they_come_from_when_it_is_known() -> None:
     at = datetime.now(UTC)
-    shared = words.card_text(sender="1", recipient="2", label="Key", expires_at=at, server="Acme")
+    shared = words.card_text(sender="1", label="Key", expires_at=at, server="Acme")
     assert "with you in **Acme**." in shared
-    assert "Acme" not in words.card_text(sender="1", recipient="2", label="Key", expires_at=at)
+    assert "Acme" not in words.card_text(sender="1", label="Key", expires_at=at)
     held = words.confirm_text(
         recipient="2", label="Key", key_name="K", expires_at=at, server="Acme"
     )

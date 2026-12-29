@@ -149,7 +149,6 @@ async def share_secret_with_impl(
             else:
                 text = words.card_text(
                     sender=asker,
-                    recipient=recipient,
                     label=cleaned,
                     expires_at=share.expires_at,
                     server=guild.name,
