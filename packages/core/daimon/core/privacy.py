@@ -126,6 +126,7 @@ class PurgePreview(BaseModel):
     connection_consents: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     message_choices: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     lead_intakes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    lead_named_holds: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     artifacts: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     artifact_mentions: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     web_people: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -163,6 +164,7 @@ HELD_LABELS: Final[Mapping[str, tuple[str, str]]] = {
     "routines": ("routine", "routines"),
     "watches": ("page watch", "page watches"),
     "lead_intakes": ("lead intake", "lead intakes"),
+    "lead_named_holds": ("held mail notice", "held mail notices"),
     "user_configs": ("saved settings", "saved settings"),
     "user_skills": ("skill you synced", "skills you synced"),
     "message_feedback": ("rating you gave a reply", "ratings you gave replies"),
