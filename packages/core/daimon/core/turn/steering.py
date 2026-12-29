@@ -80,6 +80,16 @@ class Reply:
         self._ended = False
         self._offers: dict[str, asyncio.Task[str | None]] = {}
         self._posts: dict[str, tuple[str, list[MediaBlockParam]]] = {}
+        self._confirmed: set[str] = set()
+
+    def confirm(self, key: str) -> None:
+        """The running turn journaled the harness's proof that it took this input."""
+        if key in self._offers:
+            self._confirmed.add(key)
+            _hold(_taken, key, None)
+
+    def confirmed(self, key: str) -> bool:
+        return key in self._confirmed
 
     def open(self, session: str, steer: Steer, end: End) -> None:
         """The backend can take steered messages from now on; only the session of the turn
@@ -154,6 +164,9 @@ class Reply:
 
     async def decide(self, key: str, state: str | None) -> None:
         """Ask until the offer's answer is final; a resend of the same key is safe."""
+        if key in self._confirmed:
+            _unsettled.pop(key, None)
+            return
         for _ in range(_ASKS):
             if (
                 state not in ("queued", "unknown")
@@ -233,7 +246,9 @@ async def offer(
     if task is None:
         return False
     try:
-        return await asyncio.shield(task) in ("queued", "processed")
+        return await asyncio.shield(task) in ("queued", "processed") or (
+            reply is not None and reply.confirmed(key)
+        )
     except asyncio.CancelledError:
         caller = asyncio.current_task()
         if not task.cancelled() or (caller is not None and caller.cancelling()):

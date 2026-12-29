@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.turn import selfhosted_host, steering
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.notices import (
@@ -20,7 +22,8 @@ from daimon.core.turn.notices import (
 from daimon.core.turn.termination import termination_reason
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.turn_fakes import RecordingLifecycle
-from mux.contracts.events import Event
+from mux.contracts.events import Event, TextPart, UserMessagePayload
+from mux.state.lease import Lease
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -244,11 +247,13 @@ class Running(RecordingLifecycle):
 
     def __init__(self, e2e: E2E) -> None:
         super().__init__()
-        self.e2e, self.ready = e2e, asyncio.Event()
+        self.e2e, self.ready, self.completed = e2e, asyncio.Event(), asyncio.Event()
 
     async def on_provider_event(self, event: Event) -> None:
         if event.type == "session.status_running" and self.e2e.steering is not None:
             self.ready.set()
+        if event.type == "session.turn_ended":
+            self.completed.set()
 
 
 async def test_a_message_the_running_reply_took_is_known_as_taken(e2e: E2E) -> None:
@@ -265,6 +270,72 @@ async def test_a_message_the_running_reply_took_is_known_as_taken(e2e: E2E) -> N
     offered = await steering.offer(e2e.steering, PERSON, "Also this", "m2")
     assert "Both" in (await reply).text
     assert offered and await steering.took("m2")
+
+
+async def test_a_completed_reply_records_the_message_it_took(e2e: E2E) -> None:
+    """The database released the completed turn's fence before its offer records the input."""
+    released, finish_release = asyncio.Event(), asyncio.Event()
+
+    class HeldRelease(PostgresStateStore):
+        async def release_lease(self, lease: Lease) -> None:
+            await super().release_lease(lease)
+            released.set()
+            await finish_release.wait()
+
+    e2e.deps = replace(e2e.deps, state_store=HeldRelease(e2e.sessionmaker))
+    prompted, asked, *said = replying("Both")
+    taken = {"role": "user", "content": [{"type": "text", "text": "{prompt}"}]}
+    e2e.pi.script(
+        [
+            prompted,
+            asked,
+            {"expect": "steer"},
+            {"emit": {"type": "message_start", "message": taken}},
+            *said,
+        ]
+    )
+    retried, answer = asyncio.Event(), asyncio.Event()
+    posts = 0
+
+    async def lost_then_held(request: Request, call_next: CallNext) -> Response:
+        nonlocal posts
+        if request.method != "POST" or not request.url.path.endswith("/input"):
+            return await call_next(request)
+        posts += 1
+        response = await call_next(request)
+        if posts == 1:
+            return JSONResponse({"detail": "bad gateway"}, 502, headers={"Retry-After": "0"})
+        if posts == 2:
+            retried.set()
+            await answer.wait()
+        return response
+
+    e2e.fault = lost_then_held
+    running = Running(e2e)
+    reply = asyncio.create_task(e2e.reply("First", lifecycle=running))
+    await asyncio.wait_for(running.ready.wait(), 30)
+    assert e2e.steering is not None
+    offered = asyncio.create_task(steering.offer(e2e.steering, PERSON, "Also this", "m2"))
+    try:
+        await asyncio.wait_for(retried.wait(), 30)
+        await asyncio.wait_for(running.completed.wait(), 30)
+        await asyncio.wait_for(released.wait(), 30)
+        answer.set()
+        was_offered = await asyncio.wait_for(offered, 30)
+    finally:
+        answer.set()
+        finish_release.set()
+    assert "Both" in (await reply).text
+    assert was_offered and await steering.took("m2")
+    assert not await steering.took("m2"), "the next reply must not answer it again"
+    events = await e2e.deps.state_store.read_events(e2e.steering.session)
+    steered = [
+        UserMessagePayload.model_validate(event.payload)
+        for event in events
+        if event.type == "user.message" and event.payload.get("mode") == "steer"
+    ]
+    assert len(steered) == 1
+    assert [part.text for part in steered[0].content if isinstance(part, TextPart)] == ["Also this"]
 
 
 async def test_a_stop_that_never_got_through_says_so_and_the_thread_goes_on(e2e: E2E) -> None:

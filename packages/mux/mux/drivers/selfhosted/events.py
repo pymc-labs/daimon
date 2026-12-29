@@ -220,6 +220,17 @@ class SelfHostedEvents:
         self._stream_cursors: dict[ResourceRef, int] = {}
         self._capabilities: dict[ResourceRef, frozenset[str]] = {}
 
+    def steer_key(self, session: ResourceRef, input_id: str) -> str | None:
+        """The host's key for an input the harness says this turn took."""
+        return next(
+            (
+                key
+                for (ref, key), (_, receipt) in self._sends.items()
+                if ref == session and input_id in receipt.input_ids
+            ),
+            None,
+        )
+
     async def capabilities(self, session: ResourceRef) -> frozenset[str]:
         """What the session's harness lists, read once per session (a harness that predates
         the list reads as none): in a pool, each conversation's container answers for itself."""
