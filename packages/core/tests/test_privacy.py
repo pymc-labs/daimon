@@ -44,11 +44,13 @@ from daimon.core.privacy import (
     PurgePreview,
     PurgePreviewRow,
     account_other_providers,
+    account_tenants,
     cascade_lines,
     collect_purge_preview,
     delete_scope_lines,
     deletion_scope,
     held_lines,
+    place_names,
     privacy_lines,
     summary_line,
 )
@@ -155,6 +157,30 @@ def test_restricted_network_confirm_names_selected_channel_and_spaced_action() -
         "the default environment "
         "could let their content out."
     )
+
+
+def test_places_that_look_alike_or_have_no_name_get_a_reference() -> None:
+    acme, lookalike, beta, blank = (uuid.UUID(int=n << 96) for n in range(1, 5))
+    names = {acme: "Acme", lookalike: " ACME\u200b ", beta: "Beta", blank: "\u200b"}
+    assert place_names(names, unnamed="Unnamed server") == {
+        acme: "Acme #00000001",
+        lookalike: "ACME\u200b #00000002",
+        beta: "Beta",
+        blank: "Unnamed server #00000004",
+    }
+    assert place_names({blank: ""}) == {blank: "#00000004"}
+
+
+async def test_account_tenants_are_every_workspace_a_purge_reaches(
+    db_session: AsyncSession,
+) -> None:
+    home, other = await make_tenant(db_session), await make_tenant(db_session)
+    account = await make_account(db_session, tenant=home)
+    await make_platform_principal(
+        db_session, platform="discord", external_id="1", tenant=other, account=account
+    )
+    assert await account_tenants(db_session, account.id) == {home.id, other.id}
+    assert await account_tenants(db_session, uuid.uuid4()) == frozenset()
 
 
 async def test_account_purge_deletes_github_user_after_last_link(
