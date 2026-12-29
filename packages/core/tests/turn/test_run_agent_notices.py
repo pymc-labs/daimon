@@ -11,13 +11,21 @@ from typing import Any
 import pytest
 from daimon.core._models import ThreadSession
 from daimon.core.errors import TurnError
+from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.stores.agent_notices import record_agent_notices
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.turn import run as run_module
-from daimon.core.turn.agent_notices import GITHUB_KEY_RESTART_NOTICE, LOST_WORKSPACE_NOTICE
+from daimon.core.turn.admission import place_features
+from daimon.core.turn.agent_notices import (
+    GITHUB_KEY_RESTART_NOTICE,
+    LOST_WORKSPACE_NOTICE,
+)
 from daimon.core.turn.driver import SEND_ATTEMPTED
 from daimon.core.turn.prepare import CONTINUED, ContinuityOutcome
 from daimon.core.turn.state import McpServerFailure, TurnState
 from daimon.testing.factories import make_tenant, make_thread_session
+from daimon.testing.ma_models import ma_agent
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -27,6 +35,30 @@ _DROPPED = McpServerFailure(
     message="timeout",
     retry_status="exhausted",
 )
+
+
+@pytest.mark.parametrize(("mode", "expected"), (("off", False), ("shadow", False), ("on", True)))
+async def test_prepared_turn_feature_snapshot_carries_personal_github_mode(
+    db_session_factory: async_sessionmaker[AsyncSession], mode: str, expected: bool
+) -> None:
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        await set_feature_value(
+            db,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value=mode,
+            set_by=None,
+            surface="cli",
+        )
+    deps = SimpleNamespace(sessionmaker=db_session_factory, settings=None)
+    snapshot = await place_features(
+        deps,  # pyright: ignore[reportArgumentType]
+        FeaturePlace.of(tenant.id, "discord", "room", agent_id="agent-example"),
+        ma_agent(id="agent-example", tenant_id=str(tenant.id), name="Example"),
+    )
+    assert (snapshot.value("github_user_access") == "on") is expected
 
 
 async def test_the_next_turn_takes_queued_notices_in_front_of_its_message(
@@ -70,6 +102,8 @@ async def test_the_next_turn_takes_queued_notices_in_front_of_its_message(
     assert first.startswith("<daimon_notices>") and first.endswith("</daimon_notices>\n\nhi"), (
         "the notices lead the person's message"
     )
+    assert first.count("<daimon_notices>") == 1
+    assert "dropped" in first
     assert (await first_reseed()).endswith("</daimon_notices>\n\nhi again"), (
         "a session recovered mid-turn is told too"
     )
@@ -238,7 +272,12 @@ def _outcome(
     )
 
 
-async def _run(monkeypatch: pytest.MonkeyPatch, outcome: Any, *, sent: bool) -> list[list[str]]:
+async def _run(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: Any,
+    *,
+    sent: bool,
+) -> list[list[str]]:
     """Run one chat turn whose message carried the queued notice "earlier"."""
     queued: list[list[str]] = []
 
@@ -314,7 +353,9 @@ async def test_an_answered_turn_without_a_server_queues_it_for_the_agent(
 ) -> None:
     """The dropped server is the agent's to mention next turn; sent notices are not kept."""
     queued = await _run(
-        monkeypatch, _outcome(TurnState(content=[], mcp_failures=(_DROPPED,))), sent=True
+        monkeypatch,
+        _outcome(TurnState(content=[], mcp_failures=(_DROPPED,))),
+        sent=True,
     )
     assert len(queued) == 1 and len(queued[0]) == 1, "one notice, for the dropped server"
     assert "`notion`" in queued[0][0], "the notice names the server"
