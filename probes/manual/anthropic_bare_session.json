@@ -1,0 +1,8 @@
+{
+  "the agent keeps its skill and server": [1, 1],
+  "the session runs the replaced prompt": true,
+  "the session's servers": 0,
+  "the session's skills": 0,
+  "the session's tools that are off": ["web_fetch", "web_search"],
+  "the session's toolsets": ["agent_toolset_20260401"]
+}
