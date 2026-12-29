@@ -273,6 +273,7 @@ _FILTERED = {
     "stores/workflow_publish_requests.py": ["_on", "claim_uncarded", "claim_untold"],
     "stores/connection_run_asks.py": ["claim_uncarded"],
     "stores/lead_intake_notices.py": ["configured_tenants"],
+    "stores/lead_named_holds.py": ["due"],
     "stores/workflow_triggers.py": [
         "claim_accepted_events",
         "claim_due_schedules",

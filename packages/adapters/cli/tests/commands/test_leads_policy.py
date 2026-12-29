@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -70,3 +72,16 @@ def test_options_merge_and_clear_stands_alone() -> None:
     assert bad.exit_code == 2 and "NAME=CHANNEL_ID" in bad.output
     assert run(leads.leads_app, ["policy", tenant, "--clear"]).exit_code == 0
     assert _Store.stored == IntakePolicy()
+
+
+def test_failed_delivery_command_uses_the_policy_operator_route_and_fixed_fields() -> None:
+    policy_source = inspect.getsource(leads.policy)
+    issue_source = inspect.getsource(leads.held_issues)
+    for boundary in ("load_settings()", "build_runtime(settings)"):
+        assert boundary in policy_source and boundary in issue_source
+    at = datetime(2026, 12, 29, tzinfo=UTC)
+    printed = leads._held_issue_line(  # pyright: ignore[reportPrivateUsage]
+        "legal", at, "8", "Recipient is unavailable"
+    )
+    assert printed == "legal | 2026-12-29T00:00:00+00:00 | 8 | Recipient is unavailable"
+    assert "mail" not in printed.lower()

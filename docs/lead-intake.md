@@ -1,6 +1,6 @@
 # Lead intake
 
-Lead intake records project enquiries from Gmail or an explicit Discord request to register a lead. It is an optional workflow. The `lead-intake` skill helps classify messages and prepare a dossier. Daimon keeps reply text as a labelled draft in the lead's private Discord thread. It does not provide a public form or send email.
+Lead intake records project enquiries from Gmail or an explicit Discord request to register a lead. The workflow is optional. The `lead-intake` skill classifies messages and prepares a dossier. Reply text stays a labelled draft in the lead's private Discord thread. Daimon does not send email.
 
 ## Operator setup
 
@@ -12,13 +12,13 @@ Create two operator-owned JSON files with file mode 0600, then configure the ten
 daimon leads configure TENANT_UUID intake-config.json intake-credentials.json
 ```
 
-The configuration identifies the intake agent, Discord server and destination channel, Gmail connection and mailbox, CRM connection and portal, recipient allowlist, and the CRM pipeline and stage. It can also name a routine, notice owners, resolver users, field mappings and an attribution property. These values must match the configured accounts. `gmail_mailbox` is required because discoveries and scan coverage are tracked per mailbox.
+The configuration identifies the intake agent, Discord server and destination channel, Gmail connection and mailbox, CRM connection and portal, recipient allowlist, pipeline and stage. It can name a routine, notice owners, resolvers, field mappings and attribution. Values must match configured accounts. `gmail_mailbox` tracks discoveries and scan coverage.
 
 If attribution is enabled, configure the CRM property and accepted values first. Each attribution needs a value and a verbatim quote from the source message. Daimon checks the property's visible options before creating a deal. A missing property, hidden option or invalid value waits for review. Without an attribution property, supplied attribution is ignored.
 
 Set `reconciliation_start` to an explicit timestamp with a timezone. Use the current time to begin without historical import. Use `mode: "capture"` for the first configuration review. A mode-only change keeps the revision; changes to connections, destinations or other configuration need a higher `revision`.
 
-The credentials file holds the Gmail and CRM credentials. Never paste them into chat or put them in the agent's vault. `daimon leads configure` stores the files locally without contacting the providers; the portal and CRM property checks happen before intake processes a lead.
+The credentials file holds the Gmail and CRM credentials. Keep them out of chat and the agent's vault. `daimon leads configure` stores them locally without contacting providers; portal and CRM property checks precede processing.
 
 Gmail needs access to profiles, messages and lists, plus modify permission to archive messages. It does not need permission to send email. The CRM needs company, contact and deal access. Create the required unique identity properties before enabling processing. Runtime refuses to write when it cannot verify uniqueness or the configured portal.
 
@@ -107,7 +107,7 @@ Mail classified as `other` is held unread when it contains a part the deciding s
 
 A contract sent as a photo with plain mail headers is judged from the mail's text alone. The hold protects ordinary mail from being archived unread; it is not a defence against mail crafted to avoid it. A part without a declared type counts if the deciding text omitted it. Other non-lead mail is marked read and archived when recorded, unless the policy keeps its sender's mail in the inbox. Mail already classified as `other` and waiting to be archived follows its recorded decision.
 
-A later message from an address already associated with a lead still on record joins that lead's thread and creates no CRM record. A manual registration or another team's enquiry starts a separate thread. Company domains, contact addresses and project descriptions are matched conservatively. Conflicting matches wait for a human selection.
+A later message from an address already associated with a lead still on record joins that lead's thread and creates no CRM record. A manual registration or another team's enquiry starts a separate thread. Matches are conservative; conflicts wait for a human selection.
 
 When `--deals-from-posts` is on, intake waits for the deal associated with the Discord post and does not create one itself. An uncertain CRM write remains pending until recovery finds the remote result. An uncertain Discord post is checked against channel history or resolved by a person; Daimon does not blindly post it again.
 
@@ -125,6 +125,12 @@ Intake sends notices by DM to configured owners. A notice contains no email text
 | A lead needs review. | Open its private thread from the notice and ask Daimon to review it. If there is no thread, use `/leads` in the configured channel. |
 | A routed enquiry needs review. | Review it in the route's private channel. Make sure Daimon can post there. |
 | Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. The message remains in the inbox while it waits. |
+
+A named recipient gets a private message with a link to held mail. The mail stays unread. Delivery retries after temporary failures, then stops after five attempts. A policy operator can list failed deliveries; intake readers, records and health cannot see them:
+
+```bash
+daimon leads held-issues TENANT_UUID
+```
 
 Owners receive a notice only if they can read the relevant channel. Notices wait while [Direct messages](direct-messages.md) is disabled for the workspace. A workflow sends one failure card for a failing streak; inspect the run and intake health before retrying:
 
