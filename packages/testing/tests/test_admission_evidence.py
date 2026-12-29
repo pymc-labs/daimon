@@ -407,6 +407,7 @@ async def test_observer_preserves_real_acceptance_denial_and_warm_dispatch(
         platform="discord",
         external_user_id="103",
         channel_id="101",
+        event_role_ids=None,
         now=datetime.now(UTC),
     )
     if gate == "allowed":
