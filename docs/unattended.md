@@ -211,7 +211,7 @@ turns apart:
 
 Other turns sign no `routine` or `wake`.
 These include a routine with no destination, and a timer in a DM or channel. On OpenAI and
-Gemini they get no call at all, nor does a routine that posts to its owner's DM. Watch polls, helpers, `daimon run` and checkpoints are the same: a helper
+Gemini they get no call at all. Watch polls, helpers, `daimon run` and checkpoints are the same: a helper
 signs only the asking person and place, as `sub`, `channel` and `room`.
 [An agent chat](#an-agent-chat) signs its own claims.
 

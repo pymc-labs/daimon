@@ -174,6 +174,7 @@ class TemplateMCPCredential:
         from daimon.core.connector_relay import daimon_destination
         from daimon.core.mcp_auth import (
             TEMPLATE_TURN_LABELS,
+            TEMPLATE_TURN_PROVIDERS,
             mint_agent_mcp_token,
             token_jti,
             validate_agent_mcp_token,
@@ -181,6 +182,7 @@ class TemplateMCPCredential:
         from daimon.core.mcp_hold import held_catalogue, step_tools_for
         from daimon.core.mcp_oauth.discovery import list_mcp_tools
         from daimon.core.stores.accounts import get_account_with_tenant
+        from daimon.core.turn.prepare import hosted_dm_fire_receiver, session_kind
 
         request, scope = self._request, self._scope
         admission = request.admission
@@ -214,6 +216,22 @@ class TemplateMCPCredential:
         # The server lists a tool Off here (`_lists_everything`); the allowlist leaves it out.
         hidden = toolset.hidden_daimon_tools
         fire = current_routine_fire()
+        provider = TEMPLATE_TURN_PROVIDERS.get(self._label)
+        private_kind = (
+            fire is not None
+            and provider is not None
+            and hosted_dm_fire_receiver(
+                admission, request.thread_id, provider=provider, settings=request.deps.settings
+            )
+            and session_kind(
+                request.deps,
+                admission,
+                tenant_id=request.tenant_id,
+                platform=request.platform,
+                provider=provider,
+            )
+            == "private"
+        )
         if fire is not None:
             # A run is listed a few tools no chat is; the catalogue was read as a chat's.
             hidden = hidden | ROUTINE_RUN_TOOLS | ROOM_WINDOW_TOOLS
@@ -252,6 +270,14 @@ class TemplateMCPCredential:
                 # A routine's fire, so the server knows the run for one.
                 routine_fire=fire,
                 template_turn=self._label in TEMPLATE_TURN_LABELS,
+                settings=request.deps.settings,
+                dm_routine_relay=admission.dm_routine_relay,
+                dm_owner=(
+                    admission.grant.subject.platform_user_id
+                    if admission.grant is not None
+                    else None
+                ),
+                private_kind=private_kind,
             )
         self._minted = token, token_jti(token)
         self._start_renewal()

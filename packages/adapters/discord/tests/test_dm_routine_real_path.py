@@ -1133,7 +1133,7 @@ async def test_an_openai_agent_without_the_sandbox_opt_in_is_refused_before_any_
     harness: Harness, monkeypatch: pytest.MonkeyPatch, opted_in: bool
 ):
     """OpenAI's shell cannot be left out of its session, so the fire stops before one.
-    A provider routine never opens the owner's DM: no relay credential signs for it."""
+    With DM credentials Off, a provider routine does not open the owner's DM."""
     opened = _sign_dm_routines(harness, monkeypatch)
     sandboxed_runs: list[Any] = []
     if opted_in:
@@ -2480,10 +2480,16 @@ async def test_a_room_message_cannot_make_a_private_job_send_anything(
     assert after is not None and after.last_result_tail == "finished"
 
 
+@pytest.mark.parametrize("dm_signing", [False, True])
 async def test_a_private_job_on_another_provider_is_refused_before_any_session(
-    harness: Harness, monkeypatch: pytest.MonkeyPatch
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, dm_signing: bool
 ):
     """Only a Managed Agents session can be limited to the list, sandbox opt-in or not."""
+    if dm_signing:
+        harness.settings = harness.settings.model_copy(
+            update={"features": {"provider_dm_signing": "on"}}
+        )
+        harness.deps = replace(harness.deps, settings=harness.settings)
     _admit_with_openai_revision(monkeypatch)
     row = await _private_row(harness)
     await harness.fire(row)

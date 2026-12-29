@@ -129,6 +129,7 @@ from mux.profiles import MANAGED_AGENTS, get_profile
 from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
+    from daimon.core.config import Settings
     from daimon.core.selfhosted_models import SelfhostedTurnSetup
     from daimon.core.session_preparation_stages import WorkspaceTransfer
     from daimon.core.stores.neutral_catalog import AgentRevision
@@ -490,6 +491,33 @@ def private_routine_receiver(admission: Admission, thread_id: str) -> bool:
     )
 
 
+def owner_dm_binding_enabled(admission: Admission, settings: Settings | None) -> bool:
+    """Whether this fire opens its owner's DM for a signed relay."""
+    from daimon.core.features.snapshot import deployment_on
+    from daimon.core.mcp_auth import TEMPLATE_TURN_PROVIDERS
+    from daimon.core.turn.unattended import is_provider_turn
+
+    revision = admission.backend_revision
+    return not is_provider_turn(admission) or (
+        revision is not None
+        and revision.backend in TEMPLATE_TURN_PROVIDERS.values()
+        and deployment_on(settings, "provider_dm_signing", "discord")
+    )
+
+
+def hosted_dm_fire_receiver(
+    admission: Admission, thread_id: str, *, provider: str, settings: Settings | None
+) -> bool:
+    """The owner-DM admission for a provider's private credential."""
+    revision = admission.backend_revision
+    return (
+        revision is not None
+        and revision.backend == provider
+        and owner_dm_binding_enabled(admission, settings)
+        and private_routine_receiver(admission, thread_id)
+    )
+
+
 def private_receiver_listing(
     admission: Admission, thread_id: str, *, provider: str = MANAGED_AGENTS.provider
 ) -> bool:
@@ -523,7 +551,7 @@ def private_receiver_listing(
         and not admission.shared_channel
         and not admission.source_shared
         and not admission.relay_scoped
-        and not admission.routine_sandbox_tools
+        and (not admission.routine_sandbox_tools or private_routine_receiver(admission, thread_id))
         and admission.slack_turn_context_id is None
         and admission.config.thread_binding_kind in (None, "handoff")
         and admission.config.responder_ma_agent_id == admission.agent.id
@@ -532,7 +560,12 @@ def private_receiver_listing(
 
 
 def session_kind(
-    deps: TurnDeps, admission: Admission, *, tenant_id: uuid.UUID, platform: str
+    deps: TurnDeps,
+    admission: Admission,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    provider: str = MANAGED_AGENTS.provider,
 ) -> SessionKind | None:
     """Where one person's own Discord turn asks, signed into its session's credential.
 
@@ -570,7 +603,7 @@ def session_kind(
         and grant.tenant_id == tenant_id
         and private_thread
         and grant.subject.platform_user_id
-        and private_receiver_listing(admission, private_thread)
+        and private_receiver_listing(admission, private_thread, provider=provider)
     ):
         if relay is not None and not routine_read_receivers(settings, candidates):
             return None
