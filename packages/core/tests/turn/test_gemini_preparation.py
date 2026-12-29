@@ -261,6 +261,7 @@ async def test_the_keys_file_is_placed_in_the_sandbox_before_each_reply(
     assert host.transport.environment_files[environment] == {".daimon/.env": len(env.body)}
     second = await prepare(host)
     assert (first.env_sha256, second.env_sha256) == ("hash", "hash")
+    assert first.key_file_carried and second.key_file_carried
     assert len(host.transport.uploads) == 1, "an unchanged file is not sent again"
 
 

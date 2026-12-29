@@ -16,7 +16,7 @@ from xml.sax.saxutils import escape
 
 import structlog
 from daimon.core.config import Settings
-from daimon.core.credential_env import decide_key_file, key_mode, withheld_keys
+from daimon.core.credential_env import key_mode, withheld_keys
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.stores.agent_files import list_agent_file_revisions, list_agent_files
 from daimon.core.stores.domain import AgentFileRow
@@ -159,14 +159,7 @@ def _withheld_for_turn(
     self_helper: bool,
 ) -> tuple[str, ...]:
     """Names withheld from a key file this turn can actually use."""
-    if (
-        not access_on
-        or not key_file_mounted
-        or not key_file_enabled
-        or isolated
-        or self_helper
-        or decide_key_file(rows, mode="person") is None
-    ):
+    if not access_on or not key_file_mounted or not key_file_enabled or isolated or self_helper:
         return ()
     return tuple(withheld_keys(rows, "person"))
 

@@ -1621,6 +1621,11 @@ CROSSED_SPACE_NOTICE = (
 _LOSS_NOTICES = frozenset({OMITTED_SUMMARY_NOTICE, CROSSED_SPACE_NOTICE})
 
 
+def _prepared_key_file_carried(prepared: PreparedTurn) -> bool:
+    """The provider-independent file answer supplied by turn preparation."""
+    return prepared.key_file_carried
+
+
 def _with_person_key_notice(
     notice: str | None,
     user_message: str,
@@ -1836,8 +1841,7 @@ async def run_prepared_turn(
             tenant_id,
             derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=prepared.admission.agent.id),
             access_on=True,
-            key_file_mounted=prepared.snapshot is not None
-            and prepared.snapshot.env_sha256 is not None,
+            key_file_mounted=_prepared_key_file_carried(prepared),
             key_file_enabled=prepared.admission.toolset.env_file,
             isolated=isolated_chat(prepared.admission),
             self_helper=is_self_helper_thread(thread_id),

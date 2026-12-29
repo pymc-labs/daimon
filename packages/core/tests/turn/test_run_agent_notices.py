@@ -24,7 +24,7 @@ from daimon.core.turn.agent_notices import (
     message_with_github_key_notice,
 )
 from daimon.core.turn.driver import SEND_ATTEMPTED
-from daimon.core.turn.prepare import CONTINUED, ContinuityOutcome
+from daimon.core.turn.prepare import CONTINUED, ContinuityOutcome, PreparedTurn
 from daimon.core.turn.state import McpServerFailure, TurnState
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_tenant, make_thread_session
@@ -169,8 +169,74 @@ async def test_all_keys_withheld_means_no_file_and_no_notice(
         tenant = await make_tenant(db)
         await new_agent_file(db, tenant, agent_id=agent_id, key="GH_PAT", content="saved-secret")
     assert await message_with_github_key_notice(
-        "hello", db_session_factory, tenant.id, agent_id, access_on=True
+        "hello",
+        db_session_factory,
+        tenant.id,
+        agent_id,
+        access_on=True,
+        key_file_mounted=False,
     ) == ("hello", None)
+    told, notice = await message_with_github_key_notice(
+        "hello",
+        db_session_factory,
+        tenant.id,
+        agent_id,
+        access_on=True,
+        key_file_mounted=True,
+    )
+    assert notice is not None and "GH_PAT" in told and "saved-secret" not in told
+
+
+@pytest.mark.parametrize("provider", ("claude", "openai", "gemini", "selfhosted"))
+@pytest.mark.parametrize(
+    "turn_kind",
+    ("chat", "dm", "job", "workflow step", "mcp session", "cli session", "helper", "watch"),
+)
+@pytest.mark.parametrize("mode", ("off", "shadow", "on"))
+@pytest.mark.parametrize("carried", (False, True))
+async def test_key_notice_table_for_every_provider_and_turn_kind(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    provider: str,
+    turn_kind: str,
+    mode: str,
+    carried: bool,
+) -> None:
+    agent_id = uuid.uuid4()
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        await new_agent_file(db, tenant, agent_id=agent_id, key="GH_PAT", content="saved-secret")
+        await new_agent_file(db, tenant, agent_id=agent_id, key="OTHER", content="ordinary")
+    # Provider preparation supplies only `carried`; no provider branch decides
+    # the notice. A self-helper and a read-only watch have no eligible file.
+    prepared = PreparedTurn(
+        admission=SimpleNamespace(),
+        ma_session_id="session",
+        mapping_id=None,
+        watermark=None,
+        reused=False,
+        session_account_id=uuid.uuid4(),
+        _record=SimpleNamespace(),
+        key_file_carried=carried,
+        snapshot=SimpleNamespace(env_sha256="hash") if provider == "claude" and carried else None,
+        env_sha256="hash" if provider in ("openai", "gemini") and carried else None,
+        runtime=SimpleNamespace(keys_file="KEY=value")
+        if provider == "selfhosted" and carried
+        else None,
+    )
+    told, notice = await message_with_github_key_notice(
+        "hello",
+        db_session_factory,
+        tenant.id,
+        agent_id,
+        access_on=mode == "on",
+        key_file_mounted=run_module._prepared_key_file_carried(prepared),  # pyright: ignore[reportPrivateUsage]
+        key_file_enabled=turn_kind != "watch",
+        self_helper=turn_kind == "helper",
+    )
+    expected = mode == "on" and carried and turn_kind not in ("helper", "watch")
+    assert (notice is not None) is expected, (provider, turn_kind, mode, carried)
+    assert ("GH_PAT" in told) is expected
+    assert "saved-secret" not in told
 
 
 async def test_continued_turn_checks_the_current_keys_file_switch(

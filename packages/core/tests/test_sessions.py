@@ -2847,6 +2847,35 @@ async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
             and resource.credential_ref.startswith("agent-env:")
         } == {f"agent-env:{tenant.id}:{identity}:gh_token"}
 
+    # Explicit keep retains a sole hard-denied uppercase row as an empty-file
+    # obligation, exactly as the old serializer did.
+    async with sessions.begin() as db:
+        await db.execute(
+            text(
+                "UPDATE agent_files SET key='GH_TOKEN' WHERE tenant_id=:tenant AND agent_id=:agent"
+            ),
+            {"tenant": tenant.id, "agent": identity},
+        )
+    async with transport.client() as client:
+        only_uppercase = await project_session_resources(
+            source,
+            agent=agent,
+            environment=ma_environment(tenant_id=str(tenant.id)),
+            session_factory=sessions,
+            tenant_id=tenant.id,
+            agent_uuid=identity,
+            account_id=account.id,
+            resource_scope=resource_scope(tenant_id=str(tenant.id), account_id=str(account.id)),
+            memory_read_only=True,
+            tool_safety=OPEN_TOOL_SAFETY,
+            github_mode="keep",
+        )
+    assert {
+        resource.credential_ref
+        for resource in only_uppercase.resource_requirements
+        if resource.credential_ref is not None and resource.credential_ref.startswith("agent-env:")
+    } == {f"agent-env:{tenant.id}:{identity}:GH_TOKEN"}
+
 
 async def test_shared_projection_lists_agent_tokens_but_no_caller_vault(
     db_preflight, db_nullpool_engine

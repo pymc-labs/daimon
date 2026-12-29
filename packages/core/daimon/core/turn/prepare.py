@@ -276,6 +276,9 @@ class PreparedTurn:
     space_binding: str | None = field(default=None, kw_only=True)
     # The keys file a provider session holds (`provider_env`); Claude's is on its snapshot.
     env_sha256: str | None = field(default=None, kw_only=True)
+    # Filled by every provider's preparation: whether this turn can read an
+    # agent keys file. Notice policy consumes this answer, never backend shape.
+    key_file_carried: bool = field(default=False, kw_only=True)
     # The admitted model's input kinds, where the backend lists them (self-hosted).
     model_input: frozenset[str] | None = field(default=None, kw_only=True)
     _scope: Scope | None = field(default=None, kw_only=True, compare=False, repr=False)

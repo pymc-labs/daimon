@@ -1007,6 +1007,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         backend=backend,
         session_ref=ref,
         runtime=runtime,
+        key_file_carried=runtime.keys_file is not None,
         continuity=continuity,
         model_input=request.selfhosted.model.input if request.selfhosted is not None else None,
         space_binding=binding.native_refs.get("space_binding"),

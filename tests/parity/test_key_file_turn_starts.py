@@ -37,7 +37,6 @@ POLICY_HELPERS = {
     (CORE + "turn_keys.py", "list_mounted_key_names", "decide_key_file"): 1,
     (CORE + "turn/prepare.py", "_env_bytes_sha256", "agent_env_file"): 1,
     (CORE + "turn/prepare.py", "create_ma_session", "_env_bytes_sha256"): 1,
-    (CORE + "turn/agent_notices.py", "_withheld_for_turn", "decide_key_file"): 1,
     (CORE + "turn/openai_host.py", "_prepare_with_runtime", "turn_env_file"): 1,
     (CORE + "turn/gemini_prepare.py", "_prepare_gemini_turn", "turn_env_file"): 1,
     (CORE + "turn/selfhosted_host.py", "_keys_file", "turn_env_file"): 1,
@@ -476,10 +475,20 @@ def test_each_entry_family_keeps_its_file_boundary() -> None:
 def _notice_call_sites(modules: dict[str, ast.Module]) -> dict[tuple[str, str], list[ast.Call]]:
     found: dict[tuple[str, str], list[ast.Call]] = {}
     for path, tree in modules.items():
+        direct = _imported_aliases(
+            tree, "daimon.core.turn.agent_notices", "message_with_github_key_notice"
+        )
+        modules_named = _module_aliases(tree, "daimon.core.turn.agent_notices")
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            if not isinstance(node, ast.Call):
                 continue
-            if node.func.id != "message_with_github_key_notice":
+            if not (
+                isinstance(node.func, ast.Name)
+                and node.func.id in direct
+                or isinstance(node.func, ast.Attribute)
+                and node.func.attr == "message_with_github_key_notice"
+                and _attribute_chain(node.func.value) in modules_named
+            ):
                 continue
             owner = next(
                 (
@@ -511,6 +520,76 @@ def test_every_key_notice_uses_the_mounted_file_boundary() -> None:
     assert _calls(notice, {"github_withheld_keys_notice"}) == {
         ("github_key_notice_for", "github_withheld_keys_notice"): 1
     }
+    direct = _resolved_sends(_modules(), "daimon.core.turn.agent_notices", "github_key_notice_for")
+    assert direct == {}
+    assert _calls(notice, {"github_key_notice_for"}) == {
+        ("message_with_github_key_notice", "github_key_notice_for"): 1
+    }
+
+
+def _assert_provider_key_file_answers(modules: dict[str, ast.Module]) -> None:
+    expected = {
+        CORE + "session_preparation.py",
+        CORE + "turn/openai_host.py",
+        CORE + "turn/gemini_prepare.py",
+        CORE + "turn/selfhosted_host.py",
+    }
+    found = {
+        path: [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "PreparedTurn"
+        ]
+        for path, tree in modules.items()
+    }
+    found = {path: calls for path, calls in found.items() if calls}
+    assert found.keys() == expected
+    for path, constructors in found.items():
+        assert len(constructors) == 1, path
+        assert (
+            sum(keyword.arg == "key_file_carried" for keyword in constructors[0].keywords) == 1
+        ), path
+    run = _function(modules[CORE + "turn/run.py"], "run_prepared_turn")
+    calls = [
+        node
+        for node in ast.walk(run)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "message_with_github_key_notice"
+    ]
+    assert len(calls) == 1
+    carried = next(
+        keyword.value for keyword in calls[0].keywords if keyword.arg == "key_file_mounted"
+    )
+    assert isinstance(carried, ast.Call)
+    assert isinstance(carried.func, ast.Name) and carried.func.id == "_prepared_key_file_carried"
+    assert len(carried.args) == 1 and isinstance(carried.args[0], ast.Name)
+    assert carried.args[0].id == "prepared"
+    helper = _function(modules[CORE + "turn/run.py"], "_prepared_key_file_carried")
+    assert len(helper.body) == 2  # docstring, then the one prepared answer
+    result = helper.body[1]
+    assert isinstance(result, ast.Return) and isinstance(result.value, ast.Attribute)
+    assert isinstance(result.value.value, ast.Name) and result.value.value.id == "prepared"
+    assert result.value.attr == "key_file_carried"
+
+
+def test_every_provider_prepares_one_key_file_answer_for_the_shared_notice() -> None:
+    _assert_provider_key_file_answers(_modules())
+
+
+def test_missing_provider_key_file_answer_is_detected() -> None:
+    path = CORE + "turn/gemini_prepare.py"
+    changed = copy.deepcopy(_modules()[path])
+    constructor = next(
+        node
+        for node in ast.walk(changed)
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "PreparedTurn"
+    )
+    constructor.keywords = [
+        keyword for keyword in constructor.keywords if keyword.arg != "key_file_carried"
+    ]
+    with pytest.raises(AssertionError):
+        _assert_provider_key_file_answers({**_modules(), path: changed})
 
 
 def test_new_notice_path_without_a_file_decision_is_detected() -> None:
@@ -523,6 +602,17 @@ def test_new_notice_path_without_a_file_decision_is_detected() -> None:
     }
     with pytest.raises(AssertionError):
         assert _notice_call_sites(changed).keys() == NOTICE_CALLS
+
+
+def test_module_qualified_notice_path_is_detected() -> None:
+    changed = {
+        **_modules(),
+        "probe.py": ast.parse(
+            "from daimon.core.turn import agent_notices\n"
+            "async def new_turn(): await agent_notices.message_with_github_key_notice('hello', db, tenant, agent)"
+        ),
+    }
+    assert ("probe.py", "new_turn") in _notice_call_sites(changed)
 
 
 def test_second_notice_in_an_existing_turn_is_detected() -> None:

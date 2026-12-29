@@ -165,6 +165,17 @@ def test_legacy_lowercase_github_row_keeps_mains_empty_file_bytes(mode: str) -> 
     assert withheld_keys(rows, "person") == {"gh_token"}
 
 
+def test_explicit_keep_preserves_mains_empty_file_for_uppercase_old_row() -> None:
+    rows = [_row("GH_TOKEN", "older-token")]
+    assert withheld_keys(rows, "keep") == set()
+    decided = decide_key_file(rows, mode="keep")
+    assert decided is not None
+    assert tuple(row.key for row in decided.rows) == ("GH_TOKEN",)
+    assert decided.body == b""
+    assert decided.sha256 == hash_env_bytes(b"")
+    assert withheld_keys(rows, "person") == {"GH_TOKEN"}
+
+
 @pytest.mark.parametrize(
     "canonical",
     (
