@@ -36,6 +36,7 @@ from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_ledger_entry, make_platform_principal
 from daimon.testing.workflows import World, make_world
 from discord.ext import commands
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
 
@@ -360,6 +361,22 @@ async def test_a_message_whose_inputs_fail_is_recorded_and_logged(
     [refused] = [e for e in logs if e["event"] == "trigger.refused"]
     assert (refused["kind"], refused["reason"]) == ("message", reason), refused
     assert not server.reactions
+
+
+async def test_access_settings_nobody_can_read_start_nothing_and_are_logged(
+    db_session: AsyncSession,
+) -> None:
+    world, server = await _world(db_session), Server()
+    async with world.sm.begin() as s:
+        await s.execute(
+            text("INSERT INTO tenant_access_policies (tenant_id, policy) VALUES (:id, '[]')"),
+            {"id": world.tenant_id},
+        )
+    with capture_logs() as logs:
+        await _said(world, server, server.message(ALICE))
+    assert not server.reactions and not await _recorded(world)
+    [failed] = [e for e in logs if e["event"] == "message_triggers.failed"]
+    assert failed["err_type"] == "AccessPolicyUnreadable", failed
 
 
 async def test_a_message_trigger_reads_the_message_it_was_given(db_session: AsyncSession) -> None:

@@ -22,7 +22,7 @@ from daimon.core.config import Settings
 from daimon.core.permissions import channel_permissions
 from daimon.core.stores import workflow_triggers as store
 from daimon.core.stores import workflows
-from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.away import away_in_room
 from daimon.core.stores.identity import platform_external_ids
 from daimon.core.stores.workflow_triggers import TriggerRow
@@ -199,10 +199,7 @@ async def _record(
         log.info("workflow_message.unread", trigger_id=str(trigger.id))
         return
     async with sm.begin() as session:
-        try:
-            policy = await load_access_policy(session, tenant_id=trigger.tenant_id)
-        except AccessPolicyUnreadable:
-            return
+        policy = await load_access_policy(session, tenant_id=trigger.tenant_id)
         # A channel kept to its own agents: nobody addressed Daimon, so its words stay there.
         content = not channel_permissions(
             policy,
