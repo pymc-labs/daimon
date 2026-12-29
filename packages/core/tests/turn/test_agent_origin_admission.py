@@ -84,7 +84,7 @@ async def test_real_admission_refuses_even_a_reader_accepting_the_native_compone
         requester_org=RequesterOrg.HOST,
         platform="slack",
         external_user_id="caller",
-            event_role_ids=None,
+        event_role_ids=None,
         channel_id="channel",
         thread_id="new",
         now=datetime.now(UTC),

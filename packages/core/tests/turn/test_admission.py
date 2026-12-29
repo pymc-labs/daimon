@@ -493,7 +493,7 @@ async def test_a_budget_refusal_sends_the_notice_unless_the_tenant_opted_out(
         "tenant_id": tenant.id,
         "platform": "discord",
         "external_user_id": "user-1",
-            "event_role_ids": None,
+        "event_role_ids": None,
         "requester_org": RequesterOrg.HOST,
     }
     await set_workspace_feature(
