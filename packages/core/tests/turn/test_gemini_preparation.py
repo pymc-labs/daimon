@@ -300,6 +300,63 @@ async def test_the_keys_file_is_placed_in_the_sandbox_before_each_reply(
     assert len(host.transport.uploads) == 1, "an unchanged file is not sent again"
 
 
+async def test_person_switch_replaces_the_actual_gemini_workspace_file(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import tarfile
+
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+    from daimon.testing.builders import new_agent_file
+
+    async with host.deps.sessionmaker.begin() as db:
+        await new_agent_file(
+            db,
+            TENANT,
+            agent_id=derive_agent_uuid(tenant_id=TENANT, ma_agent_id=host.admission.agent.id),
+            key="GH_PAT",
+            content="saved-secret",
+        )
+    original_upload = host.transport.upload_archive
+    placed: list[bytes] = []
+
+    async def record_upload(
+        environment_id: str, path: str, archive: bytes, *, overwrite: bool
+    ) -> None:
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as packed:
+            for entry in packed.getmembers():
+                if entry.name.endswith(".env"):
+                    source = packed.extractfile(entry)
+                    assert source is not None
+                    placed.append(source.read())
+        await original_upload(environment_id, path, archive, overwrite=overwrite)
+
+    monkeypatch.setattr(host.transport, "upload_archive", record_upload)
+
+    async def mode(value: str) -> None:
+        async with host.deps.sessionmaker.begin() as db:
+            await set_feature_value(
+                db,
+                tenant_id=TENANT,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value=value,
+                set_by=None,
+                surface="cli",
+            )
+
+    await prepare(host)
+    assert placed == [b"GH_PAT=saved-secret\n"]
+    await mode("on")
+    await prepare(host)
+    assert placed == [b"GH_PAT=saved-secret\n", b""]
+    await mode("off")
+    await prepare(host)
+    assert placed == [b"GH_PAT=saved-secret\n", b"", b"GH_PAT=saved-secret\n"]
+
+
 async def test_fresh_preparation_creates_empty_slot_then_replaces_binding(host: Host) -> None:
     first = await prepare(host, reuse_existing=False)
     assert not first.reused

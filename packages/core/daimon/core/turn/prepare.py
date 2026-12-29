@@ -46,6 +46,7 @@ from daimon.core.channel_skills import PLATFORM_SKILL_RETRY_AFTER, fit_attached
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.confirmation import confirmed_tools_for_tenant
 from daimon.core.constants import AGENT_SKILL_CAP
+from daimon.core.credential_env import agent_key_file
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.features.eval_key import EvalKey
 from daimon.core.github_app_session import AppSessionAccess, token_scopes_for_tokens
@@ -404,24 +405,6 @@ __all__ = [
     "insert_mapping",
     "get_live_thread_session",
 ]
-
-
-async def _env_bytes_sha256(
-    deps: TurnDeps, *, tenant_id: uuid.UUID, agent_uuid: uuid.UUID
-) -> str | None:
-    """Hash of the `.env` bytes `create_session` is about to mount, or None.
-
-    Mirrors `credential_env.upload_env_and_mount` (`provider_env.agent_env_file`),
-    and None for an agent with no secrets (that agent gets no `.env` resource at
-    all). Read BEFORE the session is created, deliberately — a key written while
-    `create_session` runs then records as stale rather than as current, and a
-    stale hash costs one redundant refresh, where a falsely-current one would
-    leave the session silently running the old secrets.
-    """
-    from daimon.core.turn.provider_env import agent_env_file
-
-    found = await agent_env_file(deps.sessionmaker, tenant_id=tenant_id, agent_id=agent_uuid)
-    return None if found is None else found.sha256
 
 
 @dataclass(frozen=True)
@@ -805,11 +788,14 @@ async def create_ma_session(
 
     agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(admission.agent.id))
     github_mode = "app"
-    env_sha256 = (
-        await _env_bytes_sha256(deps, tenant_id=tenant_id, agent_uuid=agent_uuid)
+    key_file_decision = (
+        await agent_key_file(
+            deps.sessionmaker, tenant_id=tenant_id, agent_id=agent_uuid, exclude_github=True
+        )
         if admission.toolset.env_file
         else None
     )
+    env_sha256 = None if key_file_decision is None else key_file_decision.sha256
     excluded_repo_urls: tuple[str, ...] = ()
     delivered_app_access: AppSessionAccess | None = None
 
@@ -838,6 +824,7 @@ async def create_ma_session(
             tenant_id=tenant_id,
             agent_uuid=agent_uuid,
             session_factory=deps.sessionmaker,
+            key_file_decision=key_file_decision,
             fernet=deps.fernet,
             github_fallback_pat=deps.github_fallback_pat,
             github_app_id=deps.github_app_id,
