@@ -690,9 +690,10 @@ async def _apply(
         closed = await workflow_runs.close_waits(
             session, status="cancelled", now=now, run_id=run.id
         )
+        over = ASK_CLOSED.get(end.reason or "") or ASK_CLOSED.get(end.status, ASK_ENDED)
         for wait in (await workflow_waits.waits_by_id(session, closed)).values():
             # Each open ask's posts say it is over, so no one answers a closed question.
-            await asks.queue_updates(session, wait, ASK_CLOSED.get(end.status, ASK_ENDED))
+            await asks.queue_updates(session, wait, over)
         events += await _queue_posts(session, loaded, end, [_view(r) for r in rows])
         if run.mode == "live":
             await _offer_finished(session, loaded, rows, end, now)

@@ -846,11 +846,11 @@ async def test_a_followup_joins_a_burst_that_a_finished_pick_left_open(real_dm, 
     third, detail = _typed("a third", 103), _typed("a detail", 104)
     looking, release = asyncio.Event(), asyncio.Event()
 
-    async def lookup(runtime, msg, tenants):
+    async def lookup(runtime, msg, tenants, client):
         if msg is late:
             looking.set()
             await release.wait()
-        return await claim(runtime, msg, tenants)
+        return await claim(runtime, msg, tenants, client)
 
     monkeypatch.setattr(module, "claim_message", lookup)
     posted, finish = _pause_after_the_answer(one.channel)

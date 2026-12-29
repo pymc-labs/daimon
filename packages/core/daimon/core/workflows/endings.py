@@ -32,11 +32,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 log = structlog.get_logger(__name__)
 
 ENGINE: Final = "engine"
-#: What an ask still open when its run ends says, by how the run ended.
+#: What an ask no one answered in time says.
+ASK_UNANSWERED: Final = "Not answered in time."
+#: What an ask still open when its run ends says, by why the run ended, else how.
 ASK_CLOSED: Final = {
+    "replaced": "Closed: a newer run replaced this one.",
     "cancelled": "Cancelled: the run was stopped.",
     "failed": "Closed: the run failed.",
-    "timed_out": "Expired: the run ran out of time.",
+    "timed_out": f"{ASK_UNANSWERED} The run ran out of time.",
 }
 ASK_ENDED: Final = "Closed: the run ended."
 #: Errors the next tick may not meet again: the item is left for it, its run untouched.

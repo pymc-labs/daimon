@@ -8,8 +8,8 @@ from datetime import timedelta
 import pytest
 from daimon.core.stores import tenants, web_identities, workflow_deliveries, workflow_waits
 from daimon.core.stores.accounts import get_account
-from daimon.core.workflows import answers, asks, waits
-from daimon.testing.factories import make_platform_principal, make_web_person
+from daimon.core.workflows import answers, asks, engine, runs, waits
+from daimon.testing.factories import make_account, make_platform_principal, make_web_person
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from daimon.testing.workflows import NOW, make_world
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic
@@ -204,6 +204,94 @@ async def test_a_press_decides_only_the_wait_its_button_names_in_its_channel(
     assert pressed.status == "answered", pressed
     assert (await world.get(first.id)).status == "waiting", "the other channel's ask is open"
     assert (await world.get(second.id)).status == "succeeded", "the pressed ask decided"
+
+
+async def test_the_question_says_how_it_ended_and_names_no_one_to_themselves(
+    db_session: AsyncSession,
+) -> None:
+    """Asked in two DMs and a channel: the person who answers reads their answer alone in
+    theirs, at once and from the queue; everyone else reads who gave it."""
+    nodes = {
+        "ok": {"kind": "approval", "approvers": ["owner"], "next": "f"},
+        "f": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "ok", home="C1")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await get_account(db_session, world.owner)
+    assert tenant is not None and owner is not None
+    await make_platform_principal(
+        db_session, platform="discord", external_id="7", tenant=tenant, account=owner
+    )
+    other = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    run = await world.run()
+    wait_id = await world.park(run.id, "ok")
+    places = {"mine": world.owner, "theirs": other.id, "channel": None}
+    async with world.sm.begin() as s:
+        for place, account in places.items():
+            await workflow_waits.record_post(
+                s,
+                tenant_id=world.tenant_id,
+                wait_id=wait_id,
+                platform="discord",
+                channel_id=place,
+                thread_id=None,
+                message_id=f"m-{place}",
+                addressee_account_id=account,
+            )
+
+    async def press(author: str) -> answers.Claimed:
+        at = answers.Pressed("discord", (world.tenant_id,), "mine", "m-mine", wait_id)
+        return await answers.press(
+            world.sm, world.settings, at=at, author=author, route="approve", now=NOW
+        )
+
+    stranger = await press("99")
+    assert stranger.text and stranger.update is None, "a refused press hears why"
+    pressed = await press("7")
+    assert pressed.text is None and pressed.update is not None, pressed
+    said: dict[str, str] = {}
+    async with world.sm() as s:
+        for d in await workflow_deliveries.deliveries_of_wait(s, wait_id):
+            if d.kind == "ask_update":
+                said[d.target["channel_id"]] = d.payload["text"].split("\n\n")[-1]
+    assert said["mine"] == "Approved.", said
+    assert said["theirs"] == said["channel"] != "Approved.", said
+    assert said["channel"].startswith("Approved by "), said
+    assert pressed.update.payload["text"].endswith("\n\nApproved."), "the same words at once"
+    assert (await press("7")).update == pressed.update, "a late press reads them again"
+
+
+@pytest.mark.parametrize(
+    ("end", "said"),
+    [
+        (engine.RunEnd("cancelled", reason="cancelled_by"), "Cancelled: the run was stopped."),
+        (engine.RunEnd("cancelled", reason="replaced"), "Closed: a newer run replaced this one."),
+        (engine.RunEnd("timed_out", reason="deadline"), "Not answered in time. The run ran out"),
+    ],
+)
+async def test_a_question_whose_run_ended_says_so(
+    db_session: AsyncSession, end: engine.RunEnd, said: str
+) -> None:
+    approve = {k: v for k, v in ASK.items() if k != "answer"}
+    world = await make_world(db_session, {"ok": approve, "f": {"kind": "finish"}}, "ok", home="C1")
+    run = await world.run()
+    wait_id = await world.park(run.id, "ok")
+    async with world.sm.begin() as s:
+        await workflow_waits.record_post(
+            s,
+            tenant_id=world.tenant_id,
+            wait_id=wait_id,
+            platform="discord",
+            channel_id="C1",
+            thread_id=None,
+            message_id="M1",
+            addressee_account_id=None,
+        )
+    assert await runs.stop_run(world.sm, world.settings, run_id=run.id, end=end, now=NOW)
+    async with world.sm() as s:
+        update = await asks.update_of(s, wait_id, channel_id="C1", message_id="M1")
+    assert update is not None and said in update.payload["text"], update
 
 
 @pytest.mark.parametrize(

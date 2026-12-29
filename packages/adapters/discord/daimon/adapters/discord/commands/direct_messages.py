@@ -1576,7 +1576,7 @@ class DirectMessageCog(commands.Cog):
             derive_tenant_uuid(platform="discord", workspace_id=str(g.id))
             for g in message.author.mutual_guilds
         )
-        if await claim_message(self.bot.runtime, message, tenants):
+        if await claim_message(self.bot.runtime, message, tenants, self.bot):
             return
         if pending is None:
             pending = self._open_pick(key)

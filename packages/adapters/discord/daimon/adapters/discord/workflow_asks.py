@@ -2,53 +2,116 @@
 
 `AskButton` is a dynamic item (`wfa:` ids, see `daimon.core.workflows.answers`), so a press
 dispatches after a restart; Answer and a reject open `AskModal`. `claim_message` is what the
-message handlers run before admitting a turn. The rules are core's: the press or reply is
-checked against the ask posted as that message, and Discord's channel access is the outer
-boundary.
+message handlers run before admitting a turn. An answer that settles the ask shows on the
+question itself at once, in the words the queued update writes on every copy. The rules are
+core's: the press or reply is checked against the ask posted as that message, and Discord's
+channel access is the outer boundary.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import structlog
 from daimon.adapters.discord.card import notice_card
+from daimon.adapters.discord.names import server_name
+from daimon.adapters.discord.press import tell_presser
 from daimon.core.delivery import PLATFORM_LIMITS, fit
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.message_split import split_fenced
+from daimon.core.outbound.mentions import RenderedPost
+from daimon.core.stores.tenants import get_tenant
+from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.thread_naming import strip_mentions
 from daimon.core.workflows import answers
-from daimon.core.workflows.answers import Attachment, Claimed
+from daimon.core.workflows.answers import Attachment
+from daimon.core.workflows.delivery import is_direct, post_text
 from pydantic import JsonValue
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import discord
 
 if TYPE_CHECKING:
     from daimon.adapters.discord.runtime import DiscordRuntime
 
-__all__ = ["AskButton", "ask_view", "claim_message"]
+__all__ = ["AskButton", "ask_view", "claim_message", "post_words", "settled_words"]
 
 log = structlog.get_logger(__name__)
-_FAILED = "That didn't work. Try again."
 LIMITS = PLATFORM_LIMITS["discord"]
+MAX_CHARS = 2000
+_NONE = discord.AllowedMentions.none()
 
 
-def _card(claimed: Claimed) -> discord.ui.LayoutView | None:
-    if claimed.text is None:
-        return None
-    return notice_card(claimed.text)
+async def post_words(
+    sm: async_sessionmaker[AsyncSession],
+    client: discord.Client | None,
+    row: DeliveryRow,
+    *,
+    link: str | None = None,
+    lines: Sequence[str] = (),
+) -> RenderedPost:
+    """A workflow post's words on Discord; a direct message's name its server."""
+    server = None
+    if client is not None and is_direct(row):
+        async with sm() as session:
+            tenant = await get_tenant(session, row.tenant_id)
+        server = None if tenant is None else server_name(client, tenant.external_id)
+    return await post_text(sm, row, "discord", link=link, lines=lines, server=server)
+
+
+def settled_words(text: str) -> str:
+    """What the message with an ask's buttons reads once it is over. A question too long for
+    one message keeps its start on the ones before, as when it was posted."""
+    return split_fenced(text, MAX_CHARS, word_boundary=True)[-1]
 
 
 def _runtime(interaction: discord.Interaction) -> DiscordRuntime:
     return cast("Any", interaction.client).runtime
 
 
-async def _tell(interaction: discord.Interaction, claimed: Claimed) -> None:
-    card = _card(claimed) or notice_card("Your answer is in.")
-    if interaction.response.is_done():
-        await interaction.followup.send(view=card, ephemeral=True)
-    else:
-        await interaction.response.send_message(view=card, ephemeral=True)
+async def _failed(interaction: discord.Interaction, err: Exception) -> None:
+    log.exception("workflow_ask.press_failed", err_type=type(err).__name__)
+    await tell_presser(interaction, answers.NOT_SAVED)
+
+
+async def _press(
+    interaction: discord.Interaction,
+    at: answers.Pressed,
+    route: str,
+    *,
+    values: dict[str, JsonValue] | None = None,
+    comment: str | None = None,
+) -> None:
+    """Take the press, answer the ask with it, and show the result where the person looks:
+    on the question when it is over, else as a line or notice for them."""
+    runtime = _runtime(interaction)
+    try:
+        # Silent everywhere: an answer needs no message beside the question.
+        await interaction.response.defer()
+        claimed = await answers.press(
+            runtime.sessionmaker,
+            runtime.settings,
+            at=at,
+            author=str(interaction.user.id),
+            route=route,
+            values=values,
+            comment=comment,
+        )
+    except Exception as err:  # named boundary: a failed press still answers the person
+        await _failed(interaction, err)
+        return
+    if claimed.update is None:
+        await tell_presser(interaction, claimed.text or answers.NOT_SAVED)
+        return
+    try:
+        words = await post_words(runtime.sessionmaker, interaction.client, claimed.update)
+        await interaction.edit_original_response(
+            content=settled_words(words.text), view=None, allowed_mentions=_NONE
+        )
+    except Exception as err:  # named boundary: the answer is saved and its update queued
+        log.warning("workflow_ask.edit_failed", err_type=type(err).__name__)
 
 
 class AskModal(discord.ui.Modal):
@@ -84,17 +147,7 @@ class AskModal(discord.ui.Modal):
         values = {name: str(box.value or "") for name, box in self._inputs.items()}
         values |= {name: (pick.values or [""])[0] for name, pick in self._picks.items()}
         sent, comment = answers.form_answer(self._route, values)
-        runtime = _runtime(interaction)
-        claimed = await answers.press(
-            runtime.sessionmaker,
-            runtime.settings,
-            at=self._at,
-            author=str(interaction.user.id),
-            route=self._route,
-            values=sent,
-            comment=comment,
-        )
-        await _tell(interaction, claimed)
+        await _press(interaction, self._at, self._route, values=sent, comment=comment)
 
 
 class AskButton(
@@ -142,23 +195,14 @@ class AskButton(
                 message_id=str(message.id),
                 wait_id=wait_id,
             )
-            runtime = _runtime(interaction)
-            form = await answers.ask_form(runtime.sessionmaker, at=at, route=route)
+            form = await answers.ask_form(_runtime(interaction).sessionmaker, at=at, route=route)
             if form is not None and form.fields:
                 await interaction.response.send_modal(AskModal(form, route=route, at=at))
                 return
-            await interaction.response.defer(ephemeral=True, thinking=True)
-            claimed = await answers.press(
-                runtime.sessionmaker,
-                runtime.settings,
-                at=at,
-                author=str(interaction.user.id),
-                route=route,
-            )
-            await _tell(interaction, claimed)
         except Exception as err:
-            log.exception("workflow_ask.press_failed", err_type=type(err).__name__)
-            await _tell(interaction, Claimed("refused", _FAILED))
+            await _failed(interaction, err)
+            return
+        await _press(interaction, at, route)
 
 
 def ask_view(ask: dict[str, Any]) -> discord.ui.View:
@@ -196,9 +240,14 @@ def _files(runtime: DiscordRuntime, message: discord.Message) -> answers.Ingest 
 
 
 async def claim_message(
-    runtime: DiscordRuntime, message: discord.Message, tenant_ids: tuple[Any, ...]
+    runtime: DiscordRuntime,
+    message: discord.Message,
+    tenant_ids: tuple[Any, ...],
+    client: discord.Client | None = None,
 ) -> bool:
-    """Answer an ask with `message` when it is in an ask's thread or replies to an ask.
+    """Answer an ask with `message` when it is in an ask's thread or replies to an ask. In a
+    direct message (`client`) the question it settles changes at once; elsewhere its queued
+    update follows.
 
     True when the message was the ask's (answered, refused or hinted): no turn follows."""
     if message.author.bot:
@@ -222,6 +271,15 @@ async def claim_message(
     )
     if claimed is None:
         return False
-    if (card := _card(claimed)) is not None:
-        await message.reply(view=card, allowed_mentions=discord.AllowedMentions.none())
+    if claimed.text is not None:
+        await message.reply(view=notice_card(claimed.text), allowed_mentions=_NONE)
+    if claimed.update is not None and client is not None:
+        try:
+            words = await post_words(runtime.sessionmaker, client, claimed.update)
+            asked = cast("discord.DMChannel", message.channel).get_partial_message(
+                int(claimed.update.target["message_id"])
+            )
+            await asked.edit(content=settled_words(words.text), view=None, allowed_mentions=_NONE)
+        except Exception as err:  # named boundary: the answer is saved and its update queued
+            log.warning("workflow_ask.edit_failed", err_type=type(err).__name__)
     return True

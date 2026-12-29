@@ -4,13 +4,14 @@ Run by the app's delivery poller next to the routine poster, with a client for t
 workflow's own, live workspace. The channel must take the post as it would the
 speaker's own (`destination_refusal`, the routine rule), and a thread
 (`<channel>:<ts>`) must still exist. The rules every workflow post passes come from
-`daimon.core.workflows.delivery`. A notice is an error card; a result is a markdown block
-escaped as agent replies are (people may be tagged, never `<!channel>`), then its files,
-each its own message: Slack's upload makes one and records no id for it. A DM opens
-the person's conversation with the app. An ask carries its buttons and records where it
-landed (a thread under it answers it); a reminder replies in that thread and an update
-rewrites the ask without its buttons. A titled post goes under the top-level post of that
-title this workflow made before (by record only), else under a new one.
+`daimon.core.workflows.delivery`. A notice is an error card with a button to its run; a
+result is a markdown block escaped as agent replies are (people may be tagged, never
+`<!channel>`), then its files, each its own message: Slack's upload makes one and
+records no id for it. A DM opens the person's conversation with the app. An ask carries
+its buttons and records where it landed (a thread under it answers it); a reminder
+replies in that thread and an update rewrites the ask without its buttons and deletes
+the reminders. A titled post goes under the top-level post of that title this workflow
+made before (by record only), else under a new one.
 """
 
 from __future__ import annotations
@@ -23,13 +24,13 @@ from typing import Any, Final, cast
 
 import structlog
 from daimon.adapters.slack.agent_post import post_as_agent
-from daimon.adapters.slack.blockkit import error_blocks
+from daimon.adapters.slack.blockkit import error_title_block
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.output_delivery import SLACK_MAX_BYTES_PER_FILE, build_output_poster
 from daimon.adapters.slack.routine_delivery import destination_refusal
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.adapters.slack.tables import render_slack_tables
-from daimon.adapters.slack.workflow_asks import ask_blocks
+from daimon.adapters.slack.workflow_asks import ask_blocks, settled_fields
 from daimon.adapters.slack.workflow_cards import permalink, web_at
 from daimon.core.delivery import (
     DeliveryOutcome,
@@ -39,12 +40,15 @@ from daimon.core.delivery import (
 )
 from daimon.core.routine_delivery import DeliveryTarget, resolve_post_identity
 from daimon.core.routine_files import deliver_routine_files
-from daimon.core.slack_mrkdwn import escape_mrkdwn_preserving_mentions, notification_text
+from daimon.core.slack_mrkdwn import (
+    escape_mrkdwn,
+    escape_mrkdwn_preserving_mentions,
+    notification_text,
+)
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.workflows import asks
 from daimon.core.workflows.delivery import (
-    NOTICE_TITLE,
     WorkflowPost,
     clear_post,
     files_after_post,
@@ -66,6 +70,22 @@ log = structlog.get_logger(__name__)
 _CHANNEL_ID: Final = re.compile(r"[CGD][A-Z0-9]+")
 #: Slack's answers for a root that is gone.
 _ROOT_GONE: Final = frozenset({"thread_not_found", "message_not_found"})
+#: An escaped time (`notice_facts.moment`), which Slack shows in the reader's own zone.
+_ESCAPED_TIME: Final = re.compile(r"&lt;(!date\^\d+\^[^&|]*\|[^&|]*)&gt;")
+
+
+def _notice_fields(title: str, facts: str, link: str | None) -> dict[str, Any]:
+    """A notice's card: its title, its facts and a button to the run."""
+    words = _ESCAPED_TIME.sub(r"<\1>", escape_mrkdwn(facts))
+    blocks = [
+        error_title_block(title),
+        {"type": "section", "text": {"type": "mrkdwn", "text": words}},
+    ]
+    if link is not None:
+        text = {"type": "plain_text", "text": "Open run"}
+        button = {"type": "button", "action_id": "open_in_web", "text": text, "url": link}
+        blocks.append({"type": "actions", "elements": [button]})
+    return {"text": f"{escape_mrkdwn(title)}\n{words}", "blocks": blocks}
 
 
 def _error(err: SlackApiError) -> str:
@@ -117,7 +137,9 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
         if client is None:
             return _skipped("tenant_archived")
         files = prepare_files(post, per_file=SLACK_MAX_BYTES_PER_FILE, per_message=0)
-        rendered = await post_text(runtime.sessionmaker, post, "slack", lines=files.lines)
+        rendered = await post_text(
+            runtime.sessionmaker, row, "slack", link=post.link, lines=files.lines
+        )
         if (refused := await refusal(client, post, rendered.user_ids)) is not None:
             return _skipped(refused)
         channel = post.channel_id
@@ -163,32 +185,27 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
         place: dict[str, Any] = {"channel": channel}
         if thread is not None:
             place["thread_ts"] = thread
-        # Each message's markdown, as agent answers are sent (`render_slack_tables`).
-        messages = await render_slack_tables(rendered.text)
         if row.kind == "ask_update":
-            # The ask's buttons sit on its last message, which is the one edited; the status
-            # ends the text, so it is in the last chunk.
-            *_, (update, block) = messages
+            # The ask's buttons sit on its last message, which is the one edited.
+            settled = await settled_fields(rendered.text)
             if not post.message_id:
                 # No ask to edit (it was never recorded): say how it ended as a new message.
-                await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
-                    text=notification_text(update), blocks=[block], **place
-                )
+                await client.chat_postMessage(**settled, **place)  # pyright: ignore[reportUnknownMemberType]
                 return DeliveryOutcome(status="delivered")
-            await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
-                channel=channel,
-                ts=post.message_id,
-                text=notification_text(update),
-                blocks=[block],
-            )
+            await client.chat_update(channel=channel, ts=post.message_id, **settled)  # pyright: ignore[reportUnknownMemberType]
+            for ts in asks.reminders_of(row.payload):
+                try:
+                    await client.chat_delete(channel=channel, ts=ts)  # pyright: ignore[reportUnknownMemberType]
+                except SlackApiError as err:  # one that stays does no harm
+                    log.info("workflow.slack_reminder_left", code=_error(err))
             return DeliveryOutcome(status="delivered")
         if post.notice:
             await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
-                text=escape_mrkdwn_preserving_mentions(rendered.text),
-                blocks=error_blocks(NOTICE_TITLE, rendered.text),
-                **place,
+                **_notice_fields(post.heading, rendered.text, post.link), **place
             )
             return DeliveryOutcome(status="delivered")
+        # Each message's markdown, as agent answers are sent.
+        messages = await render_slack_tables(rendered.text)
         ask = asks.ask_of(row.payload) if row.kind == "ask" else None
         identity = (
             None

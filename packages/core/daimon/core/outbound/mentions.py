@@ -26,7 +26,9 @@ _TEAMS_AT = re.compile(r"<at[^>]*>(.*?)</at>", re.IGNORECASE | re.DOTALL)
 _DISCORD_BROADCAST = re.compile(r"@(everyone|here)\b")
 _LINK = re.compile(r"https?://\S+|<[^>\s]*>")
 # The line `attribution_line` makes.
-_FOOTER = re.compile(r'(?:-# )?(?:requested by [^\n]+|from the (?:routine|workflow) "[^\n]*")')
+_FOOTER = re.compile(
+    r'(?:-# )?(?:requested by [^\n]+|from the (?:routine|workflow) "[^\n]*")|-# [^\n]+ in [^\n]+'
+)
 
 
 # The people a Discord send may ping, set once a post is rendered: the
@@ -132,6 +134,11 @@ def attribution_line(
         prefix = "-# " if platform == "discord" else ""
         return f'{prefix}from the workflow "{workflow_name}"'
     return None
+
+
+def source_line(workflow: str, server: str) -> str:
+    """Which workflow and server a Discord DM is about, under its title or as its last line."""
+    return f"-# {escape_discord_markup(workflow)} in {escape_discord_markup(server)}"
 
 
 def peel_footer(text: str) -> tuple[str, str, str] | None:

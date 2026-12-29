@@ -1,4 +1,5 @@
-"""Workflow asks on Discord: posted with buttons, answered by a reply, closed by an edit."""
+"""Workflow asks on Discord: posted with buttons, answered by a press or a reply, closed by an
+edit."""
 
 from __future__ import annotations
 
@@ -9,20 +10,21 @@ from typing import Any, cast
 import discord
 import pytest
 from daimon.adapters.discord import workflow_delivery
-from daimon.adapters.discord.workflow_asks import claim_message
+from daimon.adapters.discord.workflow_asks import AskButton, claim_message
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
 from daimon.core.discord_card import component_text
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.stores import accounts, tenants, workflow_waits
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import RoutineRow
-from daimon.core.workflows import runs
+from daimon.core.workflows import answers, asks, runs
 from daimon.testing.discord_surface import DiscordSurfaceHarness
 from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.workflows import NOW, World, make_world
 from sqlalchemy.ext.asyncio import AsyncSession
 
 OWNER, DERICK, STRANGER = 103, 105, 106
+_IN_THREAD = {"deliver": "thread"}
 
 
 async def _world(
@@ -79,6 +81,7 @@ async def _deliver(world: World, harness: DiscordSurfaceHarness, monkeypatch: An
         fetch_channel=fetch,
         open_dm=open_dm,
         membership_resolver=CachedMembershipResolver(membership),
+        client=harness.client,
     )
     while await poll_once(
         world.sm, platform="discord", post=JobPoster(no_routine, poster), now=NOW
@@ -115,9 +118,77 @@ async def _claims(
     world: World, harness: DiscordSurfaceHarness, author: int, text: str, reply_to: str | None
 ) -> bool:
     runtime = cast("Any", SimpleNamespace(sessionmaker=world.sm, settings=world.settings))
+    # The ask went to a DM, so the bot's client is given, as the DM handler does.
     return await claim_message(
-        runtime, _message(harness, author, text, reply_to), (world.tenant_id,)
+        runtime,
+        _message(harness, author, text, reply_to),
+        (world.tenant_id,),
+        client=harness.client,
     )
+
+
+def _press(
+    world: World,
+    harness: DiscordSurfaceHarness,
+    user: int,
+    *,
+    dm: bool = True,
+    broken: bool = False,
+) -> tuple[Any, list[Any]]:
+    """An interaction on the one message posted, whose edits land on it, and what the presser
+    alone was sent."""
+    [asked] = harness.gateway.surviving_messages()
+    said: list[Any] = []
+
+    def no_database() -> None:
+        raise ConnectionError("the database is away")
+
+    async def defer() -> None:
+        it.response.done = True
+
+    async def send_modal(modal: Any) -> None:
+        it.modal = modal
+
+    async def edit(**kw: Any) -> None:
+        await harness.thread.get_partial_message(int(asked.message_id)).edit(**kw)
+
+    async def followup(**kw: Any) -> None:
+        said.append(kw)
+
+    runtime = SimpleNamespace(
+        sessionmaker=no_database if broken else world.sm, settings=world.settings
+    )
+    message = SimpleNamespace(
+        id=int(asked.message_id),
+        channel=harness.thread,
+        content=asked.content,
+        flags=SimpleNamespace(components_v2=False),
+    )
+    it = SimpleNamespace(
+        client=SimpleNamespace(runtime=runtime, get_guild=harness.client.get_guild),
+        guild=None if dm else harness.thread.guild,
+        guild_id=None if dm else harness.thread.guild.id,
+        channel=harness.thread,
+        channel_id=harness.thread.id,
+        user=SimpleNamespace(id=user),
+        message=message,
+        response=SimpleNamespace(
+            done=False,
+            defer=defer,
+            send_modal=send_modal,
+            edit_message=edit,
+            send_message=followup,
+        ),
+        followup=SimpleNamespace(send=followup),
+        edit_original_response=edit,
+        modal=None,
+    )
+    it.response.is_done = lambda: it.response.done
+    return it, said
+
+
+def _button(wait_id: Any, route: str) -> AskButton:
+    return AskButton(custom_id=f"{answers.ASK_ACTION}:{wait_id}:{route}")
 
 
 async def test_ask_derick_by_dm_resolves_by_reply_and_closes_the_ask(
@@ -138,14 +209,107 @@ async def test_ask_derick_by_dm_resolves_by_reply_and_closes_the_ask(
         derick,
     ), post
 
+    assert ask.content.split("\n")[1] == "-# T in offline QA", "a DM names workflow and server"
     assert not await _claims(world, harness, DERICK, "approve", None), "no reply, no answer"
     assert await _claims(world, harness, DERICK, "Approve, looks good", ask.message_id)
     done = await world.get(run.id)
     assert done.status == "succeeded", done
+    [closed] = harness.gateway.surviving_messages()
+    assert closed.message_id == ask.message_id, "the question changes at once, nothing is added"
+    assert closed.content.endswith("\n\nApproved.") and closed.component_labels == (), closed
+    assert closed.content.split("\n")[:2] == ask.content.split("\n")[:2], "the heading stays"
     await _deliver(world, harness, monkeypatch)
-    closed = next(m for m in harness.gateway.surviving_messages() if m.message_id == ask.message_id)
-    assert "Approved by" in closed.content and closed.component_labels == (), closed
-    assert closed.content.split("\n")[0] == ask.content.split("\n")[0], "the heading stays"
+    [queued] = harness.gateway.surviving_messages()
+    assert queued.content == closed.content, "the queued update writes the same words"
+
+
+@pytest.mark.parametrize(
+    ("ask", "route", "typed", "words"),
+    [
+        ({}, "approve", None, "Approved"),
+        ({}, "reject", "Too dear", "Rejected"),
+        ({"answer": "text"}, "answer", "Ship it", "Answered"),
+    ],
+)
+@pytest.mark.parametrize("dm", [True, False], ids=["dm", "server"])
+async def test_a_press_shows_its_answer_on_the_question_at_once(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    ask: dict[str, Any],
+    route: str,
+    typed: str | None,
+    words: str,
+    dm: bool,
+) -> None:
+    harness = DiscordSurfaceHarness(evidence_id="wf", session_id="s", root_turn_id="r")
+    to = {"approvers": ["${{ inputs.who }}"]} if dm else {"approvers": ["thread"]} | _IN_THREAD
+    world, derick = await _world(db_session, harness, to | ask)
+    run = await world.run(inputs={"who": str(derick)})
+    wait_id = await world.park(run.id, "ok")
+    await _deliver(world, harness, monkeypatch)
+    it, said = _press(world, harness, DERICK, dm=dm)
+    await _button(wait_id, route).callback(it)
+    if typed is not None:
+        [box] = it.modal._inputs.values()
+        box._refresh_state(cast("Any", None), cast("Any", {"value": typed}))
+        await it.modal.on_submit(it)
+    [closed] = harness.gateway.surviving_messages()
+    assert closed.component_labels == (), "the buttons are gone"
+    status = closed.content.split("\n\n")[-1].split("\n")[0]
+    assert status.startswith(f"{words}." if dm else f"{words} by "), closed
+    assert said == [], "nothing beside the question"
+
+    it, said = _press(world, harness, DERICK, dm=dm)
+    await _button(wait_id, route).callback(it)
+    [again] = harness.gateway.surviving_messages()
+    assert (again.content, said) == (closed.content, []), "a late press reads the same words"
+
+
+async def test_a_press_that_failed_or_is_not_theirs_says_so_and_keeps_the_buttons(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = DiscordSurfaceHarness(evidence_id="wf", session_id="s", root_turn_id="r")
+    world, derick = await _world(db_session, harness, {"approvers": ["${{ inputs.who }}"]})
+    run = await world.run(inputs={"who": str(derick)})
+    wait_id = await world.park(run.id, "ok")
+    await _deliver(world, harness, monkeypatch)
+    for user, broken, words in (
+        (DERICK, True, answers.NOT_SAVED),
+        (STRANGER, False, "Only people with a Daimon account here"),
+    ):
+        it, said = _press(world, harness, user, broken=broken)
+        await _button(wait_id, "approve").callback(it)
+        [asked] = harness.gateway.surviving_messages()
+        assert words in asked.content and said == [], "a DM says it under the question"
+        assert asked.component_labels == ("Reject", "Approve"), "it can still be answered"
+        it, said = _press(world, harness, user, dm=False, broken=broken)
+        await _button(wait_id, "approve").callback(it)
+        [notice] = said
+        assert notice["ephemeral"], "a server tells the presser alone"
+        assert words in component_text(notice["view"].to_components())[0], notice
+
+
+async def test_a_reminder_goes_away_when_the_question_is_settled(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = DiscordSurfaceHarness(evidence_id="wf", session_id="s", root_turn_id="r")
+    world, derick = await _world(db_session, harness, {"approvers": ["${{ inputs.who }}"]})
+    run = await world.run(inputs={"who": str(derick)})
+    wait_id = await world.park(run.id, "ok")
+    await _deliver(world, harness, monkeypatch)
+    async with world.sm.begin() as s:
+        wait = await workflow_waits.get_wait(s, wait_id)
+        assert wait is not None
+        await asks.queue_reminders(s, wait)
+    await _deliver(world, harness, monkeypatch)
+    [ask, reminder] = harness.gateway.surviving_messages()
+    assert "still waiting" in reminder.content and ask.message_id in reminder.payload_json, (
+        "the reminder replies to the question"
+    )
+    assert await _claims(world, harness, DERICK, "approve", ask.message_id)
+    await _deliver(world, harness, monkeypatch)
+    [left] = harness.gateway.surviving_messages()
+    assert left.message_id == ask.message_id, "only the settled question is left"
 
 
 async def test_ask_reviewer_in_a_thread_refuses_strangers_and_leaves_chat_alone(

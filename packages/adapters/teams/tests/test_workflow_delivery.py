@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from datetime import timedelta
 from types import SimpleNamespace
@@ -25,6 +26,7 @@ from daimon.core.stores.file_uploads import WORKFLOW_OUTPUT_PREFIX, stage_upload
 from daimon.core.stores.teams_channel_subscriptions import insert_teams_channel_subscription
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.teams_bot_framework import SERVICE_URL
+from daimon.core.web_links import TenantLinks, WebLinks
 from daimon.core.workflows import runs
 from daimon.core.workflows.post_step import PostStepExecutor
 from daimon.testing.factories import make_platform_principal
@@ -90,6 +92,7 @@ async def _deliver(
     client: object | None = None,
     files: SentFiles | None = None,
     outcomes: list[DeliveryOutcome] | None = None,
+    web: WebLinks | None = None,
 ) -> tuple[PlatformMessageCapture, ...]:
     recorder = SurfaceRecorder(
         evidence_id="wf", destination_id=HOME, thread_id=None, clock=time.monotonic, decode=decode
@@ -100,11 +103,11 @@ async def _deliver(
     async def no_routine(row: RoutineRow) -> DeliveryOutcome:
         raise AssertionError("no routine is due")
 
-    async def no_links(*_: object) -> None:
-        return None
+    async def links(*_: object) -> TenantLinks | None:
+        return web and web.for_tenant(world.tenant_id, admin=False)
 
     poster = make_teams_workflow_poster(
-        world.sm, chats, tenant_id=world.tenant_id, settings=world.settings, links=no_links,
+        world.sm, chats, tenant_id=world.tenant_id, settings=world.settings, links=links,
         outputs=files or SentFiles(), client=client,  # type: ignore[arg-type]
     )  # fmt: skip
 
@@ -222,9 +225,17 @@ async def test_a_file_teams_cannot_take_is_a_line_and_the_post_still_counts_as_d
 
 
 async def test_a_failed_run_sends_the_owner_an_error_card(db_session: AsyncSession) -> None:
-    message = await _delivered(db_session, {"f": {"kind": "finish", "outcome": "failed"}})
+    world = await _world(db_session, {"f": {"kind": "finish", "outcome": "failed"}})
+    await world.run()
+    web = WebLinks("https://daimon.example", frozenset({"workflows"}))
+    [message] = await _deliver(world, web=web)
     text = " ".join(message.card_texts)
-    assert "Workflow run failed" in text and 'Run 1 of "T" failed.' in text, message
+    assert re.search(
+        r"T failed\n\nRun: 1\n\nFailed: [^\n]+ UTC\n\nStep: F\n\n"
+        r"Cause: The workflow ends as failed at this step\.",
+        text,
+    ), message
+    assert "Open run" in str(message) and "/runs/1" in str(message), "the run is one press away"
 
 
 async def test_a_titled_post_goes_in_one_title_thread_and_says_where(

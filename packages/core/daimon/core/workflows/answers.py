@@ -35,6 +35,7 @@ from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Role
 from daimon.core.stores.file_uploads import MAX_UPLOAD_BYTES
 from daimon.core.stores.identity import find_platform_principal
+from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.stores.workflow_run_events import NewEvent, append_events, list_events
 from daimon.core.stores.workflow_waits import Wait, WaitPost
 from daimon.core.workflows import asks, waits
@@ -50,6 +51,7 @@ __all__ = [
     "ASK_ACTION",
     "MAX_FILE_BYTES",
     "MAX_FILES",
+    "NOT_SAVED",
     "REFUSALS_PER_WAIT",
     "AskForm",
     "Attachment",
@@ -75,6 +77,14 @@ REFUSALS_PER_WAIT: Final = 3
 _ACTION = re.compile(rf"^{ASK_ACTION}:([0-9a-f-]{{36}}):([\w-]{{1,64}})$")
 #: An answer file's ceiling: what an ask's chat posts can carry on again.
 MAX_FILE_BYTES: Final = MAX_UPLOAD_BYTES
+#: What a press reads when Daimon failed on it.
+NOT_SAVED: Final = (
+    "Your answer was not saved, because Daimon had a problem. Press the button again in a "
+    "minute. If this happens again, tell an admin or an owner."
+)
+_COUNTED: Final = "Thanks, your answer is counted. More answers are needed."
+_COUNTED_BEFORE: Final = "Your answer is already counted. More answers are needed."
+_NOT_YOURS: Final = "You can't answer this one."
 log = structlog.get_logger(__name__)
 
 
@@ -165,10 +175,13 @@ async def ingest_files(
 
 @dataclass(frozen=True)
 class Claimed:
-    """What became of a message or press; `text` is for the person, None for silence."""
+    """What became of a message or press; `text` is for the person, None for silence.
+    `update` is the question's own final words when it is over: the edit queued for the
+    message pressed or replied to, which the surface may show at once."""
 
     status: Literal["answered", "refused", "hint"]
-    text: str | None
+    text: str | None = None
+    update: DeliveryRow | None = None
 
 
 async def _who(
@@ -264,12 +277,12 @@ async def _decide(
     sm: Sessions,
     settings: Settings,
     *,
+    post: WaitPost,
     wait: Wait,
     platform: Chat,
     author: str,
     answer: waits.Answer,
     key: str,
-    in_thread: bool,
     now: datetime,
     files: Ingest | None = None,
 ) -> Claimed:
@@ -290,16 +303,20 @@ async def _decide(
             answer,
             via=platform,
             idempotency_key=key,
-            in_thread=in_thread,
+            in_thread=_in_thread(post),
             now=now,
         )
+        claimed = Claimed("answered", _COUNTED if decided.status == "counted" else None)
     except waits.NotYours as err:
         return await _refused(sm, wait, str(err), now=now)
     except waits.WaitError as err:
-        return Claimed("hint", str(err))
-    if decided.status == "counted":
-        return Claimed("answered", "Thanks, your answer is counted. More answers are needed.")
-    return Claimed("answered", None)
+        claimed = Claimed("hint", str(err))
+    async with sm() as session:
+        update = await asks.update_of(
+            session, wait.id, channel_id=post.channel_id, message_id=post.message_id
+        )
+    # Over, by this answer or before it: the question itself says how.
+    return claimed if update is None else Claimed(claimed.status, None, update)
 
 
 @dataclass(frozen=True)
@@ -427,12 +444,12 @@ async def claim_reply(
     return await _decide(
         sm,
         settings,
+        post=post,
         wait=wait,
         platform=reply.platform,
         author=reply.author,
         answer=answer,
         key=f"{reply.platform}:{reply.message_id}",
-        in_thread=_in_thread(post),
         now=now or datetime.now(UTC),
         files=reply.files,
     )
@@ -449,7 +466,8 @@ async def press(
     comment: str | None = None,
     now: datetime | None = None,
 ) -> Claimed:
-    """A press of the buttons on the ask pressed `at`, or its answer form sent."""
+    """A press of the buttons on the ask pressed `at`, or its answer form sent. A press always
+    hears back: words for the person, or the question's own last words (`Claimed.update`)."""
     platform, message_id = at.platform, at.message_id
     async with sm() as session:
         found = await _post_pressed(session, at)
@@ -457,14 +475,20 @@ async def press(
         return Claimed("hint", "This request is gone.")
     post, wait = found
     answer = waits.Answer(route=route, comment=comment, values=values or {})
-    return await _decide(
+    claimed = await _decide(
         sm,
         settings,
+        post=post,
         wait=wait,
         platform=platform,
         author=author,
         answer=answer,
         key=f"{platform}:{message_id}:{author}",
-        in_thread=_in_thread(post),
         now=now or datetime.now(UTC),
     )
+    if claimed.text is None and claimed.update is None:
+        if claimed.status == "answered":
+            return Claimed("answered", _COUNTED_BEFORE)
+        async with sm() as session:
+            return Claimed(claimed.status, f"{_NOT_YOURS}\n{await _helper(session, wait)}")
+    return claimed
