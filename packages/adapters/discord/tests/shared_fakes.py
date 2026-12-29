@@ -140,7 +140,12 @@ def posted(
     )
 
 
-def press(message, *, guild_id=None, acknowledged=False):
+def press(
+    message: discord.Message | MagicMock | None,
+    *,
+    guild_id: int | None = None,
+    acknowledged: bool = False,
+) -> MagicMock:
     it = MagicMock(spec=discord.Interaction, guild_id=guild_id, message=message)
     it.response.is_done = MagicMock(return_value=acknowledged)
 

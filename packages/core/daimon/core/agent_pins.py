@@ -28,6 +28,7 @@ from daimon.core.authz import (
     build_agent_ref,
     origin_ids,
 )
+from daimon.core.dm_access import private_chat_over
 from daimon.core.native_admins import load_stored_subject
 from daimon.core.permissions import SEALED_REFUSAL, any_agent_rules
 from daimon.core.stores.access_policy import (
@@ -159,7 +160,8 @@ async def request_pin_refusal(
 
 
 class FormPinRefused(Exception):
-    """A private form may not be applied to its pinned target; nothing was consumed."""
+    """A private form may not be applied to its pinned target, or its private conversation is
+    over; nothing was consumed."""
 
     def __init__(self, refusal: str) -> None:
         super().__init__(refusal)
@@ -183,13 +185,22 @@ async def consume_form_unless_pinned(
     commit or roll back, so no pin lands between the decision and the
     single-use UPDATE. A refusal raises
     `FormPinRefused` before anything is written; the caller renders
-    ``refusal`` and its transaction rolls back. Otherwise this is
+    ``refusal`` and its transaction rolls back. So does a form whose private
+    conversation is over. Otherwise this is
     `consume_credential_request`: None when the form is no longer consumable.
     """
     await lock_access_policy(session, tenant_id=row.tenant_id)
     refusal = await request_pin_refusal(
         session, row=row, agent=agent, location_verified=location_verified
     )
+    if refusal is None:
+        refusal = await private_chat_over(
+            session,
+            tenant_id=row.tenant_id,
+            account_id=row.account_id,
+            platform=row.platform,
+            scope_id=row.origin_thread_id or "",
+        )
     if refusal is not None:
         raise FormPinRefused(refusal)
     return await consume_credential_request(session, token=row.token, now=now)

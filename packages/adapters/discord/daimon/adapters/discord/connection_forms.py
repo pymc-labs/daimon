@@ -10,9 +10,8 @@ from __future__ import annotations
 from contextlib import suppress
 
 import structlog
-from daimon.adapters.discord.bot import admission_refusal_message
 from daimon.adapters.discord.card import card_rows, card_view
-from daimon.adapters.discord.checks import is_platform_admin
+from daimon.adapters.discord.checks import PressRefused, card_presser
 from daimon.adapters.discord.credential_modals import (
     _text_input_of,  # pyright: ignore[reportPrivateUsage]
 )
@@ -24,11 +23,8 @@ from daimon.core.connections import connect
 from daimon.core.connections.connect_card import key_note
 from daimon.core.connections.presser import Presser
 from daimon.core.mcp_oauth import INVITE_BUTTON_LABEL
-from daimon.core.membership_subject import membership_refusal, resolve_subject
 from daimon.core.posted_controls import NO_LONGER_VALID_MESSAGE
 from daimon.core.stores.domain import CredentialRequestRow
-from daimon.core.stores.tenants import get_tenant
-from daimon.core.turn.errors import AdmissionDenied
 
 import discord
 
@@ -39,40 +35,6 @@ def build_invite_card(text: str, url: str) -> discord.ui.LayoutView:
     """The sign-in notice with its link button inside the card."""
     button = discord.ui.Button[discord.ui.LayoutView](label=INVITE_BUTTON_LABEL, url=url)
     return card_view(text, controls=card_rows([button]), timeout=None)
-
-
-async def _presser(
-    interaction: discord.Interaction, runtime: DiscordRuntime, row: CredentialRequestRow
-) -> Presser:
-    """Who presses, in the workspace of the card, with their admin standing read now."""
-    user = str(interaction.user.id)
-    if interaction.guild_id is not None:
-        return Presser(
-            row.tenant_id,
-            "discord",
-            user,
-            str(interaction.guild_id),
-            is_platform_admin(interaction),
-        )
-    # A private chat says nothing of the server: ask it who they are there now.
-    async with runtime.sessionmaker() as session:
-        tenant = await get_tenant(session, row.tenant_id)
-    subject = await resolve_subject(
-        runtime.sessionmaker,
-        runtime.turn_deps.membership_resolver,
-        tenant_id=row.tenant_id,
-        user_id=user,
-        require_fresh=True,
-    )
-    if subject.verified_membership is not True:
-        raise AdmissionDenied(reason=membership_refusal(subject))
-    return Presser(
-        row.tenant_id,
-        "discord",
-        user,
-        None if tenant is None else tenant.external_id,
-        subject.is_admin,
-    )
 
 
 class ConnectionKeyModal(discord.ui.Modal):
@@ -129,12 +91,11 @@ async def _answer(
         await tell_presser(interaction, connect.UNAVAILABLE)
         return
     try:
-        presser = await _presser(interaction, runtime, row)
+        who = await card_presser(interaction, runtime, row.tenant_id)
+        presser = Presser(row.tenant_id, "discord", who.user_id, who.server_id, who.admin)
         step = await connect.press(deps, presser, row.token, choice=choice, key=key)
-    except AdmissionDenied as err:
-        await tell_presser(
-            interaction, admission_refusal_message(err.reason, runtime.settings, in_dm=True)
-        )
+    except PressRefused as refused:
+        await tell_presser(interaction, str(refused))
         return
     except Exception as err:
         # Class name only: the exception may carry the submitted key.

@@ -43,6 +43,7 @@ from daimon.core.credential_requests import (
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.posted_controls import PostedCard, card_for_request
 from daimon.core.scope import DeploymentDefault
@@ -315,7 +316,11 @@ async def scene(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> Sc
         billing_config=None,
         deployment_default=DeploymentDefault(),
         resolver_cache=new_resolver_cache(),
-        turn_deps=replace(deps_for(None, None), fernet=fernet),
+        turn_deps=replace(
+            deps_for(None, None),
+            fernet=fernet,
+            membership_resolver=CachedMembershipResolver(_membership),
+        ),
         connections=deps,
     )
     return Scene(runtime, deps, server, tenant.id, accounts)
@@ -451,8 +456,6 @@ class _Chat:
                 continue
             who, label = press
             click = scene.interaction(ADMIN if who == "admin" else MEMBER, private=901)
-            guild = SimpleNamespace(owner_id=1, get_member=_member)
-            click.client.get_guild = {_GUILD_ID: guild}.get
             click.edit_original_response = AsyncMock()
             pressed = ConnectionCardControl(_button(view, label))
             await pressed.callback(click)
@@ -465,6 +468,10 @@ class _Chat:
 def _member(user_id: int) -> SimpleNamespace:
     allowed = SimpleNamespace(administrator=user_id == ADMIN, manage_guild=False)
     return SimpleNamespace(id=user_id, guild_permissions=allowed)
+
+
+async def _membership(_tenant: uuid.UUID, _guild: str, user: str) -> Membership:
+    return Membership(is_member=True, is_admin=user == str(ADMIN))
 
 
 def _button(view: discord.ui.LayoutView, label: str) -> discord.ui.Button[Any]:

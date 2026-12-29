@@ -169,7 +169,10 @@ from daimon.core.continuity.messages import (
     render_current_work_must_finish,
     render_preparation_failed,
 )
-from daimon.core.continuity.private_chats import dispatch_private_continuations
+from daimon.core.continuity.private_chats import (
+    PRIVATE_REASONS,
+    dispatch_private_continuations,
+)
 from daimon.core.continuity.scope_timers import DeliveryRetry, RunScopeTimer
 from daimon.core.continuity.wakes import WakeThread, run_wake_poller, skip_thread_wakes
 from daimon.core.continuity.watch_notices import poll_watch_notices
@@ -214,6 +217,7 @@ from daimon.core.selfhosted_models import open_side_calls
 from daimon.core.stores import write_proofs
 from daimon.core.stores.agent_posts import get_post
 from daimon.core.stores.audience_facts import FACTS_WAIT_S, list_channel_facts
+from daimon.core.stores.direct_messages import DirectMessageRow
 from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.discord_message_admissions import (
     MessageClaim,
@@ -296,7 +300,7 @@ from daimon.core.turn.errors import (
     SessionPreparationFailed,
 )
 from daimon.core.turn.lifecycle import TurnLifecycle
-from daimon.core.turn.mutation_gate import initial_send_prefix
+from daimon.core.turn.mutation_gate import initial_send_prefix, send_prefix
 from daimon.core.turn.notices import RefusalNouns, admission_refusal_text, short_ref
 from daimon.core.turn.orphan_card import decide_orphan_card, read_orphan_turn
 from daimon.core.turn.outcomes import observe_turn, record_refusal
@@ -5033,7 +5037,7 @@ class DaimonBot(commands.Bot):
         return True
 
     async def _go_on_in_private(self, wake: WakeThread) -> None:
-        """Run what an answered request card lets go on in a private chat."""
+        """Run what is queued for a private chat, but for its timers (`_open_scope_timers`)."""
         from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
 
         cog = self.get_cog("DirectMessageCog")
@@ -5052,16 +5056,24 @@ class DaimonBot(commands.Bot):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
 
+        async def run_turn(row: TaskContinuationRow, chat: DirectMessageRow, seed: str) -> None:
+            confirmed = row.reason == "confirmed_call"
+            async with send_prefix(
+                self._confirmed_call_prefix(row.tenant_id, row) if confirmed else None
+            ):
+                await cog.go_on(row, chat, seed)
+
         await dispatch_private_continuations(
             self.runtime.sessionmaker,
             self.runtime.anthropic,
             tenant_id=wake.tenant_id,
             platform="discord",
             scope_id=wake.thread_id,
-            run_turn=cog.go_on,
+            run_turn=run_turn,
             sent_at=lambda i: discord.utils.snowflake_time(int(i)) if i.isdigit() else None,
             tell=tell,
-            dispatch_errors=(discord.HTTPException,),
+            dispatch_errors=(discord.HTTPException, SQLAlchemyError, MAResolverMissError),
+            reasons=PRIVATE_REASONS,
         )
 
     async def _open_scope_timers(
@@ -5083,10 +5095,10 @@ class DaimonBot(commands.Bot):
             now=datetime.now(UTC),
         )
         for row in rows:
-            if row.reason == "private_input_applied" and row.thread_id.startswith(DM_SCOPE_PREFIX):
+            if row.reason in PRIVATE_REASONS and row.thread_id.startswith(DM_SCOPE_PREFIX):
                 continue  # `_go_on_in_private` runs it.
             if row.reason != "timer":
-                # Nothing else runs in a private scope; never leave one listed forever.
+                # Nothing else runs in a channel's scope; never leave one listed forever.
                 claim = await claim_wake(
                     self.runtime.sessionmaker,
                     idempotency_key=row.idempotency_key,

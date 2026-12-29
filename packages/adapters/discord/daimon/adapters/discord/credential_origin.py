@@ -17,6 +17,9 @@ from daimon.core.stores.domain import CredentialRequestRow
 
 import discord
 
+#: The cards pressed in a direct message: the others are posted in a server only.
+_DM_KINDS = CONNECT_KINDS | {"env", "env_file"}
+
 
 def is_credential_interaction_valid(
     interaction: discord.Interaction, row: CredentialRequestRow
@@ -32,7 +35,7 @@ def is_credential_interaction_valid(
         # A private chat has no server: only a card posted there is pressed there.
         return (
             row.platform == "discord"
-            and row.kind in CONNECT_KINDS
+            and row.kind in _DM_KINDS
             and is_dm_thread("discord", row.origin_thread_id or "")
             and str(interaction.channel_id) == row.channel_id
             and _is_posted_card(interaction, row)

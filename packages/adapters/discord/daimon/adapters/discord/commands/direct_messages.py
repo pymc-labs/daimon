@@ -70,7 +70,9 @@ from daimon.core.channel_audience import (
 )
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings, env_admits, env_dm_policy
+from daimon.core.continuity.continuation import ResponderChanged, continuation_attended
 from daimon.core.continuity.messages import render_fresh_start
+from daimon.core.continuity.wakes import is_transient_denial
 from daimon.core.direct_messages import (
     SEALED_SINCE_MESSAGE,
     ColdDmNotices,
@@ -132,7 +134,13 @@ from daimon.core.stores.thread_sessions import (
     record_model_marks,
 )
 from daimon.core.turn.admission import Admission, admit
-from daimon.core.turn.errors import AdmissionDenialReason, AdmissionDenied, SessionAgentMismatch
+from daimon.core.turn.errors import (
+    AdmissionDenialReason,
+    AdmissionDenied,
+    SessionAgentMismatch,
+    SessionBusyError,
+    TurnNotStarted,
+)
 from daimon.core.turn.notices import ai_service_copy
 from daimon.core.turn.output import OutputAuthorization
 from daimon.core.turn.shown_model import shown_model
@@ -179,6 +187,7 @@ _SERVERS_UNCHECKED_NOTICE = (
 _REPLY_FAILED_NOTICE = (
     "Something went wrong, so your message wasn't answered.\n\nSend it again in a minute."
 )
+_WORK_FAILED_NOTICE = "Something went wrong, so Daimon couldn't go on.\n\nAsk Daimon again."
 _FULL_NOTICE = "Daimon is busy, so your message wasn't answered.\n\nSend it again in a minute."
 _REFUSED_NOTICE = (
     "This agent can't answer your DMs right now.\n\nPress Change to choose who answers you."
@@ -214,8 +223,7 @@ opened, access refused it, or it failed."""
 class _DmRequest:
     """An explicit switch retains only its route and requester, never an old prompt.
 
-    `continues` is the queued work a turn no message asked for carries on, with its key as
-    `id`."""
+    `continues` is the queued work a turn no message asked for carries on."""
 
     id: int | uuid.UUID
     author: discord.User | discord.Member
@@ -1447,17 +1455,19 @@ class DirectMessageCog(commands.Cog):
     async def go_on(
         self, row: TaskContinuationRow, conversation: DirectMessageRow, seed: str
     ) -> None:
-        """Go on with queued work of `conversation`'s person, as its next turn."""
+        """Go on with queued work of `conversation`'s person, as its next turn. A failure is
+        raised, for the wake to settle or offer again."""
         user_id = int(conversation.external_user_id)
         user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
         channel = await user.create_dm()
-        request = _DmRequest(row.idempotency_key, user, channel, seed, continues=row)
+        # Its own id each time: the wake runs once, and one offered again was not answered.
+        request = _DmRequest(uuid.uuid4(), user, channel, seed, continues=row)
         with self.bot.runtime.turn_deps.running_turns.track():
             async with self._lock((user.id, channel.id)):
                 current = await self._conversation(request)
                 if current is None or current.scope_id != conversation.scope_id:
                     self._suppress(request, "conversation_moved")
-                    return
+                    raise AdmissionDenied(reason="invoker_not_allowed")
                 await self._turn(request, current, ())
 
     @app_commands.command(name="new", description=DESCRIPTIONS["new"])
@@ -2033,6 +2043,8 @@ class DirectMessageCog(commands.Cog):
         channel = message.channel
         person = str(message.author.id)
         key = (message.author.id, channel.id)
+        continues = message.continues if isinstance(message, _DmRequest) else None
+        unattended = continues is not None and not continuation_attended(continues)
 
         def build(admission: Admission, cancel: asyncio.Event) -> DiscordTurnLifecycle:
             grant = admission.grant
@@ -2055,13 +2067,15 @@ class DirectMessageCog(commands.Cog):
                         DirectMessageReply(text="", conversation=conversation, grant=grant),
                     )
                 except DirectMessageMembershipUnknown:
+                    # Nobody waits on a finished job's report, so it needs a proof each time.
+                    allowed = verified and not unattended
                     log.info(
                         "discord.dm.delivery_membership_unknown",
                         user_id=person,
                         route_key=str(channel.id),
-                        allowed=verified,
+                        allowed=allowed,
                     )
-                    if not verified:
+                    if not allowed:
                         raise
                     verified = False
                     return
@@ -2136,10 +2150,8 @@ class DirectMessageCog(commands.Cog):
         exc: Exception | None = None,
     ) -> None:
         """Say that nobody answers `message`, unless its reply had begun: access that ends
-        then only stops it. Work that went on by itself answers no message."""
-        if (cards and cards[-1].message_ref is not None) or (
-            isinstance(message, _DmRequest) and message.continues is not None
-        ):
+        then only stops it."""
+        if cards and cards[-1].message_ref is not None:
             return
         unknown = isinstance(exc, DirectMessageMembershipUnknown)
         with contextlib.suppress(*_DM_FAILURES):
@@ -2152,6 +2164,42 @@ class DirectMessageCog(commands.Cog):
                 if unknown
                 else change_card(_REFUSED_NOTICE),
             )
+
+    async def _end_continued(
+        self,
+        message: discord.Message | _DmRequest,
+        conversation: DirectMessageRow,
+        cards: list[DiscordTurnLifecycle],
+        exc: Exception,
+    ) -> None:
+        """Show why queued work stopped, as a thread does. Its wake retries or tells the rest,
+        and lost access stays silent: the person asked nothing just now."""
+        card = cards[-1] if cards else None
+        if isinstance(exc, DirectMessageAccessRevoked):
+            await self._suppress_revoked(message, exc)
+            return
+        denied = exc if isinstance(exc, AdmissionDenied) else None
+        if denied is not None and denied.reason in _ACCESS_DENIALS:
+            self._suppress(message, denied.reason)
+            return
+        log.warning(
+            "discord.dm.continuation_failed",
+            tenant_id=str(conversation.tenant_id),
+            causes=backend_refusal_causes(exc),
+            error_type=type(exc).__name__,
+        )
+        with contextlib.suppress(discord.HTTPException):
+            if isinstance(exc, (ResponderChanged, SessionBusyError, TurnNotStarted)) or (
+                denied is not None and is_transient_denial(denied) and not denied.send_attempted
+            ):
+                if card is not None:
+                    await card.discard_for_retry()
+            elif card is None or not card.ended:
+                error = _error_text(exc, _WORK_FAILED_NOTICE, settings=self.bot.runtime.settings)
+                if card is not None and card.message_ref is not None:
+                    await card.end_card(error)
+                else:
+                    await self._post(message, notice_card(error))
 
     async def _suppress_revoked(
         self, message: discord.Message | _DmRequest, exc: DirectMessageAccessRevoked
@@ -2324,9 +2372,11 @@ class DirectMessageCog(commands.Cog):
         *,
         on_interrupted: Callable[[], None] | None = None,
     ) -> bool:
-        """Run one turn; False when it ended without an answer."""
+        """Run one turn; False when it ended without an answer. Queued work that did not run
+        raises instead."""
         assert isinstance(message.channel, discord.DMChannel), "a DM turn runs in a DM"
         runtime = self.bot.runtime
+        continues = message.continues if isinstance(message, _DmRequest) else None
         cards: list[DiscordTurnLifecycle] = []
         feedback: list[DiscordTurnLifecycle] = []
         key = (message.author.id, message.channel.id)
@@ -2349,6 +2399,8 @@ class DirectMessageCog(commands.Cog):
                 or not recipient_policy.allows(str(message.author.id))
             ):
                 self._suppress(message, "active_access_revoked")
+                if continues is not None:
+                    raise AdmissionDenied(reason="invoker_not_allowed")
                 await self._tell_refused(message, conversation, cards)
                 return False
             refusal = membership_refusal(subject)
@@ -2358,6 +2410,8 @@ class DirectMessageCog(commands.Cog):
                 policy, subject=subject, action=Action.START_TURN
             ):
                 self._suppress(message, "active_access_revoked")
+                if continues is not None:
+                    raise AdmissionDenied(reason="invoker_not_allowed")
                 await self._tell_refused(message, conversation, cards)
                 return False
             role = Role.ADMIN if subject.is_admin else Role.USER
@@ -2390,6 +2444,8 @@ class DirectMessageCog(commands.Cog):
                     path="dm",
                     reason="queue_full",
                 )
+                if continues is not None:
+                    raise TurnNotStarted("queue_full")
                 try:
                     await message.channel.send(
                         view=notice_card(_FULL_NOTICE),
@@ -2410,6 +2466,8 @@ class DirectMessageCog(commands.Cog):
             try:
                 async with message.channel.typing():
                     waited = await ticket.wait(stop)
+                    if waited != "started" and continues is not None:
+                        raise TurnNotStarted(waited)
                     if waited == "cancelled":
                         return False
                     if waited != "started":
@@ -2490,7 +2548,7 @@ class DirectMessageCog(commands.Cog):
                         ),
                         card_for=lambda claimed: self._turn_card(message, claimed, cards, feedback),
                         platform_channel_id=str(message.channel.id),
-                        continues=(message.continues if isinstance(message, _DmRequest) else None),
+                        continues=continues,
                     )
             finally:
                 ticket.release()
@@ -2548,6 +2606,9 @@ class DirectMessageCog(commands.Cog):
                     )
             raise
         except _DM_FAILURES as exc:
+            if continues is not None:
+                await self._end_continued(message, conversation, cards, exc)
+                raise
             if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
                 current = cards[-1] if cards else None
                 if current is not None and current.ended:

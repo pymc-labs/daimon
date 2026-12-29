@@ -128,10 +128,10 @@ async def test_a_dm_timer_the_owner_may_no_longer_receive_is_skipped(
     assert row.skip_reason == "admission_denied:invoker_not_allowed"
 
 
-async def test_a_non_timer_in_a_dm_scope_is_skipped_not_run(
+async def test_a_non_timer_in_a_channel_scope_is_skipped_not_run(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    _, key = await _seed(db_session_factory, thread_id=f"dm:{uuid.uuid4()}", reason="task_handoff")
+    _, key = await _seed(db_session_factory, thread_id=f"ch:{uuid.uuid4()}", reason="task_handoff")
     bot = _bot(db_session_factory)
     run = AsyncMock()
     bot._run_dm_timer = run  # pyright: ignore[reportPrivateUsage]
