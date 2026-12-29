@@ -15,7 +15,15 @@ import httpx
 import pytest
 from daimon.core.lead_intake import IntakeConfig, LeadSource, LeadSourceKind
 from daimon.core.lead_intake_ports import HttpIntakePorts
-from daimon.core.lead_source import _part_counts_for_hold, _part_hold_facts, decode_email
+from daimon.core.lead_source import (
+    _part_counts_for_hold,
+    _part_hold_facts,
+    _plain_mime_header,
+    _pruned_from_text,
+    decode_email,
+)
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 
 def _mail(shape: str) -> str:
@@ -282,7 +290,7 @@ def test_hold_uses_complete_arrived_part_facts(
 
 
 @pytest.mark.parametrize(
-    ("part_headers", "alternative", "report", "names"),
+    ("part_headers", "alternative", "report"),
     [
         pytest.param(
             "Content-Type: application/octet-stream\n"
@@ -290,7 +298,6 @@ def test_hold_uses_complete_arrived_part_facts(
             "filename*=UTF-8''contract.pdf",
             False,
             False,
-            ("photo.png", "contract.pdf"),
             id="plain_and_extended_filename_disagree",
         ),
         pytest.param(
@@ -298,7 +305,6 @@ def test_hold_uses_complete_arrived_part_facts(
             'Content-Disposition: attachment; filename="photo.png"; filename="contract.pdf"',
             False,
             False,
-            ("photo.png", "contract.pdf"),
             id="repeated_filename_parameter",
         ),
         pytest.param(
@@ -306,14 +312,12 @@ def test_hold_uses_complete_arrived_part_facts(
             "report-type=feedback-report; boundary=report",
             False,
             True,
-            (),
             id="repeated_report_type_parameter",
         ),
         pytest.param(
             "Content-Type: text/x-amp-html\nContent-Type: application/pdf",
             True,
             False,
-            (),
             id="alternative_child_two_content_types",
         ),
         pytest.param(
@@ -321,20 +325,18 @@ def test_hold_uses_complete_arrived_part_facts(
             'Content-Disposition: attachment; filename="contract.pdf"',
             True,
             False,
-            ("contract.pdf",),
             id="alternative_child_two_dispositions",
         ),
         pytest.param(
             'Content-Type: image/png\nContent-Disposition: attachment; filename="photo.png"; foo',
             False,
             False,
-            ("photo.png",),
             id="header_defect_without_part_defect",
         ),
     ],
 )
 def test_doubtful_part_headers_always_hold(
-    part_headers: str, alternative: bool, report: bool, names: tuple[str, ...]
+    part_headers: str, alternative: bool, report: bool
 ) -> None:
     report_body = (
         "--report\nContent-Type: text/plain\n\nDelivery details\n"
@@ -352,7 +354,7 @@ def test_doubtful_part_headers_always_hold(
     parsed = BytesParser(policy=policy.default).parsebytes(raw_bytes)
     child = parsed.get_payload()[1]
     facts = _part_hold_facts(child)
-    assert facts.names == names
+    assert facts.names == (), "nonplain or repeated headers supply no facts for an exemption"
     assert len(facts.content_types) == part_headers.count("Content-Type:")
     assert len(facts.content_dispositions) == part_headers.count("Content-Disposition:")
     assert facts.doubtful
@@ -420,6 +422,145 @@ def test_effective_part_view_and_hold_agree(
     assert decoded.has_unread_part_to_hold
     assert len(decoded.attachments) == 1
     assert decoded.attachments[0].kind == expected_kind
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        'Content-Type: text/plain\nContent-Disposition: inline; (c) filename="contract.txt"',
+        'Content-Type: text/plain; (c) name="contract.txt"',
+        'Content-Type: image/png\nContent-Disposition: attachment; (c) filename="contract.pdf"',
+        'Content-Type: application/octet-stream; name="photo.png"\n'
+        'Content-Disposition: attachment; (c) filename="contract.pdf"',
+        "Content-Type: image/png\nContent-Disposition: attachment; "
+        'filename*0="photo.png"; (c) filename*1=".pdf"',
+        'Content-Type: image/png; (c) name="contract.pdf"\n'
+        'Content-Disposition: inline; filename="photo.png"',
+        "Content-Type: text/html (c)",
+    ],
+)
+def test_nonplain_headers_cannot_excuse_pruned_parts(headers: str) -> None:
+    raw = (
+        "From: Person <person@example.test>\nMIME-Version: 1.0\n"
+        "Content-Type: multipart/alternative; boundary=x\n\n"
+        "--x\nContent-Type: text/plain\n\nReadable copy\n"
+        f"--x\n{headers}\n\nSECRET CONTRACT TERMS\n--x--\n"
+    )
+    encoded = base64.urlsafe_b64encode(raw.encode()).decode()
+    decoded = decode_email(encoded)
+    assert decoded.text == _main_text(encoded)
+    assert "SECRET CONTRACT TERMS" not in decoded.text
+    assert decoded.has_unread_part_to_hold
+
+
+@settings(max_examples=160, deadline=None)
+@given(
+    kind=st.sampled_from(
+        ["image/png", "text/calendar", "application/octet-stream", "application/pdf"]
+    ),
+    filename=st.sampled_from(["photo.png", "invite.ics", "contract.pdf", "SIGNATURE.ASC"]),
+    report_param=st.sampled_from(
+        [
+            "",
+            "; report-type=delivery-status",
+            "; report-type=feedback-report",
+            "; report-type=delivery-status; report-type=feedback-report",
+            "; (c) report-type=delivery-status",
+        ]
+    ),
+    type_name=st.sampled_from(
+        [
+            "",
+            '; name="photo.png"',
+            '; name="contract.pdf"',
+            '; (c) name="contract.pdf"',
+            '; name*0="photo"; name*1=".png"',
+        ]
+    ),
+    change=st.sampled_from(
+        [
+            "plain",
+            "plain_token",
+            "case",
+            "comment_before_type",
+            "comment_in_type",
+            "comment_after_type",
+            "comment_before_disposition",
+            "comment_after_disposition",
+            "comment_before_parameter",
+            "comment_in_parameter",
+            "comment_after_parameter",
+            "continuation",
+            "encoded_word",
+            "duplicate",
+            "odd_space",
+            "extended",
+        ]
+    ),
+)
+def test_generated_plain_mime_exemption_invariant(
+    kind: str, filename: str, report_param: str, type_name: str, change: str
+) -> None:
+    content_type = kind + report_param + type_name
+    disposition = f'attachment; filename="{filename}"'
+    if change == "plain_token":
+        disposition = f"attachment; filename={filename}"
+    elif change == "case":
+        content_type = kind.upper() + report_param + type_name
+        disposition = f'ATTACHMENT; FILENAME="{filename}"'
+    elif change == "comment_before_type":
+        content_type = f"(c) {kind}"
+    elif change == "comment_in_type":
+        content_type = kind.replace("/", "/(c)")
+    elif change == "comment_after_type":
+        content_type = f"{kind} (c)"
+    elif change == "comment_before_disposition":
+        disposition = f'(c) attachment; filename="{filename}"'
+    elif change == "comment_after_disposition":
+        disposition = f'attachment (c); filename="{filename}"'
+    elif change == "comment_before_parameter":
+        disposition = f'attachment; (c) filename="{filename}"'
+    elif change == "comment_in_parameter":
+        disposition = f'attachment; file(c)name="{filename}"'
+    elif change == "comment_after_parameter":
+        disposition = f'attachment; filename="{filename}" (c)'
+    elif change == "continuation":
+        disposition = f'attachment; filename*0="{filename}"; filename*1=".pdf"'
+    elif change == "encoded_word":
+        disposition = 'attachment; filename="=?UTF-8?B?cGhvdG8ucG5n?="'
+    elif change == "duplicate":
+        disposition += '; filename="contract.pdf"'
+    elif change == "odd_space":
+        disposition = f'attachment ;  filename = "{filename}"'
+    elif change == "extended":
+        disposition = f"attachment; filename*=UTF-8''{filename}"
+    raw = (
+        "From: Person <person@example.test>\nMIME-Version: 1.0\n"
+        "Content-Type: multipart/mixed; boundary=x\n\n"
+        "--x\nContent-Type: text/plain\n\nReadable copy\n"
+        f"--x\nContent-Type: {content_type}\nContent-Disposition: {disposition}\n\n"
+        "UNREAD PART\n--x--\n"
+    ).encode()
+    mail = BytesParser(policy=policy.default).parsebytes(raw)
+    child = mail.get_payload()[1]
+    encoded = base64.urlsafe_b64encode(raw).decode()
+    decoded = decode_email(encoded)
+    assert decoded.text == _main_text(encoded)
+    assert _pruned_from_text(child)
+    assert "UNREAD PART" not in decoded.text
+    if not decoded.has_unread_part_to_hold:
+        type_fact = _plain_mime_header(content_type, content_type=True)
+        disposition_fact = _plain_mime_header(disposition, content_type=False)
+        assert type_fact is not None and disposition_fact is not None
+        facts = _part_hold_facts(child)
+        assert not facts.doubtful
+        assert facts.declared_type == child.get_content_type().casefold()
+        assert facts.disposition == (child.get_content_disposition() or "").casefold()
+        assert dict(child["Content-Type"].params) == type_fact[1]
+        assert dict(child["Content-Disposition"].params) == disposition_fact[1]
+        assert child.get_filename() == disposition_fact[1].get("filename")
+        assert facts.report_type == str(child.get_param("report-type") or "").casefold()
+        assert not _part_counts_for_hold(facts, pruned=True)
 
 
 _MESSAGE_NAMES = {"part", "child", "message_child", "message", "single", "mail"}

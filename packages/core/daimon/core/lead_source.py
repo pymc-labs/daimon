@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from email import policy
 from email.message import Message
 from email.parser import BytesParser
-from email.utils import collapse_rfc2231_value, getaddresses, parseaddr
+from email.utils import getaddresses, parseaddr
 from typing import Any, cast
 
 #: Senders of the mail provider's own notices about the mailbox's account: security alerts,
@@ -41,6 +41,36 @@ _IGNORED_PART_TYPES: dict[str, tuple[str, ...]] = {
     "text/x-vcard": (".vcf", ".vcard"),
     "text/directory": (".vcf", ".vcard"),
 }
+
+# Only this small ASCII grammar can support an exemption. RFC comments, encoded
+# words, parameter continuations and folded values require interpretation by a
+# second parser, so they leave the part in doubt instead.
+_MIME_TOKEN = r"[!#$%&'+.^_`|~0-9A-Za-z-]+"
+_MIME_PARAMETER_NAME = r"[!#$%&'+.^_`|~0-9A-Za-z-]+"
+_MIME_VALUE = rf'(?:{_MIME_TOKEN}|"[\x20-\x21\x23-\x5b\x5d-\x7e]*")'
+_MIME_PARAMETER = re.compile(rf"; ?(?P<name>{_MIME_PARAMETER_NAME})=(?P<value>{_MIME_VALUE})")
+_PLAIN_CONTENT_TYPE = re.compile(
+    rf"(?P<base>{_MIME_TOKEN}/{_MIME_TOKEN})(?P<params>(?:{_MIME_PARAMETER.pattern})*)"
+)
+_PLAIN_DISPOSITION = re.compile(
+    rf"(?P<base>{_MIME_TOKEN})(?P<params>(?:{_MIME_PARAMETER.pattern})*)"
+)
+
+
+def _plain_mime_header(value: str, *, content_type: bool) -> tuple[str, dict[str, str]] | None:
+    """Return the complete plain header facts, or no exemption for its syntax."""
+    pattern = _PLAIN_CONTENT_TYPE if content_type else _PLAIN_DISPOSITION
+    match = pattern.fullmatch(value)
+    if match is None or "=?" in value:
+        return None
+    params: dict[str, str] = {}
+    for parameter in _MIME_PARAMETER.finditer(match.group("params")):
+        key = parameter.group("name").casefold()
+        if key in params:
+            return None
+        raw = parameter.group("value")
+        params[key] = raw[1:-1] if raw.startswith('"') else raw
+    return match.group("base").casefold(), params
 
 
 @dataclass(frozen=True)
@@ -89,46 +119,49 @@ def _part_hold_facts(part: Message) -> _PartHoldFacts:
     for values in parsed_headers.values():
         doubtful |= any(bool(getattr(value, "defects", ())) for value in values)
 
-    names: list[str] = []
-    report_type = ""
-    for header, values in (
-        ("content-disposition", content_dispositions),
-        ("content-type", content_types),
-    ):
-        for raw_value in values:
-            single = Message()
-            single[header] = raw_value
-            seen: set[str] = set()
-            for key, value in (single.get_params(header=header) or [])[1:]:
-                key = key.casefold()
-                if key in seen:
-                    doubtful = True
-                seen.add(key)
-                if key in {"name", "filename"}:
-                    names.append(collapse_rfc2231_value(value))
-                if header == "content-type" and key == "report-type" and not report_type:
-                    report_type = str(value).casefold()
-
-    declared_type = content_types[0].partition(";")[0].strip().casefold() if content_types else ""
-    disposition = (
-        content_dispositions[0].partition(";")[0].strip().casefold() if content_dispositions else ""
+    type_fact = _plain_mime_header(content_types[0], content_type=True) if content_types else None
+    disposition_fact = (
+        _plain_mime_header(content_dispositions[0], content_type=False)
+        if content_dispositions
+        else None
     )
+    doubtful |= bool(content_types) and type_fact is None
+    doubtful |= bool(content_dispositions) and disposition_fact is None
+    declared_type, type_params = type_fact if type_fact else ("", {})
+    disposition, disposition_params = disposition_fact if disposition_fact else ("", {})
+    names = tuple(
+        value
+        for params in (disposition_params, type_params)
+        for key, value in params.items()
+        if key in {"name", "filename"}
+    )
+    report_type = type_params.get("report-type", "").casefold()
     effective_type = part.get_content_type().casefold()
     effective_disposition = (part.get_content_disposition() or "").casefold()
-    parsed_disposition = (
-        str(
-            getattr(parsed_headers["content-disposition"][0], "content_disposition", "") or ""
-        ).casefold()
-        if parsed_headers["content-disposition"]
-        else ""
-    )
-    doubtful |= bool(content_types) and declared_type != effective_type
-    doubtful |= disposition != effective_disposition or disposition != parsed_disposition
+    if type_fact and parsed_headers["content-type"]:
+        parsed_type = parsed_headers["content-type"][0]
+        doubtful |= (
+            declared_type != effective_type
+            or declared_type != str(getattr(parsed_type, "content_type", "") or "").casefold()
+        )
+        doubtful |= type_params != dict(getattr(parsed_type, "params", {}))
+        library_report_type = str(part.get_param("report-type", header="content-type") or "")
+        doubtful |= report_type != library_report_type.casefold()
+    if disposition_fact and parsed_headers["content-disposition"]:
+        parsed_disposition = parsed_headers["content-disposition"][0]
+        doubtful |= (
+            disposition != effective_disposition
+            or disposition
+            != str(getattr(parsed_disposition, "content_disposition", "") or "").casefold()
+        )
+        doubtful |= disposition_params != dict(getattr(parsed_disposition, "params", {}))
+    expected_filename = disposition_params.get("filename") or type_params.get("name")
+    doubtful |= expected_filename != part.get_filename()
 
     return _PartHoldFacts(
         content_types=content_types,
         content_dispositions=content_dispositions,
-        names=tuple(names),
+        names=names,
         declared_type=declared_type,
         disposition=disposition,
         report_type=report_type,
@@ -241,7 +274,7 @@ def decode_email(raw: str) -> EmailEvidence:
                         not child_facts.doubtful
                         and child_facts.declared_type.startswith("text/")
                         and not child_facts.names
-                        and child_facts.effective_disposition in {"", "inline"}
+                        and child_facts.disposition in {"", "inline"}
                     )
                     for child_facts, _, counts in results
                 )
