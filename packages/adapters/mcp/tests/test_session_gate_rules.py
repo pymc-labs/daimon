@@ -14,7 +14,7 @@ from daimon.core.config import RepoMemorySettings
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.session_snapshot import hash_skills, hash_tools, session_tools
 from daimon.core.stores.domain import Role
-from daimon.core.tool_safety import CONNECTION_CARD_TOOLS, ToolSafetyPolicy
+from daimon.core.tool_safety import CARDED_TOOLS, CONNECTION_CARD_TOOLS, ToolSafetyPolicy
 from daimon.testing.ma_models import ma_agent
 
 from .harness import auth_identity, discord_turn_origin
@@ -530,6 +530,63 @@ async def test_a_bind_from_before_new_carded_tools_proves_other_cards_never_thei
             tool_name=tool,
             ma_agent_id=AGENT.id,
             reported_tools_sha256=hash_tools(AGENT.tools),
+        )
+        is proven
+    )
+
+
+@pytest.mark.parametrize(
+    ("named", "tool", "proven"),
+    [
+        ((), "add_skill", True),
+        ((), "make_change", False),
+        (("make_change",), "add_skill", True),
+        (("make_change",), "make_change", True),
+        (("make_change",), "use_my_connections", False),
+    ],
+)
+async def test_a_bind_from_before_a_named_list_got_the_connection_asks_proves_other_cards(
+    monkeypatch: pytest.MonkeyPatch, named: tuple[str, ...], tool: str, proven: bool
+) -> None:
+    """A card shown before the upgrade still works when pressed after it. The bind held a
+    connection tool its list did not name turned off, so it proves no call to that one."""
+    allow = {"type": "always_allow"}
+    agent = ma_agent(
+        id="agent",
+        tools=[
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "daimon-mcp",
+                "configs": [
+                    {"name": name, "enabled": True, "permission_policy": allow}
+                    for name in ("add_skill", "call_tool", *named)
+                ],
+                "default_config": {"enabled": False, "permission_policy": allow},
+            }
+        ],
+        mcp_servers=[{"name": "daimon-mcp", "type": "url", "url": "https://mcp.example/mcp"}],
+    )
+    monkeypatch.setattr(_session_gate, "retrieve_agent", AsyncMock(return_value=agent))
+    monkeypatch.setattr(_session_gate, "daimon_rule_tools_for", AsyncMock(return_value=frozenset()))
+    now = session_tools(
+        agent, frozenset(), tool_safety=POLICY, public_url="https://mcp.example/mcp",
+        confirmed_tools=frozenset(CARDED_TOOLS),
+    )  # fmt: skip
+    [toolset] = [tool.model_dump(mode="json") for tool in now]
+    for config in toolset["configs"]:
+        if config["name"] in {"make_change", "use_my_connections"} - set(named):
+            config["enabled"] = False
+    older = [type(now[0]).model_validate(toolset)]
+    live = cast(Any, SimpleNamespace())
+    live.effective_config = SimpleNamespace(skills_sha256=NO_SKILLS, tools_sha256=hash_tools(older))
+    assert (
+        await _session_gate._recorded_as_gated(  # pyright: ignore[reportPrivateUsage]
+            _runtime(),
+            AUTH,
+            live,
+            tool_name=tool,
+            ma_agent_id="agent",
+            reported_tools_sha256=hash_tools(agent.tools),
         )
         is proven
     )

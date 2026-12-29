@@ -6,6 +6,8 @@ reinstalled), and Teams groups are teams the app is installed in, read with the
 team roster permission; Entra groups would need tenant-wide consent. A Teams
 personal chat routes by the same grants and follows the same DM settings. Only Discord
 runs a watch's fire in a DM, so a callback watch made in a Slack DM is refused.
+A Discord DM can reach several servers, so a card there names the one answering and
+offers another; a Slack or Teams DM belongs to one workspace, so it has no such card.
 No database -- this is a scope check.
 """
 
@@ -42,6 +44,16 @@ def test_teams_personal_chats_when_routed_then_follow_the_dm_settings() -> None:
     assert FEATURES["direct_messages"].on_platform("teams"), "Teams DMs follow the grants"
     for key in ("dm_debounce_seconds", "dm_history_depth", "dm_memory_read_only"):
         assert FEATURES[key].on_platform("teams"), f"{key} applies to a personal chat"
+
+
+def test_the_who_is_answering_card_when_a_dm_can_reach_several_servers_then_discord_only() -> None:
+    adapters = REPO_ROOT / "packages/adapters"
+    shown_by = {
+        path.relative_to(adapters).parts[0]
+        for path in adapters.glob("*/daimon/**/*.py")
+        if "reminder_due" in path.read_text()
+    }
+    assert shown_by == {"discord"}
 
 
 def test_watches_when_made_in_a_dm_then_report_there_on_discord_only() -> None:

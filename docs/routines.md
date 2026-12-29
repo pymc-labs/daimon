@@ -282,6 +282,16 @@ daimon routines reword ROUTINE_ID --tenant TENANT_UUID --message-file after.txt 
   --expect-sha256 SHA256 --expect-updated-at UPDATED_AT --reason "REASON"
 ```
 
+Operators can switch a job's private delivery, pause it or resume it with
+`daimon routines`. Each command previews until `--apply`; `private` accepts `--json`.
+
+```bash
+daimon routines private --tenant TENANT_UUID --routine ROUTINE_ID --on --apply
+daimon routines private --tenant TENANT_UUID --routine ROUTINE_ID --off --apply
+daimon routines disable --tenant TENANT_UUID --routine ROUTINE_ID --apply
+daimon routines enable --tenant TENANT_UUID --routine ROUTINE_ID --apply
+```
+
 ## When a run fails
 
 A failed run waits for the next slot. Losing a [required role](admins.md#limit-an-agent-to-roles)

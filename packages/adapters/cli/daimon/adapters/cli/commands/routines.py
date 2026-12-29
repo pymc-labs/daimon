@@ -28,6 +28,8 @@ import typer
 from anthropic import APIStatusError
 from daimon.adapters.cli.commands.workflows import operator_env
 from daimon.adapters.cli.errors import run_cli
+from daimon.adapters.cli.flags import JSON_OPTION
+from daimon.adapters.cli.output import render_json
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.core.access_policy import agent_invoker_roles
 from daimon.core.authz import Action, Place, Subject, Surface, authorize, build_agent_ref
@@ -88,13 +90,17 @@ from daimon.core.stores.routine_move import (
 )
 from daimon.core.stores.routines import (
     NO_ROUTINE_TO_REWORD,
+    PrivateRequester,
     create_routine,
     get_routine,
     link_source_routine,
     list_routines_for_tenant,
     operator_reword_routine,
+    pause_routine,
     prompt_sha256,
+    resume_routine,
     reword_blocked_by,
+    update_routine,
     validate_dm_source,
 )
 from daimon.core.stores.tenants import get_tenant, list_all_tenant_ids
@@ -111,7 +117,7 @@ routines_app = typer.Typer(help=f"{LEGACY_USE_WORKFLOWS} (daimon workflows). Rou
 
 def write_private_json(path: Path, payload: object) -> None:
     """Create a local capture without making it readable by other users or replacing one."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as out:
             json.dump(payload, out, indent=2)
@@ -154,6 +160,7 @@ async def run_list(
                 "enabled": row.enabled,
                 "private": row.private,
                 "destination_kind": row.destination_kind,
+                "destination_id": row.destination_id,
                 "schedule": row.cron_expr,
                 "timezone": row.timezone,
                 "owner_id": row.created_by_user_id,
@@ -171,7 +178,8 @@ async def run_list(
                         agent_provider=target,
                     )
             result.append(item)
-        if texts is not None:
+    if texts is not None:
+        try:
             write_private_json(
                 texts,
                 [
@@ -179,11 +187,17 @@ async def run_list(
                     for item, row in zip(result, rows, strict=True)
                 ],
             )
+        except OSError as exc:
+            raise UserFacingError(f"Cannot write --texts file: {exc}") from exc
     if as_json:
-        console.print(json.dumps(result, indent=2, default=str), markup=False, highlight=False)
+        render_json(console, result)
     else:
         for item in result:
-            console.print("  ".join(f"{key}: {value}" for key, value in item.items()), markup=False)
+            console.print(
+                "  ".join(f"{key}: {value}" for key, value in item.items()),
+                markup=False,
+                emoji=False,
+            )
         console.print(f"{len(result)} routine(s)", markup=False)
 
 
@@ -191,7 +205,7 @@ async def run_list(
 def list_command(
     tenant: Annotated[uuid.UUID, typer.Option("--tenant")],
     agent: Annotated[str | None, typer.Option("--agent")] = None,
-    as_json: Annotated[bool, typer.Option("--json")] = False,
+    as_json: Annotated[bool, JSON_OPTION] = False,
     texts: Annotated[Path | None, typer.Option("--texts")] = None,
     provider: Annotated[bool, typer.Option("--provider")] = False,
     to: Annotated[str | None, typer.Option("--to")] = None,
@@ -213,6 +227,177 @@ def list_command(
             )
 
     run_cli(work(), console=console)
+
+
+@routines_app.command("private")
+def private_command(
+    *,
+    tenant: Annotated[uuid.UUID, typer.Option("--tenant")],
+    routine: Annotated[uuid.UUID, typer.Option("--routine")],
+    on: Annotated[bool, typer.Option("--on")] = False,
+    off: Annotated[bool, typer.Option("--off")] = False,
+    apply: Annotated[bool, typer.Option("--apply")] = False,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Operator only: switch a job's owner-only private delivery on or off."""
+    if on == off:
+        raise typer.BadParameter("Choose exactly one of --on and --off.")
+    settings = load_settings()
+
+    async def run() -> None:
+        async with build_runtime(settings) as rt:
+            await run_private_change(
+                rt=rt,
+                console=Console(highlight=False),
+                tenant_id=tenant,
+                routine_id=routine,
+                private=on,
+                apply=apply,
+                json_output=json_output,
+            )
+
+    run_cli(run(), console=Console(stderr=True, highlight=False))
+
+
+async def run_private_change(
+    *,
+    rt: CliRuntime,
+    console: Console,
+    tenant_id: uuid.UUID,
+    routine_id: uuid.UUID,
+    private: bool,
+    apply: bool,
+    json_output: bool,
+) -> None:
+    """Preview or apply through the owner's store edit and its private refusals."""
+    try:
+        async with rt.sessionmaker() as session, session.begin():
+            tenant = await get_tenant(session, tenant_id)
+            if tenant is None or tenant.archived_at is not None:
+                raise UserFacingError("Select an active tenant.")
+            before = await get_routine(session, routine_id, tenant_id=tenant_id)
+            if before is None:
+                raise UserFacingError(f"{routine_id}: routine does not exist in the selected team.")
+            after = await update_routine(
+                session,
+                routine_id,
+                tenant_id=tenant_id,
+                expected_updated_at=before.updated_at,
+                private=private,
+                private_asking=PrivateRequester("operator", rt.settings.cli.local_user),
+            )
+            assert after is not None
+            changed = before.private != after.private
+            result = {
+                "routine": str(routine_id),
+                "tenant": str(tenant_id),
+                "private_before": before.private,
+                "private_after": after.private,
+                "changed": changed,
+                "applied": apply and changed,
+            }
+            if not apply:
+                await session.rollback()
+        if json_output:
+            console.print(json.dumps(result), soft_wrap=True, highlight=False, markup=False)
+        else:
+            action = "Applied" if apply else "Would apply"
+            console.print(
+                f"{action}: private {'on' if private else 'off'} for {routine_id} "
+                f"({'changed' if changed else 'already set'})."
+            )
+            if not apply:
+                console.print("Dry run: nothing written.")
+    except StoreError as exc:
+        raise UserFacingError(str(exc)) from exc
+
+
+def _enabled_command(*, tenant: uuid.UUID, routine: uuid.UUID, apply: bool, enabled: bool) -> None:
+    settings = load_settings()
+
+    async def run() -> None:
+        async with build_runtime(settings) as rt:
+            await run_enabled_change(
+                rt=rt,
+                console=Console(highlight=False),
+                tenant_id=tenant,
+                routine_id=routine,
+                enabled=enabled,
+                apply=apply,
+            )
+
+    run_cli(run(), console=Console(stderr=True, highlight=False))
+
+
+@routines_app.command("enable")
+def enable_command(
+    *,
+    tenant: Annotated[uuid.UUID, typer.Option("--tenant")],
+    routine: Annotated[uuid.UUID, typer.Option("--routine")],
+    apply: Annotated[bool, typer.Option("--apply")] = False,
+) -> None:
+    """Operator only: resume a job from its next scheduled slot."""
+    _enabled_command(tenant=tenant, routine=routine, apply=apply, enabled=True)
+
+
+@routines_app.command("disable")
+def disable_command(
+    *,
+    tenant: Annotated[uuid.UUID, typer.Option("--tenant")],
+    routine: Annotated[uuid.UUID, typer.Option("--routine")],
+    apply: Annotated[bool, typer.Option("--apply")] = False,
+) -> None:
+    """Operator only: pause a job and clear its next scheduled slot."""
+    _enabled_command(tenant=tenant, routine=routine, apply=apply, enabled=False)
+
+
+async def run_enabled_change(
+    *,
+    rt: CliRuntime,
+    console: Console,
+    tenant_id: uuid.UUID,
+    routine_id: uuid.UUID,
+    enabled: bool,
+    apply: bool,
+) -> None:
+    """Use the same pause and resume store functions as the web switch."""
+    try:
+        async with rt.sessionmaker() as session, session.begin():
+            tenant = await get_tenant(session, tenant_id)
+            if tenant is None or tenant.archived_at is not None:
+                raise UserFacingError("Select an active tenant.")
+            before = await get_routine(session, routine_id, tenant_id=tenant_id)
+            if before is None:
+                raise UserFacingError(f"{routine_id}: routine does not exist in the selected team.")
+            if enabled:
+                after = await resume_routine(
+                    session,
+                    routine_id,
+                    tenant_id=tenant_id,
+                    now=datetime.now(UTC),
+                    expected_updated_at=before.updated_at,
+                )
+            else:
+                after = await pause_routine(
+                    session,
+                    routine_id,
+                    tenant_id=tenant_id,
+                    expected_updated_at=before.updated_at,
+                )
+            assert after is not None
+            changed = before.enabled != after.enabled or (
+                before.handback_paused_at != after.handback_paused_at
+            )
+            if not apply:
+                await session.rollback()
+        console.print(
+            f"{'Applied' if apply else 'Would apply'}: {'enable' if enabled else 'disable'} "
+            f"{routine_id} ({'changed' if changed else 'already set'})."
+        )
+        if not apply:
+            console.print("Dry run: nothing written.")
+    except StoreError as exc:
+        raise UserFacingError(str(exc)) from exc
 
 
 @routines_app.command("create")
