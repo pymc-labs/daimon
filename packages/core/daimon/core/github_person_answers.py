@@ -61,6 +61,15 @@ class Reply:
     body: Mapping[str, object]
 
 
+@dataclass(frozen=True)
+class FillMeasurement:
+    """One fill started by this caller, including its answer workload."""
+
+    elapsed_seconds: float
+    answers_fetched: int
+    complete: bool
+
+
 def access_level(body: Mapping[str, object]) -> Level:
     """A custom role counts at its base GitHub permission."""
     for name in (body.get("role_name"), body.get("permission")):
@@ -277,7 +286,8 @@ async def _list_visibility(github: GitHub, installation_id: int) -> dict[int, Vi
 
 
 _fills: dict[
-    tuple[asyncio.AbstractEventLoop, uuid.UUID, uuid.UUID, uuid.UUID | None], asyncio.Task[None]
+    tuple[asyncio.AbstractEventLoop, uuid.UUID, uuid.UUID, uuid.UUID | None],
+    asyncio.Task[FillMeasurement],
 ] = {}
 _finished: dict[
     tuple[asyncio.AbstractEventLoop, uuid.UUID, uuid.UUID, uuid.UUID | None], datetime
@@ -294,7 +304,7 @@ async def _fill(
     background: bool,
     http: httpx.AsyncClient | None,
     now: datetime,
-) -> None:
+) -> tuple[int, bool]:
     async with sessions.begin() as session:
         rows = await github_access.agent_repository_inventory(
             session, tenant_id=tenant_id, agent_id=agent_id
@@ -324,6 +334,8 @@ async def _fill(
         }
     owned = http is None
     client = http or httpx.AsyncClient(timeout=20.0, follow_redirects=False)
+    answers_fetched = 0
+    complete = True
     try:
         github = GitHub(client, sessions, config.github_app, background=background, now=now)
         for installation_id in sorted(visibility_due):
@@ -338,6 +350,7 @@ async def _fill(
                         fresh_until=now + FRESH_FOR,
                     )
             except (Stop, httpx.HTTPError, LookupError, ValueError):
+                complete = False
                 _log.warning(
                     "github_person.visibility_unavailable", installation_id=installation_id
                 )
@@ -346,18 +359,23 @@ async def _fill(
             queue.put_nowait(item)
 
         async def worker() -> None:
+            nonlocal answers_fetched, complete
             while not queue.empty():
                 item = queue.get_nowait()
                 try:
                     await _ask(sessions, tenant_id, github, item, now)
+                    answers_fetched += 1
                 except Stop:
+                    complete = False
                     continue
                 except (httpx.HTTPError, LookupError, ValueError):
+                    complete = False
                     _log.warning("github_person.answer_unavailable", repo_id=item.repo_id)
                 finally:
                     queue.task_done()
 
         await asyncio.gather(*(worker() for _ in range(min(10, len(due)))))
+        return answers_fetched, complete
     finally:
         if owned:
             await client.aclose()
@@ -376,7 +394,7 @@ async def ensure(
     background: bool = False,
     http: httpx.AsyncClient | None = None,
     now: datetime | None = None,
-) -> None:
+) -> FillMeasurement | None:
     """Join one fill per person and agent; let it finish after a caller's wait expires."""
     del fernet
     if mode == "off" or sessions is None or config is None:
@@ -386,15 +404,16 @@ async def ensure(
     account = asker if isinstance(asker, uuid.UUID) else None
     key = (asyncio.get_running_loop(), tenant_id, agent_id, account)
     task = _fills.get(key)
+    started_here = task is None
     instant = now or datetime.now(UTC)
     if task is None and (ended := _finished.get(key)) is not None and instant - ended < _PAIR_PAUSE:
         return
     if task is None:
         started = asyncio.get_running_loop().time()
 
-        async def run_fill() -> None:
+        async def run_fill() -> FillMeasurement:
             try:
-                await _fill(
+                answers_fetched, complete = await _fill(
                     sessions,
                     config,
                     tenant_id,
@@ -403,6 +422,11 @@ async def ensure(
                     background=background,
                     http=http,
                     now=instant,
+                )
+                return FillMeasurement(
+                    elapsed_seconds=asyncio.get_running_loop().time() - started,
+                    answers_fetched=answers_fetched,
+                    complete=complete,
                 )
             finally:
                 _finished[key] = instant + timedelta(
@@ -413,16 +437,17 @@ async def ensure(
         task = asyncio.create_task(run_fill())
         _fills[key] = task
 
-        def finished(done: asyncio.Task[None]) -> None:
+        def finished(done: asyncio.Task[FillMeasurement]) -> None:
             if not done.cancelled() and (error := done.exception()) is not None:
                 _log.warning("github_person.fill_failed", error=str(error))
 
         task.add_done_callback(finished)
     try:
         if wait is None:
-            await asyncio.shield(task)
+            result = await asyncio.shield(task)
         else:
-            await asyncio.wait_for(asyncio.shield(task), wait)
+            result = await asyncio.wait_for(asyncio.shield(task), wait)
+        return result if started_here else None
     except TimeoutError:
         return
 

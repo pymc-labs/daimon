@@ -860,13 +860,15 @@ def render_people_reports(
             "private_repository_skills",
             "private_repository_skills_not_checked",
             "multiple_installations",
-            "installation_hour_limits",
+            "github_reported_hour_limits",
+            "report_elapsed_seconds",
             "load",
         ):
             console.print(f"  {field.replace('_', ' ')}: {report[field]}", markup=False)
         if report["load"]["over_warm_capacity"] is True:
             console.print(
-                "over what this installation can keep warm: build the cheap listing first (step L)",
+                "over what this installation can keep warm: reduce the people or repositories "
+                "that use it, then run the report again before turning On",
                 markup=False,
             )
         elif report["load"]["over_warm_capacity"] == "not measured":

@@ -2691,6 +2691,13 @@ async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
         """),
             {"tenant": tenant.id, "agent": identity},
         )
+        await db.execute(
+            text("""
+            INSERT INTO agent_files (tenant_id, agent_id, key, content)
+            VALUES (:tenant, :agent, 'GH_TOKEN', 'old')
+        """),
+            {"tenant": tenant.id, "agent": identity},
+        )
         await set_feature_value(
             db,
             tenant_id=tenant.id,
@@ -2788,6 +2795,26 @@ async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
     assert f"agent-env:{tenant.id}:{identity}:gh_pat" not in personal_keys
     assert f"agent-env:{tenant.id}:{identity}:gh_token" not in personal_keys
     assert f"agent-env:{tenant.id}:{identity}:SOURCE_KEY" in personal_keys
+    async with transport.client() as client:
+        keep = await project_session_resources(
+            source,
+            agent=agent,
+            environment=ma_environment(tenant_id=str(tenant.id)),
+            session_factory=sessions,
+            tenant_id=tenant.id,
+            agent_uuid=identity,
+            account_id=account.id,
+            resource_scope=resource_scope(tenant_id=str(tenant.id), account_id=str(account.id)),
+            memory_read_only=True,
+            tool_safety=OPEN_TOOL_SAFETY,
+            github_mode="keep",
+        )
+    keep_keys = {
+        resource.credential_ref
+        for resource in keep.resource_requirements
+        if resource.credential_ref is not None
+    }
+    assert f"agent-env:{tenant.id}:{identity}:GH_TOKEN" in keep_keys
 
 
 async def test_shared_projection_lists_agent_tokens_but_no_caller_vault(

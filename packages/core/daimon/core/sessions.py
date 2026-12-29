@@ -441,16 +441,18 @@ async def project_session_resources(
         keys = await agent_files.list_agent_file_revisions(
             session, tenant_id=tenant_id, agent_id=agent_uuid
         )
-        withheld = (
-            withheld_keys(
+        withheld: set[str]
+        if github == "person":
+            withheld = withheld_keys(
                 await agent_files.list_agent_files(
                     session, tenant_id=tenant_id, agent_id=agent_uuid
                 ),
                 github,
             )
-            if github == "person"
-            else {key for key, _ in keys if legacy_delivery_github_name(key)}
-        )
+        elif github == "app":
+            withheld = {key for key, _ in keys if legacy_delivery_github_name(key)}
+        else:
+            withheld = set()
         credentials = (
             await credential_store.list_credential_revisions(
                 session, tenant_id=tenant_id, agent_id=agent_uuid

@@ -59,7 +59,9 @@ async def key_mode(
 
 def withheld_keys(rows: list[AgentFileRow], github: GitHubKeyMode) -> set[str]:
     """Names withheld from one keys file; never expose or log their values."""
-    if github != "person":
+    if github == "keep":
+        return set()
+    if github == "app":
         return {row.key for row in rows if legacy_delivery_github_name(row.key)}
     return {row.key for row in rows if personal_github_key(row.key, row.content)}
 

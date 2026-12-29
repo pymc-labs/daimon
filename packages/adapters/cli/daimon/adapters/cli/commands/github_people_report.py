@@ -94,6 +94,7 @@ async def report_agent(
     http: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
     """Use the request reader for each person; never put key values in the result."""
+    report_started = time.monotonic()
     now = datetime.now(UTC)
     native_agent_id = agent_ref or agent_name
     async with sessions() as session:
@@ -178,9 +179,11 @@ async def report_agent(
     people: list[dict[str, Any]] = []
     not_checked: list[str] = []
     no_account: list[str] = []
-    cold_started = time.monotonic()
+    cold_fill_seconds = 0.0
+    cold_fill_answers = 0
+    incomplete_fill = False
     for account_id in accounts:
-        await ensure(
+        fill = await ensure(
             sessions,
             config,
             fernet,
@@ -192,6 +195,10 @@ async def report_agent(
             background=True,
             http=http,
         )
+        if fill is not None:
+            incomplete_fill |= not fill.complete
+            cold_fill_seconds += fill.elapsed_seconds
+            cold_fill_answers += fill.answers_fetched
         on_reach = await reach_for_request(
             sessions,
             config,
@@ -249,7 +256,6 @@ async def report_agent(
                 "losses": [],
             }
         )
-    cold_fill_seconds = round(time.monotonic() - cold_started, 3)
     async with sessions() as session:
         limits = await hour_limits(session, installation_ids)
         _, facts = await github_user_access.load(
@@ -307,6 +313,7 @@ async def report_agent(
         installation_id: limit // 2 if limit is not None else None
         for installation_id, limit in limits.items()
     }
+    measured_fill = cold_fill_answers > 0 and not incomplete_fill
     return {
         "agent": agent_name,
         "agent_id": str(agent_id),
@@ -332,7 +339,8 @@ async def report_agent(
         "private_repository_skills": sorted(private_skills),
         "private_repository_skills_not_checked": sorted(unknown_skills),
         "multiple_installations": len(installation_ids) > 1,
-        "installation_hour_limits": limits,
+        "github_reported_hour_limits": limits,
+        "report_elapsed_seconds": round(time.monotonic() - report_started, 3),
         "load": {
             "active_people_last_day": active_people,
             "answers_to_keep_warm": answers_to_keep_warm,
@@ -340,7 +348,12 @@ async def report_agent(
             "warm_arithmetic_ceiling_45_minutes": 13500,
             "measured_warm_capacity_45_minutes": "not measured",
             "over_warm_capacity": "not measured",
-            "cold_capacity_per_hour": cold_capacity,
-            "cold_fill_seconds": cold_fill_seconds,
+            "cold_arithmetic_ceiling_per_hour": cold_capacity,
+            "measured_cold_fill_seconds": round(cold_fill_seconds, 3)
+            if measured_fill
+            else "not measured",
+            "measured_cold_fill_answers_fetched": cold_fill_answers
+            if measured_fill
+            else "not measured",
         },
     }

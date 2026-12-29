@@ -23,6 +23,7 @@ from daimon.core.credential_env import (
     upload_github_repo_helpers_and_mount,
     withheld_keys,
 )
+from daimon.core.env_file import env_row_skip_reason, serialize_env_file
 from daimon.core.github_app_auth import BotIdentity
 from daimon.core.session_snapshot import hash_env_bytes
 from daimon.core.stores.domain import AgentFileRow, FeatureTarget
@@ -64,7 +65,7 @@ def test_github_key_modes_keep_existing_bytes_until_person_mode() -> None:
         _row("GH_ENTERPRISE_TOKEN", "ordinary"),
         _row("OPENAI_API_KEY", "other"),
     ]
-    assert withheld_keys(rows, "keep") == {"GH_TOKEN", "GITHUB_TOKEN"}
+    assert withheld_keys(rows, "keep") == set()
     assert withheld_keys(rows, "app") == {"GH_TOKEN", "GITHUB_TOKEN"}
     assert (
         assemble_env_bytes(rows, github="keep")
@@ -75,6 +76,50 @@ def test_github_key_modes_keep_existing_bytes_until_person_mode() -> None:
         == b"GH_ENTERPRISE_TOKEN=ordinary\nOPENAI_API_KEY=other\n"
     )
     assert assemble_env_bytes(rows, github="person") == b"OPENAI_API_KEY=other\n"
+
+
+@pytest.mark.parametrize("mode", ("keep", "app", "person"))
+@pytest.mark.parametrize(
+    "key", ("GH_TOKEN", "GITHUB_TOKEN", "gh_token", "github_token", "Gh_ToKeN", "GH_PAT")
+)
+@pytest.mark.parametrize("other_key", (False, True))
+def test_delivery_matrix_matches_mains_prefilter_and_file(
+    mode: str, key: str, other_key: bool
+) -> None:
+    """Compare against main bc6716d0ea's session_env_key and assembler."""
+    rows = [_row(key, "older-token")]
+    if other_key:
+        rows.append(_row("OTHER_KEY", "other"))
+
+    # Frozen main function: session_env_key(key, exclude_github=...).
+    def main_session_env_key(name: str, *, exclude_github: bool) -> bool:
+        return not exclude_github or name not in ("GH_TOKEN", "GITHUB_TOKEN")
+
+    # Frozen main function: assemble_env_bytes(rows). The logger is omitted.
+    def main_assemble_env_bytes(source: list[AgentFileRow]) -> bytes:
+        return serialize_env_file(
+            [
+                (row.key, row.content)
+                for row in source
+                if env_row_skip_reason(row.key, row.content) is None
+            ]
+        )
+
+    main_rows = [
+        row for row in rows if main_session_env_key(row.key, exclude_github=mode != "keep")
+    ]
+    main_file = main_assemble_env_bytes(main_rows) if main_rows else None
+    kept = [row for row in rows if row.key not in withheld_keys(rows, mode)]
+    actual_file = assemble_env_bytes(kept, github=mode) if kept else None
+    if mode in ("keep", "app"):
+        assert [row.key for row in kept] == [row.key for row in main_rows]
+        assert actual_file == main_file
+        assert (hash_env_bytes(actual_file) if actual_file is not None else None) == (
+            hash_env_bytes(main_file) if main_file is not None else None
+        )
+    else:
+        assert [row.key for row in kept] == (["OTHER_KEY"] if other_key else [])
+        assert actual_file == (b"OTHER_KEY=other\n" if other_key else None)
 
 
 @pytest.mark.parametrize("mode", ("keep", "app"))
@@ -373,6 +418,33 @@ async def test_old_lowercase_github_row_still_mounts_an_empty_file(
 
 
 @pytest.mark.asyncio
+async def test_keep_uppercase_legacy_row_mounts_mains_empty_file(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    agent_id = uuid.uuid4()
+    await db_session.execute(
+        text("""
+        INSERT INTO agent_files (tenant_id, agent_id, key, content)
+        VALUES (:tenant, :agent, 'GH_TOKEN', 'old')
+    """),
+        {"tenant": tenant.id, "agent": agent_id},
+    )
+    await db_session.commit()
+    capture = _UploadCapture(file_id="file_keep")
+    mounted = await upload_env_and_mount(
+        _client_for(capture), db_session_factory, tenant_id=tenant.id, agent_id=agent_id
+    )
+    assert mounted == {"type": "file", "file_id": "file_keep", "mount_path": ".env"}
+    assert capture.upload_count == 1
+    assert assemble_env_bytes([_row("GH_TOKEN", "old")], github="keep") == b""
+    assert hash_env_bytes(b"") == hash_env_bytes(
+        assemble_env_bytes([_row("GH_TOKEN", "old")], github="keep")
+    )
+
+
+@pytest.mark.asyncio
 async def test_personal_github_switch_withholds_value_token_from_mounted_file(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -442,7 +514,11 @@ async def test_upload_env_and_mount_returns_none_and_skips_upload_when_no_secret
     event.listen(connection.sync_connection, "before_cursor_execute", observe)
     try:
         result = await upload_env_and_mount(
-            client, db_session_factory, tenant_id=tenant.id, agent_id=agent_id
+            client,
+            db_session_factory,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            exclude_github=True,
         )
         provider_file = await agent_env_file(
             db_session_factory, tenant_id=tenant.id, agent_id=agent_id

@@ -82,7 +82,8 @@ def test_people_report_json_and_text_survive_narrow_terminal_and_markup() -> Non
                 "private_repository_skills",
                 "private_repository_skills_not_checked",
                 "multiple_installations",
-                "installation_hour_limits",
+                "github_reported_hour_limits",
+                "report_elapsed_seconds",
             ),
             [],
         )
@@ -97,6 +98,7 @@ def test_people_report_json_and_text_survive_narrow_terminal_and_markup() -> Non
     )
     assert "[prod]" in output.getvalue() and "[member]" in output.getvalue()
     assert "over what this installation can keep warm" in " ".join(output.getvalue().split())
+    assert "step L" not in output.getvalue()
     report["load"] = {"over_warm_capacity": "not measured"}
     output = StringIO()
     render_people_reports(
@@ -209,9 +211,123 @@ async def test_first_people_report_reads_facts_its_check_just_fetched(
             "agent-example",
             http=http,
         )
-    assert result["installation_hour_limits"] == {4401: 12500}
+        sent = len(api.seen)
+        cached = await report_agent(
+            committing_sessionmaker,
+            config,
+            None,
+            tenant.id,
+            agent_id,
+            "Example",
+            "agent-example",
+            http=http,
+        )
+    assert len(api.seen) == sent
+    assert result["github_reported_hour_limits"] == {4401: 12500}
+    assert result["report_elapsed_seconds"] >= 0
+    assert result["load"]["measured_cold_fill_answers_fetched"] == 1
+    assert result["load"]["measured_cold_fill_seconds"] >= 0
+    assert result["load"]["cold_arithmetic_ceiling_per_hour"] == {4401: 6250}
+    assert cached["load"]["measured_cold_fill_answers_fetched"] == "not measured"
+    assert cached["load"]["measured_cold_fill_seconds"] == "not measured"
     assert result["private_repository_skills"] == ["https://github.com/example/repo"]
     assert result["private_repository_skills_not_checked"] == ["https://github.com/example/unseen"]
+
+
+async def test_incomplete_cold_fill_is_not_reported_as_measured(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        person = await make_account(session, tenant=tenant)
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-example")
+        await github_person_identity.pair(
+            session,
+            tenant_id=tenant.id,
+            account_id=person.id,
+            platform="discord",
+            platform_user_id="member",
+            github_user_id=9001,
+            login="member-gh",
+            made_by=person.id,
+        )
+        await make_github_app_installation(
+            session,
+            installation_id=4401,
+            account_login="example",
+            repo_full_names=["example/repo", "example/other"],
+            github_repo_full_names=["example/repo", "example/other"],
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=6101,
+            full_name="example/repo",
+            installation_id=4401,
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=6102,
+            full_name="example/other",
+            installation_id=4401,
+        )
+        await session.execute(
+            text("""
+            INSERT INTO agent_github_grants
+                (tenant_id, agent_id, repo_id, baseline_access, ceiling_access)
+            VALUES (:tenant, :agent, 6101, 'read', 'read'),
+                   (:tenant, :agent, 6102, 'read', 'read')
+        """),
+            {"tenant": tenant.id, "agent": agent_id},
+        )
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    config = Settings.model_validate(
+        {
+            "database": DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
+            "github_app": GithubAppSettings(
+                app_id="1001",
+                private_key=SecretStr(
+                    key.private_bytes(
+                        serialization.Encoding.PEM,
+                        serialization.PrivateFormat.PKCS8,
+                        serialization.NoEncryption(),
+                    ).decode()
+                ),
+            ),
+        }
+    )
+    api = GitHubUsers(
+        logins={9001: "member-gh"},
+        installations={4401: {6101: "private", 6102: "private"}},
+        permissions={(6101, 9001): "read", (6102, 9001): "read"},
+        failed_paths={"/repositories/6102/collaborators/member-gh/permission"},
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        result = await report_agent(
+            committing_sessionmaker,
+            config,
+            None,
+            tenant.id,
+            agent_id,
+            "Example",
+            "agent-example",
+            http=http,
+        )
+    assert any("/repositories/6101/collaborators/" in url for _, url, _ in api.seen)
+    assert any("/repositories/6102/collaborators/" in url for _, url, _ in api.seen)
+    async with committing_sessionmaker() as session:
+        completed = await session.scalar(
+            text("""
+            SELECT count(*) FROM github_account_access
+            WHERE tenant_id=:tenant AND account_id=:account AND repo_id=6101
+        """),
+            {"tenant": tenant.id, "account": person.id},
+        )
+    assert completed == 1, "one answer completed before the other failed"
+    assert result["load"]["measured_cold_fill_answers_fetched"] == "not measured"
+    assert result["load"]["measured_cold_fill_seconds"] == "not measured"
+    assert result["report_elapsed_seconds"] >= 0
 
 
 async def test_report_lists_unseen_person_and_withheld_key_without_secret(
@@ -468,7 +584,10 @@ async def test_report_lists_unseen_person_and_withheld_key_without_secret(
     assert result["load"]["warm_arithmetic_ceiling_45_minutes"] == 13500
     assert result["load"]["measured_warm_capacity_45_minutes"] == "not measured"
     assert result["load"]["over_warm_capacity"] == "not measured"
-    assert result["installation_hour_limits"] == {4401: 12500}
+    assert result["github_reported_hour_limits"] == {4401: 12500}
+    assert result["load"]["cold_arithmetic_ceiling_per_hour"] == {4401: 6250}
+    assert result["load"]["measured_cold_fill_seconds"] == "not measured"
+    assert result["load"]["measured_cold_fill_answers_fetched"] == "not measured"
     assert result["private_repository_skills"] == ["https://github.com/example/repo"]
     assert result["workflow_run_as_scope"] == (
         "Workflow run-as accounts cover the workspace because runs do not record which agent answered."
