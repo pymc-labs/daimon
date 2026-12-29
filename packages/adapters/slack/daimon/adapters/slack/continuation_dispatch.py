@@ -50,7 +50,7 @@ async def _latest_human_message_at(
             oldest=f"{after.timestamp():.6f}",
             inclusive=False,
             limit=page_limit,
-            **({"cursor": cursor} if cursor is not None else {}),
+            cursor=cursor,
         )
         messages = cast(list[dict[str, Any]], response["messages"])  # pyright: ignore[reportUnknownVariableType]
         for msg in messages:
