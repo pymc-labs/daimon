@@ -1,8 +1,7 @@
 # Routines
 
-How to create and run a routine, and find its result and failures. Legacy: admins can
-[move routines to workflows](workflows.md#routines-and-workflows), as
-agent steps.
+Create, run and troubleshoot routines. Admins can
+[move routines to workflows](workflows.md#routines-and-workflows).
 
 A routine is a recurring [unattended](unattended.md) turn: a cron expression,
 a timezone, an agent and one prompt. The scheduler fires it, the agent runs
@@ -44,9 +43,9 @@ numbers"), or use a panel:
 <!-- /knowledge -->
 
 `daimon routines list --tenant TENANT_UUID` shows destinations and schedules.
-`--provider` shows run providers; `--to BACKEND` previews a switch.
-`--texts FILE` writes prompts to a new private file.
-The CLI also creates routines (`daimon routines create`), sets
+`--provider` shows providers; `--to BACKEND` previews a switch.
+`--texts FILE` saves prompts privately.
+The CLI creates routines (`daimon routines create`), sets
 [sandbox tools](unattended.md#opt-a-routine-into-sandbox-tools), checks
 [owners' roles](admins.md#limit-an-agent-to-roles) and
 [imports routines](imports.md#routines).

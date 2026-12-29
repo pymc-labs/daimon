@@ -203,12 +203,16 @@ async def run_list(
 
 @routines_app.command("list")
 def list_command(
-    tenant: Annotated[uuid.UUID, typer.Option("--tenant")],
-    agent: Annotated[str | None, typer.Option("--agent")] = None,
+    tenant: Annotated[uuid.UUID, typer.Option("--tenant", help="Workspace to list.")],
+    agent: Annotated[
+        str | None, typer.Option("--agent", help="Show only this agent's jobs.")
+    ] = None,
     as_json: Annotated[bool, JSON_OPTION] = False,
-    texts: Annotated[Path | None, typer.Option("--texts")] = None,
-    provider: Annotated[bool, typer.Option("--provider")] = False,
-    to: Annotated[str | None, typer.Option("--to")] = None,
+    texts: Annotated[
+        Path | None, typer.Option("--texts", help="Save prompts to a new private file.")
+    ] = None,
+    provider: Annotated[bool, typer.Option("--provider", help="Show where each job runs.")] = False,
+    to: Annotated[str | None, typer.Option("--to", help="Preview a proposed provider.")] = None,
 ) -> None:
     """List saved routines; write their trigger text only with --texts FILE."""
     console = Console(highlight=False)
