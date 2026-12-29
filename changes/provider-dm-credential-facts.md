@@ -1,0 +1,1 @@
+- **DM routine credential check.** A deployment switch lets hosted provider credentials carry a DM routine's owner, channel and revision for verification. It is Off by default; with it Off, credentials carrying those facts are refused.

@@ -145,6 +145,7 @@ _NARROWED: dict[str, str] = {
     "host_call_gate": "operator-only rollback switch",
     "eval_package_registries": "operator-only: eval sandboxes belong to the deployment",
     "mcp_connector_relay": "operator-only: sends connector data to another provider",
+    "provider_dm_signing": "operator-only: admits DM routine facts on a provider credential",
     "provider_keys_file": "operator-only: sends an agent's keys to another provider",
     "selfhosted_harness": "operator-only: turns a deployment's self-hosted models off",
     "unattended_capabilities": "read for unattended runs, which have no channel or thread",
