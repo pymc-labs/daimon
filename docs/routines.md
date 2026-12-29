@@ -1,11 +1,13 @@
 # Routines
 
-Create, run and troubleshoot routines. Admins can
-[move routines to workflows](workflows.md#routines-and-workflows).
+How to create and run a routine, and find its result and failures. Legacy: admins can
+[move routines to workflows](workflows.md#routines-and-workflows), as
+agent steps.
 
-A routine is a recurring [unattended](unattended.md) turn: a cron expression,
-a timezone, an agent and one prompt. The scheduler fires it, the agent runs
-with no human present, and the last 1,000 characters of its final message are saved. An agent in GitHub App mode gets only its baseline repository grants.
+A routine is an [unattended](unattended.md) turn with a cron schedule, timezone,
+agent and prompt. The scheduler runs it without a person and saves the last
+1,000 characters of its final message. A GitHub App agent gets only baseline
+repository grants.
 
 A routine runs as the member who last changed its message, agent or target.
 Such an edit moves the routine to that person and erases its saved output and
