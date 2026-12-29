@@ -144,7 +144,21 @@ async def test_channel_and_thread_reach_stays_inside_only_its_channel(
         responder_name="old-name",
         kind="handoff",
     )
-    moved = await reach()
-    assert moved.channel_ids == {"c1", "c2"}
-    assert not moved.stays_inside({"c1"})
-    assert moved.stays_inside({"c1", "c2"})
+    historical = await reach()
+    assert historical.channel_ids == {"c1"}, "old room hand-overs do not make an agent reachable"
+    assert historical.stays_inside({"c1"})
+
+    await create_binding(
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        parent_channel_id="c2",
+        thread_id="t3",
+        responder_ma_agent_id="agent_1",
+        responder_name="old-name",
+        kind="setup",
+    )
+    configured = await reach()
+    assert configured.channel_ids == {"c1", "c2"}
+    assert not configured.stays_inside({"c1"})
+    assert configured.stays_inside({"c1", "c2"})

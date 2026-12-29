@@ -1402,7 +1402,7 @@ async def _with_handoff_summary(
     from daimon.core.stores.thread_agent_bindings import take_handoff_summary
 
     parent = getattr(prepared.admission, "origin_channel_id", None)
-    if parent is None:
+    if parent is None or prepared.admission.config.thread_binding_kind != "handoff":
         return user_message, None
     async with deps.sessionmaker.begin() as db:
         taken = await take_handoff_summary(
