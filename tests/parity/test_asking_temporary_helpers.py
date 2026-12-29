@@ -1,0 +1,498 @@
+"""An agent sets up a temporary helper through its real tool, and the turn runs it.
+
+`team` is the agent, on Claude, with the providers' wires scripted. What a helper sends of the
+agent that asked is `test_temporary_helpers.py`'s; here it is asked for, asked again, refused,
+stopped and paid for.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from collections import defaultdict
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx
+import pytest
+from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools import helpers as tool
+from daimon.adapters.mcp.tools._session_gate import session_card_gap
+from daimon.core import helpers, output_delivery
+from daimon.core._models import HelperAsk, SelfHostedHarnessModel, ThreadModelSetting, TurnOrigin
+from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
+from daimon.core.features.service import set_workspace_feature
+from daimon.core.helper_spend import BUDGET_SPENT
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.scope import ScopeContext, TenantScopeRef
+from daimon.core.stores import agent_owners, scoped_config_write
+from daimon.core.stores.domain import Role, TurnOriginRow
+from daimon.core.stores.scoped_config_read import resolve
+from daimon.core.turn.admission import admit
+from daimon.core.turn.outcomes import HelperLine, TurnObservation
+from daimon.core.turn_hold import RequesterOrg
+from daimon.core.turn_origin import turn_origin
+from daimon.testing.eventually import eventually
+from daimon.testing.hang_limit import hang_limit
+from daimon.testing.ma_models import ma_agent
+from fastmcp.exceptions import ToolError
+from mux.testing.drivers.anthropic.ma import MARouter, NotHandled
+from mux.testing.drivers.anthropic.ma_models import ma_model_usage
+from mux.testing.fake_model_server import say
+from sqlalchemy import select, update
+
+from packages.adapters.mcp.tests.harness import auth_identity
+
+from .selfhosted_e2e import CHANNEL, OTHER_MODEL, PERSON, PLATFORM, THREAD, replying
+from .test_selfhosted_moves import ClaudeWire, _asks
+from .test_selfhosted_moves import moves as moves
+from .test_temporary_helpers import DAIMON, Team
+from .test_temporary_helpers import team as team
+
+pytestmark = pytest.mark.usefixtures("provider_keys")
+
+GATED = "delete_post"
+"""Waits for the person's Approve on every turn."""
+LONG_AGO = datetime(2000, 1, 1, tzinfo=UTC)
+
+
+def _sse(events: list[dict[str, Any]]) -> bytes:
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+
+
+class _Live(httpx.AsyncByteStream):
+    """A session's events from when it is opened: Daimon listens before it sends a message."""
+
+    def __init__(self) -> None:
+        self.events: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        while True:
+            event = await self.events.get()
+            yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+
+
+@dataclass
+class Script:
+    """Claude turns that do more than answer at once, told apart by a word of their message."""
+
+    wire: ClaudeWire
+    steps: dict[str, list[dict[str, Any]]]
+    """The events a message holding this word starts with; its answer then waits."""
+    waiting: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    """By session, the rest of a turn until it is stopped, its write is answered or `finish`."""
+    listening: defaultdict[str, list[_Live]] = field(default_factory=lambda: defaultdict(list))
+
+    def __post_init__(self) -> None:
+        events = r"/v1/sessions/([^/]+)/events"
+        self.wire.router.routes[:0] = [
+            ("POST", re.compile(events), self._post),
+            ("GET", re.compile(rf"{events}/stream"), self._listen),
+        ]
+
+    def _post(self, call: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        session, [event] = match[1], json.loads(call.content)["events"]
+        if event["type"] != "user.message":
+            self.finish(session)
+            return httpx.Response(200, json={"data": [{**event, "id": "evt_sent"}]})
+        sent, words = self.wire._send(call, match), event["content"][0]["text"]  # pyright: ignore[reportPrivateUsage]
+        said, *answer = self.wire.events[session][-3:]
+        del self.wire.events[session][-3:]
+        self._emit(session, [said])
+        for word, step in self.steps.items():
+            if word in words:
+                self._emit(session, step)
+                self.waiting[session] = answer
+                return sent
+        self._emit(session, answer)
+        return sent
+
+    def _listen(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        self.listening[match[1]].append(live := _Live())
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=live)
+
+    def _emit(self, session: str, events: list[dict[str, Any]]) -> None:
+        self.wire.events[session] += events
+        for live in self.listening[session]:
+            for event in events:
+                live.events.put_nowait(event)
+
+    def finish(self, session: str) -> None:
+        self._emit(session, self.waiting.pop(session, []))
+
+
+@dataclass
+class Turn:
+    """One message being answered by the team's agent, which asks helpers with its tools."""
+
+    team: Team
+    runtime: McpRuntime
+    auth: Any
+    origin: TurnOriginRow
+    card: TurnObservation
+
+    async def ask(self, helper: str, message: str = "Do the job", **given: Any) -> Any:
+        given.setdefault("wait", True)
+        return await tool._ask_helper_impl(  # pyright: ignore[reportPrivateUsage]
+            self.runtime,
+            self.auth,
+            origin_context_id=str(self.origin.id),
+            helper=helper,
+            message=message,
+            **given,
+        )
+
+    async def wait(self, *asks: Any) -> list[Any]:
+        found = await tool._wait_for_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+            self.runtime,
+            self.auth,
+            origin_context_id=str(self.origin.id),
+            ask_ids=[ask.ask_id for ask in asks],
+        )
+        return found.answers
+
+    async def stop(self, ask: Any) -> Any:
+        return await tool._stop_helper_impl(  # pyright: ignore[reportPrivateUsage]
+            self.runtime, self.auth, origin_context_id=str(self.origin.id), ask_id=ask.ask_id
+        )
+
+    async def drawn(self, *lines: HelperLine) -> bool:
+        async def shown() -> bool:
+            return self.card.helpers == lines
+
+        return await eventually(shown)
+
+    async def rows(self, table: Any) -> list[Any]:
+        async with self.team.moves.e2e.sessionmaker() as db:
+            return list(await db.scalars(select(table)))
+
+
+@asynccontextmanager
+async def _asking(
+    team: Team, *, role: Role = Role.ADMIN, hosted: bool = True, confirm: Any = None
+) -> AsyncIterator[Turn]:
+    moves, e2e = team.moves, team.moves.e2e
+    if hosted and str(e2e.deps.mcp.public_url) != DAIMON:
+        team.serve(DAIMON)
+        mcp = e2e.deps.mcp.model_copy(update={"public_url": DAIMON})
+        e2e.deps = replace(e2e.deps, mcp=mcp, public_url=DAIMON)
+        moves.settings = moves.settings.model_copy(update={"mcp": mcp})
+    admission = await admit(
+        e2e.deps,
+        origin="chat",
+        attended=None,
+        tenant_id=e2e.tenant_id,
+        requester_org=RequesterOrg.HOST,
+        platform=PLATFORM,
+        external_user_id=PERSON,
+        channel_id=CHANNEL,
+        thread_id=THREAD,
+        now=datetime.now(UTC),
+    )
+    card = TurnObservation(e2e.sessionmaker, e2e.tenant_id, PLATFORM)
+    async with (
+        hang_limit("the turn and its helpers"),
+        turn_origin(
+            e2e.sessionmaker,
+            tenant_id=e2e.tenant_id,
+            account_id=admission.account_id,
+            platform=PLATFORM,
+            parent_channel_id=CHANNEL,
+            thread_id=THREAD,
+            responder_ma_agent_id=admission.agent.id,
+            responder_name="Helper",
+            role=Role.USER,
+            sender_foreign=False,
+            shared_channel=False,
+            platform_channel_id=CHANNEL,
+            chat_session_id="asking",
+        ) as origin,
+    ):
+        with card.activate():
+            async with helpers.serve_helpers(
+                e2e.deps,
+                admission,
+                origin="chat",
+                deadline=None,
+                confirm_write=confirm,
+                provider_action=None,
+            ):
+                yield Turn(
+                    team,
+                    McpRuntime(
+                        session_factory=e2e.sessionmaker,
+                        client=e2e.deps.anthropic,
+                        settings=moves.settings,
+                        deployment_default=e2e.deps.deployment_default,
+                    ),
+                    auth_identity(
+                        admission.account_id,
+                        e2e.tenant_id,
+                        role=role,
+                        platform=PLATFORM,
+                        platform_user_id=PERSON,
+                        chat_session_id="asking",
+                    ),
+                    origin,
+                    card,
+                )
+
+
+@pytest.fixture(autouse=True)
+def fast_polls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tool, "_POLL_S", 0.01)
+    monkeypatch.setattr(helpers, "POLL_S", 0.01)
+    monkeypatch.setattr(helpers, "IDLE_POLL_S", 0.01)
+    monkeypatch.setattr(output_delivery, "_MIN_SETTLE_S", 0.01)
+
+
+async def _hire(team: Team, agent_id: str, name: str, *, made: datetime) -> None:
+    """Another agent of the person's, made at `made`, with Daimon's server and one of its own."""
+    wire, e2e = team.moves.claude, team.moves.e2e
+    urls = {"daimon-mcp": str(e2e.deps.mcp.public_url), "extra": "https://extra.example/mcp"}
+    agent = ma_agent(
+        id=agent_id,
+        name=name,
+        tenant_id=e2e.tenant_id,
+        mcp_servers=[{"name": n, "type": "url", "url": url} for n, url in urls.items()],
+        tools=[_asks("mcp_toolset", "always_allow", mcp_server_name=n) for n in urls],
+        created_at=made,
+    )
+    helper, served = wire.agent, MARouter()
+
+    def create(call: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        asked = json.loads(call.content)["agent"]
+        if (asked if isinstance(asked, str) else asked["id"]) != agent.id:
+            raise NotHandled
+        wire.agent = agent
+        try:
+            return wire._create(call, match)  # pyright: ignore[reportPrivateUsage]
+        finally:
+            wire.agent = helper
+
+    served.add_agent_list(helper, agent)
+    served.add_agent(agent)
+    served.add("POST", r"/v1/sessions", create)
+    wire.router.routes[:0] = served.routes
+    async with e2e.sessionmaker.begin() as db:
+        await agent_owners.set_owner(
+            db,
+            tenant_id=e2e.tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=e2e.tenant_id, ma_agent_id=agent.id),
+            owner_account_id=e2e.account_id,
+            source="created",
+        )
+
+
+@pytest.mark.parametrize(
+    ("said", "name", "reply"),
+    [
+        ("Astra", "GPT-6.3 Astra", "answer turn-1"),
+        # The gateway's name for `OTHER_MODEL`; Daimon names a model by its id.
+        ("DeepSeek V4.1", "M2", "Done"),
+    ],
+    ids=["openai", "selfhosted"],
+)
+async def test_another_models_answer_leaves_no_agent_and_no_model_behind(
+    team: Team, said: str, name: str, reply: str
+) -> None:
+    e2e, claude = team.moves.e2e, team.moves.claude
+    async with e2e.sessionmaker.begin() as db:
+        await db.execute(
+            update(SelfHostedHarnessModel)
+            .where(SelfHostedHarnessModel.model_id == OTHER_MODEL)
+            .values(name="DeepSeek: DeepSeek V4.1")
+        )
+    e2e.pi.script(replying("Done"))
+    e2e.gateway.script([say("Working")])
+
+    hosted = name.startswith("GPT")
+    async with _asking(team, hosted=hosted) as turn:
+        answer = await turn.ask("new", model=said, title="Second opinion")
+        assert (answer.status, answer.helper, answer.reply) == ("done", name, reply)
+        assert await turn.drawn(HelperLine(name, "Second opinion", "done"))
+        [kept] = await turn.rows(ThreadModelSetting)
+        assert kept.thread_id == f"{THREAD}~helper~new~1", "its own, never the conversation's"
+
+    assert not await turn.rows(ThreadModelSetting)
+    assert not [c for c in claude.calls if c.method == "POST" and c.url.path == "/v1/agents"]
+
+    # The next message's first helper has the same place in the thread, and nothing of this one.
+    async with _asking(team, hosted=hosted) as turn:
+        answer = await turn.ask("new")
+        assert (answer.helper, answer.reply) == ("Helper", "From Claude")
+
+
+async def test_a_helper_asked_again_goes_on_even_after_it_was_stopped(team: Team) -> None:
+    claude, script = team.moves.claude, Script(team.moves.claude, {"WAIT": []})
+
+    async def working() -> bool:
+        return bool(script.waiting)
+
+    async with _asking(team) as turn:
+        first = await turn.ask("new", "WAIT", model="Opus", tools=["daimon-mcp"], wait=False)
+        assert await eventually(working)
+        assert (await turn.stop(first)).status == "stopped"
+        again = await turn.ask(first.ask_id, "Go on")
+        assert (again.status, again.helper) == ("done", "Claude Opus 5.6")
+        with pytest.raises(ToolError, match="keeps its model and tools"):
+            await turn.ask(first.ask_id, "Go on", tools=["web_search"])
+
+    [session] = claude.sessions.values()
+    assert session["agent"]["model"]["id"] == "claude-opus-5-6"
+    assert [server["name"] for server in session["agent"]["mcp_servers"]] == ["daimon-mcp"]
+    assert "WAIT" in claude.prompts[0] and "Go on" in claude.prompts[1]
+
+
+@pytest.mark.parametrize(
+    ("role", "model", "why"),
+    [
+        (Role.USER, "Astra", "Only the agent's owner or an admin"),
+        (Role.ADMIN, "Nonesuch 9", "That model isn't available"),
+        (Role.ADMIN, "Claude", "could mean Claude Fable 5.2, Claude Opus 5.6"),
+    ],
+    ids=["not-theirs", "unknown", "ambiguous"],
+)
+async def test_a_model_a_helper_cannot_have_is_refused_before_anything_is_asked(
+    team: Team, role: Role, model: str, why: str
+) -> None:
+    e2e = team.moves.e2e
+    async with e2e.sessionmaker.begin() as db:
+        await set_workspace_feature(
+            db,
+            None,
+            tenant_id=e2e.tenant_id,
+            platform=PLATFORM,
+            key="thread_providers",
+            value="off",
+            account_id=None,
+            surface="cli",
+        )
+    async with _asking(team, role=role) as turn:
+        with pytest.raises(ToolError, match=why):
+            await turn.ask("new", model=model)
+        assert not await turn.rows(HelperAsk)
+
+
+async def test_a_tool_the_agent_lacks_and_a_provider_that_is_down_stop_only_that_helper(
+    team: Team,
+) -> None:
+    async with _asking(team) as turn:
+        lacking = await turn.ask("new", tools=["linear"])
+        assert lacking.status == "failed"
+        for offered in ("linear", "daimon-mcp", "notes", "web_search"):
+            assert offered in lacking.reply
+        team.moves.claude.down = True
+        assert (await turn.ask("new")).status == "failed"
+        team.moves.claude.down = False
+        assert (await turn.ask("new")).status == "done", "neither spends the budget"
+
+
+async def test_the_spending_limit_stops_temporary_helpers_and_no_saved_agent(team: Team) -> None:
+    at = datetime.now(UTC).isoformat()
+    spent = {
+        "type": "span.model_request_end",
+        "id": "evt_spent",
+        "is_error": False,
+        "model_request_start_id": "evt_start",
+        "model_usage": ma_model_usage(output_tokens=100_000_000).model_dump(mode="json"),
+        "processed_at": at,
+    }
+    script = Script(team.moves.claude, {"WAIT": [], "SPEND": [spent]})
+
+    async def working() -> bool:
+        return len(script.waiting) == 2
+
+    async with _asking(team) as turn:
+        await _hire(team, "agent_reviewer", "Reviewer", made=LONG_AGO)
+        saved = await turn.ask("Reviewer", "WAIT", wait=False)
+        waiting = await turn.ask("new", "WAIT", wait=False)
+        assert await eventually(working)
+        spending = await turn.ask("new", "SPEND", wait=False)
+        for stopped in await turn.wait(waiting, spending):
+            assert (stopped.status, stopped.reply) == ("stopped", BUDGET_SPENT)
+        for session in list(script.waiting):
+            script.finish(session)
+        [answer] = await turn.wait(saved)
+        assert (answer.status, answer.reply) == ("done", "From Claude")
+        refused = await turn.ask("new")
+        assert (refused.status, refused.reply) == ("failed", BUDGET_SPENT)
+
+
+async def test_an_agent_made_in_this_turn_is_held_to_its_makers_tools(team: Team) -> None:
+    async with _asking(team) as turn:
+        await _hire(team, "agent_made", "Made", made=datetime.now(UTC))
+        assert (await turn.ask("Made")).status == "done"
+        await _hire(team, "agent_older", "Older", made=LONG_AGO)
+        assert (await turn.ask("Older")).status == "done"
+
+    servers = [
+        [server["name"] for server in session["agent"]["mcp_servers"]]
+        for session in team.moves.claude.sessions.values()
+    ]
+    assert servers == [["daimon-mcp"], ["daimon-mcp", "extra"]]
+
+
+async def test_a_helper_with_daimons_tools_can_ask_the_person_to_approve_a_write(
+    team: Team,
+) -> None:
+    at = datetime.now(UTC).isoformat()
+    write = {
+        "type": "agent.mcp_tool_use",
+        "id": "evt_write",
+        "name": GATED,
+        "mcp_server_name": "daimon-mcp",
+        "input": {"message": "1.1"},
+        "evaluated_permission": "ask",
+        "processed_at": at,
+    }
+    held = {
+        "type": "session.status_idle",
+        "id": "evt_held",
+        "processed_at": at,
+        "stop_reason": {"type": "requires_action", "event_ids": ["evt_write"]},
+    }
+    Script(team.moves.claude, {"WRITE": [write, held]})
+    prompts: list[ConfirmationPrompt] = []
+    gaps: list[object] = []
+
+    async def approve(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        prompts.append(prompt)
+        [row] = [row for row in await turn.rows(TurnOrigin) if row.helper_of is not None]
+        origin = TurnOriginRow.model_validate(row)
+        auth = replace(turn.auth, chat_session_id=origin.chat_session_id)
+        gaps.append(await session_card_gap(turn.runtime, auth, origin, tool_name=GATED))
+        return "approved"
+
+    async with _asking(team, confirm=approve) as turn:
+        assert (await turn.ask("new", "WRITE", tools=["daimon-mcp"])).status == "done"
+        assert (await turn.ask("new")).status == "done"
+
+    [prompt] = prompts
+    assert prompt.requester_platform_user_id == PERSON
+    assert gaps == [None], "Daimon's own tool must see that this session shows the card"
+    with_tools, without = team.moves.claude.prompts
+    assert "origin_context_id" in with_tools
+    assert "origin_context_id" not in without
+
+
+async def test_the_model_is_picked_for_the_agent_that_asks_not_the_one_routed_here(
+    team: Team,
+) -> None:
+    e2e = team.moves.e2e
+    async with _asking(team) as turn:
+        await _hire(team, "agent_other", "Other", made=LONG_AGO)
+        async with e2e.sessionmaker.begin() as db:
+            scope = TenantScopeRef(tenant_id=e2e.tenant_id)
+            await scoped_config_write.set_fields(
+                db, scope=scope, tenant_id=e2e.tenant_id, agent_name="Other"
+            )
+            here = ScopeContext(tenant_id=e2e.tenant_id, channel_id=CHANNEL, platform=PLATFORM)
+            routed = await resolve(db, context=here, default=e2e.deps.deployment_default)
+        assert routed.agent_name == "Other"
+        answer = await turn.ask("new", model="Astra")
+        assert (answer.status, answer.reply) == ("done", "answer turn-1")

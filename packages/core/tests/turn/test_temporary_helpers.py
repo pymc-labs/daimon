@@ -53,7 +53,8 @@ from daimon.core.thread_model_switch import (
 from daimon.core.turn.admission import Admission, HelperCall, admit_helper
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.shown_model import shown_model
-from daimon.core.turn.state import TurnState
+from daimon.core.turn.state import TextBlock, TurnState
+from daimon.core.turn.termination import TerminationReason
 from daimon.core.usage_totals import ProviderUsageTotals, UsageTotals
 from daimon.testing.builders import admit_chat, plain_turn_deps
 from daimon.testing.factories import (
@@ -290,6 +291,10 @@ async def test_a_running_helper_is_priced_from_what_it_used(
         observed_at=NOW, completeness="unknown", input_tokens=None, output_tokens=None
     )
     assert other.cost(TurnState(usage_totals=ProviderUsageTotals().add_observation(lost))) is None
+    down = TurnState(termination=TerminationReason.UPSTREAM)
+    assert other.cost(down) == 0, "a provider that never answered cost nothing"
+    answered = replace(down, content=[TextBlock(kind="text", text="Half an answer")])
+    assert other.cost(answered) is None, "what it cost was never told"
 
 
 def test_helpers_share_one_budget_and_an_uncountable_cost_ends_it() -> None:

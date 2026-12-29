@@ -3,6 +3,7 @@
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from functools import partial
 
 import httpx
 import pytest
@@ -238,6 +239,69 @@ async def test_with_ask_agents_off_only_copies_of_self_may_be_asked(
         runtime, auth, origin_context_id=str(origin.id), helper="self", message="hi", wait=False
     )
     assert copy.helper == tool.COPY_NAME, "a copy of itself is still asked"
+
+
+@pytest.mark.parametrize(
+    ("folder", "copies", "ask_agents", "foreign", "names"),
+    [
+        (True, False, "on", False, ["new", "argon", "other"]),
+        (True, True, "off", False, ["self", "new"]),
+        (True, True, "on", True, ["self", "new"]),
+        (True, False, "off", False, []),
+        (True, False, "on", True, []),
+        (False, True, "off", False, ["self"]),
+    ],
+    ids=["other-agents", "copies-only", "foreign-copies", "off", "foreign", "previous-release"],
+)
+async def test_new_is_offered_wherever_other_agents_or_copies_may_be_asked(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    folder: bool,
+    copies: bool,
+    ask_agents: str,
+    foreign: bool,
+    names: list[str],
+) -> None:
+    world, auth, origin = await _setup(
+        db_session, committing_sessionmaker, serving=False, sender_foreign=foreign
+    )
+    async with committing_sessionmaker.begin() as session:
+        await mark_serving_helpers(
+            session,
+            origin_id=origin.id,
+            self_helpers=copies,
+            folder_token="folder-secret" if folder else None,
+        )
+        await set_workspace_feature(
+            session,
+            None,
+            tenant_id=auth.tenant_id,
+            platform="slack",
+            key="ask_agents",
+            value=ask_agents,
+            account_id=None,
+            surface="cli",
+        )
+    ask = partial(
+        tool._ask_helper_impl,  # pyright: ignore[reportPrivateUsage]
+        world.runtime(),
+        auth,
+        origin_context_id=str(origin.id),
+        message="hi",
+        wait=False,
+    )
+
+    listed = await tool._list_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+        world.runtime(), auth, origin_context_id=str(origin.id)
+    )
+    assert [h.name for h in listed.helpers] == names
+    if "new" not in names:
+        with pytest.raises(ToolError):
+            await ask(helper="new")
+    for other in set(names) - {"new"}:
+        for given in ({"model": "Astra"}, {"tools": ["web_search"]}):
+            with pytest.raises(ToolError, match="Only new takes a model or tools"):
+                await ask(helper=other, **given)
 
 
 @pytest.mark.parametrize(

@@ -167,9 +167,12 @@ class ClaudeWire:
         return self._configured(made.id, json.loads(call.content).get("agent"))
 
     def _configured(self, session: str, agent: Any) -> httpx.Response:
-        """The session with the tools and servers `agent` gives it, each as Claude reads it back."""
+        """The session with what `agent` gives it, each as Claude reads it back."""
         held = self.sessions[session]["agent"]
         held |= {key: agent[key] for key in ("tools", "mcp_servers", "skills") if key in agent}
+        if "model" in agent:
+            named = agent["model"]
+            held["model"] |= {"id": named} if isinstance(named, str) else named
         return httpx.Response(200, json=self.sessions[session])
 
     def _mount(self, call: httpx.Request, _: re.Match[str]) -> httpx.Response:
