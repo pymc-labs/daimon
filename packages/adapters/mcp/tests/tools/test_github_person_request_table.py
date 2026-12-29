@@ -115,20 +115,27 @@ async def test_off_and_report_only_keep_the_admin_request_path(
 
 @pytest.mark.parametrize("admin", [False, True])
 @pytest.mark.parametrize(
-    ("case", "expected_status", "waits_for"),
+    ("case", "expected_status", "waits_for", "target"),
     [
-        ("no_tie", "waiting", "person"),
-        ("broken", "waiting", "person"),
-        ("unsettled", "waiting", "person"),
-        ("unsettled_stale", "waiting", "person"),
-        ("ready", "ready", "none"),
-        ("limit", "unavailable", "none"),
-        ("ceiling", "waiting", "admin"),
-        ("refused", "unavailable", "none"),
-        ("missing", "waiting", "admin"),
-        ("ungranted", "waiting", "admin"),
-        ("uncovered", "waiting", "admin"),
-        ("unknown", "waiting", "admin"),
+        ("no_tie", "waiting", "person", "given"),
+        ("no_tie", "waiting", "person", "ungranted"),
+        ("no_tie", "waiting", "person", "unknown"),
+        ("no_tie", "waiting", "person", "no_repo"),
+        ("broken", "waiting", "person", "given"),
+        ("broken", "waiting", "person", "ungranted"),
+        ("broken", "waiting", "person", "unknown"),
+        ("broken", "waiting", "person", "no_repo"),
+        ("unsettled", "waiting", "person", "given"),
+        ("unsettled", "waiting", "person", "unknown"),
+        ("unsettled_stale", "waiting", "person", "given"),
+        ("ready", "ready", "none", "given"),
+        ("limit", "unavailable", "none", "given"),
+        ("ceiling", "waiting", "admin", "given"),
+        ("refused", "unavailable", "none", "given"),
+        ("missing", "waiting", "admin", "given"),
+        ("ungranted", "waiting", "admin", "given"),
+        ("uncovered", "waiting", "admin", "given"),
+        ("unknown", "waiting", "admin", "given"),
     ],
 )
 async def test_on_request_table_through_tool(
@@ -136,6 +143,7 @@ async def test_on_request_table_through_tool(
     case: str,
     expected_status: str,
     waits_for: str,
+    target: str,
     admin: bool,
 ) -> None:
     now = datetime.now(UTC)
@@ -157,7 +165,7 @@ async def test_on_request_table_through_tool(
             set_by=None,
             surface="cli",
         )
-        if case != "missing":
+        if case != "missing" and target != "no_repo":
             await upsert(
                 session,
                 installation_id=71,
@@ -178,7 +186,7 @@ async def test_on_request_table_through_tool(
                     ),
                     {"tenant_id": tenant.id},
                 )
-            if case != "ungranted":
+            if case != "ungranted" and target != "ungranted":
                 await make_agent_github_grant(
                     session,
                     tenant_id=tenant.id,
@@ -261,11 +269,20 @@ async def test_on_request_table_through_tool(
             runtime,  # type: ignore[arg-type]
             auth,
             origin_context_id=str(origin.id),
-            repo_name="sample/nope" if case == "unknown" else "sample/repo",
+            repo_name="sample/nope" if case == "unknown" or target == "unknown" else "sample/repo",
             required_ability="write",
             remaining_work="Continue the task",
         )
     assert result.status == expected_status
+    if case in ("no_tie", "broken"):
+        assert (
+            result.message
+            == "I've asked them to link GitHub. The request continues when they have."
+        )
+    if case in ("unsettled", "unsettled_stale"):
+        assert result.message == (
+            "Still checking their GitHub access. The request continues when the check is done."
+        )
     if case == "refused":
         assert "doesn't have the access" in result.message
     if case in ("missing", "ungranted", "uncovered", "unknown") and not admin:
@@ -287,3 +304,76 @@ async def test_on_request_table_through_tool(
     else:
         assert len(rows) == 1
         assert rows[0].waits_for == ("person" if waits_for == "person" else None)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [("off", "on"), ("shadow", "on"), ("on", "off"), ("on", "shadow")],
+)
+async def test_switch_change_replaces_the_wait_kind_on_the_next_request(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], before: str, after: str
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        account = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, tenant=tenant, account=account, platform="discord", external_id="person"
+        )
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value=before,
+            set_by=None,
+            surface="cli",
+        )
+    runtime = SimpleNamespace(
+        session_factory=committing_sessionmaker, settings=_settings(), fernet=None
+    )
+    auth = auth_identity(
+        account.id,
+        tenant.id,
+        role=Role.USER,
+        platform="discord",
+        platform_user_id="person",
+        external_id=tenant.external_id,
+        chat_session_id="test-session",
+    )
+    async with discord_turn_origin(
+        committing_sessionmaker, tenant, account, responder_ma_agent_id="agent"
+    ) as origin:
+        first = await request_github_access_impl(
+            runtime,  # type: ignore[arg-type]
+            auth,
+            origin_context_id=str(origin.id),
+            repo_name="sample/repo",
+            required_ability="write",
+            remaining_work="Continue the task",
+        )
+        assert first.status == "waiting" and first.request_id is not None
+        async with committing_sessionmaker.begin() as session:
+            await set_feature_value(
+                session,
+                tenant_id=tenant.id,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value=after,
+                set_by=None,
+                surface="cli",
+            )
+        second = await request_github_access_impl(
+            runtime,  # type: ignore[arg-type]
+            auth,
+            origin_context_id=str(origin.id),
+            repo_name="sample/repo",
+            required_ability="write",
+            remaining_work="Continue the task",
+        )
+    assert second.status == "waiting" and second.request_id != first.request_id
+    async with committing_sessionmaker() as session:
+        old = await get_request(session, tenant_id=tenant.id, request_id=first.request_id)
+        new = await get_request(session, tenant_id=tenant.id, request_id=second.request_id)
+    assert old is not None and old.status == "cancelled"
+    assert new is not None and new.status == "open"
+    assert new.waits_for == ("person" if after == "on" else None)
