@@ -453,16 +453,20 @@ async def test_a_dm_turn_whose_owner_fence_drops_stops_instead_of_running_on(
     """A dropped fence connection cancels the turn's body and fails it as interrupted."""
     _tenant, deps, *_ = await _setup(db_session, db_session_factory)
     ran_on = False
-    with pytest.raises(core_direct_messages.DirectMessageClaimLost):
-        async with core_direct_messages.owner_dm_turn(
-            deps, platform="discord", owner="42", wait=False
-        ) as fence:
-            async with db_session_factory() as session:
-                await session.execute(
-                    sql_text("SELECT pg_terminate_backend(:pid)"), {"pid": fence.pid}
-                )
-            await asyncio.Event().wait()
-            ran_on = True
+    terminated = False
+    async with hang_limit("dropped direct message fence cancellation"):
+        with pytest.raises(core_direct_messages.DirectMessageClaimLost):
+            async with core_direct_messages.owner_dm_turn(
+                deps, platform="discord", owner="42", wait=False
+            ) as fence:
+                async with db_session_factory() as session:
+                    result = await session.execute(
+                        sql_text("SELECT pg_terminate_backend(:pid)"), {"pid": fence.pid}
+                    )
+                    terminated = bool(result.scalar_one())
+                await asyncio.Event().wait()
+                ran_on = True
+    assert terminated, "the test terminated the fence connection"
     assert fence.lost.is_set(), "the holder noticed its fence is gone"
     assert not ran_on, "the body was cancelled, not left running"
 
@@ -492,17 +496,21 @@ async def test_a_waiting_dm_turn_takes_over_once_the_holder_loses_its_fence(
         async with turn(wait=True) as fence:
             return await claim(fence, "two")
 
-    with pytest.raises(core_direct_messages.DirectMessageClaimLost):
-        async with turn(wait=False) as held:
-            superseded = await claim(held, "one")
-            waiting = asyncio.create_task(waiter())
-            await asyncio.sleep(0.2)
-            assert not waiting.done(), "the waiter waits while the fence is held"
-            async with db_session_factory() as session:
-                await session.execute(
-                    sql_text("SELECT pg_terminate_backend(:pid)"), {"pid": held.pid}
-                )
-            await asyncio.Event().wait()
+    terminated = False
+    async with hang_limit("dropped direct message fence cancellation"):
+        with pytest.raises(core_direct_messages.DirectMessageClaimLost):
+            async with turn(wait=False) as held:
+                superseded = await claim(held, "one")
+                waiting = asyncio.create_task(waiter())
+                await asyncio.sleep(0.2)
+                assert not waiting.done(), "the waiter waits while the fence is held"
+                async with db_session_factory() as session:
+                    result = await session.execute(
+                        sql_text("SELECT pg_terminate_backend(:pid)"), {"pid": held.pid}
+                    )
+                    terminated = bool(result.scalar_one())
+                await asyncio.Event().wait()
+    assert terminated, "the test terminated the fence connection"
     async with hang_limit("the waiting direct message turn"):
         taken = await waiting
     assert taken is not None and superseded is not None, "both messages are claimed"

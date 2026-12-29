@@ -146,7 +146,7 @@ def approval_card_work_budget(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def fast_dm_fence_check(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Check a lost direct-message fence promptly in tests of lock loss."""
+    """Check a lost fence promptly; this also bounds each DB ping and cleanup."""
     monkeypatch.setattr("daimon.core.direct_messages._FENCE_CHECK_S", 0.05)
 
 
