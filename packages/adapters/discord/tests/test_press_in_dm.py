@@ -168,26 +168,39 @@ SERVER_ONLY = {
 #: (module, function) -> why an ephemeral message stays. A bare module is every call in it.
 ALLOWED: dict[tuple[str, str | None], str] = {
     ("bot.py", "DaimonBot._tell_not_registered"): "a server the bot is not set up in",
+    ("commands/direct_messages.py", "DirectMessageCog._fresh_thread"): "/new in a server thread",
+    ("commands/direct_messages.py", "DirectMessageCog._new_conversation"): (
+        "/new outside a direct message with Daimon"
+    ),
+    ("commands/direct_messages.py", "DirectMessageCog.dm"): "/dm-me is a server command",
+    ("commands/direct_messages.py", "DirectMessageCog.dm_settings"): (
+        "/dm-settings outside a direct message with Daimon"
+    ),
     ("commands/model.py", "ModelCog.model"): "slash command: nothing was pressed",
+    ("commands/privacy.py", "PrivacyCog.privacy"): (
+        "slash command: the private panel goes when it is closed or left alone"
+    ),
     ("commands/share_secret.py", "reveal"): "a secret's value is shown once, to its reader",
     ("commands/share_secret.py", "ShareSecretCog.share_secret"): "slash command refusal",
     ("connection_forms.py", "_answer"): "the sign-in link is private to the person",
     ("document_versions.py", "hand_back"): "server only: in a DM the file is a normal message",
     ("github_connect_button.py", "GitHubConnectButton._reveal"): "private link with a token",
+    ("privacy_panel/modal.py", "DeleteConfirmModal.on_submit"): (
+        "a form another one overtook: a line could replace what the deletion says"
+    ),
+    (
+        "privacy_panel/view.py",
+        "PrivacyCard.interaction_check",
+    ): "someone else pressed: servers only",
+    ("privacy_panel/view.py", "PrivacyCard.turn_into"): (
+        "the panel is gone, and how a deletion ended must still be told"
+    ),
     ("support_escalation.py", "SupportEscalateButton._open"): (
         "the menu opens from an answer, which cannot become a menu; it goes by itself"
     ),
     ("tool_confirmation.py", "_ConfirmationView._on_details"): (
         "details too long for the card stay in pages, as in a server"
     ),
-    ("commands/direct_messages.py", None): "removed on merge",  # removed on merge
-    ("commands/cold_dm_views.py", None): "removed on merge",  # removed on merge
-    ("workflow_asks.py", None): "removed on merge",  # removed on merge
-    ("workflow_cards.py", None): "removed on merge",  # removed on merge
-    ("commands/privacy.py", None): "removed on merge",  # removed on merge
-    ("privacy_panel/cascade.py", None): "removed on merge",  # removed on merge
-    ("privacy_panel/modal.py", None): "removed on merge",  # removed on merge
-    ("privacy_panel/panel.py", None): "removed on merge",  # removed on merge
 }
 
 

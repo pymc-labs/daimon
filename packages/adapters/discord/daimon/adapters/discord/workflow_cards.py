@@ -251,7 +251,7 @@ class RunFormModal(discord.ui.Modal):
         if presser is None:
             await _say(interaction, chat_cards.UNAVAILABLE)
             return
-        await interaction.response.defer(ephemeral=True, thinking=False)
+        await interaction.response.defer()
         runtime = bot.runtime
         submitted = await chat_cards.submit_form(
             runtime.sessionmaker,
