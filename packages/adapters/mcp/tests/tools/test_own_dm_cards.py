@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import json
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
@@ -13,7 +15,10 @@ from unittest.mock import MagicMock
 
 import discord
 import discord.http
+import httpx
 import pytest
+from anthropic import AsyncAnthropic
+from cryptography.fernet import Fernet
 from daimon.adapters.mcp import tools as tools_package
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -24,16 +29,33 @@ from daimon.adapters.mcp.tools.discord._app_install_button import (
 from daimon.adapters.mcp.tools.discord._credential_button import (
     _post_credential_button_impl,  # pyright: ignore[reportPrivateUsage]
 )
-from daimon.core.config import AnthropicSettings, DatabaseSettings, DiscordSettings, Settings
+from daimon.adapters.mcp.tools.github_connect import (
+    _github_connect_impl,  # pyright: ignore[reportPrivateUsage]
+)
+from daimon.adapters.mcp.tools.workflows import _post  # pyright: ignore[reportPrivateUsage]
+from daimon.core.config import (
+    AnthropicSettings,
+    CryptoSettings,
+    DatabaseSettings,
+    DiscordSettings,
+    GithubAppSettings,
+    McpSettings,
+    Settings,
+)
+from daimon.core.github_credentials import build_multifernet
 from daimon.core.host_calls import card_custom_id
 from daimon.core.posted_controls import CardButton, PostedCard
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.domain import Role, TurnOriginRow
+from daimon.core.stores.github_connect import digest, get_invitation
 from daimon.core.stores.turn_origins import create_origin, mark_reach_read
 from daimon.core.turn_hold import TurnHold
+from daimon.core.workflows import chat_cards
 from daimon.testing.factories import make_platform_principal, make_tenant
+from daimon.testing.ma_models import ma_agent_payload
 from fastmcp.exceptions import ToolError
-from pydantic import SecretStr
+from pydantic import HttpUrl, SecretStr
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 pytestmark = pytest.mark.asyncio
@@ -60,6 +82,8 @@ class _Discord:
     recipient: str = _MAYA
     #: How Discord answers the member lookup: found, 404 unknown member, 404 unknown guild.
     member: int | None = None
+    #: The kind of channel the chat's id names; 1 is a direct message.
+    type: int = 1
     posted: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
 
     async def handler(self, route: discord.http.Route, kwargs: dict[str, Any]) -> object:
@@ -85,6 +109,8 @@ class _Discord:
                 "flags": 0,
             }
         if route.path == "/channels/{channel_id}":
+            if self.type != 1:
+                return {"id": _DM, "type": 0, "guild_id": _GUILD, "name": "general", "position": 0}
             return {"id": _DM, "type": 1, "recipients": [_person(self.recipient)]}
         if route.method == "POST" and route.path == "/channels/{channel_id}/messages":
             self.posted.append(kwargs["json"])
@@ -220,7 +246,13 @@ async def _install_link(runtime: McpRuntime, auth: AuthIdentity, origin: TurnOri
     )
 
 
-_POSTERS = pytest.mark.parametrize("post", [_approval, _key_form, _install_link])
+async def _workflow_card(runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow) -> str:
+    place = await _post(runtime, auth, origin, chat_cards.notice("Paused Weekly report"))
+    assert (place.channel_id, place.thread_id) == (_DM, None), "its later edits find the chat"
+    return place.message_id
+
+
+_POSTERS = pytest.mark.parametrize("post", [_approval, _key_form, _install_link, _workflow_card])
 
 
 def _words(message: dict[str, Any]) -> str:
@@ -249,6 +281,7 @@ async def test_a_card_in_the_requesters_own_dm_mentions_nobody(
     ), "nobody is pinged"
     if post is not _install_link:
         assert "-# Server: Acme" in words, "a card names the server it is from"
+    if post in (_approval, _key_form):
         assert f"-# Expires <t:{int(_EXPIRES.timestamp())}:t>." in words, "and when it ends"
 
 
@@ -313,11 +346,113 @@ async def test_a_turn_that_read_a_limited_room_may_still_ask_its_own_person(
     assert chat.posted == [], "and nobody else's DM"
 
 
+def _github_runtime(
+    sessionmaker: async_sessionmaker[AsyncSession], tenant: uuid.UUID
+) -> McpRuntime:
+    """A deployment where GitHub is set up, whose one agent is the turn's own."""
+
+    def answer(_request: httpx.Request) -> httpx.Response:
+        agent = ma_agent_payload(id="agent_x", name="Researcher", tenant_id=tenant)
+        return httpx.Response(200, json={"data": [agent], "has_more": False, "next_page": None})
+
+    key = Fernet.generate_key().decode()
+    runtime = _runtime(sessionmaker)
+    return replace(
+        runtime,
+        client=AsyncAnthropic(
+            api_key="k", http_client=httpx.AsyncClient(transport=httpx.MockTransport(answer))
+        ),
+        fernet=build_multifernet((key,)),
+        settings=runtime.settings.model_copy(
+            update={
+                "mcp": McpSettings(public_url=HttpUrl("https://mcp.test/mcp")),
+                "crypto": CryptoSettings(keys=(SecretStr(key),)),
+                "github_app": GithubAppSettings(
+                    app_id="42",
+                    app_slug="sample-app",
+                    private_key=SecretStr("pem"),
+                    client_id="client",
+                    client_secret=SecretStr("secret"),
+                ),
+            }
+        ),
+    )
+
+
+async def _sign_in(
+    sessions: async_sessionmaker[AsyncSession], auth: AuthIdentity, origin: TurnOriginRow
+) -> str:
+    result = await _github_connect_impl(
+        _github_runtime(sessions, auth.tenant_id),
+        replace(auth, is_admin=True, is_platform_admin=True),
+        origin_context_id=str(origin.id),
+        requested_work="Read the docs repo",
+    )
+    return result.status
+
+
+async def test_the_github_sign_in_link_is_on_the_card_in_the_requesters_own_dm(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], chat: _Discord
+) -> None:
+    auth, origin = await _turn(db_session)
+
+    assert await _sign_in(db_session_factory, auth, origin) == "sent", "the card is posted"
+
+    (message,) = chat.posted
+    (link,) = re.findall(r'"url": "([^"]+)"', json.dumps(message["components"]))
+    assert "-# Server: Acme" in _words(message), "the card names the server it is from"
+    async with db_session_factory() as session:
+        token = digest(link.removeprefix("https://mcp.test/oauth/github/connect/"))
+        invitation = await get_invitation(session, token)
+    assert invitation is not None, "the button is the sign-in link itself"
+    assert (invitation.origin_platform, invitation.requester_platform_user_id) == (
+        "discord",
+        _MAYA,
+    ), "bound to the person who asked"
+
+
+@pytest.mark.parametrize(
+    ("change", "held"),
+    [
+        ({"recipient": "43"}, False),
+        ({"member": 10007}, False),
+        ({"member": 10004}, False),
+        ({"type": 0}, False),
+        ({}, True),
+    ],
+    ids=["another-persons-dm", "left-the-server", "membership-unknown", "a-channel", "held"],
+)
+async def test_no_github_link_lives_where_its_card_may_not_be_posted(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    chat: _Discord,
+    change: dict[str, Any],
+    held: bool,
+) -> None:
+    auth, origin = await _turn(db_session)
+    for name, value in change.items():
+        setattr(chat, name, value)
+    if held:
+        auth = replace(auth, hold=TurnHold("discord", "222", client=False))
+        with pytest.raises(ToolError, match="held to the channel"):
+            await _sign_in(db_session_factory, auth, origin)
+    else:
+        status = await _sign_in(db_session_factory, auth, origin)
+        assert status == "delivery_failed", "it is refused"
+    assert chat.posted == [], "nothing is posted"
+    async with db_session_factory() as session:
+        left = await session.scalar(text("SELECT count(*) FROM github_connect_invitations"))
+    assert left == 0, "and no link stays usable"
+
+
 #: Discord posts with buttons that are no card of the turn's conversation, and why.
 _NOT_THE_TURNS_CARD = {
-    "secret_shares.py": "a secret someone sends another person, which that person opens",
-    "github_request_delivery.py": "a request to an admin, sent to them",
-    "github_connect.py": "posted in a thread of the server only, which it finds itself",
+    "secret_shares.py::send": "a secret someone sends another person, which that person opens",
+    "secret_shares.py::share_secret_with_impl": "the sender's half of the same secret",
+    "github_request_delivery.py::deliver_shared_admin_card": "a request to the admins, not its asker",
+    "github_request_delivery.py::deliver_private_request_card": "the same request, to one admin",
+    "github_connect.py::_post_discord_connect_card": "in a server, the turn's own thread, "
+    "which it finds itself; a DM's card goes through the shared place",
 }
 
 
@@ -338,5 +473,5 @@ async def test_every_card_the_tool_server_posts_goes_through_the_shared_place() 
             )
             placed = any(isinstance(c.func, ast.Name) and c.func.id == "card_place" for c in calls)
             if sends and not placed:
-                own.add(str(path.relative_to(root)))
+                own.add(f"{path.relative_to(root)}::{function.name}")
     assert own == set(_NOT_THE_TURNS_CARD), "post a card through `_card_place.card_place`"

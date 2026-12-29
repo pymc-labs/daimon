@@ -9,10 +9,12 @@ import discord
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._admin import current_admin
+from daimon.adapters.mcp.tools._channel_policy import turn_origin_place
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._owner import may_own
 from daimon.adapters.mcp.tools._words import space_noun
 from daimon.adapters.mcp.tools.discord._card import card_rows, card_view
+from daimon.adapters.mcp.tools.discord._card_place import card_place
 from daimon.adapters.mcp.tools.discord._client import (
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
     rest_client,
@@ -25,6 +27,8 @@ from daimon.adapters.mcp.tools.setup_target import (
 )
 from daimon.adapters.mcp.tools.slack._client import slack_web_client
 from daimon.adapters.mcp.tools.teams._direct import send_card_to_caller
+from daimon.core.access_policy import DM_SCOPE_PREFIX
+from daimon.core.authz import Place
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
 from daimon.core.github_connect_cards import (
     CONNECT_GITHUB_EMOJI,
@@ -36,6 +40,7 @@ from daimon.core.github_connect_cards import (
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.github_panel import connect_root, requester_manages_agent
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.notice_facts import fact_lines
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.github_access import (
     Asker,
@@ -130,6 +135,47 @@ async def _post_discord_connect_card(
         await channel.send(view=view, allowed_mentions=discord.AllowedMentions.none())
 
 
+async def _post_discord_dm_connect_card(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    channel_id: str,
+    origin: Place,
+    url: str,
+    agent_name: str,
+    agent_ma_id: str,
+    requested_repo: str | None = None,
+) -> None:
+    """The sign-in link itself, in the requester's own DM: nobody else can see or press it."""
+    if auth.external_id is None:
+        raise ToolError("GitHub setup requires a server.")
+    card = await resolve_connect_card(
+        runtime.session_factory,
+        runtime.settings,
+        tenant_id=auth.tenant_id,
+        platform="discord",
+        workspace_id=auth.external_id,
+        agent_name=agent_name,
+        agent_id=agent_ma_id,
+        requested_repo=requested_repo,
+    )
+    parts = discord_card_parts(card, escape=discord.utils.escape_markdown)
+    button: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
+        label="Connect GitHub",
+        emoji=CONNECT_GITHUB_EMOJI,
+        style=discord.ButtonStyle.link,
+        url=url,
+    )
+    async with rest_client(_require_bot_token(runtime)) as client:
+        found = await card_place(client, runtime, auth, channel_id=channel_id, origin=origin)
+        if found.dm_server is None:
+            # Whoever holds the link can use it, so it is never posted where others read.
+            raise ToolError("GitHub setup requires the requester's own private chat.")
+        server = fact_lines(("Server", discord.utils.escape_markdown(found.dm_server)))
+        parts["footer"] = "\n".join(line for line in (server, parts["footer"]) if line)
+        await found.send(view=card_view(**parts, controls=card_rows([button])))
+
+
 async def _post_slack_connect_card(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -157,7 +203,8 @@ async def _post_slack_connect_card(
     client = await slack_web_client(runtime, team_id=auth.external_id)
     await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
         channel=channel_id,
-        thread_ts=thread_id,
+        # A DM's scope is not a Slack ts: the card goes to the top of the DM.
+        thread_ts=None if thread_id.startswith(DM_SCOPE_PREFIX) else thread_id,
         user=requester_id,
         text="Connect GitHub",
         attachments=[connect_attachment(url, card=card)],
@@ -357,7 +404,8 @@ async def _github_connect_impl(
                     )
         intent_id: uuid.UUID | None = None
         token: str | None = None
-        if auth.platform == "discord":
+        in_dm = origin.thread_id.startswith(DM_SCOPE_PREFIX)
+        if auth.platform == "discord" and not in_dm:
             intent_id = await create_discord_connect_intent(
                 session,
                 tenant_id=auth.tenant_id,
@@ -408,14 +456,25 @@ async def _github_connect_impl(
             reason=("admin" + (" connect button posted" if intent_id else " link minted")),
         )
     try:
-        if auth.platform == "discord":
-            assert intent_id is not None
+        if intent_id is not None:
             await _post_discord_connect_card(
                 runtime,
                 auth,
                 thread_id=origin.thread_id,
                 requester_id=auth.platform_user_id,
                 intent_id=intent_id,
+                agent_name=agent.name,
+                agent_ma_id=str(agent.id),
+                requested_repo=repo_name.strip() if repo_name else None,
+            )
+        elif auth.platform == "discord":
+            assert token is not None
+            await _post_discord_dm_connect_card(
+                runtime,
+                auth,
+                channel_id=origin.parent_channel_id,
+                origin=turn_origin_place(origin),
+                url=f"{root}/oauth/github/connect/{token}",
                 agent_name=agent.name,
                 agent_ma_id=str(agent.id),
                 requested_repo=repo_name.strip() if repo_name else None,

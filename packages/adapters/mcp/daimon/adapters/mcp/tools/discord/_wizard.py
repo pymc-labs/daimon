@@ -52,8 +52,12 @@ from daimon.adapters.mcp.tools.discord._send import (
 from daimon.core.wizard.render import Screen, ScreenButton, to_screen
 from daimon.core.wizard.spec import WizardSpec
 from daimon.core.wizard.state import WizardState, build_custom_id
+from fastmcp.exceptions import ToolError
 
 logger = logging.getLogger(__name__)
+
+#: `tests/parity/test_wizard_dm_gap.py` records why.
+NO_FORM_IN_DM = "Forms don't work in a direct message. Ask your questions in your reply instead."
 
 _BUTTON_STYLES: dict[str, discord.ButtonStyle] = {
     "primary": discord.ButtonStyle.primary,
@@ -184,6 +188,8 @@ async def _post_wizard_impl(  # pyright: ignore[reportUnusedFunction]
 
     async with rest_client(bot_token) as c:
         place = await card_place(c, runtime, auth, channel_id=channel_id)
+        if place.own_dm:
+            raise ToolError(NO_FORM_IN_DM)
         # The head text carries the agent-authored prompt and question
         # verbatim (only user-typed answers go through the summary's escape
         # pass), so an injected `@everyone` in a form would ping the channel.
