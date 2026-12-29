@@ -44,6 +44,7 @@ from daimon.adapters.slack.agent_setup.panel_views import (
     ACTION_EXPAND_KEYS,
     ACTION_GITHUB_BACK,
     ACTION_GITHUB_CONNECT,
+    ACTION_GITHUB_LINK_ACCOUNT,
     ACTION_GITHUB_PERSONAL_LINK,
     ACTION_NEW,
     ACTION_OPERATOR_MINT,
@@ -556,7 +557,12 @@ async def test_details_action_pushes_once_and_carries_agent_in_metadata(
     )
 
     await handle_agent_setup_action(
-        runtime, _action_payload(ACTION_DETAILS, meta=_meta(), value=_OTHER_AGENT)
+        runtime,
+        _action_payload(
+            ACTION_DETAILS,
+            meta=_meta(thread_id="123.456", channel_name="test-channel"),
+            value=_OTHER_AGENT,
+        ),
     )
 
     mock = fake_slack_web_client.mock
@@ -568,6 +574,7 @@ async def test_details_action_pushes_once_and_carries_agent_in_metadata(
     assert (pushed_meta.view, pushed_meta.agent_name) == ("details", _OTHER_AGENT), (
         "the pushed view knows which agent it is showing"
     )
+    assert (pushed_meta.thread_id, pushed_meta.channel_name) == ("123.456", "test-channel")
 
 
 async def test_routing_action_pushes_from_root_and_details_view_has_no_routing_action(
@@ -602,7 +609,12 @@ async def test_routing_action_pushes_from_root_and_details_view_has_no_routing_a
         payload={"ok": True, "members": []},
         repeat=True,
     )
-    await handle_agent_setup_action(runtime, _action_payload(ACTION_ROUTING, meta=_meta()))
+    await handle_agent_setup_action(
+        runtime,
+        _action_payload(
+            ACTION_ROUTING, meta=_meta(thread_id="123.456", channel_name="test-channel")
+        ),
+    )
     await handle_agent_setup_action(
         runtime, _action_payload(ACTION_DETAILS, meta=_meta(), value=_OTHER_AGENT)
     )
@@ -615,6 +627,7 @@ async def test_routing_action_pushes_from_root_and_details_view_has_no_routing_a
     assert routing_meta is not None and routing_meta.view == "routing", (
         "the first push is the routing view"
     )
+    assert (routing_meta.thread_id, routing_meta.channel_name) == ("123.456", "test-channel")
     assert ACTION_ROUTING not in json.dumps(pushes[1]["view"]), "Details offers no third level"
 
 
@@ -1179,6 +1192,73 @@ async def test_member_opens_personal_github_page_without_agent_inventory(
     assert "Link GitHub" in json.dumps(view)
     assert "Connect repos" not in json.dumps(view)
     assert "helper: " not in json.dumps(view)
+
+
+async def test_setup_panel_thread_survives_github_page_and_personal_link(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+
+    tenant_id, fernet_key = await _seed_team(db_session)
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant_id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="on",
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    runtime = _build_runtime(fernet_key, db_session_factory, handler=_ma_handler([]))
+    runtime.settings.mcp.app_root_url = "https://example.test"
+
+    await handle_agent_setup_command(
+        runtime,
+        {
+            "team_id": _TEAM_ID,
+            "user_id": _USER_ID,
+            "channel_id": _CHANNEL_ID,
+            "thread_ts": "123.456",
+            "trigger_id": "TRIG_CMD",
+            "command": "/agent-setup",
+        },
+    )
+    agents_view = _sent(fake_slack_web_client.mock, _VIEWS_UPDATE_KEY)[0]["view"]
+    github_button = next(
+        element
+        for block in agents_view["blocks"]
+        if block["type"] == "actions"
+        for element in block["elements"]
+        if element["action_id"] == ACTION_GITHUB_CONNECT
+    )
+    agents_meta = decode_panel_metadata(agents_view["private_metadata"])
+    assert agents_meta is not None
+    await handle_agent_setup_action(
+        runtime, _action_payload(github_button["action_id"], meta=agents_meta)
+    )
+    github_view = _sent(fake_slack_web_client.mock, _VIEWS_PUSH_KEY)[0]["view"]
+    link_button = next(
+        element
+        for block in github_view["blocks"]
+        if block["type"] == "actions"
+        for element in block["elements"]
+        if element["action_id"] == ACTION_GITHUB_LINK_ACCOUNT
+    )
+    github_meta = decode_panel_metadata(github_view["private_metadata"])
+    assert github_meta is not None
+    await handle_agent_setup_action(
+        runtime, _action_payload(link_button["action_id"], meta=github_meta)
+    )
+    ephemerals = _sent(
+        fake_slack_web_client.mock,
+        ("POST", yarl.URL(f"{_SLACK_API_BASE}/chat.postEphemeral")),
+    )
+    assert len(ephemerals) == 1
+    assert ephemerals[0]["thread_ts"] == "123.456"
 
 
 async def test_workspace_github_button_refuses_a_demoted_viewer(

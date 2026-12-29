@@ -18,6 +18,7 @@ Pure — no I/O, no clock, no slack_sdk.
 
 from __future__ import annotations
 
+import dataclasses
 import uuid
 from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
@@ -524,13 +525,7 @@ def build_agents_view(
         title="Agents",
         blocks=blocks,
         private_metadata=encode_panel_metadata(
-            PanelMetadata(
-                team_id=meta.team_id,
-                channel_id=channel_id,
-                view="agents",
-                page=page.page,
-                root_view_id=meta.root_view_id,
-            )
+            dataclasses.replace(meta, channel_id=channel_id, view="agents", page=page.page)
         ),
         callback_id=CALLBACK_AGENTS,
     )
@@ -719,13 +714,8 @@ def build_details_view(
         title=title,
         blocks=blocks,
         private_metadata=encode_panel_metadata(
-            PanelMetadata(
-                team_id=meta.team_id,
-                channel_id=channel_id,
-                view="details",
-                agent_name=details.name,
-                root_view_id=meta.root_view_id,
-                expanded=meta.expanded,
+            dataclasses.replace(
+                meta, channel_id=channel_id, view="details", agent_name=details.name
             )
         ),
         callback_id=CALLBACK_DETAILS,
@@ -1026,13 +1016,12 @@ def build_routing_view(
         title="Who answers where",
         blocks=blocks,
         private_metadata=encode_panel_metadata(
-            PanelMetadata(
-                team_id=meta.team_id,
+            dataclasses.replace(
+                meta,
                 channel_id=channel_id,
                 view="routing",
                 page=page.page,
                 agent_name=unrouted_agent_name,
-                root_view_id=meta.root_view_id,
             )
         ),
         callback_id=CALLBACK_ROUTING,

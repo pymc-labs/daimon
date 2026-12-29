@@ -21,7 +21,9 @@ from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.commands.github import GitHubCog
 from daimon.core.discord_card import component_text
 from daimon.core.github_panel import GrantsPanel, RepoChoice
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.roster import RosterAgent
+from daimon.core.stores import agent_owners
 from daimon.core.stores.github_new_repo_notices import NewRepoNotice, NewRepoNoticeGroup
 from daimon.core.stores.github_personal_links import digest, get_intent
 from daimon.core.stores.identity import get_or_create_platform_principal
@@ -184,6 +186,14 @@ async def test_github_home_button_press_writes_only_its_link_kind(
     principal = await get_or_create_platform_principal(
         db_session, tenant_id=tenant.id, platform="discord", external_id="7"
     )
+    if role == "owner":
+        await agent_owners.set_owner(
+            db_session,
+            tenant_id=tenant.id,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_helper"),
+            owner_account_id=principal.account_id,
+            source="admin_assigned",
+        )
     await db_session.commit()
     key = SecretStr(Fernet.generate_key().decode())
     runtime = SimpleNamespace(
@@ -207,6 +217,7 @@ async def test_github_home_button_press_writes_only_its_link_kind(
             account_id=principal.account_id,
             github_link_offered=offered,
             is_admin=role in {"platform_admin", "setup_admin"},
+            owned_agent_ids={"ag_helper"} if role == "owner" else set(),
         ),
         runtime=runtime,  # type: ignore[arg-type]
         allowed_user_id=7,
@@ -308,9 +319,18 @@ async def test_demoted_viewer_is_refused_at_workspace_connection_press() -> None
     )
     interaction = MagicMock(spec=discord.Interaction)
     interaction.guild_id = 123
+    interaction.guild = SimpleNamespace(owner_id=None)
+    interaction.user = MagicMock(spec=discord.Member)
     interaction.user.id = 7
+    interaction.user.guild_permissions.administrator = False
+    interaction.user.guild_permissions.manage_guild = False
     interaction.response.send_message = AsyncMock()
-    await view._on_connect_repos(interaction)  # pyright: ignore[reportPrivateUsage]
+    button = next(
+        button
+        for button in view.walk_children()
+        if isinstance(button, discord.ui.Button) and button.label == "Connect repos"
+    )
+    await button.callback(interaction)
     interaction.response.send_message.assert_awaited_once()
     assert "Ask a server admin" in str(
         interaction.response.send_message.await_args.kwargs["view"].to_components()
