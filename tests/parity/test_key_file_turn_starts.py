@@ -539,7 +539,6 @@ def test_backend_preview_reads_personal_github_mode() -> None:
         if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "place_features"
     ]
     assert any(
-        len(call.args) >= 4
-        and "GITHUB_PERSON_ACCESS_KEY" in ast.unparse(call.args[3])
+        len(call.args) >= 4 and "GITHUB_PERSON_ACCESS_KEY" in ast.unparse(call.args[3])
         for call in places
     )
