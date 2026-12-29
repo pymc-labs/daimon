@@ -6,6 +6,7 @@ produce a break; an incomplete or unreadable read produces unknown.
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -54,6 +55,7 @@ from daimon.core.workflows.spec import AgentNode, ForEachNode, parse_spec, slug
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
 from mux.profiles import backend_profile
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 Word = Literal["listed", "changes", "breaks", "unknown"]
@@ -97,6 +99,12 @@ class CheckItem:
     verdict: Word
     reason: str
     accepted: bool = False
+
+
+@dataclass(frozen=True)
+class InventoryRead:
+    rows: list[CheckItem]
+    complete: bool
 
 
 @dataclass(frozen=True)
@@ -149,6 +157,49 @@ def complete_rows(section: str, rows: list[CheckItem], *, complete: bool) -> lis
     elif not rows:
         rows.append(row(section, "read", section, "listed", "None."))
     return rows
+
+
+def unreadable_rows(
+    error: Exception, *, completed: frozenset[str] = frozenset()
+) -> list[CheckItem]:
+    """An interrupted read cannot certify sections it has not completed."""
+    source = "a reader"
+    if isinstance(error, DBAPIError):
+        source = "a database query"
+        match = re.search(r'\b(?:FROM|JOIN)\s+"?([a-z_][a-z_0-9]*)', error.statement or "", re.I)
+        if match is not None:
+            source = match.group(1)
+    return [
+        row(
+            section.name,
+            "read",
+            section.name,
+            "unknown",
+            f"Could not read {source} ({type(error).__name__}); "
+            f"{section.name} is unconfirmed. Run again.",
+        )
+        for section in SECTIONS
+        if section.name not in completed
+    ]
+
+
+async def read_backend_inventory(
+    session: AsyncSession,
+    context: CheckContext,
+    *,
+    tenant_id: uuid.UUID,
+    target: Provider,
+) -> InventoryRead:
+    rows: list[CheckItem] = []
+    try:
+        await check_backend(session, context, tenant_id=tenant_id, target=target, rows=rows)
+    except Exception as error:
+        completed = {item.section for item in rows}
+        if target == (context.current.backend if context.current else DEFAULT_BACKEND):
+            completed.add("storage")
+        rows.extend(unreadable_rows(error, completed=frozenset(completed)))
+        return InventoryRead(rows, complete=False)
+    return InventoryRead(rows, complete=not any(item.verdict == "unknown" for item in rows))
 
 
 def target_rows(
@@ -259,12 +310,14 @@ async def check_backend(
     *,
     tenant_id: uuid.UUID,
     target: Provider,
+    rows: list[CheckItem] | None = None,
 ) -> list[CheckItem]:
     """Read one snapshot of the closed section list without predicting a live run."""
     identity = context.identity
     now = context.now or datetime.now(UTC)
     proposed = proposed_revision(context, tenant_id, target, now)
-    items: list[CheckItem] = target_rows(context.preview, context.current, target)
+    items = rows if rows is not None else []
+    items.extend(target_rows(context.preview, context.current, target))
     current_provider = context.current.backend if context.current else DEFAULT_BACKEND
     items.append(
         row(

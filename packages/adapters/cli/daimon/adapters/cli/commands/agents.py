@@ -59,9 +59,10 @@ from daimon.core.backend_check import (
     CheckContext,
     CheckIdentity,
     accepted_items,
-    check_backend,
     check_blocks,
+    read_backend_inventory,
     signed_pack_facts,
+    unreadable_rows,
 )
 from daimon.core.channel_settings import connection_urls, rule_counts
 from daimon.core.config import load_settings, load_turn_settings
@@ -1120,7 +1121,7 @@ def agents_backend_check_command(
         raise typer.BadParameter("--to needs a backend.")
     console = Console(highlight=False)
 
-    async def work() -> None:
+    async def perform_check() -> None:
         settings = load_settings()
         async with build_runtime(settings) as rt:
             readonly = read_only_session_factory(rt.sessionmaker)
@@ -1187,7 +1188,7 @@ def agents_backend_check_command(
                 )
             async with readonly() as session:
                 current = await current_backend_revision(session, tenant_id, agent.agent_id)
-                items = await check_backend(
+                read = await read_backend_inventory(
                     session,
                     CheckContext(
                         platform=tenant.platform,
@@ -1200,10 +1201,10 @@ def agents_backend_check_command(
                     tenant_id=tenant_id,
                     target=target,
                 )
+            items = read.rows
             chosen = set(accept or ())
             allowed = {"watch", "private-job-create", "long-job-wake"}
-            broken = {item.kind for item in items if item.verdict == "breaks"}
-            if invalid := chosen - (allowed & broken):
+            if invalid := chosen - allowed:
                 raise typer.BadParameter(
                     "--accept must name an acceptable broken kind in this check: "
                     + ", ".join(sorted(invalid))
@@ -1222,6 +1223,7 @@ def agents_backend_check_command(
                     json.dumps(
                         {
                             "sections": sections,
+                            "complete": read.complete,
                             "current_revision": current.model_dump(mode="json")
                             if current
                             else None,
@@ -1248,6 +1250,40 @@ def agents_backend_check_command(
                     console.print(note, markup=False)
             if check_blocks(items):
                 raise typer.Exit(1)
+
+    async def work() -> None:
+        try:
+            await perform_check()
+        except (typer.BadParameter, typer.Exit):
+            raise
+        except Exception as error:
+            rows = unreadable_rows(error)
+            sections = {
+                section.name: [item.__dict__ for item in rows if item.section == section.name]
+                for section in SECTIONS
+            }
+            if as_json:
+                console.print(
+                    json.dumps(
+                        {
+                            "sections": sections,
+                            "complete": False,
+                            "current_revision": None,
+                            "preview": None,
+                        },
+                        indent=2,
+                    ),
+                    markup=False,
+                    highlight=False,
+                    soft_wrap=True,
+                )
+            else:
+                for section in SECTIONS:
+                    console.print(f"{section.name.replace('_', ' ').title()}:", markup=False)
+                    for item in rows:
+                        if item.section == section.name:
+                            console.print(f"unknown: read {item.ref}: {item.reason}", markup=False)
+            raise typer.Exit(1) from error
 
     run_cli(work(), console=console)
 

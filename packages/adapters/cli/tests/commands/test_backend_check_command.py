@@ -346,6 +346,58 @@ async def test_real_backend_check_cli_accepts_each_target_and_canonical_name(
             ],
         )
         assert read_only_role.exit_code == 0, (read_only_role.output, read_only_role.exception)
+        async with sessions.begin() as db:
+            await db.execute(text(f"REVOKE SELECT ON watches FROM {reader_role}"))
+        unreadable = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            [
+                "agents",
+                "--tenant",
+                str(tenant.id),
+                "backend",
+                "check",
+                "Research",
+                "--to",
+                "anthropic",
+                "--accept",
+                "watch",
+                "--json",
+            ],
+        )
+        assert unreadable.exit_code == 1, (unreadable.output, unreadable.exception)
+        unreadable_payload = json.loads(
+            unreadable.output[unreadable.output.index('{\n  "sections"') :]
+        )
+        assert unreadable_payload["complete"] is False
+        unreadable_rows = unreadable_payload["sections"]
+        assert unreadable_rows["target"][0]["verdict"] == "listed"
+        assert unreadable_rows["watches"][0]["verdict"] == "unknown"
+        assert "watches" in unreadable_rows["watches"][0]["reason"]
+        assert unreadable_rows["claimed_work"][0]["verdict"] == "unknown"
+        async with sessions.begin() as db:
+            await db.execute(text(f"REVOKE SELECT ON tenants FROM {reader_role}"))
+        missing_workspace = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            [
+                "agents",
+                "--tenant",
+                str(tenant.id),
+                "backend",
+                "check",
+                "Research",
+                "--to",
+                "anthropic",
+                "--json",
+            ],
+        )
+        assert missing_workspace.exit_code == 1, missing_workspace.output
+        missing_payload = json.loads(
+            missing_workspace.output[missing_workspace.output.index('{\n  "sections"') :]
+        )
+        assert missing_payload["complete"] is False
+        assert all(rows[0]["verdict"] == "unknown" for rows in missing_payload["sections"].values())
         monkeypatch.setenv("DAIMON_DATABASE__URL", db_preflight.url)
         async with sessions.begin() as db:
             await offer_hosted_agent(

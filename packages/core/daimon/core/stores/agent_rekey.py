@@ -20,6 +20,7 @@ from daimon.core.stores.neutral_catalog import library_owner
 from sqlalchemy import (
     Column,
     DateTime,
+    Select,
     Table,
     and_,
     case,
@@ -366,13 +367,10 @@ async def _rekey_skill_ledger(
             )
 
 
-async def open_agent_work(session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str) -> int:
-    """Count approvals, wakes, helper asks, long jobs and running replies for the agent.
-
-    A running reply is a held, unexpired thread lease on one of the agent's live sessions.
-    """
-    # The conversion's second check holds this lock through the rekey.
-    await lock_access_policy(session, tenant_id=tenant_id)
+def open_agent_work_checks(
+    tenant_id: uuid.UUID, agent_id: str
+) -> tuple[tuple[str, Select[tuple[int]]], ...]:
+    """The count query and its kind for each source of open agent work."""
     agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
     spellings = (agent_id, str(agent_uuid))
     tables = Base.metadata.tables
@@ -385,63 +383,91 @@ async def open_agent_work(session: AsyncSession, *, tenant_id: uuid.UUID, agent_
         tables["thread_sessions"],
     )
     checks = (
-        select(func.count())
-        .select_from(WriteProof)
-        .where(
-            WriteProof.tenant_id == tenant_id,
-            WriteProof.agent_id == agent_uuid,
-            WriteProof.status.in_(("pending", "approved", "claimed")),
-        ),
-        select(func.count())
-        .select_from(wakes)
-        .where(
-            wakes.c.tenant_id == tenant_id,
-            wakes.c.target_ma_agent_id.in_(spellings),
-            wakes.c.status.in_(("pending", "claimed")),
-        ),
-        select(func.count())
-        .select_from(cards)
-        .where(
-            cards.c.tenant_id == tenant_id,
-            or_(
-                cards.c.executing_agent_id == agent_uuid,
-                cards.c.executing_ma_agent_id.in_(spellings),
+        (
+            "write_proof",
+            select(func.count())
+            .select_from(WriteProof)
+            .where(
+                WriteProof.tenant_id == tenant_id,
+                WriteProof.agent_id == agent_uuid,
+                WriteProof.status.in_(("pending", "approved", "claimed")),
             ),
-            cards.c.status.in_(("pending", "approved", "executing")),
         ),
-        select(func.count())
-        .select_from(asks)
-        .where(
-            asks.c.tenant_id == tenant_id,
-            asks.c.helper_agent_id.in_(spellings),
-            asks.c.status.in_(("queued", "running")),
-        ),
-        select(func.count())
-        .select_from(jobs)
-        .where(
-            jobs.c.tenant_id == tenant_id,
-            jobs.c.agent_id.in_(spellings),
-            jobs.c.state.in_(("queued", "launching", "running")),
-        ),
-        select(func.count())
-        .select_from(leases)
-        .join(
-            sessions,
-            and_(
-                sessions.c.tenant_id == leases.c.tenant_id,
-                sessions.c.platform == leases.c.platform,
-                sessions.c.thread_id == leases.c.thread_id,
+        (
+            "claimed_wake",
+            select(func.count())
+            .select_from(wakes)
+            .where(
+                wakes.c.tenant_id == tenant_id,
+                wakes.c.target_ma_agent_id.in_(spellings),
+                wakes.c.status.in_(("pending", "claimed")),
             ),
-        )
-        .where(
-            leases.c.tenant_id == tenant_id,
-            leases.c.active.is_not(None),
-            leases.c.active["expires_at"].astext.cast(DateTime(timezone=True)) > func.now(),
-            sessions.c.ma_agent_id.in_(spellings),
-            sessions.c.status == "live",
+        ),
+        (
+            "host_call",
+            select(func.count())
+            .select_from(cards)
+            .where(
+                cards.c.tenant_id == tenant_id,
+                or_(
+                    cards.c.executing_agent_id == agent_uuid,
+                    cards.c.executing_ma_agent_id.in_(spellings),
+                ),
+                cards.c.status.in_(("pending", "approved", "executing")),
+            ),
+        ),
+        (
+            "helper_ask",
+            select(func.count())
+            .select_from(asks)
+            .where(
+                asks.c.tenant_id == tenant_id,
+                asks.c.helper_agent_id.in_(spellings),
+                asks.c.status.in_(("queued", "running")),
+            ),
+        ),
+        (
+            "long_job",
+            select(func.count())
+            .select_from(jobs)
+            .where(
+                jobs.c.tenant_id == tenant_id,
+                jobs.c.agent_id.in_(spellings),
+                jobs.c.state.in_(("queued", "launching", "running")),
+            ),
+        ),
+        (
+            "thread_lease",
+            select(func.count())
+            .select_from(leases)
+            .join(
+                sessions,
+                and_(
+                    sessions.c.tenant_id == leases.c.tenant_id,
+                    sessions.c.platform == leases.c.platform,
+                    sessions.c.thread_id == leases.c.thread_id,
+                ),
+            )
+            .where(
+                leases.c.tenant_id == tenant_id,
+                leases.c.active.is_not(None),
+                leases.c.active["expires_at"].astext.cast(DateTime(timezone=True)) > func.now(),
+                sessions.c.ma_agent_id.in_(spellings),
+                sessions.c.status == "live",
+            ),
         ),
     )
+    return checks
+
+
+async def open_agent_work(session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str) -> int:
+    """Count approvals, wakes, helper asks, long jobs and running replies for the agent.
+
+    A running reply is a held, unexpired thread lease on one of the agent's live sessions.
+    """
+    # The conversion's second check holds this lock through the rekey.
+    await lock_access_policy(session, tenant_id=tenant_id)
     total = 0
-    for check in checks:
+    for _, check in open_agent_work_checks(tenant_id, agent_id):
         total += int(await session.scalar(check) or 0)
     return total
