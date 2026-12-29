@@ -47,6 +47,28 @@ def scan(path: str, source: str) -> tuple[Counter[tuple[str, str]], Counter[tupl
     }
     person_calls: Counter[tuple[str, str]] = Counter()
     role_reads: Counter[tuple[str, str]] = Counter()
+    module_names = {
+        alias.asname or "daimon.core.who_answers"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+        if alias.name == "daimon.core.who_answers"
+    }
+    module_names |= {
+        alias.asname or "who_answers"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "daimon.core"
+        for alias in node.names
+        if alias.name == "who_answers"
+    }
+
+    def dotted(node: ast.expr) -> str | None:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            parent = dotted(node.value)
+            return f"{parent}.{node.attr}" if parent is not None else None
+        return None
 
     class Visitor(ast.NodeVisitor):
         def __init__(self) -> None:
@@ -65,7 +87,13 @@ def scan(path: str, source: str) -> tuple[Counter[tuple[str, str]], Counter[tupl
         visit_AsyncFunctionDef = visit_FunctionDef
 
         def visit_Call(self, node: ast.Call) -> None:
-            if isinstance(node.func, ast.Name) and node.func.id in person_names:
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id in person_names
+                or isinstance(node.func, ast.Attribute)
+                and node.func.attr == "Person"
+                and dotted(node.func.value) in module_names
+            ):
                 person_calls[path, ".".join(self.names)] += 1
             self.generic_visit(node)
 
@@ -81,15 +109,12 @@ def scan(path: str, source: str) -> tuple[Counter[tuple[str, str]], Counter[tupl
 def test_answer_person_and_event_role_reads_are_pinned() -> None:
     people: Counter[tuple[str, str]] = Counter()
     roles: Counter[tuple[str, str]] = Counter()
-    for base in (PACKAGES / "core/daimon/core", PACKAGES / "adapters/discord/daimon"):
-        for file in base.rglob("*.py"):
-            if "/tests/" in file.as_posix():
-                continue
-            found_people, found_roles = scan(
-                file.relative_to(PACKAGES).as_posix(), file.read_text()
-            )
-            people.update(found_people)
-            roles.update(found_roles)
+    for file in PACKAGES.rglob("*.py"):
+        if "tests" in file.relative_to(PACKAGES).parts:
+            continue
+        found_people, found_roles = scan(file.relative_to(PACKAGES).as_posix(), file.read_text())
+        people.update(found_people)
+        roles.update(found_roles)
     assert people == PERSON_CALLS
     assert roles == ROLE_READS
     admission = ast.parse((PACKAGES / "core/daimon/core/turn/admission.py").read_text())
@@ -112,3 +137,10 @@ def test_scan_detects_new_person_and_role_read() -> None:
     )
     assert people == Counter({("adapters/discord/daimon/adapters/discord/new.py", "start"): 1})
     assert roles == Counter({("adapters/discord/daimon/adapters/discord/new.py", "start"): 1})
+    people, _ = scan(
+        "adapters/mcp/daimon/adapters/mcp/new.py",
+        "import daimon.core.who_answers as answers\n"
+        "def start():\n"
+        "    return answers.Person(None, None)\n",
+    )
+    assert people == Counter({("adapters/mcp/daimon/adapters/mcp/new.py", "start"): 1})
