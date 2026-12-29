@@ -696,15 +696,25 @@ async def test_an_agent_made_in_this_turn_is_held_to_its_makers_tools(
     assert (made, older) == (cut, set())
 
 
-async def _rule(team: Team, tool_key: str, rule: Rule, url: str, channel: str | None) -> None:
-    """An admin's rule on one of the asking agent's tools."""
-    agent = team.moves.claude.agent
+async def _rule(
+    team: Team,
+    tool_key: str,
+    rule: Rule,
+    url: str,
+    channel: str | None,
+    *,
+    agent: tuple[str, str] | None = None,
+) -> None:
+    """An admin's rule on one of the asking agent's tools; `agent` is (id, name) when it is not
+    the team's own."""
+    own = team.moves.claude.agent
+    agent_id, agent_name = agent or (own.id, own.name)
     async with team.moves.e2e.sessionmaker.begin() as db:
         await agent_tool_rules.set_rule(
             db,
             tenant_id=team.moves.e2e.tenant_id,
-            agent_id=agent.id,
-            agent_name=agent.name,
+            agent_id=agent_id,
+            agent_name=agent_name,
             tool_key=tool_key,
             channel_id=channel,
             server_url=url,
@@ -1020,3 +1030,21 @@ async def test_the_model_is_picked_for_the_agent_that_asks_not_the_one_routed_he
             answer = await turn.ask("new", model=model)
             assert answer.status == "done", answer.reply
             assert answer.reply in ("answer turn-1", "From Claude", "Done")
+
+
+@pytest.mark.parametrize(("at", "listed"), [(OPENAI, "bash"), (GEMINI, "code_execution")])
+async def test_an_agent_saved_at_its_provider_makes_one_without_the_server_it_has_a_rule_on(
+    team: Team, at: Choice, listed: str
+) -> None:
+    await _saved_at(team, at, (listed,))
+    team.serve(DAIMON)
+    e2e = team.moves.e2e
+    e2e.deps = replace(e2e.deps, tool_safety=ToolSafetyPolicy(enabled=True, agent_rules=True))
+    async with _asking(team) as turn:
+        saved = (turn.origin.responder_ma_agent_id, turn.origin.responder_name)
+        assert saved[1] == "Saved"
+        await _rule(team, f"daimon-mcp/{GATED}", "deny", DAIMON, None, agent=saved)
+        await _hire(team, "agent_made", "Made", made=datetime.now(UTC))
+        assert (await turn.ask("Made")).status == "done"
+    [made] = team.moves.claude.sessions.values()
+    assert [server["name"] for server in made["agent"]["mcp_servers"]] == []
