@@ -53,7 +53,7 @@ from daimon.adapters.mcp.tools.teams._send import (
     _post_teams_credential_card_impl,  # pyright: ignore[reportPrivateUsage]
     edit_teams_card_state,
 )
-from daimon.core.access_policy import DM_SCOPE_PREFIX
+from daimon.core.access_policy import real_channel_id, real_thread_id
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.agent_servers import reached_by, usable_by
 from daimon.core.connections.connect_card import CONNECT_KINDS, Shown
@@ -445,11 +445,10 @@ async def _mint_and_post(
             action=None,
         )
     # A tool-supplied channel cannot redirect a private-input request.
-    # A private conversation's thread is its scope ("dm:<uuid>"): its chat is the parent.
     channel_id = (
         origin.parent_channel_id
-        if (auth.platform == "slack" and not on_web) or origin.thread_id.startswith(DM_SCOPE_PREFIX)
-        else origin.thread_id
+        if auth.platform == "slack" and not on_web
+        else real_channel_id(origin.thread_id, origin.parent_channel_id)
     )
     if auth.platform == "teams" and runtime.teams_client is None:
         raise ToolError("Teams tools are not configured on this server")
@@ -523,11 +522,7 @@ async def _mint_and_post(
                 runtime,
                 auth,
                 channel_id=channel_id,
-                # A /dm-me conversation's thread is its private scope ("dm:<uuid>"),
-                # not a Slack ts: the card goes to the top of the DM.
-                thread_ts=None
-                if origin.thread_id.startswith(DM_SCOPE_PREFIX)
-                else origin.thread_id,
+                thread_ts=real_thread_id(origin.thread_id),
                 kind=kind,
                 target=target,
                 token=token,

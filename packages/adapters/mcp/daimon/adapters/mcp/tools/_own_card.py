@@ -9,7 +9,7 @@ from __future__ import annotations
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import turn_origin_place
-from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, DM_SCOPE_PREFIX
+from daimon.core.access_policy import real_channel_id, real_thread_id
 from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.posted_controls import PostedCard
 from daimon.core.stores.domain import TurnOriginRow
@@ -20,8 +20,7 @@ from fastmcp.exceptions import ToolError
 def card_channel(origin: TurnOriginRow) -> str:
     """The Discord channel a card of this turn is posted in. A private conversation's and a
     channel timer's thread are queue scopes that name no channel: theirs is the parent."""
-    scoped = origin.thread_id.startswith((DM_SCOPE_PREFIX, CHANNEL_SCOPE_PREFIX))
-    return origin.parent_channel_id if scoped else origin.thread_id
+    return real_channel_id(origin.thread_id, origin.parent_channel_id)
 
 
 async def post_own_card(
@@ -39,8 +38,7 @@ async def post_own_card(
             runtime,
             auth,
             channel_id=origin.parent_channel_id,
-            # A /dm-me scope is not a Slack ts: the card goes to the top of the DM.
-            thread_ts=None if origin.thread_id.startswith(DM_SCOPE_PREFIX) else origin.thread_id,
+            thread_ts=real_thread_id(origin.thread_id),
             card=card,
             origin=place,
         )

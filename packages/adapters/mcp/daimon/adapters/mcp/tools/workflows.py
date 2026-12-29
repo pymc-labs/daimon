@@ -25,7 +25,7 @@ from daimon.adapters.mcp.tools._live_asker import live_asker, reader_of
 from daimon.adapters.mcp.tools._own_card import card_channel, post_own_card
 from daimon.adapters.mcp.tools._web_url import tenant_links
 from daimon.adapters.mcp.tools.routines import PlaceUnchecked, resolve_place
-from daimon.core.access_policy import DM_SCOPE_PREFIX, place_thread_id
+from daimon.core.access_policy import DM_SCOPE_PREFIX, place_thread_id, real_thread_id
 from daimon.core.connections.calls import ByAgent
 from daimon.core.errors import UserFacingError
 from daimon.core.posted_controls import PostedCard
@@ -248,7 +248,7 @@ async def _post(
         return ChatPlace("teams", conversation_of(origin.thread_id), message)
     if origin.platform == "discord":
         return ChatPlace("discord", card_channel(origin), message)
-    thread = None if origin.thread_id.startswith(DM_SCOPE_PREFIX) else origin.thread_id
+    thread = real_thread_id(origin.thread_id)
     return ChatPlace(origin.platform, origin.parent_channel_id, message, thread)
 
 
