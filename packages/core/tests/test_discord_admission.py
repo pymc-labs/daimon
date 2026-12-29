@@ -971,6 +971,8 @@ async def _gateway(schema, change):
     from daimon.testing.db import build_test_engine
     from sqlalchemy.ext.asyncio import async_sessionmaker
 
+    assert "mux.drivers.gemini" not in sys.modules, "gateway invalidation does not load Gemini"
+
     async def clock(session):
         return datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=10)
 

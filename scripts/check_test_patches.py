@@ -77,6 +77,12 @@ class Tree:
         for node in tree.body:
             if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
                 defined.add(node.name)
+            if isinstance(node, ast.ClassDef):
+                defined.update(
+                    f"{node.name}.{member.name}"
+                    for member in node.body
+                    if isinstance(member, ast.FunctionDef | ast.AsyncFunctionDef)
+                )
             targets = node.targets if isinstance(node, ast.Assign) else []
             targets = [node.target] if isinstance(node, ast.AnnAssign) else targets
             defined.update(t.id for t in targets if isinstance(t, ast.Name))
@@ -98,8 +104,12 @@ class Tree:
         return name
 
     def defines(self, name: str) -> bool:
-        module, _, last = name.rpartition(".")
-        return module in self.modules and last in self._read(module)[1]
+        parts = name.split(".")
+        cut = next(
+            (i for i in range(len(parts) - 1, 0, -1) if ".".join(parts[:i]) in self.modules),
+            0,
+        )
+        return bool(cut and ".".join(parts[cut:]) in self._read(".".join(parts[:cut]))[1])
 
 
 def git(root: Path, *args: str) -> str:
