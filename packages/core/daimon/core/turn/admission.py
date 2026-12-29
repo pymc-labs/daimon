@@ -1031,7 +1031,6 @@ async def admit_helper(
     helper: HelperCall,
     *,
     now: datetime,
-    reuse_existing: bool = True,
 ) -> Admission:
     """Admit a helper's turn for the person whose turn asked it, as if they asked it.
 
@@ -1066,7 +1065,6 @@ async def admit_helper(
         billing_exempt=request.billing_exempt,
         personless_account_id=request.personless_account_id,
         helper=replace(helper, relay_scoped=request.relay_scoped, person=request.person),
-        reuse_existing=reuse_existing,
     )
 
 
