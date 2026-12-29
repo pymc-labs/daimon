@@ -1625,6 +1625,70 @@ def _with_features(admission: Admission, **values: str) -> Admission:
     return replace(admission, features=FeatureSnapshot(place, 1, resolved))
 
 
+@pytest.mark.parametrize("first_mode", ["on", "off"])
+async def test_created_session_records_the_file_decided_before_a_mode_change(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    first_mode: str,
+) -> None:
+    from daimon.core.turn import prepare as prepare_module
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    agent_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_AGENT_ID)
+    await new_agent_file(db_session, tenant, agent_id=agent_uuid, key="GH_PAT", content="saved")
+    await set_workspace_feature(
+        db_session,
+        None,
+        tenant_id=tenant.id,
+        platform="discord",
+        key="github_user_access",
+        value=first_mode,
+        account_id=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    original = prepare_module.agent_key_file
+    decisions = []
+
+    async def decide_then_switch(*args, **kwargs):
+        decided = await original(*args, **kwargs)
+        decisions.append(decided)
+        async with db_session_factory() as session, session.begin():
+            await set_workspace_feature(
+                session,
+                None,
+                tenant_id=tenant.id,
+                platform="discord",
+                key="github_user_access",
+                value="off" if first_mode == "on" else "on",
+                account_id=None,
+                surface="cli",
+            )
+        return decided
+
+    monkeypatch.setattr(prepare_module, "agent_key_file", decide_then_switch)
+    prepared = await _prepare(deps, _admission(account=account), tenant=tenant, account=account)
+    assert isinstance(prepared, PreparedTurn)
+    assert len(decisions) == 1
+    decided = decisions[0]
+    row = await _live_row(db_session_factory, tenant=tenant, account=account)
+    assert row is not None and row.effective_config is not None
+    assert row.effective_config.env_sha256 == (None if decided is None else decided.sha256)
+    files = [r for r in transport.state.resources[prepared.ma_session_id] if r.type == "file"]
+    if decided is None:
+        assert files == []
+    else:
+        assert len(files) == 1
+        assert (
+            transport.state.sandbox[prepared.ma_session_id]["/mnt/session/uploads/.env"]
+            == decided.body
+        )
+
+
 async def test_key_file_off_with_personal_github_on_never_mounts_a_file(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
