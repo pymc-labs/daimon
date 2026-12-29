@@ -56,9 +56,9 @@ from daimon.core.door_room import (
 from daimon.core.door_routine import PrivateReadDecision
 from daimon.core.door_selection import (
     declared_door_choice,
-    door_conflicts,
     door_connections,
     eligible_agent_doors,
+    hosted_receiver_conflicts,
     operator_permits_door_read,
     personal_google,
     saved_agent_matches,
@@ -69,8 +69,6 @@ from daimon.core.signed_evidence import EvidenceRefused, confirm_signed_evidence
 from daimon.core.stores import mux_state
 from daimon.core.stores.audience_facts import FACTS_WAIT_S
 from daimon_door import document_text
-from mux.drivers.gemini import native_server_name
-from mux.profiles.gemini import INLINE_REUSE
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -142,14 +140,12 @@ async def _offered_reads(
     connections = await door_connections(
         db, tenant_id=origin.tenant_id, agent_id=credential.agent_id, account_id=origin.account_id
     )
-    if door_conflicts(
+    if hosted_receiver_conflicts(
+        settings,
         registration,
         saved=saved,
-        servers=(),
-        tools=(),
+        provider=pin.binding.provider,
         connections=connections,
-        other_receiver_urls=(registration.for_session(str(settings.mcp.public_url)).local_url,),
-        normalize_name=native_server_name if pin.binding.provider == INLINE_REUSE.provider else str,
     ):
         return (), "receiver_conflict"
     reads = declared_door_choice(registration, declaration, private=True, hosted=True).reads

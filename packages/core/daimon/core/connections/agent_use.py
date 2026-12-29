@@ -200,6 +200,7 @@ class AgentTurn:
     task: tuple[TaskKind, str] | None = None
     step: Literal["live", "test"] | None = None
     agent_name: str = field(default="", compare=False)
+    dm_fire: bool | None = None
 
     def __post_init__(self) -> None:
         place, person = self.place, self.person
@@ -243,6 +244,8 @@ class AgentTurn:
                 if not in_room and not (here and kind == "dm"):
                     return "nowhere"
                 return "step" if self.step == "live" else "run"
+            case "routine", "dm" if place.routine_id is not None and self.dm_fire is not None:
+                return "run" if self.dm_fire else "nowhere"
             case "routine", _ if place.routine_id is not None and (in_room or not hosted):
                 return (
                     "own_run" if place.private_run and place.held is None and not hosted else "run"
