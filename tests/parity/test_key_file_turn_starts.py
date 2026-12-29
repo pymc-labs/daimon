@@ -3,16 +3,15 @@
 This name scan cannot see names built at run time, a binding passed to another
 function (the binding itself is pinned), a turn IO handed to a module with no
 listed context name, or a raw provider call that has no listed name.
+The file took 7.46, 10.11, and 8.31 seconds because the scan parses every eligible module once.
 """
 
 from __future__ import annotations
 
 import ast
-import re
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
-from functools import cache
 from pathlib import Path
 
 import pytest
@@ -71,42 +70,9 @@ IO = {
 }
 KEYWORDS = {"kw:keys_file", "kw:key_file", "kw:provider_keys_file", "kw:env_file"}
 
-_RAW_TARGETS = {name.removeprefix("kw:") for name in NAMES}
-_ESCAPED_CHARACTER = re.compile(r"\\(?:x|u|U|N|[0-7]|\r?\n)")
-_JOINED_PREFIXES = sorted(
-    {
-        name[:index]
-        for name in NAMES | {"send", "offer", "download", "resources.add", "resources.delete"}
-        for index in range(1, len(name))
-    },
-    key=len,
-    reverse=True,
-)
-_JOINED_STRING = re.compile(
-    r"""(?i:[rubf]{0,2})(['"]{1,3})(?:"""
-    + "|".join(re.escape(prefix) for prefix in _JOINED_PREFIXES)
-    + r""")\1(?:\s|#[^\n]*\n)*(?i:[rubf]{0,2})['"]"""
-)
 
-
-def _has_raw_candidate(source: str, path: str) -> bool:
-    """Keep any raw name, escaped string, or joined string for the AST scan."""
-    return (
-        any(name in source for name in _RAW_TARGETS)
-        or "resources" in source
-        and ("add" in source or "delete" in source)
-        or "send" in source
-        and (path.startswith("mux/mux/drivers/") or "mux" in source or any(n in source for n in IO))
-        or "offer" in source
-        and ("steering" in source or "_steer" in source)
-        or "download" in source
-        and "credential_env" in source
-        or _ESCAPED_CHARACTER.search(source) is not None
-        or _JOINED_STRING.search(source) is not None
-    )
-
-
-def sources(root: Path = PACKAGES) -> Iterator[tuple[str, str]]:
+def files() -> Iterator[tuple[str, ast.Module]]:
+    root = PACKAGES
     for base in (root / "core/daimon", root / "adapters", root / "mux"):
         for path in sorted(base.rglob("*.py")):
             rel = path.relative_to(root).as_posix()
@@ -116,13 +82,7 @@ def sources(root: Path = PACKAGES) -> Iterator[tuple[str, str]]:
                 or path.name.startswith("test_")
             ):
                 continue
-            yield rel, path.read_text()
-
-
-def files(root: Path = PACKAGES) -> Iterator[tuple[str, ast.Module]]:
-    for rel, source in sources(root):
-        if rel == "core/daimon/core/github_reviews/workers.py" or _has_raw_candidate(source, rel):
-            yield rel, ast.parse(source)
+            yield rel, ast.parse(path.read_text())
 
 
 def scan_one(path: str, tree: ast.Module) -> Counter[tuple[str, str, str]]:
@@ -267,7 +227,7 @@ def scan_one(path: str, tree: ast.Module) -> Counter[tuple[str, str, str]]:
     return result
 
 
-@cache
+@pytest.fixture(scope="module", autouse=True)
 def scan() -> Counter[tuple[str, str, str]]:
     result: Counter[tuple[str, str, str]] = Counter()
     for path, tree in files():
@@ -1514,17 +1474,8 @@ def check_table(
     )
 
 
-def test_every_key_file_turn_boundary_is_classified() -> None:
-    found = scan()
-    check_table(found, TABLE)
-
-
-def test_file_selection_is_a_superset_of_the_full_tree_scan() -> None:
-    for path, source in sources():
-        if path != "core/daimon/core/github_reviews/workers.py" and not _has_raw_candidate(
-            source, path
-        ):
-            assert not scan_one(path, ast.parse(source)), path
+def test_every_key_file_turn_boundary_is_classified(scan: Counter[tuple[str, str, str]]) -> None:
+    check_table(scan, TABLE)
 
 
 def _synthetic_table(found: Counter[tuple[str, str, str]]) -> dict[tuple[str, str, str], Row]:
@@ -1627,17 +1578,12 @@ def test_download_scope_uses_a_credential_env_mention() -> None:
         ('def f():\n    value = "ru\\\nn_turn"\n', "run_turn"),
     ],
 )
-def test_file_selection_keeps_every_ast_mention(tmp_path: Path, source: str, name: str) -> None:
-    path = tmp_path / "core/daimon/core/probe.py"
-    path.parent.mkdir(parents=True)
-    path.write_text(source)
-    found_modules = dict(files(tmp_path))
-    relative = "core/daimon/core/probe.py"
-    assert relative in found_modules
-    found = scan_one(relative, found_modules[relative])
-    row = Row(1, frozenset({"same name, not this"}), "A selected AST mention.")
-    table = {(relative, "f", name): row}
-    check_family(relative, "f", row, found, table)
+def test_ast_mentions_are_pinned(source: str, name: str) -> None:
+    path = "core/daimon/core/synthetic.py"
+    found = scan_one(path, ast.parse(source))
+    row = Row(1, frozenset({"same name, not this"}), "A synthetic AST mention.")
+    table = {(path, "f", name): row}
+    check_family(path, "f", row, found, table)
     check_table(found, table)
 
 
