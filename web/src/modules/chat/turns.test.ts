@@ -89,6 +89,30 @@ describe("a turn that loses its connection", () => {
   })
 })
 
+describe("a turn whose agent waits for helpers", () => {
+  const step = { id: "ask", label: "Ask another agent for help", status: "running" as const }
+  const astra = (status: "running" | "done") => ({ name: "Astra", title: "pricing", status })
+
+  it("shows the helpers as they change, drops the asking step, and ends without them", async () => {
+    const sid = "s-helpers"
+    hydrate(sid, { messages: [] })
+    server({
+      [`POST /api/chat/sessions/${sid}/messages`]: [() => events([
+        { type: "step", step },
+        { type: "drop", ids: ["ask"] },
+        { type: "helpers", helpers: [astra("running")], more: 2 },
+      ])],
+      [`GET /api/chat/sessions/${sid}`]: [() => json(detail([user, reply("", { streaming: true })], "3"))],
+      [`GET /api/chat/sessions/${sid}/stream`]: [() => events([{ type: "helpers", helpers: [astra("done")], more: 2 }, { type: "done", message: reply("Both agree.") }])],
+    })
+    const { result } = renderHook(() => useThread(sid))
+    void send(new QueryClient(), sid, "hi")
+    await waitFor(() => expect(result.current.messages.at(-1)).toMatchObject({ steps: [], helpers: [astra("running")], more_helpers: 2 }))
+    await waitFor(() => expect(result.current.busy).toBe(false), { timeout: 4000 })
+    expect(result.current.messages.at(-1)).toEqual(reply("Both agree."))
+  })
+})
+
 describe("a refused turn", () => {
   it("shows the server's words on the reply", async () => {
     const qc = new QueryClient()

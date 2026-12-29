@@ -43,6 +43,7 @@ from daimon.core.turn.hosted_codec import (
     display_batch,
 )
 from daimon.core.turn.io import TurnConnectionLost, TurnEvent, TurnStream
+from daimon.core.turn.outcomes import note_worker
 from daimon.core.turn.persistence import UncertainSend
 from daimon.core.turn.posture import approved_on_card
 from mux.contracts.actions import InputEvent, UserMessage, UserToolConfirmation, UserToolResult
@@ -459,6 +460,13 @@ class HostedTurnIO:
         return event if event.thread_id is None else None
 
     def _frames(self, event: Event) -> list[TurnEvent]:
+        if (
+            event.thread_id is not None
+            and event.turn_id == self._root
+            and event.native.provider == "selfhosted"
+            and event.type in ("agent.thread.started", "agent.thread.ended")
+        ):
+            note_worker(event.type, event.payload)  # the card shows a worker; the reply does not
         shown = self._shown(event)
         if shown is None or (
             event.turn_id != self._root and event.type != "session.status_terminated"

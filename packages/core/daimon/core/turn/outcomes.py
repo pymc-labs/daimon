@@ -110,6 +110,29 @@ class HelperLine:
     status: HelperAskStatus
 
 
+_WORKER_STATUS: Mapping[str, HelperAskStatus] = {
+    "completed": "done",
+    "errored": "failed",
+    "interrupted": "stopped",
+}
+
+
+def note_worker(event_type: str, data: Mapping[str, object]) -> None:
+    """Record a self-hosted worker's start or end on the turn's observation. A replayed
+    start never undoes an end, so the same events always leave the same line."""
+    if (observation := current_outcome.get()) is None:
+        return
+    thread = str(data["thread_id"])
+    line = observation.workers.get(thread)
+    if event_type == "agent.thread.started":
+        if line is None:
+            observation.workers[thread] = HelperLine("Copy", str(data["title"]), "running")
+    elif event_type == "agent.thread.ended":
+        title = line.title if line else None
+        status = _WORKER_STATUS.get(str(data["outcome"]), "failed")
+        observation.workers[thread] = HelperLine("Copy", title, status)
+
+
 def backend_label(revision: ConfigRevision | None) -> str:
     """The `provider/profile` a turn runs on; no revision is Claude's Managed Agents."""
     if revision is None:
@@ -145,6 +168,8 @@ class TurnObservation:
     the connection."""
     helpers: tuple[HelperLine, ...] = field(default=(), kw_only=True)
     """The helpers this turn's agent asked, first asked first, as they stand now."""
+    workers: dict[str, HelperLine] = field(default_factory=dict[str, HelperLine], kw_only=True)
+    """The self-hosted agent's own copies, by thread id, as `note_worker` keeps them."""
     alertable: bool = field(default=True, kw_only=True)
     """False for a turn nobody asked for (an unprompted reply): its failure is
     recorded in the outcome row but never logged as `turn.user_failure`."""

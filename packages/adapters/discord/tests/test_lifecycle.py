@@ -57,6 +57,7 @@ from daimon.core.tenant_balance import debit_amount
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.notices import render_termination_notice
+from daimon.core.turn.outcomes import HelperLine, TurnObservation
 from daimon.core.turn.prepare import ContinuityOutcome, PreparedTurn
 from daimon.core.turn.reducers import apply
 from daimon.core.turn.state import McpServerFailure, TextBlock, ToolUseBlock, TurnState
@@ -877,6 +878,12 @@ def _message_event(text: str = "I'll look that up") -> Any:
     return types.SimpleNamespace(type="agent.message", content=content)
 
 
+def _observing(*helpers: HelperLine) -> TurnObservation:
+    observation = TurnObservation(async_sessionmaker(), None, "discord")
+    observation.helpers = helpers
+    return observation
+
+
 def _make_success_state(text: str = "Hello response") -> TurnState:
     return TurnState(content=[TextBlock(kind="text", text=text)])
 
@@ -1138,6 +1145,25 @@ class TestDebounce:
         assert len(sends) == 1
         statuses = [_card(e[1]).status or "" for e in edits]
         assert [text.split("\n")[0] for text in statuses] == ["-# 12s", "-# 24s"]
+
+    async def test_helper_lines_change_while_the_agent_only_waits(self) -> None:
+        """An agent waiting on its helpers sends no events: the same turn state is
+        rendered, and the debounced edit shows the helpers as they stand."""
+        now = [100.0]
+        lc, sends, edits = _make_lifecycle(clock=lambda: now[0])
+        waiting = _running_tool_turn("wait_for_helpers")
+        observation = _observing(HelperLine("Astra", "second opinion on pricing", "running"))
+
+        with observation.activate():
+            await lc.on_render(waiting)
+            observation.helpers = (HelperLine("Astra", "second opinion on pricing", "done"),)
+            await lc.on_render(waiting)  # inside the debounce window: no write
+            now[0] += 12.0
+            await lc.on_render(waiting)
+
+        assert "⏳ Astra: second opinion on pricing" in _shown(sends[0])
+        assert len(edits) == 1, "one edit, as when nothing but the timer moves"
+        assert "☑️ Astra: second opinion on pricing" in _shown(edits[0][1])
 
     async def test_terminal_flushes_immediately_with_no_render_tick(self) -> None:
         """Terminal success bypasses on_render and the debounce entirely --
