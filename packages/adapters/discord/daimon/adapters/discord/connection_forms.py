@@ -109,7 +109,7 @@ async def _answer(
         text = connect.LINK_FOR.format(server=row.target)
         await interaction.followup.send(view=build_invite_card(text, step.link), ephemeral=True)
     elif step.text:
-        await tell_presser(interaction, step.text, fresh=step.row is not None)
+        await tell_presser(interaction, step.text)
     elif pressed_in_dm(interaction) is None:
         with suppress(discord.HTTPException):
             await interaction.delete_original_response()

@@ -173,7 +173,8 @@ Before every card update, output chunk and file, Daimon checks the person may
 still receive the answer. That check applies the server's DM switch, the
 recipient policy and the agent's rules, with no admin exemption. The first
 refusal ends delivery silently for that turn. When access ended before the reply
-began, a card says the agent can't answer and offers **Change**.
+began, a card says the agent can't answer and offers **Change**. When the lookup
+fails, Daimon says that the answer's files were not sent.
 
 ## Membership checks
 

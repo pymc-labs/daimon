@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import uuid
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
@@ -21,14 +24,29 @@ import pytest
 from daimon.adapters.slack import direct_messages as dm_module
 from daimon.adapters.slack.blockkit import ERROR_COLOR, NEUTRAL_COLOR
 from daimon.adapters.slack.runtime import new_dm_bursts
-from daimon.core.direct_messages import ColdDmNotices
+from daimon.core.authz import AgentRef, Place, Surface, build_subject
+from daimon.core.direct_messages import ColdDmNotices, DirectMessageReply, start_cold_dm
 from daimon.core.errors import TurnError
+from daimon.core.native_admins import GroupMembersCache
+from daimon.core.output_runtime import ArtifactOutputRuntime
+from daimon.core.scope import ResolvedConfig
+from daimon.core.stores.direct_messages import DirectMessageRow, set_dm_enabled
+from daimon.core.stores.dm_access import set_grant
 from daimon.core.stores.domain import Role
+from daimon.core.turn.admission import Admission, AdmissionGrant
+from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
+from daimon.testing.factories import (
+    make_account,
+    make_dm_conversation,
+    make_platform_principal,
+    make_tenant,
+)
+from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.stopped_clock import stopped_clock
+from daimon.testing.turn_fakes import deps_for
 from daimon.testing.turn_router import turn_events
-from mux.contracts.ids import Page
+from mux.contracts.ids import Page, ResourceRef
 from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma import sse_response
 from pydantic import SecretStr
@@ -729,7 +747,7 @@ async def test_a_dm_turn_takes_the_files_sent_and_delivers_the_files_saved(
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="slack")
         account = await make_account(session, tenant=tenant)
-        await _dm_conversation(
+        row = await _dm_conversation(
             session, tenant=tenant, account_id=account.id, route_key=f"{_TEAM}:D_FILES"
         )
     client = MagicMock()
@@ -742,7 +760,7 @@ async def test_a_dm_turn_takes_the_files_sent_and_delivers_the_files_saved(
     saved = _SavedFiles()
     run = ResourceRef(provider="selfhosted", kind="session", id="s1", account_scope_id="t")
     outputs = ArtifactOutputRuntime(saved, run, scope=MagicMock())  # type: ignore[arg-type]
-    reply = AsyncMock(return_value=SimpleNamespace(text="done", outputs=outputs))
+    reply = AsyncMock(return_value=SimpleNamespace(text="done", outputs=outputs, conversation=row))
     monkeypatch.setattr(dm_module, "reply_to_dm_result", reply)
     check = AsyncMock(
         side_effect=DirectMessageAccessRevoked(revoked, message=SEALED_SINCE_MESSAGE)
@@ -801,6 +819,139 @@ async def test_a_dm_turn_takes_the_files_sent_and_delivers_the_files_saved(
         assert (upload["channel"], upload["thread_ts"]) == ("D_FILES", None), "in the chat"
         assert (upload["filename"], upload["content"]) == ("report.csv", b"a,b")
         assert saved.deleted == ["out_1"], "posted once, then cleared"
+
+
+@dataclass
+class _SlackChat:
+    """A private chat with real rows, what Slack says of its person, and what reached them."""
+
+    sessions: async_sessionmaker[AsyncSession]
+    tenant_id: uuid.UUID
+    deps: TurnDeps
+    admission: Admission
+    client: MagicMock
+    group: dict[str, Any]
+
+    async def start(self, *, instead_of: str | None = None) -> DirectMessageRow:
+        row = await start_cold_dm(
+            self.deps, self.admission, tenant_id=self.tenant_id, workspace_id=_TEAM,
+            platform="slack", route_key=f"{_TEAM}:D_FILES", channel_id="D_FILES",
+            external_user_id="U1", expected_scope_id=instead_of,
+        )  # fmt: skip
+        assert row is not None, "the chat moved to this conversation"
+        return row
+
+    async def deliver(self, row: DirectMessageRow) -> tuple[int, list[str]]:
+        """Send the files of an answer in `row`: how many went out, and what was said."""
+        self.client.files_upload_v2 = AsyncMock(return_value={"ok": True, "files": [{"id": "F1"}]})
+        self.client.chat_postMessage = AsyncMock(return_value={"ok": True, "ts": "5.1"})
+        grant = AdmissionGrant(
+            tenant_id=self.tenant_id,
+            subject=build_subject(is_admin=False, platform_user_id="U1", verified_membership=True),
+            surface=Surface.DM,
+            turn_place=Place(),
+            agent=AgentRef.of("daimon"),
+            run_place=Place(),
+            channel_id=row.channel_id,
+            thread_id=row.scope_id,
+            is_dm=True,
+            cold_dm=True,
+            human_invocation=True,
+        )
+        run = ResourceRef(provider="selfhosted", kind="session", id="s1", account_scope_id="t")
+        outputs = ArtifactOutputRuntime(_SavedFiles(), run, scope=MagicMock())  # type: ignore[arg-type]
+        answered = httpx.MockTransport(lambda _request: httpx.Response(200, json=self.group))
+        async with httpx.AsyncClient(transport=answered) as http:
+            await dm_module._deliver_files(  # pyright: ignore[reportPrivateUsage]
+                MagicMock(
+                    sessionmaker=self.sessions,
+                    turn_deps=self.deps,
+                    group_members=GroupMembersCache(),
+                    http_client=http,
+                ),
+                self.client,
+                DirectMessageReply(text="done", conversation=row, grant=grant, outputs=outputs),
+                team_id=_TEAM,
+                channel_id="D_FILES",
+                thread={},
+            )
+        said = [shown_text(call.kwargs) for call in self.client.chat_postMessage.await_args_list]
+        return self.client.files_upload_v2.await_count, said
+
+
+@pytest.fixture
+async def slack_chat(db_session_factory: async_sessionmaker[AsyncSession]) -> _SlackChat:
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="slack", workspace_id=_TEAM)
+        person = await make_platform_principal(
+            session, platform="slack", external_id="U1", tenant=tenant
+        )
+        await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
+    client = MagicMock(token="xoxb-test")
+    client.users_info = AsyncMock(return_value={"user": {"id": "U1", "team_id": _TEAM}})
+    return _SlackChat(
+        db_session_factory,
+        tenant.id,
+        deps_for(None, db_session_factory),
+        Admission(
+            account_id=person.account_id,
+            agent=ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id),
+            environment=ma_environment(id="env_1", name="default", tenant_id=tenant.id),
+            config=ResolvedConfig(agent_name="daimon", environment_name="default"),
+        ),
+        client,
+        {"ok": True, "users": ["U1"]},
+    )
+
+
+_LEFT = {"user": {"id": "U1", "team_id": _TEAM, "deleted": True}}
+_UNSENT = (
+    "I couldn't check that you're still in this workspace, so this answer's files weren't sent."
+    "\n\nAsk for them again in a minute."
+)
+
+
+@pytest.mark.parametrize(
+    ("slack_says", "group", "sent", "said"),
+    [
+        (None, None, 1, []),
+        (_LEFT, None, 0, []),
+        (TimeoutError(), None, 0, [_UNSENT]),
+        (None, {"ok": True, "users": ["U1"]}, 1, []),
+        (None, {"ok": True, "users": ["U2"]}, 0, []),
+        (None, {"ok": False, "error": "fatal_error"}, 0, [_UNSENT]),
+    ],
+    ids=["member", "left", "no_answer", "in_the_group", "not_in_the_group", "group_unknown"],
+)
+async def test_an_answers_files_go_out_while_slack_still_admits_the_person(
+    slack_chat: _SlackChat,
+    slack_says: dict[str, Any] | Exception | None,
+    group: dict[str, Any] | None,
+    sent: int,
+    said: list[str],
+) -> None:
+    """Asked of Slack before the file, with the user group an admin limited the agent to."""
+    row = await slack_chat.start()
+    if slack_says is not None:
+        slack_chat.client.users_info.side_effect = [slack_says]
+    if group is not None:
+        slack_chat.group = group
+        async with slack_chat.sessions.begin() as session:
+            await set_grant(
+                session, tenant_id=slack_chat.tenant_id, agent_name="daimon", who="listed",
+                user_ids=[], group_ids=["S1"], set_by=None, now=datetime.now(UTC),
+            )  # fmt: skip
+    assert await slack_chat.deliver(row) == (sent, said)
+
+
+async def test_replacing_the_chat_ends_only_a_reply_under_way(slack_chat: _SlackChat) -> None:
+    """A finished answer's files still arrive after the person started another conversation;
+    nothing more of a reply under way goes out."""
+    row = await slack_chat.start()
+    await slack_chat.start(instead_of=row.scope_id)
+    assert await slack_chat.deliver(row) == (1, [])
+    under_way = row.model_copy(update={"claimed_at": datetime.now(UTC)})
+    assert await slack_chat.deliver(under_way) == (0, [])
 
 
 async def test_a_steered_message_with_a_file_carries_its_link(

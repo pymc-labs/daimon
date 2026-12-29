@@ -36,6 +36,7 @@ from daimon.adapters.discord.checks import (
 from daimon.adapters.discord.commands.cold_dm_views import (
     AgentPicker,
     AgentRow,
+    bold,
     change_card,
     identity_card,
     named,
@@ -51,6 +52,7 @@ from daimon.adapters.discord.context import (
 from daimon.adapters.discord.document_versions import SweepOwner
 from daimon.adapters.discord.feedback_seed import seed_feedback_reactions
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
+from daimon.adapters.discord.names import server_name
 from daimon.adapters.discord.press import tell_presser
 from daimon.adapters.discord.private_answer import PrivateOffers
 from daimon.adapters.discord.reactions import remove_own_reaction
@@ -81,6 +83,7 @@ from daimon.core.direct_messages import (
     admit_cold_dm,
     cold_dm_text,
     dm_permission_text,
+    files_unsent_message,
     load_dm_access_policy,
     reply_to_dm_result,
     require_dm_delivery,
@@ -176,9 +179,11 @@ _DM_FAILURES = (
     SQLAlchemyError,
 )
 _NOT_STARTED = "I couldn't start a conversation."
-_NOT_CHECKED = "I couldn't check that you're still in the server."
 _DISCOVERY_FAILURE_NOTICE = f"{_NOT_STARTED}\n\nSend your message again in a minute."
-_MEMBERSHIP_NOTICE = f"{_NOT_CHECKED}\n\nSend your message again in a minute."
+#: Names no server: the one that didn't answer may not be theirs.
+_SERVERS_UNCHECKED_NOTICE = (
+    "I couldn't check which servers you're in.\n\nSend your message again in a minute."
+)
 _REPLY_FAILED_NOTICE = (
     "Something went wrong, so your message wasn't answered.\n\nSend it again in a minute."
 )
@@ -246,6 +251,10 @@ class _PendingSelection:
     @property
     def drop_notice(self) -> str:
         return f"{self.refusal}\n\n{_DROPPED_NOTICE}" if self.refusal else _DROPPED_NOTICE
+
+
+def _not_checked(server: str) -> str:
+    return f"I couldn't check that you're still in {bold(server)}."
 
 
 def _error_text(exc: Exception, fallback: str, *, settings: Settings) -> str:
@@ -611,7 +620,7 @@ class DirectMessageCog(commands.Cog):
         if self._unloaded:
             return None
         if unknown:
-            await self._post(message, notice_card(_MEMBERSHIP_NOTICE))
+            await self._post(message, notice_card(_SERVERS_UNCHECKED_NOTICE))
             return None
         if not admitted and not asking:
             self._suppress(message, "no_eligible_tenant")
@@ -663,7 +672,7 @@ class DirectMessageCog(commands.Cog):
                 tenant, message, agent=row.agent, tell_failure=tell_failure
             )
             if found.unknown:
-                await tell_failure(_NOT_CHECKED)
+                await tell_failure(_not_checked(row.server))
             if found.admission is None:
                 return
             started = await self._start(
@@ -789,8 +798,7 @@ class DirectMessageCog(commands.Cog):
         )
 
     def _server_name(self, workspace_id: str) -> str:
-        guild = self.bot.get_guild(int(workspace_id))
-        return guild.name if guild else workspace_id
+        return server_name(self.bot, workspace_id) or "an unavailable server"
 
     async def _who(self, conversation: DirectMessageRow) -> tuple[str | None, str, str]:
         """Who answers `conversation`, not the server's default: the agent's id, name and server."""
@@ -1139,7 +1147,7 @@ class DirectMessageCog(commands.Cog):
             if found.failed:
                 return
             if found.unknown:
-                await tell_failure(_NOT_CHECKED)
+                await tell_failure(_not_checked(row.server))
                 return
             if tenant is None or found.admission is None:
                 await close(f"{who} can't answer your DMs right now.\n\n{_CHANGE_AGAIN}")
@@ -1295,7 +1303,7 @@ class DirectMessageCog(commands.Cog):
             if found.agents:
                 return None
             if found.unknown:
-                await tell_failure(_NOT_CHECKED)
+                await tell_failure(_not_checked(self._server_name(tenant.external_id)))
             elif found.admission is not None:
                 started = await self._start(
                     request, tenant, found.admission, expected_scope_id=current.scope_id
@@ -2152,7 +2160,9 @@ class DirectMessageCog(commands.Cog):
                 return  # they switched away, or it was sealed and that said so itself
             await self._post(
                 message,
-                notice_card(_MEMBERSHIP_NOTICE) if unknown else change_card(_REFUSED_NOTICE),
+                notice_card(self._unchecked(conversation))
+                if unknown
+                else change_card(_REFUSED_NOTICE),
             )
 
     async def _end_continued(
@@ -2202,13 +2212,47 @@ class DirectMessageCog(commands.Cog):
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
 
+    def _unchecked(self, conversation: DirectMessageRow) -> str:
+        said = _not_checked(self._server_name(conversation.workspace_id))
+        return f"{said}\n\nSend your message again in a minute."
+
+    async def _tell_files_unsent(
+        self,
+        message: discord.Message | _DmRequest,
+        conversation: DirectMessageRow,
+        card: DiscordTurnLifecycle | None,
+    ) -> None:
+        """Say under the answer that its files did not come."""
+        answer = card.answer_message if card is not None else None
+        reference = (
+            discord.MessageReference(
+                message_id=answer.message_id,
+                channel_id=message.channel.id,
+                fail_if_not_exists=False,
+            )
+            if answer is not None
+            else discord.utils.MISSING
+        )
+        with contextlib.suppress(discord.HTTPException):
+            await message.channel.send(
+                view=notice_card(
+                    files_unsent_message(bold(self._server_name(conversation.workspace_id)))
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
+                reference=reference,
+            )
+
     def _deliver_files(
         self,
         message: discord.Message | _DmRequest,
         reply: DirectMessageReply,
         card: DiscordTurnLifecycle | None,
     ) -> None:
-        """Send the turn's saved files to the DM, rechecking access before each one."""
+        """Send the turn's saved files to the DM, rechecking access before each one.
+
+        The reply is finished, so its card takes the same check: `still_allowed` ends with
+        the claim, and would keep the files off the answer they belong to.
+        """
         assert isinstance(message.channel, discord.DMChannel)
         outputs = reply.outputs
         if outputs is None:
@@ -2216,17 +2260,30 @@ class DirectMessageCog(commands.Cog):
         runtime = self.bot.runtime
         person = str(message.author.id)
 
-        async def may_post() -> bool:
+        async def still_theirs() -> None:
             policy = env_dm_policy(
                 runtime.settings.direct_message_policies, reply.conversation.tenant_id
             )
             if not policy.allows(person):
                 self._suppress(message, "delivery_recipient_revoked")
-                return False
+                raise AdmissionDenied(reason="invoker_not_allowed")
             try:
                 await require_dm_delivery(runtime.turn_deps, reply)
             except DirectMessageAccessRevoked as exc:
                 await self._suppress_revoked(message, exc)
+                if isinstance(exc, DirectMessageMembershipUnknown):
+                    await self._tell_files_unsent(message, reply.conversation, card)
+                raise AdmissionDenied(reason="invoker_not_allowed") from exc
+
+        # One refusal ends the delivery, and is told once.
+        delivery = OutputAuthorization(still_theirs)
+        if card is not None:
+            card.set_output_authorization(delivery)
+
+        async def may_post() -> bool:
+            try:
+                await delivery.check()
+            except AdmissionDenied:
                 return False
             return True
 
@@ -2558,10 +2615,10 @@ class DirectMessageCog(commands.Cog):
                     return False
                 with contextlib.suppress(discord.HTTPException):
                     if current is not None and current.message_ref is not None:
-                        await current.end_card(_MEMBERSHIP_NOTICE)
+                        await current.end_card(self._unchecked(conversation))
                     else:
                         await message.channel.send(
-                            view=notice_card(_MEMBERSHIP_NOTICE),
+                            view=notice_card(self._unchecked(conversation)),
                             allowed_mentions=discord.AllowedMentions.none(),
                         )
                 return False

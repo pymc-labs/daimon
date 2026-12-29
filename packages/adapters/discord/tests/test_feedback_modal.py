@@ -181,6 +181,7 @@ async def test_in_a_dm_the_thanks_replaces_the_button_that_opened_the_form(
         side_effect=lambda *a, **k: interaction.response.is_done.configure_mock(return_value=True)
     )
     interaction.response.is_done = MagicMock(return_value=False)
+    interaction.original_response = AsyncMock(return_value=interaction.message)
     interaction.edit_original_response = AsyncMock()
 
     await modal.on_submit(interaction)

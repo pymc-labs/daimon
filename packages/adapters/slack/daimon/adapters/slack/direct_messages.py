@@ -45,9 +45,11 @@ from daimon.core.direct_messages import (
     SEALED_SINCE_MESSAGE,
     ColdDmNotices,
     DirectMessageAccessRevoked,
+    DirectMessageMembershipUnknown,
     DirectMessageReply,
     admit_cold_dm,
     cold_dm_text,
+    files_unsent_message,
     is_sealed_slack_message,
     reply_to_dm_result,
     require_dm_delivery,
@@ -139,6 +141,8 @@ def _error_message(exc: Exception, *, settings: Settings, team_id: str) -> str:
     """
     if isinstance(exc, DirectMessageAccessRevoked) and exc.reason == "source_sealed":
         return SEALED_SINCE_MESSAGE
+    if isinstance(exc, DirectMessageMembershipUnknown):
+        return files_unsent_message("this workspace")
     if isinstance(exc, SlackApiError):
         code = exc.response.get("error")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # SlackApiError.response is untyped
         if code in _SCOPE_ERRORS:
@@ -170,8 +174,9 @@ async def _live_role(
         or user.get("is_bot")
         or user.get("is_stranger")
     ):
-        raise UserFacingError(
-            "Only current members of this workspace can use its DM conversations."
+        raise DirectMessageAccessRevoked(
+            "not_a_member",
+            message="Only current members of this workspace can use its DM conversations.",
         )
     return (
         Role.ADMIN
@@ -752,13 +757,34 @@ async def _deliver_files(
     """Send the files the turn saved to the private chat, rechecking access before each."""
     if reply.outputs is None:
         return
+    person = reply.conversation.external_user_id
+    told = False
+
+    async def live_groups() -> frozenset[str]:
+        """The groups of the person, whom Slack still lists as a member."""
+        try:
+            await _live_role(client, user_id=person, team_id=team_id)
+        except (SlackApiError, aiohttp.ClientError, TimeoutError) as exc:
+            raise DirectMessageMembershipUnknown from exc
+        groups = await lookup_dm_groups(
+            runtime.sessionmaker,
+            tenant_id=reply.conversation.tenant_id,
+            user_id=person,
+            groups=user_group_lookup(runtime, client, team_id=team_id),
+        )
+        if groups is None:
+            raise DirectMessageMembershipUnknown
+        return groups
 
     async def may_post() -> bool:
+        nonlocal told
         try:
-            await require_dm_delivery(runtime.turn_deps, reply)
+            await require_dm_delivery(runtime.turn_deps, reply, member_groups=await live_groups())
         except DirectMessageAccessRevoked as exc:
             log.info("slack.dm.output_suppressed", reason=exc.reason)
-            if exc.reason == "source_sealed":
+            unknown = isinstance(exc, DirectMessageMembershipUnknown)
+            if (unknown or exc.reason == "source_sealed") and not told:
+                told = True
                 await _tell_failure(
                     runtime, client, exc, team_id=team_id, channel_id=channel_id, thread=thread
                 )

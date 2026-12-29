@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import daimon.adapters.discord as adapter
 import discord
@@ -31,7 +31,7 @@ async def test_a_card_in_a_dm_takes_the_line_and_keeps_its_buttons() -> None:
     first = press(posted(view=approval()))
     await tell_presser(first, "That run already ended.")
 
-    view = first.response.edit_message.await_args.kwargs["view"]
+    view = first.edit_original_response.await_args.kwargs["view"]
     assert component_text(view.to_components()) == ["Delete the file?", "That run already ended."]
     assert [i.custom_id for i in view.walk_children() if isinstance(i, discord.ui.Button)] == [
         "approve:1"
@@ -48,12 +48,12 @@ async def test_a_card_in_a_dm_takes_the_line_and_keeps_its_buttons() -> None:
 async def test_a_plain_message_in_a_dm_takes_the_line_and_only_the_last_one() -> None:
     first = press(posted(content="## Send the report?"))
     await tell_presser(first, "That didn't work.")
-    once = first.response.edit_message.await_args.kwargs
+    once = first.edit_original_response.await_args.kwargs
     assert "view" not in once, "an edit that names no view leaves the buttons"
 
     second = press(posted(content=once["content"]))
     await tell_presser(second, "Pick a date first.")
-    twice = second.response.edit_message.await_args.kwargs["content"]
+    twice = second.edit_original_response.await_args.kwargs["content"]
     assert (
         twice.replace("\N{INVISIBLE SEPARATOR}", "") == "## Send the report?\n\nPick a date first."
     )
@@ -62,29 +62,33 @@ async def test_a_plain_message_in_a_dm_takes_the_line_and_only_the_last_one() ->
 async def test_a_finished_form_says_so_and_the_message_loses_its_buttons() -> None:
     card = press(posted(view=approval()))
     await tell_presser(card, "Thanks for the feedback.", done=True)
-    view = card.response.edit_message.await_args.kwargs["view"]
+    view = card.edit_original_response.await_args.kwargs["view"]
     assert component_text(view.to_components()) == ["Delete the file?", "Thanks for the feedback."]
     assert not [i for i in view.walk_children() if isinstance(i, discord.ui.Button)]
 
     plain = press(posted(content="## Send the report?"))
     await tell_presser(plain, "Sent.", done=True)
-    assert plain.response.edit_message.await_args.kwargs["view"] is None
+    assert plain.edit_original_response.await_args.kwargs["view"] is None
 
 
-async def test_a_press_that_redrew_the_card_puts_the_line_under_the_new_one() -> None:
-    old = approval()
-    redrawn = card_view("Delete the other file?")
-    it = press(posted(view=old), acknowledged=True)
-    it.original_response = AsyncMock(return_value=posted(view=redrawn))
-    await tell_presser(it, "That didn't work.", fresh=True)
+@pytest.mark.parametrize("acknowledged", [False, True])
+async def test_a_card_that_changed_since_the_press_does_not_get_its_old_words_back(
+    acknowledged,
+) -> None:
+    """Approve and then Deny, before the first answer shows: the second finds an old card."""
+    it = press(posted(view=approval()), acknowledged=acknowledged)
+    it.original_response.return_value = posted(view=card_view("Approved"))
+    await tell_presser(it, "This was already answered.")
+    it.response.edit_message.assert_not_awaited()
     view = it.edit_original_response.await_args.kwargs["view"]
-    assert component_text(view.to_components()) == ["Delete the other file?", "That didn't work."]
+    assert component_text(view.to_components()) == ["Approved", "This was already answered."]
+    assert not [i for i in view.walk_children() if isinstance(i, discord.ui.Button)]
 
 
 async def test_a_question_that_ran_out_of_time_says_so_in_a_dm_and_not_in_a_server() -> None:
     dm = press(posted(view=approval()))
     await tell_expired(dm, "This request has ended.")
-    view = dm.response.edit_message.await_args.kwargs["view"]
+    view = dm.edit_original_response.await_args.kwargs["view"]
     assert component_text(view.to_components()) == [
         "Delete the file?",
         "**Not answered in time.**\nAsk again if it still matters.",
@@ -110,7 +114,7 @@ async def test_a_server_press_and_a_command_get_a_private_notice(acknowledged) -
 async def test_a_server_message_only_the_presser_sees_takes_the_line() -> None:
     it = press(posted(view=approval()), guild_id=77)
     await tell_presser(it, "Try that again.", theirs=True)
-    view = it.response.edit_message.await_args.kwargs["view"]
+    view = it.edit_original_response.await_args.kwargs["view"]
     assert component_text(view.to_components()) == ["Delete the file?", "Try that again."]
     it.response.send_message.assert_not_awaited()
 

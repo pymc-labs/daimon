@@ -36,7 +36,7 @@ from daimon.core.stores.thread_agent_bindings import get_binding
 from daimon.core.turn.admission import Admission, AdmissionGrant
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn_queue import TurnQueue
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.turn_fakes import deps_for
 from mux.contracts.ids import Scope
@@ -63,8 +63,8 @@ class Screen:
         self.edits.append((message_id, view))
         return SimpleNamespace(id=message_id)
 
-    def view(self, message_id=888):
-        return [view for at, view in self.edits if at == message_id][-1]
+    def view(self, message_id=888, before=None):
+        return [before, *(view for at, view in self.edits if at == message_id)][-1]
 
     def said(self, message_id=888):
         """Every text the message showed, in order."""
@@ -141,6 +141,9 @@ async def setup(db_session_factory, monkeypatch, count=1):
         for index in range(count):
             tenant = await make_tenant(session, workspace_id=str(700000101 + index))
             account = await make_account(session, tenant=tenant)
+            await make_platform_principal(
+                session, platform="discord", external_id="999", tenant=tenant, account=account
+            )
             await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
             await set_dm_agent_name(session, tenant_id=tenant.id, agent_name=f"private-{index}")
             tenants.append(tenant)
@@ -290,7 +293,8 @@ def interaction(message_id=888, user=999, route=555, channel=None, guild_id=None
     it.channel = channel if channel is not None else dm_channel(route)
     it.channel.id = route
     it.channel_id = route
-    it.message = None if message_id is None else card_message(message_id, change_card("A card"))
+    posted = change_card("A card")
+    it.message = None if message_id is None else card_message(message_id, posted)
     answered = []
     it.response.is_done = lambda: bool(answered)
     screen = getattr(it.channel, "screen", None)
@@ -307,11 +311,15 @@ def interaction(message_id=888, user=999, route=555, channel=None, guild_id=None
     async def edit(*, view, **_):
         return await screen.put(COMMAND if message_id is None else message_id, view)
 
+    async def now():
+        return card_message(message_id, screen.view(message_id, posted))
+
     it.response.defer = AsyncMock(side_effect=quietly)
     it.response.send_message = AsyncMock(side_effect=quietly)
     it.response.send_modal = AsyncMock(side_effect=quietly)
     it.response.edit_message = AsyncMock(side_effect=respond)
     it.edit_original_response = AsyncMock(side_effect=edit)
+    it.original_response = AsyncMock(side_effect=now)
     it.followup = MagicMock()
     it.followup.send = AsyncMock()
     return it
@@ -506,6 +514,14 @@ async def test_generic_notice_does_not_skip_later_eligible_discovery(
     )
 
 
+def _unchecked(tenant):
+    """What a person is told when their conversation's server can't be asked about them."""
+    server = f"**Server {tenant.external_id}**"
+    return (
+        f"I couldn't check that you're still in {server}.\n\nSend your message again in a minute."
+    )
+
+
 @pytest.mark.parametrize("checkpoint", ["discovery", "admission"])
 async def test_unknown_prevents_assuming_only_verified_candidate(
     db_session_factory, monkeypatch, checkpoint
@@ -524,7 +540,7 @@ async def test_unknown_prevents_assuming_only_verified_candidate(
         monkeypatch.setattr(module, "admit_cold_dm", unverified)
     msg = message()
     await cog.on_message(msg)
-    assert sent_text(msg.channel.send.await_args) == module._MEMBERSHIP_NOTICE
+    assert sent_text(msg.channel.send.await_args) == module._SERVERS_UNCHECKED_NOTICE
     assert not any(msg.channel.send.await_args.kwargs["allowed_mentions"].to_dict().values())
     reply.assert_not_awaited()
     assert await conversation(db_session_factory) is None
@@ -612,7 +628,7 @@ async def test_unavailable_or_revoked_active_conversation_never_discovers_other_
     msg.channel.send.assert_awaited_once()
     said = sent_text(msg.channel.send.await_args)
     if membership is None:
-        assert said == module._MEMBERSHIP_NOTICE
+        assert said == _unchecked(tenants[0])
     else:
         assert said == module._REFUSED_NOTICE  # which names no server
         view = msg.channel.send.await_args.kwargs["view"]
@@ -624,7 +640,7 @@ async def test_unavailable_or_revoked_active_conversation_never_discovers_other_
 async def test_membership_refusal_ends_the_posted_dm_card_without_a_second_message(
     db_session_factory, monkeypatch
 ):
-    cog, _, _, reply = await setup(db_session_factory, monkeypatch)
+    cog, tenants, _, reply = await setup(db_session_factory, monkeypatch)
     monkeypatch.setattr(module, "debounce_seconds", AsyncMock(return_value=0.0))
     await cog.on_message(message())
     row = await conversation(db_session_factory)
@@ -654,7 +670,7 @@ async def test_membership_refusal_ends_the_posted_dm_card_without_a_second_messa
     assert cards[0].ended
     edited = asked.channel.send.return_value.edit
     edited.assert_awaited_once()
-    assert sent_text(edited.await_args) == module._MEMBERSHIP_NOTICE
+    assert sent_text(edited.await_args) == _unchecked(tenants[0])
 
 
 async def test_switch_creates_empty_scope_without_replaying_text(db_session_factory, monkeypatch):
@@ -1155,14 +1171,16 @@ async def test_a_dm_answer_is_a_new_message_that_never_mentions_the_asker(
 async def _new_in_thread(db_session_factory, monkeypatch, *, enabled: bool, owner_id: int):
     """Run /new in a thread of the first server, with the caller's live session there."""
     from daimon.core.features.service import set_workspace_feature
+    from daimon.core.stores.identity import find_platform_principal
     from daimon.core.stores.thread_sessions import get_thread_session_by_id
-    from daimon.testing.factories import make_platform_principal, make_thread_session
+    from daimon.testing.factories import make_thread_session
 
     cog, tenants, *_ = await setup(db_session_factory, monkeypatch)
     async with db_session_factory.begin() as session:
-        principal = await make_platform_principal(
-            session, platform="discord", external_id="999", tenant=tenants[0]
+        principal = await find_platform_principal(
+            session, tenant_id=tenants[0].id, platform="discord", external_id="999"
         )
+        assert principal is not None, "setup made them"
         row = await make_thread_session(
             session,
             tenant=tenants[0],

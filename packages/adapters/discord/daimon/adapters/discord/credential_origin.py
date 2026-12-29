@@ -96,7 +96,6 @@ async def resolve_credential_target(
         await tell_presser(
             interaction,
             "I couldn't verify this agent. Nothing was saved; please try submitting again.",
-            fresh=True,
         )
         return None
     if agent is None:
@@ -104,7 +103,6 @@ async def resolve_credential_target(
             interaction,
             "This request's agent no longer exists. Nothing was saved. "
             "Ask Daimon for a new request for the intended agent.",
-            fresh=True,
         )
         return None
     if await refuse_if_pinned_elsewhere(interaction, runtime=runtime, row=row, agent=agent):
@@ -129,5 +127,5 @@ async def refuse_if_pinned_elsewhere(
         )
     if refusal is None:
         return False
-    await tell_presser(interaction, refusal, fresh=True)
+    await tell_presser(interaction, refusal)
     return True

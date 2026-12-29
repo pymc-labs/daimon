@@ -614,6 +614,7 @@ async def _sent_in_a_dm(bot: Any, form: discord.ui.Modal, item: Any) -> discord.
     interaction.guild_id = None
     offer = card_view("Need help with this answer?", controls=card_rows([item]))
     interaction.message = posted(view=offer)
+    interaction.original_response = AsyncMock(return_value=interaction.message)
     await form.on_submit(interaction)
     interaction.followup.send.assert_not_awaited()
     return interaction.edit_original_response.await_args.kwargs["view"]

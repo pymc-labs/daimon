@@ -200,6 +200,10 @@ async def active(harness):
         )
 
 
+def _not_checked(tenant):
+    return f"I couldn't check that you're still in **Server {tenant.external_id}**."
+
+
 def answers(msg):
     """Answers the person saw: a plain text send, under the turn's card when there is one."""
     return [
@@ -406,7 +410,7 @@ async def test_waiting_messages_follow_only_the_selected_scope(real_dm, monkeypa
         if outcome == "expired":
             assert said == module._UNANSWERED_NOTICE
         elif outcome in ("cancelled", "unconfirmed", "stopped"):
-            assert said.startswith(module._NOT_CHECKED)
+            assert said.startswith(_not_checked(target))
             assert said.endswith(module._DROPPED_NOTICE)
         else:
             assert said == module._DROPPED_NOTICE
@@ -545,7 +549,7 @@ async def test_message_arriving_during_a_failed_pick_is_not_sent(real_dm, monkey
     assert question.endswith(module._DROPPED_NOTICE)
     assert real_dm.fetch.await_args.args[1] == target.external_id
     if cancelled:  # the burst ended first, before the pick could say so
-        assert said == [module._DROPPED_NOTICE] and question.startswith(module._NOT_CHECKED)
+        assert said == [module._DROPPED_NOTICE] and question.startswith(_not_checked(target))
     else:
         assert not said
 

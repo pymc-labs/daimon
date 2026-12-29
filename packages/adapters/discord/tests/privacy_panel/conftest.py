@@ -148,6 +148,7 @@ def _make_press(
     }
     channel = MagicMock(spec=discord.DMChannel)
     it.message = data and discord.Message(state=MagicMock(), channel=channel, data=data)
+    it.original_response = AsyncMock(return_value=it.message)
     return it
 
 
