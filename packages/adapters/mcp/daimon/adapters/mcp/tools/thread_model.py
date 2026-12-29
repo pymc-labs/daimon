@@ -38,6 +38,7 @@ from daimon.core.stores import agent_backends
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.thread_model_switch import (
     ThreadPick,
+    agent_pick,
     moves_conversation,
     pick_thread,
     preview_thread_pick,
@@ -220,35 +221,26 @@ async def asking_pick(runtime: McpRuntime, auth: AuthIdentity, origin: TurnOrigi
         capture_source=partial(_capture_backend_source, runtime, auth, origin),
         deployment=runtime.settings,
     )
-    try:
-        agent = await channel_backend.load_backend_agent(
-            runtime.client,
-            runtime.session_factory,
-            tenant_id=auth.tenant_id,
-            agent_name=origin.responder_name,
-        )
-    except channel_backend.AgentBackendRefused as exc:
-        line, _action = refusal_card(exc)
-        raise ToolError(f"{line} Nothing changed.") from exc
-    if agent.agent_id != derive_agent_uuid(
-        tenant_id=auth.tenant_id, ma_agent_id=origin.responder_ma_agent_id
-    ):
-        raise ToolError("This conversation's agent changed. Nothing changed.")
     actor = channel_backend.BackendActor(
         tenant_id=auth.tenant_id,
         account_id=auth.account_id,
         subject=mcp_subject(auth, is_admin=auth.admin_for(DelegatedAction.AGENT_SETTINGS)),
     )
-    return ThreadPick(
-        service=service,
-        sessionmaker=runtime.session_factory,
-        settings=runtime.settings,
-        agent=agent,
-        actor=actor,
-        ma_agent_id=origin.responder_ma_agent_id,
-        platform=origin.platform,
-        platform_user_id=auth.platform_user_id,
-    )
+    try:
+        return await agent_pick(
+            service=service,
+            anthropic=runtime.client,
+            sessionmaker=runtime.session_factory,
+            settings=runtime.settings,
+            actor=actor,
+            agent_name=origin.responder_name,
+            ma_agent_id=origin.responder_ma_agent_id,
+            platform=origin.platform,
+            platform_user_id=auth.platform_user_id,
+        )
+    except channel_backend.AgentBackendRefused as exc:
+        line, _action = refusal_card(exc)
+        raise ToolError(f"{line} Nothing changed.") from exc
 
 
 async def _catalog_model(

@@ -112,12 +112,36 @@ async def thread_pick_for(
     answering = roster.answering
     if answering is None:
         return None
-    agent = await load_backend_agent(
-        anthropic, sessionmaker, tenant_id=actor.tenant_id, agent_name=answering.name
+    return await agent_pick(
+        service=service,
+        anthropic=anthropic,
+        sessionmaker=sessionmaker,
+        settings=settings,
+        actor=actor,
+        agent_name=answering.name,
+        ma_agent_id=answering.ma_agent_id,
+        platform=platform,
+        platform_user_id=platform_user_id,
     )
-    if agent.agent_id != derive_agent_uuid(
-        tenant_id=actor.tenant_id, ma_agent_id=answering.ma_agent_id
-    ):
+
+
+async def agent_pick(
+    *,
+    service: AgentBackendService,
+    anthropic: AsyncAnthropic,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    settings: Settings | None,
+    actor: BackendActor,
+    agent_name: str,
+    ma_agent_id: str,
+    platform: str,
+    platform_user_id: str | None = None,
+) -> ThreadPick:
+    """The pick for the named agent; refuses when that name no longer holds `ma_agent_id`."""
+    agent = await load_backend_agent(
+        anthropic, sessionmaker, tenant_id=actor.tenant_id, agent_name=agent_name
+    )
+    if agent.agent_id != derive_agent_uuid(tenant_id=actor.tenant_id, ma_agent_id=ma_agent_id):
         raise AgentBackendRefused("agent_not_found")
     return ThreadPick(
         service=service,
@@ -125,7 +149,7 @@ async def thread_pick_for(
         settings=settings,
         agent=agent,
         actor=actor,
-        ma_agent_id=answering.ma_agent_id,
+        ma_agent_id=ma_agent_id,
         platform=platform,
         platform_user_id=platform_user_id,
     )

@@ -53,7 +53,6 @@ from daimon.core.channel_backend import (
     AgentBackendRefused,
     AnsweringAgent,
     BackendActor,
-    load_backend_agent,
     make_backend_service,
 )
 from daimon.core.config import load_turn_settings
@@ -62,7 +61,6 @@ from daimon.core.context_prompt import TurnContext
 from daimon.core.errors import UserFacingError
 from daimon.core.helper_folder import clean_path, folder_commands
 from daimon.core.helper_spend import UNPRICED, HelperBudget, HelperPrice, helper_price
-from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.media.filenames import sanitize_title
 from daimon.core.media.files import WorkspaceFile
@@ -101,7 +99,12 @@ from daimon.core.stores.domain import (
 from daimon.core.stores.helper_folder import FolderAccess, FolderFullError, LinkEndedError
 from daimon.core.stores.turn_origins import get_active_origin, mark_serving_helpers
 from daimon.core.temporary_helpers import HelperMaker, HelperRefused, helper_maker
-from daimon.core.thread_model_switch import ThreadPick, clear_helper_model, pick_helper_model
+from daimon.core.thread_model_switch import (
+    ThreadPick,
+    agent_pick,
+    clear_helper_model,
+    pick_helper_model,
+)
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.admission import Admission, AdmitRequest, HelperCall
 from daimon.core.turn.ceiling import turn_deadline
@@ -568,37 +571,28 @@ class _Desk:
         assert admission.grant is not None, "an admitted turn keeps its grant"
         subject = admission.grant.subject
         try:
-            agent = await load_backend_agent(
-                deps.anthropic,
-                deps.sessionmaker,
-                tenant_id=request.tenant_id,
+            return await agent_pick(
+                service=make_backend_service(
+                    deps.sessionmaker,
+                    deps.settings.turn if deps.settings is not None else load_turn_settings(),
+                    capture_source=backend_capture.for_agent(
+                        deps, account_id=admission.account_id, subject=subject
+                    ),
+                    deployment=deps.settings,
+                ),
+                anthropic=deps.anthropic,
+                sessionmaker=deps.sessionmaker,
+                settings=deps.settings,
+                actor=BackendActor(
+                    tenant_id=request.tenant_id, account_id=admission.account_id, subject=subject
+                ),
                 agent_name=asking.responder_name,
+                ma_agent_id=asking.responder_ma_agent_id,
+                platform=request.platform,
+                platform_user_id=request.external_user_id,
             )
-            if agent.agent_id != derive_agent_uuid(
-                tenant_id=request.tenant_id, ma_agent_id=asking.responder_ma_agent_id
-            ):
-                raise AgentBackendRefused("agent_not_found")
         except AgentBackendRefused as error:
             raise HelperRefused(refusal_card(error)[0]) from error
-        return ThreadPick(
-            service=make_backend_service(
-                deps.sessionmaker,
-                deps.settings.turn if deps.settings is not None else load_turn_settings(),
-                capture_source=backend_capture.for_agent(
-                    deps, account_id=admission.account_id, subject=subject
-                ),
-                deployment=deps.settings,
-            ),
-            sessionmaker=deps.sessionmaker,
-            settings=deps.settings,
-            agent=agent,
-            actor=BackendActor(
-                tenant_id=request.tenant_id, account_id=admission.account_id, subject=subject
-            ),
-            ma_agent_id=asking.responder_ma_agent_id,
-            platform=request.platform,
-            platform_user_id=request.external_user_id,
-        )
 
     @asynccontextmanager
     async def _provider_context(self, ask: HelperAskRow) -> AsyncIterator[None]:
