@@ -77,6 +77,7 @@ from daimon.core.mcp_identity import (
     generate_signing_key,
     relay_url,
 )
+from daimon.core.ops_events import drain_ops_events
 from daimon.core.provider_routine import routine_scope_thread
 from daimon.core.routine_approval import revision_now
 from daimon.core.scope import DeploymentDefault
@@ -923,6 +924,8 @@ async def test_real_door_compares_minted_facts(
             else [(None, "routine")] * 2 + [("private", "routine")] * 2
         )
         assert placed == expected_places, placed
+    await drain_ops_events()
+    assert not setup.checkouts, "the comparison returns every decision connection"
 
 
 @pytest.mark.usefixtures("_live_door_clock")
