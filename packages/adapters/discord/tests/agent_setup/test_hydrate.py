@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import MagicMock
 
 import discord
@@ -748,6 +748,39 @@ async def test_load_roster_state_reads_the_thread_binding_and_seeds_its_target(
     assert state.selected_agent is not None and state.selected_agent.name == "specialist", (
         "a setup thread seeds the selection with the agent it was opened about"
     )
+
+
+@pytest.mark.parametrize("kind", ["handoff", "owner"])
+async def test_roster_state_ignores_historical_room_responder(
+    db_session_factory: async_sessionmaker[AsyncSession], kind: Literal["handoff", "owner"]
+) -> None:
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id=str(GUILD_ID))
+        await create_binding(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id=str(CHANNEL_ID),
+            thread_id=str(THREAD_ID),
+            responder_ma_agent_id="ag_old",
+            responder_name="old agent",
+            kind=kind,
+        )
+    router = MARouter()
+    router.add_agent_list(
+        ma_agent(id="ag_specialist", name="specialist", tenant_id=tenant.id),
+        ma_agent(id="ag_old", name="old agent", tenant_id=tenant.id),
+    )
+    runtime = _runtime(
+        sessionmaker=db_session_factory,
+        anthropic=build_fake_anthropic(router.dispatch),
+        default=DeploymentDefault(agent_name="specialist"),
+    )
+    state = await load_roster_state(
+        runtime, _interaction(in_thread=True), tenant_id=tenant.id, is_admin=False
+    )
+    assert state.thread_context is None
+    assert state.answering is not None and state.answering.name == "specialist"
 
 
 async def test_load_roster_state_registers_the_caller_as_a_platform_principal(

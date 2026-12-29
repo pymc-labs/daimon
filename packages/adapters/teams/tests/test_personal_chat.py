@@ -7,7 +7,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from time import time
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import anthropic
 import httpx
@@ -30,7 +30,7 @@ from daimon.core.dm_debounce import PICK_EXPIRED, DmBurst
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores import dm_access as dm_store
 from daimon.core.stores.direct_messages import set_dm_agent_name, set_dm_enabled
-from daimon.core.stores.thread_agent_bindings import get_binding
+from daimon.core.stores.thread_agent_bindings import create_binding, get_binding
 from microsoft_teams.api import MessageActivityInput
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -172,6 +172,30 @@ async def test_route_personal_chat_when_bound_or_setup_then_answers_unrouted(
     assert (await _route(db_session_factory))[0], "a pinned chat answers, rechecked on admission"
     setup = make_inbound(setup_thread_id="setup-1")
     assert (await _route(db_session_factory, setup))[0], "a setup chat is not routed"
+
+
+@pytest.mark.parametrize("kind,active", [("owner", False), ("handoff", True), ("setup", True)])
+async def test_personal_chat_binding_uses_the_current_answer_rule(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    kind: Literal["owner", "handoff", "setup"],
+    active: bool,
+) -> None:
+    async with db_session_factory.begin() as session:
+        await create_binding(
+            session,
+            tenant_id=TENANT,
+            platform="teams",
+            parent_channel_id=CONVERSATION_ID,
+            thread_id=CONVERSATION_ID,
+            responder_ma_agent_id="ag_old",
+            responder_name="old agent",
+            kind=kind,
+        )
+    runtime = build_teams_runtime(db_session_factory)
+    binding = await personal_chat._binding(  # pyright: ignore[reportPrivateUsage]
+        runtime, tenant_id=TENANT, chat=CONVERSATION_ID
+    )
+    assert (binding is not None) is active
 
 
 @pytest.mark.usefixtures("routed")
