@@ -103,7 +103,7 @@ from daimon.core.turn.prepare import PreparedTurn, bind_session, owner_dm_bindin
 from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.state import TurnState, extract_final_response
-from daimon.core.turn.termination import TerminationReason
+from daimon.core.turn.termination import STOPPED_ENDS, TerminationReason
 from daimon.core.turn.unattended import dm_private_run, dm_routine_sandbox, is_provider_turn
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_origin import render_turn_origin, turn_origin
@@ -152,13 +152,15 @@ class DirectMessageReply:
     ``outputs`` is the session whose saved files the adapter delivers after
     the answer; None when the turn has none. A reply under way
     carries the claimed ``conversation``, so a later claim stops its output;
-    a finished reply's has its claim released.
+    a finished reply's has its claim released, and still goes out after the person
+    started another conversation, unless they ``stopped`` it.
     """
 
     text: str
     conversation: DirectMessageRow
     grant: AdmissionGrant
     outputs: OutputRuntime | None = None
+    stopped: bool = False
 
 
 async def load_dm_access_policy(
@@ -179,7 +181,8 @@ async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None
     A failed membership lookup is decided on the roles and admin standing the
     turn was admitted with: any refusal on those is proved revocation, and
     only when everything else passes does it raise `DirectMessageMembershipUnknown`.
-    Both refuse this output, as does a claim the conversation no longer holds.
+    Both refuse this output, as does a claim the conversation no longer holds. A
+    finished reply also passes after a switch, for the same person's account.
     """
     conversation = reply.conversation
     subject = await resolve_subject(
@@ -212,6 +215,7 @@ async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None
             cold_dm=reply.grant.cold_dm,
             unattended=reply.grant.act_for_creator or not reply.grant.human_invocation,
             check_claim=True,
+            stopped=reply.stopped,
         )
     if reason == "source_sealed":
         await _quarantine(deps, conversation)
@@ -1216,6 +1220,7 @@ async def reply_to_dm_result(
                 conversation=conversation.model_copy(update={"claimed_at": None}),
                 grant=grant,
                 outputs=done.outputs,
+                stopped=done.state is not None and done.state.termination in STOPPED_ENDS,
             )
         except (BoundAgentUnavailable, AccessPolicyUnreadable, MAResolverMissError) as error:
             raise _revoked(error) from error

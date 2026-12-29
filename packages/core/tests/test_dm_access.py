@@ -45,7 +45,14 @@ from daimon.core.privacy import collect_purge_preview, held_lines
 from daimon.core.purge import purge_account, purge_principal
 from daimon.core.scope import ResolvedConfig
 from daimon.core.stores import dm_access as store
-from daimon.core.stores.direct_messages import dm_enabled, set_dm_agent_name, set_dm_enabled
+from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.direct_messages import (
+    delete_conversations_for_account,
+    dm_enabled,
+    get_conversation,
+    set_dm_agent_name,
+    set_dm_enabled,
+)
 from daimon.core.turn.admission import Admission, AdmissionGrant
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
@@ -432,6 +439,10 @@ async def test_permits_dm_is_false_under_a_lock_for_another_agent(db_session_fac
 
 async def cold(factory, agent_name="private", *, with_binding=True):
     tenant, account, _ = await seed(factory)
+    async with factory.begin() as session:
+        await make_platform_principal(
+            session, platform="discord", external_id="999", tenant=tenant, account=account
+        )
     admission = Admission(
         account_id=account.id,
         agent=ma_agent(id=f"ag_{agent_name}", name=agent_name, tenant_id=tenant.id),
@@ -556,7 +567,6 @@ async def test_require_dm_delivery_rechecks_standing_in_mode_on(
     db_session_factory, monkeypatch, mode, roles, refused
 ):
     """A private answer goes only to a recipient who still holds an internal role."""
-    from daimon.core.stores.access_policy import set_access_policy
 
     async def read(*_args, **_kwargs):
         return mode
@@ -591,7 +601,6 @@ async def test_require_dm_delivery_with_unknown_membership_refuses_only_in_mode_
     """A failed lookup proves no role: `on` refuses the private output, the other modes
     keep the old answer (membership unknown, so the caller may retry)."""
     from daimon.core.direct_messages import DirectMessageMembershipUnknown
-    from daimon.core.stores.access_policy import set_access_policy
 
     async def read(*_args, **_kwargs):
         return mode
@@ -666,6 +675,151 @@ async def test_require_dm_delivery_with_unknown_membership_keeps_proved_revocati
         )  # fmt: skip
     with pytest.raises(DirectMessageAccessRevoked):
         await require_dm_delivery(deps, reply)
+
+
+async def replace_dm(deps, admission, tenant, reply, how):
+    """Open another conversation in the reply's DM, the way `how` does it."""
+    old = reply.conversation
+    if how == "another_agent":
+        agent = ma_agent(id="ag_maya", name="maya", tenant_id=tenant.id)
+        config = ResolvedConfig(agent_name="maya", environment_name="default")
+        admission = replace(admission, agent=agent, config=config)
+    elif how == "another_server":
+        async with deps.sessionmaker.begin() as session:
+            tenant = await make_tenant(session, workspace_id="700000202")
+            account = await make_account(session, tenant=tenant)
+            await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
+        admission = replace(admission, account_id=account.id)
+    if how == "dm_me":
+        new = await start_dm(
+            deps, admission, tenant_id=tenant.id, platform="discord",
+            workspace_id=tenant.external_id, route_key=old.route_key, channel_id=old.channel_id,
+            external_user_id="999", source_url="https://x/y", source_channel_id="1",
+            source_thread_id=None, context=[],
+        )  # fmt: skip
+    else:
+        new = await start_cold_dm(
+            deps, admission, tenant_id=tenant.id, workspace_id=tenant.external_id,
+            route_key=old.route_key, external_user_id="999", expected_scope_id=old.scope_id,
+        )  # fmt: skip
+    assert new is not None and new.scope_id != old.scope_id, "the DM holds another conversation"
+
+
+SWITCHES = ["another_agent", "another_server", "new", "dm_me"]
+
+
+@pytest.mark.parametrize("how", SWITCHES)
+async def test_a_finished_reply_still_goes_out_after_the_dm_moved_on(db_session_factory, how):
+    """The person it was written for still gets it, checked against the old conversation."""
+    tenant, _, admission, deps = await cold(db_session_factory)
+    reply = await reply_for(deps, admission, tenant)
+    await replace_dm(deps, admission, tenant, reply, how)
+    await require_dm_delivery(deps, reply)
+    deps = replace(
+        deps, membership_resolver=CachedMembershipResolver(AsyncMock(return_value=Membership()))
+    )
+    with pytest.raises(DirectMessageMembershipUnknown):
+        await require_dm_delivery(deps, reply)
+
+
+@pytest.mark.parametrize("state", ["under_way", "stopped"])
+@pytest.mark.parametrize("how", SWITCHES)
+async def test_an_unfinished_reply_ends_with_its_conversation(db_session_factory, how, state):
+    """Nothing more of a reply under way, or one a pick stopped, follows into the next."""
+    tenant, _, admission, deps = await cold(db_session_factory)
+    reply = await reply_for(deps, admission, tenant)
+    if state == "stopped":
+        reply = replace(reply, stopped=True)
+        await require_dm_delivery(deps, reply)  # its files still come while the DM is its own
+    else:
+        claimed = reply.conversation.model_copy(update={"claimed_at": NOW})
+        reply = replace(reply, conversation=claimed)
+    await replace_dm(deps, admission, tenant, reply, how)
+    with pytest.raises(DirectMessageAccessRevoked) as refused:
+        await require_dm_delivery(deps, reply)
+    assert refused.value.reason == "delivery_access_revoked", how
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "account_deleted",
+        "account_replaced",
+        "dms_off",
+        "left_the_server",
+        "agent_refused",
+        "conversation_deleted",
+        "another_person",
+    ],
+)
+async def test_a_finished_reply_is_refused_once_its_person_lost_access(db_session_factory, change):
+    """Outliving its conversation is all a finished reply gains: every other check holds."""
+    tenant, account, admission, deps = await cold(db_session_factory)
+    reply = await reply_for(deps, admission, tenant)
+    await replace_dm(deps, admission, tenant, reply, "another_server")
+    await require_dm_delivery(deps, reply)
+    reason = "delivery_access_revoked"
+    if change == "left_the_server":
+        resolver = CachedMembershipResolver(AsyncMock(return_value=Membership(is_member=False)))
+        deps = replace(deps, membership_resolver=resolver)
+    if change in ("account_deleted", "account_replaced"):
+        await purge_account(
+            doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+        )
+    async with db_session_factory.begin() as session:
+        if change == "account_replaced":
+            await make_platform_principal(
+                session, platform="discord", external_id="999", tenant=tenant
+            )
+        elif change == "dms_off":
+            await set_dm_enabled(session, tenant_id=tenant.id, enabled=False)
+        elif change == "agent_refused":
+            reason = "delivery_dm_grant"
+            await store.set_grant(
+                session, tenant_id=tenant.id, agent_name="private", who="excluded",
+                user_ids=["999"], group_ids=[], set_by=None, now=NOW,
+            )  # fmt: skip
+        elif change == "conversation_deleted":
+            current = await get_conversation(
+                session, platform="discord", route_key="555", external_user_id="999"
+            )
+            assert current is not None, "the DM holds the new conversation"
+            await delete_conversations_for_account(session, account_id=current.account_id)
+        elif change == "another_person":
+            await make_platform_principal(
+                session, platform="discord", external_id="998", tenant=tenant
+            )
+            other = reply.conversation.model_copy(update={"external_user_id": "998"})
+            reply = replace(reply, conversation=other)
+    with pytest.raises(DirectMessageAccessRevoked) as refused:
+        await require_dm_delivery(deps, reply)
+    assert refused.value.reason == reason, change
+
+
+async def test_a_finished_reply_is_refused_once_its_source_is_sealed(db_session_factory):
+    """A moved chat's reply carries its channel's content, so the seal outlives the switch."""
+    tenant, _, admission, deps = await cold(db_session_factory)
+    first = await reply_for(deps, admission, tenant)
+    await replace_dm(deps, admission, tenant, first, "dm_me")
+    async with db_session_factory() as session:
+        moved = await get_conversation(
+            session, platform="discord", route_key="555", external_user_id="999"
+        )
+    assert moved is not None, "/dm-me moved the chat"
+    reply = replace(first, conversation=moved, grant=replace(first.grant, cold_dm=False))
+    await replace_dm(deps, admission, tenant, reply, "new")
+    await require_dm_delivery(deps, reply)
+    async with db_session_factory.begin() as session:
+        await set_access_policy(
+            session, tenant_id=tenant.id, policy=TenantAccessPolicy(sealed_channel_ids=("1",))
+        )
+    with pytest.raises(DirectMessageAccessRevoked):
+        await require_dm_delivery(deps, reply)
+    async with db_session_factory() as session:
+        current = await get_conversation(
+            session, platform="discord", route_key="555", external_user_id="999"
+        )
+    assert current is not None, "the conversation they moved on to stays"
 
 
 async def test_start_dm_refuses_an_agent_the_person_may_not_use(db_session_factory):

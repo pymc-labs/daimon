@@ -25,7 +25,7 @@ from daimon.core.turn.errors import (
 from daimon.core.turn.host_spend_cap import SpendLimitPassed
 from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.turn.status_lines import format_duration
-from daimon.core.turn.termination import TerminationReason
+from daimon.core.turn.termination import STOPPED_ENDS, TerminationReason
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.drivers.selfhosted.wire import (
     ACTION_NOT_PENDING,
@@ -621,13 +621,6 @@ class TerminationNotice:
         return "\n\n".join(lines)
 
 
-_STOPPED_ENDS = frozenset(
-    {
-        TerminationReason.INTERRUPTED,
-        TerminationReason.INTERRUPT_TIMEOUT,
-        TerminationReason.RECOVERY_CANCELLED,
-    }
-)
 _NOT_STARTED_PREFIXES = ("admission_", "missing_config", "resolver_miss", "session_")
 _STARTED_SESSION_ENDS = frozenset({TerminationReason.SESSION_TERMINATED})
 
@@ -637,7 +630,7 @@ def ended_label(reason: TerminationReason, elapsed_seconds: float) -> str:
     if reason.value.startswith(_NOT_STARTED_PREFIXES) and reason not in _STARTED_SESSION_ENDS:
         return "Not started"
     took = format_duration(elapsed_seconds)
-    if reason in _STOPPED_ENDS:
+    if reason in STOPPED_ENDS:
         return f"Stopped after {took}"
     if reason is TerminationReason.CEILING:
         return f"Timed out after {took}"
