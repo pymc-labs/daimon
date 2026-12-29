@@ -105,7 +105,9 @@ elif args[:2] == ["compose", "up"]:
             if not any(c["service"] == service for c in containers):
                 start(service)
         failed = False
-    (here / "state.json").write_text(json.dumps(state))
+    new = here / "state.new"  # a test may read the state at any moment
+    new.write_text(json.dumps(state))
+    new.replace(here / "state.json")
     sys.exit(failed)
 else:
     sys.exit(f"unexpected: {tool} {args}")
