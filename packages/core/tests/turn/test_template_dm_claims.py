@@ -165,7 +165,6 @@ async def hosted_template_mint_case(template, prepared, connection, case: str) -
             admission=replace(
                 request.admission,
                 grant=replace(request.admission.grant, surface=Surface.CHANNEL, is_dm=False),
-                private_dm_id=None,
             ),
         )
     elif case == "other_platform":
@@ -613,4 +612,46 @@ def test_hosted_dm_fire_guard_requires_a_template_provider_and_switch(
     admission = replace(admission, backend_revision=revision, backend_revision_origin="agent")
     assert hosted_dm_fire_receiver(admission, thread, provider=backend, settings=settings(on)) is (
         on and backend in {"gemini", "openai"}
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["surface", "is_dm", "platform", "grant_hold", "admission_hold", "thread_prefix"]
+)
+def test_hosted_dm_fire_guard_requires_a_discord_dm_without_a_hold(case: str) -> None:
+    admission, tenant, thread = _owner_dm_admission(False)
+    admission = replace(
+        admission,
+        backend_revision=ConfigRevision.create(
+            ChannelRef(tenant_id=str(tenant), platform="discord", channel_id=thread),
+            1,
+            ResolvedBackend(
+                backend="gemini", profile="gemini.inline_reuse", model="gemini-3.8-flash"
+            ),
+        ),
+        backend_revision_origin="agent",
+    )
+    assert admission.grant is not None
+    hold = TurnHold("discord", thread, client=False)
+    if case == "surface":
+        admission = replace(admission, grant=replace(admission.grant, surface=Surface.CHANNEL))
+    elif case == "is_dm":
+        admission = replace(admission, grant=replace(admission.grant, is_dm=False))
+    elif case == "platform":
+        admission = replace(admission, grant=replace(admission.grant, platform="slack"))
+    elif case == "grant_hold":
+        admission = replace(admission, grant=replace(admission.grant, hold=hold))
+    elif case == "admission_hold":
+        admission = replace(admission, hold=hold)
+    else:
+        thread = "room:fire"
+        admission = replace(
+            admission,
+            grant=replace(admission.grant, channel_id=thread, thread_id=thread),
+            origin_channel_id=thread,
+            origin_thread_id=thread,
+            private_dm_id=thread,
+        )
+    assert not hosted_dm_fire_receiver(
+        admission, thread, provider="gemini", settings=settings(True)
     )

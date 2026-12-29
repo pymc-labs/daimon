@@ -308,23 +308,35 @@ async def test_hosted_dm_facts_pass_through_gemini_template_mint(template, case)
 @pytest.mark.parametrize(
     "switched_request", [{**PARAMS, "dm_signing": True, "platform": "discord"}], indirect=True
 )
-@pytest.mark.parametrize("kind", ["dm_timer", "room_timer", "watch_report", "room_job"])
+@pytest.mark.parametrize(
+    "kind", ["dm_timer", "room_timer", "watch_report", "room_job", "workflow_step"]
+)
 async def test_continuation_preparation_has_no_owner_dm_credential(
     template, switched_request, monkeypatch, kind
 ):
     """The real timer/watch entrypoints decide their admission before hosted binding."""
     from decimal import Decimal
+    from functools import partial
 
+    from daimon.adapters.scheduler.workflows.lane_turn import (
+        _with_step,  # pyright: ignore[reportPrivateUsage]
+    )
     from daimon.core import direct_messages, provider_routine
     from daimon.core.authz import build_subject
     from daimon.core.config import McpIdentitySettings
     from daimon.core.direct_messages import DirectMessageAccessRevoked
     from daimon.core.door_registration import eligible_door_registrations
-    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.headless_runner import StepTurn
+    from daimon.core.lead_intake_execution import (
+        WorkflowExecution,
+        current_intake_execution,
+        lane_grant,
+    )
     from daimon.core.membership import CachedMembershipResolver, Membership
     from daimon.core.stores import tenant_ledger
     from daimon.core.stores.direct_messages import set_dm_agent_name, set_dm_enabled
     from daimon.core.stores.domain import Role
+    from daimon.core.turn.unattended_capabilities import StepTools
     from daimon.testing.builders import new_routine
     from daimon.testing.factories import make_platform_principal, make_task_continuation
     from daimon.testing.shared_helpers import door_settings
@@ -378,7 +390,7 @@ async def test_continuation_preparation_has_no_owner_dm_credential(
         await set_dm_agent_name(
             db, tenant_id=request.tenant_id, agent_name=request.admission.agent.name
         )
-        if kind == "room_job":
+        if kind in ("room_job", "workflow_step"):
             row = await new_routine(
                 db,
                 request.tenant_id,
@@ -421,7 +433,13 @@ async def test_continuation_preparation_has_no_owner_dm_credential(
     monkeypatch.setattr(direct_messages, "bind_session", inspect)
     monkeypatch.setattr(provider_routine, "bind_session", inspect)
     if kind == "watch_report":
-        with pytest.raises(DirectMessageAccessRevoked):
+        opened: list[bool] = []
+
+        async def open_dm() -> str:
+            opened.append(True)
+            return "dm:opened"
+
+        with pytest.raises(DirectMessageAccessRevoked) as refused:
             await direct_messages.run_dm_watch(
                 deps,
                 row,
@@ -429,7 +447,10 @@ async def test_continuation_preparation_has_no_owner_dm_credential(
                 prompt="report",
                 source=None,
                 budget_channel_id=None,
+                open_dm=open_dm,
             )
+        assert refused.value.reason == direct_messages.MANAGED_AGENTS_ONLY
+        assert opened == [], "a refused hosted watch report never opens the owner's DM"
         assert not claims, "a hosted watch report is refused before a credential exists"
     else:
         with pytest.raises(Prepared):
@@ -461,6 +482,51 @@ async def test_continuation_preparation_has_no_owner_dm_credential(
                     )
                 finally:
                     current_intake_execution.reset(fire)
+            elif kind == "workflow_step":
+                workflow_run_id, lane = uuid.uuid4(), "main"
+                scope_id = provider_routine.workflow_scope_thread(workflow_run_id, lane)
+
+                async def on_session(_id: str) -> None:
+                    return None
+
+                step = StepTurn(
+                    tools=StepTools(frozenset()),
+                    decide=lambda approval: approval,
+                    workflow_run_id=workflow_run_id,
+                    workflow_step_id=uuid.uuid4(),
+                    on_session=on_session,
+                )
+                held = current_intake_execution.set(
+                    WorkflowExecution(workflow_run_id, lane_grant(workflow_run_id, lane))
+                )
+                try:
+                    admission = await provider_routine.admit_provider_routine(
+                        deps,
+                        row,
+                        platform="discord",
+                        owner=request.external_user_id,
+                        subject=build_subject(
+                            is_admin=False,
+                            platform_user_id=request.external_user_id,
+                            verified_membership=True,
+                        ),
+                        sandbox=None,
+                        step=partial(_with_step, step=step),
+                        scope_id=scope_id,
+                    )
+                    await provider_routine.run_provider_routine(
+                        deps,
+                        admission,
+                        routine_id=row.id,
+                        tenant_id=request.tenant_id,
+                        platform="discord",
+                        owner=request.external_user_id,
+                        prompt="workflow step",
+                        scope_id=scope_id,
+                        on_session=step.on_session,
+                    )
+                finally:
+                    current_intake_execution.reset(held)
             else:
                 await direct_messages.run_channel_timer(
                     deps, row, prompt="reminder", role=Role.USER
@@ -468,6 +534,9 @@ async def test_continuation_preparation_has_no_owner_dm_credential(
         assert len(claims) == 1
         if kind == "room_job":
             assert claims[0]["routine_id"] == str(row.id)
+        if kind == "workflow_step":
+            assert claims[0]["workflow_run_id"] == str(workflow_run_id)
+            assert "routine_id" not in claims[0]
         assert "dm_routine" not in claims[0] and "session_kind" not in claims[0]
 
 

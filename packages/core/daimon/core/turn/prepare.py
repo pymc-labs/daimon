@@ -511,12 +511,17 @@ def hosted_dm_fire_receiver(
     """The owner-DM admission for a provider's private credential."""
     from daimon.core.turn.unattended import is_provider_turn
 
+    grant = admission.grant
     revision = admission.backend_revision
     return (
         is_provider_turn(admission)
         and revision is not None
         and revision.backend == provider
         and owner_dm_binding_enabled(admission, settings)
+        and grant is not None
+        and (grant.platform, grant.surface, grant.is_dm, grant.hold, admission.hold)
+        == ("discord", Surface.DM, True, None, None)
+        and thread_id.startswith("dm:")
         and private_routine_receiver(admission, thread_id)
     )
 
