@@ -1,0 +1,289 @@
+"""The request tool applies the On table to real account and repository rows."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+from daimon.adapters.mcp.tools.github_request_delivery import _discord_card, _slack_blocks
+from daimon.adapters.mcp.tools.github_requests import _person_wait_card, request_github_access_impl
+from daimon.core.config import DatabaseSettings, GithubAppSettings, McpSettings, Settings
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores.accounts import set_role
+from daimon.core.stores.domain import FeatureTarget, Role
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.github_access_requests import (
+    get_request,
+    list_asker_requests,
+    request_access,
+)
+from daimon.core.stores.github_app_installations import upsert
+from daimon.core.stores.github_person_identity import pair
+from daimon.core.stores.task_continuations import get_continuation
+from daimon.testing.factories import (
+    make_account,
+    make_agent_github_grant,
+    make_broken_github_sign_in,
+    make_github_account_access,
+    make_github_repo_facts,
+    make_platform_principal,
+    make_tenant,
+    make_tenant_github_repo,
+)
+from pydantic import HttpUrl, PostgresDsn
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ..harness import auth_identity, discord_turn_origin
+
+
+@pytest.mark.parametrize("state", ["no_tie", "broken_sign_in", "unsettled"])
+def test_person_wait_cards_have_no_admin_controls(state: str) -> None:
+    card = _person_wait_card(state)  # type: ignore[arg-type]
+    assert card.secondary == ("Cancel request",)
+    request_id = uuid.uuid4()
+    discord_view = _discord_card(card, request_id=request_id, link_url="https://link.test")
+    discord_words = str(discord_view.to_components())
+    slack_words = str(_slack_blocks(card, request_id=request_id, link_url="https://link.test"))
+    for words in (discord_words, slack_words):
+        assert "Cancel request" in words
+        assert "Approve" not in words and "Connect and add" not in words
+        assert ("Link GitHub" in words) == (state != "unsettled")
+
+
+def _settings() -> Settings:
+    return Settings.model_validate(
+        {
+            "database": DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
+            "github_app": GithubAppSettings(),
+            "mcp": McpSettings(public_url=HttpUrl("https://mcp.test/mcp")),
+        }
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+async def test_off_and_report_only_keep_the_admin_request_path(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    mode: str,
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        account = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, tenant=tenant, account=account, platform="discord", external_id="person"
+        )
+        if mode == "shadow":
+            await set_feature_value(
+                session,
+                tenant_id=tenant.id,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value="shadow",
+                set_by=None,
+                surface="cli",
+            )
+    runtime = SimpleNamespace(
+        session_factory=committing_sessionmaker, settings=_settings(), fernet=None
+    )
+    auth = auth_identity(
+        account.id,
+        tenant.id,
+        role=Role.USER,
+        platform="discord",
+        platform_user_id="person",
+        external_id=tenant.external_id,
+        chat_session_id="test-session",
+    )
+    async with discord_turn_origin(
+        committing_sessionmaker, tenant, account, responder_ma_agent_id="agent"
+    ) as origin:
+        result = await request_github_access_impl(
+            runtime,  # type: ignore[arg-type]
+            auth,
+            origin_context_id=str(origin.id),
+            repo_name="sample/repo",
+            required_ability="write",
+            remaining_work="Continue the task",
+        )
+    assert result.status == "waiting" and result.message == "I've asked an admin."
+    async with committing_sessionmaker() as session:
+        rows = await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
+    assert len(rows) == 1 and rows[0].waits_for is None
+
+
+@pytest.mark.parametrize("admin", [False, True])
+@pytest.mark.parametrize(
+    ("case", "expected_status", "waits_for"),
+    [
+        ("no_tie", "waiting", "person"),
+        ("broken", "waiting", "person"),
+        ("unsettled", "waiting", "person"),
+        ("unsettled_stale", "waiting", "person"),
+        ("ready", "ready", "none"),
+        ("limit", "unavailable", "none"),
+        ("ceiling", "waiting", "admin"),
+        ("refused", "unavailable", "none"),
+        ("missing", "waiting", "admin"),
+        ("ungranted", "waiting", "admin"),
+        ("uncovered", "waiting", "admin"),
+        ("unknown", "waiting", "admin"),
+    ],
+)
+async def test_on_request_table_through_tool(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    case: str,
+    expected_status: str,
+    waits_for: str,
+    admin: bool,
+) -> None:
+    now = datetime.now(UTC)
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        account = await make_account(session, tenant=tenant)
+        if admin:
+            await set_role(session, account.id, Role.ADMIN)
+        await make_platform_principal(
+            session, tenant=tenant, account=account, platform="discord", external_id="person"
+        )
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent")
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        if case != "missing":
+            await upsert(
+                session,
+                installation_id=71,
+                account_login="sample",
+                repo_full_names=["sample/other"] if case == "uncovered" else ["sample/repo"],
+            )
+            await make_tenant_github_repo(
+                session,
+                tenant_id=tenant.id,
+                repo_id=101,
+                full_name="sample/repo",
+                installation_id=71,
+            )
+            if case == "limit":
+                await session.execute(
+                    text(
+                        "UPDATE tenant_github_repos SET max_access = 'read' WHERE tenant_id = :tenant_id AND repo_id = 101"
+                    ),
+                    {"tenant_id": tenant.id},
+                )
+            if case != "ungranted":
+                await make_agent_github_grant(
+                    session,
+                    tenant_id=tenant.id,
+                    agent_id=agent_id,
+                    repo_id=101,
+                    ceiling_access="read" if case == "ceiling" else "write",
+                )
+        if case == "broken":
+            await make_broken_github_sign_in(
+                session,
+                account_id=account.id,
+                platform="discord",
+                platform_user_id="person",
+            )
+        elif case != "no_tie":
+            await pair(
+                session,
+                tenant_id=tenant.id,
+                account_id=account.id,
+                platform=None,
+                platform_user_id=None,
+                github_user_id=42,
+                login="person",
+                made_by=account.id,
+            )
+        if case not in ("no_tie", "broken", "missing"):
+            await make_github_repo_facts(
+                session,
+                tenant_id=tenant.id,
+                repo_id=101,
+                checked_at=now,
+            )
+            if case != "unsettled":
+                await make_github_account_access(
+                    session,
+                    tenant_id=tenant.id,
+                    account_id=account.id,
+                    repo_id=101,
+                    level="read" if case == "refused" else "write",
+                    checked_at=now - timedelta(hours=2) if case == "unsettled_stale" else now,
+                    fresh_until=now + timedelta(hours=1),
+                )
+    prior_id = None
+    if case in ("ready", "limit", "refused"):
+        async with committing_sessionmaker.begin() as session:
+            prior = await request_access(
+                session,
+                tenant_id=tenant.id,
+                requester_account_id=account.id,
+                requester_platform_user_id="person",
+                platform="discord",
+                parent_channel_id="C_PARENT",
+                thread_id="T_THREAD",
+                agent_id=agent_id,
+                ma_agent_id="agent",
+                agent_name="Daimon",
+                repo_name="sample/repo",
+                requested_work="Continue the previous task",
+                required_ability="write",
+                is_admin=admin,
+                waits_for="person",
+            )
+            prior_id = prior.id
+    runtime = SimpleNamespace(
+        session_factory=committing_sessionmaker, settings=_settings(), fernet=None
+    )
+    auth = auth_identity(
+        account.id,
+        tenant.id,
+        role=Role.ADMIN if admin else Role.USER,
+        platform="discord",
+        platform_user_id="person",
+        external_id=tenant.external_id,
+        chat_session_id="test-session",
+    )
+    async with discord_turn_origin(
+        committing_sessionmaker, tenant, account, responder_ma_agent_id="agent"
+    ) as origin:
+        result = await request_github_access_impl(
+            runtime,  # type: ignore[arg-type]
+            auth,
+            origin_context_id=str(origin.id),
+            repo_name="sample/nope" if case == "unknown" else "sample/repo",
+            required_ability="write",
+            remaining_work="Continue the task",
+        )
+    assert result.status == expected_status
+    if case == "refused":
+        assert "doesn't have the access" in result.message
+    if case in ("missing", "ungranted", "uncovered", "unknown") and not admin:
+        assert result.message == "I've asked an admin."
+    async with committing_sessionmaker() as session:
+        rows = await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
+        if prior_id is not None:
+            prior = await get_request(session, tenant_id=tenant.id, request_id=prior_id)
+            assert prior is not None and prior.status == "cancelled"
+            assert (
+                await get_continuation(
+                    session,
+                    idempotency_key=prior_id,
+                )
+                is None
+            )
+    if waits_for == "none":
+        assert rows == []
+    else:
+        assert len(rows) == 1
+        assert rows[0].waits_for == ("person" if waits_for == "person" else None)

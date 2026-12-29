@@ -12,6 +12,7 @@ from daimon.core._models import (
     GitHubAccessRequest,
     TenantGitHubRepo,
 )
+from daimon.core.features.staged import github_person_mode
 from daimon.core.stores import github_access
 from daimon.core.stores.github_access import (
     InstallationLimitError,
@@ -147,7 +148,9 @@ async def approve_connected_request(
         agent_name=request.agent_name,
     )
     request.approved_by_account_id = account_id
-    if await account_link_status(session, account_id=requester.id):
+    if await github_person_mode(session, tenant_id, request.agent_id) == "on":  # noqa: SIM114
+        await ready_and_continue(session, tenant_id=tenant_id, request_id=request_id)
+    elif await account_link_status(session, account_id=requester.id):
         await ready_and_continue(session, tenant_id=tenant_id, request_id=request_id)
     elif request.requested_work:
         # Continue the same request once so it can show the personal link card.

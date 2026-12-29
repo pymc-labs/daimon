@@ -19,6 +19,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.github_request_delivery import deliver_private_request_card
 from daimon.adapters.mcp.web_icons import icon
 from daimon.core.config import Settings
+from daimon.core.features.staged import github_person_mode
 from daimon.core.github_app_session import effective_repo_state
 from daimon.core.github_connect_views import host_cookie
 from daimon.core.github_credentials import decrypt_token, encrypt_token
@@ -29,6 +30,7 @@ from daimon.core.stores.github_access_requests import (
     get_delivery,
     list_asker_requests,
     ready_and_continue,
+    resume_settled,
 )
 from daimon.core.stores.github_links import save_verified_link, verified_platform_account
 from daimon.core.stores.github_person_identity import GitHubNumberHeld
@@ -85,9 +87,9 @@ async def _resume_linked_requests(
     fernet: MultiFernet,
     tenant_id: uuid.UUID,
     account_id: uuid.UUID,
+    pending: list[AccessRequest],
 ) -> tuple[list[AccessRequest], set[uuid.UUID]]:
     async with sessionmaker() as session:
-        pending = await list_asker_requests(session, tenant_id=tenant_id, account_id=account_id)
         repos = await list_authorized_repos(session, tenant_id=tenant_id)
     by_name = {repo.repo_full_name.casefold(): repo.repo_id for repo in repos}
     ready: set[uuid.UUID] = set()
@@ -115,6 +117,64 @@ async def _resume_linked_requests(
             if await ready_and_continue(session, tenant_id=tenant_id, request_id=request.id):
                 ready.add(request.id)
     return pending, ready
+
+
+def _linked_request_card(
+    request: AccessRequest, *, login: str, resumed: bool
+) -> tuple[RequestCard, bool]:
+    """The card after sign-in, and whether it needs another sign-in link."""
+    if resumed:
+        return RequestCard(f"✓ Linked as @{login}", None), False
+    if request.waits_for == "person":
+        return (
+            RequestCard(
+                f"✓ Linked as @{login}. Daimon is checking your GitHub access.",
+                None,
+                ("Cancel request",),
+            ),
+            False,
+        )
+    return (
+        RequestCard(
+            "This GitHub account doesn't have access to what this request needs.",
+            "Use another GitHub account",
+            ("Cancel request",),
+        ),
+        True,
+    )
+
+
+def _split_linked_requests(
+    pending: list[AccessRequest], modes: dict[uuid.UUID, str]
+) -> tuple[list[AccessRequest], set[uuid.UUID]]:
+    """Keep old admin waits on their old sign-in path after a switch change."""
+    main_rows = [row for row in pending if row.waits_for is None and modes[row.agent_id] != "on"]
+    ask_again_ids = {
+        row.id for row in pending if row.waits_for is None and modes[row.agent_id] == "on"
+    }
+    return main_rows, ask_again_ids
+
+
+def _linked_page_message(
+    login: str,
+    *,
+    continuing: bool,
+    checking: bool,
+    no_access: bool,
+    ask_again: bool,
+) -> str:
+    if continuing:
+        return f"Linked as @{login}. You can close this tab; your request is continuing."
+    if checking:
+        return (
+            f"Linked as @{login}. Daimon is checking your access; "
+            "your request continues when that is done."
+        )
+    if no_access:
+        return "This GitHub account doesn't have access to what this request needs."
+    if ask_again:
+        return f"Linked as @{login}. Ask again in your thread to continue your request."
+    return f"Linked as @{login}."
 
 
 def build_personal_link_routes(
@@ -507,15 +567,34 @@ def build_personal_link_routes(
         except ValueError:
             _log.exception("Personal GitHub link failed")
             return _page("GitHub didn't answer. Try again in a minute.", status=502)
-        pending, resumed_ids = await _resume_linked_requests(
+        async with sessionmaker() as session:
+            pending = await list_asker_requests(
+                session, tenant_id=intent.tenant_id, account_id=intent.account_id
+            )
+            modes = {
+                row.agent_id: await github_person_mode(session, intent.tenant_id, row.agent_id)
+                for row in pending
+            }
+        main_rows, ask_again_ids = _split_linked_requests(pending, modes)
+        _, main_resumed = await _resume_linked_requests(
             sessionmaker,
             settings=settings,
             fernet=fernet,
             tenant_id=intent.tenant_id,
             account_id=intent.account_id,
+            pending=main_rows,
         )
+        _, person_resumed = await resume_settled(
+            sessionmaker, settings, fernet, intent.tenant_id, intent.account_id
+        )
+        resumed_ids = main_resumed | person_resumed
+        checking_ids = {
+            row.id for row in pending if row.waits_for == "person" and row.id not in resumed_ids
+        }
         if runtime is not None:
             for waiting in pending:
+                if waiting.id in ask_again_ids:
+                    continue
                 async with sessionmaker() as session:
                     delivery = await get_delivery(
                         session,
@@ -525,9 +604,11 @@ def build_personal_link_routes(
                     )
                 if delivery is None or delivery.message_id is None:
                     continue
+                card, needs_link = _linked_request_card(
+                    waiting, login=login, resumed=waiting.id in resumed_ids
+                )
                 link_url: str | None = None
-                card = RequestCard(f"✓ Linked as @{login}", None)
-                if waiting.id not in resumed_ids:
+                if needs_link:
                     async with sessionmaker.begin() as session:
                         link_url = await mint_link(
                             session,
@@ -537,11 +618,6 @@ def build_personal_link_routes(
                             platform_user_id=intent.platform_user_id,
                             root_url=str(root),
                         )
-                    card = RequestCard(
-                        "This GitHub account doesn't have access to what this request needs.",
-                        "Use another GitHub account",
-                        ("Cancel request",),
-                    )
                 await deliver_private_request_card(
                     runtime,
                     tenant_id=intent.tenant_id,
@@ -553,12 +629,12 @@ def build_personal_link_routes(
                     card=card,
                     link_url=link_url,
                 )
-        message = (
-            f"Linked as @{login}. You can close this tab; your request is continuing."
-            if resumed_ids
-            else "This GitHub account doesn't have access to what this request needs."
-            if pending
-            else f"Linked as @{login}."
+        message = _linked_page_message(
+            login,
+            continuing=bool(resumed_ids),
+            checking=bool(checking_ids),
+            no_access=bool(main_rows),
+            ask_again=bool(ask_again_ids),
         )
         response = _page(
             message,

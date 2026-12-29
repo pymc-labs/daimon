@@ -29,7 +29,8 @@ from daimon.core.github_request_expiry import (
 )
 from daimon.core.stores import github_access, github_app_installations, github_panel_grants
 from daimon.core.stores.credential_requests import create_credential_request
-from daimon.core.stores.domain import CredentialRequestRow
+from daimon.core.stores.domain import CredentialRequestRow, FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access_requests import (
     cancel_request,
     claim_due_expiry_group,
@@ -983,6 +984,74 @@ async def test_only_tenant_admin_can_approve_connected_request(db_session: Async
     assert (
         await get_request(db_session, tenant_id=tenant_id, request_id=request.id)
     ).status == "open"
+
+
+async def test_on_approval_wakes_an_unlinked_person_to_decide_again(
+    db_session: AsyncSession,
+) -> None:
+    tenant_id, asker_id, admin_id, agent_id = (uuid.uuid4() for _ in range(4))
+    db_session.add(Tenant(id=tenant_id, platform="discord", external_id=str(tenant_id)))
+    await db_session.flush()
+    db_session.add_all(
+        [
+            Account(id=asker_id, tenant_id=tenant_id, role="user"),
+            Account(id=admin_id, tenant_id=tenant_id, role="admin"),
+        ]
+    )
+    await db_session.flush()
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant_id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="on",
+        set_by=None,
+        surface="cli",
+    )
+    await github_app_installations.upsert(
+        db_session,
+        installation_id=71,
+        account_login="sample",
+        repo_full_names=["sample/repo"],
+    )
+    db_session.add(
+        TenantGitHubRepo(
+            tenant_id=tenant_id,
+            repo_id=101,
+            owner_id=55,
+            installation_id=71,
+            repo_full_name="sample/repo",
+            max_access="write",
+            authorized_by_github_user_id=17,
+        )
+    )
+    await db_session.flush()
+    request = await request_access(
+        db_session,
+        tenant_id=tenant_id,
+        requester_account_id=asker_id,
+        requester_platform_user_id="person",
+        platform="discord",
+        parent_channel_id="room",
+        thread_id="thread",
+        agent_id=agent_id,
+        ma_agent_id="agent",
+        agent_name="Daimon",
+        repo_name="sample/repo",
+        requested_work="Continue the task",
+        required_ability="write",
+        is_admin=False,
+    )
+    assert await approve_connected_request(
+        db_session, tenant_id=tenant_id, request_id=request.id, account_id=admin_id
+    )
+    decided = await get_request(db_session, tenant_id=tenant_id, request_id=request.id)
+    assert decided is not None and decided.status == "ready"
+    assert await get_continuation(db_session, idempotency_key=request.id) is not None
+    assert (
+        await get_continuation(db_session, idempotency_key=uuid.uuid5(request.id, "agent-grant"))
+        is None
+    )
 
 
 @pytest.mark.asyncio

@@ -17,6 +17,7 @@ from daimon.adapters.mcp.tools.github_request_delivery import (
     _discord_card,
     _slack_blocks,
 )
+from daimon.adapters.mcp.tools.github_requests import _person_wait_card
 from daimon.core.discord_card import component_text
 from daimon.core.github_request_cards import RequestCard
 from daimon.core.stores.github_access_requests import request_access
@@ -104,8 +105,10 @@ async def test_slack_admin_visibility_requires_private_channel_membership(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("platform", ["discord", "slack"])
+@pytest.mark.parametrize("person_state", [None, "no_tie", "broken_sign_in", "unsettled"])
 async def test_request_card_stays_at_origin_without_dm(
     platform: str,
+    person_state: str | None,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -127,17 +130,22 @@ async def test_request_card_stays_at_origin_without_dm(
             repo_name="example/repo",
             required_ability="read",
             is_admin=False,
+            waits_for="person" if person_state is not None else None,
             now=datetime.now(UTC),
         )
     runtime = SimpleNamespace(
         session_factory=committing_sessionmaker,
         settings=SimpleNamespace(discord=SimpleNamespace(bot_token=SecretStr("token"))),
     )
-    card = RequestCard(
-        "Let ResearchBot use private/repo?\nCan: Read and write.",
-        "Connect and add",
-        (),
-        names_repos=True,
+    card = (
+        _person_wait_card(person_state)  # type: ignore[arg-type]
+        if person_state is not None
+        else RequestCard(
+            "Let ResearchBot use private/repo?\nCan: Read and write.",
+            "Connect and add",
+            (),
+            names_repos=True,
+        )
     )
     if platform == "discord":
 
@@ -171,14 +179,21 @@ async def test_request_card_stays_at_origin_without_dm(
         recipient_account_id=account.id,
         platform_user_id="person",
         card=card,
+        link_url="https://link.test" if person_state in ("no_tie", "broken_sign_in") else None,
     )
     if platform == "discord":
         client.fetch_user.assert_not_awaited()
-        assert "private/repo" not in _card_words(Thread.send.await_args.kwargs)
+        words = _card_words(Thread.send.await_args.kwargs)
+        assert "private/repo" not in words
     else:
         client.chat_postEphemeral.assert_awaited_once()
         client.conversations_open.assert_not_awaited()
         client.chat_postMessage.assert_not_awaited()
+        words = str(client.chat_postEphemeral.await_args.kwargs["blocks"])
+    if person_state is not None:
+        assert "Cancel request" in words
+        assert "Approve" not in words and "Connect and add" not in words
+        assert ("Link GitHub" in words) == (person_state != "unsettled")
 
 
 @pytest.mark.asyncio

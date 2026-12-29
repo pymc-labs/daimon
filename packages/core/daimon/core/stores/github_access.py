@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Literal, overload
 
@@ -29,6 +29,7 @@ from daimon.core.stores.github_installation_coverage import (
 )
 from daimon.core.stores.github_person_identity import GitHubIdentity
 from daimon.core.stores.github_person_identity import resolve as resolve_identity
+from daimon.core.stores.github_user_access import fresh_held_answer
 from daimon.core.stores.github_user_access import load as load_person_access
 from daimon.core.stores.security_audit import append_event
 from pydantic import BaseModel, ConfigDict
@@ -551,7 +552,6 @@ async def request_repositories(
         repo_ids={repo.repo_id for _, repo in rows},
     )
     now = datetime.now(UTC)
-    oldest = now - timedelta(minutes=75)
     multi = len({repo.installation_id for _, repo in rows}) > 1
     settled = True
     missing_answer = False
@@ -559,14 +559,12 @@ async def request_repositories(
     on_rows: list[tuple[AgentGrant, AuthorizedRepo, PermissionProfile]] = []
     for grant, repo in rows:
         fact = facts.get(repo.repo_id)
-        fact_fresh = fact is not None and fact.fresh_until > now and fact.checked_at >= oldest
+        fact_fresh = fresh_held_answer(fact, now=now)
         if not fact_fresh:
             settled = False
         public = fact_fresh and fact is not None and fact.visibility == "public"
         answer = answers.get((asker, repo.repo_id)) if isinstance(asker, uuid.UUID) else None
-        answer_fresh = (
-            answer is not None and answer.fresh_until > now and answer.checked_at >= oldest
-        )
+        answer_fresh = fresh_held_answer(answer, now=now)
         if active and not answer_fresh:
             settled = False
             missing_answer = True

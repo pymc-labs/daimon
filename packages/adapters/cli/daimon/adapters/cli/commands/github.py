@@ -51,6 +51,7 @@ from daimon.core.stores.github_access import (
     remove_grant,
     stage_grant,
 )
+from daimon.core.stores.github_access_requests import resume_settled
 from daimon.core.stores.github_asks import SpendBy
 from daimon.core.stores.github_connect import (
     admin_account_for_platform_user,
@@ -790,6 +791,7 @@ def _run_people_command(
                     login=login,
                     made_by=admin_id,
                 )
+            await resume_settled(sessionmaker, settings, None, tenant, target)
             console.print(f"Paired GitHub account @{login} ({github_id}).")
         finally:
             await engine.dispose()

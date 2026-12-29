@@ -9,7 +9,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, cast
 
 from daimon.core._models import GitHubAccessQueue, GitHubAccountAccess, GitHubRepoFacts
@@ -110,6 +110,34 @@ async def load(
                     row.repo_id, cast(Visibility, row.visibility), row.checked_at, row.fresh_until
                 )
     return answers, facts
+
+
+def fresh_held_answer(answer: Answer | RepoFacts | None, *, now: datetime) -> bool:
+    """Use the same freshness window for a request and its repository list."""
+    return (
+        answer is not None
+        and answer.fresh_until > now
+        and answer.checked_at >= now - timedelta(minutes=75)
+    )
+
+
+async def person_own_level(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    github_user_id: int,
+    repo_id: int,
+) -> Level | None:
+    """The account's fresh held answer before workspace and agent limits."""
+    answers, _ = await load(
+        session,
+        tenant_id=tenant_id,
+        accounts={account_id: github_user_id},
+        repo_ids={repo_id},
+    )
+    answer = answers.get((account_id, repo_id))
+    return answer.level if fresh_held_answer(answer, now=datetime.now(UTC)) and answer else None
 
 
 async def due_for(

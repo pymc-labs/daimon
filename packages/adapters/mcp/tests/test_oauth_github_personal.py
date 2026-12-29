@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
 from cryptography.fernet import Fernet
-from daimon.adapters.mcp.oauth_github_personal import build_personal_link_routes
+from daimon.adapters.mcp.oauth_github_personal import (
+    _linked_page_message,  # pyright: ignore[reportPrivateUsage]
+    _linked_request_card,  # pyright: ignore[reportPrivateUsage]
+    _split_linked_requests,  # pyright: ignore[reportPrivateUsage]
+    build_personal_link_routes,
+)
 from daimon.core.config import (
     AnthropicSettings,
     CryptoSettings,
@@ -22,6 +28,7 @@ from daimon.core.github_credentials import build_multifernet
 from daimon.core.stores.external_ids import GITHUB, GITHUB_PAIRING, ExternalId
 from daimon.core.stores.external_ids import get as get_external_id
 from daimon.core.stores.external_ids import link as link_external_id
+from daimon.core.stores.github_access_requests import request_access
 from daimon.core.stores.github_links import account_link_status, unlink_verified_identity
 from daimon.core.stores.github_person_identity import resolve as resolve_github_identity
 from daimon.core.stores.github_personal_links import digest, get_intent, mint_link
@@ -30,6 +37,75 @@ from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.routing import Route
+
+
+def test_link_page_without_waiting_request() -> None:
+    assert (
+        _linked_page_message(
+            "carlos", continuing=False, checking=False, no_access=False, ask_again=False
+        )
+        == "Linked as @carlos."
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "mode", "resumed", "card_text", "page_text", "needs_link"),
+    [
+        ("person", "on", True, "✓ Linked as @carlos", "request is continuing", False),
+        ("person", "on", False, "checking your GitHub access", "checking your access", False),
+        (None, "off", True, "✓ Linked as @carlos", "request is continuing", False),
+        (None, "off", False, "doesn't have access", "doesn't have access", True),
+        (None, "on", False, None, "Ask again in your thread", False),
+    ],
+)
+async def test_sign_in_page_request_table(
+    db_session: AsyncSession,
+    kind: str | None,
+    mode: str,
+    resumed: bool,
+    card_text: str | None,
+    page_text: str,
+    needs_link: bool,
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    account = await make_account(db_session, tenant=tenant)
+    agent_id = uuid.uuid4()
+    row = await request_access(
+        db_session,
+        tenant_id=tenant.id,
+        requester_account_id=account.id,
+        requester_platform_user_id="person",
+        platform="discord",
+        parent_channel_id="room",
+        thread_id="thread",
+        agent_id=agent_id,
+        ma_agent_id="agent",
+        agent_name="Daimon",
+        repo_name="sample/repo",
+        requested_work="Continue the task",
+        required_ability="write",
+        is_admin=False,
+        waits_for=kind,  # type: ignore[arg-type]
+    )
+    main_rows, ask_again_ids = _split_linked_requests([row], {agent_id: mode})
+    if kind is None and mode == "on":
+        assert main_rows == [] and ask_again_ids == {row.id}
+    elif kind is None:
+        assert main_rows == [row] and ask_again_ids == set()
+    else:
+        assert main_rows == [] and ask_again_ids == set()
+    if card_text is not None:
+        card, link = _linked_request_card(row, login="carlos", resumed=resumed)
+        assert card_text in card.text
+        assert link is needs_link
+    message = _linked_page_message(
+        "carlos",
+        continuing=resumed,
+        checking=kind == "person" and not resumed,
+        no_access=bool(main_rows) and not resumed,
+        ask_again=bool(ask_again_ids),
+    )
+    assert page_text in message
 
 
 @pytest.mark.asyncio

@@ -23,11 +23,16 @@ from anthropic.types.beta.sessions.beta_managed_agents_span_model_usage import (
 from daimon.core import allowance_limits
 from daimon.core._models import (
     Account,
+    AccountGitHubLink,
+    AgentGitHubGrant,
     AgentMemoryStore,
     AgentSkillFollow,
     CliPrincipal,
+    GitHubAccountAccess,
     GitHubAppInstallation,
     GitHubRemovalNotice,
+    GitHubRepoFacts,
+    GitHubUserLink,
     PlatformPrincipal,
     PrincipalLink,
     SecurityAuditEvent,
@@ -376,6 +381,102 @@ async def make_tenant_github_repo(
             max_access="write",
             authorized_by_github_user_id=17,
             authorized_by_account_id=authorized_by_account_id,
+        )
+    )
+    await session.flush()
+
+
+async def make_agent_github_grant(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    repo_id: int,
+    ceiling_access: str = "write",
+) -> None:
+    session.add(
+        AgentGitHubGrant(
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            repo_id=repo_id,
+            baseline_access="none",
+            ceiling_access=ceiling_access,
+            is_working_repo=False,
+        )
+    )
+    await session.flush()
+
+
+async def make_github_repo_facts(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    repo_id: int,
+    checked_at: datetime,
+) -> None:
+    session.add(
+        GitHubRepoFacts(
+            tenant_id=tenant_id,
+            repo_id=repo_id,
+            visibility="private",
+            checked_at=checked_at,
+            fresh_until=checked_at + timedelta(minutes=75),
+        )
+    )
+    await session.flush()
+
+
+async def make_github_account_access(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    repo_id: int,
+    checked_at: datetime,
+    level: str,
+    github_user_id: int = 42,
+    fresh_until: datetime | None = None,
+) -> None:
+    session.add(
+        GitHubAccountAccess(
+            tenant_id=tenant_id,
+            account_id=account_id,
+            repo_id=repo_id,
+            github_user_id=github_user_id,
+            login="person",
+            level=level,
+            checked_at=checked_at,
+            fresh_until=fresh_until or checked_at + timedelta(minutes=75),
+        )
+    )
+    await session.flush()
+
+
+async def make_broken_github_sign_in(
+    session: AsyncSession,
+    *,
+    account_id: uuid.UUID,
+    platform: str,
+    platform_user_id: str,
+    github_user_id: int = 42,
+) -> None:
+    session.add(
+        GitHubUserLink(
+            github_user_id=github_user_id,
+            login="person",
+            encrypted_access_token=b"encrypted",
+            access_expires_at=datetime.now(UTC) + timedelta(hours=1),
+            status="broken",
+        )
+    )
+    await session.flush()
+    session.add(
+        AccountGitHubLink(
+            account_id=account_id,
+            github_user_id=github_user_id,
+            platform=platform,
+            platform_user_id=platform_user_id,
+            verified_via="discord_oauth" if platform == "discord" else "slack_oidc",
         )
     )
     await session.flush()

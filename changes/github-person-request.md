@@ -1,0 +1,1 @@
+- **GitHub requests ask the person first.** With Personal GitHub access on, Daimon asks the requester to link their account or waits for its access check before asking an admin to add a repository. It explains a workspace read limit or missing personal access in the request thread.
