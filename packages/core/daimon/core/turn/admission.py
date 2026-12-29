@@ -1289,7 +1289,7 @@ async def _admit_gates(
                 # The same sources, already read; a helper's standing is its asker's.
                 known=person if helper is None and not foreign else None,
             )
-        client = requester_org is not RequesterOrg.HOST or foreign
+        client = requester_is_client(requester_org, foreign=foreign)
         # Web combines the account role with workspace grants and chat membership.
         # Writing that result back would make a grant survive revocation.
         # A foreign principal still needs the forced demotion to USER.
@@ -1352,10 +1352,13 @@ async def _admit_gates(
         )
         if deps.backend_selection_enabled and slot_thread_id is not None and not is_dm:
             released = await release_due(deps.sessionmaker, state_store, own_slot)
-        if is_dm and client:
-            # A client has no private conversation with Daimon.
-            raise AdmissionDenied(reason="client_requester")
-        hold = TurnHold(platform, channel_id, client) if (client or shared) and not is_dm else None
+        hold = turn_start_hold(
+            platform=platform,
+            channel_id=channel_id,
+            client=client,
+            shared=shared,
+            is_dm=is_dm,
+        )
         # Read after the role commit, so a refused turn still records the role.
         policy = await load_access_policy(session, tenant_id=tenant_id)
         providers = await configured_providers(session, tenant_id=tenant_id)
@@ -1409,18 +1412,6 @@ async def _admit_gates(
         ):
             await set_role(session, account_id, Role.ADMIN if platform_admin else Role.USER)
         await session.commit()
-        if (
-            platform == "discord"
-            and (
-                (
-                    verified_membership is None
-                    and (policy.invoker_role_ids or deps.membership_resolver is not None)
-                )
-                or is_dm
-            )
-            and subject.verified_membership is not True
-        ):
-            raise AdmissionDenied(reason=membership_refusal(subject))
         if hold is not None:
             subject = replace(subject, is_admin=False, client=client)
         turn_place = build_turn_place(
@@ -1429,7 +1420,16 @@ async def _admit_gates(
             category_id=category_id,
             category_unresolved=category_unresolved,
         )
-        require_turn_start(policy, subject, turn_place, hold)
+        require_turn_start(
+            policy,
+            subject,
+            turn_place,
+            hold,
+            platform=platform,
+            is_dm=is_dm,
+            verified_membership=verified_membership,
+            resolver_available=deps.membership_resolver is not None,
+        )
         mark("start_policy")
 
         if (observation := current_outcome.get()) is not None:
@@ -2769,10 +2769,41 @@ def _log_shadow_hold(
     )
 
 
+def requester_is_client(requester_org: RequesterOrg, *, foreign: bool = False) -> bool:
+    """The requester needs a channel hold when outside this workspace."""
+    return requester_org is not RequesterOrg.HOST or foreign
+
+
+def turn_start_hold(
+    *, platform: str, channel_id: str, client: bool, shared: bool, is_dm: bool
+) -> TurnHold | None:
+    """The turn's hold, or the private-chat refusal before any agent is picked."""
+    if is_dm and client:
+        raise AdmissionDenied(reason="client_requester")
+    return TurnHold(platform, channel_id, client) if (client or shared) and not is_dm else None
+
+
 def require_turn_start(
-    policy: TenantAccessPolicy, subject: Subject, place: Place, hold: TurnHold | None
+    policy: TenantAccessPolicy,
+    subject: Subject,
+    place: Place,
+    hold: TurnHold | None,
+    *,
+    platform: str | None = None,
+    is_dm: bool = False,
+    verified_membership: bool | None = None,
+    resolver_available: bool = False,
 ) -> None:
-    """Protection, then the invoker allowlist; any denial refuses the turn."""
+    """Membership, protection, then invoker allowlist; any denial refuses the turn."""
+    if (
+        platform == "discord"
+        and (
+            (verified_membership is None and (policy.invoker_role_ids or resolver_available))
+            or is_dm
+        )
+        and subject.verified_membership is not True
+    ):
+        raise AdmissionDenied(reason=membership_refusal(subject))
     decision = authorize(policy, subject=subject, action=Action.START_TURN, place=place, hold=hold)
     if not decision:
         raise AdmissionDenied(

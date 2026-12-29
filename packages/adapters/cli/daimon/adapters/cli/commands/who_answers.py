@@ -21,7 +21,7 @@ from daimon.core.authz import (
     build_subject,
     build_turn_place,
 )
-from daimon.core.channel_audience import audience_mode
+from daimon.core.channel_audience import audience_mode, requester_standing
 from daimon.core.config import Settings, load_settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.defaults.ma_index import list_agents_by_tenant
@@ -40,7 +40,8 @@ from daimon.core.stores.direct_messages import get_dm_agent_name
 from daimon.core.stores.discord_raw_facts import read_raw_facts
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.web_workspace_settings import get_settings
-from daimon.core.turn.admission import require_turn_start
+from daimon.core.stores.workspace_members import member_role_ids
+from daimon.core.turn.admission import requester_is_client, require_turn_start, turn_start_hold
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.who_answers import Answers, Place, describe_no_answer
 from rich.console import Console
@@ -76,6 +77,8 @@ async def inspect_answer(
         )
         channel = channel_row if isinstance(channel_row, ChannelConfigRow) else None
         tenant = tenant if isinstance(tenant, TenantConfigRow) else None
+        mode = await audience_mode(session, FeaturePlace(tenant_id, "discord", room))
+        recorded_roles: tuple[str, ...] | None = None
         if user is not None:
             person = await person_for_request(
                 session,
@@ -83,9 +86,10 @@ async def inspect_answer(
                 platform="discord",
                 channel_id=room,
                 user_id=user,
+                mode=mode,
             )
+            recorded_roles = await member_role_ids(session, tenant_id=tenant_id, user_id=user)
         elif roles:
-            mode = await audience_mode(session, FeaturePlace(tenant_id, "discord", room))
             person = await person_for_request(
                 session,
                 tenant_id=tenant_id,
@@ -97,17 +101,45 @@ async def inspect_answer(
             )
         else:
             person = None
+        verified_membership = (
+            True if (user is None and roles) or recorded_roles is not None else None
+        )
+        requester_org = await requester_standing(
+            session,
+            tenant_id=tenant_id,
+            user_id=user or "role-preview",
+            channel_id=room,
+            is_dm=kind == "dm",
+            event_role_ids=roles if user is None else None,
+            mode=mode,
+        )
+        client = requester_is_client(requester_org)
         subject = build_subject(
             is_admin=False,
-            client=person is not None and person.internal is False,
+            client=client,
             # A role preview is a hypothetical member, never a live identity.
             platform_user_id=user or ("role-preview" if roles else None),
             role_ids=tuple(person.role_ids or ()) if person else (),
-            verified_membership=person.internal is not None if person else None,
+            verified_membership=verified_membership,
         )
         turn_place = build_turn_place(channel_id=room or "", thread_id=None)
         try:
-            require_turn_start(policy, subject, turn_place, None)
+            hold = turn_start_hold(
+                platform="discord",
+                channel_id=room or "",
+                client=client,
+                shared=False,
+                is_dm=kind == "dm",
+            )
+            require_turn_start(
+                policy,
+                subject,
+                turn_place,
+                hold,
+                platform="discord",
+                is_dm=kind == "dm",
+                verified_membership=verified_membership,
+            )
         except AdmissionDenied as exc:
             return f"Turn refused: {exc.reason}."
         web_settings = await get_settings(session, tenant_id=tenant_id) if kind == "web" else None
