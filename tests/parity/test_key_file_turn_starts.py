@@ -3,7 +3,8 @@
 This name scan cannot see names built at run time, a binding passed to another
 function (the binding itself is pinned), a turn IO handed to a module with no
 listed context name, or a raw provider call that has no listed name.
-The file took 7.46, 10.11, and 8.31 seconds because the scan parses every eligible module once.
+The one test that reads the tree takes about 8 seconds because the scan parses every
+eligible module once; the synthetic cases do not pay for it.
 """
 
 from __future__ import annotations
@@ -227,7 +228,7 @@ def scan_one(path: str, tree: ast.Module) -> Counter[tuple[str, str, str]]:
     return result
 
 
-@pytest.fixture(scope="module", autouse=True)
+@pytest.fixture(scope="module")
 def scan() -> Counter[tuple[str, str, str]]:
     result: Counter[tuple[str, str, str]] = Counter()
     for path, tree in files():
