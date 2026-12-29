@@ -160,7 +160,8 @@ async def setup(db_session_factory, monkeypatch, count=1):
     async def list_agents(session, *, tenant_id, **_):
         return offered[tenant_id]
 
-    monkeypatch.setattr(module, "list_routable_dm_agents", list_agents)
+    for listing in ("list_dm_agents", "list_routable_dm_agents"):
+        monkeypatch.setattr(module, listing, list_agents)
 
     async def answer(deps, **kwargs):
         row = await conversation(db_session_factory)
