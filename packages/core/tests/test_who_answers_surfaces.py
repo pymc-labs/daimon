@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -10,6 +11,7 @@ from pathlib import Path
 import pytest
 from daimon.core._models import ChannelConfig, FeatureValue
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.roster import load_roster
 from daimon.core.scope import DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
@@ -354,6 +356,29 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
         origin="chat",
     )
     assert unmirrored.agent.name == "space-agent", "live event roles work before membership sync"
+
+    async def fetched(tenant_id, workspace_id, user_id):
+        assert (tenant_id, workspace_id, user_id) == (
+            tenant.id,
+            tenant.external_id,
+            "fresh-outside-user",
+        )
+        return Membership(is_member=True, role_ids=(role,))
+
+    fetched_roles = await admit(
+        replace(deps, membership_resolver=CachedMembershipResolver(fetched)),
+        event_role_ids=(),
+        tenant_id=tenant.id,
+        platform="discord",
+        external_user_id="fresh-outside-user",
+        channel_id=room,
+        thread_id="730000000000000004",
+        now=datetime.now(UTC),
+        requester_org=RequesterOrg.OUTSIDER,
+        standing=StandingRequest(()),
+        origin="chat",
+    )
+    assert fetched_roles.agent.name == "space-agent", "verified roles fill an empty event list"
     assert (
         await current_answer_name(
             db_session_factory,

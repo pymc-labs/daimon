@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock
 
 import pytest
@@ -1409,10 +1409,12 @@ async def test_setup_admission_uses_bound_identity_and_leaves_missing_target_unc
     assert admission.environment.id == "env_science", "environment retains its existing resolution"
 
 
+@pytest.mark.parametrize("kind", ["handoff", "owner"])
 async def test_old_handoff_binding_uses_the_room_answer(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
+    kind: Literal["handoff", "owner"],
 ) -> None:
     """An old room handoff binding cannot override the current answer rule."""
     from daimon.core.stores.thread_agent_bindings import create_binding
@@ -1427,7 +1429,7 @@ async def test_old_handoff_binding_uses_the_room_answer(
         thread_id="HANDED_OVER",
         responder_ma_agent_id="ag_stats",
         responder_name="stats-bot",
-        kind="handoff",
+        kind=kind,
     )
     await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
     await db_session.commit()

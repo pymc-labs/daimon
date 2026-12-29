@@ -1412,19 +1412,16 @@ async def _admit_gates(
 
         from daimon.core.stores.answering import person_for_request
 
+        answer_role_ids = event_role_ids
+        if not answer_role_ids and subject.verified_membership is True:
+            answer_role_ids = subject.role_ids
         asking = await person_for_request(
             session,
             tenant_id=tenant_id,
             platform=platform,
             channel_id=channel_id,
             user_id=external_user_id,
-            event_role_ids=(
-                event_role_ids
-                if event_role_ids is not None
-                else subject.role_ids
-                if subject.verified_membership is True
-                else None
-            ),
+            event_role_ids=answer_role_ids,
             known_standing=person if platform == "discord" and mode == "on" else None,
             mode=mode,
         )
