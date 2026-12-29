@@ -262,13 +262,13 @@ async def test_measured_usage_settles_at_the_models_token_cost(monkeypatch, mode
 
     def priced_usage(interaction, model_id, **changes):
         return usage(
-            interaction, model_id, observed_at=datetime(2026, 11, 30, tzinfo=UTC), **changes
+            interaction, model_id, observed_at=datetime(2026, 12, 18, tzinfo=UTC), **changes
         )
 
     class InTariffWindow(datetime):
         @classmethod
         def now(cls, tz=None):
-            return datetime(2026, 11, 30, tzinfo=UTC)
+            return datetime(2026, 12, 18, tzinfo=UTC)
 
     monkeypatch.setattr(pricing, "datetime", InTariffWindow)
     prices = pricing.provider_prices("gemini.inline_reuse")

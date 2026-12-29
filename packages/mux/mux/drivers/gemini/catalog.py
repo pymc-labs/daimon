@@ -12,7 +12,14 @@ from mux.contracts.ids import Page, PageRequest, ResourceRef, Revision, Scope
 from mux.contracts.resources import Agent, AgentFilter, AgentSpec
 from mux.drivers.gemini.bundles import owned_skill, skill_sources, validate_bundle, validate_targets
 from mux.drivers.gemini.catalog_transport import AgentCatalogTransport
-from mux.drivers.gemini.core import GeminiAgents, compile_agent, now, page_values, refuse
+from mux.drivers.gemini.core import (
+    PRIOR_BASE_AGENTS,
+    GeminiAgents,
+    compile_agent,
+    now,
+    page_values,
+    refuse,
+)
 from mux.drivers.gemini.mcp_auth import MCPSecretResolver
 from mux.drivers.gemini.skill_deployment import GCSBundleDeployment
 from mux.drivers.gemini.storage import ACCOUNT, Keys, Records, Storage, owner, skill_keys
@@ -133,6 +140,12 @@ def verify_definition(observed: Object, expected: Object) -> None:
             )
 
 
+def creation_digest(spec: AgentSpec, definition: Object) -> str:
+    return request_digest(
+        {"kind": MODE, "spec": spec.model_dump(mode="json"), "definition": definition}
+    )
+
+
 class GeminiCatalogAdapter(GeminiAgents):
     """Native resource ports plus independent readback for NeutralResourceHost.
 
@@ -211,9 +224,13 @@ class GeminiCatalogAdapter(GeminiAgents):
                 id_,
                 authenticated_mcp=self._mcp_secrets is not None,
             )
-            digest = request_digest(
-                {"kind": MODE, "spec": spec.model_dump(mode="json"), "definition": definition}
-            )
+            digest = creation_digest(spec, definition)
+            begun = records.creations.get((*owner(scope), key))
+            for base in PRIOR_BASE_AGENTS:
+                # Begun before the base agent moved: it goes on with the one it began on.
+                earlier = {**definition, "base_agent": base}
+                if begun is not None and begun[1] == creation_digest(spec, earlier):
+                    definition, digest = earlier, begun[1]
             prior = self._creation(records, scope, key, digest)
             if prior is not None and prior != id_:
                 raise ProviderError(
@@ -287,6 +304,9 @@ class GeminiCatalogAdapter(GeminiAgents):
                 ref.id,
                 authenticated_mcp=self._mcp_secrets is not None,
             )
+            # Made before the base agent moved: Google still holds it on the old one.
+            if expected.get("base_agent") in PRIOR_BASE_AGENTS:
+                compiled["base_agent"] = expected["base_agent"]
             if expected != compiled:
                 raise ProviderError(
                     "conflict", retryable=False, native_code="catalog_compiler_drift"
