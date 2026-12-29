@@ -18,7 +18,7 @@
       },
       "first": {
         "default": false,
-        "description": "True to return as soon as one of them has finished.",
+        "description": "True to return as soon as one of them has finished. Leave out asks that already finished.",
         "type": "boolean"
       },
       "origin_context_id": {
