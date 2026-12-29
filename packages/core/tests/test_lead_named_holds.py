@@ -96,18 +96,6 @@ def _install_named_hold_migration(connection: Connection) -> None:
         migration.upgrade()
 
 
-async def _is_pg_blocked(sessions: async_sessionmaker[AsyncSession], blocker_pid: int) -> bool:
-    async with sessions() as watcher:
-        return bool(
-            await watcher.scalar(
-                text(
-                    "SELECT count(*) FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid))"
-                ),
-                {"pid": blocker_pid},
-            )
-        )
-
-
 # Frozen selection from main 266ea6b29c832820a0a0a5d2c6243f5c7a900268,
 # stores/lead_intake.py. An old scanner must skip the expired tombstone before
 # adding the unread id to its result; even a stale conflict update cannot reopen it.
@@ -251,6 +239,12 @@ async def _main_public_selection(
         "padded_guild_id",
         "nonnumeric_guild_id",
         "padded_kind",
+        "leading_zero_person",
+        "superscript_person",
+        "arabic_indic_person",
+        "zero_guild_id",
+        "slash_message_id",
+        "space_message_id",
     ],
 )
 async def test_capture_refuses_undeliverable_mail_without_changing_its_ledger(
@@ -265,6 +259,8 @@ async def test_capture_refuses_undeliverable_mail_without_changing_its_ledger(
         config = config.model_copy(update={"guild_id": " 1 "})
     elif case == "nonnumeric_guild_id":
         config = config.model_copy(update={"guild_id": "guild"})
+    elif case == "zero_guild_id":
+        config = config.model_copy(update={"guild_id": "0"})
     await store.configure(config, {"hubspot_access_token": "synthetic"})
     source = LeadSource(
         kind=LeadSourceKind.MANUAL if case == "manual" else LeadSourceKind.GMAIL,
@@ -280,7 +276,15 @@ async def test_capture_refuses_undeliverable_mail_without_changing_its_ledger(
         )
         if case != "manual"
         else None,
-        message_id=" undeliverable " if case == "padded_message_id" else "undeliverable",
+        message_id=(
+            " undeliverable "
+            if case == "padded_message_id"
+            else "bad/id"
+            if case == "slash_message_id"
+            else "bad id"
+            if case == "space_message_id"
+            else "undeliverable"
+        ),
     )
     people = (
         ()
@@ -295,6 +299,12 @@ async def test_capture_refuses_undeliverable_mail_without_changing_its_ledger(
         if case == "nonnumeric_person"
         else ("8", " 8 ")
         if case == "padded_duplicate"
+        else ("08",)
+        if case == "leading_zero_person"
+        else ("²",)
+        if case == "superscript_person"
+        else ("٢",)
+        if case == "arabic_indic_person"
         else ("8",)
     )
     kind = " " if case == "blank_kind" else " legal " if case == "padded_kind" else "legal"
@@ -1052,9 +1062,53 @@ async def test_guard_checks_expiry_after_waiting_for_the_ledger_row(
     source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="edge")
     await _main_record_discovered(store, config, source.message_id)
     digest = store.digest_of(source)
+    early = datetime(2026, 1, 1, tzinfo=UTC)
+    expiry = early + timedelta(microseconds=1)
+    late = expiry + timedelta(microseconds=1)
+    async with sessions() as session, session.begin():
+        schema = await session.scalar(text("SELECT current_schema()"))
+        assert schema is not None
+        await session.execute(text("CREATE TABLE lead_test_clock (instant timestamptz NOT NULL)"))
+        await session.execute(
+            text("INSERT INTO lead_test_clock (instant) VALUES (:instant)"), {"instant": early}
+        )
+        await session.execute(
+            text("""
+                CREATE FUNCTION clock_timestamp() RETURNS timestamptz
+                LANGUAGE sql VOLATILE AS $$ SELECT instant FROM lead_test_clock $$
+            """)
+        )
+        await session.execute(
+            update(LeadMailboxMessageRecord)
+            .where(
+                LeadMailboxMessageRecord.tenant_id == tenant.id,
+                LeadMailboxMessageRecord.source_digest == digest,
+            )
+            .values(expires_at=expiry)
+        )
+
+    async def database_clock() -> datetime:
+        async with sessions() as watcher:
+            await watcher.scalar(
+                text("SELECT set_config('search_path', :path, true)"),
+                {"path": f"{schema},pg_catalog"},
+            )
+            instant = await watcher.scalar(text("SELECT clock_timestamp()"))
+            assert instant is not None
+            return instant
+
+    waiter_ready = asyncio.Event()
+    waiter_pid: int | None = None
 
     async def direct_submit() -> UUID | None:
+        nonlocal waiter_pid
         async with sessions() as session, session.begin():
+            await session.scalar(
+                text("SELECT set_config('search_path', :path, true)"),
+                {"path": f"{schema},pg_catalog"},
+            )
+            waiter_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            waiter_ready.set()
             return await session.scalar(
                 insert(LeadIntakeRecord)
                 .values(
@@ -1072,16 +1126,6 @@ async def test_guard_checks_expiry_after_waiting_for_the_ledger_row(
                 .returning(LeadIntakeRecord.id)
             )
 
-    async with sessions() as session, session.begin():
-        expiry = await session.scalar(
-            text("""
-                UPDATE lead_mailbox_messages
-                SET expires_at = clock_timestamp() + interval '2 seconds'
-                WHERE tenant_id = :tenant AND source_digest = :digest
-                RETURNING expires_at
-            """),
-            {"tenant": tenant.id, "digest": digest},
-        )
     async with sessions() as blocker, blocker.begin():
         blocker_pid = await blocker.scalar(text("SELECT pg_backend_pid()"))
         locked = await blocker.scalar(
@@ -1092,22 +1136,25 @@ async def test_guard_checks_expiry_after_waiting_for_the_ledger_row(
             )
             .with_for_update()
         )
-        assert blocker_pid is not None and expiry is not None and locked == digest
+        assert blocker_pid is not None and locked == digest
         work = asyncio.create_task(direct_submit())
         try:
-            assert await eventually(lambda: _is_pg_blocked(sessions, blocker_pid)), (
-                "the guard waits for the ledger lock"
+            async with hang_limit("submit reaches the ledger lock"):
+                await waiter_ready.wait()
+            assert waiter_pid is not None
+            await wait_for_pg_blocker(
+                sessions,
+                blocker=blocker_pid,
+                waiter=waiter_pid,
+                work=work,
+                boundary="the submit waits for the ledger lock",
             )
-
-            async def past_expiry() -> bool:
-                async with sessions() as watcher:
-                    return bool(
-                        await watcher.scalar(
-                            text("SELECT clock_timestamp() >= :expiry"), {"expiry": expiry}
-                        )
-                    )
-
-            assert await eventually(past_expiry), "retention ends while the guard waits"
+            assert await database_clock() < expiry, "the guard is blocked before retention ends"
+            async with sessions() as session, session.begin():
+                await session.execute(
+                    text("UPDATE lead_test_clock SET instant = :instant"), {"instant": late}
+                )
+            assert await database_clock() > expiry, "retention ends before the lock is released"
         except BaseException:
             work.cancel()
             await asyncio.gather(work, return_exceptions=True)
@@ -1228,7 +1275,9 @@ async def test_capture_checks_expiry_after_waiting_for_the_ledger_row(
                 )
 
         assert await eventually(waiting_on_scanner)
+        assert instant < expiry
         instant += timedelta(minutes=2)
+        assert instant > expiry
     with pytest.raises(ValueError, match="mail_already_settled"):
         await capture
     async with sessions() as session:

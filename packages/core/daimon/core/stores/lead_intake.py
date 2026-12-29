@@ -25,6 +25,7 @@ from daimon.core._models import (
     LeadOpportunityRecord,
     LeadResolutionAudit,
 )
+from daimon.core.access_policy import is_discord_snowflake
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.lead_intake import (
     CapturedRoute,
@@ -39,6 +40,7 @@ from daimon.core.lead_intake import (
     LeadSourceKind,
     LeadSubmission,
     captured_here,
+    is_gmail_message_id,
     normalize_project,
 )
 from daimon.core.lead_intake_access import (
@@ -458,13 +460,12 @@ class IntakeStore:
                 or not mailbox
                 or mailbox != mailbox.strip()
                 or mailbox.casefold() != config.gmail_mailbox.casefold()
-                or not message_id.strip()
-                or message_id != message_id.strip()
-                or not guild_id.isdigit()
+                or not is_gmail_message_id(message_id)
+                or not is_discord_snowflake(guild_id)
                 or not hold_kind.strip()
                 or hold_kind != hold_kind.strip()
                 or not recipient_ids
-                or any(not person.isdigit() for person in recipient_ids)
+                or any(not is_discord_snowflake(person) for person in recipient_ids)
             ):
                 raise ValueError("mail_hold_undeliverable")
             if ordinary is not None:
