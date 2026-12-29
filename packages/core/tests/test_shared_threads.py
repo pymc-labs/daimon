@@ -30,6 +30,7 @@ from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.channel_backend import (
     channel_ref,
     current_backend_and_sharing,
+    record_born_backend,
     set_channel_backend,
 )
 from daimon.core.config import McpSettings, load_turn_settings
@@ -65,9 +66,15 @@ from daimon.testing.factories import (
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.stored_rows import mark_flow_completed
-from mux.contracts.config import BackendConfig, CapabilityRequirement, ConfigRevision
+from mux.contracts.config import (
+    BackendConfig,
+    CapabilityRequirement,
+    ConfigRevision,
+    resolve_default,
+)
 from mux.contracts.ids import ResourceRef, Scope
 from mux.contracts.resources import ProviderBinding
+from mux.drivers.gemini.flash import FLASH_PRIMARY
 from mux.errors import (
     BindingConflict,
     ExtensionVersionError,
@@ -335,17 +342,58 @@ async def test_recent_shared_thread_count_reads_each_provider_store(
 ) -> None:
     tenant = await make_tenant(db_session)
     now = datetime.now(UTC)
-    for index, (provider, profile, agent_ref) in enumerate(
+    for index, (provider, profile, native_agent, origin) in enumerate(
         (
-            (MANAGED_AGENTS.provider, MANAGED_AGENTS.profile_id, "agent"),
-            (PERSISTENT_WORKSPACE.provider, PERSISTENT_WORKSPACE.profile_id, "agent"),
-            (INLINE_REUSE.provider, INLINE_REUSE.profile_id, "agent"),
-            (LOOP.provider, LOOP.profile_id, "answers"),
+            (MANAGED_AGENTS.provider, MANAGED_AGENTS.profile_id, "ag_1", "channel"),
+            (
+                PERSISTENT_WORKSPACE.provider,
+                PERSISTENT_WORKSPACE.profile_id,
+                "native-openai",
+                "agent",
+            ),
+            (INLINE_REUSE.provider, INLINE_REUSE.profile_id, "native-gemini", "agent"),
+            (LOOP.provider, LOOP.profile_id, "sh_agent_setup", "channel"),
+            (PERSISTENT_WORKSPACE.provider, PERSISTENT_WORKSPACE.profile_id, "ag_1", "channel"),
         )
     ):
         slot = shared_slot(tenant.id, "discord", f"room-{index}", f"thread-{index}")
         binding_id = str(shared_owner(slot))
         session_id = f"shared-{index}"
+        model = FLASH_PRIMARY if provider == INLINE_REUSE.provider else "gpt-6-luna"
+        if origin == "agent":
+            retained = await record_born_backend(
+                db_session,
+                tenant_id=tenant.id,
+                record_id="ag_1",
+                agent_name="Example",
+                provider=provider,
+                model=model,
+                follow=True,
+            )
+            revision = ConfigRevision.create(
+                slot.thread.channel,
+                1,
+                resolve_default(
+                    BackendConfig(
+                        backend=provider,
+                        profile=profile,
+                        model=model,
+                        thread_mode="shared",
+                    )
+                ),
+            )
+            await mux_state.put_agent_config_revision(db_session, revision, retained=retained)
+        elif provider != MANAGED_AGENTS.provider:
+            await set_channel_backend(
+                db_session,
+                slot.thread.channel,
+                BackendConfig(
+                    backend=provider, profile=profile, model="gpt-6-luna", thread_mode="shared"
+                ),
+            )
+        refs = {"session": session_id, "agent": native_agent}
+        if provider == LOOP.provider:
+            refs["answers"] = "ag_1"
         await mux_state.put_binding(
             db_session,
             ProviderBinding(
@@ -353,7 +401,7 @@ async def test_recent_shared_thread_count_reads_each_provider_store(
                 thread=slot.thread,
                 provider=provider,
                 profile=profile,
-                native_refs={"session": session_id, agent_ref: "ag_1"},
+                native_refs=refs,
                 generation=1,
                 config_revision=1,
             ),
@@ -384,7 +432,7 @@ async def test_recent_shared_thread_count_reads_each_provider_store(
         await count_recent_shared_threads(
             db_session, tenant_id=tenant.id, agent_id="ag_1", since=now - timedelta(days=30)
         )
-        == 4
+        == 5
     )
     assert (
         await count_recent_shared_threads(

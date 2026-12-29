@@ -12,10 +12,12 @@ from typing import Annotated, Any, Literal
 import httpx
 import typer
 from anthropic import AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.cli.commands.github_people_report import report_agent
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.flags import JSON_OPTION
 from daimon.adapters.cli.output import emit_rows
+from daimon.core.anthropic_guard import anthropic_key_configured
 from daimon.core.config import load_settings
 from daimon.core.db import build_engine, build_session_factory, read_only_snapshot
 from daimon.core.defaults.ma_index import list_agents_by_tenant
@@ -61,7 +63,6 @@ from daimon.core.stores.github_connect import (
     mint_invitation,
 )
 from daimon.core.stores.security_audit import append_event
-from daimon.core.stores.selfhosted_resources import list_live_agent_facts
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import (
     get_thread_session_by_id,
@@ -876,6 +877,20 @@ def render_people_reports(
             console.print("warm capacity and rollout comparison: not measured", markup=False)
 
 
+async def _report_agents(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    key: str,
+    base_url: str,
+) -> list[BetaManagedAgentsAgent]:
+    """List provider and Daimon-owned agents; a keyless install reads its records."""
+    if not anthropic_key_configured(key):
+        return await list_agents_by_tenant(None, tenant_id=tenant_id, records=sessions)
+    async with AsyncAnthropic(api_key=key, base_url=base_url) as anthropic:
+        return await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=sessions)
+
+
 @people_app.command("report")
 def people_report(
     tenant: Annotated[uuid.UUID, typer.Option("--tenant")],
@@ -896,20 +911,12 @@ def people_report(
             sessions = build_session_factory(engine)
             async with read_only_snapshot(sessions) as session:
                 await _people_admin(session, tenant)
-                local_agents = await list_live_agent_facts(session, tenant_id=tenant)
-            key = settings.anthropic.resolved_api_key()
-            if key:
-                async with AsyncAnthropic(
-                    api_key=key,
-                    base_url=str(settings.anthropic.base_url),
-                ) as anthropic:
-                    agents = await list_agents_by_tenant(
-                        anthropic,
-                        tenant_id=tenant,
-                    )
-            else:
-                agents = []
-            agents += local_agents
+            agents = await _report_agents(
+                sessions,
+                tenant_id=tenant,
+                key=settings.anthropic.resolved_api_key(),
+                base_url=str(settings.anthropic.base_url),
+            )
             selected = [item for item in agents if agent is None or item.name == agent]
             if agent is not None and not selected:
                 raise ValueError("agent must be a current agent in this workspace")

@@ -144,6 +144,12 @@ async def report_agent(
     incomplete_fill = any(not fill.complete for fill in fills)
 
     async with read_only_snapshot(sessions) as session:
+        accounts = list(
+            await session.scalars(
+                text("SELECT id FROM accounts WHERE tenant_id = :tenant ORDER BY id"),
+                {"tenant": tenant_id},
+            )
+        )
         inventory = await agent_repository_inventory(
             session, tenant_id=tenant_id, agent_id=agent_id
         )
@@ -202,54 +208,52 @@ async def report_agent(
         )
         installation_ids = sorted({repo.installation_id for _, repo in inventory})
 
-    people: list[dict[str, Any]] = []
-    not_checked: list[str] = []
-    no_account: list[str] = []
-    for account_id in accounts:
-        async with read_only_snapshot(sessions) as session:
+        people: list[dict[str, Any]] = []
+        not_checked: list[str] = []
+        no_account: list[str] = []
+        for account_id in accounts:
             on_reach = await request_repositories(
                 session, tenant_id=tenant_id, agent_id=agent_id, asker=account_id, evaluate="on"
             )
             live_reach = await request_repositories(
                 session, tenant_id=tenant_id, agent_id=agent_id, asker=account_id
             )
-        account = str(account_id)
-        if on_reach.state == "no_tie":
-            no_account.append(account)
-        if not on_reach.settled:
-            not_checked.append(account)
-        today = _levels(admissible_grant_rows(live_reach.rows)[0])
-        on = _levels(admissible_grant_rows(on_reach.rows)[0])
-        people.append(
-            {
-                "account_id": account,
-                "person_ref": account,
-                "github_account": on_reach.identity.login if on_reach.identity else None,
-                "state": on_reach.state,
-                "today": _counts(today),
-                "on": _counts(on) if on_reach.settled else None,
-                "losses": _losses(today, on) if on_reach.settled else [],
-            }
-        )
-    for pairing in pairings:
-        if pairing.account_id is not None:
-            continue
-        ref = f"{pairing.platform}:{pairing.platform_user_id}"
-        if ref in not_checked:
-            continue
-        not_checked.append(ref)
-        people.append(
-            {
-                "account_id": None,
-                "person_ref": ref,
-                "github_account": pairing.login,
-                "state": "pending_account",
-                "today": None,
-                "on": None,
-                "losses": [],
-            }
-        )
-    async with read_only_snapshot(sessions) as session:
+            account = str(account_id)
+            if on_reach.state == "no_tie":
+                no_account.append(account)
+            if not on_reach.settled:
+                not_checked.append(account)
+            today = _levels(admissible_grant_rows(live_reach.rows)[0])
+            on = _levels(admissible_grant_rows(on_reach.rows)[0])
+            people.append(
+                {
+                    "account_id": account,
+                    "person_ref": account,
+                    "github_account": on_reach.identity.login if on_reach.identity else None,
+                    "state": on_reach.state,
+                    "today": _counts(today),
+                    "on": _counts(on) if on_reach.settled else None,
+                    "losses": _losses(today, on) if on_reach.settled else [],
+                }
+            )
+        for pairing in pairings:
+            if pairing.account_id is not None:
+                continue
+            ref = f"{pairing.platform}:{pairing.platform_user_id}"
+            if ref in not_checked:
+                continue
+            not_checked.append(ref)
+            people.append(
+                {
+                    "account_id": None,
+                    "person_ref": ref,
+                    "github_account": pairing.login,
+                    "state": "pending_account",
+                    "today": None,
+                    "on": None,
+                    "losses": [],
+                }
+            )
         limits = await hour_limits(session, installation_ids)
         _, facts = await github_user_access.load(
             session,

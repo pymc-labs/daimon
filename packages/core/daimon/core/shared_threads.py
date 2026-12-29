@@ -31,24 +31,15 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 
-from daimon.core._models import (
-    JournalSession,
-    ProviderBindingSlot,
-    ThreadSession,
-)
-from daimon.core._models import (
-    ProviderBinding as StoredProviderBinding,
-)
 from daimon.core.channel_backend import BackendUnsupported, check_backend
-from daimon.core.stores import mux_state
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores import mux_state, selfhosted_answering
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import BindingConflict
-from mux.profiles import MANAGED_AGENTS
 from mux.state.lease import Slot
 from mux.state.store import check_binding_successor
-from sqlalchemy import String, and_, func, select, union
 from sqlalchemy.ext.asyncio import AsyncSession
 
 SHARED_OWNER_NAMESPACE = uuid.UUID("6f1c2f1e-7d0a-4b8e-9a51-3c9a2d5e8b41")
@@ -98,49 +89,41 @@ async def count_recent_shared_threads(
 ) -> int:
     """Count one recent shared conversation per platform, channel, and thread.
 
-    Claude chat has thread rows. Other providers keep the current binding slot
-    and journal, whose binding names the answering agent.
+    Chat rows and provider bindings have different storage. The existing
+    agent-thread reader and self-hosted answering rule resolve their owners.
     """
     owners = await bound_shared_owners(session, tenant_id=tenant_id)
-    claude = select(
-        ThreadSession.platform.label("platform"),
-        ThreadSession.channel_id.label("channel_id"),
-        ThreadSession.thread_id.label("thread_id"),
-    ).where(
-        ThreadSession.tenant_id == tenant_id,
-        ThreadSession.ma_agent_id == agent_id,
-        ThreadSession.last_turn_at >= since,
-        (ThreadSession.account_id.is_(None) | ThreadSession.account_id.cast(String).in_(owners)),
+    keys = await mux_state.recent_shared_chat_threads(
+        session, tenant_id=tenant_id, agent_id=agent_id, since=since, owners=owners
     )
-    slot = ProviderBindingSlot
-    binding = StoredProviderBinding
-    provider = (
-        select(
-            slot.platform.label("platform"),
-            slot.channel_id.label("channel_id"),
-            slot.thread_id.label("thread_id"),
+    agent_sessions = {
+        row.session_id
+        for row in await mux_state.agent_threads(
+            session,
+            tenant_id=tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id),
         )
-        .join(
-            binding,
-            and_(binding.binding_id == slot.binding_id, binding.generation == slot.generation),
-        )
-        .join(JournalSession, JournalSession.binding_id == slot.binding_id)
-        .where(
-            slot.tenant_id == tenant_id,
-            slot.account_id.is_(None),
-            binding.provider != MANAGED_AGENTS.provider,
-            binding.binding["native_refs"]["released"].astext.is_distinct_from("1"),
-            JournalSession.session_id == binding.binding["native_refs"]["session"].astext,
-            func.coalesce(
-                binding.binding["native_refs"]["agent"].astext,
-                binding.binding["native_refs"]["answers"].astext,
+        if row.account_id is None and row.last_appended_at >= since
+    }
+    for binding in await mux_state.recent_shared_bindings(
+        session, tenant_id=tenant_id, since=since
+    ):
+        session_id = binding.native_refs.get("session")
+        channel = binding.thread.channel
+        answers = session_id in agent_sessions
+        if not answers and binding.provider == "selfhosted":
+            answers = await selfhosted_answering.answers(session, binding, agent_id)
+        elif (
+            not answers
+            and await mux_state.config_origin(session, channel, binding.config_revision)
+            == "channel"
+        ):
+            answers = (
+                binding.native_refs.get("answers", binding.native_refs.get("agent")) == agent_id
             )
-            == agent_id,
-            JournalSession.last_appended_at >= since,
-        )
-    )
-    all_threads = union(claude, provider).subquery()
-    return int(await session.scalar(select(func.count()).select_from(all_threads)) or 0)
+        if answers:
+            keys.add((channel.platform, channel.channel_id, binding.thread.thread_id))
+    return len(keys)
 
 
 def may_have_shared_binding(revision: ConfigRevision | None, *, ever_shared: bool) -> bool:

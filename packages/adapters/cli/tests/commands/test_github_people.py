@@ -14,13 +14,16 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from daimon.adapters.cli.commands.github import (
     _pair_target,
     _pairing_line,
+    _report_agents,
     github_app,
     render_people_reports,
 )
 from daimon.adapters.cli.commands.github_people_report import report_agent
 from daimon.core import github_person_answers
-from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
+from daimon.core.config import AnthropicSettings, DatabaseSettings, GithubAppSettings, Settings
 from daimon.core.db import read_only_snapshot
+from daimon.core.defaults.metadata import build_metadata
+from daimon.core.defaults.owned import create_owned_record, owned_scope
 from daimon.core.github_app_session import effective_app_grant_view
 from daimon.core.github_person_answers import reach_for_request
 from daimon.core.ma_identity import derive_agent_uuid
@@ -46,11 +49,12 @@ from daimon.testing.factories import (
     mark_principal_foreign,
 )
 from daimon.testing.github_api import GitHubUsers
-from mux.contracts.resources import ProviderBinding
+from mux.contracts.ids import ModelRef
+from mux.contracts.resources import AgentSpec, ProviderBinding
 from mux.profiles import MANAGED_AGENTS
 from pydantic import PostgresDsn, SecretStr
 from rich.console import Console
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from typer.testing import CliRunner
@@ -62,6 +66,47 @@ def test_people_report_command_accepts_tenant_agent_and_json() -> None:
     assert "--tenant" in result.output
     assert "--agent" in result.output
     assert "--json" in result.output
+
+
+async def test_keyless_report_lists_a_product_owned_agent(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+    name = "Owned helper"
+    created = await create_owned_record(
+        committing_sessionmaker,
+        AgentSpec(
+            name=name,
+            model=ModelRef(provider="openai", id="gpt-6-luna"),
+            metadata=build_metadata(tenant_id=tenant.id, name=name),
+        ),
+        scope=owned_scope(tenant.id, None),
+        tenant_id=tenant.id,
+    )
+    key = AnthropicSettings(api_key=None).resolved_api_key()
+    assert key
+    agents = await _report_agents(
+        committing_sessionmaker, tenant_id=tenant.id, key=key, base_url="https://unused.invalid"
+    )
+    assert [(item.id, item.name) for item in agents] == [(created.id, name)]
+    report = await report_agent(
+        committing_sessionmaker,
+        Settings.model_validate(
+            {
+                "database": DatabaseSettings(
+                    url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")
+                ),
+                "github_app": GithubAppSettings(),
+            }
+        ),
+        None,
+        tenant.id,
+        derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=created.id),
+        agents[0].name,
+        created.id,
+    )
+    assert report["agent"] == name
 
 
 def test_people_report_json_and_text_survive_narrow_terminal_and_markup() -> None:
@@ -1120,3 +1165,40 @@ async def test_report_snapshot_rejects_a_write(
                 text("UPDATE accounts SET role = role WHERE id = :account"),
                 {"account": account.id},
             )
+
+
+async def test_report_reads_one_snapshot_after_its_fill(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        await make_account(session, tenant=tenant)
+        await make_account(session, tenant=tenant)
+    config = Settings.model_validate(
+        {
+            "database": DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
+            "github_app": GithubAppSettings(),
+        }
+    )
+    engine = committing_sessionmaker.kw["bind"]
+    snapshots = 0
+
+    def observe_statement(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        nonlocal snapshots
+        if statement.startswith("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"):
+            snapshots += 1
+
+    event.listen(engine.sync_engine, "before_cursor_execute", observe_statement)
+    try:
+        await report_agent(
+            committing_sessionmaker,
+            config,
+            None,
+            tenant.id,
+            derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-example"),
+            "Example",
+            "agent-example",
+        )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", observe_statement)
+    assert snapshots == 2  # one account list for fill, then one complete report snapshot
