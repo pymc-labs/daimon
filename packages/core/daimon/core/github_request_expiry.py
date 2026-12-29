@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from typing import Literal
 
 import structlog
+from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.stores.credential_requests import expire_unclicked_credential_requests
 from daimon.core.stores.domain import CredentialRequestRow
 from daimon.core.stores.github_access_requests import (
@@ -44,7 +45,9 @@ async def poll_expired_requests_once(
             group = await claim_due_expiry_group(session, platform=platform, now=current)
             if not group:
                 break
-            if not await post(group[0]):
+            # One line for a thread. A direct message has a card for each request, and each says so.
+            told = group if group[0].thread_id.startswith(DM_SCOPE_PREFIX) else group[:1]
+            if not all([await post(request) for request in told]):
                 break
             await mark_expiry_notice_sent(
                 session, request_ids=tuple(row.id for row in group), now=current

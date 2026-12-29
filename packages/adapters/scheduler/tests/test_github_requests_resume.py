@@ -1,12 +1,16 @@
-"""The scheduler continues a settled personal GitHub request without encryption keys."""
+"""The scheduler continues GitHub requests that settled away from their card."""
 
 from __future__ import annotations
 
 import uuid
 
+import pytest
 from daimon.adapters.scheduler.github_requests_resume import resume_github_requests
+from daimon.core._models import TenantGitHubRepo
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
-from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores import github_access, github_app_installations
+from daimon.core.stores.accounts import set_role
+from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access_requests import get_request, request_access
 from daimon.core.stores.github_person_identity import pair
@@ -14,6 +18,13 @@ from daimon.core.stores.task_continuations import get_continuation
 from daimon.testing.factories import make_account, make_tenant
 from pydantic import PostgresDsn
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+_SETTINGS = Settings.model_validate(
+    {
+        "database": DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
+        "github_app": GithubAppSettings(),
+    }
+)
 
 
 async def test_scheduler_continues_settled_wait_with_no_fernet(
@@ -57,14 +68,55 @@ async def test_scheduler_continues_settled_wait_with_no_fernet(
             is_admin=False,
             waits_for="person",
         )
-    settings = Settings.model_validate(
-        {
-            "database": DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
-            "github_app": GithubAppSettings(),
-        }
-    )
-    await resume_github_requests(committing_sessionmaker, settings, None)
+    await resume_github_requests(committing_sessionmaker, _SETTINGS, None)
     async with committing_sessionmaker() as session:
         saved = await get_request(session, tenant_id=tenant.id, request_id=request.id)
         assert saved is not None and saved.status == "ready"
         assert await get_continuation(session, idempotency_key=request.id) is not None
+
+
+@pytest.mark.parametrize(("thread_id", "goes_on"), [("dm:1b4e", True), ("thread", False)])
+async def test_a_repo_an_admin_added_lets_a_direct_message_go_on(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], thread_id: str, goes_on: bool
+) -> None:
+    """No admin has a card to press there; in a thread one does, and that press goes on."""
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        asker, admin = [await make_account(session, tenant=tenant) for _ in range(2)]
+        await set_role(session, admin.id, Role.ADMIN)
+        request = await request_access(
+            session, tenant_id=tenant.id, requester_account_id=asker.id,
+            requester_platform_user_id="person", platform="discord",
+            parent_channel_id="channel", thread_id=thread_id, agent_id=uuid.uuid4(),
+            ma_agent_id="agent", agent_name="Helper", repo_name="one/repo",
+            requested_work="Continue task", is_admin=False,
+        )  # fmt: skip
+    async with committing_sessionmaker.begin() as session:
+        await github_app_installations.upsert(
+            session, installation_id=7, account_login="one", repo_full_names=["one/repo"]
+        )
+        session.add(
+            TenantGitHubRepo(
+                tenant_id=tenant.id,
+                repo_id=70,
+                owner_id=7,
+                installation_id=7,
+                repo_full_name="one/repo",
+                max_access="write",
+                authorized_by_github_user_id=7,
+                status="active",
+                version=1,
+            )  # fmt: skip
+        )
+        await session.flush()
+        await github_access.stage_grant(
+            session, tenant_id=tenant.id, agent_id=request.agent_id, repo_id=70,
+            baseline_access="none", ceiling_access="write", granted_by_account_id=admin.id,
+        )  # fmt: skip
+    await resume_github_requests(committing_sessionmaker, _SETTINGS, None)
+    async with committing_sessionmaker() as session:
+        # The asker has not linked GitHub: the agent goes on to show them the link.
+        wake = await get_continuation(
+            session, idempotency_key=uuid.uuid5(request.id, "agent-grant")
+        )
+    assert (wake is not None) is goes_on

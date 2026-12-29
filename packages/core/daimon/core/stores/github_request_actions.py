@@ -12,6 +12,7 @@ from daimon.core._models import (
     GitHubAccessRequest,
     TenantGitHubRepo,
 )
+from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.stores import github_access
 from daimon.core.stores.github_access import (
     InstallationLimitError,
@@ -27,6 +28,7 @@ from daimon.core.stores.github_panel_grants import (
 )
 from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.task_continuations import record_continuation
+from daimon.core.stores.tenants import live_tenant_ids
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -74,6 +76,69 @@ async def lock_confirmed_request_repos(
         )
     await github_access.lock_repo_grants_batch(session, tenant_id=tenant_id, repo_ids=repo_ids)
     return tuple(request.id for request in requests)
+
+
+async def _go_on_with_grant(session: AsyncSession, request: GitHubAccessRequest) -> None:
+    """Queue the waiting work of an agent that has its repo now."""
+    if await account_link_status(session, account_id=request.requester_account_id):
+        await ready_and_continue(session, tenant_id=request.tenant_id, request_id=request.id)
+    elif request.requested_work:
+        # Continue the same request once so it can show the personal link card.
+        # The request stays open; linking later queues its final continuation.
+        await record_continuation(
+            session,
+            tenant_id=request.tenant_id,
+            platform=request.platform,
+            parent_channel_id=request.parent_channel_id,
+            thread_id=request.thread_id,
+            requester_account_id=request.requester_account_id,
+            requester_external_user_id=request.requester_platform_user_id,
+            target_ma_agent_id=request.ma_agent_id,
+            target_name=request.agent_name,
+            reason="github_access_ready",
+            attended=True,
+            idempotency_key=uuid.uuid5(request.id, "agent-grant"),
+            requested_work=request.requested_work,
+            available_at=datetime.now(UTC),
+        )
+
+
+async def go_on_with_granted_dms(session: AsyncSession) -> int:
+    """Go on with each request in a direct message whose repo an admin has added since.
+
+    No admin is asked there, so none answers its card: they add the repo in the server. This
+    grants nothing. Only a grant newer than the request counts, so an agent that asks again with
+    the repo already granted is not woken over and over.
+    """
+    waiting = await session.scalars(
+        select(GitHubAccessRequest)
+        .where(
+            GitHubAccessRequest.thread_id.startswith(DM_SCOPE_PREFIX),
+            GitHubAccessRequest.waits_for.is_(None),
+            GitHubAccessRequest.status == "open",
+            GitHubAccessRequest.approved_by_account_id.is_(None),
+            GitHubAccessRequest.expires_at > datetime.now(UTC),
+            GitHubAccessRequest.tenant_id.in_(live_tenant_ids()),
+        )
+        .with_for_update(skip_locked=True)
+    )
+    count = 0
+    for request in list(waiting):
+        granted = {
+            repo.repo_full_name.casefold(): grant
+            for grant, repo in await github_access.agent_repository_inventory(
+                session, tenant_id=request.tenant_id, agent_id=request.agent_id
+            )
+            if grant.ceiling_access == "write" and grant.granted_at >= request.created_at
+        }
+        added = [granted.get(name.casefold()) for name in request.repo_names]
+        by = next((grant.granted_by_account_id for grant in added if grant is not None), None)
+        if None in added or by is None:
+            continue
+        request.approved_by_account_id = by
+        await _go_on_with_grant(session, request)
+        count += 1
+    return count
 
 
 async def approve_connected_request(
@@ -147,27 +212,7 @@ async def approve_connected_request(
         agent_name=request.agent_name,
     )
     request.approved_by_account_id = account_id
-    if await account_link_status(session, account_id=requester.id):
-        await ready_and_continue(session, tenant_id=tenant_id, request_id=request_id)
-    elif request.requested_work:
-        # Continue the same request once so it can show the personal link card.
-        # The request stays open; linking later queues its final continuation.
-        await record_continuation(
-            session,
-            tenant_id=tenant_id,
-            platform=request.platform,
-            parent_channel_id=request.parent_channel_id,
-            thread_id=request.thread_id,
-            requester_account_id=request.requester_account_id,
-            requester_external_user_id=request.requester_platform_user_id,
-            target_ma_agent_id=request.ma_agent_id,
-            target_name=request.agent_name,
-            reason="github_access_ready",
-            attended=True,
-            idempotency_key=uuid.uuid5(request.id, "agent-grant"),
-            requested_work=request.requested_work,
-            available_at=datetime.now(UTC),
-        )
+    await _go_on_with_grant(session, request)
     await append_event(
         session,
         tenant_id=tenant_id,

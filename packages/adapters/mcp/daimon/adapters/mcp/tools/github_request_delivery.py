@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import uuid
+from typing import cast
 
 import discord
+from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.discord._card import card_edit, card_rows, card_view
+from daimon.adapters.mcp.tools.discord._card_place import CardPlace, card_place
 from daimon.adapters.mcp.tools.discord._client import rest_client
 from daimon.adapters.mcp.tools.slack._client import slack_web_client
-from daimon.core.github_request_cards import RequestCard, slack_mrkdwn_escape
+from daimon.core.access_policy import DM_SCOPE_PREFIX, real_channel_id, real_thread_id
+from daimon.core.authz import Place
+from daimon.core.github_request_cards import RequestCard, dm_card_parts, slack_mrkdwn_escape
 from daimon.core.outbound.mentions import untag
 from daimon.core.outbound.opt_out import opt_out_names, tag_opt_outs
 from daimon.core.stores.github_access_requests import (
+    AccessRequest,
     get_delivery,
     lock_delivery_slot,
     lock_shared_card_slot,
@@ -21,6 +27,7 @@ from daimon.core.stores.github_access_requests import (
     record_shared_card,
     shared_card_mention_allowed,
 )
+from fastmcp.exceptions import ToolError
 from slack_sdk.errors import SlackApiError
 
 _DECISIONS = {
@@ -42,9 +49,15 @@ def _card_parts(text: str) -> tuple[str, str]:
 
 
 def _discord_card(
-    card: RequestCard, *, request_id: uuid.UUID, link_url: str | None
+    card: RequestCard,
+    *,
+    request_id: uuid.UUID,
+    link_url: str | None,
+    dm_parts: tuple[str, str] | None = None,
 ) -> discord.ui.LayoutView:
-    """The request as a card with its buttons inside; the bot answers their persistent ids."""
+    """The request as a card with its buttons inside; the bot answers their persistent ids.
+
+    `dm_parts` are its title and body in the asker's own direct message."""
     buttons: list[discord.ui.Item[discord.ui.LayoutView]] = []
     for label in ((card.primary,) if card.primary else ()) + card.secondary:
         if label in _LINK_LABELS and link_url:
@@ -69,7 +82,9 @@ def _discord_card(
             )
     # A thread message is public to its readers. The renderer marks cards
     # that name repositories before delivery.
-    if card.names_repos:
+    if dm_parts is not None:
+        title, detail = (discord.utils.escape_markdown(part) for part in dm_parts)
+    elif card.names_repos:
         title, detail = "GitHub request", "Only the requester can use this card."
     else:
         title, detail = _card_parts(card.text)
@@ -85,10 +100,16 @@ async def deliver_shared_admin_card(
     workspace_id: str,
     admin_user_ids: list[str],
 ) -> bool:
-    """Post one repo-free card, with at most three admin mention posts per thread per hour."""
+    """Post one repo-free card, with at most three admin mention posts per thread per hour.
+
+    Never in a direct message, which no admin reads."""
     async with runtime.session_factory.begin() as session:
         request = await lookup_request(session, request_id=request_id)
-        if request is None or request.tenant_id != tenant_id:
+        if (
+            request is None
+            or request.tenant_id != tenant_id
+            or request.thread_id.startswith(DM_SCOPE_PREFIX)
+        ):
             return False
         await lock_shared_card_slot(session, request=request)
         request = await lookup_request(session, request_id=request_id)
@@ -144,7 +165,9 @@ async def deliver_shared_admin_card(
                 async with rest_client(
                     runtime.settings.discord.bot_token.get_secret_value()
                 ) as client:
-                    channel = await client.fetch_channel(int(request.thread_id))
+                    channel = await client.fetch_channel(
+                        int(real_channel_id(request.thread_id, request.parent_channel_id))
+                    )
                     if not isinstance(channel, discord.Thread):
                         return False
                     if request.admin_card_message_id:
@@ -202,7 +225,7 @@ async def deliver_shared_admin_card(
                 else:
                     sent = await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
                         channel=request.parent_channel_id,
-                        thread_ts=request.thread_id,
+                        thread_ts=real_thread_id(request.thread_id),
                         text=text,
                         blocks=blocks,
                     )
@@ -255,6 +278,30 @@ def _slack_blocks(
     return blocks
 
 
+async def _discord_place(
+    client: discord.Client,
+    runtime: McpRuntime,
+    request: AccessRequest,
+    workspace_id: str,
+    *,
+    posted: str | None,
+    poster: tuple[AuthIdentity, Place] | None,
+) -> CardPlace | None:
+    """Where the asker's card is or may go: the thread, or their own direct message."""
+    channel_id = real_channel_id(request.thread_id, request.parent_channel_id)
+    if not request.thread_id.startswith(DM_SCOPE_PREFIX):
+        channel = await client.fetch_channel(int(channel_id))
+        return CardPlace(channel) if isinstance(channel, discord.Thread) else None
+    if posted is not None:
+        server = (await client.fetch_guild(int(workspace_id))).name
+        return CardPlace(client.get_partial_messageable(int(channel_id)), server)
+    if poster is None:
+        return None
+    auth, origin = poster
+    place = await card_place(client, runtime, auth, channel_id=channel_id, origin=origin)
+    return place if place.own_dm else None
+
+
 async def deliver_private_request_card(
     runtime: McpRuntime,
     *,
@@ -266,8 +313,12 @@ async def deliver_private_request_card(
     platform_user_id: str,
     card: RequestCard,
     link_url: str | None = None,
+    poster: tuple[AuthIdentity, Place] | None = None,
 ) -> bool:
-    """Post in the originating thread or ephemerally to this recipient."""
+    """Post in the originating thread or ephemerally to this recipient.
+
+    `poster` is the turn that posts: a Discord direct message takes a new card only from its own
+    requester's turn (`card_place`). A card already there is changed in place without it."""
     async with runtime.session_factory.begin() as session:
         await lock_delivery_slot(
             session, request_id=request_id, recipient_account_id=recipient_account_id
@@ -288,18 +339,30 @@ async def deliver_private_request_card(
                 if runtime.settings.discord is None:
                     return False
                 token = runtime.settings.discord.bot_token.get_secret_value()
+                posted = None if delivery is None else delivery.message_id
                 async with rest_client(token) as client:
-                    channel = await client.fetch_channel(int(request.thread_id))
-                    if not isinstance(channel, discord.Thread):
+                    place = await _discord_place(
+                        client, runtime, request, workspace_id, posted=posted, poster=poster
+                    )
+                    if place is None:
                         return False
-                    view = _discord_card(card, request_id=request_id, link_url=link_url)
-                    if delivery is not None and delivery.message_id is not None:
-                        message = channel.get_partial_message(int(delivery.message_id))
-                        await message.edit(
+                    view = _discord_card(
+                        card,
+                        request_id=request_id,
+                        link_url=link_url,
+                        dm_parts=dm_card_parts(
+                            card.text, server=place.dm_server, repo_names=request.repo_names
+                        )
+                        if place.own_dm
+                        else None,
+                    )
+                    if posted is not None:
+                        channel = cast("discord.Thread | discord.PartialMessageable", place.channel)
+                        await channel.get_partial_message(int(posted)).edit(
                             **card_edit(view), allowed_mentions=discord.AllowedMentions.none()
                         )
                         return True
-                    message = await channel.send(
+                    message = await place.send(
                         view=view, allowed_mentions=discord.AllowedMentions.none()
                     )
                     message_id = str(message.id)
@@ -308,7 +371,7 @@ async def deliver_private_request_card(
                 blocks = _slack_blocks(card, request_id=request_id, link_url=link_url)
                 sent = await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
                     channel=request.parent_channel_id,
-                    thread_ts=request.thread_id,
+                    thread_ts=real_thread_id(request.thread_id),
                     user=platform_user_id,
                     text=card.text,
                     blocks=blocks,
@@ -316,7 +379,7 @@ async def deliver_private_request_card(
                 message_id = str(sent.get("message_ts") or sent.get("ts") or uuid.uuid4())
             else:
                 return False
-        except (discord.HTTPException, SlackApiError, ValueError):
+        except (discord.HTTPException, SlackApiError, ToolError, ValueError):
             return False
         if not message_id:
             return False
