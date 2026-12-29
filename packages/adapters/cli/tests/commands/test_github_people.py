@@ -360,6 +360,46 @@ async def test_incomplete_cold_fill_is_not_reported_as_measured(
     assert result["report_elapsed_seconds"] >= 0
 
 
+async def test_report_without_app_configuration_does_not_claim_a_cold_fill(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        await make_account(session, tenant=tenant)
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-example")
+        await make_github_app_installation(
+            session,
+            installation_id=4401,
+            account_login="example",
+            repo_full_names=["example/repo"],
+            github_repo_full_names=["example/repo"],
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=6101,
+            full_name="example/repo",
+            installation_id=4401,
+        )
+        await session.execute(
+            text("""
+                INSERT INTO agent_github_grants
+                    (tenant_id, agent_id, repo_id, baseline_access, ceiling_access)
+                VALUES (:tenant, :agent, 6101, 'read', 'read')
+            """),
+            {"tenant": tenant.id, "agent": agent_id},
+        )
+    config = Settings.model_validate(
+        {"database": DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d"))}
+    )
+    result = await report_agent(
+        committing_sessionmaker, config, None, tenant.id, agent_id, "Example", "agent-example"
+    )
+    assert result["load"]["measured_cold_fill_seconds"] == "not measured"
+    assert result["load"]["measured_cold_fill_answers_fetched"] == "not measured"
+    assert result["report_elapsed_seconds"] >= 0
+
+
 async def test_report_lists_unseen_person_and_withheld_key_without_secret(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
