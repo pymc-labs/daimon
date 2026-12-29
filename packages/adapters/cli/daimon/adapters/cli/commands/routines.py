@@ -113,7 +113,7 @@ from daimon.core.stores.routines import (
 from daimon.core.stores.tenants import get_tenant, list_all_tenant_ids
 from daimon.core.workflows import convert
 from daimon.core.workflows.service import WorkflowError
-from mux.contracts.ids import PROVIDERS, Provider
+from mux.contracts.ids import PROVIDERS
 from mux.profiles import backend_profile
 from pydantic import JsonValue, ValidationError
 from rich.console import Console
@@ -185,9 +185,9 @@ async def run_list(
                         tenant_id=tenant_id,
                         agent_id=agent_id,
                         local=current.local + 1 if current else 1,
-                        backend=cast(Provider, target),
+                        backend=target,
                         model=None,
-                        profile=backend_profile(cast(Provider, target)),
+                        profile=backend_profile(target),
                         agent_name=row.agent_name,
                         preview_digest="routine-list-preview",
                         digest="routine-list-preview",
