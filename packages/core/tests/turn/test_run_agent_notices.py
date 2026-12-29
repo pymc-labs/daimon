@@ -20,16 +20,13 @@ from daimon.core.turn.admission import place_features
 from daimon.core.turn.agent_notices import (
     GITHUB_KEY_RESTART_NOTICE,
     LOST_WORKSPACE_NOTICE,
-    github_key_notice_for,
-    message_with_github_key_notice,
 )
 from daimon.core.turn.driver import SEND_ATTEMPTED
-from daimon.core.turn.prepare import CONTINUED, ContinuityOutcome, PreparedTurn
+from daimon.core.turn.prepare import CONTINUED, ContinuityOutcome
 from daimon.core.turn.state import McpServerFailure, TurnState
-from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_agent
-from sqlalchemy import text, update
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _DROPPED = McpServerFailure(
@@ -38,252 +35,6 @@ _DROPPED = McpServerFailure(
     message="timeout",
     retry_status="exhausted",
 )
-
-
-async def test_personal_github_key_notice_names_only_withheld_keys(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    agent_id = uuid.uuid4()
-    async with db_session_factory.begin() as db:
-        tenant = await make_tenant(db)
-        await new_agent_file(
-            db, tenant, agent_id=agent_id, key="CUSTOM_KEY", content="ghs_" + "a" * 20
-        )
-        await new_agent_file(db, tenant, agent_id=agent_id, key="API_KEY", content="ordinary")
-
-    async def reseed() -> str:
-        return "again"
-
-    off_notice = await github_key_notice_for(db_session_factory, tenant.id, agent_id)
-    assert await message_with_github_key_notice(
-        "hello", db_session_factory, tenant.id, agent_id
-    ) == ("hello", None)
-    off, off_reseed = run_module._with_person_key_notice(  # pyright: ignore[reportPrivateUsage]
-        off_notice, "hello", reseed
-    )
-    assert off == "hello" and off_reseed is reseed
-
-    async with db_session_factory.begin() as db:
-        await set_feature_value(
-            db,
-            tenant_id=tenant.id,
-            target=FeatureTarget("workspace"),
-            key="github_user_access",
-            value="shadow",
-            set_by=None,
-            surface="cli",
-        )
-    assert await github_key_notice_for(db_session_factory, tenant.id, agent_id) is None
-
-    async with db_session_factory.begin() as db:
-        await set_feature_value(
-            db,
-            tenant_id=tenant.id,
-            target=FeatureTarget("workspace"),
-            key="github_user_access",
-            value="on",
-            set_by=None,
-            surface="cli",
-        )
-
-    notice = await github_key_notice_for(db_session_factory, tenant.id, agent_id)
-    with_notice, same_notice = await message_with_github_key_notice(
-        "hello", db_session_factory, tenant.id, agent_id
-    )
-    assert same_notice == notice and "CUSTOM_KEY" in with_notice
-    assert "ghs_" not in with_notice
-    message, recovery = run_module._with_person_key_notice(  # pyright: ignore[reportPrivateUsage]
-        notice, "hello", reseed
-    )
-    assert "CUSTOM_KEY" in message and "hello" in message
-    assert "ghs_" not in message
-    assert "CUSTOM_KEY" in await recovery()
-    async with db_session_factory.begin() as db:
-        await db.execute(
-            text("DELETE FROM agent_files WHERE tenant_id=:tenant AND agent_id=:agent"),
-            {"tenant": tenant.id, "agent": agent_id},
-        )
-    empty_notice = await github_key_notice_for(db_session_factory, tenant.id, agent_id)
-    assert await message_with_github_key_notice(
-        "hello", db_session_factory, tenant.id, agent_id
-    ) == ("hello", None)
-    empty, same_reseed = run_module._with_person_key_notice(  # pyright: ignore[reportPrivateUsage]
-        empty_notice, "hello", reseed
-    )
-    assert empty == "hello" and same_reseed is reseed
-
-
-async def test_github_key_notice_database_failure_does_not_stop_turn() -> None:
-    assert (
-        await github_key_notice_for(
-            async_sessionmaker(), uuid.uuid4(), uuid.uuid4(), access_on=True
-        )
-        is None
-    )
-
-
-@pytest.mark.parametrize(
-    ("scope", "kwargs"),
-    (
-        ("ordinary", {}),
-        ("no key file", {"key_file_mounted": False}),
-        ("key file off", {"key_file_enabled": False}),
-        ("bundle", {"isolated": True}),
-        ("self helper", {"self_helper": True}),
-    ),
-)
-@pytest.mark.parametrize("access_on", (False, True))
-async def test_key_notice_only_reaches_turns_with_an_eligible_file(
-    db_session_factory: async_sessionmaker[AsyncSession],
-    scope: str,
-    kwargs: dict[str, bool],
-    access_on: bool,
-) -> None:
-    agent_id = uuid.uuid4()
-    async with db_session_factory.begin() as db:
-        tenant = await make_tenant(db)
-        await new_agent_file(db, tenant, agent_id=agent_id, key="GH_PAT", content="saved-secret")
-        await new_agent_file(db, tenant, agent_id=agent_id, key="OTHER", content="ordinary")
-    told, notice = await message_with_github_key_notice(
-        "hello",
-        db_session_factory,
-        tenant.id,
-        agent_id,
-        access_on=access_on,
-        key_file_mounted=kwargs.get("key_file_mounted", True),
-        key_file_enabled=kwargs.get("key_file_enabled", True),
-        isolated=kwargs.get("isolated", False),
-        self_helper=kwargs.get("self_helper", False),
-    )
-    expected = scope == "ordinary" and access_on
-    assert (notice is not None) is expected
-    assert ("GH_PAT" in told) is expected
-    assert "saved-secret" not in told
-
-
-async def test_all_keys_withheld_means_no_file_and_no_notice(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    agent_id = uuid.uuid4()
-    async with db_session_factory.begin() as db:
-        tenant = await make_tenant(db)
-        await new_agent_file(db, tenant, agent_id=agent_id, key="GH_PAT", content="saved-secret")
-    assert await message_with_github_key_notice(
-        "hello",
-        db_session_factory,
-        tenant.id,
-        agent_id,
-        access_on=True,
-        key_file_mounted=False,
-    ) == ("hello", None)
-    told, notice = await message_with_github_key_notice(
-        "hello",
-        db_session_factory,
-        tenant.id,
-        agent_id,
-        access_on=True,
-        key_file_mounted=True,
-    )
-    assert notice is not None and "GH_PAT" in told and "saved-secret" not in told
-
-
-@pytest.mark.parametrize("provider", ("claude", "openai", "gemini", "selfhosted"))
-@pytest.mark.parametrize(
-    "turn_kind",
-    ("chat", "dm", "job", "workflow step", "mcp session", "cli session", "helper", "watch"),
-)
-@pytest.mark.parametrize("mode", ("off", "shadow", "on"))
-@pytest.mark.parametrize("carried", (False, True))
-async def test_key_notice_table_for_every_provider_and_turn_kind(
-    db_session_factory: async_sessionmaker[AsyncSession],
-    provider: str,
-    turn_kind: str,
-    mode: str,
-    carried: bool,
-) -> None:
-    agent_id = uuid.uuid4()
-    async with db_session_factory.begin() as db:
-        tenant = await make_tenant(db)
-        await new_agent_file(db, tenant, agent_id=agent_id, key="GH_PAT", content="saved-secret")
-        await new_agent_file(db, tenant, agent_id=agent_id, key="OTHER", content="ordinary")
-    # Provider preparation supplies only `carried`; no provider branch decides
-    # the notice. A self-helper and a read-only watch have no eligible file.
-    prepared = PreparedTurn(
-        admission=SimpleNamespace(),
-        ma_session_id="session",
-        mapping_id=None,
-        watermark=None,
-        reused=False,
-        session_account_id=uuid.uuid4(),
-        _record=SimpleNamespace(),
-        key_file_carried=carried,
-        snapshot=SimpleNamespace(env_sha256="hash") if provider == "claude" and carried else None,
-        env_sha256="hash" if provider in ("openai", "gemini") and carried else None,
-        runtime=SimpleNamespace(keys_file="KEY=value")
-        if provider == "selfhosted" and carried
-        else None,
-    )
-    told, notice = await message_with_github_key_notice(
-        "hello",
-        db_session_factory,
-        tenant.id,
-        agent_id,
-        access_on=mode == "on",
-        key_file_mounted=run_module._prepared_key_file_carried(prepared),  # pyright: ignore[reportPrivateUsage]
-        key_file_enabled=turn_kind != "watch",
-        self_helper=turn_kind == "helper",
-    )
-    expected = mode == "on" and carried and turn_kind not in ("helper", "watch")
-    assert (notice is not None) is expected, (provider, turn_kind, mode, carried)
-    assert ("GH_PAT" in told) is expected
-    assert "saved-secret" not in told
-
-
-async def test_continued_turn_checks_the_current_keys_file_switch(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    agent_id = uuid.uuid4()
-    async with db_session_factory.begin() as db:
-        tenant = await make_tenant(db)
-        await new_agent_file(db, tenant, agent_id=agent_id, key="GH_PAT", content="saved-secret")
-        await new_agent_file(db, tenant, agent_id=agent_id, key="OTHER", content="ordinary")
-        await set_feature_value(
-            db,
-            tenant_id=tenant.id,
-            target=FeatureTarget("workspace"),
-            key="github_user_access",
-            value="on",
-            set_by=None,
-            surface="cli",
-        )
-        await set_feature_value(
-            db,
-            tenant_id=tenant.id,
-            target=FeatureTarget("workspace"),
-            key="agent_env_file",
-            value="off",
-            set_by=None,
-            surface="cli",
-        )
-    place = FeaturePlace.of(tenant.id, "cli", None, agent_id="agent-example")
-    kwargs = {"key_file_enabled": None, "feature_place": place}
-    assert await message_with_github_key_notice(
-        "hello", db_session_factory, tenant.id, agent_id, **kwargs
-    ) == ("hello", None)
-    async with db_session_factory.begin() as db:
-        await set_feature_value(
-            db,
-            tenant_id=tenant.id,
-            target=FeatureTarget("workspace"),
-            key="agent_env_file",
-            value="on",
-            set_by=None,
-            surface="cli",
-        )
-    told, notice = await message_with_github_key_notice(
-        "hello", db_session_factory, tenant.id, agent_id, **kwargs
-    )
-    assert notice is not None and "GH_PAT" in told and "saved-secret" not in told
 
 
 @pytest.mark.parametrize(("mode", "expected"), (("off", False), ("shadow", False), ("on", True)))
@@ -346,14 +97,13 @@ async def test_the_next_turn_takes_queued_notices_in_front_of_its_message(
         deps,  # pyright: ignore[reportArgumentType]
         prepared,  # pyright: ignore[reportArgumentType]
         user_message="hi",
-        extra_notices=("CUSTOM_KEY is unavailable",),
         **kwargs,
     )
     assert first.startswith("<daimon_notices>") and first.endswith("</daimon_notices>\n\nhi"), (
         "the notices lead the person's message"
     )
     assert first.count("<daimon_notices>") == 1
-    assert "CUSTOM_KEY is unavailable" in first and "dropped" in first
+    assert "dropped" in first
     assert (await first_reseed()).endswith("</daimon_notices>\n\nhi again"), (
         "a session recovered mid-turn is told too"
     )

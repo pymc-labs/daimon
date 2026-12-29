@@ -1,1 +1,1 @@
-- **Keep GitHub tokens out of new key files when access is per person.** New key files omit recognizable GitHub credentials when the switch is On. Existing non-chat conversations keep their original files, so the switch is not in use yet.
+- **Keep GitHub tokens out of new key files when access is per person.** New key files omit recognizable GitHub credentials when the switch is On. A conversation that began before it was turned On can still hold its earlier file, so the switch is not in use yet.

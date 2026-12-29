@@ -207,7 +207,6 @@ def _build_client(
     send_capture: list[dict[str, Any]] | None = None,
     session_create_capture: list[dict[str, Any]] | None = None,
     terminal_less_script: bool = False,
-    with_key_file: bool = False,
 ) -> AsyncAnthropic:
     """Build transport-level client with session create + stream + send handlers.
 
@@ -227,17 +226,6 @@ def _build_client(
     """
     router = MARouter()
     session_json = _fake_session_json(session_id=session_id, model_id=model_id)
-    if with_key_file:
-        session_json["resources"] = [
-            {
-                "type": "file",
-                "id": "res_env",
-                "file_id": "file_env",
-                "mount_path": ".env",
-                "created_at": _NOW.isoformat(),
-                "updated_at": _NOW.isoformat(),
-            }
-        ]
     event_dicts = [e.model_dump(mode="json") for e in events]
 
     def handle_create(request: httpx.Request, match: Any) -> httpx.Response:
@@ -2232,80 +2220,6 @@ async def test_a_steps_memory_file_tools_follow_the_built_ins_guardrail(
     )
     read = await postures[0].decide(ToolCall(tool_use_id="t", server_name=None, tool_name="read"))
     assert read.allow is allowed, "the memory's file tools run only where built-ins are allowed"
-
-
-@pytest.mark.parametrize(
-    ("mode", "resume", "step_turn", "with_key_file", "notice"),
-    (
-        ("off", False, True, True, False),
-        ("shadow", False, True, True, False),
-        ("on", False, True, True, True),
-        ("on", True, True, True, False),
-        ("on", False, False, True, True),
-        ("on", False, True, False, False),
-    ),
-)
-async def test_continued_workflow_step_gets_key_notice_only_for_a_new_on_turn(
-    run_turn: RunTurn,
-    headless_identity: HeadlessIdentity,
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    mode: str,
-    resume: bool,
-    step_turn: bool,
-    with_key_file: bool,
-    notice: bool,
-) -> None:
-    tenant_id = headless_identity.tenant_id
-    agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_x")
-    tenant = await get_tenant(db_session, tenant_id)
-    assert tenant is not None
-    await new_agent_file(
-        db_session,
-        tenant,
-        agent_id=agent_uuid,
-        key="gh_pat",
-        content="older-secret",
-    )
-    await new_agent_file(db_session, tenant, agent_id=agent_uuid, key="OTHER", content="value")
-    await set_feature_value(
-        db_session,
-        tenant_id=tenant_id,
-        target=FeatureTarget("workspace"),
-        key="github_user_access",
-        value=mode,
-        set_by=None,
-        surface="cli",
-    )
-    await db_session.commit()
-    sent: list[dict[str, Any]] = []
-    await run_turn(
-        anthropic=_build_client(
-            _idle_events(),
-            send_capture=sent,
-            terminal_less_script=resume,
-            with_key_file=with_key_file,
-        ),
-        agent_id="agent_x",
-        environment_id="env_x",
-        trigger_message="next step",
-        agent_uuid=agent_uuid,
-        session_factory=db_session_factory,
-        session_id=_SESSION_ID,
-        step=headless_runner.StepTurn(
-            tools=StepTools(),
-            decide=lambda base: base,
-            workflow_run_id=uuid.uuid4(),
-            workflow_step_id=uuid.uuid4(),
-            on_session=AsyncMock(return_value=None),
-            resume=resume,
-        )
-        if step_turn
-        else None,
-    )
-    message = str(sent)
-    assert ("gh_pat" in message) is notice
-    assert "older-secret" not in message
 
 
 async def test_continued_workflow_keeps_the_file_mounted_at_creation_across_mode_changes(

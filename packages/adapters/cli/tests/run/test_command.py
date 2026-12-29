@@ -115,7 +115,7 @@ async def test_run_exits_0_on_end_turn(
     await _assert_bridge(db_session, captured)
 
 
-async def test_run_with_a_session_snapshot_names_withheld_keys_without_the_value(
+async def test_run_with_a_session_snapshot_keeps_its_resources_across_mode_changes(
     make_rt: RuntimeFactory,
     db_session: AsyncSession,
 ) -> None:
@@ -194,7 +194,6 @@ async def test_run_with_a_session_snapshot_names_withheld_keys_without_the_value
             == 0
         )
     assert len(sent) == 3
-    assert "GH_PAT" not in sent[0] and "GH_PAT" in sent[1] and "GH_PAT" not in sent[2]
     assert all("secret-value" not in message for message in sent)
     assert not any("/resources" in path for _, path in requests), requests
 

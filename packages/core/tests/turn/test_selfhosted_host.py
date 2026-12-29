@@ -2697,7 +2697,6 @@ async def test_files_and_the_keys_file_reach_the_harness_and_nothing_else(compos
     await _store_agent_key(request)
     pdf = b"%PDF-1.7 report body"
     prepared = await prepare_selfhosted(request)
-    assert prepared.key_file_carried
     assert KEYS_SECRET not in repr(prepared) + repr(prepared.runtime)
 
     async def reseed():
@@ -3181,7 +3180,6 @@ async def test_a_watch_report_runs_read_only_and_the_host_refuses_each_write(com
     )
     request = replace(request, admission=replace(request.admission, request=admitted))
     prepared = await prepare_selfhosted(request)
-    assert not prepared.key_file_carried
     row = TaskContinuationRow(
         id=uuid.uuid4(),
         tenant_id=TENANT,

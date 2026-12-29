@@ -554,7 +554,6 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         space_binding=binding.native_refs.get("space_binding"),
         _builtins_withheld=withheld and not (prior is not None and continuity.state == "continued"),
         env_sha256=env.sha256 if env is not None and placed else None,
-        key_file_carried=env is not None and placed,
     )
 
 

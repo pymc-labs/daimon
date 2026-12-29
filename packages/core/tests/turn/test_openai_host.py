@@ -870,7 +870,6 @@ async def test_keys_file_mounts_and_lives_until_its_session_is_replaced(composed
     mount = {"type": "file_id", "file_id": "file-1", "path": PATH}
     assert mount in json.loads(create.content)["environment"]["files"]
     assert prepared.env_sha256 == "h1"
-    assert prepared.key_file_carried
     finalize = prepared._finalize  # pyright: ignore[reportPrivateUsage]
     if finalize is not None:
         await finalize()
@@ -879,7 +878,6 @@ async def test_keys_file_mounts_and_lives_until_its_session_is_replaced(composed
     env.append(EnvFile(body=b"API_KEY=two\n", sha256="h2"))
     replaced = await prepare_openai(request)
     assert replaced.continuity.state == "replaced" and replaced.env_sha256 == "h2"
-    assert replaced.key_file_carried
     assert list(wire.files) == ["file-2"], "the replaced session's file went with it"
 
 
@@ -915,21 +913,18 @@ async def test_person_switch_changes_the_uploaded_openai_file_in_both_directions
     wire.upload_size = len(b"GH_PAT=saved-secret\n")
     first = await prepare_openai(request)
     assert first.env_sha256 is not None
-    assert first.key_file_carried
     uploads = [r for r in wire.requests if r.method == "POST" and r.url.path == "/v1/files"]
     assert len(uploads) == 1 and b"GH_PAT=saved-secret" in uploads[-1].content
 
     await mode("on")
     hidden = await prepare_openai(request)
     assert hidden.env_sha256 is None
-    assert not hidden.key_file_carried
     assert len([r for r in wire.requests if r.method == "POST" and r.url.path == "/v1/files"]) == 1
     assert not wire.files
 
     await mode("off")
     restored = await prepare_openai(request)
     assert restored.env_sha256 == first.env_sha256
-    assert restored.key_file_carried
     uploads = [r for r in wire.requests if r.method == "POST" and r.url.path == "/v1/files"]
     assert len(uploads) == 2 and b"GH_PAT=saved-secret" in uploads[-1].content
 

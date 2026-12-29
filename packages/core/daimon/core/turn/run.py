@@ -44,7 +44,6 @@ from daimon.core.continuity.continuation import (
 from daimon.core.errors import TurnError
 from daimon.core.features.eval_key import EvalKey
 from daimon.core.features.snapshot import deployment_on
-from daimon.core.features.staged import github_person_on
 from daimon.core.handoff_context import (
     render_lost_workspace_framing,
     render_previous_session,
@@ -81,7 +80,6 @@ from daimon.core.repo_memory import (
     turn_memory_state,
     with_memory_prefix,
 )
-from daimon.core.self_helpers import is_self_helper_thread
 from daimon.core.session_compat import resolve_space_label, space_binding_changed
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_mutation import SessionRetired, session_mutation_fence
@@ -131,7 +129,6 @@ from daimon.core.turn.agent_notices import (
     GITHUB_KEY_RESTART_NOTICE,
     LOST_WORKSPACE_NOTICE,
     mcp_failure_notices,
-    message_with_github_key_notice,
     render_agent_notices,
     without_skill_notice,
 )
@@ -176,7 +173,6 @@ from daimon.core.turn.driver import (
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError
 from daimon.core.turn.invocation import unattended_invocation
 from daimon.core.turn.io import TurnIO, turn_io
-from daimon.core.turn.isolated_chat import isolated_chat
 from daimon.core.turn.lifecycle import (
     CLEANUP_BUDGET_S,
     Acknowledgment,
@@ -1621,27 +1617,6 @@ CROSSED_SPACE_NOTICE = (
 _LOSS_NOTICES = frozenset({OMITTED_SUMMARY_NOTICE, CROSSED_SPACE_NOTICE})
 
 
-def _prepared_key_file_carried(prepared: PreparedTurn) -> bool:
-    """The provider-independent file answer supplied by turn preparation."""
-    return prepared.key_file_carried
-
-
-def _with_person_key_notice(
-    notice: str | None,
-    user_message: str,
-    reseed_user_message: Callable[[], Awaitable[str]],
-) -> tuple[str, Callable[[], Awaitable[str]]]:
-    """Tell this turn which saved GitHub keys its own keys file withheld."""
-    if notice is None:
-        return user_message, reseed_user_message
-    block = render_agent_notices((notice,))
-
-    async def reseed() -> str:
-        return f"{block}\n\n{await reseed_user_message()}"
-
-    return f"{block}\n\n{user_message}", reseed
-
-
 async def _with_agent_notices(
     deps: TurnDeps,
     prepared: PreparedTurn,
@@ -1652,7 +1627,6 @@ async def _with_agent_notices(
     user_message: str,
     reseed_user_message: Callable[[], Awaitable[str]],
     now: datetime,
-    extra_notices: tuple[str, ...] = (),
 ) -> tuple[str, Callable[[], Awaitable[str]], list[str]]:
     """The message and its recovery reseed after what Daimon has to tell the agent.
 
@@ -1679,7 +1653,6 @@ async def _with_agent_notices(
         log.warning("turn.agent_notices_take_failed", error=type(error).__name__)
         taken, restarted = [], False
     notices = [text for text in taken if text not in _LOSS_NOTICES]
-    notices.extend(extra_notices)
     if restarted:
         notices.append(GITHUB_KEY_RESTART_NOTICE)
         taken = [*taken, GITHUB_KEY_RESTART_NOTICE]
@@ -1833,22 +1806,6 @@ async def run_prepared_turn(
     send_succeeded: list[bool] = []
     taken_notices: list[str] = []
     omitted_summary: list[str] = []
-    features = getattr(prepared.admission, "features", None)
-    noticed_message, key_notice = (
-        await message_with_github_key_notice(
-            user_message,
-            deps.sessionmaker,
-            tenant_id,
-            derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=prepared.admission.agent.id),
-            access_on=True,
-            key_file_mounted=_prepared_key_file_carried(prepared),
-            key_file_enabled=prepared.admission.toolset.env_file,
-            isolated=isolated_chat(prepared.admission),
-            self_helper=is_self_helper_thread(thread_id),
-        )
-        if github_person_on(features)
-        else (user_message, None)
-    )
     if origin in _CHAT_RENDERED_ORIGINS:
         user_message, seeded = await _with_handoff_summary(
             deps,
@@ -1879,11 +1836,7 @@ async def run_prepared_turn(
             user_message=user_message,
             reseed_user_message=reseed_user_message,
             now=now(),
-            extra_notices=(key_notice,) if key_notice is not None else (),
         )
-    else:
-        user_message = noticed_message
-        _, reseed_user_message = _with_person_key_notice(key_notice, "", reseed_user_message)
     chat = origin in _CHAT_RENDERED_ORIGINS
     crossings = (
         [0]

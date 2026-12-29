@@ -84,8 +84,9 @@ async def list_mounted_key_names(
     and naming today's keys would tell the model a key is available that it
     cannot read — returns `()`.
 
-    A session that froze no hash mounted no `.env` at all, so it has nothing
-    to name either. Rows `assemble_env_bytes` leaves out are never named.
+    A session with no recorded hash cannot prove which keys its mounted file
+    contains, so it has no names to report. Rows `assemble_env_bytes` leaves out
+    are never named.
     """
     if env_sha256 is None:
         return ()

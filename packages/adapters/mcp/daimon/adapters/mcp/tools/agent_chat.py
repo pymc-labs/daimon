@@ -179,7 +179,6 @@ from daimon.core.stores.github_access import request_repositories
 from daimon.core.stores.github_issued_tokens import touch_unmapped_app_session
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
-from daimon.core.turn.agent_notices import message_with_github_key_notice, mounted_key_file
 from daimon.core.turn.errors import SHELL_UNATTENDED, AdmissionDenied
 from daimon.core.turn.notices import (
     RefusalNouns,
@@ -1036,7 +1035,6 @@ async def _start_turn_impl(
     budget_channel_id = await _budget_channel(runtime, auth, agent_names=agent_pin_names(ma_agent))
     await _github_answer(runtime, auth, agent_name=ma_agent.name)
 
-    key_file_enabled = False
     if bundle is not None:
         claims = _bundle_claims(runtime, auth, bundle)
         # One Daimon keeps for another provider is no Files API object.
@@ -1113,7 +1111,6 @@ async def _start_turn_impl(
             ma_agent,
             server_setup=True,
         )
-        key_file_enabled = toolset.env_file
         # Such a conversation is private to its person, as a direct message is.
         private_id = (
             private_person_stamp(auth.account_id)
@@ -1184,15 +1181,6 @@ async def _start_turn_impl(
         )
         turn_started_at = now()
         told = await _connections(runtime, auth, session) + message
-        told, _ = await message_with_github_key_notice(
-            told,
-            runtime.session_factory,
-            auth.tenant_id,
-            derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=session.agent.id),
-            key_file_mounted=mounted_key_file(session.resources),
-            key_file_enabled=key_file_enabled,
-            isolated=bundle is not None,
-        )
         turn_event_id = await _send_billed(runtime, session, told, scope=mcp_scope(auth))
         await _keep_question(runtime, auth, session, turn_event_id=turn_event_id, message=message)
         channel = rules_channel(auth, session)
@@ -1353,22 +1341,6 @@ async def _continue_turn_impl(
         turn_started_at = now()
         # Inside the fence, so settle requests follow the order of the sends.
         told = await _connections(runtime, auth, current) + message
-        told, _ = await message_with_github_key_notice(
-            told,
-            runtime.session_factory,
-            auth.tenant_id,
-            derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=current.agent.id),
-            key_file_mounted=mounted_key_file(current.resources),
-            key_file_enabled=None,
-            feature_place=FeaturePlace.of(
-                auth.tenant_id,
-                auth.platform or "mcp",
-                (current.metadata or {}).get("daimon_channel"),
-                agent_id=current.agent.id,
-                backend=MANAGED_AGENTS.provider,
-            ),
-            feature_settings=runtime.settings,
-        )
         turn_event_id = await _send_billed(runtime, current, told, scope=mcp_scope(auth))
         await _keep_question(runtime, auth, current, turn_event_id=turn_event_id, message=message)
         channel = rules_channel(auth, current)

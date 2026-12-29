@@ -892,7 +892,6 @@ async def _prepare_session_for_turn_locked(
             continuity=continuity,
             session_model_id=model_id,
             snapshot=snapshot,
-            key_file_carried=snapshot is not None and snapshot.env_sha256 is not None,
             space_binding=(
                 space_binding
                 if space_binding is not None

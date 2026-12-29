@@ -79,7 +79,6 @@ from daimon.core.context_prompt import TurnContext, context_prompt
 from daimon.core.features.model_input import DEFAULT_TOOLSET, turn_limit_minutes
 from daimon.core.features.session_identity import DEFAULT_IDENTITY
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
-from daimon.core.features.staged import GITHUB_PERSON_ACCESS_KEY, github_person_on
 from daimon.core.features.toolset import place_session
 from daimon.core.github_app_session import close_headless_app_session
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
@@ -99,7 +98,6 @@ from daimon.core.sessions import create_session
 from daimon.core.stores import access_policy as policy_store
 from daimon.core.thread_models import with_model_override
 from daimon.core.tool_safety import ToolSafetyPolicy
-from daimon.core.turn.agent_notices import message_with_github_key_notice, mounted_key_file
 from daimon.core.turn.approvals import daimon_rule_tools_for
 from daimon.core.turn.ceiling import (
     TURN_CEILING_S,
@@ -673,12 +671,10 @@ async def run_turn_impl(
         else None
     )
 
-    person_access_on = False
-
     async def _assemble_session() -> BetaManagedAgentsSession:
         from daimon.core.door_selection import eligible_agent_doors, is_room_routine
 
-        nonlocal fragments, memory_on, person_access_on
+        nonlocal fragments, memory_on
         scope = resource_scope(
             tenant_id=str(tenant_id),
             account_id=str(account_id),
@@ -753,13 +749,9 @@ async def run_turn_impl(
             toolset, identity = await place_session(session_factory, feature_settings, place, agent)
             memory_on = toolset.memory_on
             features = await resolve_features(
-                session_factory,
-                feature_settings,
-                place,
-                keys=("origin_fragments", GITHUB_PERSON_ACCESS_KEY),
+                session_factory, feature_settings, place, keys=("origin_fragments",)
             )
             fragments = features.on("origin_fragments")
-            person_access_on = toolset.env_file and github_person_on(features)
         in_room = (
             origin == "routine"
             and routine_id is not None
@@ -1096,29 +1088,6 @@ async def run_turn_impl(
                 )
             ),
         ):
-            noticed_trigger, _ = (
-                await message_with_github_key_notice(
-                    trigger_message,
-                    session_factory,
-                    tenant_id,
-                    agent_uuid
-                    or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=session.agent.id),
-                    access_on=person_access_on if session_id is None else None,
-                    key_file_mounted=mounted_key_file(session.resources),
-                    key_file_enabled=True if session_id is None else None,
-                    feature_place=FeaturePlace.of(
-                        tenant_id,
-                        platform or "routine",
-                        origin_place.channel_id if origin_place is not None else budget_channel_id,
-                        origin_place.thread_id if origin_place is not None else None,
-                        agent_id=session.agent.id,
-                        backend=MANAGED_AGENTS.provider,
-                    ),
-                    feature_settings=feature_settings,
-                )
-                if session_factory is not None and not (step is not None and step.resume)
-                else (trigger_message, None)
-            )
             state: TurnState = await drive_turn(
                 anthropic=anthropic,
                 scope=turn_scope,
@@ -1142,7 +1111,7 @@ async def run_turn_impl(
                         )
                     )
                     + routine_memory
-                    + noticed_trigger
+                    + trigger_message
                 ),
                 lifecycle=_NoOpLifecycle(on_render=step.on_render if step is not None else None),
                 cancel=cancel,

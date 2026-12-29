@@ -35,7 +35,6 @@ from daimon.core.session_snapshot import SessionSnapshot, hash_env_bytes
 from daimon.core.stores.domain import AgentFileRow, FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.pending_file_deletes import list_due_pending_file_deletes
-from daimon.core.turn.agent_notices import github_key_notice_for
 from daimon.core.turn.provider_env import agent_env_file
 from daimon.core.turn_keys import list_mounted_key_names
 from daimon.testing.builders import new_agent_file
@@ -572,13 +571,12 @@ async def test_upload_env_and_mount_returns_none_and_skips_upload_when_no_secret
         names = await list_mounted_key_names(
             db_session, tenant_id=tenant.id, agent_id=agent_id, env_sha256=hash_env_bytes(b"")
         )
-        notice = await github_key_notice_for(db_session_factory, tenant.id, agent_id)
     finally:
         event.remove(connection.sync_connection, "before_cursor_execute", observe)
 
     assert result is None, "no secrets should return None"
     assert capture.upload_count == 0, "no secrets should perform no upload"
-    assert provider_file is None and names == () and notice is None
+    assert provider_file is None and names == ()
     assert not any("feature_values" in statement for statement in statements)
 
 

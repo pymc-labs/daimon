@@ -85,36 +85,6 @@ EXISTING_SESSION = {
     (CORE + "turn/thread_queue.py", "offer"),
 }
 EXISTING_REASON = "existing non-chat sessions keep the key file mounted at creation"
-NOTICE_CALLS = {
-    (CORE + "turn/run.py", "run_prepared_turn"): {
-        "access_on",
-        "key_file_mounted",
-        "key_file_enabled",
-        "isolated",
-        "self_helper",
-    },
-    (CORE + "headless_runner.py", "run_turn_impl"): {
-        "access_on",
-        "key_file_mounted",
-        "key_file_enabled",
-        "feature_place",
-    },
-    (CLI + "run/command.py", "run_conversation_observed"): {
-        "key_file_mounted",
-        "key_file_enabled",
-        "feature_place",
-    },
-    (MCP + "tools/agent_chat.py", "_start_turn_impl"): {
-        "key_file_mounted",
-        "key_file_enabled",
-        "isolated",
-    },
-    (MCP + "tools/agent_chat.py", "_continue_turn_impl"): {
-        "key_file_mounted",
-        "key_file_enabled",
-        "feature_place",
-    },
-}
 TURN_IO_IMPORTERS = {
     CORE + path
     for path in (
@@ -156,7 +126,13 @@ SEND_EDGE_ROWS = {
     "mux/mux/drivers/openai/turn.py": {"steer": 1},
 }
 DIRECT_FAMILIES = {
-    (CORE + "turn/run.py", "_run"): ("chat turn", "new or adopted replacement"),
+    (CORE + "turn/run.py", "_run"): (
+        "chat turn",
+        "new or adopted replacement",
+        "recovery adoption",
+        "backfilled snapshot",
+        "unreadable snapshot",
+    ),
     (CORE + "headless_runner.py", "run_turn_impl"): (
         "new Claude session",
         "existing Claude session",
@@ -427,6 +403,16 @@ def test_non_chat_sends_and_forwarders_are_accounted_for() -> None:
     }
     for path, owner in EXISTING_SESSION:
         assert _existing_owner_is_unchanged(modules[path], owner), (path, owner, EXISTING_REASON)
+        forbidden = {
+            "message_with_github_key_notice",
+            "github_key_notice_for",
+            "github_withheld_keys_notice",
+        }
+        assert not _calls(_function(modules[path], owner), forbidden), (path, owner)
+        assert not any(
+            _imported_aliases(modules[path], "daimon.core.turn.agent_notices", name)
+            for name in forbidden
+        ), path
 
 
 def test_each_entry_family_keeps_its_file_boundary() -> None:
@@ -470,161 +456,6 @@ def test_each_entry_family_keeps_its_file_boundary() -> None:
         == 1
     )
     assert _calls(modules[CORE + "github_reviews/workers.py"], {"create"})[("run", "create")] == 1
-
-
-def _notice_call_sites(modules: dict[str, ast.Module]) -> dict[tuple[str, str], list[ast.Call]]:
-    found: dict[tuple[str, str], list[ast.Call]] = {}
-    for path, tree in modules.items():
-        direct = _imported_aliases(
-            tree, "daimon.core.turn.agent_notices", "message_with_github_key_notice"
-        )
-        modules_named = _module_aliases(tree, "daimon.core.turn.agent_notices")
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            if not (
-                isinstance(node.func, ast.Name)
-                and node.func.id in direct
-                or isinstance(node.func, ast.Attribute)
-                and node.func.attr == "message_with_github_key_notice"
-                and _attribute_chain(node.func.value) in modules_named
-            ):
-                continue
-            owner = next(
-                (
-                    function.name
-                    for function in ast.walk(tree)
-                    if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    and node in ast.walk(function)
-                ),
-                "<module>",
-            )
-            found.setdefault((path, owner), []).append(node)
-    return found
-
-
-def test_every_key_notice_uses_the_mounted_file_boundary() -> None:
-    calls = _notice_call_sites(_modules())
-    assert calls.keys() == NOTICE_CALLS.keys()
-    for (path, owner), owner_calls in calls.items():
-        assert len(owner_calls) == 1, (path, owner)
-        assert NOTICE_CALLS[path, owner] <= {keyword.arg for keyword in owner_calls[0].keywords}, (
-            path,
-            owner,
-        )
-    notice = _modules()[CORE + "turn/agent_notices.py"]
-    lookup = _function(notice, "github_key_notice_for")
-    assert _calls(lookup, {"_withheld_for_turn"}) == {
-        ("github_key_notice_for", "_withheld_for_turn"): 1
-    }
-    assert _calls(notice, {"github_withheld_keys_notice"}) == {
-        ("github_key_notice_for", "github_withheld_keys_notice"): 1
-    }
-    direct = _resolved_sends(_modules(), "daimon.core.turn.agent_notices", "github_key_notice_for")
-    assert direct == {}
-    assert _calls(notice, {"github_key_notice_for"}) == {
-        ("message_with_github_key_notice", "github_key_notice_for"): 1
-    }
-
-
-def _assert_provider_key_file_answers(modules: dict[str, ast.Module]) -> None:
-    expected = {
-        CORE + "session_preparation.py",
-        CORE + "turn/openai_host.py",
-        CORE + "turn/gemini_prepare.py",
-        CORE + "turn/selfhosted_host.py",
-    }
-    found = {
-        path: [
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "PreparedTurn"
-        ]
-        for path, tree in modules.items()
-    }
-    found = {path: calls for path, calls in found.items() if calls}
-    assert found.keys() == expected
-    for path, constructors in found.items():
-        assert len(constructors) == 1, path
-        assert (
-            sum(keyword.arg == "key_file_carried" for keyword in constructors[0].keywords) == 1
-        ), path
-    run = _function(modules[CORE + "turn/run.py"], "run_prepared_turn")
-    calls = [
-        node
-        for node in ast.walk(run)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "message_with_github_key_notice"
-    ]
-    assert len(calls) == 1
-    carried = next(
-        keyword.value for keyword in calls[0].keywords if keyword.arg == "key_file_mounted"
-    )
-    assert isinstance(carried, ast.Call)
-    assert isinstance(carried.func, ast.Name) and carried.func.id == "_prepared_key_file_carried"
-    assert len(carried.args) == 1 and isinstance(carried.args[0], ast.Name)
-    assert carried.args[0].id == "prepared"
-    helper = _function(modules[CORE + "turn/run.py"], "_prepared_key_file_carried")
-    assert len(helper.body) == 2  # docstring, then the one prepared answer
-    result = helper.body[1]
-    assert isinstance(result, ast.Return) and isinstance(result.value, ast.Attribute)
-    assert isinstance(result.value.value, ast.Name) and result.value.value.id == "prepared"
-    assert result.value.attr == "key_file_carried"
-
-
-def test_every_provider_prepares_one_key_file_answer_for_the_shared_notice() -> None:
-    _assert_provider_key_file_answers(_modules())
-
-
-def test_missing_provider_key_file_answer_is_detected() -> None:
-    path = CORE + "turn/gemini_prepare.py"
-    changed = copy.deepcopy(_modules()[path])
-    constructor = next(
-        node
-        for node in ast.walk(changed)
-        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "PreparedTurn"
-    )
-    constructor.keywords = [
-        keyword for keyword in constructor.keywords if keyword.arg != "key_file_carried"
-    ]
-    with pytest.raises(AssertionError):
-        _assert_provider_key_file_answers({**_modules(), path: changed})
-
-
-def test_new_notice_path_without_a_file_decision_is_detected() -> None:
-    changed = {
-        **_modules(),
-        "probe.py": ast.parse(
-            "from daimon.core.turn.agent_notices import message_with_github_key_notice\n"
-            "async def new_turn(): await message_with_github_key_notice('hello', db, tenant, agent)"
-        ),
-    }
-    with pytest.raises(AssertionError):
-        assert _notice_call_sites(changed).keys() == NOTICE_CALLS
-
-
-def test_module_qualified_notice_path_is_detected() -> None:
-    changed = {
-        **_modules(),
-        "probe.py": ast.parse(
-            "from daimon.core.turn import agent_notices\n"
-            "async def new_turn(): await agent_notices.message_with_github_key_notice('hello', db, tenant, agent)"
-        ),
-    }
-    assert ("probe.py", "new_turn") in _notice_call_sites(changed)
-
-
-def test_second_notice_in_an_existing_turn_is_detected() -> None:
-    path = CORE + "turn/run.py"
-    probe = copy.deepcopy(_modules()[path])
-    extra = ast.parse(
-        "async def extra(): await message_with_github_key_notice('hello', db, tenant, agent)"
-    )
-    _function(probe, "run_prepared_turn").body.append(extra.body[0])
-    calls = _notice_call_sites({**_modules(), path: probe})
-    with pytest.raises(AssertionError):
-        assert all(len(owner_calls) == 1 for owner_calls in calls.values())
 
 
 @pytest.mark.parametrize(
