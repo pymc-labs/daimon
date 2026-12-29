@@ -133,6 +133,7 @@ def without_agent_features(snapshot: FeatureSnapshot) -> FeatureSnapshot:
 def narrowed_target(target: AgentSpec, limits: HelperLimits) -> AgentSpec:
     """`target`, what a provider other than Claude would run, under `limits`."""
     from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE
+    from mux.profiles.anthropic import MULTIAGENT_NAMESPACE
 
     extensions = tuple(
         extension
@@ -141,7 +142,7 @@ def narrowed_target(target: AgentSpec, limits: HelperLimits) -> AgentSpec:
             update={"value": {**extension.value, "tools": _kept_native(extension.value, limits)}}
         )
         for extension in target.extensions or ()
-        if extension.namespace != "anthropic.multiagent"
+        if extension.namespace != MULTIAGENT_NAMESPACE
     )
     kept: dict[str, object] = {
         "mcp_servers": tuple(s for s in target.mcp_servers or () if s.name in limits.servers),

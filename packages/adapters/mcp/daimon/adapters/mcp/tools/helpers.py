@@ -652,7 +652,7 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         Helpers and the folder end with your turn, so wait for replies before you answer.
 
         `new` sets up a temporary helper for one job. `message` is all it is told. Without
-        `tools` it has an empty sandbox and the shared folder, nothing else. Give it only what
+        `tools` it has an empty sandbox and the shared folder, nothing else. Hand it only what
         the job needs: `web_search`, `web_fetch`, one of your connected servers, or
         `daimon-mcp` (Daimon's own tools, with the person's connections); never more than you
         have. Nothing of it is saved, and it ends with your turn.
