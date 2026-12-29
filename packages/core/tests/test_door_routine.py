@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 from daimon.core import door_private
-from daimon.core._models import LeadIntakeExecution, PlatformPrincipal
+from daimon.core._models import LeadIntakeExecution, PlatformPrincipal, Routine
 from daimon.core.audience_facts import AudienceChannel, AudienceMember
 from daimon.core.caller import SessionTurn
 from daimon.core.caller_proof import (
@@ -35,7 +35,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.private_job import tools_digest
 from daimon.core.private_job_words import SHARED_JOB_HINT
-from daimon.core.routine_approval import revision_now
+from daimon.core.routine_approval import proven_private_run, revision_now
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon.core.stores.external_ids import unlink
@@ -50,6 +50,7 @@ from daimon.testing.shared_helpers import settings as core_settings
 from daimon_door import (
     History,
     LiveCaller,
+    OwnerRead,
     Person,
     Placed,
     Read,
@@ -58,6 +59,7 @@ from daimon_door import (
     document_text,
     read_document,
 )
+from sqlalchemy import update
 from sqlalchemy.exc import MultipleResultsFound
 from structlog.testing import capture_logs
 
@@ -679,7 +681,10 @@ def _with_own_google(settings):
     from .test_door_decision import changed_declaration
 
     kinds = dict.fromkeys(PERSONAL_GOOGLE_TOOLS, "write")
-    kinds |= dict.fromkeys((*PERSONAL_GOOGLE_READS, "google_file_facts", "new_file_read"), "read")
+    kinds |= dict.fromkeys(
+        (*PERSONAL_GOOGLE_READS, "google_file_facts", "new_file_read", "google_workspace_read"),
+        "read",
+    )
     kinds |= dict.fromkeys((n for n in kinds if n.endswith("_edit")), "file_edit")
     files = {"google_doc_outline", "google_sheet_read", "google_slides_outline", "new_file_read"}
     files |= {name for name, kind in kinds.items() if kind == "file_edit"}
@@ -706,23 +711,89 @@ async def _ask(setup, monkeypatch, tool, credential):
     )  # fmt: skip
 
 
-@pytest.mark.parametrize("tool", sorted(PERSONAL_GOOGLE_READS))
+@pytest.mark.parametrize(
+    ("tool", "case", "expected"),
+    [(tool, "proven", Read) for tool in sorted(PERSONAL_GOOGLE_READS)]
+    + [
+        ("google_workspace_read", "proven", OwnerRead),
+        ("google_workspace_read", "shared", Read),
+        ("google_workspace_read", "missing proof", Read),
+        ("google_workspace_read", "stale proof", Read),
+        ("google_workspace_read", "watch", None),
+        ("google_workspace_read", "other person", None),
+        ("google_workspace_read", "missing origin", None),
+        ("google_workspace_read", "live", Read),
+    ],
+)
 @pytest.mark.parametrize("read_setup", ["private"], indirect=True)
-async def test_a_proven_private_run_is_signed_for_each_personal_read(read_setup, monkeypatch, tool):
+async def test_private_run_read_signing(read_setup, monkeypatch, tool, case, expected):
     from daimon.core.door_decision import ReadRefused
 
     setup = read_setup
     await _tie_address(setup.room)
     digest = tools_digest(_with_own_google(setup.request["settings"]))
-    _, credential = await start_fire(setup, digest=digest)
+    credential = replace(setup.issued.credential, connection=True)
+    if case != "live":
+        routine, credential = await start_fire(
+            setup,
+            digest="stale"
+            if case == "stale proof"
+            else None
+            if case == "missing proof"
+            else digest,
+            private=case != "shared",
+        )
+    if case == "watch":
+        credential = replace(credential, routine_execution=None)
+    elif case == "other person":
+        async with setup.sessions.begin() as db:
+            # A DM routine's destination must match its owner.
+            tenant = await get_tenant(db, routine.tenant_id)
+            assert tenant is not None
+            other_account = await make_account(db, tenant=tenant)
+            await make_platform_principal(
+                db, platform="discord", external_id=OTHER, tenant=tenant, account=other_account
+            )
+            await db.execute(
+                update(Routine)
+                .where(Routine.id == routine.id)
+                .values(created_by_user_id=OTHER, destination_id=OTHER)
+            )
+            changed = await get_routine(db, routine.id, tenant_id=routine.tenant_id)
+            assert changed is not None
+            claim = credential.routine_execution
+            assert claim is not None
+            await db.execute(
+                update(LeadIntakeExecution)
+                .where(LeadIntakeExecution.id == claim[1])
+                .values(routine_revision=await revision_now(db, changed))
+            )
+            assert await proven_private_run(
+                db, _with_own_google(setup.request["settings"]), credential
+            )
+    elif case == "missing origin":
+        credential = replace(credential, account_id=uuid4())
+    if expected is None:
+        with pytest.raises(ReadRefused) as refused:
+            await _ask(setup, monkeypatch, tool, credential)
+        if case == "other person":
+            assert (refused.value.reason, refused.value.message) == (
+                "access",
+                REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
+            )
+        elif case == "missing origin":
+            assert refused.value.reason == "changed"
+        return
     setup.queue()
     decision = await _ask(setup, monkeypatch, tool, credential)
+    assert isinstance(decision.document.operation, expected)
+    if case != "proven":
+        return
     account = str(credential.account_id)
     document = decision.document
     assert document.caller == UnattendedCaller(
         "routine", Person(account, "reader@example.test", "imported")
     )
-    assert document.operation == Read()
     assert (document.place.kind, document.place.room, document.place.thread) == (
         "private",
         None,
@@ -737,7 +808,11 @@ async def test_a_proven_private_run_is_signed_for_each_personal_read(read_setup,
         await unlink(db, account_id=credential.account_id, kind="email")
     with pytest.raises(ReadRefused) as refused:
         await decision.confirm_release(by)
-    assert refused.value.message == REFUSE_UNVERIFIED_COMPANY_EMAIL
+    assert refused.value.message == (
+        REFUSE_UNVERIFIED_ROUTINE_DESTINATION
+        if tool == "google_workspace_read"
+        else REFUSE_UNVERIFIED_COMPANY_EMAIL
+    )
 
 
 @pytest.mark.parametrize(

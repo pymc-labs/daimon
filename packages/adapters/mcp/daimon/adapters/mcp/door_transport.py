@@ -15,6 +15,7 @@ import httpx
 import structlog
 from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.core.config import DoorServer
+from daimon.core.door_operation import is_signed_read
 from daimon.core.door_selection import PRIVATE_DRAFT
 from daimon.core.mcp_identity import IdentitySigner, ReservedAudience, SignedEdit, SignedRunWrite
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES, PROTOCOL_VERSION, mcp_headers
@@ -29,7 +30,6 @@ from daimon_door import (
     JsonValue,
     LiveCaller,
     Placed,
-    Read,
     may_run_under_sitting,
     read_file_facts,
     strict_json,
@@ -754,7 +754,7 @@ async def buffer_door_reply(
             and run_write is None
             and not (
                 document is not None
-                and isinstance(document.operation, Read)
+                and is_signed_read(document.operation, name)
                 and name in reads
                 and signed_arguments is None
             )
