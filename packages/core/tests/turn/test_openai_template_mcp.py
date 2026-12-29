@@ -29,7 +29,8 @@ from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.turn.prepare import admitted_session_scope, bind_session_impl
 from daimon.core.turn.run import run_prepared_turn
-from daimon.core.turn.runtimes import build_channel_runtime
+from daimon.core.turn.runtime_manifest import read_preparation_counterpart
+from daimon.core.turn.runtimes import build_channel_runtime, scope_channel_runtimes
 from daimon.testing.eventually import eventually
 from daimon.testing.settings_mock import bare_settings
 from daimon.testing.turn_fakes import RecordingLifecycle
@@ -43,6 +44,7 @@ from .test_gemini_full_source import CUSTOM, UNSEEDED_BUILT_INS, default_skill_b
 from .test_openai_agent_template import KEY, template_row
 from .test_openai_full_source import PARAMS, FullWire
 from .test_openai_runtime_transport import clients_for
+from .test_template_dm_claims import hosted_template_mint_case
 
 #: The switch and hand-off tools a copy needs on any provider (ROOT, J1/J6).
 HANDOFF_TOOLS = ("fork_agent", "hand_off_task")
@@ -64,7 +66,9 @@ def receiver_clock(monkeypatch):
 
 
 @asynccontextmanager
-async def handoff_mcp(request, extra: tuple[str, ...] = ()) -> AsyncIterator[object]:
+async def handoff_mcp(
+    request, extra: tuple[str, ...] = (), *, dm_signing: bool = False
+) -> AsyncIterator[object]:
     """The real verifier, identity middleware and agent-chat search at the HTTP edge.
 
     The tools are offline stubs under their production names: what is checked
@@ -88,6 +92,9 @@ async def handoff_mcp(request, extra: tuple[str, ...] = ()) -> AsyncIterator[obj
         auth=DaimonJWTVerifier(
             secret=request.deps.mcp.jwt_secret.get_secret_value().encode(),
             sessionmaker=request.deps.sessionmaker,
+            settings=bare_settings().model_copy(update={"features": {"provider_dm_signing": "on"}})
+            if dm_signing
+            else None,
         ),
     )
     identity = IdentityMiddleware(
@@ -120,7 +127,13 @@ async def handoff_mcp(request, extra: tuple[str, ...] = ()) -> AsyncIterator[obj
 
 @pytest.fixture
 async def source_mcp(switched_request, request):
-    async with handoff_mcp(switched_request[0], isolated_tools_of(request)) as app:
+    callspec = getattr(request.node, "callspec", None)
+    params = callspec.params.get("switched_request", {}) if callspec is not None else {}
+    async with handoff_mcp(
+        switched_request[0],
+        isolated_tools_of(request),
+        dm_signing=params.get("dm_signing", False),
+    ) as app:
         yield app
 
 
@@ -395,6 +408,39 @@ async def _turn(
         deadline=deadline,
     )
     assert outcome.state.error is None and not outcome.recovered
+
+
+async def _prepared_for_dm_mint(request):
+    scoped, lookup = scope_channel_runtimes(request)
+    selected = await read_preparation_counterpart(scoped)
+    return selected, lookup.resolved
+
+
+def _dm_connection(selected):
+    (connection,) = selected.target_spec.mcp_servers
+    return connection
+
+
+@pytest.mark.parametrize(
+    "switched_request", [{**PARAMS, "dm_signing": True, "platform": "discord"}], indirect=True
+)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "off",
+        "eligible",
+        "no_server",
+        "pinned",
+        "mismatch",
+        "timer",
+        "watch_report",
+        "room_job",
+        "workflow_step",
+        "long_job_wake",
+    ],
+)
+async def test_hosted_dm_facts_pass_through_openai_template_mint(template, case):
+    await hosted_template_mint_case(template, _prepared_for_dm_mint, _dm_connection, case)
 
 
 _OPENAI_AUTHORED_RECEIVER = {

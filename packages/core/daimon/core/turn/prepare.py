@@ -509,9 +509,12 @@ def hosted_dm_fire_receiver(
     admission: Admission, thread_id: str, *, provider: str, settings: Settings | None
 ) -> bool:
     """The owner-DM admission for a provider's private credential."""
+    from daimon.core.turn.unattended import is_provider_turn
+
     revision = admission.backend_revision
     return (
-        revision is not None
+        is_provider_turn(admission)
+        and revision is not None
         and revision.backend == provider
         and owner_dm_binding_enabled(admission, settings)
         and private_routine_receiver(admission, thread_id)

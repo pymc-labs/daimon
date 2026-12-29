@@ -897,6 +897,99 @@ async def test_a_signed_dm_routine_binds_its_owners_opened_dm_into_the_relay_cre
 
 
 @pytest.mark.parametrize(
+    ("backend", "on", "expected"),
+    [
+        ("gemini", False, False),
+        ("gemini", True, True),
+        ("selfhosted", True, False),
+    ],
+)
+async def test_dm_fire_opens_after_reauthorization_only_for_enabled_hosted_turns(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    on: bool,
+    expected: bool,
+) -> None:
+    from daimon.core.direct_messages import run_dm_routine
+    from daimon.core.discord_membership import open_discord_dm
+    from daimon.core.mcp_identity import DmRoutineRelay
+    from daimon.core.turn_hold import RequesterOrg
+    from mux.contracts.config import ConfigRevision, ResolvedBackend
+    from mux.contracts.ids import ChannelRef
+
+    harness.settings = harness.settings.model_copy(
+        update={"features": {"provider_dm_signing": "on" if on else "off"}}
+    )
+    # This MA harness has no provider runtime; stop at binding after the DM decision.
+    harness.deps = replace(harness.deps, settings=harness.settings, channel_backends=False)
+    row = await _routine_row(harness)
+    original_admit = direct_messages.admit
+    original_reauthorize = direct_messages.reauthorize
+    authorized = False
+
+    async def provider_admit(*args: Any, **kwargs: Any) -> Any:
+        admission = await original_admit(*args, **kwargs)
+        profile = "gemini.inline_reuse" if backend == "gemini" else "selfhosted.loop"
+        revision = ConfigRevision.create(
+            ChannelRef(
+                tenant_id=str(harness.tenant.id),
+                platform="discord",
+                channel_id=admission.grant.channel_id,
+            ),
+            1,
+            ResolvedBackend(backend=backend, profile=profile, model="offline-model"),
+        )
+        return replace(admission, backend_revision=revision, backend_revision_origin="agent")
+
+    async def checked_reauthorize(*args: Any, **kwargs: Any) -> Any:
+        nonlocal authorized
+        result = await original_reauthorize(*args, **kwargs)
+        authorized = True
+        return result
+
+    class Bound(Exception):
+        pass
+
+    async def stop_after_open(*_args: Any, **_kwargs: Any) -> Any:
+        raise Bound
+
+    opened: list[str] = []
+    requests: list[httpx.Request] = []
+
+    def discord(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"id": OWNER_DM})
+
+    async def open_dm() -> str:
+        assert authorized, "the owner is reauthorized before opening the DM"
+        channel = await open_discord_dm("offline", OWNER_A, transport=httpx.MockTransport(discord))
+        opened.append(channel)
+        return channel
+
+    monkeypatch.setattr(direct_messages, "admit", provider_admit)
+    monkeypatch.setattr(direct_messages, "reauthorize", checked_reauthorize)
+    monkeypatch.setattr(direct_messages, "bind_session", stop_after_open)
+    with pytest.raises(Bound):
+        await run_dm_routine(
+            harness.deps,
+            tenant_id=harness.tenant.id,
+            owner_user_id=OWNER_A,
+            agent_name="daimon",
+            prompt="check",
+            source=None,
+            budget_channel_id=BUDGET,
+            requester_org=RequesterOrg.HOST,
+            relay=DmRoutineRelay(row.id, OWNER_A, uuid.uuid4(), row.updated_at.isoformat(), None),
+            open_dm=open_dm,
+        )
+    assert opened == ([OWNER_DM] if expected else [])
+    assert [(request.method, request.url.path) for request in requests] == (
+        [("POST", "/api/v10/users/@me/channels")] if expected else []
+    )
+
+
+@pytest.mark.parametrize(
     "reply",
     [
         _opened(status=403),

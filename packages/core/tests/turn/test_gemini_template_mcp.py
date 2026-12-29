@@ -61,6 +61,7 @@ from .test_openai_template_mcp import (
     assert_isolated_like_claude,
     isolated_representations,
 )
+from .test_template_dm_claims import hosted_template_mint_case
 
 AGENT_READS_UNSEEN: list[bool] = []
 """Agent reads Google answers not found while it holds the agent (one per entry)."""
@@ -282,6 +283,28 @@ async def _prepared(request):
     scoped, lookup = scope_channel_runtimes(request)
     selected = await read_preparation_counterpart(scoped)
     return selected, lookup.resolved
+
+
+@pytest.mark.parametrize(
+    "switched_request", [{**PARAMS, "dm_signing": True, "platform": "discord"}], indirect=True
+)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "off",
+        "eligible",
+        "no_server",
+        "pinned",
+        "mismatch",
+        "timer",
+        "watch_report",
+        "room_job",
+        "workflow_step",
+        "long_job_wake",
+    ],
+)
+async def test_hosted_dm_facts_pass_through_gemini_template_mint(template, case):
+    await hosted_template_mint_case(template, _prepared, _connection, case)
 
 
 def _connection(selected):

@@ -6,13 +6,14 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
 
+import httpx
 import jwt
 import pytest
 from anthropic.types.beta import BetaManagedAgentsModelConfig
 from daimon.core.authz import Surface
 from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.lead_intake_execution import WorkflowExecution
-from daimon.core.mcp_auth import mint_agent_mcp_token
+from daimon.core.mcp_auth import mint_agent_mcp_token, validate_agent_mcp_token
 from daimon.core.mcp_identity import DmRoutineRelay
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.prepare import (
@@ -22,7 +23,7 @@ from daimon.core.turn.prepare import (
     session_kind,
 )
 from daimon.core.turn_hold import TurnHold
-from daimon.testing.builders import plain_turn_deps
+from daimon.testing.builders import new_routine, plain_turn_deps
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.shared_helpers import door_settings
 from mux.contracts.config import ConfigRevision, ResolvedBackend
@@ -35,6 +36,173 @@ from .test_run_prepared_turn import (
     _admission,  # pyright: ignore[reportPrivateUsage]
     with_invocation,
 )
+
+
+async def hosted_template_mint_case(template, prepared, connection, case: str) -> None:
+    """Mint against the existing hosted-turn counterpart and real MCP verifier."""
+    from daimon.core.discord_membership import open_discord_dm
+    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.turn.template_mcp import TemplateMCPCredential, consented_catalogue
+    from daimon.testing.settings_mock import bare_settings
+
+    request, *_ = template
+    owner, thread = "123", "dm:fire"
+    requests: list[httpx.Request] = []
+
+    def discord(call: httpx.Request) -> httpx.Response:
+        requests.append(call)
+        return httpx.Response(200, json={"id": "456"})
+
+    opened = await open_discord_dm(
+        "offline",
+        owner,
+        transport=httpx.MockTransport(discord),
+    )
+    assert [(call.method, call.url.path) for call in requests] == [
+        ("POST", "/api/v10/users/@me/channels")
+    ]
+    async with request.deps.sessionmaker.begin() as db:
+        routine = await new_routine(
+            db,
+            request.tenant_id,
+            created_by_user_id=owner,
+            agent_id=request.admission.agent.id,
+            agent_name=request.admission.agent.name,
+            destination_kind="dm",
+            destination_id=owner,
+        )
+    fire = (routine.id, uuid.uuid4())
+    execution = (
+        WorkflowExecution(*fire)
+        if case == "workflow_step"
+        else None
+        if case in ("timer", "watch_report", "long_job_wake")
+        else fire
+    )
+    held = current_intake_execution.set(execution)
+    try:
+        selected, runtime = await prepared(request)
+    finally:
+        current_intake_execution.reset(held)
+    target = connection(selected)
+    relay = DmRoutineRelay(routine.id, owner, fire[1], routine.updated_at.isoformat(), opened)
+    if case == "mismatch":
+        relay = replace(relay, execution=uuid.uuid4())
+    elif case == "watch_report":
+        relay = DmRoutineRelay.watch_report(owner)
+    admitted = with_invocation(
+        request.admission,
+        request.tenant_id,
+        human=False,
+        external_user_id=owner,
+        channel_id=thread,
+        thread_id=thread,
+    )
+    assert admitted.grant is not None
+    admitted = replace(
+        admitted,
+        grant=replace(
+            admitted.grant,
+            surface=Surface.CHANNEL if case == "room_job" else Surface.DM,
+            is_dm=case != "room_job",
+            public_thread=False,
+            act_for_creator=True,
+        ),
+        config=admitted.config.model_copy(update={"responder_ma_agent_id": admitted.agent.id}),
+        origin_channel_id=thread,
+        origin_thread_id=thread,
+        private_dm_id=None if case == "room_job" else thread,
+        dm_routine_relay=None
+        if case in ("timer", "room_job", "workflow_step", "long_job_wake")
+        else relay,
+    )
+    eligible = door_settings("company-data")
+    server = eligible.mcp_identity.doors[0]
+    identity = McpIdentitySettings.model_validate(
+        {"servers": [server.model_dump(mode="json") | {"channel_scoped": False}]}
+    )
+    on = case != "off"
+    configured = bare_settings().model_copy(
+        update={
+            "features": {"provider_dm_signing": "on" if on else "off"},
+            "mcp": request.deps.mcp,
+            "mcp_identity": identity if case == "eligible" else McpIdentitySettings(),
+        }
+    )
+    request = replace(
+        request,
+        admission=admitted,
+        platform="discord",
+        external_user_id=owner,
+        thread_id=thread,
+        deps=replace(
+            request.deps,
+            settings=configured,
+            public_url=str(request.deps.mcp.public_url),
+        ),
+    )
+    assert selected.source is not None
+    credential = TemplateMCPCredential(
+        request,
+        request.scope,
+        label="operator-pinned-turn"
+        if case == "pinned"
+        else f"{request.admission.backend_revision.backend}-agent-turn",
+    )
+    credential.catalogue = consented_catalogue(selected.source, selected.target_spec)
+
+    async def mint() -> str:
+        return await credential.mint(
+            target.url,
+            agent_id=derive_agent_uuid(
+                tenant_id=request.tenant_id, ma_agent_id=request.admission.agent.id
+            ),
+        )
+
+    held = current_intake_execution.set(execution)
+    try:
+        if case == "mismatch":
+            with pytest.raises(ValueError):
+                await mint()
+            await runtime.end_of_turn()
+            return
+        token = await mint()
+    finally:
+        current_intake_execution.reset(held)
+    claims = jwt.decode(token, options={"verify_signature": False})
+    if case in (
+        "off",
+        "pinned",
+        "timer",
+        "watch_report",
+        "room_job",
+        "workflow_step",
+        "long_job_wake",
+    ):
+        assert "dm_routine" not in claims and "session_kind" not in claims
+    else:
+        assert claims["dm_routine"] == {
+            "owner": owner,
+            "channel": opened,
+            "revision": routine.updated_at.isoformat(),
+        }
+        assert claims.get("session_kind") == ("private" if case == "eligible" else None)
+    await validate_agent_mcp_token(
+        request.deps.sessionmaker,
+        settings=configured,
+        token=token,
+        secret=request.deps.mcp.jwt_secret.get_secret_value().encode(),
+        scope=request.scope,
+        agent_id=derive_agent_uuid(
+            tenant_id=request.tenant_id, ma_agent_id=request.admission.agent.id
+        ),
+        now=request.now(),
+        chat_execution=True,
+    )
+    await credential.finalize()
+    await runtime.end_of_turn()
+
 
 NOW = datetime(2026, 12, 29, tzinfo=UTC)
 SECRET = b"s" * 32
@@ -386,4 +554,29 @@ def test_hosted_private_mint_uses_the_same_owner_dm_receiver_rule(sandbox: bool)
     )
     assert not hosted_dm_fire_receiver(
         wrong_owner, thread, provider="gemini", settings=settings(True)
+    )
+
+
+@pytest.mark.parametrize(
+    ("backend", "profile", "model"),
+    [
+        ("anthropic", "anthropic.managed_agents", None),
+        ("gemini", "gemini.inline_reuse", "gemini-3.8-flash"),
+        ("openai", "openai.conversation_only", "gpt-6-luna"),
+        ("selfhosted", "selfhosted.loop", "local-model"),
+    ],
+)
+@pytest.mark.parametrize("on", [False, True])
+def test_hosted_dm_fire_guard_requires_a_template_provider_and_switch(
+    backend: Provider, profile: str, model: str | None, on: bool
+) -> None:
+    admission, tenant, thread = _owner_dm_admission(False)
+    revision = ConfigRevision.create(
+        ChannelRef(tenant_id=str(tenant), platform="discord", channel_id=thread),
+        1,
+        ResolvedBackend(backend=backend, profile=profile, model=model),
+    )
+    admission = replace(admission, backend_revision=revision, backend_revision_origin="agent")
+    assert hosted_dm_fire_receiver(admission, thread, provider=backend, settings=settings(on)) is (
+        on and backend in {"gemini", "openai"}
     )
