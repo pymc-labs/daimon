@@ -2567,9 +2567,10 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         available one is refused; make the copy and then request a backend switch
         for it. Pass this active turn's ``origin_context_id``.
 
-        ``as_helper``: true when the copy is made to help you on another model (for
-        example "ask copies of yourself on GPT and Gemini"). Switching its provider
-        then leaves this conversation with you; ask it with ``ask_helper``."""
+        ``as_helper``: true only when the person asked to keep a lasting copy that helps
+        you, for example on another model. Switching its provider then leaves this
+        conversation with you; ask it with ``ask_helper``. To ask another model once, use
+        ``ask_helper`` with ``new`` instead."""
         auth = await _auth(ctx)
         info = await _fork_agent_impl(
             runtime,

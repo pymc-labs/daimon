@@ -240,7 +240,7 @@ async def _openai_pick(monkeypatch, sessionmaker, tenant_id, account_id, *, admi
     async def local_pick(runtime, auth, origin):
         return pick
 
-    monkeypatch.setattr(thread_model, "_pick", local_pick)
+    monkeypatch.setattr(thread_model, "asking_pick", local_pick)
     return thread_model
 
 

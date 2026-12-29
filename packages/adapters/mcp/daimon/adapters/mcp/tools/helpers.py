@@ -3,8 +3,10 @@
 The tools only record asks and read replies; the process running the asking
 turn runs the helpers. A wait returns before an MCP client's call timeout, and
 the agent waits again with `wait_for_helpers`. A turn whose `helper_folder_token`
-is empty is served by the previous release: it has no folder, lanes or stopping,
-and keeps the upload handles and `/helper-files` links.
+is empty is served by the previous release: it has no folder, lanes, stopping or
+temporary helpers, and keeps the upload handles and `/helper-files` links.
+A temporary helper (`new`) is recorded with its model and tools; its model is checked
+here, before the ask counts, and its tools by the desk, which knows what the agent has.
 """
 
 from __future__ import annotations
@@ -23,6 +25,8 @@ from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivat
 from daimon.adapters.mcp.tools._owner import caller_owned_ids, owned_in
 from daimon.adapters.mcp.tools._rule_view import load_caller_view, load_policy_or_refuse
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
+from daimon.adapters.mcp.tools.thread_model import asking_pick
+from daimon.core.admin_actions import DelegatedAction
 from daimon.core.anthropic_guard import independent_wake_provider_context
 from daimon.core.authz import Action, AgentReach, Place, authorize, build_agent_ref, build_subject
 from daimon.core.defaults.ma_index import list_agents_by_tenant
@@ -38,12 +42,14 @@ from daimon.core.stores.domain import (
     HelperAskState,
     HelperAskStatus,
     HelperFolderFileRow,
+    HelperSetup,
     TurnOriginRow,
     UploadedFile,
 )
 from daimon.core.stores.file_uploads import get_upload, list_landed_uploads
 from daimon.core.stores.helper_asks import AskLimitReachedError
 from daimon.core.stores.scoped_config_read import resolve
+from daimon.core.thread_model_switch import HelperModel, helper_model
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
@@ -60,6 +66,12 @@ MAX_ANSWER_FILES = 50
 #: How a copy of the asking agent is named in its replies and refusals.
 COPY_NAME = "Your copy"
 COPY_PURPOSE = "A fresh copy of you for part of the work."
+#: What the agent asks to set up a temporary helper, and what one is called with no model named.
+NEW = "new"
+NEW_NAME = "Helper"
+NEW_PURPOSE = (
+    "A temporary helper for one job, on any model the person may use here. Nothing is saved."
+)
 ASK_AGENTS = "ask_agents"
 
 
@@ -191,20 +203,25 @@ async def _workspace_agents(
 async def askable_agents(
     runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow
 ) -> list[HelperAgent]:
-    """The agents this turn may ask: `self` first when it may ask copies of itself, then,
-    in a turn that serves asks with `ask_agents` on, every other live, named agent the
-    person may find (`list_agents`) and ask here (`Action.ASK_AGENT`). A person from
-    another organisation asks copies only."""
+    """The agents this turn may ask: `self` first when it may ask copies of itself, then
+    `new`, a temporary helper, then, in a turn that serves asks with `ask_agents` on, every
+    other live, named agent the person may find (`list_agents`) and ask here
+    (`Action.ASK_AGENT`). A person from another organisation asks no other agent, and
+    `new` only of an agent that may ask copies of itself."""
     roster = (
         [HelperAgent(agent_id=origin.responder_ma_agent_id, name=SELF, purpose=COPY_PURPOSE)]
         if origin.self_helpers
         else []
     )
-    if (
-        not origin.serves_helpers
-        or origin.sender_foreign
-        or not await _asks_others(runtime, auth, origin)
-    ):
+    others = (
+        origin.serves_helpers
+        and not origin.sender_foreign
+        and await _asks_others(runtime, auth, origin)
+    )
+    # Without the token the previous release serves the turn: it would run it as the whole agent.
+    if origin.helper_folder_token is not None and (origin.self_helpers or others):
+        roster.append(HelperAgent(agent_id=NEW, name=NEW, purpose=NEW_PURPOSE))
+    if not others:
         return roster
     agents = await _workspace_agents(runtime, auth)
     caller = await load_caller_view(
@@ -377,6 +394,22 @@ async def _earlier_ask(
     return found[0]
 
 
+async def _new_model(
+    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow, model: str
+) -> HelperModel:
+    """The model named for a temporary helper of this turn's agent, or why it can't run on it."""
+    async with independent_wake_provider_context():
+        picked = await helper_model(
+            await asking_pick(runtime, auth, origin),
+            model,
+            channel_id=origin.parent_channel_id,
+            admin=auth.admin_for(DelegatedAction.AGENT_SETTINGS),
+        )
+    if isinstance(picked, str):
+        raise ToolError(picked)
+    return picked
+
+
 async def _ask_helper_impl(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -387,6 +420,8 @@ async def _ask_helper_impl(
     wait: bool,
     files: list[str] | None = None,
     title: str | None = None,
+    model: str | None = None,
+    tools: list[str] | None = None,
 ) -> HelperAnswer:
     origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
     if not origin.serves_helpers:
@@ -394,18 +429,14 @@ async def _ask_helper_impl(
     base = _folder_base(runtime, origin)
     roster = await askable_agents(runtime, auth, origin)
     earlier = await _earlier_ask(runtime, auth, origin, helper)
-    if earlier is not None and earlier.lane is not None and not earlier.lane.startswith("self~"):
-        raise ToolError("That helper can't be asked again.")
     # Asked again by ask id, a helper passes the same checks as a first ask: it must still be
-    # on the roster.
+    # on the roster. A temporary helper's agent id is its asker's own, so its lane names it.
     named = helper.strip()
+    if earlier is not None:
+        temporary = earlier.lane is not None and earlier.lane.startswith(f"{NEW}~")
+        named = NEW if temporary else earlier.helper_agent_id
     chosen = next(
-        (
-            h
-            for h in roster
-            if (h.agent_id == earlier.helper_agent_id if earlier else named in (h.agent_id, h.name))
-        ),
-        None,
+        (h for h in roster if named == h.agent_id or (earlier is None and named == h.name)), None
     )
     if chosen is None:
         if not await _asks_others(runtime, auth, origin):
@@ -428,8 +459,27 @@ async def _ask_helper_impl(
         raise ToolError(f"Give a helper at most {helper_asks.MAX_FILES} files per ask.")
     if entries and runtime.settings.mcp.app_root_url is None:
         raise ToolError("Files can't be passed to helpers here: Daimon has no public URL.")
-    copy = chosen.name == SELF and origin.self_helpers
-    name = COPY_NAME if copy else chosen.name
+    copy, new = chosen.name == SELF and origin.self_helpers, chosen.agent_id == NEW
+    name, agent_id, setup = COPY_NAME if copy else chosen.name, chosen.agent_id, None
+    named_model = (model or "").strip() or None
+    if (named_model or tools) and (earlier is not None or not new):
+        raise ToolError(
+            "A helper asked again keeps its model and tools. Leave out model and tools."
+            if earlier is not None
+            else f"Only {NEW} takes a model or tools. Leave them out, or ask {NEW}."
+        )
+    if new:
+        name, agent_id = NEW_NAME, origin.responder_ma_agent_id
+        if earlier is None:
+            picked = await _new_model(runtime, auth, origin, named_model) if named_model else None
+            name = picked.label if picked else NEW_NAME
+            given = (tool.strip() for tool in tools or [])
+            setup = HelperSetup(
+                model=picked.value if picked else None,
+                tools=tuple(dict.fromkeys(tool for tool in given if tool)),
+            )
+    # A temporary helper always has its lane: without one it would run as the whole agent.
+    lane_kind = "new" if new else "self" if copy and base is not None else None
     try:
         async with runtime.session_factory.begin() as session:
             if base is None:
@@ -447,15 +497,15 @@ async def _ask_helper_impl(
                 session,
                 tenant_id=auth.tenant_id,
                 origin_id=origin.id,
-                helper_agent_id=chosen.agent_id,
+                helper_agent_id=agent_id,
                 helper_name=earlier.helper_name if earlier else name,
                 message=message,
                 now=datetime.now(UTC),
                 files=landed,
                 lane=earlier.lane if earlier else None,
-                lane_kind="self" if copy and base is not None and earlier is None else None,
+                lane_kind=None if earlier else lane_kind,
                 title=_title(title) or (earlier.title if earlier else None),
-                setup=earlier.setup if earlier else None,
+                setup=earlier.setup if earlier else setup,
             )
     except AskLimitReachedError as exc:
         raise ToolError(
@@ -518,11 +568,13 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     ) -> HelperList:
         """The agents you may ask for help during this turn with `ask_helper`: id, name, purpose.
 
-        These are the other agents the person may use here, and `self` when you may ask
-        copies of yourself. If the person names an agent that is not listed (by name, model
-        or role, in any spelling), say so in your first reply and ask whether to go on
-        without it. Also returns the helpers you asked in this message (`asks`: id, helper,
-        title, status) and the commands for the folder you share with them (`folder`).
+        These are the other agents the person may use here, `self` when you may ask copies
+        of yourself, and `new` when you may set up a temporary helper. If the person names
+        an agent that is not listed (by name or role, in any spelling), say so in your first
+        reply and ask whether to go on without it. A model they name ("ask Astra") is not a
+        missing agent: it is `new` on that model. Also returns the helpers you asked in this
+        message (`asks`: id, helper, title, status) and the commands for the folder you share
+        with them (`folder`).
         """
         return await _list_helpers_impl(
             runtime, await _auth(ctx), origin_context_id=origin_context_id
@@ -536,8 +588,8 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             str,
             Field(
                 description=(
-                    "A helper's name or agent id from list_helpers, or the ask_id of an earlier "
-                    "ask to message that helper again."
+                    "A helper's name or agent id from list_helpers, `new` for a temporary "
+                    "helper, or the ask_id of an earlier ask to message that helper again."
                 )
             ),
         ],
@@ -568,6 +620,24 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 )
             ),
         ] = None,
+        model: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Only with `new`: the model the person named, in their words. "
+                    "Leave it out to stay on your own."
+                )
+            ),
+        ] = None,
+        tools: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Only with `new`: what the job needs of `web_search`, `web_fetch`, your "
+                    "connected servers by name, and `daimon-mcp`."
+                )
+            ),
+        ] = None,
     ) -> HelperAnswer:
         """Ask another agent (`list_helpers`) to do part of this turn's work, on its own model, and get its reply.
 
@@ -575,15 +645,26 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         rules; nothing it writes is posted, and a write skips its approval card only when
         both your Approvals setting and its own allow writes. `self`, when listed, is a
         fresh copy of you each time: ask it several times without waiting to work in
-        parallel. To ask a copy of yourself on another model, make it with
-        `fork_agent(as_helper=true)` and ask that copy. To message a helper again, pass its
-        `ask_id` as `helper`: it goes on with the same conversation, a copy too. While
+        parallel. To message a helper again, pass its `ask_id` as `helper`: it goes on with
+        the same conversation, model and tools, a copy or temporary helper too. While
         `status` is `queued` or `running`, call `wait_for_helpers` with the `ask_id`
         (`first=true` to hear the first to finish); `stop_helper` ends one.
         Helpers and the folder end with your turn, so wait for replies before you answer.
 
-        A helper other than `self` runs one ask at a time; more asks to it wait until it
-        finishes. Send each helper one job, and never ask the helper that built something
+        `new` sets up a temporary helper for one job. `message` is all it is told. Without
+        `tools` it has an empty sandbox and the shared folder, nothing else. Give it only what
+        the job needs: `web_search`, `web_fetch`, one of your connected servers, or
+        `daimon-mcp` (Daimon's own tools, with the person's connections); never more than you
+        have. Nothing of it is saved, and it ends with your turn.
+
+        When the person wants another model's answer or a second opinion ("ask Astra", "have
+        DeepSeek think about this"), use `new` with that `model`. Never use an agent made for
+        another purpose for it, and never create or copy one. Name a model only when the
+        person did.
+
+        A helper other than `self` and `new` runs one ask at a time; more asks to it wait
+        until it finishes. Copies and temporary helpers share one spending limit; when it is
+        used up, they stop. Send each helper one job, and never ask the helper that built something
         to review it.
 
         You and your helpers share one folder for this message; `list_helpers` gives its
@@ -602,6 +683,8 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             wait=wait,
             files=files,
             title=title,
+            model=model,
+            tools=tools,
         )
 
     @mcp.tool

@@ -2,11 +2,13 @@
   "description": [
     "The agents you may ask for help during this turn with `ask_helper`: id, name, purpose.",
     "",
-    "These are the other agents the person may use here, and `self` when you may ask",
-    "copies of yourself. If the person names an agent that is not listed (by name, model",
-    "or role, in any spelling), say so in your first reply and ask whether to go on",
-    "without it. Also returns the helpers you asked in this message (`asks`: id, helper,",
-    "title, status) and the commands for the folder you share with them (`folder`)."
+    "These are the other agents the person may use here, `self` when you may ask copies",
+    "of yourself, and `new` when you may set up a temporary helper. If the person names",
+    "an agent that is not listed (by name or role, in any spelling), say so in your first",
+    "reply and ask whether to go on without it. A model they name (\"ask Astra\") is not a",
+    "missing agent: it is `new` on that model. Also returns the helpers you asked in this",
+    "message (`asks`: id, helper, title, status) and the commands for the folder you share",
+    "with them (`folder`)."
   ],
   "parameters": {
     "additionalProperties": false,

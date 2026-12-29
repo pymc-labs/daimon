@@ -140,7 +140,7 @@ async def _set_model(
     picked = await _catalog_model(runtime, auth, value, model)
     if picked.provider == DEFAULT_BACKEND and await _agent_provider(runtime, auth, origin) is None:
         return await _choose_claude(runtime, auth, origin, picked.id)
-    pick = await _pick(runtime, auth, origin)
+    pick = await asking_pick(runtime, auth, origin)
     admin = auth.admin_for(DelegatedAction.AGENT_SETTINGS)
     moves = await moves_conversation(pick, picked.provider, thread_id=origin.thread_id)
     named = f"{picked.provider}:{picked.id}"
@@ -208,7 +208,8 @@ async def _choose_claude(
     )
 
 
-async def _pick(runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow) -> ThreadPick:
+async def asking_pick(runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow) -> ThreadPick:
+    """A model pick for the agent of `origin`'s turn; also a temporary helper's (`ask_helper`)."""
     from daimon.adapters.mcp.tools.agents import (
         _capture_backend_source,  # pyright: ignore[reportPrivateUsage]
     )
