@@ -476,15 +476,13 @@ def private_routine_receiver(admission: Admission, thread_id: str) -> bool:
 
 def owner_dm_binding_enabled(admission: Admission, settings: Settings | None) -> bool:
     """Whether this fire opens its owner's DM for a signed relay."""
-    from daimon.core.features.snapshot import deployment_on
-    from daimon.core.mcp_auth import TEMPLATE_TURN_PROVIDERS
-    from daimon.core.turn.unattended import is_provider_turn
+    from daimon.core.provider_switch_rules import provider_dm_binding_enabled
 
     revision = admission.backend_revision
-    return not is_provider_turn(admission) or (
-        revision is not None
-        and revision.backend in TEMPLATE_TURN_PROVIDERS.values()
-        and deployment_on(settings, "provider_dm_signing", "discord")
+    return provider_dm_binding_enabled(
+        revision.backend if revision is not None else None,
+        settings,
+        profile=revision.profile if revision is not None else None,
     )
 
 
@@ -1602,10 +1600,9 @@ async def bind_session_impl(
         if admission.shared_owner is not None and admission.backend_revision_origin == "agent":
             # A shared thread's agent copy, environment and session are its owner's;
             # each asker's own MCP credential is minted from the admission.
-            from daimon.core.turn.runtimes import shares_agent_threads
+            from daimon.core.turn.runtimes import require_shared_agent_thread
 
-            if not shares_agent_threads(profile):
-                raise AdmissionDenied(reason="backend_unsupported")
+            require_shared_agent_thread(profile, shared=True, agent_choice=True)
             request = replace(request, scope=owner_turn_scope(scope, str(admission.shared_owner)))
         request, runtimes = scope_channel_runtimes(request)
 
