@@ -182,6 +182,20 @@ class DmBurst[T]:
                     self.unanswered = [i for i in self.unanswered if id(i) not in taken]
                 await self._unmark()
 
+    async def ask_again(self, group: list[T]) -> None:
+        """The reply to `group` was stopped, so the same messages get another one.
+
+        What the stopped reply took while it ran (`offer`) was not answered either: it joins
+        `group`. Call from `answer_group`, between the two replies.
+        """
+        assert self._key_of is not None, "only a burst that can steer has a reply to replace"
+        waiting = self.unanswered[len(group) :]
+        taken = {id(item) for item in waiting if await steering.took(self._key_of(item))}
+        rest = self.unanswered[len(group) :]  # one may have joined meanwhile
+        group += [item for item in rest if id(item) in taken]
+        self.unanswered = [*group, *(item for item in rest if id(item) not in taken)]
+        self.reply = steering.begin()
+
     async def offer(self, person: str, item: T, load: steering.Load | None = None) -> bool:
         """Steer a joined message, and the files `load` reads, into the running reply; call
         right after `join`, with no await between. True shows it was taken."""
