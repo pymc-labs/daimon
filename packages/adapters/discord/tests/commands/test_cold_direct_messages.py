@@ -266,7 +266,7 @@ def card_message(message_id, view):
     """A card of Daimon's as a press brings it back from Discord."""
     return discord.Message(
         state=MagicMock(),
-        channel=MagicMock(spec=discord.DMChannel, id=555),
+        channel=dm_channel(),
         data={
             "id": str(message_id), "type": 0, "content": "", "embeds": [], "attachments": [],
             "mentions": [], "mention_roles": [], "mention_everyone": False, "pinned": False,
@@ -309,6 +309,7 @@ def interaction(message_id=888, user=999, route=555, channel=None, guild_id=None
 
     it.response.defer = AsyncMock(side_effect=quietly)
     it.response.send_message = AsyncMock(side_effect=quietly)
+    it.response.send_modal = AsyncMock(side_effect=quietly)
     it.response.edit_message = AsyncMock(side_effect=respond)
     it.edit_original_response = AsyncMock(side_effect=edit)
     it.followup = MagicMock()
