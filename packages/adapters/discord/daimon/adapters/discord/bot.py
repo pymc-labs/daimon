@@ -5481,7 +5481,7 @@ class DaimonBot(commands.Bot):
             category_id, category_unresolved = await _resolve_category(thread, fetch=False)
         admission = await admit(
             self.runtime.turn_deps,
-            event_role_ids=tuple(_role_ids) or None,
+            event_role_ids=event_role_ids,
             tenant_id=tenant_id,
             requester_org=RequesterOrg.HOST,
             # Only a failed lookup has no event evidence; then the member mirror

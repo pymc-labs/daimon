@@ -833,6 +833,7 @@ async def test_continuation_uses_known_empty_roles_before_an_older_member_record
         ),
     )
     seen_roles: list[tuple[str, ...] | None] = []
+    seen_answer_roles: list[tuple[str, ...] | None] = []
     seen_holds: list[bool] = []
     seen_people: list[str] = []
     seen_authorization: list[tuple[tuple[str, ...], bool | None]] = []
@@ -846,6 +847,7 @@ async def test_continuation_uses_known_empty_roles_before_an_older_member_record
 
     async def observe_admit(*args: Any, **kwargs: Any) -> Any:
         seen_roles.append(kwargs["standing"].event_role_ids)
+        seen_answer_roles.append(kwargs["event_role_ids"])
         seen_authorization.append((kwargs["role_ids"], kwargs["verified_membership"]))
         admission = await real_admit(*args, **kwargs)
         seen_holds.append(admission.hold is not None)
@@ -876,6 +878,7 @@ async def test_continuation_uses_known_empty_roles_before_an_older_member_record
         else:
             await run()
     assert seen_roles == ([None] if membership == "lookup_failed" else [()])
+    assert seen_answer_roles == seen_roles, "the answer reads the same live roles as standing"
     assert seen_authorization == [
         ((), True if reason in ("watch_fired", "watch_report", "job_finished") else None)
     ]
