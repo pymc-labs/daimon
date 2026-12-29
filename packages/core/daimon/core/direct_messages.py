@@ -99,7 +99,7 @@ from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied, DmSourceSealedError, SessionBusyError
 from daimon.core.turn.io import turn_io
 from daimon.core.turn.lifecycle import TurnLifecycle
-from daimon.core.turn.prepare import PreparedTurn, bind_session
+from daimon.core.turn.prepare import PreparedTurn, bind_session, owner_dm_binding_enabled
 from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.state import TurnState, extract_final_response
@@ -1587,7 +1587,11 @@ async def _run_dm_fire(
                         MANAGED_AGENTS_ONLY,
                         message="DM routines require a gateable Managed Agents runtime.",
                     ) from error
-            if relay is not None and open_dm is not None and not hosted:
+            if (
+                relay is not None
+                and open_dm is not None
+                and owner_dm_binding_enabled(admission, deps.settings)
+            ):
                 admission = await _with_owner_dm(
                     deps, admission, relay, open_dm, tenant_id=tenant_id
                 )

@@ -61,6 +61,7 @@ from .test_openai_template_mcp import (
     assert_isolated_like_claude,
     isolated_representations,
 )
+from .test_template_dm_claims import hosted_claims_from_prepared, hosted_template_mint_case
 
 AGENT_READS_UNSEEN: list[bool] = []
 """Agent reads Google answers not found while it holds the agent (one per entry)."""
@@ -282,6 +283,383 @@ async def _prepared(request):
     scoped, lookup = scope_channel_runtimes(request)
     selected = await read_preparation_counterpart(scoped)
     return selected, lookup.resolved
+
+
+@pytest.mark.parametrize(
+    "switched_request", [{**PARAMS, "dm_signing": True, "platform": "discord"}], indirect=True
+)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "off",
+        "eligible",
+        "no_server",
+        "pinned",
+        "mismatch",
+        "room_turn",
+        "other_platform",
+        "wrong_provider",
+    ],
+)
+async def test_hosted_dm_facts_pass_through_gemini_template_mint(template, case):
+    await hosted_template_mint_case(template, _prepared, _connection, case)
+
+
+@pytest.mark.parametrize(
+    "switched_request", [{**PARAMS, "dm_signing": True, "platform": "discord"}], indirect=True
+)
+@pytest.mark.parametrize(
+    "kind", ["dm_timer", "room_timer", "watch_report", "room_job", "workflow_step"]
+)
+async def test_continuation_preparation_has_no_owner_dm_credential(
+    template, switched_request, monkeypatch, kind
+):
+    """The real timer/watch entrypoints decide their admission before hosted binding."""
+    from decimal import Decimal
+    from functools import partial
+
+    from daimon.adapters.scheduler.workflows.lane_turn import (
+        _with_step,  # pyright: ignore[reportPrivateUsage]
+    )
+    from daimon.core import direct_messages, provider_routine
+    from daimon.core.authz import build_subject
+    from daimon.core.config import McpIdentitySettings
+    from daimon.core.direct_messages import DirectMessageAccessRevoked
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.headless_runner import StepTurn
+    from daimon.core.lead_intake_execution import (
+        WorkflowExecution,
+        current_intake_execution,
+        lane_grant,
+    )
+    from daimon.core.membership import CachedMembershipResolver, Membership
+    from daimon.core.stores import tenant_ledger
+    from daimon.core.stores.direct_messages import set_dm_agent_name, set_dm_enabled
+    from daimon.core.stores.domain import Role
+    from daimon.core.turn.unattended_capabilities import StepTools
+    from daimon.testing.builders import new_routine
+    from daimon.testing.factories import make_platform_principal, make_task_continuation
+    from daimon.testing.shared_helpers import door_settings
+
+    request, *_ = template
+    router = switched_request[5]
+    router.add_agent_list(request.admission.agent)
+    router.add_environment_list(request.admission.environment)
+
+    async def member(*_args):
+        return Membership(is_member=True, is_admin=False)
+
+    server = door_settings("company-data").mcp_identity.doors[0]
+    identity = McpIdentitySettings.model_validate(
+        {"servers": [server.model_dump(mode="json") | {"channel_scoped": False}]}
+    )
+    deps = replace(
+        request.deps,
+        settings=bare_settings().model_copy(
+            update={
+                "features": {"provider_dm_signing": "on"},
+                "mcp": request.deps.mcp,
+                "mcp_identity": identity,
+            }
+        ),
+        public_url=str(request.deps.mcp.public_url),
+        membership_resolver=CachedMembershipResolver(member),
+    )
+    assert eligible_door_registrations(deps.settings)
+    async with deps.sessionmaker.begin() as db:
+        from daimon.core._models import Account, Tenant
+
+        tenant = await db.get(Tenant, request.tenant_id)
+        account = await db.get(Account, request.admission.account_id)
+        assert tenant is not None and account is not None
+        await tenant_ledger.insert_entry(
+            db,
+            tenant_id=request.tenant_id,
+            delta_usd=Decimal("10.00"),
+            reason="trial",
+            idempotency_key=f"trial:{request.tenant_id}",
+        )
+        await make_platform_principal(
+            db,
+            platform="discord",
+            external_id=request.external_user_id,
+            tenant=tenant,
+            account=account,
+        )
+        await set_dm_enabled(db, tenant_id=request.tenant_id, enabled=True)
+        await set_dm_agent_name(
+            db, tenant_id=request.tenant_id, agent_name=request.admission.agent.name
+        )
+        if kind in ("room_job", "workflow_step"):
+            row = await new_routine(
+                db,
+                request.tenant_id,
+                created_by_user_id=request.external_user_id,
+                agent_id=request.admission.agent.id,
+                agent_name=request.admission.agent.name,
+                destination_kind="channel",
+                destination_id="room",
+            )
+        else:
+            row = await make_task_continuation(
+                db,
+                tenant_id=request.tenant_id,
+                platform="discord",
+                parent_channel_id="room" if kind == "room_timer" else "dm",
+                thread_id=f"dm:{uuid.uuid4()}",
+                requester_account_id=request.admission.account_id,
+                requester_external_user_id=request.external_user_id,
+                target_ma_agent_id=request.admission.agent.id,
+                target_name=request.admission.agent.name,
+                reason="watch_report" if kind == "watch_report" else "timer",
+                idempotency_key=uuid.uuid4(),
+            )
+
+    class Prepared(Exception):
+        pass
+
+    claims: list[dict[str, object]] = []
+    original = direct_messages.bind_session
+
+    async def inspect(*args, **kwargs):
+        prepared = await original(*args, **kwargs)
+        try:
+            claims.append(await hosted_claims_from_prepared(prepared, tenant_id=request.tenant_id))
+        finally:
+            if prepared._finalize is not None:
+                await prepared._finalize()
+        raise Prepared
+
+    monkeypatch.setattr(direct_messages, "bind_session", inspect)
+    monkeypatch.setattr(provider_routine, "bind_session", inspect)
+    if kind == "watch_report":
+        opened: list[bool] = []
+
+        async def open_dm() -> str:
+            opened.append(True)
+            return "dm:opened"
+
+        with pytest.raises(DirectMessageAccessRevoked) as refused:
+            await direct_messages.run_dm_watch(
+                deps,
+                row,
+                owner_user_id=request.external_user_id,
+                prompt="report",
+                source=None,
+                budget_channel_id=None,
+                open_dm=open_dm,
+            )
+        assert refused.value.reason == direct_messages.MANAGED_AGENTS_ONLY
+        assert opened == [], "a refused hosted watch report never opens the owner's DM"
+        assert not claims, "a hosted watch report is refused before a credential exists"
+    else:
+        with pytest.raises(Prepared):
+            if kind == "dm_timer":
+                await direct_messages.run_dm_timer(deps, row, prompt="reminder")
+            elif kind == "room_job":
+                fire = current_intake_execution.set((row.id, uuid.uuid4()))
+                try:
+                    admission = await provider_routine.admit_provider_routine(
+                        deps,
+                        row,
+                        platform="discord",
+                        owner=request.external_user_id,
+                        subject=build_subject(
+                            is_admin=False,
+                            platform_user_id=request.external_user_id,
+                            verified_membership=True,
+                        ),
+                        sandbox=None,
+                    )
+                    await provider_routine.run_provider_routine(
+                        deps,
+                        admission,
+                        routine_id=row.id,
+                        tenant_id=request.tenant_id,
+                        platform="discord",
+                        owner=request.external_user_id,
+                        prompt="room job",
+                    )
+                finally:
+                    current_intake_execution.reset(fire)
+            elif kind == "workflow_step":
+                workflow_run_id, lane = uuid.uuid4(), "main"
+                scope_id = provider_routine.workflow_scope_thread(workflow_run_id, lane)
+
+                async def on_session(_id: str) -> None:
+                    return None
+
+                step = StepTurn(
+                    tools=StepTools(frozenset()),
+                    decide=lambda approval: approval,
+                    workflow_run_id=workflow_run_id,
+                    workflow_step_id=uuid.uuid4(),
+                    on_session=on_session,
+                )
+                held = current_intake_execution.set(
+                    WorkflowExecution(workflow_run_id, lane_grant(workflow_run_id, lane))
+                )
+                try:
+                    admission = await provider_routine.admit_provider_routine(
+                        deps,
+                        row,
+                        platform="discord",
+                        owner=request.external_user_id,
+                        subject=build_subject(
+                            is_admin=False,
+                            platform_user_id=request.external_user_id,
+                            verified_membership=True,
+                        ),
+                        sandbox=None,
+                        step=partial(_with_step, step=step),
+                        scope_id=scope_id,
+                    )
+                    await provider_routine.run_provider_routine(
+                        deps,
+                        admission,
+                        routine_id=row.id,
+                        tenant_id=request.tenant_id,
+                        platform="discord",
+                        owner=request.external_user_id,
+                        prompt="workflow step",
+                        scope_id=scope_id,
+                        on_session=step.on_session,
+                    )
+                finally:
+                    current_intake_execution.reset(held)
+            else:
+                await direct_messages.run_channel_timer(
+                    deps, row, prompt="reminder", role=Role.USER
+                )
+        assert len(claims) == 1
+        if kind == "room_job":
+            assert claims[0]["routine_id"] == str(row.id)
+        if kind == "workflow_step":
+            assert claims[0]["workflow_run_id"] == str(workflow_run_id)
+            assert "routine_id" not in claims[0]
+        assert "dm_routine" not in claims[0] and "session_kind" not in claims[0]
+
+
+@pytest.mark.parametrize(
+    "switched_request", [{**PARAMS, "dm_signing": True, "platform": "discord"}], indirect=True
+)
+async def test_job_wake_preparation_mints_no_owner_dm_facts(
+    template, switched_request, monkeypatch
+):
+    """The Discord long-job wake binds its hosted session without routine authority."""
+    from decimal import Decimal
+
+    from daimon.adapters.discord import bot as bot_module
+    from daimon.core.config import McpIdentitySettings
+    from daimon.core.continuity.continuation import ContinuationDecision
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.membership import CachedMembershipResolver, Membership
+    from daimon.core.stores import tenant_ledger
+    from daimon.testing.discord_builders import discord_runtime
+    from daimon.testing.factories import make_platform_principal, make_task_continuation
+    from daimon.testing.shared_helpers import door_settings
+
+    from packages.adapters.discord.tests.harness import make_bot
+    from packages.adapters.discord.tests.test_continuation_dispatch_entry import (
+        _make_guild,  # pyright: ignore[reportPrivateUsage]
+        _make_member,  # pyright: ignore[reportPrivateUsage]
+        _make_thread,  # pyright: ignore[reportPrivateUsage]
+    )
+    from packages.adapters.discord.tests.watch_fixtures import WatchDiscordRest
+
+    request, *_ = template
+    router = switched_request[5]
+    router.add_agent_list(request.admission.agent)
+    router.add_environment_list(request.admission.environment)
+    server = door_settings("company-data").mcp_identity.doors[0]
+    identity = McpIdentitySettings.model_validate(
+        {"servers": [server.model_dump(mode="json") | {"channel_scoped": False}]}
+    )
+    settings = bare_settings().model_copy(
+        update={
+            "features": {"provider_dm_signing": "on"},
+            "mcp": request.deps.mcp,
+            "mcp_identity": identity,
+        }
+    )
+    assert eligible_door_registrations(settings)
+
+    async def member(*_args):
+        return Membership(is_member=True, is_admin=False)
+
+    deps = replace(
+        request.deps,
+        settings=settings,
+        public_url=str(request.deps.mcp.public_url),
+        membership_resolver=CachedMembershipResolver(member),
+    )
+    async with deps.sessionmaker.begin() as db:
+        from daimon.core._models import Account, Tenant
+
+        tenant = await db.get(Tenant, request.tenant_id)
+        account = await db.get(Account, request.admission.account_id)
+        assert tenant is not None and account is not None
+        tenant.external_id = "710000099"
+        await make_platform_principal(
+            db, platform="discord", external_id="555", tenant=tenant, account=account
+        )
+        await tenant_ledger.insert_entry(
+            db,
+            tenant_id=request.tenant_id,
+            delta_usd=Decimal("10.00"),
+            reason="trial",
+            idempotency_key=f"trial:{request.tenant_id}",
+        )
+        row = await make_task_continuation(
+            db,
+            tenant_id=request.tenant_id,
+            platform="discord",
+            parent_channel_id="4241",
+            thread_id="4242",
+            requester_account_id=request.admission.account_id,
+            requester_external_user_id="555",
+            target_ma_agent_id=request.admission.agent.id,
+            target_name=request.admission.agent.name,
+            reason="job_finished",
+            idempotency_key=uuid.uuid4(),
+        )
+    runtime = discord_runtime(
+        settings=settings,
+        anthropic=deps.anthropic,
+        sessionmaker=deps.sessionmaker,
+        deployment_default=deps.deployment_default,
+        resolver_cache=deps.resolver_cache,
+        turn_deps=deps,
+    )
+    bot = make_bot(runtime)
+    WatchDiscordRest(bot)
+    thread = _make_thread(guild=_make_guild(member=_make_member(admin=False)))
+    bot.get_guild = lambda _id: thread.guild  # pyright: ignore[reportAttributeAccessIssue]
+
+    class Prepared(Exception):
+        pass
+
+    claims: list[dict[str, object]] = []
+    original = bot_module.bind_session
+
+    async def inspect(*args, **kwargs):
+        prepared = await original(*args, **kwargs)
+        try:
+            claims.append(await hosted_claims_from_prepared(prepared, tenant_id=request.tenant_id))
+        finally:
+            if prepared._finalize is not None:
+                await prepared._finalize()
+        raise Prepared
+
+    monkeypatch.setattr(bot_module, "bind_session", inspect)
+    decision = ContinuationDecision(action="dispatch", seed_user_message="job finished")
+    with pytest.raises(Prepared):
+        await bot._run_continuation_turn(  # pyright: ignore[reportPrivateUsage]
+            row, decision, thread=thread, tenant_id=request.tenant_id, guild_id="710000099"
+        )
+    assert len(claims) == 1
+    assert "routine_id" not in claims[0]
+    assert "dm_routine" not in claims[0] and "session_kind" not in claims[0]
 
 
 def _connection(selected):
