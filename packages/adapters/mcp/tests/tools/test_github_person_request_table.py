@@ -33,7 +33,7 @@ from daimon.core.stores.github_access_requests import (
     request_access,
 )
 from daimon.core.stores.github_app_installations import upsert
-from daimon.core.stores.github_person_identity import pair
+from daimon.core.stores.github_person_identity import pair, unpair_person
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.testing.factories import (
     make_account,
@@ -718,7 +718,8 @@ async def test_current_limit_and_own_answer_win_after_reach_was_started(
 
 
 @pytest.mark.parametrize(
-    "changed", ["half_states", "stale_answer", "switch_off", "identity_changed"]
+    "changed",
+    ["half_states", "stale_answer", "switch_off", "identity_changed", "unlinked", "broken_link"],
 )
 async def test_decision_snapshot_never_mixes_states_or_old_identity(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
@@ -842,7 +843,7 @@ async def test_decision_snapshot_never_mixes_states_or_old_identity(
                         set_by=None,
                         surface="cli",
                     )
-                else:
+                elif changed == "identity_changed":
                     await pair(
                         writer,
                         tenant_id=tenant.id,
@@ -860,6 +861,21 @@ async def test_decision_snapshot_never_mixes_states_or_old_identity(
                         ),
                         {"tenant_id": tenant.id, "account_id": account.id},
                     )
+                else:
+                    assert await unpair_person(
+                        writer,
+                        tenant_id=tenant.id,
+                        account_id=account.id,
+                        platform=None,
+                        platform_user_id=None,
+                    )
+                    if changed == "broken_link":
+                        await make_broken_github_sign_in(
+                            writer,
+                            account_id=account.id,
+                            platform="discord",
+                            platform_user_id="person",
+                        )
         finally:
             paused.release.set()
         result = await running
@@ -867,6 +883,8 @@ async def test_decision_snapshot_never_mixes_states_or_old_identity(
         assert result.status == "unavailable", "neither complete state permits writing"
     elif changed in ("stale_answer", "identity_changed"):
         assert result.status == "waiting" and "checking" in result.message
+    elif changed in ("unlinked", "broken_link"):
+        assert result.status == "waiting" and "asked them to link GitHub" in result.message
     else:
         assert result.status == "waiting" and result.message == "I've asked an admin."
         async with committing_sessionmaker() as session:
@@ -937,9 +955,10 @@ async def test_sign_in_off_to_on_between_access_and_continuation_keeps_admin_wai
             )
     finally:
         paused.release.set()
-    _, continued = await running
+    _, continued, mode_refused = await running
     assert paused.begin_count == 2, "the pause must be at the continuation transaction"
     assert continued == set()
+    assert mode_refused == {request.id}
     async with committing_sessionmaker() as session:
         saved = await get_request(session, tenant_id=tenant.id, request_id=request.id)
         assert saved is not None and saved.status == "open"

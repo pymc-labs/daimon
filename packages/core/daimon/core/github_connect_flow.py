@@ -85,6 +85,7 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import github_access, github_app_installations, github_connect
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import AccountIdentityRow, Role
+from daimon.core.stores.feature_values import lock_tenant
 from daimon.core.stores.github_access import list_agent_repos
 from daimon.core.stores.github_follow_org import FEATURE_KEY as FOLLOW_ORG_FEATURE
 from daimon.core.stores.github_follow_org import agent_follows
@@ -1421,6 +1422,8 @@ class GitHubConnectFlow:
                     transaction_requester is None or transaction_requester.role is not Role.ADMIN
                 ):
                     return _error("Ask an admin to turn this on.", 403)
+                if follow_id is not None:
+                    await lock_tenant(session, invitation.tenant_id)
                 save_stage = "lock_requests"
                 prelocked_request_ids = await lock_confirmed_request_repos(
                     session,

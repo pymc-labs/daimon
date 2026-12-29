@@ -100,12 +100,18 @@ async def read_person_request_facts(
         await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
         mode = await github_person_mode(session, tenant_id, agent_id)
         identity = await resolve_identity(session, account_id=account_id)
-        if mode != expected_mode or identity != expected_identity:
+        if mode != expected_mode:
             return PersonRequestFacts(mode, False, "unsettled", None, None, None)
         if identity is None:
-            return PersonRequestFacts(mode, True, "no_tie", None, None, None)
+            return PersonRequestFacts(
+                mode, identity == expected_identity, "no_tie", None, None, None
+            )
         if identity.status == "broken":
-            return PersonRequestFacts(mode, True, "broken_sign_in", None, None, None)
+            return PersonRequestFacts(
+                mode, identity == expected_identity, "broken_sign_in", None, None, None
+            )
+        if identity != expected_identity:
+            return PersonRequestFacts(mode, False, "unsettled", None, None, None)
         reach = await request_repositories(
             session, tenant_id=tenant_id, agent_id=agent_id, asker=account_id
         )

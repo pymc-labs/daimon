@@ -33,6 +33,7 @@ _ACTIVE = ("open", "waiting_github")
 _REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 _LIFETIME = timedelta(days=7)
 PERSON_WAIT_ERROR = "This request isn't waiting for an admin."
+ContinueOutcome = Literal["ready", "mode_changed", "not_ready"]
 
 
 async def lock_request_mode(
@@ -46,7 +47,11 @@ async def lock_request_mode(
 
 
 async def lock_request_switch(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
-    """Share-lock the tenant row that every feature write bumps."""
+    """Lock the workspace row before request rows, through commit.
+
+    A transaction that also writes a feature takes this row FOR UPDATE first;
+    read-only mode checks take FOR SHARE here and never upgrade that lock.
+    """
     await session.scalar(select(Tenant.id).where(Tenant.id == tenant_id).with_for_update(read=True))
 
 
@@ -485,7 +490,29 @@ async def ready_and_continue(
     allowed_modes: frozenset[Literal["off", "shadow", "on"]] | None = None,
 ) -> bool:
     """Close one pending request and enqueue its remaining work atomically."""
+    return (
+        await ready_and_continue_outcome(
+            session,
+            tenant_id=tenant_id,
+            request_id=request_id,
+            now=now,
+            allowed_modes=allowed_modes,
+        )
+        == "ready"
+    )
+
+
+async def ready_and_continue_outcome(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    request_id: uuid.UUID,
+    now: datetime | None = None,
+    allowed_modes: frozenset[Literal["off", "shadow", "on"]] | None = None,
+) -> ContinueOutcome:
+    """Report the committed effect, including a switch that refused this continuation."""
     current = now or datetime.now(UTC)
+    current_mode = None
     if allowed_modes is not None:
         agent_id = await session.scalar(
             select(GitHubAccessRequest.agent_id).where(
@@ -493,19 +520,18 @@ async def ready_and_continue(
                 GitHubAccessRequest.tenant_id == tenant_id,
             )
         )
-        if (
-            agent_id is None
-            or await lock_request_mode(session, tenant_id=tenant_id, agent_id=agent_id)
-            not in allowed_modes
-        ):
-            return False
+        if agent_id is None:
+            return "not_ready"
+        current_mode = await lock_request_mode(session, tenant_id=tenant_id, agent_id=agent_id)
     row = await session.get(GitHubAccessRequest, request_id, with_for_update=True)
     if row is None or row.tenant_id != tenant_id or row.status not in _ACTIVE:
-        return False
+        return "not_ready"
     if row.expires_at <= current:
         row.status = "expired"
         row.updated_at = current
-        return False
+        return "not_ready"
+    if allowed_modes is not None and current_mode not in allowed_modes:
+        return "mode_changed"
     row.status = "ready"
     row.updated_at = current
     if row.requested_work:
@@ -525,7 +551,7 @@ async def ready_and_continue(
             requested_work=row.requested_work,
             available_at=current,
         )
-    return True
+    return "ready"
 
 
 async def claim_due_expiry_group(

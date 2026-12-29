@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -46,16 +48,57 @@ from daimon.testing.factories import (
     make_tenant,
     make_tenant_github_repo,
 )
+from daimon.testing.hang_limit import hang_limit
 from pydantic import HttpUrl, PostgresDsn, SecretStr
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.routing import Route
 
 
+class _PausedContinuationSession:
+    def __init__(
+        self, session: AsyncSession, entered: asyncio.Event, release: asyncio.Event
+    ) -> None:
+        self.session = session
+        self.entered = entered
+        self.release = release
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.session, name)
+
+    async def scalar(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        if "SELECT github_access_requests.agent_id" in str(
+            statement
+        ) and "FROM github_access_requests" in str(statement):
+            self.entered.set()
+            await self.release.wait()
+        return await self.session.scalar(statement, *args, **kwargs)
+
+
+class _PausedContinuationSessions:
+    def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
+        self.sessions = sessions
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    @asynccontextmanager
+    async def __call__(self) -> AsyncIterator[_PausedContinuationSession]:
+        async with self.sessions() as session:
+            yield _PausedContinuationSession(session, self.entered, self.release)
+
+    @asynccontextmanager
+    async def begin(self) -> AsyncIterator[_PausedContinuationSession]:
+        async with self.sessions.begin() as session:
+            yield _PausedContinuationSession(session, self.entered, self.release)
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("flip_off_to_on", [False, True])
 async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    flip_off_to_on: bool,
 ) -> None:
     key = Fernet.generate_key().decode()
     settings = Settings(
@@ -126,19 +169,25 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
             checked_at=datetime.now(UTC),
             level="write",
         )
-        for name in ("off-agent", "shadow-agent", "on-agent"):
+        agents = ("off-agent",) if flip_off_to_on else ("off-agent", "shadow-agent", "on-agent")
+        for name in agents:
             await make_agent_github_grant(
                 session,
                 tenant_id=tenant.id,
                 agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=name),
                 repo_id=101,
             )
-        for name, kind in (
-            ("off-agent", None),
-            ("shadow-agent", None),
-            ("on-agent", "person"),
-            ("on-admin", None),
-        ):
+        cases = (
+            (("off-agent", None),)
+            if flip_off_to_on
+            else (
+                ("off-agent", None),
+                ("shadow-agent", None),
+                ("on-agent", "person"),
+                ("on-admin", None),
+            )
+        )
+        for name, kind in cases:
             row = await request_access(
                 session,
                 tenant_id=tenant.id,
@@ -220,9 +269,12 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
     def factory() -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(api))
 
+    paused = _PausedContinuationSessions(committing_sessionmaker)
+    callback_sessions = paused if flip_off_to_on else committing_sessionmaker
+    runtime.session_factory = callback_sessions
     start, platform_callback, github_callback = build_personal_link_routes(
         settings=settings,
-        sessionmaker=committing_sessionmaker,
+        sessionmaker=callback_sessions,  # type: ignore[arg-type]
         fernet=build_multifernet((key,)),
         runtime=runtime,  # type: ignore[arg-type]
         client_factory=factory,
@@ -246,11 +298,36 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
         )
         assert verified.status_code == 307
         github_state = parse_qs(urlparse(verified.headers["location"]).query)["state"][0]
-        linked = await browser.get(
-            "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
-        )
+        if flip_off_to_on:
+            running = asyncio.create_task(
+                browser.get(
+                    "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
+                )
+            )
+            try:
+                async with hang_limit("sign-in to reach continuation's mode check"):
+                    await paused.entered.wait()
+                async with committing_sessionmaker.begin() as session:
+                    await set_feature_value(
+                        session,
+                        tenant_id=tenant.id,
+                        target=FeatureTarget("agent", agent_id="off-agent"),
+                        key="github_user_access",
+                        value="on",
+                        set_by=None,
+                        surface="cli",
+                    )
+            finally:
+                paused.release.set()
+            linked = await running
+        else:
+            linked = await browser.get(
+                "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
+            )
         assert linked.status_code == 200
-        assert "request is continuing" in linked.text
+        assert (
+            "Ask again in your thread" if flip_off_to_on else "request is continuing"
+        ) in linked.text
         repeated = await browser.get(
             "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
         )
@@ -260,14 +337,25 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
             name: (await get_request(session, tenant_id=tenant.id, request_id=row_id)).status
             for name, row_id in saved.items()
         }
-        assert statuses == {
-            "off-agent": "ready",
-            "shadow-agent": "ready",
-            "on-agent": "ready",
-            "on-admin": "open",
-        }
-        for name in ("off-agent", "shadow-agent", "on-agent"):
-            assert await get_continuation(session, idempotency_key=saved[name]) is not None
-        assert await get_continuation(session, idempotency_key=saved["on-admin"]) is None
-    assert len(edits) == 3
+        if flip_off_to_on:
+            assert statuses == {"off-agent": "open"}
+            assert await get_continuation(session, idempotency_key=saved["off-agent"]) is None
+            assert (
+                await session.scalar(
+                    text("SELECT count(*) FROM github_personal_link_intents WHERE tenant_id = :id"),
+                    {"id": tenant.id},
+                )
+                == 1
+            )
+        else:
+            assert statuses == {
+                "off-agent": "ready",
+                "shadow-agent": "ready",
+                "on-agent": "ready",
+                "on-admin": "open",
+            }
+            for name in ("off-agent", "shadow-agent", "on-agent"):
+                assert await get_continuation(session, idempotency_key=saved[name]) is not None
+            assert await get_continuation(session, idempotency_key=saved["on-admin"]) is None
+    assert len(edits) == (0 if flip_off_to_on else 3)
     assert all("Linked as @carlos" in text for text in edits)

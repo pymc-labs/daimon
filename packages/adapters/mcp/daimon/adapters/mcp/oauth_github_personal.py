@@ -29,7 +29,7 @@ from daimon.core.stores.github_access_requests import (
     AccessRequest,
     get_delivery,
     list_asker_requests,
-    ready_and_continue,
+    ready_and_continue_outcome,
     resume_settled,
 )
 from daimon.core.stores.github_links import save_verified_link, verified_platform_account
@@ -88,11 +88,12 @@ async def _resume_linked_requests(
     tenant_id: uuid.UUID,
     account_id: uuid.UUID,
     pending: list[AccessRequest],
-) -> tuple[list[AccessRequest], set[uuid.UUID]]:
+) -> tuple[list[AccessRequest], set[uuid.UUID], set[uuid.UUID]]:
     async with sessionmaker() as session:
         repos = await list_authorized_repos(session, tenant_id=tenant_id)
     by_name = {repo.repo_full_name.casefold(): repo.repo_id for repo in repos}
     ready: set[uuid.UUID] = set()
+    mode_refused: set[uuid.UUID] = set()
     for request in pending:
         try:
             state = await effective_repo_state(
@@ -114,14 +115,17 @@ async def _resume_linked_requests(
         ):
             continue
         async with sessionmaker.begin() as session:
-            if await ready_and_continue(
+            outcome = await ready_and_continue_outcome(
                 session,
                 tenant_id=tenant_id,
                 request_id=request.id,
                 allowed_modes=frozenset(("off", "shadow")),
-            ):
+            )
+            if outcome == "ready":
                 ready.add(request.id)
-    return pending, ready
+            elif outcome == "mode_changed":
+                mode_refused.add(request.id)
+    return pending, ready, mode_refused
 
 
 def _linked_request_card(
@@ -581,7 +585,7 @@ def build_personal_link_routes(
                 for row in pending
             }
         main_rows, ask_again_ids = _split_linked_requests(pending, modes)
-        _, main_resumed = await _resume_linked_requests(
+        _, main_resumed, mode_refused_ids = await _resume_linked_requests(
             sessionmaker,
             settings=settings,
             fernet=fernet,
@@ -589,6 +593,8 @@ def build_personal_link_routes(
             account_id=intent.account_id,
             pending=main_rows,
         )
+        ask_again_ids |= mode_refused_ids
+        main_rows = [row for row in main_rows if row.id not in mode_refused_ids]
         _, person_resumed = await resume_settled(
             sessionmaker, settings, fernet, intent.tenant_id, intent.account_id
         )
