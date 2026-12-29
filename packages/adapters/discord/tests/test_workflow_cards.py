@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import discord
 import pytest
+from daimon.adapters.discord.checks import PressRefused
 from daimon.adapters.discord.posted_controls.view import build_card_view
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.workflow_cards import (
@@ -21,6 +22,7 @@ from daimon.adapters.discord.workflow_cards import (
 )
 from daimon.core.config import WebSettings
 from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores.domain import FeatureTarget
@@ -152,31 +154,32 @@ async def test_a_request_press_in_a_dm_reads_membership_and_admin_standing_now(
             requested_by=world.owner,
         )
     approve = f"wfc:{request.id}:approve"
-    members: dict[int, object] = {}
+    found = Membership(is_member=False)
 
-    async def fetch_member(user_id: int) -> object:
-        if user_id not in members:
-            raise discord.NotFound(
-                cast("Any", SimpleNamespace(status=404, reason="gone")), {"code": 10007}
-            )
-        return members[user_id]
+    async def member(_tenant: uuid.UUID, _guild: str, user: str) -> Membership:
+        assert user == "7", "the presser"
+        return found
 
-    guild = SimpleNamespace(
-        owner_id=1, get_member=dict[int, object]().get, fetch_member=fetch_member
+    runtime = SimpleNamespace(
+        sessionmaker=db_session_factory,
+        turn_deps=SimpleNamespace(membership_resolver=CachedMembershipResolver(member)),
     )
     interaction = SimpleNamespace(
         guild_id=None,
         user=SimpleNamespace(id=7),
-        client=SimpleNamespace(get_guild={123: guild}.get),
+        client=SimpleNamespace(get_guild=dict[int, object]().get),
     )
 
     async def presser() -> Presser | None:
-        return await _dm_presser(cast("Any", interaction), db_session_factory, approve, None)
+        return await _dm_presser(cast("Any", interaction), cast("Any", runtime), approve, None)
 
-    assert await presser() is None, "no longer in the server"
+    with pytest.raises(PressRefused, match="no longer in"):
+        await presser()
+    found = Membership()
+    with pytest.raises(PressRefused, match="Try again in a minute"):
+        await presser()
     for administrator in (False, True):
-        perms = SimpleNamespace(administrator=administrator, manage_guild=False)
-        members[7] = SimpleNamespace(id=7, guild_permissions=perms)
+        found = Membership(is_member=True, is_admin=administrator)
         pressed = await presser()
         assert pressed is not None and pressed.admin is administrator, pressed
 
@@ -267,22 +270,19 @@ async def test_decline_opens_a_what_to_change_box_and_its_submit_declines_with_t
     async def no_channel(_: int) -> None:
         return None
 
+    looked_up: list[str] = []
+
+    async def member(_tenant: uuid.UUID, _guild: str, user: str) -> Membership:
+        looked_up.append(user)
+        return Membership(is_member=True, is_admin=True)
+
     runtime = SimpleNamespace(
         sessionmaker=world.sm, settings=world.settings, anthropic=None,
         deployment_default=DeploymentDefault(), resolver_cache=new_resolver_cache(),
+        turn_deps=SimpleNamespace(membership_resolver=CachedMembershipResolver(member)),
     )  # fmt: skip
     channel = SimpleNamespace(id=5)
-    looked_up: list[int] = []
-
-    async def fetch_member(user_id: int) -> object:
-        looked_up.append(user_id)
-        perms = SimpleNamespace(administrator=True, manage_guild=False)
-        return SimpleNamespace(id=user_id, guild_permissions=perms)
-
-    guild = SimpleNamespace(
-        id=123, name="Acme",
-        owner_id=1, get_member=dict[int, object]().get, fetch_member=fetch_member,
-    )  # fmt: skip
+    guild = SimpleNamespace(id=123, name="Acme")
     interaction = SimpleNamespace(
         client=SimpleNamespace(runtime=runtime, _channel_by_id=no_channel, get_guild={123: guild}.get, guilds=[guild]),
         guild_id=None if dm else 123, channel=channel, channel_id=5, user=SimpleNamespace(id=7),
@@ -300,7 +300,7 @@ async def test_decline_opens_a_what_to_change_box_and_its_submit_declines_with_t
     await modal.on_submit(cast("Any", interaction))
     assert order[1] == "defer" and "Sign the webhook first." in order[2], order
     assert ("Server: Acme" in order[2]) is dm, "a DM names the server, also once decided"
-    assert looked_up == ([7] if dm else []), "a DM reads the member's standing on submit"
+    assert looked_up == (["7"] if dm else []), "a DM reads the member's standing on submit"
     async with world.sm() as session:
         decided = await publish_requests.latest_request(
             session, tenant_id=world.tenant_id, workflow_id=world.workflow_id

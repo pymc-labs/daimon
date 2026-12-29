@@ -95,7 +95,12 @@ import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.beta_managed_agents_skill_params import BetaManagedAgentsSkillParams
 from daimon.adapters.discord.bot import DaimonBot
-from daimon.adapters.discord.checks import admin_caller, is_guild_admin
+from daimon.adapters.discord.checks import (
+    CardPresser,
+    PressRefused,
+    card_presser,
+    is_guild_admin,
+)
 from daimon.adapters.discord.credential_origin import (
     is_credential_interaction_valid,
     resolve_credential_target,
@@ -116,6 +121,7 @@ from daimon.core.continuity.messages import (
     ConfigurationChange,
     render_env_import_rejected,
 )
+from daimon.core.continuity.wakes import WakeThread
 from daimon.core.credential_flow import (
     CardEdit,
     submit_env,
@@ -260,9 +266,20 @@ async def _dispatch_origin_thread(
     — the row stays pending, and the next completed turn in that thread
     picks it up.
     """
-    if row.origin_thread_id is None or interaction.guild_id is None:
+    if row.origin_thread_id is None:
         return
     bot = cast(DaimonBot, interaction.client)
+    if interaction.guild_id is None:
+        # A direct message has no thread: its conversation goes on as the wake poller has it.
+        wake = WakeThread(
+            tenant_id=row.tenant_id,
+            platform="discord",
+            parent_channel_id=row.parent_channel_id or row.channel_id,
+            thread_id=row.origin_thread_id,
+            requester_account_id=row.account_id,
+        )
+        bot._spawn(bot._open_wake_thread(wake))  # pyright: ignore[reportPrivateUsage]
+        return
     try:
         thread = bot.get_channel(int(row.origin_thread_id)) or await bot.fetch_channel(
             int(row.origin_thread_id)
@@ -279,8 +296,23 @@ async def _dispatch_origin_thread(
     )
 
 
+async def _submitter(
+    interaction: discord.Interaction, runtime: DiscordRuntime, row: CredentialRequestRow
+) -> CardPresser | None:
+    """Who submits, in the server of the request and with their standing read now; None once
+    they are told why the form is refused, before anything is saved."""
+    if not is_credential_interaction_valid(interaction, row):
+        await tell_presser(interaction, _NO_LONGER_VALID, fresh=True)
+        return None
+    try:
+        return await card_presser(interaction, runtime, row.tenant_id)
+    except PressRefused as refused:
+        await tell_presser(interaction, str(refused), fresh=True)
+        return None
+
+
 async def _decide_key_replacement(
-    interaction: discord.Interaction, *, runtime: DiscordRuntime, row: CredentialRequestRow
+    submitter: CardPresser, *, runtime: DiscordRuntime, row: CredentialRequestRow
 ) -> PolicyOutcome:
     """Re-decide a key REPLACEMENT's authorization, at submit time.
 
@@ -298,7 +330,7 @@ async def _decide_key_replacement(
     the consume's transaction opens, so no row lock is ever held across an
     MA listing.
     """
-    if await is_guild_admin(interaction, action=None):  # pyright: ignore[reportArgumentType]  # discord.Interaction vs Interaction[commands.Bot]; is_guild_admin only reads user/guild
+    if submitter.admin:
         return "allow"
     agent = await resolve_ma_agent_for_uuid(
         runtime.anthropic,
@@ -320,7 +352,7 @@ async def _decide_key_replacement(
             agent_names=agent_pin_names(agent.name, agent.metadata),
             ma_agent_id=str(agent.id),
             default=runtime.deployment_default,
-            caller=admin_caller(interaction.user),
+            caller=submitter.caller,
             is_daimon_managed=is_daimon_managed,
             caller_account_id=row.account_id,
             caller_platform_user_id=row.requester_platform_user_id,
@@ -397,8 +429,8 @@ class EnvCredentialModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        if not is_credential_interaction_valid(interaction, self._row):
-            await tell_presser(interaction, _NO_LONGER_VALID, fresh=True)
+        submitter = await _submitter(interaction, self._runtime, self._row)
+        if submitter is None:
             return
         raw_value = str(self.value_input.value or "")
 
@@ -419,8 +451,7 @@ class EnvCredentialModal(discord.ui.Modal):
         # The name a member may store is re-checked against the submitter's
         # live role: a key minted while they were an admin must not land as a
         # member. `key_add` itself needs no gate, but the NAME does.
-        is_admin = await is_guild_admin(interaction, action=None)  # pyright: ignore[reportArgumentType]
-        name_problem = env_name_problem(self._row.target, is_admin=is_admin)
+        name_problem = env_name_problem(self._row.target, is_admin=submitter.admin)
         if name_problem is not None:
             await tell_presser(
                 interaction, _env_name_refusal(self._row.target, name_problem), fresh=True
@@ -429,7 +460,7 @@ class EnvCredentialModal(discord.ui.Modal):
 
         async def replacement_refused() -> bool:
             return (
-                await _decide_key_replacement(interaction, runtime=self._runtime, row=self._row)
+                await _decide_key_replacement(submitter, runtime=self._runtime, row=self._row)
             ) != "allow"
 
         plan = await prepare_env_submit(
@@ -477,8 +508,8 @@ class EnvFileModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        if not is_credential_interaction_valid(interaction, self._row):
-            await tell_presser(interaction, _NO_LONGER_VALID, fresh=True)
+        submitter = await _submitter(interaction, self._runtime, self._row)
+        if submitter is None:
             return
         agent_name = _agent_name(self._row)
 
@@ -511,7 +542,7 @@ class EnvFileModal(discord.ui.Modal):
         try:
             entries = parse_env_file(
                 decode_env_bytes(raw),
-                member_writable_only=not await is_guild_admin(interaction, action=None),  # pyright: ignore[reportArgumentType]
+                member_writable_only=not submitter.admin,
             )
         except EnvFileRejected as rejected:
             # The request is deliberately NOT consumed: a typo in the file

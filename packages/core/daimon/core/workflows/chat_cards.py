@@ -245,6 +245,21 @@ def parse_form_id(custom_id: str) -> tuple[uuid.UUID, bool] | None:
     return None if match is None else (uuid.UUID(match["id"]), match["mode"] == "t")
 
 
+async def tenant_of(sm: Sessions, custom_id: str) -> uuid.UUID | None:
+    """The workspace of the card or run form pressed, for a press in a private message, which
+    names none."""
+    card, form = parse_custom_id(custom_id), parse_form_id(custom_id)
+    async with sm() as session:
+        if card is None:
+            return None if form is None else await workflows_store.tenant_of(session, form[0])
+        target, action, _ = card
+        if action in ("approve", "decline"):
+            return await publish_requests.tenant_of(session, target)
+        if action == "cancel":
+            return await runs_store.tenant_of(session, target)
+        return await workflows_store.tenant_of(session, target)
+
+
 def _id(target: uuid.UUID | str, action: CardAction, arg: str | None = None) -> str:
     return f"wfc:{target}:{action}" + (f":{arg}" if arg else "")
 

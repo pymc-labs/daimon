@@ -8,6 +8,7 @@ here. Recording is best-effort and in the background
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterable
 
 from daimon.core.channel_listing import (
@@ -32,6 +33,18 @@ def server_name(client: discord.Client, external_id: str) -> str | None:
     """The server's name, for a message read outside it; None when the bot is not in it."""
     guild = client.get_guild(int(external_id)) if external_id.isdigit() else None
     return None if guild is None else guild.name
+
+
+def server_name_of(client: discord.Client, tenant_id: uuid.UUID) -> str | None:
+    """The name of the server that is `tenant_id`; None when the bot is not in it."""
+    return next(
+        (
+            guild.name
+            for guild in client.guilds
+            if derive_tenant_uuid(platform="discord", workspace_id=str(guild.id)) == tenant_id
+        ),
+        None,
+    )
 
 
 def remember_guild_user(
