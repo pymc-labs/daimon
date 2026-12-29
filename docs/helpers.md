@@ -20,8 +20,7 @@ admin may also ask agents no channel uses. It uses four tools, on every model pr
 
 Admins turn **Ask other agents** (`ask_agents`) off or on for the workspace, an agent
 or a channel; it is on by default. When it is off, the agent asks no other agents and
-starts no temporary helpers. An agent set up to ask copies of itself keeps both its
-copies and temporary helpers.
+starts no temporary helpers. An agent set up to ask copies of itself keeps its copies.
 
 A helper runs for the same person, in the same channel and thread, as if that person
 had asked it there. Its tools, keys, rules, budget and approval cards all apply, and
@@ -42,10 +41,14 @@ agent may add web search, web pages or a connection, but only ones it has itself
 helper gets no keys, repositories, skills or memory.
 
 It runs on the asking agent's model unless the person names another. They can name any
-model they could switch that thread to; another one is refused, never swapped.
+model they could switch that thread to; another one is refused, never swapped. An agent
+that leads a team of agents on Claude can't start a temporary helper on Claude.
+
+The shared folder and temporary helpers need Daimon's public address
+([`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url)).
 
 A lasting agent is made only when the person asks for one. While it helps in the turn
-that made it, it has only its maker's web tools and connections, and no keys or
+that made it, it has only its maker's tools and connections, and no keys or
 repositories. For a lasting copy on another model, the agent calls `fork_agent` with
 `as_helper` set: switching that copy's model never moves the conversation to it.
 
@@ -75,8 +78,8 @@ Limits keep a turn bounded:
 - The folder holds 200 MB and 1,000 files, at most 24 MB a file.
 - Helpers and the folder end with the asking turn, so the agent waits before it answers.
 - A helper asks no helpers of its own.
-- Copies of self and temporary helpers share a $10 budget per turn. When it is spent, they
-  all stop. A helper whose provider has not reported its cost by the end counts as $1.
+- Copies of self, temporary helpers and agents made in the turn share a $10 budget per
+  turn. When it is spent, they all stop. A helper whose provider has not reported its cost by the end counts as $1.
   OpenAI reports cost only at the end, so helpers running there can pass the budget.
 - A self-hosted agent's copies run as workers of its reply instead: they count toward the
   reply's spend limit, and their approval cards show on the reply.
