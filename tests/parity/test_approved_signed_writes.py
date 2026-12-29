@@ -24,11 +24,11 @@ import pytest
 from daimon.core import mcp_tool_call
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import McpSettings
+from daimon.core.continuity.continuation import RecentMessages
 from daimon.core.host_calls import press_host_call
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import RelayBinding
 from daimon.core.stores import tenant_ledger
-from daimon.core.continuity.continuation import RecentMessages
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.host_call_cards import list_cards
