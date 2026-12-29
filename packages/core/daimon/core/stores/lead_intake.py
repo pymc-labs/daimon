@@ -448,16 +448,23 @@ class IntakeStore:
                 )
             ).first()
             now = clock() if clock is not None else datetime.now(UTC)
+            mailbox = source.mailbox
+            message_id = source.message_id
+            guild_id = config.guild_id
+            hold_kind = kind
+            recipient_ids = list(dict.fromkeys(people))
             if (
                 source.kind != LeadSourceKind.GMAIL
-                or not source.mailbox
-                or not source.mailbox.strip()
-                or source.mailbox.strip().casefold() != config.gmail_mailbox.strip().casefold()
-                or not source.message_id.strip()
-                or not config.guild_id.strip()
-                or not kind.strip()
-                or not people
-                or any(not person.strip() for person in people)
+                or not mailbox
+                or mailbox != mailbox.strip()
+                or mailbox.casefold() != config.gmail_mailbox.casefold()
+                or not message_id.strip()
+                or message_id != message_id.strip()
+                or not guild_id.isdigit()
+                or not hold_kind.strip()
+                or hold_kind != hold_kind.strip()
+                or not recipient_ids
+                or any(not person.isdigit() for person in recipient_ids)
             ):
                 raise ValueError("mail_hold_undeliverable")
             if ordinary is not None:
@@ -488,7 +495,7 @@ class IntakeStore:
                             tenant_id=self.tenant_id,
                             source_digest=digest,
                             mailbox_key=self.mailbox_key(config),
-                            encrypted_message_id=self.seal(source.message_id),
+                            encrypted_message_id=self.seal(message_id),
                             disposition="discovered",
                             discovered_at=now,
                             expires_at=retains_until,
@@ -521,11 +528,11 @@ class IntakeStore:
                         tenant_id=self.tenant_id,
                         source_digest=digest,
                         encrypted_link=self.seal(
-                            json.dumps({"mailbox": source.mailbox, "message_id": source.message_id})
+                            json.dumps({"mailbox": mailbox, "message_id": message_id})
                         ),
-                        guild_id=config.guild_id,
-                        kind=kind,
-                        recipient_ids=list(dict.fromkeys(people)),
+                        guild_id=guild_id,
+                        kind=hold_kind,
+                        recipient_ids=recipient_ids,
                         deliveries={},
                         created_at=now,
                         expires_at=retains_until,

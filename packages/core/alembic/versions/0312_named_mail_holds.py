@@ -51,17 +51,21 @@ def upgrade() -> None:
     # before a ledger row exists, so either order leaves only one representation.
     op.execute("""
     CREATE OR REPLACE FUNCTION lead_settled_mail_guard() RETURNS trigger LANGUAGE plpgsql AS $$
-    DECLARE settled boolean;
+    DECLARE
+      ledger_disposition text;
+      ledger_expiry timestamptz;
+      ledger_intake_id uuid;
     BEGIN
       PERFORM pg_advisory_xact_lock(
         hashtextextended(NEW.tenant_id::text || ':' || NEW.source_digest, 0)
       );
-      SELECT (disposition <> 'discovered' OR expires_at <= clock_timestamp())
-        AND intake_id IS NULL INTO settled
+      SELECT disposition, expires_at, intake_id
+        INTO ledger_disposition, ledger_expiry, ledger_intake_id
       FROM lead_mailbox_messages
       WHERE tenant_id = NEW.tenant_id AND source_digest = NEW.source_digest
       FOR UPDATE;
-      IF COALESCE(settled, false) THEN
+      IF ledger_intake_id IS NULL AND
+         (ledger_disposition <> 'discovered' OR ledger_expiry <= clock_timestamp()) THEN
         RETURN NULL;
       END IF;
       RETURN NEW;

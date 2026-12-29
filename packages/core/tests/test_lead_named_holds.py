@@ -96,6 +96,18 @@ def _install_named_hold_migration(connection: Connection) -> None:
         migration.upgrade()
 
 
+async def _is_pg_blocked(sessions: async_sessionmaker[AsyncSession], blocker_pid: int) -> bool:
+    async with sessions() as watcher:
+        return bool(
+            await watcher.scalar(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid))"
+                ),
+                {"pid": blocker_pid},
+            )
+        )
+
+
 # Frozen selection from main 266ea6b29c832820a0a0a5d2c6243f5c7a900268,
 # stores/lead_intake.py. An old scanner must skip the expired tombstone before
 # adding the unread id to its result; even a stale conflict update cannot reopen it.
@@ -231,6 +243,14 @@ async def _main_public_selection(
         "manual",
         "blank_mailbox",
         "other_mailbox",
+        "padded_person",
+        "nonnumeric_person",
+        "padded_duplicate",
+        "padded_mailbox",
+        "padded_message_id",
+        "padded_guild_id",
+        "nonnumeric_guild_id",
+        "padded_kind",
     ],
 )
 async def test_capture_refuses_undeliverable_mail_without_changing_its_ledger(
@@ -241,6 +261,10 @@ async def test_capture_refuses_undeliverable_mail_without_changing_its_ledger(
         tenant = await make_tenant(session)
     store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
     config = _config()
+    if case == "padded_guild_id":
+        config = config.model_copy(update={"guild_id": " 1 "})
+    elif case == "nonnumeric_guild_id":
+        config = config.model_copy(update={"guild_id": "guild"})
     await store.configure(config, {"hubspot_access_token": "synthetic"})
     source = LeadSource(
         kind=LeadSourceKind.MANUAL if case == "manual" else LeadSourceKind.GMAIL,
@@ -250,11 +274,13 @@ async def test_capture_refuses_undeliverable_mail_without_changing_its_ledger(
             if case == "blank_mailbox"
             else "other@example.test"
             if case == "other_mailbox"
+            else f" {config.gmail_mailbox} "
+            if case == "padded_mailbox"
             else config.gmail_mailbox
         )
         if case != "manual"
         else None,
-        message_id="undeliverable",
+        message_id=" undeliverable " if case == "padded_message_id" else "undeliverable",
     )
     people = (
         ()
@@ -263,9 +289,15 @@ async def test_capture_refuses_undeliverable_mail_without_changing_its_ledger(
         if case == "blank_person"
         else ("8", "")
         if case == "mixed_people"
+        else (" 8 ",)
+        if case == "padded_person"
+        else ("not-a-user",)
+        if case == "nonnumeric_person"
+        else ("8", " 8 ")
+        if case == "padded_duplicate"
         else ("8",)
     )
-    kind = " " if case == "blank_kind" else "legal"
+    kind = " " if case == "blank_kind" else " legal " if case == "padded_kind" else "legal"
     before: tuple[str, datetime, bytes | None, str, datetime | None, UUID | None] | None = None
     if prior_discovery:
         async with sessions() as session, session.begin():
@@ -588,6 +620,119 @@ async def test_workflow_claim_keeps_opposite_mail_decisions_in_one_order(
 
 
 @pytest.mark.fresh_schema
+@pytest.mark.parametrize("prior_discovery", [False, True])
+@pytest.mark.parametrize("first", ["ordinary", "named"])
+async def test_source_lock_precedes_ledger_lock_without_a_workflow_claim(
+    db_nullpool_engine: AsyncEngine, db_clean: None, prior_discovery: bool, first: str
+) -> None:
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    async with sessions() as session, session.begin():
+        tenant = await make_tenant(session)
+    fernet = build_multifernet((Fernet.generate_key().decode(),))
+    store = IntakeStore(sessions, fernet, tenant.id)
+    config = _config()
+    await store.configure(config, {"hubspot_access_token": "synthetic"})
+    async with db_nullpool_engine.begin() as connection:
+        await connection.run_sync(_install_named_hold_migration)
+    source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="race")
+    digest = store.digest_of(source)
+    if prior_discovery:
+        await _main_record_discovered(store, config, source.message_id)
+    submission = LeadSubmission(
+        source=source,
+        evidence=LeadEvidence(original_text="ordinary mail"),
+        classification="other",
+        opportunity_description="Ordinary",
+        thread_title="Ordinary",
+        thread_content="Ordinary",
+        reason="other",
+    )
+    parked, release, second_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    first_pid: int | None = None
+    second_pid: int | None = None
+
+    async def hold_source(session: AsyncSession) -> None:
+        nonlocal first_pid
+        first_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+        await store._lock_source(session, digest)
+        parked.set()
+        await release.wait()
+
+    async def note_second(session: AsyncSession) -> None:
+        nonlocal second_pid
+        second_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+        second_started.set()
+
+    first_store = IntakeStore(sessions, fernet, tenant.id, before_decision=hold_source)
+    second_store = IntakeStore(sessions, fernet, tenant.id, before_decision=note_second)
+
+    def run(role: str, decision_store: IntakeStore) -> Awaitable[object]:
+        if role == "ordinary":
+            return decision_store.accept(config, submission, "9")
+        return decision_store.capture_named_hold(config, source, "legal", ("8",))
+
+    second = "named" if first == "ordinary" else "ordinary"
+    first_work = asyncio.create_task(run(first, first_store))
+    async with hang_limit("first mail decision holds the source lock"):
+        await parked.wait()
+    second_work = asyncio.create_task(run(second, second_store))
+    try:
+        async with hang_limit("second mail decision reaches the source lock"):
+            await second_started.wait()
+        assert first_pid is not None and second_pid is not None
+        await wait_for_pg_blocker(
+            sessions,
+            blocker=first_pid,
+            waiter=second_pid,
+            work=second_work,
+            boundary="second mail decision waits on the source lock",
+        )
+        async with sessions() as watcher:
+            pending_source = await watcher.scalar(
+                text("""
+                    SELECT count(*) FROM pg_locks
+                    WHERE pid = :pid AND locktype = 'advisory' AND NOT granted
+                """),
+                {"pid": second_pid},
+            )
+            assert pending_source == 1
+            # NOWAIT also detects a row lock that pg_locks does not show directly.
+            await watcher.scalar(
+                select(LeadMailboxMessageRecord.source_digest)
+                .where(
+                    LeadMailboxMessageRecord.tenant_id == tenant.id,
+                    LeadMailboxMessageRecord.source_digest == digest,
+                )
+                .with_for_update(nowait=True)
+            )
+    except BaseException:
+        second_work.cancel()
+        await asyncio.gather(second_work, return_exceptions=True)
+        raise
+    finally:
+        release.set()
+    async with hang_limit("both mail decisions settle"):
+        results = await asyncio.gather(first_work, second_work, return_exceptions=True)
+    if first == "ordinary":
+        assert all(isinstance(result, IntakeRecord) for result in results), results
+    else:
+        assert results[0] is None
+        assert isinstance(results[1], NoResultFound), results
+    async with sessions() as session:
+        ordinary_count = await session.scalar(
+            select(func.count())
+            .select_from(LeadIntakeRecord)
+            .where(LeadIntakeRecord.tenant_id == tenant.id)
+        )
+        hold_count = await session.scalar(
+            select(func.count())
+            .select_from(LeadNamedHold)
+            .where(LeadNamedHold.tenant_id == tenant.id)
+        )
+        assert ordinary_count + hold_count == 1
+
+
+@pytest.mark.fresh_schema
 async def test_downgrade_refuses_undelivered_named_holds_before_dropping(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
@@ -888,6 +1033,93 @@ async def test_guard_also_drops_a_direct_submit_of_ordinary_expired_undecided_ma
                 select(func.count())
                 .select_from(LeadNamedHold)
                 .where(LeadNamedHold.tenant_id == tenant.id)
+            )
+            == 0
+        )
+
+
+@pytest.mark.fresh_schema
+async def test_guard_checks_expiry_after_waiting_for_the_ledger_row(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    async with db_nullpool_engine.begin() as connection:
+        await connection.run_sync(_install_named_hold_migration)
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    async with sessions() as session, session.begin():
+        tenant = await make_tenant(session)
+    store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
+    config = _config()
+    source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="edge")
+    await _main_record_discovered(store, config, source.message_id)
+    digest = store.digest_of(source)
+
+    async def direct_submit() -> UUID | None:
+        async with sessions() as session, session.begin():
+            return await session.scalar(
+                insert(LeadIntakeRecord)
+                .values(
+                    tenant_id=tenant.id,
+                    id=uuid4(),
+                    source_digest=digest,
+                    status="rejected",
+                    encrypted_payload=b"old",
+                    created_at=datetime.now(UTC),
+                    expires_at=datetime.now(UTC) + timedelta(days=1),
+                    raw_expires_at=datetime.now(UTC) + timedelta(days=1),
+                    destination_guild_id="1",
+                    destination_channel_id="2",
+                )
+                .returning(LeadIntakeRecord.id)
+            )
+
+    async with sessions() as session, session.begin():
+        expiry = await session.scalar(
+            text("""
+                UPDATE lead_mailbox_messages
+                SET expires_at = clock_timestamp() + interval '2 seconds'
+                WHERE tenant_id = :tenant AND source_digest = :digest
+                RETURNING expires_at
+            """),
+            {"tenant": tenant.id, "digest": digest},
+        )
+    async with sessions() as blocker, blocker.begin():
+        blocker_pid = await blocker.scalar(text("SELECT pg_backend_pid()"))
+        locked = await blocker.scalar(
+            select(LeadMailboxMessageRecord.source_digest)
+            .where(
+                LeadMailboxMessageRecord.tenant_id == tenant.id,
+                LeadMailboxMessageRecord.source_digest == digest,
+            )
+            .with_for_update()
+        )
+        assert blocker_pid is not None and expiry is not None and locked == digest
+        work = asyncio.create_task(direct_submit())
+        try:
+            assert await eventually(lambda: _is_pg_blocked(sessions, blocker_pid)), (
+                "the guard waits for the ledger lock"
+            )
+
+            async def past_expiry() -> bool:
+                async with sessions() as watcher:
+                    return bool(
+                        await watcher.scalar(
+                            text("SELECT clock_timestamp() >= :expiry"), {"expiry": expiry}
+                        )
+                    )
+
+            assert await eventually(past_expiry), "retention ends while the guard waits"
+        except BaseException:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+            raise
+    async with hang_limit("guard finishes after the ledger lock"):
+        assert await work is None
+    async with sessions() as session:
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(LeadIntakeRecord)
+                .where(LeadIntakeRecord.tenant_id == tenant.id)
             )
             == 0
         )
