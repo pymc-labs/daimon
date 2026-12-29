@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Literal, overload
@@ -30,7 +31,12 @@ from daimon.core.door_private_execution import (
 )
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_selection import tool_fit
-from daimon.core.mcp_auth import SessionCredential, bind_execution_session, mint_agent_mcp_token
+from daimon.core.mcp_auth import (
+    OPENAI_TEMPLATE_MCP_LABEL,
+    SessionCredential,
+    bind_execution_session,
+    mint_agent_mcp_token,
+)
 from daimon.core.mcp_identity import DmRoutineRelay
 from daimon.core.private_job import tools_digest
 from daimon.core.session_snapshot import private_chat_shared_memory_read_only
@@ -46,6 +52,7 @@ from daimon.core.stores.turn_origins import bind_origin_session, read_execution_
 from daimon.core.turn_origin import execution_origin
 from mux.contracts.ids import Scope
 from mux.contracts.resources import ProviderBinding
+from mux.profiles.openai import PERSISTENT_WORKSPACE
 from sqlalchemy import update
 
 from . import test_signed_evidence
@@ -57,6 +64,11 @@ from .test_door_routine import _with_own_google, start_fire
 from .test_door_routine import certified_room as certified_room
 from .test_door_routine import sessions as sessions
 from .test_signed_evidence import ASKER
+
+
+def test_hosted_saved_agent_rule_is_shared_by_both_door_ports() -> None:
+    assert "hosted_saved_agent_allowed(" in inspect.getsource(HOSTED_PRIVATE_EXECUTION.records)
+    assert "hosted_saved_agent_allowed(" in inspect.getsource(door_routine._decide_unattended_room)
 
 
 @pytest.fixture(autouse=True)
@@ -72,6 +84,7 @@ async def _hosted_fire(
     *,
     seal_ids: frozenset[str] = frozenset(),
     private_kind: Literal[True] = True,
+    provider: Literal["gemini", "openai"] = "gemini",
 ) -> tuple[RoutineRow, SessionCredential]: ...
 
 
@@ -83,6 +96,7 @@ async def _hosted_fire(
     *,
     seal_ids: frozenset[str] = frozenset(),
     private_kind: Literal[False],
+    provider: Literal["gemini", "openai"] = "gemini",
 ) -> tuple[RoutineRow, SignedRefused]: ...
 
 
@@ -93,6 +107,7 @@ async def _hosted_fire(
     *,
     seal_ids: frozenset[str] = frozenset(),
     private_kind: bool = True,
+    provider: Literal["gemini", "openai"] = "gemini",
 ) -> tuple[RoutineRow, SessionCredential | SignedRefused]:
     settings = setup.request["settings"]
     settings.features["provider_dm_signing"] = "on"
@@ -110,8 +125,12 @@ async def _hosted_fire(
             ProviderBinding(
                 id="binding-example",
                 thread=slot.thread,
-                provider="gemini",
-                profile="gemini.inline_reuse",
+                provider=provider,
+                profile=(
+                    "gemini.inline_reuse"
+                    if provider == "gemini"
+                    else PERSISTENT_WORKSPACE.profile_id
+                ),
                 native_refs={
                     "session": "hosted-dm-session",
                     "agent": setup.origin.responder_ma_agent_id,
@@ -136,7 +155,7 @@ async def _hosted_fire(
             account_id=credential.account_id,
             tenant_id=credential.tenant_id,
             agent_id=credential.agent_id,
-            label="gemini-agent-turn",
+            label="gemini-agent-turn" if provider == "gemini" else OPENAI_TEMPLATE_MCP_LABEL,
             secret=b"offline test signing secret long enough",
             now=issued,
             ttl_days=6 / (24 * 60),  # pyright: ignore[reportArgumentType]
@@ -202,8 +221,9 @@ async def test_run_credential_refuses_minted_dm_facts_without_private_kind(read_
 
 
 @pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize("provider", ["gemini", "openai"])
 async def test_hosted_and_claude_dm_routine_documents_are_byte_equal(
-    read_setup, monkeypatch
+    read_setup, monkeypatch, provider: Literal["gemini", "openai"]
 ) -> None:
     setup = read_setup
     monkeypatch.setattr(door_routine, "database_clock", setup.clock.read)
@@ -212,7 +232,8 @@ async def test_hosted_and_claude_dm_routine_documents_are_byte_equal(
     setup.queue()
     original = await setup.read(door_decision, token=claude)
     assert original.document_bytes
-    _, hosted = await _hosted_fire(setup, claude, routine)
+    _, hosted = await _hosted_fire(setup, claude, routine, provider=provider)
+    assert hosted.provider == provider
     saved = BetaManagedAgentsAgent.model_validate(setup.saved)
     candidate = await setup.read(door_decision, token=hosted, saved_agent=saved)
     assert candidate.document_bytes == original.document_bytes

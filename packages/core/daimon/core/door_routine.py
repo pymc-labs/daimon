@@ -72,12 +72,14 @@ from daimon.core.door_selection import (
     PERSONAL_GOOGLE_READS,
     PRIVATE_DRAFT,
     door_declaration,
+    hosted_saved_agent_allowed,
     operator_permits_door_read,
     private_write_permitted,
     relays_allow_receivers,
     run_may_read,
     saved_agent_matches,
     tool_fit,
+    unsupported_hosted_run_personal_google,
 )
 from daimon.core.door_selection import personal_google as is_personal_google
 from daimon.core.door_teams import CONNECTED_TEAMS
@@ -134,7 +136,6 @@ from daimon_door import (
     may_run_under_sitting,
 )
 from mux.errors import ProviderError, ScopeViolation
-from mux.profiles import DAIMON_RECORD_PROVIDERS
 from mux.profiles.anthropic import MANAGED_AGENTS
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -362,12 +363,15 @@ async def decide_private_read(
     edits = may_run_under_sitting(kind)
     file_tool = edits or declaration.door.from_apps.get(tool_name) in ("file", "facts")
     personal_google = edits or is_personal_google(declaration.door, tool_name)
-    if (
-        credential.provider != MANAGED_AGENTS.provider
-        and claim is not None
-        and credential.session_kind == "private"
-        and personal_google
-        and deployment_on(settings, "provider_dm_signing", "discord")
+    if unsupported_hosted_run_personal_google(
+        declaration.door,
+        tool_name,
+        hosted_dm_run=(
+            credential.provider != MANAGED_AGENTS.provider
+            and claim is not None
+            and credential.session_kind == "private"
+            and deployment_on(settings, "provider_dm_signing", "discord")
+        ),
     ):
         raise ReadRefused("access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)
     unverified = (
@@ -841,7 +845,7 @@ async def _decide_unattended_room(
         account_id=str(credential.account_id),
         authorization_id="unattended-room",
     )
-    if hosted and (saved is None or credential.provider not in DAIMON_RECORD_PROVIDERS):
+    if hosted and saved is None:
         raise ReadRefused("access", unverified)
     try:
         if hosted:
@@ -869,17 +873,28 @@ async def _decide_unattended_room(
         raise ReadRefused("unavailable") from None
     except ValueError:
         raise ReadRefused("invalid") from None
-    if derive_agent_uuid(
-        tenant_id=tenant_id, ma_agent_id=agent_id
-    ) != credential.agent_id or not saved_agent_matches(
-        agent,
-        tenant_id=tenant_id,
-        ma_agent_id=agent_id,
-        agent_name=agent.name,
-        provider=credential.provider,
-    ):
-        raise ReadRefused("access")
-    if not relays_allow_receivers(settings, (server.url for server in agent.mcp_servers)):
+    allowed = (
+        hosted_saved_agent_allowed(
+            settings,
+            agent,
+            tenant_id=tenant_id,
+            credential_agent_id=credential.agent_id,
+            record_agent_id=agent_id,
+            record_agent_name=agent.name,
+            provider=credential.provider,
+        )
+        if hosted
+        else derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id) == credential.agent_id
+        and saved_agent_matches(
+            agent,
+            tenant_id=tenant_id,
+            ma_agent_id=agent_id,
+            agent_name=agent.name,
+            provider=credential.provider,
+        )
+        and relays_allow_receivers(settings, (server.url for server in agent.mcp_servers))
+    )
+    if not allowed:
         raise ReadRefused("access")
     # The step names the server as its agent does.
     server = registration.name

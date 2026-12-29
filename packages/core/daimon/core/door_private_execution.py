@@ -36,7 +36,7 @@ from daimon.core.door_selection import (
     declared_door_choice,
     door_connections,
     hosted_receiver_conflicts,
-    relays_allow_receivers,
+    hosted_saved_agent_allowed,
     saved_agent_matches,
 )
 from daimon.core.features.snapshot import deployment_on
@@ -52,7 +52,6 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
-from daimon.core.stores.turn_origins import read_execution_origin
 from mux.errors import ProviderError, ScopeViolation
 from mux.profiles import DAIMON_RECORD_PROVIDERS
 from mux.profiles.anthropic import MANAGED_AGENTS
@@ -491,12 +490,13 @@ class HostedPrivateExecution:
             agent is None
             or draft
             or edits
-            or agent.id != origin.responder_ma_agent_id
-            or not saved_agent_matches(
+            or not hosted_saved_agent_allowed(
+                settings,
                 agent,
                 tenant_id=credential.tenant_id,
-                ma_agent_id=origin.responder_ma_agent_id,
-                agent_name=origin.responder_name,
+                credential_agent_id=credential.agent_id,
+                record_agent_id=origin.responder_ma_agent_id,
+                record_agent_name=origin.responder_name,
                 provider=credential.provider,
             )
             or hosted_receiver_conflicts(
@@ -506,7 +506,6 @@ class HostedPrivateExecution:
                 provider=credential.provider,
                 connections=prepared.connections,
             )
-            or not relays_allow_receivers(settings, (server.url for server in agent.mcp_servers))
         ):
             raise ReadRefused("access")
         return HostedRecords(agent)
@@ -527,19 +526,14 @@ class HostedPrivateExecution:
     async def stamp(
         self, db: AsyncSession, *, execution: PreparedPrivateExecution, locked_lease: Lease
     ) -> TurnOriginRow:
-        del locked_lease
         prepared = cast(HostedPreparedExecution, execution)
-        credential = prepared.credential
-        origin = await read_execution_origin(
+        return await read_private_stamp(
             db,
-            tenant_id=credential.tenant_id,
-            account_id=credential.account_id,
-            grant=credential.grant,
-            lock="none",
+            pin=PrivateReadPin(
+                prepared.pin.origin.id, prepared.credential.grant, prepared.pin.lease
+            ),
+            locked_lease=locked_lease,
         )
-        if isinstance(origin, str):
-            raise ReadRefused("changed")
-        return origin
 
     def memory_permitted(
         self,

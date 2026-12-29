@@ -1,4 +1,4 @@
-"""The DM facts change only the signed connector's proof of an owner's fire."""
+"""Compare a provider DM fire's signed connector, data door, and connection."""
 
 # pyright: reportPrivateUsage=false
 
@@ -19,7 +19,9 @@ import pytest
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import (
     CONNECTOR_ROUTE,
+    _run_credential,
     build_connector_relay,
+    relay_turn,
 )
 from daimon.adapters.mcp.identity_relay import (
     RELAY_METHODS,
@@ -37,11 +39,14 @@ from daimon.adapters.mcp.middleware.mcp_identity import (
     production_subject_resolver,
     production_tenant_resolver,
 )
+from daimon.adapters.mcp.provider_signing import SignedRefused
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
+from daimon.adapters.mcp.tools.agent_memory import register_agent_memory_tools
 from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
 from daimon.core.caller_proof import (
     REFUSE_NO_ELIGIBLE_SPACE,
+    REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
     REFUSE_UNVERIFIED_PRIVATE_CHAT,
     REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
 )
@@ -53,11 +58,14 @@ from daimon.core.config import (
     Settings,
     SignedIdentityServer,
 )
+from daimon.core.connections import review
 from daimon.core.connections.agent_use import NOT_IN_A_RUN, UNKNOWN
 from daimon.core.github_credentials import encrypt_token
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     NO_CONFIRMATION_LABEL,
     OPENAI_TEMPLATE_MCP_LABEL,
+    SessionCredential,
     bind_execution_session,
     mint_agent_mcp_token,
 )
@@ -71,21 +79,26 @@ from daimon.core.mcp_identity import (
 from daimon.core.provider_routine import routine_scope_thread
 from daimon.core.routine_approval import revision_now
 from daimon.core.scope import DeploymentDefault
+from daimon.core.session_seal import SEAL_CLAIM
+from daimon.core.stores import connections as connection_store
 from daimon.core.stores import connector_tokens as connector_token_store
 from daimon.core.stores import mux_state
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import get_routine
+from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.turn_origin import execution_origin
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.crypto import make_fernet
 from daimon.testing.ma_models import ma_agent
 from fastmcp import FastMCP
 from mux.contracts.config import BackendConfig
-from mux.contracts.ids import ChannelRef, Scope, ThreadRef
-from mux.contracts.resources import ProviderBinding
+from mux.contracts.ids import ChannelRef, ModelRef, Scope, ThreadRef
+from mux.contracts.resources import AgentSpec, ProviderBinding
 from mux.profiles.openai import PERSISTENT_WORKSPACE
 from mux.state.lease import Slot
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
-from pydantic import SecretStr
+from pydantic import JsonValue, SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
@@ -96,14 +109,18 @@ from packages.core.tests.conftest import origin_clock as origin_clock
 from packages.core.tests.test_door_decision import SECRET as DOOR_SECRET
 from packages.core.tests.test_door_decision import read_setup as read_setup
 from packages.core.tests.test_door_room_parity import _hosted_credential
+from packages.core.tests.test_door_routine import (
+    _with_own_google,  # pyright: ignore[reportUnknownVariableType]
+)
 from packages.core.tests.test_signed_evidence import AGENT, ASKER
 from packages.core.tests.test_signed_evidence import certified_room as certified_room
 from packages.core.tests.test_signed_evidence import sessions as sessions
 
 from .hub.test_connections import Server
+from .test_door_relay import _json_reply  # pyright: ignore[reportUnknownVariableType]
 from .test_door_relay import signed_call as signed_call
 from .test_door_relay import wire as wire
-from .test_door_sender import RESULT, Both, _reply
+from .test_door_sender import LISTING, PATH, RESULT, Both, _reply
 from .test_door_sender import both as both
 from .test_identity_relay import OWNER, QUICK, SECRET, _Person
 from .test_identity_relay import _routine as _make_routine
@@ -510,8 +527,7 @@ async def test_real_door_compares_minted_facts(
                 if facts
                 else None,
                 dm_owner=ASKER,
-                private_kind=(shape in {"person_dm", "person_team_room"})
-                or (facts and shape == "owner_fire"),
+                private_kind=facts or shape in {"person_dm", "person_team_room"},
             )
         with execution_origin(origin.id):
             token = await bind_execution_session(
@@ -558,7 +574,14 @@ async def test_real_door_compares_minted_facts(
     await both.address(reply=_reply(RESULT))  # Warm the hosted call's discovery cache.
     await both.connection(reply=_reply(RESULT, connection=True))
     responses: list[
-        tuple[dict[str, object], list[WireCall], dict[str, object], list[WireCall]]
+        tuple[
+            dict[str, object],
+            list[WireCall],
+            dict[str, object],
+            list[WireCall],
+            dict[str, object],
+            list[WireCall],
+        ]
     ] = []
     for token in tokens:
         both.token = token
@@ -567,8 +590,18 @@ async def test_real_door_compares_minted_facts(
         address_calls = cast("list[WireCall]", receiver.calls[before:])
         before = len(receiver.calls)
         connection = await both.connection(reply=_reply(RESULT, connection=True))
+        connection_calls_for_row = cast("list[WireCall]", receiver.calls[before:])
+        before = len(receiver.calls)
+        listing = await both.address(reply=_reply(RESULT), listing=True)
         responses.append(
-            (address, address_calls, connection, cast("list[WireCall]", receiver.calls[before:]))
+            (
+                address,
+                address_calls,
+                connection,
+                connection_calls_for_row,
+                listing,
+                cast("list[WireCall]", receiver.calls[before:]),
+            )
         )
     address_calls = [
         [call for call in column[1] if call[0]["method"] == "tools/call"] for column in responses
@@ -576,6 +609,22 @@ async def test_real_door_compares_minted_facts(
     connection_calls = [
         [call for call in column[3] if call[0]["method"] == "tools/call"] for column in responses
     ]
+    address_list_calls = [
+        [call for call in column[5] if call[0]["method"] == "tools/list"] for column in responses
+    ]
+    main_lists = shape in {"person_dm", "person_team_room", "room_job_thread"}
+    assert len(address_list_calls[0]) == int(main_lists), (
+        shape,
+        address_list_calls,
+    )
+    listed = cast("list[dict[str, object]]", responses[0][4].get("tools"))
+    assert isinstance(listed, list)
+    assert [tool["name"] for tool in listed] == (["read", "summary"] if main_lists else []), (
+        shape,
+        responses[0][4],
+    )
+    assert responses[1][4].get("tools") == [], (shape, responses[1][4])
+    assert address_list_calls[1] == [], (shape, address_list_calls)
     # The door's address keeps main's no-facts dispatch. The connection's place
     # rule can narrow listing with the feature On, even without DM facts.
     main_address = shape in {"person_dm", "person_team_room"}
@@ -610,9 +659,7 @@ async def test_real_door_compares_minted_facts(
         "gone": REFUSE_NO_ELIGIBLE_SPACE,
     }
     assert wording(responses[0][0]) == no_facts_address[shape]
-    assert wording(responses[1][0]) == (
-        REFUSE_NO_ELIGIBLE_SPACE if shape == "owner_fire" else REFUSE_UNVERIFIED_ROUTINE_DESTINATION
-    )
+    assert wording(responses[1][0]) == REFUSE_UNVERIFIED_ROUTINE_DESTINATION
     assert wording(responses[0][2]) == (
         "28" if shape == "room_job_thread" else connection_unavailable
     )
@@ -623,6 +670,210 @@ async def test_real_door_compares_minted_facts(
         if shape == "room_job_thread"
         else connection_unavailable
     )
+    if shape == "room_job_thread":
+        access = await DaimonJWTVerifier(
+            secret=DOOR_SECRET.encode(), sessionmaker=setup.sessions, settings=settings
+        ).verify_token(tokens[0])
+        assert access is not None
+        unsealed_main = dict(access.claims) | {SEAL_CLAIM: []}
+        main_credential = _run_credential(
+            unsealed_main, relay_turn(unsealed_main), routine_scope_thread(routine), dm_facts=True
+        )
+        assert isinstance(main_credential, SessionCredential)
+        assert main_credential.seal_ids == frozenset()
+    if shape == "owner_fire":
+        both.token = tokens[1]
+        transport = httpx.ASGITransport(app=both.app)
+        async with httpx.AsyncClient(transport=transport, base_url="https://app.example") as http:
+            for method in ("initialize", "ping"):
+                before = len(receiver.calls)
+                answer = await http.post(
+                    PATH,
+                    headers={"authorization": f"Bearer {both.token}"},
+                    json={"jsonrpc": "2.0", "id": 1, "method": method},
+                )
+                assert answer.json()["result"]["content"][0]["text"] == (
+                    REFUSE_UNVERIFIED_ROUTINE_DESTINATION
+                )
+                assert receiver.calls[before:] == []
+            before = len(receiver.calls)
+            notice = await http.post(
+                PATH,
+                headers={"authorization": f"Bearer {both.token}"},
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            )
+            assert notice.status_code == 403
+            assert receiver.calls[before:] == []
+        both.token = tokens[1]
+        proven_discovery = wording(await both.daimon("what_can_i_use"))
+        proven_find = wording(await both.daimon("find_tools", query="read"))
+        both.token = tokens[0]
+        unproven_discovery = wording(await both.daimon("what_can_i_use"))
+        unproven_find = wording(await both.daimon("find_tools", query="read"))
+        assert "tools" in proven_discovery and "read" in proven_find, (
+            proven_discovery,
+            proven_find,
+        )
+        assert proven_discovery != unproven_discovery and proven_find != unproven_find, (
+            proven_discovery,
+            unproven_discovery,
+            proven_find,
+            unproven_find,
+        )
+        assert NOT_IN_A_RUN.format(names="tools") in unproven_discovery, unproven_discovery
+        settings.features["provider_dm_signing"] = "off"
+        both.start()
+        receiver.replies.extend([_json_reply(LISTING)] * 4)
+        off_discovery = wording(await both.daimon("what_can_i_use"))
+        assert "tools" in off_discovery and NOT_IN_A_RUN.format(names="tools") not in off_discovery
+        receiver.replies.clear()
+        settings.features["provider_dm_signing"] = "on"
+        both.start()
+        access = await DaimonJWTVerifier(
+            secret=DOOR_SECRET.encode(), sessionmaker=setup.sessions, settings=settings
+        ).verify_token(tokens[1])
+        assert access is not None
+        good_payload = dict(access.claims)
+        assert isinstance(
+            _run_credential(
+                good_payload, relay_turn(good_payload), origin.thread_id, dm_facts=True
+            ),
+            SessionCredential,
+        )
+        for malformed in ([], "", [""], "true", 123):
+            payload = pyjwt.decode(tokens[1], DOOR_SECRET.encode(), algorithms=["HS256"])
+            payload[SEAL_CLAIM] = malformed
+            checked = good_payload | {SEAL_CLAIM: malformed}
+            refused_credential = _run_credential(
+                checked, relay_turn(checked), origin.thread_id, dm_facts=True
+            )
+            assert isinstance(refused_credential, SignedRefused)
+            assert refused_credential.reason == "caller_not_proven"
+            both.token = pyjwt.encode(payload, DOOR_SECRET.encode(), algorithm="HS256")
+            before = len(receiver.calls)
+            refused = await both.connection(reply=_reply(RESULT, connection=True))
+            assert wording(refused) == "malformed seal binding"
+            assert receiver.calls[before:] == []
+        google: dict[str, JsonValue] = {
+            "name": "google_mail_find",
+            "description": "Find mail",
+            "inputSchema": {"type": "object"},
+            "annotations": {"readOnlyHint": True},
+        }
+        async with setup.sessions.begin() as db:
+            (conn,) = await connection_store.list_connections(db, tenant_id=origin.tenant_id)
+            await review.note_listing(db, conn, [google])
+            assert await connection_store.set_level(
+                db,
+                tenant_id=origin.tenant_id,
+                connection_id=conn.id,
+                name="google_mail_find",
+                level="full",
+            )
+        both.settings = _with_own_google(settings)
+        both.start()
+        both.token = tokens[1]
+        listing = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"tools": [google]}}).encode()
+        receiver.replies.extend([_json_reply(listing), _reply(RESULT, connection=True)])
+        before = len(receiver.calls)
+        denied = await both.daimon(
+            "use_tool", connection="tools", tool="google_mail_find", arguments={}
+        )
+        receiver.replies.clear()
+        assert wording(denied) == REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE
+        assert all(call[0]["method"] != "tools/call" for call in receiver.calls[before:])
+        async with setup.sessions.begin() as db:
+            memory_token = await mint_agent_mcp_token(
+                db,
+                account_id=origin.account_id,
+                tenant_id=origin.tenant_id,
+                agent_id=person.agent_id,
+                label=OPENAI_TEMPLATE_MCP_LABEL,
+                secret=DOOR_SECRET.encode(),
+                now=dt.datetime.now(dt.UTC),
+                ttl_days=600 / 86400,  # pyright: ignore[reportArgumentType]
+                chat_execution=True,
+                surface="provider_turn",
+                template_turn=True,
+                routine_fire=(routine, execution),
+                settings=settings,
+                dm_routine_relay=DmRoutineRelay(
+                    routine,
+                    ASKER,
+                    execution,
+                    row.updated_at.isoformat(),
+                    setup.origin.parent_channel_id,
+                ),
+                dm_owner=ASKER,
+                private_kind=True,
+                host_builtins=True,
+            )
+        with execution_origin(origin.id):
+            memory_token = await bind_execution_session(
+                setup.sessions,
+                token=memory_token,
+                secret=DOOR_SECRET.encode(),
+                scope=Scope(
+                    tenant_id=str(origin.tenant_id),
+                    account_id=str(origin.account_id),
+                    principal_id="owner",
+                    authorization_id="fire",
+                ),
+                agent_id=person.agent_id,
+                now=dt.datetime.now(dt.UTC),
+            )
+        memory_requests: list[httpx.Request] = []
+
+        def memory_transport(request: httpx.Request) -> httpx.Response:
+            memory_requests.append(request)
+            return httpx.Response(500)
+
+        settings.anthropic.api_key = SecretStr("offline-memory-test-key")
+        memory_runtime = McpRuntime(
+            session_factory=setup.sessions,
+            client=build_fake_anthropic(memory_transport),
+            settings=settings,
+            deployment_default=DeploymentDefault(),
+        )
+        memory_mcp = FastMCP(
+            "memory proof",
+            auth=DaimonJWTVerifier(
+                secret=DOOR_SECRET.encode(), sessionmaker=setup.sessions, settings=settings
+            ),
+        )
+        memory_edge = IdentityMiddleware(
+            subject_resolver=production_subject_resolver,
+            tenant_resolver=production_tenant_resolver,
+            role_resolver=production_role_resolver,
+            agent_id_resolver=production_agent_id_resolver,
+            is_admin_resolver=production_is_admin_resolver,
+            internal_resolver=production_internal_resolver,
+            sessionmaker=setup.sessions,
+            settings=settings,
+        )
+        memory_edge.attach_host_call_gate(
+            HostCallGate(memory_runtime, public_url="https://mcp.example.com/mcp")
+        )
+        memory_mcp.add_middleware(memory_edge)
+        register_agent_memory_tools(memory_mcp, memory_runtime)
+        memory_app = memory_mcp.http_app(path="/mcp", stateless_http=True)
+        for memory_credential, expected in (
+            (memory_token, "read-only"),
+            (tokens[1], "Memory is off when nobody is in the conversation"),
+        ):
+            answer = await call_mcp_tool(
+                memory_app,
+                token=memory_credential,
+                name="memory_create",
+                arguments={
+                    "origin_context_id": str(origin.id),
+                    "path": "/not_written.md",
+                    "content": "do not store",
+                },
+            )
+            result = cast("dict[str, object]", answer["result"])
+            assert expected.lower() in wording(result).lower()
+        assert memory_requests == [], "a refused write never reaches the memory store"
     for paired in (address_calls, connection_calls):
         for column in paired:
             if column:
@@ -645,6 +896,145 @@ async def test_real_door_compares_minted_facts(
             else [(None, "routine")] * 2 + [("private", "routine")] * 2
         )
         assert placed == expected_places, placed
+
+
+@pytest.mark.usefixtures("_live_door_clock")
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+async def test_native_stored_agent_uses_the_proven_connection_place_and_off_is_main(
+    both: Both,
+) -> None:
+    setup, settings = both.setup, both.settings
+    settings.features["provider_dm_signing"] = "on"
+    await _hosted_credential(setup, PERSISTENT_WORKSPACE)
+    origin = setup.origin
+    owner = Scope(
+        tenant_id=str(origin.tenant_id),
+        account_id=str(origin.account_id),
+        principal_id="owner",
+        authorization_id="fire",
+    )
+    native = await SelfHostedAgents(setup.sessions).create(
+        owner,
+        AgentSpec(
+            name="native reader",
+            model=ModelRef(provider="openai", id="gpt-5.2"),
+            system="Read for the owner.",
+        ),
+        key="native-reader",
+    )
+    native_id = native.ref.id
+    derived = derive_agent_uuid(tenant_id=origin.tenant_id, ma_agent_id=native_id)
+    async with setup.sessions.begin() as db:
+        binding = await mux_state.read_execution_binding(db, setup.lease.slot, lock=False)
+        assert isinstance(binding, ProviderBinding)
+        await mux_state.put_binding(
+            db,
+            ProviderBinding(
+                id=binding.id,
+                thread=binding.thread,
+                provider=binding.provider,
+                profile=binding.profile,
+                native_refs={"session": "native-fire", "agent": native_id},
+                generation=binding.generation + 1,
+                config_revision=binding.config_revision,
+                legacy_account_id=binding.legacy_account_id,
+            ),
+            expected_generation=binding.generation,
+        )
+        await set_feature_value(
+            db,
+            tenant_id=origin.tenant_id,
+            target=FeatureTarget("agent", agent_id=native_id),
+            key="agent_connections",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+    await setup.change_origin(
+        responder_ma_agent_id=native_id,
+        responder_name="native reader",
+        human_invocation=False,
+        attended=False,
+        platform_message_id=None,
+        platform_channel_id=None,
+        parent_channel_id=origin.thread_id,
+        lease_holder=setup.lease.holder,
+        lease_fence=setup.lease.fence,
+    )
+    person = _Person(origin.tenant_id, origin.account_id, derived)
+    routine = await _make_routine(
+        setup.sessions, person, owner=ASKER, agent_id=native_id, destination_kind="dm"
+    )
+    execution = uuid.uuid4()
+    async with setup.sessions.begin() as db:
+        row = await get_routine(db, routine, tenant_id=origin.tenant_id)
+        assert row is not None
+        await db.execute(
+            text(
+                "INSERT INTO lead_intake_executions "
+                "(tenant_id, id, routine_id, expires_at, routine_revision) "
+                "VALUES (:tenant, :id, :routine, now() + interval '5 minutes', :revision)"
+            ),
+            {
+                "tenant": origin.tenant_id,
+                "id": execution,
+                "routine": routine,
+                "revision": await revision_now(db, row),
+            },
+        )
+    tokens: list[str] = []
+    for facts in (False, True):
+        now = dt.datetime.now(dt.UTC)
+        async with setup.sessions.begin() as db:
+            token = await mint_agent_mcp_token(
+                db,
+                account_id=origin.account_id,
+                tenant_id=origin.tenant_id,
+                agent_id=derived,
+                label=OPENAI_TEMPLATE_MCP_LABEL,
+                secret=DOOR_SECRET.encode(),
+                now=now,
+                ttl_days=600 / 86400,  # pyright: ignore[reportArgumentType]
+                chat_execution=True,
+                surface="provider_turn",
+                template_turn=True,
+                routine_fire=(routine, execution),
+                settings=settings,
+                dm_routine_relay=DmRoutineRelay(
+                    routine, ASKER, execution, row.updated_at.isoformat(), origin.parent_channel_id
+                )
+                if facts
+                else None,
+                dm_owner=ASKER,
+                private_kind=facts,
+            )
+        with execution_origin(origin.id):
+            token = await bind_execution_session(
+                setup.sessions,
+                token=token,
+                secret=DOOR_SECRET.encode(),
+                scope=owner,
+                agent_id=derived,
+                now=now,
+            )
+        tokens.append(token)
+    both.start()
+    both.wire.replies.extend([_json_reply(LISTING)] * 10)
+
+    def content(reply: dict[str, object]) -> str:
+        return str(cast("list[dict[str, object]]", reply["content"])[0]["text"])
+
+    both.token = tokens[1]
+    proven = content(await both.daimon("what_can_i_use"))
+    found = content(await both.daimon("find_tools", query="read"))
+    assert "tools" in proven and "read" in found, (proven, found)
+    both.token = tokens[0]
+    unproven = content(await both.daimon("what_can_i_use"))
+    assert NOT_IN_A_RUN.format(names="tools") in unproven, unproven
+    settings.features["provider_dm_signing"] = "off"
+    both.start()
+    assert content(await both.daimon("what_can_i_use")) == unproven
+    both.wire.replies.clear()
 
 
 ORIGINS: Final = (

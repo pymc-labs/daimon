@@ -378,6 +378,11 @@ def _run_credential(
     hosted_dm = isinstance(dm_job, ProviderDMJob)
     if hosted_dm and (routine != dm_job.routine_id or turn.execution_id != dm_job.execution_id):
         return SignedRefused("caller_not_proven")
+    seals = parse_seal_claim(claims.get(SEAL_CLAIM))
+    if seals is None:
+        if dm_job is not None:
+            return SignedRefused("caller_not_proven")
+        seals = frozenset[str]()  # A credential without DM facts keeps main's outcome.
     if routine is not None and scope != routine_scope_thread(routine) and not hosted_dm:
         return None
     asker = claims.get("platform_user_id")
@@ -394,7 +399,7 @@ def _run_credential(
         routine_execution=None if routine is None else (routine, turn.execution_id),
         workflow_execution=None if run_id is None else WorkflowExecution(run_id, turn.execution_id),
         provider=provider,
-        seal_ids=parse_seal_claim(claims.get(SEAL_CLAIM)) or frozenset(),
+        seal_ids=seals,
     )
 
 
@@ -800,6 +805,27 @@ class ConnectorRelay:
         method = str(message["method"])
         request_id = message.get("id")
         provider_turn = claims.get("no_confirmation_surface") is True
+        if provider_turn and declared and not connection:
+            direct = _run_credential(
+                claims,
+                turn,
+                None,
+                dm_facts=deployment_on(self._settings, "provider_dm_signing", turn.platform)
+                if turn is not None
+                else False,
+            )
+            if isinstance(direct, SignedRefused) or (
+                isinstance(direct, SessionCredential) and direct.session_kind == "private"
+            ):
+                if "id" not in message:
+                    return Response(status_code=403)
+                return _hosted_refusal(
+                    key,
+                    request_id,
+                    method,
+                    "connection_required",
+                    text=REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
+                )
         # A harness has no address of a data server: its turn reads one by connection alone.
         hosted_receiver = declared and (
             provider_turn or (connection and claims.get("anthropic_disabled") is True)

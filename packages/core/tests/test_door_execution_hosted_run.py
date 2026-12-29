@@ -7,11 +7,14 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import cast
 from uuid import uuid4
 
 import pytest
 from daimon.core import door_execution
 from daimon.core.authz import Surface
+from daimon.core.door_private_execution import HOSTED_PRIVATE_EXECUTION, PreparedPrivateExecution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import NO_CONFIRMATION_LABEL, SessionCredential, mint_agent_mcp_token
 from daimon.core.mcp_identity import DmRoutineRelay
@@ -446,3 +449,24 @@ async def test_refused_after_a_takeover_a_new_generation_a_cancel_a_revoked_toke
         async with clock.sessions.begin() as db:
             with pytest.raises(door_execution.ExecutionRefused):
                 await door_execution.lock_hosted_run(db, credential=credential, pin=pin)
+
+
+async def test_stop_committed_between_scope_and_hosted_stamp_is_seen(
+    hosted_fire: FireFixture,
+) -> None:
+    async with hosted_fire() as (clock, credential, origin, _binding, lease):  # noqa: SIM117
+        async with clock.sessions.begin() as first:
+            pin = await door_execution.identify_hosted_run(first, credential=credential)
+            await door_execution.lock_hosted_run(first, credential=credential, pin=pin)
+            async with clock.sessions.begin() as stopping:
+                await turn_origins.revoke_origin_read_stamp(
+                    stopping,
+                    origin_id=origin.id,
+                    expected_binding=(credential.grant, lease.holder, lease.fence),
+                    hosted=True,
+                )
+            execution = cast(
+                PreparedPrivateExecution, SimpleNamespace(pin=pin, credential=credential)
+            )
+            with pytest.raises(door_execution.ExecutionRefused):
+                await HOSTED_PRIVATE_EXECUTION.stamp(first, execution=execution, locked_lease=lease)

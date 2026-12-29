@@ -30,6 +30,7 @@ from daimon.core.door_selection import (
     has_own_card,
     operator_permits_door_read,
     tool_fit,
+    unsupported_hosted_run_personal_google,
 )
 from daimon.core.errors import StoreError
 from daimon.core.mcp_identity import relay_url
@@ -144,6 +145,20 @@ def fit(identity: McpIdentitySettings, conn: ConnectionRow, tool: str, where: Ca
     describes the server's tools. Listing and calling both ask this."""
     server = _door_of(identity, conn)
     return tool_fit(server.door, tool, where) if server is not None else "runs"
+
+
+def hosted_personal_google_refusal(
+    identity: McpIdentitySettings,
+    conn: ConnectionRow,
+    tool: str,
+    *,
+    hosted_dm_run: bool,
+) -> bool:
+    """Whether this declared connection needs the hosted run's personal Google refusal."""
+    server = _door_of(identity, conn)
+    return server is not None and unsupported_hosted_run_personal_google(
+        server.door, tool, hosted_dm_run=hosted_dm_run
+    )
 
 
 def own_card_server(identity: McpIdentitySettings, conn: ConnectionRow, tool: str) -> str | None:
