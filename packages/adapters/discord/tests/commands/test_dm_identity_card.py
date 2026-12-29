@@ -71,6 +71,12 @@ async def _second_server(real_dm):
         await set_dm_enabled(session, tenant_id=real_dm.tenants[1].id, enabled=True)
 
 
+async def _no_default(real_dm, index):
+    """Leave a server with no default agent, so nothing there starts a DM by itself."""
+    async with real_dm.factory.begin() as session:
+        await set_dm_agent_name(session, tenant_id=real_dm.tenants[index].id, agent_name=None)
+
+
 async def _wait_for_more(real_dm, seconds):
     """Set how long a server waits for the rest of a burst; "0" answers at once."""
     async with real_dm.factory.begin() as session:
@@ -605,7 +611,7 @@ async def test_a_server_that_holds_the_person_out_is_neither_offered_nor_counted
         )
     msg = await _talking(real_dm)
     assert labels(shown(await press_change(real_dm.cog, msg.channel))) == ["daimon", "maya"]
-    assert not await real_dm.cog._has_several_servers(999)
+    assert not await real_dm.cog._has_another_server(999, real_dm.tenants[0].id)
 
 
 @pytest.mark.parametrize("membership", [Membership(is_member=False), Membership(is_member=None)])
@@ -625,8 +631,7 @@ async def test_dm_settings_names_nobody_once_the_server_cannot_be_asked(real_dm,
 async def test_dm_settings_names_who_answers_where_no_new_chat_could_start(real_dm):
     """As in a chat moved by /dm-me in a server with no default agent."""
     msg = await _talking(real_dm)
-    async with real_dm.factory.begin() as session:
-        await set_dm_agent_name(session, tenant_id=real_dm.tenants[0].id, agent_name=None)
+    await _no_default(real_dm, 0)
     asked = interaction(channel=msg.channel)
     await real_dm.cog.dm_settings.callback(real_dm.cog, asked)
     assert is_card(asked.edit_original_response.await_args, "daimon")
@@ -640,8 +645,48 @@ async def test_someone_who_left_the_server_that_answers_them_can_change_to_anoth
         is_member=workspace != left, role_ids=("123",)
     )
     panel = shown(await press_change(real_dm.cog, msg.channel))
-    await pick(panel, labels(panel)[0], msg.channel)
+    offered = f"daimon in {SECOND}"
+    assert labels(panel) == [offered], "the one server offered is not the one they are in"
+    await pick(panel, offered, msg.channel)
     assert (await active(real_dm)).tenant_id == real_dm.tenants[1].id
+
+
+@pytest.mark.parametrize(
+    ("without_default", "marks"),
+    [(0, [None, None, "Default agent"]), (1, ["Default agent", None, None])],
+)
+async def test_change_offers_a_server_with_no_default_agent(real_dm, without_default, marks):
+    """Whether the person is in that server now or wants to go there."""
+    msg = await _talking(real_dm)
+    await _second_server(real_dm)
+    await _no_default(real_dm, without_default)
+    panel = shown(await press_change(real_dm.cog, msg.channel))
+    assert labels(panel) == [f"daimon in {FIRST}", f"maya in {FIRST}", f"daimon in {SECOND}"]
+    assert [option.description for option in dropdown(panel).options] == marks
+    await pick(panel, f"daimon in {SECOND}", msg.channel)
+    assert (await active(real_dm)).tenant_id == real_dm.tenants[1].id
+    await real_dm.cog.on_message(_typed("hello there", 102))
+    assert _agents_used(real_dm) == ["ag_private_0", "ag_private_1"]
+
+
+async def test_new_keeps_the_agent_in_a_server_with_no_default(real_dm):
+    msg = await _talking(real_dm)
+    await _no_default(real_dm, 0)
+    before = await active(real_dm)
+    command = interaction(channel=msg.channel)
+    await real_dm.cog.new.callback(real_dm.cog, command)
+    after = await active(real_dm)
+    assert after.scope_id != before.scope_id and after.tenant_id == before.tenant_id
+    assert await answering(real_dm.factory) == "daimon"
+
+
+async def test_a_first_dm_names_who_answers_when_another_server_has_no_default(real_dm):
+    """That server starts nothing by itself, but Change offers it."""
+    await _second_server(real_dm)
+    await _no_default(real_dm, 1)
+    msg = await _talking(real_dm)
+    assert _cards(msg) == [f"You're talking to **daimon** in **{FIRST}**"]
+    assert answers(msg) == ["private answer"], "and it is answered without being asked where"
 
 
 @pytest.mark.parametrize("servers", [1, 2])
@@ -661,13 +706,11 @@ async def test_the_first_pick_names_who_answers_only_with_several_servers(real_d
     assert answers(first) == ["private answer"]
 
 
-async def test_a_slow_count_of_servers_does_not_hold_the_reply_or_count_as_shown(
-    real_dm, monkeypatch
-):
+async def _back_with_a_slow_second_server(real_dm, monkeypatch):
+    """A reply after a long quiet spell, sent while the second server is still being asked."""
     monkeypatch.setattr(module, "_REMIND_SECONDS", 0.05)
     await _talking(real_dm)
     await _second_server(real_dm)
-    before = (await active(real_dm)).card_shown_at
     answer_late = asyncio.Event()
 
     async def membership(_tenant, workspace, _user):
@@ -681,14 +724,27 @@ async def test_a_slow_count_of_servers_does_not_hold_the_reply_or_count_as_shown
     async with hang_limit("the reply"):
         await real_dm.cog.on_message(returning)
     assert not _cards(returning) and answers(returning) == ["private answer"]
-    assert (await active(real_dm)).card_shown_at == before, "a count that ran out is not a check"
+    return returning, answer_late
 
+
+async def test_a_slow_server_delays_the_reminder_and_not_the_reply(real_dm, monkeypatch):
+    returning, answer_late = await _back_with_a_slow_second_server(real_dm, monkeypatch)
+    (reminder,) = real_dm.cog._reminders
     answer_late.set()
-    monkeypatch.setattr(module, "_REMIND_SECONDS", 5.0)  # a slow database is not the point
-    later = _typed("and again", discord.utils.time_snowflake(back + timedelta(hours=5)))
-    await real_dm.cog.on_message(later)
-    assert len(_cards(later)) == 1, "so the next message counts again"
-    assert (await active(real_dm)).card_shown_at == discord.utils.snowflake_time(later.id)
+    async with hang_limit("the reminder"):
+        await reminder
+    assert _cards(returning) == [f"You're talking to **daimon** in **{FIRST}**"]
+    assert (await active(real_dm)).card_shown_at == discord.utils.snowflake_time(returning.id)
+
+
+async def test_a_late_reminder_does_not_name_an_agent_already_switched_from(real_dm, monkeypatch):
+    returning, answer_late = await _back_with_a_slow_second_server(real_dm, monkeypatch)
+    (reminder,) = real_dm.cog._reminders
+    await real_dm.cog.new.callback(real_dm.cog, interaction(channel=returning.channel))
+    answer_late.set()
+    async with hang_limit("the reminder"):
+        await reminder
+    assert len(_cards(returning)) == 1, "only the new conversation's own card"
 
 
 async def test_a_card_that_fails_does_not_fail_the_switch(real_dm):
