@@ -27,12 +27,15 @@ from daimon.core.stores import (
     tenants,
     workflow_runs,
     workflow_triggers,
+    workflows,
 )
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.workflow_run_events import list_events
+from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_ledger_entry, make_platform_principal
 from daimon.testing.workflows import World, make_world
+from discord.ext import commands
 from sqlalchemy.ext.asyncio import AsyncSession
 
 GUILD, ROOM, OUTSIDE, UNKNOWN, VOICE, THREAD = 4000, 5001, 5002, 5003, 5004, 5005
@@ -175,19 +178,21 @@ async def _world(db: AsyncSession, trigger: dict[str, Any] = TAGGED) -> World:
     return world
 
 
-async def _said(world: World, server: Server, *messages: Any) -> None:
-    """The messages through the bot's listener, then the scheduler's loops and the poller."""
+def _runtime(world: World) -> Any:
     settings = world.settings
     assert settings.discord is not None, "a Discord deployment"
     drivers = settings.discord.model_copy(
         update={"qa_bot_user_ids": (str(QA_DRIVER), str(BOT_SELF))}
     )
-    bot = SimpleNamespace(
-        runtime=SimpleNamespace(
-            sessionmaker=world.sm, settings=settings.model_copy(update={"discord": drivers})
-        ),
-        user=SimpleNamespace(id=BOT_SELF),
+    return SimpleNamespace(
+        sessionmaker=world.sm, settings=settings.model_copy(update={"discord": drivers})
     )
+
+
+async def _said(world: World, server: Server, *messages: Any) -> None:
+    """The messages through the bot's listener, then the scheduler's loops and the poller."""
+    settings = world.settings
+    bot = SimpleNamespace(runtime=_runtime(world), user=SimpleNamespace(id=BOT_SELF))
     cog = MessageTriggerCog(bot)  # type: ignore[arg-type]
     for message in messages:
         await cog.on_message(message)
@@ -274,20 +279,96 @@ async def test_a_message_tagging_someone_away_gets_one_reaction_and_costs_nothin
     assert SERVER.reactions == [(message.id, emoji)]
     run = await _only_run(world)
     assert (run.status, run.cost_usd) == ("succeeded", 0), run
+    assert run.run_as_account_id == world.owner, "it runs as the person who published it"
     async with world.sm() as s:
         assert await tenant_ledger.get_balance(s, tenant_id=world.tenant_id) == -1, "unspent"
 
 
-async def test_a_burst_all_reacts_until_the_minutes_share_is_used(
+async def test_a_burst_reacts_to_sixty_a_minute_and_counts_the_rest(
     db_session: AsyncSession,
 ) -> None:
     """More at once than the trigger's daily cap would let a workflow that spends start."""
     world, server = await _world(db_session), Server()
-    world.settings = world.settings.model_copy(
-        update={"workflows": world.settings.workflows.model_copy(update={"webhook_per_minute": 7})}
+    await _said(world, server, *(server.message(ALICE, id=n) for n in range(1, 63)))
+    async with world.sm() as s:
+        [trigger] = await workflow_triggers.list_triggers(s, workflow_id=world.workflow_id)
+        events = await workflow_triggers.list_events(s, trigger_id=trigger.id, limit=100)
+    taken = [e for e in events if e.status != "rejected"]
+    [dropped] = [e for e in events if e.reason == "rate_limited"]
+    assert (len(taken), dropped.payload) == (60, {"dropped": 2}), "the other two are counted"
+
+
+async def test_a_message_trigger_reads_the_message_it_was_given(db_session: AsyncSession) -> None:
+    trigger = TAGGED | {
+        "match": (
+            "message.text == 'hello there' && message.author == '11'"
+            " && message.files == ['plan.pdf'] && message.link == 'https://chat/m'"
+            " && message.mentions[0].id == '21' && message.mentions[0].away == 'away'"
+            " && message.mentions[1].away == 'limited' && message.mentions[2].away == null"
+        )
+    }
+    world, server = await _world(db_session, trigger), Server()
+    message = server.message(
+        ALICE, BOB, PRESENT, attachments=[SimpleNamespace(filename="plan.pdf")]
     )
-    await _said(world, server, *(server.message(ALICE, id=n) for n in range(1, 10)))
-    assert server.reactions == [(n, BEACH) for n in range(1, 8)]
+    await _said(world, server, message)
+    assert server.reactions == [(message.id, BEACH)]
+
+
+async def test_a_trigger_with_channels_hears_them_and_their_threads_and_no_others(
+    db_session: AsyncSession,
+) -> None:
+    trigger = {k: v for k, v in TAGGED.items() if k != "match"} | {"channels": [str(ROOM)]}
+    world, server = await _world(db_session, trigger), Server()
+    heard = [server.message(PRESENT, id=1), server.message(PRESENT, id=2, channel=THREAD)]
+    await _said(world, server, *heard, server.message(PRESENT, id=3, channel=VOICE))
+    assert server.reactions == [(1, TURTLE), (2, TURTLE)]
+
+
+async def test_a_message_is_left_alone_while_its_workflow_needs_an_owner(
+    db_session: AsyncSession,
+) -> None:
+    world, server = await _world(db_session), Server()
+    async with world.sm.begin() as s:
+        await workflows.set_status(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, status="needs_owner"
+        )
+    await _said(world, server, server.message(ALICE))
+    assert not server.reactions and not await _recorded(world)
+
+
+class _Chat(commands.Bot):
+    """A real bot: what it does with a message besides the trigger's listener is chat."""
+
+    user = SimpleNamespace(id=BOT_SELF)  # type: ignore[assignment]
+
+    def __init__(self) -> None:
+        super().__init__(command_prefix="!", intents=discord.Intents.none())
+        self.heard: list[int] = []
+
+    async def on_message(self, message: Any) -> None:
+        self.heard.append(message.id)
+
+
+@pytest.mark.parametrize("broken", [False, True])
+async def test_chat_gets_the_message_whatever_the_trigger_does(
+    db_session: AsyncSession, broken: bool
+) -> None:
+    world, server = await _world(db_session), Server()
+    message = server.message(ALICE)
+    async with _Chat() as bot:  # starts its event loop
+        bot.runtime = None if broken else _runtime(world)  # type: ignore[attr-defined]
+        await bot.add_cog(MessageTriggerCog(bot))  # type: ignore[arg-type]
+        bot.dispatch("message", message)
+
+        async def recorded() -> bool:
+            return broken or bool(await _recorded(world))
+
+        async def heard() -> bool:
+            return bool(bot.heard)
+
+        assert await eventually(heard) and await eventually(recorded)
+        assert bot.heard == [message.id]
 
 
 async def test_a_message_the_publisher_cannot_read_starts_nothing(
