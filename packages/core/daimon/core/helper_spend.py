@@ -37,7 +37,7 @@ BUDGET_SPENT: Final = "Your helpers used up their spending limit for this messag
 COST_UNKNOWN: Final = (
     "A helper's cost could not be counted, so no more helpers can run. Answer now."
 )
-UNPRICED: Final = "it can't run on this model, because its price is not known."
+UNPRICED: Final = "the price of its model is not known."
 
 
 @dataclass(frozen=True)
@@ -53,8 +53,9 @@ class HelperPrice:
             cost = cost_of_totals(state.usage_totals, state.long_prompt_usage_totals, self.rates)
             return None if cost is None else Decimal(str(cost))
         if not isinstance(state.usage_totals, ProviderUsageTotals):
-            # Nothing reported: not yet while it runs, a cost nobody can count once it ended.
-            return Decimal(0) if state.termination is None else None
+            # Nothing reported: not yet while it runs. Once it ended it cost nothing if nothing
+            # came back (the provider was down), else what nobody can count.
+            return None if state.termination is not None and state.content else Decimal(0)
         cents = priced_cents(state.usage_totals.selected, self.rates, self.provider)
         return None if cents is None else cents / 100
 
