@@ -47,7 +47,6 @@ from daimon.core.stores.thread_sessions import read_execution_mapping, thread_id
 from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
 from daimon_door import ToolKind, may_run_under_sitting, needs_exact_card
-from mux.drivers.gemini import native_server_name
 from mux.profiles import DAIMON_RECORD_PROVIDERS, MANAGED_AGENTS
 from mux.profiles.gemini import INLINE_REUSE
 from mux.profiles.selfhosted import LOOP
@@ -517,14 +516,21 @@ def hosted_receiver_conflicts(
 ) -> bool:
     """The connection conflicts checked for hosted reads, whether live or a DM fire."""
     root = settings.mcp.public_url
-    return root is None or door_conflicts(
+    if root is None:
+        return True
+    normalize_name: Callable[[str], str] = str
+    if provider == INLINE_REUSE.provider:
+        from mux.drivers.gemini import native_server_name
+
+        normalize_name = native_server_name
+    return door_conflicts(
         registration,
         saved=saved,
         servers=(),
         tools=(),
         connections=connections,
         other_receiver_urls=(registration.for_session(str(root)).local_url,),
-        normalize_name=native_server_name if provider == INLINE_REUSE.provider else str,
+        normalize_name=normalize_name,
     )
 
 

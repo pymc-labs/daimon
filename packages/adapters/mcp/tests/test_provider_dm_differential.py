@@ -46,7 +46,6 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools.agent_memory import register_agent_memory_tools
 from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
-from daimon.core._models import SecurityAuditEvent
 from daimon.core.caller_proof import (
     REFUSE_NO_ELIGIBLE_SPACE,
     REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
@@ -90,6 +89,7 @@ from daimon.core.stores import mux_state
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import get_routine
+from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.turn_origin import execution_origin
 from daimon.testing.asgi import call_mcp_tool
@@ -893,7 +893,7 @@ async def test_real_door_compares_minted_facts(
 
         class PausedAuditSession(AsyncSession):
             async def flush(self, objects: Any = None) -> None:
-                if any(isinstance(row, SecurityAuditEvent) for row in self.new):
+                if any(getattr(row, "tool_name", None) == "memory_create" for row in self.new):
                     await self.connection()
                     audit_started.set()
                     await release_audit.wait()
@@ -930,6 +930,9 @@ async def test_real_door_compares_minted_facts(
                 await audit_started.wait()
             asyncio.get_running_loop().call_soon(release_audit.set)
         assert not setup.checkouts, "the bare app waits for its own audit writes"
+        async with setup.sessions() as audit_reader:
+            audit_rows = await list_events(audit_reader, tenant_id=origin.tenant_id)
+        assert any(row.tool_name == "memory_create" for row in audit_rows)
         assert memory_requests == [], "a refused write never reaches the memory store"
     for paired in (address_calls, connection_calls):
         for column in paired:
