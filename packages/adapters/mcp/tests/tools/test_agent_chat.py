@@ -103,6 +103,8 @@ from daimon.core.stores import (
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_links import save_verified_link
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.security_audit import list_events
@@ -112,6 +114,7 @@ from daimon.core.turn.admission import Admission
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.state import TurnState
 from daimon.testing.asgi import call_mcp_tool, mcp_session
+from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.images import png_bytes
 from daimon.testing.ma_models import ma_agent, ma_agent_payload, ma_environment
@@ -2252,6 +2255,21 @@ async def test_start_turn_with_bundle_mounts_the_single_resource_on_an_isolated_
 ) -> None:
     """A verified bundle mounts as the ONLY resource, no vault_ids key at all."""
     create_bodies: list[dict[str, Any]] = []
+    sent_messages: list[str] = []
+
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db, id=_TENANT_ID, workspace_id="isolated-bundle")
+        await new_agent_file(db, tenant, agent_id=_AGENT_UUID, key="GH_PAT", content="saved")
+        await new_agent_file(db, tenant, agent_id=_AGENT_UUID, key="OTHER", content="ordinary")
+        await set_feature_value(
+            db,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
 
     def on_create(request: httpx.Request, _m: re.Match[str]) -> httpx.Response:
         create_bodies.append(json_body(request))
@@ -2264,10 +2282,10 @@ async def test_start_turn_with_bundle_mounts_the_single_resource_on_an_isolated_
         r"/v1/files/([^/]+)",
         lambda _r, m: httpx.Response(200, json=_file_metadata_payload(m.group(1))),
     )
-    router.add(
-        "POST",
-        r"/v1/sessions/([^/]+)/events",
-        lambda _r, _m: send_events_response(
+
+    def send_bundle(request: httpx.Request, _m: re.Match[str]) -> httpx.Response:
+        sent_messages.append(request.content.decode())
+        return send_events_response(
             data=[
                 BetaManagedAgentsUserMessageEvent(
                     id="sevt_bundle_boundary",
@@ -2278,8 +2296,9 @@ async def test_start_turn_with_bundle_mounts_the_single_resource_on_an_isolated_
                     processed_at=dt.datetime(2026, 9, 1, 10, 0, tzinfo=dt.UTC),
                 ).model_dump(mode="json")
             ]
-        ),
-    )
+        )
+
+    router.add("POST", r"/v1/sessions/([^/]+)/events", send_bundle)
     client = build_fake_anthropic(router.dispatch)
     runtime = _runtime(client, session_factory=db_session_factory, environment_name=_ENV_NAME)
     runtime.settings.mcp.jwt_secret = SecretStr(_BUNDLE_SECRET)
@@ -2295,6 +2314,7 @@ async def test_start_turn_with_bundle_mounts_the_single_resource_on_an_isolated_
     ], f"the mounted resource must be exactly the bundle file, absolute path; got {body!r}"
     assert "vault_ids" not in body, "an isolated bundle session must never carry a vault_ids key"
     assert "daimon-mcp" not in str(body), "nor Daimon's server, which other chats get"
+    assert sent_messages and "GH_PAT" not in sent_messages[0]
 
 
 def _boundary_send_response(_r: httpx.Request, _m: re.Match[str]) -> httpx.Response:

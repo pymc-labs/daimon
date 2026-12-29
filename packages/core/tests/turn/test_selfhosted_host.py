@@ -14,6 +14,7 @@ from typing import cast
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import owner_turn_scope
 from daimon.core.pricing import ProviderPrice
 from daimon.core.shared_threads import shared_owner
@@ -29,6 +30,7 @@ from daimon.core.turn.prepare import ProviderPreparationRequest, bind_session_im
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime, prepare_selfhosted
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.builders import new_agent_file
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.turn_fakes import RecordingLifecycle, deps_for
 from daimon.testing.turn_leg import MUX_LEG
@@ -2670,6 +2672,17 @@ async def test_an_agent_turn_keeps_the_association_admission_stored(composed, or
 KEYS_SECRET = "sk-keys-file-secret-value"
 
 
+async def _store_agent_key(request: ProviderPreparationRequest, *, key: str = "API_KEY") -> None:
+    async with request.deps.sessionmaker.begin() as db:
+        await new_agent_file(
+            db,
+            TENANT,
+            agent_id=derive_agent_uuid(tenant_id=TENANT, ma_agent_id=request.admission.agent.id),
+            key=key,
+            content=KEYS_SECRET,
+        )
+
+
 @pytest.mark.parametrize("composed", ["memory"], indirect=True)
 async def test_files_and_the_keys_file_reach_the_harness_and_nothing_else(composed, monkeypatch):
     """A turn's files ride as file parts and its keys as a secret: neither is journaled."""
@@ -2677,28 +2690,11 @@ async def test_files_and_the_keys_file_reach_the_harness_and_nothing_else(compos
 
     import structlog
     from daimon.core.media.files import WorkspaceFile, kept
-    from daimon.core.stores.domain import AgentFileRow
-    from daimon.core.turn import provider_env
     from daimon.core.turn.outcomes import drain_outcomes
 
     request, wire, store, _ = composed
     wire.capabilities += ["file_parts", "keys_file"]
-    now = datetime.now(UTC)
-
-    async def listed(_session, *, tenant_id, agent_id):
-        assert tenant_id == TENANT
-        return [
-            AgentFileRow(
-                tenant_id=tenant_id,
-                agent_id=agent_id,
-                key="API_KEY",
-                content=KEYS_SECRET,
-                created_at=now,
-                updated_at=now,
-            )
-        ]
-
-    monkeypatch.setattr(provider_env, "list_agent_files", listed)
+    await _store_agent_key(request)
     pdf = b"%PDF-1.7 report body"
     prepared = await prepare_selfhosted(request)
     assert KEYS_SECRET not in repr(prepared) + repr(prepared.runtime)
@@ -2739,6 +2735,54 @@ async def test_files_and_the_keys_file_reach_the_harness_and_nothing_else(compos
     )
     assert KEYS_SECRET not in kept_text, "a key never reaches a log, event or transcript"
     assert file["data_b64"] not in kept_text, "file bytes never reach the journal"
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+async def test_person_switch_changes_the_keys_sent_to_the_selfhosted_harness(composed):
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+    from daimon.core.turn.outcomes import drain_outcomes
+
+    request, wire, _, _ = composed
+    wire.capabilities += ["keys_file"]
+    await _store_agent_key(request, key="GH_PAT")
+
+    async def reseed() -> str:
+        return "question"
+
+    for index, value in enumerate(("off", "on", "off")):
+        async with request.deps.sessionmaker.begin() as db:
+            await set_feature_value(
+                db,
+                tenant_id=TENANT,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value=value,
+                set_by=None,
+                surface="cli",
+            )
+        prepared = await prepare_selfhosted(request)
+        outcome = await run_prepared_turn(
+            request.deps,
+            prepared,
+            tenant_id=TENANT,
+            platform="slack",
+            thread_id="thread",
+            external_user_id="caller",
+            user_message="question",
+            lifecycle=RecordingLifecycle(),
+            cancel=asyncio.Event(),
+            reseed_user_message=reseed,
+            recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+            render_interval_s=0.01,
+            operation_key=f"person-mode-{index}",
+        )
+        await drain_outcomes()
+        assert outcome.state.error is None, outcome.state.error
+        body = list(wire.turns.values())[-1]
+        assert body.get("secrets", {}).get("keys_file") == (
+            f"GH_PAT={KEYS_SECRET}\n" if value == "off" else None
+        )
 
 
 @pytest.mark.parametrize("composed", ["memory"], indirect=True)
@@ -2978,8 +3022,6 @@ async def test_a_bundle_conversations_turn_reaches_the_harness_with_its_message_
     MCP servers, skills, helpers and the MCP credential: `test_selfhosted_deployment.py`."""
     from daimon.core.config import GithubAppSettings
     from daimon.core.media.files import WorkspaceFile, kept
-    from daimon.core.stores.domain import AgentFileRow
-    from daimon.core.turn import provider_env
     from daimon.core.turn.outcomes import drain_outcomes
     from daimon.testing.crypto import make_fernet
     from pydantic import SecretStr
@@ -3003,15 +3045,10 @@ async def test_a_bundle_conversations_turn_reaches_the_harness_with_its_message_
         ),
     )
 
-    async def listed(_session, *, tenant_id, agent_id):
-        now = datetime.now(UTC)
-        return [AgentFileRow(tenant_id=tenant_id, agent_id=agent_id, key="API_KEY",
-                             content=KEYS_SECRET, created_at=now, updated_at=now)]  # fmt: skip
-
     async def checkout(*_args, **_kwargs):
         raise AssertionError("a bundle conversation's turn checks out no repository")
 
-    monkeypatch.setattr(provider_env, "list_agent_files", listed)
+    await _store_agent_key(request)
     monkeypatch.setattr(selfhosted_host, "open_turn_checkout", checkout)
     prepared = await prepare_selfhosted(request)
 
@@ -3055,9 +3092,8 @@ async def test_a_watch_report_runs_read_only_and_the_host_refuses_each_write(com
     call pauses for the host, whose watch posture refuses a connector write and any
     Daimon call. The watch's own send check (`require_watch_send`) is tested on its own."""
     from daimon.core.continuity import watch_turn
-    from daimon.core.stores.domain import AgentFileRow, TaskContinuationRow
+    from daimon.core.stores.domain import TaskContinuationRow
     from daimon.core.stores.tenants import get_tenant
-    from daimon.core.turn import provider_env
     from daimon.core.turn import run as run_module
     from daimon.core.turn.admission import AdmitRequest
     from daimon.core.turn.errors import AdmissionDenied
@@ -3070,26 +3106,14 @@ async def test_a_watch_report_runs_read_only_and_the_host_refuses_each_write(com
     async with request.deps.sessionmaker() as db, db.begin():
         await make_account(db, tenant=await get_tenant(db, TENANT), id=ACCOUNT)
     wire.capabilities += ["keys_file"]
+    await _store_agent_key(request)
     now = datetime.now(UTC)
-
-    async def listed(_session, *, tenant_id, agent_id):
-        return [
-            AgentFileRow(
-                tenant_id=tenant_id,
-                agent_id=agent_id,
-                key="API_KEY",
-                content=KEYS_SECRET,
-                created_at=now,
-                updated_at=now,
-            )
-        ]
 
     checked = []
 
     async def watch_send(*args, **kwargs):
         checked.append(kwargs.get("session_id"))
 
-    monkeypatch.setattr(provider_env, "list_agent_files", listed)
     monkeypatch.setattr(watch_turn, "require_watch_send", watch_send)
     monkeypatch.setattr(run_module, "require_current_spend", watch_send)
     calls = {"write": "docs/update_page", "daimon": "daimon-mcp/routine_list"}

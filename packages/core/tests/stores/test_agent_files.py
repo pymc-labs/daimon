@@ -178,9 +178,11 @@ async def test_env_bytes_and_hash_follow_codepoint_key_order(
     rows = await list_agent_files(db_session, tenant_id=tenant_id, agent_id=agent_id)
 
     expected = b"APIKEY=1\nAPI_KEY=1\nB=1\na=1\na_b=1\nab=1\n"
-    assert assemble_env_bytes(rows) == expected, "the .env lines must be in codepoint key order"
+    assert assemble_env_bytes(rows, github="keep") == expected, (
+        "the .env lines must be in codepoint key order"
+    )
     assert (
-        hash_env_bytes(assemble_env_bytes(rows))
+        hash_env_bytes(assemble_env_bytes(rows, github="keep"))
         == "d85c1a15324e795ad6b1c751c937019177444e97747f937b50d76e3a85d168c2"
     ), "env_sha256 for this key set is pinned so a reorder is a visible change"
 
