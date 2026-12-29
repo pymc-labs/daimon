@@ -82,6 +82,7 @@ from daimon.core.routine_delivery import (
 )
 from daimon.core.routine_files import collect_routine_files, stage_routine_files
 from daimon.core.routine_hold import delivery_hold_value
+from daimon.core.routine_provider import routine_uses_dm_fire
 from daimon.core.routines import mounts_personal_memory
 from daimon.core.rule_views import (
     routine_destination_channel,
@@ -642,7 +643,7 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
         store.tell_owner(reason, channel_told=told)
         return
 
-    if subject.destination_kind == "dm" or subject.private:
+    if routine_uses_dm_fire(subject):
         # A private job that would report anywhere else is refused there, before it runs.
         await _fire_dm(
             deps, subject, store, subject.created_by_user_id, direct_post=verdict.direct_post

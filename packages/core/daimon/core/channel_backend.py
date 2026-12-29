@@ -204,6 +204,8 @@ async def thread_follow(
     providers: tuple[Provider, ...],
     thread: ThreadBackend | None = None,
     retained_local: int | None = None,
+    agent_provider: Provider | None = None,
+    agent_model: str | None = None,
 ) -> ThreadFollow | None:
     """Whether this conversation must follow its agent's switch (M03).
 
@@ -222,17 +224,26 @@ async def thread_follow(
     A slot bound by an earlier choice (`retained_local`) that no longer holds
     (cleared, changed, or its consent replaced) moves even to the same model.
     """
-    preference = (
-        thread.consent
-        if thread is not None
-        else await current_agent_backend(session, tenant_id, agent_id)
+    if thread is not None:
+        preference = thread.consent
+    elif agent_provider is not None:
+        preference = None
+    else:
+        preference = await current_agent_backend(session, tenant_id, agent_id)
+    if agent_provider is not None and thread is None:
+        provider: Provider = agent_provider
+    elif preference is not None and preference.backend is not None:
+        provider = preference.backend
+    else:
+        provider = MANAGED_AGENTS.provider
+    model = effective_model(
+        provider,
+        agent_model
+        if agent_provider is not None and thread is None
+        else preference.model
+        if preference is not None
+        else None,
     )
-    provider: Provider = (
-        preference.backend
-        if preference is not None and preference.backend is not None
-        else MANAGED_AGENTS.provider
-    )
-    model = effective_model(provider, preference.model if preference is not None else None)
     pin = (
         await mux_state.config_thread_pin(session, channel, retained_local)
         if retained_local
@@ -255,11 +266,17 @@ async def thread_follow(
     # Only toward a provider that can run here: an unavailable preference never
     # strands a conversation that still works where it is.
     try:
-        check_backend(
-            ConfigRevision.create(channel, 0, backend_selection(provider, model)),
-            providers=providers,
-        )
+        proposed = backend_selection(provider, model)
+        if agent_provider is not None:
+            # A proposed provider's key can live in another deployment. The
+            # switch preview validates its offer; this read only needs its route.
+            if provider not in providers:
+                raise BackendUnsupported("provider_not_configured")
+        else:
+            check_backend(ConfigRevision.create(channel, 0, proposed), providers=providers)
     except (BackendUnsupported, InvalidConfig):
+        if agent_provider is not None:
+            raise
         return None
     return ThreadFollow("stays" if shared else "moved", provider, model)
 
@@ -274,6 +291,8 @@ async def effective_thread_backend(
     caller_id: str | None,
     agent_id: uuid.UUID | None = None,
     daimon_record: bool = False,
+    agent_provider: Provider | None = None,
+    agent_model: str | None = None,
 ) -> Provider:
     """Honor the retained shared/caller binding before the current channel selection.
 
@@ -319,6 +338,9 @@ async def effective_thread_backend(
         daimon_record=daimon_record,
     )
     if kept is not None:
+        providers = await configured_providers(session, tenant_id=tenant_id)
+        if agent_provider is not None and agent_provider not in providers:
+            providers = (*providers, agent_provider)
         follow = await thread_follow(
             session,
             tenant_id=tenant_id,
@@ -327,11 +349,15 @@ async def effective_thread_backend(
             bound_provider=kept.provider,
             bound_model=kept.model,
             shared=False,
-            providers=await configured_providers(session, tenant_id=tenant_id),
+            providers=providers,
             thread=picked,
             retained_local=kept.local,
+            agent_provider=agent_provider,
+            agent_model=agent_model,
         )
         return follow.provider if follow is not None else kept.provider
+    if picked is None and agent_provider is not None:
+        return agent_provider
     revision = (
         picked.consent
         if picked is not None

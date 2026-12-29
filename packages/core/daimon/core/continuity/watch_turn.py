@@ -10,10 +10,11 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import UTC, datetime
+from typing import Literal
 
 from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
-from daimon.core.stores.domain import TaskContinuationRow
+from daimon.core.stores.domain import TaskContinuationRow, WatchRow
 from daimon.core.stores.turn_origins import get_active_origin
 from daimon.core.stores.watches import (
     get_firing,
@@ -30,6 +31,11 @@ from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn_origin import current_execution_origin_id
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+def watch_delivery_scope(watch: WatchRow) -> Literal["dm", "new_thread", "thread"]:
+    """The watch delivery branch shared by dispatch and switch preview."""
+    return watch.delivery
 
 
 def read_report_policy(policy: ToolSafetyPolicy) -> ToolSafetyPolicy:

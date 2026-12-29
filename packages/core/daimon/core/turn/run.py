@@ -74,6 +74,7 @@ from daimon.core.output_runtime import (
     ArtifactOutputRuntime,
     OutputRuntime,
 )
+from daimon.core.provider_switch_rules import wake_profile_supported
 from daimon.core.repo_memory import (
     MemoryState,
     record_memory_prefix,
@@ -230,7 +231,7 @@ from daimon.core.turn.unattended import (
     native_owner_gate,
     provider_origin,
     refuse_ungated_confirmation,
-    require_native_unattended_capabilities,
+    require_unattended_work,
     session_gate,
 )
 from daimon.core.turn.unattended_capabilities import (
@@ -3193,7 +3194,24 @@ async def run_prepared_turn_impl(
 
                     if (
                         managed
-                        or ((job_row is not None or watch_row is not None) and not selfhosted)
+                        or (
+                            job_row is not None
+                            and not wake_profile_supported(
+                                revision.profile
+                                if revision is not None
+                                else MANAGED_AGENTS.profile_id,
+                                "job_finished",
+                            )
+                        )
+                        or (
+                            watch_row is not None
+                            and not wake_profile_supported(
+                                revision.profile
+                                if revision is not None
+                                else MANAGED_AGENTS.profile_id,
+                                "watch_report",
+                            )
+                        )
                     ) and not gateable:
                         # An unreadable unattended session cannot be constrained.
                         raise AdmissionDenied(reason="backend_unsupported")
@@ -3320,9 +3338,10 @@ async def run_prepared_turn_impl(
                             )
 
                             def native_check() -> None:
-                                require_native_unattended_capabilities(
+                                require_unattended_work(
                                     prepared._native_spec,  # pyright: ignore[reportPrivateUsage]
                                     profile_id=native_profile,
+                                    reason="routine",
                                     gated=native_gated,
                                     sandbox=native_policy.allow_builtins,
                                 )

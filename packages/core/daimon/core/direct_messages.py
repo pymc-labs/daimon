@@ -47,6 +47,11 @@ from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.output_runtime import OutputRuntime
 from daimon.core.permissions import limited_among, limited_ids
 from daimon.core.platform_words import words_for
+from daimon.core.provider_switch_rules import (
+    dm_owner_binding_available,
+    dm_turn_profile_supported,
+    require_private_job_provider,
+)
 from daimon.core.routine_sandbox import RoutineSandbox
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.session_fence_retry import FenceUnavailable, retry_fences, try_fence_or_busy
@@ -107,7 +112,6 @@ from daimon.core.turn.termination import TerminationReason
 from daimon.core.turn.unattended import dm_private_run, dm_routine_sandbox, is_provider_turn
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_origin import render_turn_origin, turn_origin
-from mux.profiles import MANAGED_AGENTS
 from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -1532,18 +1536,16 @@ async def _run_dm_fire(
             # gated at the host (`run_prepared_turn`); a watch's read-only turn needs
             # Managed Agents or a self-hosted harness, which the host gates the same way.
             provider = is_provider_turn(admission) and watch_row is None
-            if provider and dm_private_run.get():
-                raise AdmissionDenied(reason="backend_unsupported")
+            if dm_private_run.get():
+                require_private_job_provider(native=provider)
             revision = admission.backend_revision
             hosted = provider or (
                 watch_row is not None
                 and revision is not None
                 and revision.profile == SELFHOSTED_LOOP.profile_id
             )
-            if (
-                revision is not None
-                and revision.profile != MANAGED_AGENTS.profile_id
-                and not hosted
+            if revision is not None and not dm_turn_profile_supported(
+                revision.profile, hosted=hosted
             ):
                 raise DirectMessageAccessRevoked(MANAGED_AGENTS_ONLY, message=MANAGED_AGENTS_ONLY)
             if provider:
@@ -1587,7 +1589,11 @@ async def _run_dm_fire(
                         MANAGED_AGENTS_ONLY,
                         message="DM routines require a gateable Managed Agents runtime.",
                     ) from error
-            if relay is not None and open_dm is not None and not hosted:
+            if (
+                relay is not None
+                and open_dm is not None
+                and dm_owner_binding_available(hosted=hosted)
+            ):
                 admission = await _with_owner_dm(
                     deps, admission, relay, open_dm, tenant_id=tenant_id
                 )

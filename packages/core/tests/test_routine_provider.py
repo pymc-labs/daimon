@@ -56,3 +56,19 @@ async def test_a_thread_that_kept_claude_keeps_its_routine_on_claude(
     )
     provider = await place_provider(db_session, row, platform="discord")
     assert provider == DEFAULT_BACKEND, f"the thread's kept Claude wins: {provider}"
+    assert (
+        await place_provider(db_session, row, platform="discord", agent_provider="gemini")
+        == DEFAULT_BACKEND
+    )
+
+
+async def test_proposed_agent_provider_replaces_only_the_agent_fallback(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    row = await make_routine(db_session, tenant=tenant)
+    assert await place_provider(db_session, row, platform="discord") == DEFAULT_BACKEND
+    assert (
+        await place_provider(db_session, row, platform="discord", agent_provider="gemini")
+        == "gemini"
+    )

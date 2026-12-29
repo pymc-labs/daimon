@@ -1574,10 +1574,9 @@ async def bind_session_impl(
         if admission.shared_owner is not None and admission.backend_revision_origin == "agent":
             # A shared thread's agent copy, environment and session are its owner's;
             # each asker's own MCP credential is minted from the admission.
-            from daimon.core.turn.runtimes import shares_agent_threads
+            from daimon.core.turn.runtimes import require_shared_agent_thread
 
-            if not shares_agent_threads(profile):
-                raise AdmissionDenied(reason="backend_unsupported")
+            require_shared_agent_thread(profile, shared=True, agent_choice=True)
             request = replace(request, scope=owner_turn_scope(scope, str(admission.shared_owner)))
         request, runtimes = scope_channel_runtimes(request)
 

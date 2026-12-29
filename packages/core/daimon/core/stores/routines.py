@@ -31,6 +31,7 @@ from daimon.core.private_job_words import (
     private_destination_refusal,
     private_platform_refusal,
 )
+from daimon.core.provider_switch_rules import private_job_provider_allowed
 from daimon.core.routine_files import OUTBOX_FILES, PREFIX, plain_payload
 from daimon.core.routine_move import routine_never_fired
 from daimon.core.stores import connection_run_asks, locked_batch_ids
@@ -171,12 +172,10 @@ async def _private_can_run(
         raise StoreError(refusal)
     if destination_kind != "dm" or destination_id != owner:
         raise StoreError(private_destination_refusal(destination_id))
-    if (
-        await agent_native_provider(
-            session, tenant_id=tenant_id, agent_id=agent_id, agent_name=agent_name
-        )
-        is not None
-    ):
+    provider = await agent_native_provider(
+        session, tenant_id=tenant_id, agent_id=agent_id, agent_name=agent_name
+    )
+    if not private_job_provider_allowed(native=provider is not None):
         raise StoreError(PRIVATE_PROVIDER_REFUSAL)
 
 
