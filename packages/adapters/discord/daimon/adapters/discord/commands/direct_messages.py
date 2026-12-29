@@ -171,7 +171,7 @@ _UNCHECKED_NOTICE = (
     "I can't check who answers you here right now.\n\nPress Change to see who you can talk to."
 )
 _REMIND_SECONDS = 2.0
-"""The most a reminder may delay a reply; one that takes longer is posted below it."""
+"""The most a card may delay a reply while the person's other servers are asked."""
 _TOO_FAST_NOTICE = "That was a lot of changes at once.\n\nTry again in a minute."
 _RESTARTING_NOTICE = "Daimon is restarting.\n\nTry again in a minute."
 _NOBODY_NOTICE = "No agent can answer your DMs right now.\n\nAsk an admin to check your access."
@@ -305,8 +305,8 @@ class DirectMessageCog(commands.Cog):
         self._moves: dict[tuple[int, int], _Move] = {}
         #: Stops the reply under way in each conversation, as its Stop button does.
         self._stops: dict[tuple[int, int], asyncio.Event] = {}
-        #: Reminders still asking the person's other servers.
-        self._reminders: set[asyncio.Task[None]] = set()
+        #: Cards still waiting for the person's other servers, by conversation scope.
+        self._cards_due: dict[str, asyncio.Task[None]] = {}
         self._buckets: TTLCache[int, tuple[float, float]] = TTLCache[int, tuple[float, float]](
             10_000, 300
         )
@@ -316,8 +316,8 @@ class DirectMessageCog(commands.Cog):
     async def cog_unload(self) -> None:
         self._unloaded = True
         self._bursts.stop()
-        for reminder in self._reminders:
-            reminder.cancel()
+        for card in self._cards_due.values():
+            card.cancel()
         for pending in self._pending.values():
             if pending.view is not None:
                 pending.view.complete()
@@ -574,28 +574,27 @@ class DirectMessageCog(commands.Cog):
             return None
         # With one server there is nothing to tell apart, so its answer comes alone.
         several = len({choice.tenant.id for choice in candidates}) > 1
-        for tenant in by_choice:
-            several = several or bool(await self._usable_agents(tenant, message.author.id))
+        show = several or (None if by_choice else False)
         if len(candidates) == 1:
             only = candidates[0]
             if only.admission is not None:
                 if tried is not None:
                     tried.append(only.tenant.id)
                 return await self._start(
-                    message, only.tenant, only.admission, expected_scope_id=None, show=several
+                    message, only.tenant, only.admission, expected_scope_id=None, show=show
                 )
-        return await self._offer(message, candidates, several=several)
+        return await self._offer(message, candidates, show=show)
 
     async def _offer(
         self,
         message: discord.Message | _DmRequest,
         candidates: list[_Choice],
         *,
-        several: bool,
+        show: bool | None,
     ) -> _PendingSelection:
         """Post a selector of servers or agents; a click starts the chosen conversation.
 
-        `several` when the person may DM agents of more than one server: name the server."""
+        `show` is `_start`'s. The rows name their server unless it is surely the only one."""
         key = (message.author.id, message.channel.id)
         pending = _PendingSelection(message, monotonic() + SELECTION_SECONDS)
         self._pending[key] = pending
@@ -639,7 +638,7 @@ class DirectMessageCog(commands.Cog):
                 found.admission,
                 expected_scope_id=None,
                 remember_pick=found.remember,
-                show=several,
+                show=show,
             )
             if started is not None:
                 pending.started_scope_id = started.scope_id
@@ -678,7 +677,7 @@ class DirectMessageCog(commands.Cog):
             if choice.agent is None:
                 label = server_name
             else:
-                label = f"{choice.agent} in {server_name}" if several else choice.agent
+                label = choice.agent if show is False else f"{choice.agent} in {server_name}"
             servers.append((choice.value, label))
 
         def expire() -> None:
@@ -721,9 +720,11 @@ class DirectMessageCog(commands.Cog):
         *,
         expected_scope_id: str | None,
         remember_pick: bool = False,
-        show: bool = True,
+        show: bool | None = True,
     ) -> DirectMessageRow | None:
-        """Start the conversation in place of `expected_scope_id`, and `show` who answers it."""
+        """Start the conversation in place of `expected_scope_id`, and `show` who answers it.
+
+        `show` None when another server might answer them too: only if it does."""
         conversation = await start_cold_dm(
             self.bot.runtime.turn_deps,
             admission,
@@ -734,7 +735,9 @@ class DirectMessageCog(commands.Cog):
             expected_scope_id=expected_scope_id,
             remember_pick=remember_pick,
         )
-        if conversation is not None and show:
+        if conversation is not None and show is None:
+            await self._show_if_several(message, conversation, at=datetime.now(UTC))
+        elif conversation is not None and show:
             try:
                 await message.channel.send(
                     view=await self._identity_card(conversation),
@@ -801,10 +804,7 @@ class DirectMessageCog(commands.Cog):
         return False
 
     async def _remind(self, message: discord.Message, conversation: DirectMessageRow) -> None:
-        """Show who answers, when the person is back after a while.
-
-        Above the reply, unless asking their other servers takes over `_REMIND_SECONDS`:
-        then the reply goes on, and the card follows once they have answered."""
+        """Show someone with several servers who answers, when they are back after a while."""
         now = discord.utils.snowflake_time(message.id)
         previous = [
             discord.utils.snowflake_time(int(seen))
@@ -813,15 +813,36 @@ class DirectMessageCog(commands.Cog):
         ]
         if not reminder_due(previous, shown_at=conversation.card_shown_at, now=now):
             return
-        reminder = asyncio.create_task(self._show_reminder(message, conversation, at=now))
-        self._reminders.add(reminder)
-        reminder.add_done_callback(self._reminders.discard)
-        await asyncio.wait({reminder}, timeout=_REMIND_SECONDS)
+        await self._show_if_several(message, conversation, at=now)
 
-    async def _show_reminder(
-        self, message: discord.Message, conversation: DirectMessageRow, *, at: datetime
+    async def _show_if_several(
+        self,
+        message: discord.Message | _DmRequest,
+        conversation: DirectMessageRow,
+        *,
+        at: datetime,
     ) -> None:
-        """Post the reminder to someone with several servers, unless the chat was replaced.
+        """Show who answers if the person has another server too, above the reply.
+
+        When asking takes over `_REMIND_SECONDS` the reply goes on without waiting, and the
+        card follows once the servers have answered."""
+        scope = conversation.scope_id
+        if scope in self._cards_due:
+            return
+        self._cards_due[scope] = card = asyncio.create_task(
+            self._ask_then_show(message, conversation, at=at)
+        )
+        card.add_done_callback(lambda _: self._cards_due.pop(scope, None))
+        await asyncio.wait({card}, timeout=_REMIND_SECONDS)
+
+    async def _ask_then_show(
+        self,
+        message: discord.Message | _DmRequest,
+        conversation: DirectMessageRow,
+        *,
+        at: datetime,
+    ) -> None:
+        """Ask the other servers, then post the card unless the chat was replaced meanwhile.
 
         The check is recorded for everyone, so the servers are asked once a window."""
         try:

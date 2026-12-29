@@ -15,6 +15,7 @@ from daimon.adapters.discord.commands.cold_dm_views import ChangeButton, identit
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import AgentRef
 from daimon.core.dm_access import DmAgent
+from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.membership import Membership
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import mark_card_shown, set_dm_agent_name, set_dm_enabled
@@ -680,13 +681,51 @@ async def test_new_keeps_the_agent_in_a_server_with_no_default(real_dm):
     assert await answering(real_dm.factory) == "daimon"
 
 
-async def test_a_first_dm_names_who_answers_when_another_server_has_no_default(real_dm):
-    """That server starts nothing by itself, but Change offers it."""
+@pytest.mark.parametrize("default", ["none", "refuses"])
+async def test_a_first_dm_names_who_answers_when_another_server_starts_none(real_dm, default):
+    """The first server starts nothing by itself, but Change offers its agent maya."""
+    await _second_server(real_dm)
+    if default == "none":
+        await _no_default(real_dm, 0)
+    else:
+        async with real_dm.factory.begin() as session:
+            await set_feature_value(
+                session,
+                tenant_id=real_dm.tenants[0].id,
+                target=FeatureTarget("agent", agent_id="ag_private_0"),
+                key="direct_messages",
+                value="off",
+                set_by=None,
+                surface="chat",
+            )
+    msg = await _talking(real_dm)
+    assert _cards(msg) == [f"You're talking to **daimon** in **{SECOND}**"]
+    assert answers(msg) == ["private answer"], "and it is answered without being asked where"
+
+
+@pytest.mark.parametrize("listing", ["fails", "slow"])
+async def test_a_first_dm_is_answered_whatever_the_other_server_does(real_dm, monkeypatch, listing):
+    monkeypatch.setattr(module, "_REMIND_SECONDS", 0.05)
     await _second_server(real_dm)
     await _no_default(real_dm, 1)
-    msg = await _talking(real_dm)
-    assert _cards(msg) == [f"You're talking to **daimon** in **{FIRST}**"]
-    assert answers(msg) == ["private answer"], "and it is answered without being asked where"
+    answer_late, list_agents = asyncio.Event(), module.list_dm_agents
+
+    async def listed(session, **kwargs):
+        if listing == "fails":
+            raise MAResolverMissError("agents unavailable")
+        await answer_late.wait()
+        return await list_agents(session, **kwargs)
+
+    monkeypatch.setattr(module, "list_dm_agents", listed)
+    async with hang_limit("the first answer"):
+        msg = await _talking(real_dm)
+    assert answers(msg) == ["private answer"] and not _cards(msg)
+    if listing == "slow":
+        (card,) = real_dm.cog._cards_due.values()
+        answer_late.set()
+        async with hang_limit("the card"):
+            await card
+        assert _cards(msg) == [f"You're talking to **daimon** in **{FIRST}**"]
 
 
 @pytest.mark.parametrize("servers", [1, 2])
@@ -729,22 +768,32 @@ async def _back_with_a_slow_second_server(real_dm, monkeypatch):
 
 async def test_a_slow_server_delays_the_reminder_and_not_the_reply(real_dm, monkeypatch):
     returning, answer_late = await _back_with_a_slow_second_server(real_dm, monkeypatch)
-    (reminder,) = real_dm.cog._reminders
+    (reminder,) = real_dm.cog._cards_due.values()
+    before = (await active(real_dm)).model_copy(update={"recent_message_ids": []})
+    await real_dm.cog._remind(returning, before)  # sent again, after a refused turn
+    waiting = {reminder, *real_dm.cog._cards_due.values()}
     answer_late.set()
     async with hang_limit("the reminder"):
-        await reminder
-    assert _cards(returning) == [f"You're talking to **daimon** in **{FIRST}**"]
+        await asyncio.wait(waiting)
+    assert _cards(returning) == [f"You're talking to **daimon** in **{FIRST}**"], "once"
     assert (await active(real_dm)).card_shown_at == discord.utils.snowflake_time(returning.id)
 
 
-async def test_a_late_reminder_does_not_name_an_agent_already_switched_from(real_dm, monkeypatch):
+@pytest.mark.parametrize("meanwhile", ["new", "unload"])
+async def test_a_late_reminder_is_not_posted_once_it_is_out_of_date(
+    real_dm, monkeypatch, meanwhile
+):
     returning, answer_late = await _back_with_a_slow_second_server(real_dm, monkeypatch)
-    (reminder,) = real_dm.cog._reminders
-    await real_dm.cog.new.callback(real_dm.cog, interaction(channel=returning.channel))
+    (reminder,) = real_dm.cog._cards_due.values()
+    if meanwhile == "new":
+        await real_dm.cog.new.callback(real_dm.cog, interaction(channel=returning.channel))
+    else:
+        await real_dm.cog.cog_unload()
     answer_late.set()
     async with hang_limit("the reminder"):
-        await reminder
-    assert len(_cards(returning)) == 1, "only the new conversation's own card"
+        await asyncio.wait({reminder})
+    own = 1 if meanwhile == "new" else 0  # the new conversation's own card
+    assert len(_cards(returning)) == own
 
 
 async def test_a_card_that_fails_does_not_fail_the_switch(real_dm):

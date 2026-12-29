@@ -38,7 +38,9 @@ name and audits the change.
 The web app sets it through the same writer.
 <!-- /knowledge -->
  Once the server has rules or
-narrower grants, clearing it does not stop cold DMs: turn DMs off for that.
+narrower grants, clearing it does not stop cold DMs. On Discord, a member can
+also still start a chat there through **Change**. To stop private chats, turn DMs
+off.
 
 A Slack or Teams DM belongs to one workspace, so a cold DM there starts at
 once with the agent chosen below. An admin can turn DMs off on any platform. With no default, rules or narrower grants, Slack sends the
