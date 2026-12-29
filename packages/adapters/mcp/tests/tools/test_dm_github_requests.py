@@ -172,7 +172,11 @@ async def test_a_member_reads_which_admin_step_is_needed_and_no_admin_is_asked(d
     assert list(dm.cards) == ["9101"], "whoever asks for one"
 
 
-async def test_a_member_whose_agent_has_the_repo_goes_on_at_once(dm: Dm) -> None:
+@pytest.mark.parametrize("place", ["direct message", "thread"])
+async def test_a_member_whose_agent_has_the_repo_goes_on_at_once(dm: Dm, place: str) -> None:
+    if place == "thread":
+        async with dm.runtime.session_factory.begin() as session:
+            await session.execute(text("UPDATE turn_origins SET thread_id = '555'"))
     await connect(dm, granted=True)
     await link(dm)
     result = await dm.ask()

@@ -11,6 +11,7 @@ from time import monotonic
 from typing import Any, Literal
 from weakref import WeakValueDictionary
 
+import aiohttp
 import anthropic
 import structlog
 from cachetools import TTLCache
@@ -1491,7 +1492,7 @@ class DirectMessageCog(commands.Cog):
                 # Its wake never runs again. A restart that no card shows is told here.
                 if turns.is_drain_cancel() and not closed_card.is_set():
                     said = notice_card(DM_RESTARTED_TEXT, title=TURN_RESTARTED_TITLE)
-                    with contextlib.suppress(discord.HTTPException):
+                    with contextlib.suppress(discord.HTTPException, aiohttp.ClientError, OSError):
                         await self._post(request, said)
                 raise
 

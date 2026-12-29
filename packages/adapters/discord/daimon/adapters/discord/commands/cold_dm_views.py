@@ -231,10 +231,10 @@ class AgentPicker(CardView):
         await self._draw(interaction)
 
     async def _draw(self, interaction: discord.Interaction) -> None:
-        """Put the form on its message: as the bot once the press is too old to change it."""
+        """Put the form on its message: as the bot once the press can no longer change it."""
         try:
             await interaction.response.edit_message(view=self, allowed_mentions=_NONE)
-        except discord.HTTPException:
+        except (discord.HTTPException, discord.InteractionResponded):
             if self.message is None:
                 raise
             await self.message.edit(view=self, allowed_mentions=_NONE)

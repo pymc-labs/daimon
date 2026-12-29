@@ -763,7 +763,7 @@ async def tell_lapsed_reminders(
         )
         with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
             await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
-                channel=row.parent_channel_id, **notice_fields(text)
+                channel=row.parent_channel_id, **notice_fields(text, neutral=True)
             )
 
 

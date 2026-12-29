@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from daimon.adapters.slack.agent_setup.github_requests import handle_action, update_requester_card
+from daimon.adapters.slack.blockkit import NEUTRAL_COLOR
 from daimon.adapters.slack.credential_submissions import run_env_credential_submission
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.continuity.wakes import enqueue_wake
@@ -266,6 +267,8 @@ async def test_queued_work_of_a_replaced_conversation_never_runs(
     if reason == "timer":
         [told] = said
         assert "A reminder from an earlier conversation is due:\n“fix the footer”" in told
+        [card] = scene.posted()[-1]["attachments"]
+        assert card["color"] == NEUTRAL_COLOR, "news, not an error"
     else:
         assert said == []
     assert await waiting(chat) == 0, "and nothing waits for it to come back"

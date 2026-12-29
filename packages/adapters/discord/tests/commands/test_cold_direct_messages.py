@@ -838,9 +838,9 @@ async def test_expired_selector_requests_new_message_and_cleans_pending(
     )
 
 
-@pytest.mark.parametrize("outage", [False, True], ids=["late press", "both edits refused"])
+@pytest.mark.parametrize("failure", ["late press", "both edits refused", "after its answer"])
 async def test_a_failed_press_on_the_question_leaves_it_open(
-    db_session_factory, monkeypatch, outage
+    db_session_factory, monkeypatch, failure
 ):
     """A message waits for the answer, so the question must go on taking one."""
     cog, tenants, _fetch, reply = await setup(db_session_factory, monkeypatch, count=2)
@@ -852,11 +852,14 @@ async def test_a_failed_press_on_the_question_leaves_it_open(
     click = interaction(form.message.id, channel=msg.channel)
     refused = discord.HTTPException(SimpleNamespace(status=404, reason="Not Found"), "too late")
     click.response.edit_message.side_effect = refused
-    if outage:
-        screen.refuse = refused
-        with pytest.raises(discord.HTTPException):
-            await servers.callback(click)
-        screen.refuse = None
+    if failure != "late press":
+        if failure == "after its answer":
+            click.response.edit_message.side_effect = discord.InteractionResponded(click)
+        else:
+            screen.refuse = refused
+            with pytest.raises(discord.HTTPException):
+                await servers.callback(click)
+            screen.refuse = None
         await form.on_error(click, refused, servers)
         assert "Something went wrong. Try that again." in screen.said()[-1]
         assert len(labels(screen.view())) == 2, "as it was first asked"
