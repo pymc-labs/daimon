@@ -24,6 +24,7 @@ from daimon.testing.provider_fixtures import (
     ScenarioFixture,
 )
 from daimon.testing.provider_replay import Backend, Object, SourcePin
+from mux.drivers.gemini import BASE_AGENT
 from pydantic import JsonValue, TypeAdapter
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -219,7 +220,7 @@ def native_turn(
         frames.append(event("turn.completed", "end"))
     else:
         request = {
-            "agent": "antigravity-preview-05-2026",
+            "agent": BASE_AGENT,
             "agent_config": {"type": "antigravity", "model": "gemini-3.8-flash"},
             "environment": {"type": "remote", "sources": []},
             "tools": [],
