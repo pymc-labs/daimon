@@ -14,14 +14,19 @@ from daimon.core.stores.github_access_requests import get_request, record_delive
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from packages.adapters.slack.tests.conftest import FakeSlackWebClient
 from packages.adapters.slack.tests.harness import build_slack_runtime
 
 
 @pytest.mark.parametrize("decision", ["approve", "connect", "decline"])
 @pytest.mark.parametrize("surface", ["modal", "requester", "new_admin"])
 async def test_person_wait_admin_action_uses_existing_private_refusal(
-    committing_sessionmaker, fake_slack_web_client, decision: str, surface: str
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: FakeSlackWebClient,
+    decision: str,
+    surface: str,
 ) -> None:
     runtime = build_slack_runtime(Fernet.generate_key().decode(), committing_sessionmaker)
     async with committing_sessionmaker.begin() as session:
@@ -72,7 +77,7 @@ async def test_person_wait_admin_action_uses_existing_private_refusal(
             {"id": request.id},
         )
     fake_slack_web_client.mock.clear()
-    fake_slack_web_client.mock.get(
+    fake_slack_web_client.mock.get(  # pyright: ignore[reportUnknownMemberType]
         re.compile(r"https://slack\.com/api/users\.info.*"),
         payload={
             "ok": True,
@@ -86,9 +91,14 @@ async def test_person_wait_admin_action_uses_existing_private_refusal(
         },
         repeat=True,
     )
-    fake_slack_web_client.mock.post(
+    fake_slack_web_client.mock.post(  # pyright: ignore[reportUnknownMemberType]
         "https://slack.com/api/chat.postEphemeral",
         payload={"ok": True, "message_ts": "123.789"},
+        repeat=True,
+    )
+    fake_slack_web_client.mock.post(  # pyright: ignore[reportUnknownMemberType]
+        "https://slack.com/api/views.update",
+        payload={"ok": True, "view": {"id": "V1"}},
         repeat=True,
     )
     payload = {
@@ -120,11 +130,11 @@ async def test_person_wait_admin_action_uses_existing_private_refusal(
     ]
     if surface == "requester":
         assert len(posted) == 1 and not updated
-        assert "This request isn't waiting for an admin." in str(posted[0].kwargs)
-        assert "123.0" in str(posted[0].kwargs)
+        assert "This request isn't waiting for an admin." in str(posted[0])
+        assert "123.0" in str(posted[0])
     else:
         assert len(updated) == 1 and not posted
-        assert "This request isn't waiting for an admin." in str(updated[0].kwargs)
+        assert "This request isn't waiting for an admin." in str(updated[0])
     assert all(not url.path.endswith("/chat.postMessage") for _, url in calls)
     assert all(not url.path.endswith("/chat.update") for _, url in calls)
     async with committing_sessionmaker() as session:

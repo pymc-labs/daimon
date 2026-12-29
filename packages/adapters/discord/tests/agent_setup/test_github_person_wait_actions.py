@@ -14,6 +14,7 @@ from daimon.core.discord_card import component_text
 from daimon.core.stores.github_access_requests import get_request, record_delivery, request_access
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 def _said(kwargs: Mapping[str, Any]) -> str:
@@ -23,7 +24,7 @@ def _said(kwargs: Mapping[str, Any]) -> str:
 @pytest.mark.parametrize("action", ["approve", "connect", "decline"])
 @pytest.mark.parametrize("surface", ["shared", "requester"])
 async def test_person_wait_admin_action_acknowledges_without_editing_card(
-    committing_sessionmaker, action: str, surface: str
+    committing_sessionmaker: async_sessionmaker[AsyncSession], action: str, surface: str
 ) -> None:
     async with committing_sessionmaker.begin() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id="123")
@@ -67,7 +68,11 @@ async def test_person_wait_admin_action_acknowledges_without_editing_card(
         id=99,
         guild_permissions=SimpleNamespace(administrator=True, manage_guild=True),
     )
-    guild = SimpleNamespace(owner_id=1, get_member=lambda _id: member)
+
+    def get_member(_id: int) -> SimpleNamespace:
+        return member
+
+    guild = SimpleNamespace(owner_id=1, get_member=get_member)
     interaction = MagicMock()
     interaction.data = {
         "custom_id": f"github_request:{request.id}:{action}"
@@ -86,11 +91,13 @@ async def test_person_wait_admin_action_acknowledges_without_editing_card(
     assert await module.handle_request_card(interaction, runtime)  # type: ignore[arg-type]
     if surface == "shared":
         interaction.response.defer.assert_awaited_once()
+        assert interaction.edit_original_response.await_args is not None
         assert "This request isn't waiting for an admin." in _said(
             interaction.edit_original_response.await_args.kwargs
         )
         interaction.followup.send.assert_not_awaited()
     else:
+        assert interaction.response.send_message.await_args is not None
         assert "This request isn't waiting for an admin." in _said(
             interaction.response.send_message.await_args.kwargs
         )
