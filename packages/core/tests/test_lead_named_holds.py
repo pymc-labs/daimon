@@ -11,6 +11,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+import pytest_asyncio
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from cryptography.fernet import Fernet
@@ -37,6 +38,13 @@ from daimon.core.stores.lead_intake import (
     count_named_holds_for_user,
     erase_named_holds_for_user,
 )
+from daimon.testing.db import (
+    DatabasePreflight,
+    _create_schema_with_tables,  # pyright: ignore[reportPrivateUsage]
+    _drop_schema,  # pyright: ignore[reportPrivateUsage]
+    _new_schema_name,  # pyright: ignore[reportPrivateUsage]
+    build_test_engine,
+)
 from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_tenant
 from daimon.testing.hang_limit import hang_limit
@@ -46,8 +54,54 @@ from sqlalchemy import Connection, and_, case, delete, func, or_, select, text, 
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError, NoResultFound
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.pool import NullPool
 
 from .conftest import wait_for_pg_blocker
+
+
+@pytest_asyncio.fixture
+async def ddl_engine(db_preflight: DatabasePreflight) -> AsyncIterator[AsyncEngine]:
+    """Run committed migration DDL in a schema owned only by this test."""
+    schema = _new_schema_name("f")  # pyright: ignore[reportPrivateUsage]
+    engine = build_test_engine(db_preflight.url, schema, poolclass=NullPool)
+    try:
+        await _create_schema_with_tables(engine, schema)  # pyright: ignore[reportPrivateUsage]
+        try:
+            yield engine
+        finally:
+            await _drop_schema(engine, schema)  # pyright: ignore[reportPrivateUsage]
+    finally:
+        await engine.dispose()
+
+
+async def _catalog(engine: AsyncEngine, schema: str) -> tuple[tuple[str, ...], ...]:
+    """Names and definitions of the shared schema's tables, triggers, and functions."""
+    statements = (
+        "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = :schema AND c.relkind IN ('r', 'p') ORDER BY c.relname",
+        "SELECT c.relname || '.' || t.tgname || ':' || pg_get_triggerdef(t.oid) "
+        "FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = :schema AND NOT t.tgisinternal ORDER BY c.relname, t.tgname",
+        "SELECT p.proname || ':' || pg_get_functiondef(p.oid) "
+        "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+        "WHERE n.nspname = :schema ORDER BY p.proname, p.oid",
+    )
+    async with engine.connect() as connection:
+        listings = []
+        for sql in statements:
+            listings.append(
+                tuple((await connection.execute(text(sql), {"schema": schema})).scalars())
+            )
+        return tuple(listings)
+
+
+@pytest_asyncio.fixture(scope="module", autouse=True)
+async def shared_schema_unchanged(db_engine: AsyncEngine, db_schema: str) -> AsyncIterator[None]:
+    """All tests in this file leave the worker's shared DDL catalog untouched."""
+    before = await _catalog(db_engine, db_schema)
+    yield
+    assert await _catalog(db_engine, db_schema) == before
 
 
 def test_capture_has_no_product_callers() -> None:
@@ -387,13 +441,10 @@ async def test_capture_refuses_undeliverable_mail_without_changing_its_ledger(
         assert await session.scalar(select(func.count()).select_from(LeadNamedHold)) == 0
 
 
-@pytest.mark.fresh_schema
-async def test_named_hold_table_refuses_an_empty_recipient_list(
-    db_nullpool_engine: AsyncEngine, db_clean: None
-) -> None:
-    async with db_nullpool_engine.begin() as connection:
+async def test_named_hold_table_refuses_an_empty_recipient_list(ddl_engine: AsyncEngine) -> None:
+    async with ddl_engine.begin() as connection:
         await connection.run_sync(_install_named_hold_migration)
-    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    sessions = async_sessionmaker(ddl_engine, expire_on_commit=False)
     async with sessions() as session, session.begin():
         tenant = await make_tenant(session)
         session.add(
@@ -463,19 +514,18 @@ async def test_named_hold_erasure_belongs_to_recipients(
         assert "shared" in store.open(row.encrypted_link)
 
 
-@pytest.mark.fresh_schema
 @pytest.mark.parametrize("first", ["ordinary", "named"])
 async def test_main_accept_and_named_capture_cannot_both_represent_a_source(
-    db_nullpool_engine: AsyncEngine, db_clean: None, first: str
+    ddl_engine: AsyncEngine, first: str
 ) -> None:
     """`IntakeStore.accept` is the real acceptance path, unchanged from main."""
-    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    sessions = async_sessionmaker(ddl_engine, expire_on_commit=False)
     async with sessions() as session, session.begin():
         tenant = await make_tenant(session)
     store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
     config = _config()
     await store.configure(config, {"hubspot_access_token": "synthetic"})
-    async with db_nullpool_engine.begin() as connection:
+    async with ddl_engine.begin() as connection:
         await connection.run_sync(_install_named_hold_migration)
     source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id=first)
     submission = LeadSubmission(
@@ -536,13 +586,12 @@ async def test_main_accept_and_named_capture_cannot_both_represent_a_source(
         ) == 1
 
 
-@pytest.mark.fresh_schema
 @pytest.mark.parametrize("prior_discovery", [False, True])
 @pytest.mark.parametrize("first", ["ordinary", "named"])
 async def test_workflow_claim_keeps_opposite_mail_decisions_in_one_order(
-    db_nullpool_engine: AsyncEngine, db_clean: None, prior_discovery: bool, first: str
+    ddl_engine: AsyncEngine, prior_discovery: bool, first: str
 ) -> None:
-    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    sessions = async_sessionmaker(ddl_engine, expire_on_commit=False)
     async with sessions() as session:
         tenant = await make_tenant(session)
         world = await make_world(
@@ -564,7 +613,7 @@ async def test_workflow_claim_keeps_opposite_mail_decisions_in_one_order(
     store = IntakeStore(sessions, fernet, tenant.id)
     config = _config()
     await store.configure(config, {"hubspot_access_token": "synthetic"})
-    async with db_nullpool_engine.begin() as connection:
+    async with ddl_engine.begin() as connection:
         await connection.run_sync(_install_named_hold_migration)
     source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="race")
     if prior_discovery:
@@ -662,20 +711,19 @@ async def test_workflow_claim_keeps_opposite_mail_decisions_in_one_order(
         ) == 1
 
 
-@pytest.mark.fresh_schema
 @pytest.mark.parametrize("prior_discovery", [False, True])
 @pytest.mark.parametrize("first", ["ordinary", "named"])
 async def test_source_lock_precedes_ledger_lock_without_a_workflow_claim(
-    db_nullpool_engine: AsyncEngine, db_clean: None, prior_discovery: bool, first: str
+    ddl_engine: AsyncEngine, prior_discovery: bool, first: str
 ) -> None:
-    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    sessions = async_sessionmaker(ddl_engine, expire_on_commit=False)
     async with sessions() as session, session.begin():
         tenant = await make_tenant(session)
     fernet = build_multifernet((Fernet.generate_key().decode(),))
     store = IntakeStore(sessions, fernet, tenant.id)
     config = _config()
     await store.configure(config, {"hubspot_access_token": "synthetic"})
-    async with db_nullpool_engine.begin() as connection:
+    async with ddl_engine.begin() as connection:
         await connection.run_sync(_install_named_hold_migration)
     source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="race")
     digest = store.digest_of(source)
@@ -775,12 +823,11 @@ async def test_source_lock_precedes_ledger_lock_without_a_workflow_claim(
         assert ordinary_count + hold_count == 1
 
 
-@pytest.mark.fresh_schema
 async def test_downgrade_refuses_undelivered_named_holds_before_dropping(
-    db_nullpool_engine: AsyncEngine, db_clean: None
+    ddl_engine: AsyncEngine,
 ) -> None:
     migration = load_migration("named_mail_holds")
-    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    sessions = async_sessionmaker(ddl_engine, expire_on_commit=False)
     async with sessions() as session, session.begin():
         tenant = await make_tenant(session)
     store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
@@ -791,7 +838,7 @@ async def test_downgrade_refuses_undelivered_named_holds_before_dropping(
     )
 
     # A fresh-schema test contains ORM tables but not migration triggers.
-    async with db_nullpool_engine.begin() as connection:
+    async with ddl_engine.begin() as connection:
         await connection.run_sync(_install_named_hold_migration)
     await store.capture_named_hold(config, source, "legal", ("8",))
 
@@ -800,24 +847,23 @@ async def test_downgrade_refuses_undelivered_named_holds_before_dropping(
             migration.downgrade()
 
     with pytest.raises(RuntimeError, match="undelivered"):
-        async with db_nullpool_engine.begin() as connection:
+        async with ddl_engine.begin() as connection:
             await connection.run_sync(downgrade)
     async with sessions() as session:
         assert await session.scalar(select(func.count()).select_from(LeadNamedHold)) == 1
 
 
-@pytest.mark.fresh_schema
 @pytest.mark.parametrize("last_state", ["sending", "refused"])
 async def test_downgrade_checks_each_delivery_and_keeps_tombstones(
-    db_nullpool_engine: AsyncEngine, db_clean: None, last_state: str
+    ddl_engine: AsyncEngine, last_state: str
 ) -> None:
-    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    sessions = async_sessionmaker(ddl_engine, expire_on_commit=False)
     async with sessions() as session, session.begin():
         tenant = await make_tenant(session)
     store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
     config = _config()
     await store.configure(config, {"hubspot_access_token": "synthetic"})
-    async with db_nullpool_engine.begin() as connection:
+    async with ddl_engine.begin() as connection:
         await connection.run_sync(_install_named_hold_migration)
     source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="downgrade"
@@ -836,12 +882,12 @@ async def test_downgrade_checks_each_delivery_and_keeps_tombstones(
 
     if last_state == "sending":
         with pytest.raises(RuntimeError, match="undelivered"):
-            async with db_nullpool_engine.begin() as connection:
+            async with ddl_engine.begin() as connection:
                 await connection.run_sync(downgrade)
         async with sessions() as session:
             assert await session.scalar(select(func.count()).select_from(LeadNamedHold)) == 1
     else:
-        async with db_nullpool_engine.begin() as connection:
+        async with ddl_engine.begin() as connection:
             await connection.run_sync(downgrade)
         async with sessions() as session:
             assert (
@@ -861,11 +907,8 @@ async def test_downgrade_checks_each_delivery_and_keeps_tombstones(
             )
 
 
-@pytest.mark.fresh_schema
-async def test_downgrade_waits_for_an_overlapping_capture(
-    db_nullpool_engine: AsyncEngine, db_clean: None
-) -> None:
-    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+async def test_downgrade_waits_for_an_overlapping_capture(ddl_engine: AsyncEngine) -> None:
+    sessions = async_sessionmaker(ddl_engine, expire_on_commit=False)
     async with sessions() as session, session.begin():
         tenant = await make_tenant(session)
     store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
@@ -873,7 +916,7 @@ async def test_downgrade_waits_for_an_overlapping_capture(
     await store.configure(config, {"hubspot_access_token": "synthetic"})
     pause_name = f"pause_named_hold_{uuid4().hex}"
     pause_key = uuid4().int % (2**63 - 1)
-    async with db_nullpool_engine.begin() as connection:
+    async with ddl_engine.begin() as connection:
         await connection.run_sync(_install_named_hold_migration)
         await connection.execute(
             text(f"""
@@ -900,8 +943,14 @@ async def test_downgrade_waits_for_an_overlapping_capture(
             with Operations.context(MigrationContext.configure(connection)):
                 migration.downgrade()
 
+        downgrade_ready = asyncio.Event()
+        downgrade_pid: int | None = None
+
         async def run_downgrade() -> None:
-            async with db_nullpool_engine.begin() as connection:
+            nonlocal downgrade_pid
+            async with ddl_engine.begin() as connection:
+                downgrade_pid = await connection.scalar(text("SELECT pg_backend_pid()"))
+                downgrade_ready.set()
                 await connection.run_sync(downgrade)
 
         capture: asyncio.Task[object] | None = None
@@ -915,6 +964,9 @@ async def test_downgrade_waits_for_an_overlapping_capture(
                 sessions, blocker=blocker_pid, work=capture, boundary="capture insert"
             )
             rollback = asyncio.create_task(run_downgrade())
+            async with hang_limit("downgrade connection starts"):
+                await downgrade_ready.wait()
+            assert downgrade_pid is not None
             waiting: str | None = None
 
             async def downgrade_waiting() -> bool:
@@ -923,7 +975,9 @@ async def test_downgrade_waits_for_an_overlapping_capture(
                     waiting = await watcher.scalar(
                         text("""
                             SELECT query FROM pg_stat_activity
-                            WHERE wait_event_type = 'Lock'
+                            WHERE pid = :pid AND datname = current_database()
+                              AND application_name = current_schema()
+                              AND wait_event_type = 'Lock'
                               AND (
                                 query LIKE 'LOCK TABLE lead_named_holds%'
                                 OR query LIKE 'DROP TRIGGER%'
@@ -931,7 +985,8 @@ async def test_downgrade_waits_for_an_overlapping_capture(
                                 OR query LIKE 'DROP TABLE%'
                               )
                             LIMIT 1
-                        """)
+                        """),
+                        {"pid": downgrade_pid},
                     )
                 return waiting is not None
 
@@ -946,18 +1001,17 @@ async def test_downgrade_waits_for_an_overlapping_capture(
         async with sessions() as session:
             assert await session.scalar(select(func.count()).select_from(LeadNamedHold)) == 1
     finally:
-        async with db_nullpool_engine.begin() as connection:
+        async with ddl_engine.begin() as connection:
             await connection.execute(text(f'DROP FUNCTION IF EXISTS "{pause_name}"() CASCADE'))
 
 
-@pytest.mark.fresh_schema
 async def test_main_scanner_submit_and_health_cannot_expose_a_named_hold(
-    db_nullpool_engine: AsyncEngine, db_clean: None
+    ddl_engine: AsyncEngine,
 ) -> None:
     """Use main's selection and the migration guard against a captured row."""
-    async with db_nullpool_engine.begin() as connection:
+    async with ddl_engine.begin() as connection:
         await connection.run_sync(_install_named_hold_migration)
-    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    sessions = async_sessionmaker(ddl_engine, expire_on_commit=False)
     async with sessions() as session, session.begin():
         tenant = await make_tenant(session)
     store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
@@ -1031,14 +1085,13 @@ async def test_main_scanner_submit_and_health_cannot_expose_a_named_hold(
         assert ledger is not None and ledger.disposition == "expired"
 
 
-@pytest.mark.fresh_schema
 @pytest.mark.parametrize("disposition", ["expired", "discovered"])
 async def test_guard_also_drops_a_direct_submit_of_ordinary_expired_undecided_mail(
-    db_nullpool_engine: AsyncEngine, db_clean: None, disposition: str
+    ddl_engine: AsyncEngine, disposition: str
 ) -> None:
-    async with db_nullpool_engine.begin() as connection:
+    async with ddl_engine.begin() as connection:
         await connection.run_sync(_install_named_hold_migration)
-    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    sessions = async_sessionmaker(ddl_engine, expire_on_commit=False)
     async with sessions() as session, session.begin():
         tenant = await make_tenant(session)
     store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
@@ -1089,13 +1142,12 @@ async def test_guard_also_drops_a_direct_submit_of_ordinary_expired_undecided_ma
         )
 
 
-@pytest.mark.fresh_schema
 async def test_guard_checks_expiry_after_waiting_for_the_ledger_row(
-    db_nullpool_engine: AsyncEngine, db_clean: None
+    ddl_engine: AsyncEngine,
 ) -> None:
-    async with db_nullpool_engine.begin() as connection:
+    async with ddl_engine.begin() as connection:
         await connection.run_sync(_install_named_hold_migration)
-    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    sessions = async_sessionmaker(ddl_engine, expire_on_commit=False)
     async with sessions() as session, session.begin():
         tenant = await make_tenant(session)
     store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
