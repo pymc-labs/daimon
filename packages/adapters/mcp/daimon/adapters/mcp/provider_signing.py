@@ -77,7 +77,7 @@ def _refusal(refused: NotSent) -> SignedRefused:
 
 @dataclass(frozen=True)
 class ProviderDMJob:
-    """The one kind a verified credential with DM-job facts can name."""
+    """The signed connector's proof request for a provider DM fire."""
 
     routine_id: uuid.UUID
     execution_id: uuid.UUID
@@ -87,7 +87,7 @@ class ProviderDMJob:
 def classify_provider_dm_job(
     claims: Mapping[str, object], turn: RelayTurn | None, *, enabled: bool
 ) -> ProviderDMJob | SignedRefused | None:
-    """Classify DM facts once, before any receiving route chooses a caller."""
+    """Read DM facts for each signed connector request before choosing its caller."""
     if "dm_routine" not in claims:
         return None
     if not enabled or turn is None:
@@ -119,7 +119,6 @@ async def provider_caller(
     now: datetime,
     dm_facts: bool = False,
     pressed: PressedCall | None = None,
-    dm_job: ProviderDMJob | SignedRefused | None = None,
 ) -> SignedCaller:
     """Who the turn's own credential names, as a Claude session's credential would name them.
 
@@ -130,7 +129,7 @@ async def provider_caller(
     `pressed` is the call it is about to make. Raises `SignedRefused` for a turn that no
     Claude session could have.
     """
-    dm_job = classify_provider_dm_job(claims, turn, enabled=dm_facts) if dm_job is None else dm_job
+    dm_job = classify_provider_dm_job(claims, turn, enabled=dm_facts)
     if isinstance(dm_job, SignedRefused):
         raise dm_job
     if turn.shared:

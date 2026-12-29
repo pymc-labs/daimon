@@ -57,9 +57,10 @@ from daimon.core.mcp_identity import (
     SESSION_KIND_CLAIM,
     RelayBinding,
     SessionKind,
+    dm_routine_facts_shape,
     parse_door_binding,
     parse_session_receiver,
-    provider_dm_routine_facts_shape,
+    routine_fire_ids_shape,
 )
 from daimon.core.operator_tokens import OperatorScope
 from daimon.core.permissions import agent_permissions, effective_channel_rule
@@ -1057,11 +1058,10 @@ def registered_agent_claims_match(
             # value must be a bool, and no other credential kind may carry it.
             if type(claims.get(ROUTINE_STARTED_PRIVATE_CLAIM)) is bool:
                 expected.add(ROUTINE_STARTED_PRIVATE_CLAIM)
-            if dm_facts and provider_dm_routine_facts_shape(
-                row.surface == "provider_turn",
-                claims.get("routine_id"),
-                claims.get("execution_id"),
-                claims.get("dm_routine"),
+            if (
+                dm_facts
+                and routine_fire_ids_shape(claims.get("routine_id"), claims.get("execution_id"))
+                and dm_routine_facts_shape(claims.get("dm_routine"))
             ):
                 expected.add("dm_routine")
                 if claims.get(SESSION_KIND_CLAIM) == "private":

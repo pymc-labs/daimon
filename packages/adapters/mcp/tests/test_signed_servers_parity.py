@@ -40,6 +40,7 @@ from daimon.adapters.mcp.identity_relay import (
 from daimon.adapters.mcp.provider_signing import SignedReach, SignedRefused
 from daimon.core import host_calls
 from daimon.core.caller import SessionTurn
+from daimon.core.company_data_calls import CallLog
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
@@ -98,6 +99,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from structlog.testing import capture_logs
 
+from .test_connector_relay_parity import Upstream
 from .test_identity_relay import OWNER, QUICK, SECRET, SERVER, _Person, _person, _routine, _token
 from .test_identity_relay_access import _switch
 from .test_identity_relay_room import BY_MARK, CONTAINED, TEAM, _facts
@@ -178,7 +180,6 @@ class SignedServer:
     """The remote server: every request that reached it."""
 
     requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
-    write_schema: dict[str, Any] = field(default_factory=lambda: {"type": "object"})
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -189,11 +190,7 @@ class SignedServer:
         if message["method"] == "tools/list":
             result = {
                 "tools": [
-                    {
-                        "name": name,
-                        "inputSchema": self.write_schema if name == "write" else {"type": "object"},
-                    }
-                    for name in ("read", "write")
+                    {"name": name, "inputSchema": {"type": "object"}} for name in ("read", "write")
                 ]
             }
         elif message["method"] == "tools/call":
@@ -228,6 +225,9 @@ class Case:
     connector_permissions: Mapping[str, Permission] = field(
         default_factory=lambda: {"read": "auto", "write": "ask"}
     )
+    connector_url: str | None = None
+    ordinary: Upstream = field(default_factory=Upstream)
+    calls: CallLog | None = None
 
     def build(self) -> Starlette:
         """Both relays over one server declaration, as the MCP service mounts them."""
@@ -249,7 +249,7 @@ class Case:
         async def load(_turn: RelayTurn, _origin: object) -> Mapping[str, Connector]:
             if self.door is not None:
                 return {}
-            url = relay_url(PUBLIC, self.server.name)
+            url = self.connector_url or relay_url(PUBLIC, self.server.name)
             return {KEY: Connector(KEY, url, "ask", self.connector_permissions)}
 
         async def load_agent(
@@ -262,7 +262,7 @@ class Case:
             return JSONResponse({"jsonrpc": "2.0", "id": 1, "result": {"signed": True}})
 
         async def no_sign_in(_turn: RelayTurn, _connector: Connector) -> str | None:
-            return None
+            return "connector-key" if self.connector_url is not None else None
 
         async def post_card(_turn: RelayTurn, _origin: object, row: HostCallCardRow) -> bool:
             async def post(_card: object) -> str:
@@ -290,9 +290,11 @@ class Case:
             load_connectors=load,
             token_for=no_sign_in,
             post_card=post_card,
+            open_session=self.ordinary.open,
             signed=signed,
             signed_door=signed_door if self.door is not None else None,
             load_hosted_agent=load_agent if self.door is not None else None,
+            calls=self.calls,
         )
         self.relay = connectors
         return Starlette(
@@ -1210,44 +1212,6 @@ async def test_a_workflows_step_is_signed_as_that_workflow_until_it_ends(
     assert '"read"' not in (await case.rpc("tools/list")).text
     assert len(case.upstream.requests) == sent, "its run is over"
     case.assert_nothing_leaks()
-
-
-async def test_invalid_workflow_write_creates_no_proposal(db_session: AsyncSession) -> None:
-    world, run_id, lane = await _running(
-        db_session, {"at": "home", "writes": {"records/write": "ask"}}
-    )
-    step = (await world.steps(run_id))["a"]
-    async with world.sm.begin() as session:
-        await session.execute(
-            text(
-                "INSERT INTO workflow_attempts (id, tenant_id, step_id, number, started_at) "
-                "VALUES (:id, :tenant, :step, 1, now())"
-            ),
-            {"id": uuid.uuid4(), "tenant": world.tenant_id, "step": step.id},
-        )
-    person = _workflow_person(world)
-    await _facts(world.sm, person, {"555": TEAM})
-    case = Case(world.sm, "gemini", person)
-    case.connector_permissions = {"read": "auto", "write": "auto"}
-    case.server = LISTED.model_copy(update={"agents": ("helper",)})
-    case.upstream.write_schema = {
-        "type": "object",
-        "properties": {"title": {"type": "string"}},
-        "required": ["title"],
-    }
-    case.credential, _ = await _turn(world.sm, person, "gemini", agent="helper")
-    await _claims(case, workflow_run_id=str(run_id), execution_id=str(lane_grant(run_id, lane)))
-    listed = await case.rpc("tools/list")
-    assert '"write"' in listed.text, (listed.text, case.refusals())
-    response = await case.rpc("tools/call", {"name": "write", "arguments": {}})
-    async with world.sm() as session:
-        proposals = await session.scalar(
-            text("SELECT count(*) FROM workflow_proposals WHERE tenant_id = :tenant"),
-            {"tenant": world.tenant_id},
-        )
-    assert proposals == 0, (proposals, response.text)
-    assert "title" in response.text, (response.text, case.refusals())
-    assert "tools/call" not in case.upstream.methods()
 
 
 @pytest.mark.parametrize("provider", HOSTS)

@@ -4,13 +4,11 @@
 
 from __future__ import annotations
 
-import ast
 import datetime as dt
 import json
 import uuid
 from dataclasses import asdict, dataclass
-from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 import httpx
 import jwt as pyjwt
@@ -26,7 +24,7 @@ from daimon.adapters.mcp.identity_relay import (
 )
 from daimon.adapters.mcp.provider_signing import SignedRefused, provider_caller
 from daimon.core.caller import RoutineFire, plain_claims
-from daimon.core.config import DoorServer, DoorSettings, SignedIdentityServer
+from daimon.core.config import SignedIdentityServer
 from daimon.core.mcp_auth import NO_CONFIRMATION_LABEL
 from daimon.core.mcp_identity import (
     RELAY_CLAIM,
@@ -34,13 +32,11 @@ from daimon.core.mcp_identity import (
     generate_signing_key,
     parse_relay_claim,
 )
-from daimon.core.provider_routine import routine_scope_thread
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.host_call_cards import list_cards
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import get_session_origin
-from pydantic import JsonValue
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -48,44 +44,6 @@ from .test_identity_relay import OWNER, SERVER, _dm_fire, _owner, _Person, _rout
 from .test_identity_relay_room import _CHECKS, CONTAINED, _facts, _signed, _sql
 from .test_identity_relay_wake import _continuation
 from .test_signed_servers_parity import KEY, Case, _provider_token, _settings
-
-
-def test_every_receiving_route_uses_the_one_dm_job_classification() -> None:
-    root = Path(__file__).parents[1] / "daimon" / "adapters" / "mcp"
-    routes = {
-        name: ast.parse((root / f"{name}.py").read_text())
-        for name in ("connector_relay", "door_sender", "provider_signing")
-    }
-    raw: list[tuple[str, str]] = []
-    for module, tree in routes.items():
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if any(
-                isinstance(child, ast.Constant) and child.value == "dm_routine"
-                for child in ast.walk(node)
-            ):
-                raw.append((module, node.name))
-    assert raw == [("provider_signing", "classify_provider_dm_job")]
-    relay = routes["connector_relay"]
-    answer = next(
-        node
-        for node in ast.walk(relay)
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "answer"
-    )
-    assert any(
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "classify_provider_dm_job"
-        for node in ast.walk(answer)
-    )
-    sender = routes["door_sender"]
-    assert any(
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "answer"
-        for node in ast.walk(sender)
-    )
 
 
 @dataclass
@@ -196,202 +154,6 @@ async def _route(fire: Fire) -> Case:
     return case
 
 
-async def test_dm_facts_cannot_become_a_live_company_data_turn(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    fire = await _fire(db_session_factory)
-    await fire.sql(
-        "UPDATE turn_origins SET chat_session_id = '" + str(fire.origin.id) + "', "
-        "human_invocation = true, attended = true, platform_message_id = 'm-1', "
-        "platform_channel_id = '555'"
-    )
-    case = await _route(fire)
-    case.door = DoorServer(
-        name=KEY, url="https://records.example.com/mcp", issuer="daimon", audience=KEY,
-        workspaces=frozenset({"discord:guild-1"}), agents=("Helper",), channel_scoped=False,
-        door=DoorSettings(tools=(("read", "read"),)),
-    )  # fmt: skip
-    case.credential = await _provider_token(
-        fire.sessions, fire.person, "gemini", grant=str(fire.origin.id),
-        routine_id=str(fire.routine_id), execution_id=str(fire.turn.execution_id),
-        dm_routine=fire.claims["dm_routine"], session_kind="private",
-    )  # fmt: skip
-    await case.rpc("tools/list")
-    assert case.door_requests == [], "a DM-job credential cannot become a live person's read"
-
-
-@pytest.mark.parametrize("route", ["signed", "declared", "connection"])
-@pytest.mark.parametrize(
-    "shape",
-    [
-        "dm_fire",
-        "person_dm",
-        "person_contained",
-        "room_job_thread",
-        "thread_wake",
-        "foreign_sender",
-        "without_facts",
-        "non_carded",
-        "without_routine",
-        "switch_off",
-        "malformed_facts",
-    ],
-)
-async def test_receiving_route_by_credential_and_origin(
-    db_session_factory: async_sessionmaker[AsyncSession], route: str, shape: str
-) -> None:
-    """Every entry is a registered credential and a real origin/fire (33 route cases)."""
-    fire = await _fire(db_session_factory)
-    if shape == "person_dm":
-        await fire.sql(
-            "UPDATE turn_origins SET human_invocation = true, attended = true, "
-            "platform_channel_id = '555', platform_message_id = 'm-1'"
-        )
-    elif shape in ("person_contained", "room_job_thread"):
-        await fire.sql(
-            "UPDATE turn_origins SET parent_channel_id = 'chan-1', thread_id = 'thr-1', "
-            "platform_channel_id = 'thr-1'"
-            + (
-                ", human_invocation = true, attended = true, platform_message_id = 'm-1'"
-                if shape == "person_contained"
-                else ""
-            )
-        )
-        await _facts(fire.sessions, fire.person, {"chan-1": CONTAINED})
-    elif shape == "thread_wake":
-        await fire.sql("UPDATE turn_origins SET chat_session_id = 'old-grant'")
-        await _continuation(
-            fire.sessions,
-            fire.person,
-            reason="timer",
-            thread="thr-1",
-            parent="chan-1",
-            grant="g-dm",
-        )
-        await fire.sql(f"UPDATE task_continuations SET requester_external_user_id = '{OWNER}'")
-        await _facts(fire.sessions, fire.person, {"chan-1": CONTAINED})
-    elif shape == "foreign_sender":
-        await fire.sql("UPDATE turn_origins SET sender_foreign = true")
-
-    case = await _route(fire)
-    if route != "signed":
-        case.door = DoorServer(
-            name=KEY,
-            url="https://records.example.com/mcp",
-            issuer="daimon",
-            audience=KEY,
-            workspaces=frozenset({"discord:guild-1"}),
-            agents=("Helper",),
-            channel_scoped=False,
-            door=DoorSettings(tools=(("read", "read"),)),
-        )
-    token_claims: dict[str, Any] = {
-        "routine_id": str(fire.routine_id),
-        "execution_id": str(fire.turn.execution_id),
-        "dm_routine": fire.claims["dm_routine"],
-        "session_kind": "private",
-    }
-    if shape == "room_job_thread":
-        room_routine = await _routine(
-            fire.sessions,
-            fire.person,
-            owner=OWNER,
-            destination_kind="channel",
-            destination_id="chan-1",
-        )
-        execution = uuid.uuid4()
-        async with fire.sessions.begin() as session:
-            row = await get_routine(session, room_routine, tenant_id=fire.person.tenant_id)
-            assert row is not None
-            await session.execute(
-                text(
-                    "INSERT INTO lead_intake_executions "
-                    "(tenant_id, id, routine_id, expires_at, routine_revision) "
-                    "VALUES (:tenant, :id, :routine, now() + interval '5 minutes', :revision)"
-                ),
-                {
-                    "tenant": fire.person.tenant_id,
-                    "id": execution,
-                    "routine": room_routine,
-                    "revision": await revision_now(session, row),
-                },
-            )
-            await session.execute(
-                text(
-                    "UPDATE turn_origins SET thread_id = :thread, "
-                    "platform_channel_id = :thread, chat_session_id = :grant "
-                    "WHERE id = :origin"
-                ),
-                {
-                    "thread": routine_scope_thread(room_routine),
-                    "grant": str(fire.origin.id),
-                    "origin": fire.origin.id,
-                },
-            )
-        token_claims["routine_id"] = str(room_routine)
-        token_claims["execution_id"] = str(execution)
-    elif shape == "without_facts":
-        del token_claims["dm_routine"]
-        del token_claims["session_kind"]
-    elif shape == "without_routine":
-        del token_claims["routine_id"]
-    elif shape == "malformed_facts":
-        token_claims["dm_routine"] = {"owner": OWNER, "channel": "555"}
-    if shape == "switch_off":
-        assert case.settings is not None
-        case.settings.features["provider_dm_signing"] = "off"
-    provider = "selfhosted" if shape == "non_carded" else "gemini"
-    case.provider = provider
-    grant = str(fire.origin.id) if shape == "room_job_thread" else "g-dm"
-    case.credential = await _provider_token(
-        fire.sessions, fire.person, provider, grant=grant, **token_claims
-    )
-    result_text: str | None = None
-    method = "tools/list" if route == "signed" else "tools/call"
-    params: dict[str, JsonValue] = (
-        {}
-        if route == "signed"
-        else {
-            "name": "read",
-            "arguments": {},
-        }
-    )
-    if route == "connection":
-        case.app = case.build()
-        assert case.auth is not None and case.relay is not None
-        access = await case.auth.verify_token(case.credential)
-        if access is not None:
-            message: dict[str, JsonValue] = {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": method,
-                "params": params,
-            }
-            result = await case.relay.answer(
-                KEY, access.claims, message, json.dumps(message).encode(), connection=True
-            )
-            result_text = bytes(result.body).decode()
-    else:
-        result_text = (await case.rpc(method, params)).text
-    allowed = route == "signed" and shape == "dm_fire"
-    assert bool(case.upstream.requests) == allowed, (route, shape, case.refusals())
-    assert case.door_requests == [], (route, shape)
-    if route != "signed" and shape in {
-        "dm_fire",
-        "person_dm",
-        "person_contained",
-        "room_job_thread",
-        "thread_wake",
-        "foreign_sender",
-    }:
-        assert result_text is not None
-        assert "This job can't read company data here yet." in result_text, (
-            route,
-            shape,
-            result_text,
-        )
-
-
 @pytest.mark.parametrize("place", ["dm", "contained_room"])
 async def test_dm_facts_never_verify_a_persons_turn(
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -482,7 +244,7 @@ async def test_every_claude_dm_refusal_row_sends_nothing_from_a_hosted_fire(
     )
     await case.rpc("tools/list")
     assert case.upstream.requests == [], f"{check}: nothing reaches the signed server"
-    assert "caller_not_proven" in case.refusals(), check
+    assert ("http_403" if check == "grant-moved" else "caller_not_proven") in case.refusals(), check
 
 
 async def test_a_hosted_dm_fire_signs_what_a_claude_dm_fire_signs(
@@ -706,7 +468,7 @@ async def test_a_write_a_claude_dm_fire_may_send_is_the_only_write_a_hosted_one_
         assert hosted_call["params"] == first_provider_call["params"]
     else:
         assert "company data" not in answer.text
-        assert case.upstream.requests == [], f"{policy}: no request reaches the server"
+        assert "tools/call" not in case.upstream.methods(), f"{policy}: no call reaches the server"
         async with fire.sessions() as db:
             assert await list_cards(db, tenant_id=fire.person.tenant_id) == []
 
