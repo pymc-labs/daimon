@@ -41,11 +41,16 @@ async def acknowledge(interaction: discord.Interaction[Any]) -> None:
 
 
 async def tell_presser(
-    interaction: discord.Interaction[Any], text: str, *, title: str | None = None
+    interaction: discord.Interaction[Any],
+    text: str,
+    *,
+    title: str | None = None,
+    theirs: bool = False,
 ) -> None:
     """Say `text` to the presser: under the pressed message in a direct message, which keeps
-    its buttons, and in a server as a notice only they see."""
-    message = pressed_in_dm(interaction)
+    its buttons, and in a server as a notice only they see. `theirs` says that nobody else
+    sees the pressed message, so a server's takes the line too."""
+    message = interaction.message if theirs else pressed_in_dm(interaction)
     if message is not None:
         try:
             await _edit_pressed(interaction, _with_line(message, text))

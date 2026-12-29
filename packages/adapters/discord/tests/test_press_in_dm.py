@@ -102,6 +102,14 @@ async def test_a_server_press_and_a_command_get_a_private_notice(acknowledged) -
         it.edit_original_response.assert_not_awaited()
 
 
+async def test_a_server_message_only_the_presser_sees_takes_the_line() -> None:
+    it = press(posted(view=approval()), guild_id=77)
+    await tell_presser(it, "Try that again.", theirs=True)
+    view = it.response.edit_message.await_args.kwargs["view"]
+    assert component_text(view.to_components()) == ["Delete the file?", "Try that again."]
+    it.response.send_message.assert_not_awaited()
+
+
 async def test_a_line_the_message_cannot_take_is_still_said() -> None:
     it = press(posted(view=approval()), acknowledged=True)
     it.edit_original_response.side_effect = refused()
