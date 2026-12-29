@@ -48,7 +48,7 @@ from daimon.core.workflows.spec import parse_spec
 from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.workflows import NOW, World, make_world
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -169,7 +169,7 @@ async def _listens(world: World) -> bool:
         return bool(found)
 
 
-async def test_a_machine_started_runs_lost_results_tell_the_owner_once_a_day(
+async def test_lost_results_of_message_runs_tell_the_owner_once_a_day_and_others_each_time(
     db_session: AsyncSession,
 ) -> None:
     world = await make_world(db_session, _digest("home"), "t", platform="slack", home="C0HOME")
@@ -180,28 +180,38 @@ async def test_a_machine_started_runs_lost_results_tell_the_owner_once_a_day(
     async def lost(row: DeliveryRow) -> DeliveryOutcome:
         return DeliveryOutcome(status="skipped", note="channel_archived")
 
-    async def notices(kind: str) -> int:
-        """The notices after two more runs of a `kind` trigger lost their results."""
+    async def told(kind: str) -> int:
+        """The notices two more runs of a `kind` trigger add when their results are lost."""
+        before = len(await world.delivery_notes("notice"))
         for n in (1, 2):
             await world.run(inputs={"n": n}, trigger_kind=kind)
-        await poll_once(world.sm, platform="slack", post=JobPoster(routine, lost), now=NOW)
-        return len(await world.delivery_notes("notice"))
+        await poll_once(world.sm, platform="slack", post=JobPoster(routine, lost))
+        return len(await world.delivery_notes("notice")) - before
 
-    assert await notices("webhook") == 1, "one a day, however many runs"
-    assert await notices("manual") == 3, "a person's run is told each time"
+    assert await told("message") == 1, "one a day, however many messages"
+    assert await told("message") == 0, "still the same day"
+    for kind in ("schedule", "webhook", "event", "poll", "manual"):
+        assert await told(kind) == 2, f"each lost result of a {kind} run"
+    async with world.sm.begin() as s:
+        a_day_older = WorkflowDelivery.created_at - timedelta(days=1)
+        await s.execute(update(WorkflowDelivery).values(created_at=a_day_older))
+    assert await told("message") == 1, "again a day later"
 
 
 async def test_a_reaction_with_no_message_to_go_on_skips(db_session: AsyncSession) -> None:
     deliver = {"to": "origin", "react": "🐢"}
     world = await make_world(db_session, {"f": {"kind": "finish", "deliver": deliver}}, "f")
     origin = {"platform": "discord", "channel": "1", "thread": None, "message": "2"}
-    for kw in ({}, {"origin": origin, "mode": "test"}, {"origin": origin}):
+    said: dict[str, Any] = {"origin": origin, "trigger_kind": "message"}
+    # Started from a card, `origin` names Daimon's own card: no person wrote it.
+    for kw in ({"trigger_kind": "schedule"}, said | {"mode": "test"}, {"origin": origin}, said):
         await world.run(**kw)
     assert [(r.status, r.note) for r in await _rows(world)] == [
         ("skipped", "nothing_to_post"),
         ("skipped", "nothing_to_post"),
+        ("skipped", "nothing_to_post"),
         ("pending", None),
-    ], "a run no message started and a test run put nothing in chat"
+    ], "only a live run that a message started reacts"
 
 
 @pytest.mark.fresh_schema

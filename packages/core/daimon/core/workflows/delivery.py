@@ -122,7 +122,6 @@ __all__ = [
     "files_after_post",
     "load_files",
     "place_refusal",
-    "reaction_target",
     "origin_target",
     "post_refusal",
     "post_text",
@@ -239,10 +238,14 @@ def origin_target(
     return target_for(f"{channel}{_TEAMS_THREAD if platform == 'teams' else ':'}{under}", **live)
 
 
-def reaction_target(origin: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """The message a run started from, to react on: in its thread when it is in one, which on
-    Discord is a channel. None for a run no Discord message started."""
-    if origin is None or origin.get("platform") != "discord" or not origin.get("message"):
+def _reaction_target(run: RunRow) -> dict[str, Any] | None:
+    """The message a live run started from, to react on: in its thread when it is in one, which
+    on Discord is a channel. None when no person's Discord message started it: started from a
+    card, a run's `origin` is that card."""
+    origin = run.origin or {}
+    if run.mode != "live" or run.trigger_kind not in ("mention", "message"):
+        return None
+    if origin.get("platform") != "discord" or not origin.get("message"):
         return None
     channel = str(origin.get("thread") or origin.get("channel") or "")
     return {"kind": "react", "channel_id": channel, "message_id": str(origin["message"])}
@@ -374,7 +377,7 @@ async def queue_deliver(
     if deliver.react is not None:
         # The emoji is the post's text, so an empty one settles as any empty post does.
         emoji = _text(render(deliver.react, context, now=now)).strip()
-        on = reaction_target(run.origin) if run.mode == "live" else None
+        on = _reaction_target(run)
         return await queue_post(
             session,
             run=run,
