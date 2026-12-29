@@ -9,7 +9,7 @@ from typing import Any, cast
 
 import pytest
 from daimon.core import helpers
-from daimon.core.helper_spend import BUDGET_SPENT, COST_UNKNOWN
+from daimon.core.helper_spend import BUDGET_SPENT
 from daimon.core.helpers import (
     _Desk,  # pyright: ignore[reportPrivateUsage]
     asks_copies,
@@ -273,13 +273,8 @@ def fast_poll(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(helpers, "IDLE_POLL_S", 0.02)
 
 
-@pytest.mark.parametrize(
-    ("spent", "words"), [(TURN_BUDGET_USD + 1, BUDGET_SPENT), (None, COST_UNKNOWN)]
-)
 @pytest.mark.usefixtures("fast_poll")
-async def test_the_spend_ceiling_stops_further_copies(
-    db_committing_engine: AsyncEngine, spent: Decimal | None, words: str
-) -> None:
+async def test_the_spend_ceiling_stops_further_copies(db_committing_engine: AsyncEngine) -> None:
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     origin = await _desk_origin(sm)
     await _ask_self(sm, origin, "first")
@@ -287,7 +282,7 @@ async def test_the_spend_ceiling_stops_further_copies(
 
     async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
         calls.append(ask.message)
-        desk.count(ask.conversation, ask.id, spent, ended=True)
+        desk.count(ask.conversation, ask.id, TURN_BUDGET_USD + 1, ended=True)
         return "done", "ok"
 
     desk = _desk(sm, origin, runner)
@@ -301,9 +296,9 @@ async def test_the_spend_ceiling_stops_further_copies(
         await asyncio.gather(serving, return_exceptions=True)
         await desk.stop()
 
-    assert calls == ["first"], "an over-limit or unpriced copy stops the next one"
+    assert calls == ["first"], "an over-limit copy stops the next one"
     assert first.status == "done"
-    assert (second.status, second.reply) == ("failed", words), "the refusal says why"
+    assert (second.status, second.reply) == ("failed", BUDGET_SPENT), "the refusal says why"
 
 
 @pytest.mark.usefixtures("fast_poll")

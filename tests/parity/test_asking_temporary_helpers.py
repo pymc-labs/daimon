@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -33,6 +34,7 @@ from daimon.core.stores import (
     helper_asks,
     scoped_config_write,
     selfhosted_catalog,
+    tenant_ledger,
     thread_models,
     turn_origins,
 )
@@ -53,9 +55,9 @@ from mux.testing.fake_model_server import say
 from packages.adapters.mcp.tests.harness import auth_identity
 
 from .selfhosted_e2e import CHANNEL, OTHER_MODEL, PERSON, PLATFORM, THREAD, replying
-from .test_selfhosted_moves import ClaudeWire, _asks
+from .test_selfhosted_moves import CLAUDE, A, Choice, ClaudeWire, _asks
 from .test_selfhosted_moves import moves as moves
-from .test_temporary_helpers import DAIMON, Team
+from .test_temporary_helpers import BACKENDS, DAIMON, Team
 from .test_temporary_helpers import team as team
 
 pytestmark = pytest.mark.usefixtures("provider_keys")
@@ -65,8 +67,16 @@ GATED = "delete_post"
 LONG_AGO = datetime(2000, 1, 1, tzinfo=UTC)
 
 
-def _sse(events: list[dict[str, Any]]) -> bytes:
-    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+def _spent(output_tokens: int) -> dict[str, Any]:
+    """Claude's event for a model request that wrote `output_tokens`."""
+    return {
+        "type": "span.model_request_end",
+        "id": "evt_spent",
+        "is_error": False,
+        "model_request_start_id": "evt_start",
+        "model_usage": ma_model_usage(output_tokens=output_tokens).model_dump(mode="json"),
+        "processed_at": datetime.now(UTC).isoformat(),
+    }
 
 
 class _Live(httpx.AsyncByteStream):
@@ -410,16 +420,7 @@ async def test_a_tool_the_agent_lacks_and_a_provider_that_is_down_stop_only_that
 
 
 async def test_the_spending_limit_stops_temporary_helpers_and_no_saved_agent(team: Team) -> None:
-    at = datetime.now(UTC).isoformat()
-    spent = {
-        "type": "span.model_request_end",
-        "id": "evt_spent",
-        "is_error": False,
-        "model_request_start_id": "evt_start",
-        "model_usage": ma_model_usage(output_tokens=100_000_000).model_dump(mode="json"),
-        "processed_at": at,
-    }
-    script = Script(team.moves.claude, {"WAIT": [], "SPEND": [spent]})
+    script = Script(team.moves.claude, {"WAIT": [], "SPEND": [_spent(100_000_000)]})
 
     async def working() -> bool:
         return len(script.waiting) == 2
@@ -438,6 +439,93 @@ async def test_the_spending_limit_stops_temporary_helpers_and_no_saved_agent(tea
         assert (answer.status, answer.reply) == ("done", "From Claude")
         refused = await turn.ask("new")
         assert (refused.status, refused.reply) == ("failed", BUDGET_SPENT)
+
+
+@BACKENDS
+async def test_helpers_on_any_model_leave_the_others_money_to_run(team: Team, to: Choice) -> None:
+    async with _asking(team, hosted=to != A) as turn:
+        for _ in range(2):
+            team.moves.e2e.pi.script(replying("Done"))
+            team.moves.e2e.gateway.script([say("Working")])
+            assert (await turn.ask("new", model=":".join(to))).status == "done"
+        last = await turn.ask("new")
+        assert (last.status, last.reply) == ("done", "From Claude")
+
+
+@pytest.mark.parametrize("to", [CLAUDE, A], ids=lambda to: to[0])
+async def test_stopping_one_helper_mid_request_leaves_the_others_running(
+    team: Team, to: Choice
+) -> None:
+    e2e, script = team.moves.e2e, Script(team.moves.claude, {"WAIT": [], "HOLD": []})
+    e2e.pi.script(replying("Done"))
+    e2e.gateway.script([say("Never sent", when="HOLD", delay_s=3600), say("Working")])
+
+    async def working() -> bool:
+        return len(script.waiting) + len(e2e.gateway.requests) == 2
+
+    async with _asking(team, hosted=to != A) as turn:
+        other = await turn.ask("new", "WAIT", wait=False)
+        held = await turn.ask("new", "HOLD", model=":".join(to), wait=False)
+        assert await eventually(working)
+        assert (await turn.stop(held)).status == "stopped"
+        assert (await turn.ask(held.ask_id, "Go on")).status == "done"
+        [session] = script.waiting
+        script.finish(session)
+        [answer] = await turn.wait(other)
+        assert (answer.status, answer.reply) == ("done", "From Claude")
+
+
+@pytest.mark.parametrize("broken", [False, True], ids=["never-reported", "unreadable"])
+async def test_a_cost_openai_never_tells_counts_a_fixed_amount_and_stops_nobody(
+    team: Team, broken: bool
+) -> None:
+    """The $9.50 spent next alone is within the limit; with what was never told it is not."""
+    script = Script(team.moves.claude, {"WAIT": [], "SPEND": [_spent(19_000_000)]})
+    usage = {"input_tokens": 1, "output_tokens": 1, "input_tokens_details": {"cached_tokens": 2}}
+    team.moves.openai.usage = usage if broken else None
+
+    async def working() -> bool:
+        return len(script.waiting) == 1
+
+    async with _asking(team) as turn:
+        waiting = await turn.ask("new", "WAIT", wait=False)
+        assert await eventually(working)
+        untold = await turn.ask("new", model="Astra")
+        assert untold.status == ("failed" if broken else "done")
+        spending = await turn.ask("new", "SPEND", wait=False)
+        for stopped in await turn.wait(waiting, spending):
+            assert (stopped.status, stopped.reply) == ("stopped", BUDGET_SPENT)
+
+
+async def test_a_cost_known_only_once_the_turn_ended_stops_the_others(team: Team) -> None:
+    script = Script(team.moves.claude, {"WAIT": [], "SPEND": [_spent(18_600_000)]})
+    assert team.moves.openai.usage is not None
+    team.moves.openai.usage["output_tokens"] = 10_000  # $0.40, on top of the $9.30 spent
+    e2e = team.moves.e2e
+    async with e2e.sessionmaker.begin() as db:  # the team can pay for both
+        await tenant_ledger.insert_entry(
+            db,
+            tenant_id=e2e.tenant_id,
+            delta_usd=Decimal(20),
+            reason="manual_credit",
+            idempotency_key="more",
+        )
+
+    async def working() -> bool:
+        return len(script.waiting) == 1
+
+    async with _asking(team) as turn:
+        spent = await turn.ask("new", "SPEND", wait=False)
+        assert await eventually(working)
+        script.finish(next(iter(script.waiting)))
+        assert (await turn.wait(spent))[0].status == "done"
+        waiting = await turn.ask("new", "WAIT", wait=False)
+        assert await eventually(working)
+        for _ in range(2):  # the second passes the limit, and keeps its reply
+            answer = await turn.ask("new", model="Astra")
+            assert (answer.status, answer.reply) == ("done", "answer turn-1")
+        [stopped] = await turn.wait(waiting)
+        assert (stopped.status, stopped.reply) == ("stopped", BUDGET_SPENT)
 
 
 async def test_an_agent_made_in_this_turn_is_held_to_its_makers_tools(team: Team) -> None:
