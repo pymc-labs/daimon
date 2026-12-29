@@ -191,13 +191,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
             await interaction.response.edit_message(**card_edit(view))
 
     async def refusal(error: ValueError) -> None:
-        if str(error) == PERSON_WAIT_ERROR:
-            if deferred:
-                await interaction.followup.send(view=notice_card(PERSON_WAIT_ERROR), ephemeral=True)
-            else:
-                await reply(PERSON_WAIT_ERROR)
-        else:
-            await reply(safe_github_error(error))
+        await reply(safe_github_error(error))
 
     if shared_action:
         if (

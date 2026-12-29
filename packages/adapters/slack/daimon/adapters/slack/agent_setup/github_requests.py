@@ -357,25 +357,6 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
             ),
         )
         return
-    if principal is None and shared:
-        if not await resolve_is_platform_admin(client, user_id=user_id, host_team_id=team_id):
-            await _replace_modal(
-                client, payload, "Only a workspace admin can approve GitHub requests."
-            )
-            return
-        async with runtime.sessionmaker.begin() as session:
-            await sync_connect_admin(
-                session,
-                tenant_id=tenant_id,
-                platform="slack",
-                platform_user_id=user_id,
-                is_platform_admin=True,
-            )
-            principal = await find_platform_principal(
-                session, tenant_id=tenant_id, platform="slack", external_id=user_id
-            )
-    if principal is None:
-        return
 
     async def respond(text: str, *, url: str | None = None, error: bool = False) -> None:
         if modal:
@@ -404,16 +385,28 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
             )
 
     async def refusal(error: ValueError) -> None:
-        if str(error) == PERSON_WAIT_ERROR:
-            await post_ephemeral(
-                client,
-                channel_id=channel_id,
-                user_id=user_id,
-                text=PERSON_WAIT_ERROR,
-                error=True,
+        await respond(safe_github_error(error), error=True)
+
+    if principal is None and shared:
+        if not await resolve_is_platform_admin(client, user_id=user_id, host_team_id=team_id):
+            await respond("Only a workspace admin can approve GitHub requests.", error=True)
+            return
+        if decision in {"approve", "connect", "decline"} and is_person_wait(request):
+            await refusal(ValueError(PERSON_WAIT_ERROR))
+            return
+        async with runtime.sessionmaker.begin() as session:
+            await sync_connect_admin(
+                session,
+                tenant_id=tenant_id,
+                platform="slack",
+                platform_user_id=user_id,
+                is_platform_admin=True,
             )
-        else:
-            await respond(safe_github_error(error), error=True)
+            principal = await find_platform_principal(
+                session, tenant_id=tenant_id, platform="slack", external_id=user_id
+            )
+    if principal is None:
+        return
 
     if decision == "cancel":
         async with runtime.sessionmaker.begin() as session:

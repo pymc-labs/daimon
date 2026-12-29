@@ -39,6 +39,7 @@ def _settings() -> Settings:
         ("on", True, True, "open"),
         ("on", False, False, "open"),
         ("off", False, False, "ready"),
+        ("shadow", False, False, "ready"),
     ],
 )
 async def test_resume_person_wait_without_encryption_key(
@@ -52,13 +53,13 @@ async def test_resume_person_wait_without_encryption_key(
     async with committing_sessionmaker.begin() as session:
         tenant = await make_tenant(session)
         asker = await make_account(session, tenant=tenant)
-        if mode == "on":
+        if mode in {"on", "shadow"}:
             await set_feature_value(
                 session,
                 tenant_id=tenant.id,
                 target=FeatureTarget("workspace"),
                 key="github_user_access",
-                value="on",
+                value=mode,
                 set_by=None,
                 surface="cli",
             )
@@ -114,6 +115,21 @@ async def test_resume_person_wait_without_encryption_key(
             is_admin=False,
             waits_for="person",
         )
+        admin_wait = await request_access(
+            session,
+            tenant_id=tenant.id,
+            requester_account_id=asker.id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="admin-thread",
+            agent_id=agent_id,
+            ma_agent_id="agent",
+            agent_name="Helper",
+            repo_name="sample/repo",
+            requested_work="Continue task",
+            is_admin=False,
+        )
     pending, continued = await resume_settled(committing_sessionmaker, _settings(), None, tenant.id)
     assert [row.id for row in pending] == [request.id]
     assert continued == ({request.id} if expected == "ready" else set())
@@ -124,6 +140,9 @@ async def test_resume_person_wait_without_encryption_key(
         assert saved is not None and saved.status == expected
         continuation = await get_continuation(session, idempotency_key=request.id)
         assert (continuation is not None) == (expected == "ready")
+        admin_saved = await get_request(session, tenant_id=tenant.id, request_id=admin_wait.id)
+        assert admin_saved is not None and admin_saved.status == "open"
+        assert await get_continuation(session, idempotency_key=admin_wait.id) is None
 
 
 async def test_resume_ignores_cancelled_and_expired_rows(

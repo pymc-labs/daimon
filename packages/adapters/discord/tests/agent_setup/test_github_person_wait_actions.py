@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from daimon.adapters.discord.agent_setup import github_requests as module
 from daimon.core.discord_card import component_text
-from daimon.core.stores.github_access_requests import get_request, request_access
+from daimon.core.stores.github_access_requests import get_request, record_delivery, request_access
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy import text
 
@@ -21,8 +21,9 @@ def _said(kwargs: Mapping[str, Any]) -> str:
 
 
 @pytest.mark.parametrize("action", ["approve", "connect", "decline"])
+@pytest.mark.parametrize("surface", ["shared", "requester"])
 async def test_person_wait_admin_action_acknowledges_without_editing_card(
-    committing_sessionmaker, action: str
+    committing_sessionmaker, action: str, surface: str
 ) -> None:
     async with committing_sessionmaker.begin() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id="123")
@@ -37,8 +38,8 @@ async def test_person_wait_admin_action_acknowledges_without_editing_card(
         request = await request_access(
             session,
             tenant_id=tenant.id,
-            requester_account_id=asker.id,
-            requester_platform_user_id="88",
+            requester_account_id=admin.id if surface == "requester" else asker.id,
+            requester_platform_user_id="99" if surface == "requester" else "88",
             platform="discord",
             parent_channel_id="100",
             thread_id="200",
@@ -47,8 +48,16 @@ async def test_person_wait_admin_action_acknowledges_without_editing_card(
             agent_name="Helper",
             repo_name="one/repo",
             requested_work="Continue task",
-            is_admin=False,
+            is_admin=surface == "requester",
             waits_for="person",
+        )
+        assert await record_delivery(
+            session,
+            tenant_id=tenant.id,
+            request_id=request.id,
+            recipient_account_id=admin.id,
+            platform_user_id="99",
+            message_id="999",
         )
         await session.execute(
             text("UPDATE github_access_requests SET admin_card_message_id = '42' WHERE id = :id"),
@@ -60,8 +69,11 @@ async def test_person_wait_admin_action_acknowledges_without_editing_card(
     )
     guild = SimpleNamespace(owner_id=1, get_member=lambda _id: member)
     interaction = MagicMock()
-    interaction.data = {"custom_id": f"github_request:{request.id}:{action}:42"}
-    interaction.message.id = 42
+    interaction.data = {
+        "custom_id": f"github_request:{request.id}:{action}"
+        + (":42" if surface == "shared" else "")
+    }
+    interaction.message.id = 42 if surface == "shared" else 999
     interaction.channel_id = 200
     interaction.user.id = 99
     interaction.client.get_guild.return_value = guild
@@ -72,13 +84,19 @@ async def test_person_wait_admin_action_acknowledges_without_editing_card(
     interaction.followup.send = AsyncMock()
     runtime = SimpleNamespace(sessionmaker=committing_sessionmaker)
     assert await module.handle_request_card(interaction, runtime)  # type: ignore[arg-type]
-    interaction.response.defer.assert_awaited_once()
-    assert "This request isn't waiting for an admin." in _said(
-        interaction.followup.send.await_args.kwargs
-    )
+    if surface == "shared":
+        interaction.response.defer.assert_awaited_once()
+        assert "This request isn't waiting for an admin." in _said(
+            interaction.edit_original_response.await_args.kwargs
+        )
+        interaction.followup.send.assert_not_awaited()
+    else:
+        assert "This request isn't waiting for an admin." in _said(
+            interaction.response.send_message.await_args.kwargs
+        )
     interaction.response.edit_message.assert_not_awaited()
-    interaction.edit_original_response.assert_not_awaited()
-    interaction.followup.send.assert_awaited_once()
+    if surface == "requester":
+        interaction.edit_original_response.assert_not_awaited()
     async with committing_sessionmaker() as session:
         saved = await get_request(session, tenant_id=tenant.id, request_id=request.id)
         assert saved is not None and saved.status == "open"
