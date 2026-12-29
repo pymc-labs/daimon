@@ -33,6 +33,7 @@ from mux.contracts.resources import AgentSpec
 from mux.profiles.selfhosted import LOOP
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from pydantic import HttpUrl, PostgresDsn, SecretStr
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..harness import auth_identity
@@ -864,3 +865,45 @@ async def test_the_list_gives_this_turns_asks_and_the_folder_commands(
     ]
     assert listed.folder is not None
     assert f"{ROOT}/helper-folder/folder-secret" in listed.folder.pull
+
+
+async def test_an_upload_that_cannot_go_in_the_folder_refuses_the_ask(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    await _put(committing_sessionmaker, auth, origin, "data.csv/inner.txt", b"x")
+    handle = await _landed(committing_sessionmaker, auth.tenant_id)
+
+    with pytest.raises(ToolError, match=r"data.csv can't go in the folder"):
+        await _ask(world.runtime(URL), auth, origin, "argon", files=[handle])
+
+    assert await _asks(committing_sessionmaker, auth, origin) == [], "no ask was made"
+
+
+async def test_waiting_reads_the_folder_only_when_it_returns(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    runtime = world.runtime(URL)
+    started = await _ask(runtime, auth, origin, "argon")
+    monkeypatch.setattr(tool, "WAIT_S", 0.05)
+    monkeypatch.setattr(tool, "_POLL_S", 0.01)
+    sent: list[str] = []
+    bind = committing_sessionmaker.kw["bind"].sync_engine
+
+    def record(_conn: object, _cur: object, statement: str, *_rest: object) -> None:
+        sent.append(statement)
+
+    event.listen(bind, "before_cursor_execute", record)
+    try:
+        waited = await tool._wait_for_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+            runtime, auth, origin_context_id=str(origin.id), ask_ids=[started.ask_id]
+        )
+    finally:
+        event.remove(bind, "before_cursor_execute", record)
+
+    assert waited.answers[0].status == "queued", "it gave up waiting"
+    assert sum("FROM helper_folder_files" in sql for sql in sent) == 1
+    assert sum("FROM helper_asks" in sql for sql in sent) > 1, "it did poll"

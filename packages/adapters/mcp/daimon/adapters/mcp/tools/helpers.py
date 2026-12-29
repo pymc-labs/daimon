@@ -275,19 +275,19 @@ async def _wait(
             asks = await helper_asks.list_asks(
                 session, tenant_id=auth.tenant_id, origin_id=origin.id, ids=ids
             )
-            folder = (
-                await helper_folder.list_files(session, origin_id=origin.id)
-                if base is not None
-                else None
-            )
-        if len(asks) < len(set(ids)):
-            raise ToolError("Use the ask ids ask_helper gave you for this message.")
-        over = [ask.status not in helper_asks.OPEN for ask in asks]
-        if (any(over) if first else all(over)) or monotonic() >= until:
-            return [
-                _answer(ask, runtime.settings.mcp.app_root_url, base=base, folder=folder)
-                for ask in asks
-            ]
+            if len(asks) < len(set(ids)):
+                raise ToolError("Use the ask ids ask_helper gave you for this message.")
+            over = [ask.status not in helper_asks.OPEN for ask in asks]
+            if (any(over) if first else all(over)) or monotonic() >= until:
+                folder = (
+                    await helper_folder.list_files(session, origin_id=origin.id)
+                    if base is not None
+                    else None
+                )
+                return [
+                    _answer(ask, runtime.settings.mcp.app_root_url, base=base, folder=folder)
+                    for ask in asks
+                ]
         await asyncio.sleep(_POLL_S)
 
 
@@ -345,7 +345,7 @@ async def _shown_files(
         if upload is None or upload.content is None or path is None:
             raise ToolError(f"The uploaded file {landed[entry].name} can't be put in the folder.")
         try:
-            await helper_folder.write_files(
+            report = await helper_folder.write_files(
                 session,
                 access=helper_folder.FolderAccess(origin.id, auth.tenant_id),
                 files=_one(path, upload.content),
@@ -354,6 +354,8 @@ async def _shown_files(
             )
         except helper_folder.FolderFullError as exc:
             raise ToolError("The folder is full: it holds at most 200 MB and 1,000 files.") from exc
+        if report.blocked:
+            raise ToolError(f"{path} can't go in the folder: a folder of that name is in the way.")
         shown.append(UploadedFile(id=path, name=path, size=len(upload.content)))
     return shown
 
@@ -609,7 +611,12 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         ask_ids: Annotated[list[str], Field(description="ask_id values from ask_helper.")],
         first: Annotated[
             bool,
-            Field(description="True to return as soon as one of them has finished."),
+            Field(
+                description=(
+                    "True to return as soon as one of them has finished. "
+                    "Leave out asks that already finished."
+                )
+            ),
         ] = False,
     ) -> HelperAnswers:
         """Wait for helpers' replies; returns when all of them finish or after about a minute.
@@ -634,8 +641,8 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     ) -> HelperAnswer:
         """Stop a helper: its running ask and any waiting for it end, and its work stops.
 
-        What it already wrote in the folder stays. Ask it again with its `ask_id` to start
-        over with the same conversation.
+        What it already wrote in the folder stays. Ask it again with its `ask_id` to go on
+        in the same conversation.
         """
         return await _stop_helper_impl(
             runtime, await _auth(ctx), origin_context_id=origin_context_id, ask_id=ask_id
