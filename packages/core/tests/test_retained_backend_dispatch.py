@@ -15,7 +15,11 @@ from daimon.core.anthropic_guard import (
     without_anthropic,
 )
 from daimon.core.channel_backend import channel_ref, set_channel_backend
-from daimon.core.continuity.continuation import ContinuationRequest, decide_continuation
+from daimon.core.continuity.continuation import (
+    ContinuationRequest,
+    RecentMessages,
+    decide_continuation,
+)
 from daimon.core.continuity.dispatch import dispatch_pending_continuations
 from daimon.core.continuity.wakes import enqueue_wake
 from daimon.core.scope import ChannelScopeRef
@@ -148,7 +152,7 @@ async def test_timer_uses_retained_backend_after_room_agent_changes(
             thread_id="thread",
             run_follow_up=run,
             post_notice=AsyncMock(),
-            latest_user_message_at=AsyncMock(return_value=None),
+            latest_user_message_at=AsyncMock(return_value=RecentMessages()),
             now=lambda: now,
         )
         async with db_session_factory() as session:
@@ -168,7 +172,7 @@ async def test_timer_uses_retained_backend_after_room_agent_changes(
                     keyless,
                     request=request,
                     now=now,
-                    latest_user_message_at=None,
+                    recent_messages=RecentMessages(),
                     active_turn=False,
                 )
     finally:
