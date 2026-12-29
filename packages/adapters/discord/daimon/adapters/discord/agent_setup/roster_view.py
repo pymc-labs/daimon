@@ -288,7 +288,7 @@ class RosterView(PanelViewBase):
         )
         routing_button.callback = self._on_routing  # type: ignore[method-assign]  # per-instance callback
         navigation.add_item(routing_button)
-        if state.is_admin:
+        if state.is_admin or state.github_link_offered:
             connect_button: discord.ui.Button[RosterView] = discord.ui.Button(
                 label="🐙 GitHub", style=discord.ButtonStyle.secondary
             )
@@ -307,13 +307,28 @@ class RosterView(PanelViewBase):
         from daimon.adapters.discord.agent_setup.github_home import load_home
         from daimon.adapters.discord.checks import is_platform_admin
 
-        if interaction.guild_id != self.state.guild_id or not is_platform_admin(interaction):  # pyright: ignore[reportArgumentType]
+        if interaction.guild_id != self.state.guild_id:
+            await interaction.response.send_message(
+                view=notice_card("This panel is private."), ephemeral=True
+            )
+            return
+        from daimon.core.features.staged import personal_link_offered
+        from daimon.core.ma_identity import derive_tenant_uuid
+
+        tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(self.state.guild_id))
+        async with self.runtime.sessionmaker() as session:
+            offered = await personal_link_offered(session, tenant_id)
+        admin = is_platform_admin(interaction)  # pyright: ignore[reportArgumentType]
+        if not (admin or offered):
             await interaction.response.send_message(
                 view=notice_card("Only a server admin can connect GitHub."), ephemeral=True
             )
             return
+        self.state.github_link_offered = offered
         await interaction.response.defer()
-        home = await load_home(self.state, runtime=self.runtime, user_id=interaction.user.id)
+        home = await load_home(
+            self.state, runtime=self.runtime, user_id=interaction.user.id, platform_admin=admin
+        )
         await self.swap_to(interaction, home)
 
     def _attach_details_callbacks(

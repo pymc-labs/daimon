@@ -37,6 +37,7 @@ async def routine_fire_provider(
     row: RoutineFacts,
     *,
     platform: str,
+    home: str | None = None,
     agent_provider: Provider | None = None,
 ) -> Provider:
     """Resolve the actual fire path's provider, including a fresh DM scope."""
@@ -47,7 +48,9 @@ async def routine_fire_provider(
                 session, tenant_id=row.tenant_id, agent_id=row.agent_id, agent_name=row.agent_name
             )
         return provider or DEFAULT_BACKEND
-    return await place_provider(session, row, platform=platform, agent_provider=agent_provider)
+    return await place_provider(
+        session, row, platform=platform, home=home, agent_provider=agent_provider
+    )
 
 
 async def place_provider(

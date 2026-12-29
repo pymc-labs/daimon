@@ -318,9 +318,9 @@ async def finish_message(
 
 async def mark_card_shown(
     session: AsyncSession, *, conversation: DirectMessageRow, at: datetime
-) -> None:
-    """Record that the person was shown who answers here, unless the chat was replaced."""
-    await session.execute(
+) -> bool:
+    """Record that the person was shown who answers here; False if the chat was replaced."""
+    marked = await session.scalar(
         update(DirectMessageConversation)
         .where(
             DirectMessageConversation.platform == conversation.platform,
@@ -329,7 +329,9 @@ async def mark_card_shown(
             DirectMessageConversation.scope_id == conversation.scope_id,
         )
         .values(card_shown_at=at)
+        .returning(DirectMessageConversation.scope_id)
     )
+    return marked is not None
 
 
 async def quarantine_conversation(

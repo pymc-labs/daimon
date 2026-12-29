@@ -10,7 +10,7 @@ in one conversation.
 | | Anthropic (default) | OpenAI | Gemini | Self-hosted harness |
 | --- | --- | --- | --- | --- |
 | Needs | Anthropic API key | OpenAI key and project | Gemini key | A harness you run and a model gateway key |
-| Models | The agent's own model | `gpt-6-luna`, `gpt-6-astra`, `gpt-6.2-astra`, `gpt-6.3-astra`, `gpt-6.2-sol` | `gemini-3.8-flash`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-4-neon` | Any model the harness lists, as `<provider>/<model>` |
+| Models | The agent's own model | `gpt-6-luna`, `gpt-6-astra`, `gpt-6.2-astra`, `gpt-6.3-astra`, `gpt-6.2-sol` | `gemini-3.8-flash`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-helium`, `gemini-4-neon` | Any model the harness lists, as `<provider>/<model>` |
 | Set as an agent's model or a thread's | Yes | Yes | Yes | Yes |
 | Shared threads | Yes | Yes, without Daimon's tools unless the agent itself picks OpenAI | Yes, without Daimon's tools | Yes |
 | Tools that need a confirmation | Yes | Daimon's Approve card | Daimon's Approve card | Daimon's Approve card |
@@ -159,6 +159,7 @@ OpenAI and Gemini memory shows as needing setup.
   the `mcp_connector_relay` feature off keeps both out, self-hosted too.
 - **DM routine credentials.** The `provider_dm_signing` feature is Off by default.
   When On, a hosted turn's credential may carry its DM routine's owner, channel and revision.
+  A signed server attached as the agent's connector receives a request as that routine only while its fire is active and unchanged.
 - **Keys.** The agent's saved keys go with it as a `.env` file in the provider's
   sandbox, at `/workspace/.daimon/.env`, or `~/.daimon/.env` when self-hosted, so
   the provider receives them. Copies get none, except self-hosted workers. The

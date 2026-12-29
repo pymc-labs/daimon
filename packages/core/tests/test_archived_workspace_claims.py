@@ -266,7 +266,7 @@ _CORE = Path(__file__).parents[1] / "daimon" / "core"
 # _FILTERED cover the claims whose arguments still let them reach across workspaces.
 _FILTERED = {
     "stores/github_asks.py": ["queued"],
-    "stores/github_access_requests.py": ["claim_due_expiry_group"],
+    "stores/github_access_requests.py": ["claim_due_expiry_group", "tenants_with_open_requests"],
     "stores/github_connect_notices.py": ["claim_next"],
     "stores/channel_budgets.py": ["list_alert_budgets"],
     "channel_budget_notice.py": ["claim_budget_alert_post"],

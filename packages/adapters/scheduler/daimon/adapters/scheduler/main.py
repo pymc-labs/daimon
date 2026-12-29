@@ -22,7 +22,7 @@ import httpx
 import structlog
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 from cryptography.fernet import MultiFernet
-from daimon.adapters.scheduler import server_move, staged, workflows
+from daimon.adapters.scheduler import github_requests_resume, server_move, staged, workflows
 from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.adapters.scheduler.daimon_actions import DaimonActionsClient, daimon_action_handlers
 from daimon.adapters.scheduler.settings import SchedulerSettings
@@ -885,6 +885,13 @@ async def _sweep_github_connect_flows(sm: async_sessionmaker[AsyncSession]) -> N
             await delete_expired_flows(session, now=datetime.now(UTC))
     except SQLAlchemyError:
         log.exception("scheduler.github_connect_flow_sweep.failed")
+
+
+@scheduler_step
+async def _resume_github_requests(
+    sm: async_sessionmaker[AsyncSession], settings: Settings, fernet: MultiFernet | None
+) -> None:
+    await github_requests_resume.resume_github_requests(sm, settings, fernet)
 
 
 # A provider routine's staged files outlive a missed delivery by this much:
@@ -2324,6 +2331,7 @@ async def run(
                     await _sweep_mcp_tokens(sm)
                     await _sweep_lead_intake(sm)
                     await _sweep_github_connect_flows(sm)
+                    await _resume_github_requests(sm, settings, push_resync_fernet)
                     await _sweep_routine_outputs(sm)
                     await _sweep_github_issued_tokens(sm)
                     await _sweep_retention(sm, settings)
@@ -2398,6 +2406,7 @@ async def run(
             await _sweep_mcp_tokens(sm)
             await _sweep_lead_intake(sm)
             await _sweep_github_connect_flows(sm)
+            await _resume_github_requests(sm, settings, push_resync_fernet)
             await _sweep_routine_outputs(sm)
             await _sweep_github_issued_tokens(sm)
             await _archive_idle_relay_vaults(client, sm)

@@ -11,7 +11,7 @@
   "session": "qa-session-998aadb0e741be99",
   "root": "qa-gemini-998aadb0e741be99-turn-1",
   "request": {
-    "agent": "antigravity-preview-05-2026",
+    "agent": "antigravity-preview-09-2026",
     "agent_config": {
       "type": "antigravity",
       "model": "gemini-3.8-flash"

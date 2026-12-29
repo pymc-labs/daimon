@@ -28,7 +28,7 @@ from anthropic.types.beta.beta_managed_agents_system_content_block_param import 
 )
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.config import get_repo_memory_settings
+from daimon.core.config import Settings, get_repo_memory_settings
 from daimon.core.confirmation import (
     ConfirmationHook,
     ToolRuleCardReference,
@@ -207,6 +207,7 @@ from daimon.core.turn.prepare import (
     admitted_session_scope,
     bind_recorder,
     create_ma_session,
+    hosted_dm_fire_receiver,
     insert_mapping,
     private_receiver_listing,
     private_routine_receiver,
@@ -302,6 +303,43 @@ def prepared_billing(prepared: PreparedTurn, *, tenant_id: uuid.UUID) -> Billing
     if exempt is None:
         return posture
     return BillingExempt(reason=exempt, observe=prepared.observe_unbilled)
+
+
+def hosted_dm_fire_stamp(
+    admission: Admission,
+    *,
+    prepared_admission: Admission,
+    prepared_session_id: str,
+    session_id: str,
+    mapping_id: uuid.UUID | None,
+    unattended: bool,
+    platform: str,
+    thread_id: str,
+    external_user_id: str,
+    lease: Lease | None,
+    cancelled: bool,
+    settings: Settings | None,
+) -> bool:
+    """Whether the prepared owner's DM fire may bind its origin under this lease."""
+    revision = admission.backend_revision
+    return (
+        unattended
+        and mapping_id is None
+        and session_id == prepared_session_id
+        and admission == prepared_admission
+        and revision is not None
+        and platform == "discord"
+        and lease is not None
+        and lease.slot.thread.channel.platform == platform
+        and lease.slot.thread.thread_id == thread_id
+        and lease.slot.account_id == str(admission.account_id)
+        and not cancelled
+        and hosted_dm_fire_receiver(
+            admission, thread_id, provider=revision.backend, settings=settings
+        )
+        and admission.dm_routine_relay is not None
+        and admission.dm_routine_relay.owner == external_user_id
+    )
 
 
 def _proved_billing(prepared: PreparedTurn, *, tenant_id: uuid.UUID) -> BillingPosture:
@@ -2932,7 +2970,7 @@ async def run_prepared_turn_impl(
                         ):
                             grant = prepared.native_chat_session_id
                         revision = admission.backend_revision
-                        hosted_stamp = (
+                        hosted_person_stamp = (
                             grant is None
                             and prepared.hosted_reads_company_data
                             and mapping_id is None
@@ -2950,6 +2988,21 @@ async def run_prepared_turn_impl(
                             and lease.slot.thread.thread_id == thread_id
                             and lease.slot.account_id == str(admission.account_id)
                         )
+                        hosted_dm_fire = hosted_dm_fire_stamp(
+                            admission,
+                            prepared_admission=prepared.admission,
+                            prepared_session_id=prepared.ma_session_id,
+                            session_id=session_id,
+                            mapping_id=mapping_id,
+                            unattended=unattended,
+                            platform=platform,
+                            thread_id=thread_id,
+                            external_user_id=external_user_id,
+                            lease=lease,
+                            cancelled=attempt_cancel.is_set() or cancel.is_set(),
+                            settings=deps.settings,
+                        )
+                        hosted_stamp = hosted_person_stamp or hosted_dm_fire
                         if hosted_stamp:
                             grant = str(origin_id)
                         human = admission.grant is not None and admission.grant.human_invocation
@@ -3017,21 +3070,24 @@ async def run_prepared_turn_impl(
                             private_user_id=private_user_id,
                             private_owner_id=(
                                 external_user_id
-                                if unattended
-                                and session_id == prepared.ma_session_id
-                                and mapping is not None
-                                and mapping.status == "live"
-                                and mapping.platform == "discord"
-                                and mapping.thread_id == thread_id
-                                and mapping.effective_config is not None
-                                and lease is not None
-                                and lease.slot.thread.channel.channel_id
-                                == (mapping.channel_id or "")
-                                and not attempt_cancel.is_set()
-                                and not cancel.is_set()
-                                and private_routine_receiver(admission, thread_id)
-                                and admission.dm_routine_relay is not None
-                                and admission.dm_routine_relay.owner == external_user_id
+                                if hosted_dm_fire
+                                or (
+                                    unattended
+                                    and session_id == prepared.ma_session_id
+                                    and mapping is not None
+                                    and mapping.status == "live"
+                                    and mapping.platform == "discord"
+                                    and mapping.thread_id == thread_id
+                                    and mapping.effective_config is not None
+                                    and lease is not None
+                                    and lease.slot.thread.channel.channel_id
+                                    == (mapping.channel_id or "")
+                                    and not attempt_cancel.is_set()
+                                    and not cancel.is_set()
+                                    and private_routine_receiver(admission, thread_id)
+                                    and admission.dm_routine_relay is not None
+                                    and admission.dm_routine_relay.owner == external_user_id
+                                )
                                 else None
                             ),
                         )

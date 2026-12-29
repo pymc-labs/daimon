@@ -32,7 +32,7 @@ from daimon.core.stores.task_continuations import (
     record_continuation,
 )
 from mux.contracts.ids import Provider
-from mux.errors import InvalidConfig, ScopeViolation
+from mux.errors import ScopeViolation
 from mux.profiles import backend_profile
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -50,6 +50,7 @@ __all__ = [
     "provider_at_fire",
     "schedule_timer",
     "set_by_person",
+    "timer_dispatch_scope",
 ]
 
 #: Nearer than this is not a timer, it is the current turn.
@@ -103,8 +104,6 @@ async def provider_at_fire(
     thread_id: str,
     caller_id: str,
     target_ma_agent_id: str,
-    agent_provider: Provider | None = None,
-    agent_model: str | None = None,
 ) -> Provider | None:
     """The provider a timer's turn would run on, as its admission decides
     (`effective_thread_backend`); None where admission would refuse the conversation. In a Discord
@@ -129,10 +128,8 @@ async def provider_at_fire(
             caller_id=caller_id,
             agent_id=agent.agent_id,
             daimon_record=agent.daimon_record,
-            agent_provider=agent_provider,
-            agent_model=agent_model,
         )
-    except (ScopeViolation, BackendUnsupported, InvalidConfig):
+    except (ScopeViolation, BackendUnsupported):
         return None
 
 

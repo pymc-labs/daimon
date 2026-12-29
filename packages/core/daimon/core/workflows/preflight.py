@@ -318,12 +318,7 @@ def default_agent_name(settings: Settings) -> str:
 
 
 async def provider_refusals(
-    session: AsyncSession,
-    settings: Settings,
-    place: Place,
-    platform: str,
-    *,
-    agent_providers: Mapping[str, Provider] | None = None,
+    session: AsyncSession, settings: Settings, place: Place, platform: str
 ) -> list[Refusal]:
     """Each step its provider can't run: Code with no Managed Agents sandbox (Code always runs
     there); a provider this server has no key or runtime for; a model the provider lacks;
@@ -345,9 +340,7 @@ async def provider_refusals(
         inner = node.do if isinstance(node, ForEachNode) else node
         if not isinstance(inner, AgentNode):
             continue
-        provider = await _provider(
-            session, settings, place, inner, platform, home, agent_providers=agent_providers
-        )
+        provider = await _provider(session, settings, place, inner, platform, home)
         if provider != DEFAULT_BACKEND and offer is None:
             # The tenant's own harness setup is its runtime, not a key of this process.
             offer = await load_model_offer(
@@ -446,24 +439,10 @@ async def origin_warnings(
 
 
 async def step_provider(
-    session: AsyncSession,
-    settings: Settings,
-    place: Place,
-    node: AgentNode,
-    platform: str,
-    *,
-    agent_providers: Mapping[str, Provider] | None = None,
+    session: AsyncSession, settings: Settings, place: Place, node: AgentNode, platform: str
 ) -> Provider:
     """The provider agent step `node` of `place` runs on."""
-    return await _provider(
-        session,
-        settings,
-        place,
-        node,
-        platform,
-        place.workflow.home_channel_id,
-        agent_providers=agent_providers,
-    )
+    return await _provider(session, settings, place, node, platform, place.workflow.home_channel_id)
 
 
 async def _provider(
@@ -473,8 +452,6 @@ async def _provider(
     node: AgentNode,
     platform: str,
     home: str | None,
-    *,
-    agent_providers: Mapping[str, Provider] | None = None,
 ) -> Provider:
     """The provider agent step `node` runs on, with `home` as its workflow's home."""
     from daimon.core.routine_provider import place_provider
@@ -489,13 +466,7 @@ async def _provider(
         agent_id="",
         platform=platform,
     )
-    return await place_provider(
-        session,
-        facts,
-        platform=platform,
-        home=home,
-        agent_provider=agent_providers.get(facts.agent_name) if agent_providers else None,
-    )
+    return await place_provider(session, facts, platform=platform, home=home)
 
 
 def _provider_configured(

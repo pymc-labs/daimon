@@ -12,7 +12,7 @@ from datetime import datetime
 
 from daimon.core.config import Settings
 from daimon.core.github_panel import connect_link, sync_connect_admin
-from daimon.core.stores.github_access_requests import AccessRequest, set_status
+from daimon.core.stores.github_access_requests import AccessRequest, decline_admin_request
 from daimon.core.stores.github_request_actions import (
     approve_connected_request,
     approve_connection_request,
@@ -45,12 +45,11 @@ async def decline(
 ) -> bool:
     """Decline a request still in the status the admin saw."""
     async with sessionmaker.begin() as session:
-        return await set_status(
+        return await decline_admin_request(
             session,
             tenant_id=tenant_id,
             request_id=request.id,
             expected=request.status,
-            status="declined",
         )
 
 
