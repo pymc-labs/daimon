@@ -1,0 +1,85 @@
+"""Commit a linked person's saved GitHub request from one locked snapshot."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Literal
+
+from daimon.core._models import GitHubAccessRequest
+from daimon.core.features.staged import github_person_mode
+from daimon.core.github_person_decisions import decide_request
+from daimon.core.stores.github_access import (
+    admissible_grant_rows,
+    read_person_request_facts_in_session,
+    request_repositories,
+)
+from daimon.core.stores.github_access_requests import AccessRequest, ready_and_continue
+from daimon.core.stores.github_lock_order import acquire_github_locks
+from daimon.core.stores.github_person_identity import GitHubIdentity
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+LinkedOutcome = Literal["resumed", "checking", "no_access", "ask_again", "gone"]
+
+
+async def commit_linked_request(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    request: AccessRequest,
+    linked_identity: GitHubIdentity | None,
+) -> LinkedOutcome:
+    """Return one committed outcome after reading all decision facts under the locks."""
+    async with sessionmaker.begin() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
+        locked = await acquire_github_locks(
+            session,
+            tenant_id=tenant_id,
+            request_query=select(GitHubAccessRequest).where(
+                GitHubAccessRequest.id == request.id,
+                GitHubAccessRequest.tenant_id == tenant_id,
+            ),
+        )
+        row = locked.requests[0] if locked.requests else None
+        if row is None or row.status not in ("open", "waiting_github"):
+            return "gone"
+        # This transaction reads the decision facts in one repeatable snapshot
+        # and holds the switch and grants through its commit.
+        if row.waits_for == "person":
+            facts = await read_person_request_facts_in_session(
+                session,
+                tenant_id=tenant_id,
+                agent_id=row.agent_id,
+                account_id=account_id,
+                repo_name=row.repo_names[0],
+                expected_mode="on",
+                expected_identity=linked_identity,
+            )
+            if facts.mode == "on":
+                outcome = decide_request(
+                    person=facts.person,
+                    agent_has_repo=facts.connected is not None and facts.grant is not None,
+                    workspace_limit=facts.connected.max_access if facts.connected else "write",
+                    grant_ceiling=facts.grant.ceiling_access if facts.grant else "write",
+                    own_level=facts.own_level,
+                )
+                if outcome == "person_wait":
+                    return "checking"
+        else:
+            if await github_person_mode(session, tenant_id, row.agent_id) == "on":
+                return "ask_again"
+            reach = await request_repositories(
+                session, tenant_id=tenant_id, agent_id=row.agent_id, asker=account_id
+            )
+            accepted, _ = admissible_grant_rows(reach.rows)
+            available = {repo.repo_full_name.casefold(): profile for _, repo, profile in accepted}
+            if not all(
+                (profile := available.get(name.casefold())) is not None
+                and (row.required_ability != "write" or profile == "write")
+                for name in row.repo_names
+            ):
+                return "no_access"
+        resumed = await ready_and_continue(session, tenant_id=tenant_id, request_id=row.id)
+        return "resumed" if resumed else "gone"

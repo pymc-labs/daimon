@@ -11,7 +11,6 @@ import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import UTC, datetime
-from typing import Literal
 from urllib.parse import urlencode
 
 import httpx
@@ -20,33 +19,26 @@ from daimon.adapters.mcp.branded_pages import branded_page
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.github_request_delivery import deliver_private_request_card
 from daimon.adapters.mcp.web_icons import icon
-from daimon.core._models import GitHubAccessRequest
 from daimon.core.config import Settings
 from daimon.core.db_transient import sqlstate
-from daimon.core.features.staged import github_person_mode
 from daimon.core.github_connect_views import host_cookie
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.github_person_answers import reach_for_request
-from daimon.core.github_person_decisions import decide_request
 from daimon.core.github_request_cards import RequestCard
-from daimon.core.stores.github_access import (
-    admissible_grant_rows,
-    read_person_request_facts_in_session,
-    request_repositories,
-)
 from daimon.core.stores.github_access_requests import (
     AccessRequest,
     get_delivery,
     list_asker_requests,
-    ready_and_continue,
+)
+from daimon.core.stores.github_linked_request_outcomes import (
+    LinkedOutcome,
+    commit_linked_request,
 )
 from daimon.core.stores.github_links import save_verified_link, verified_platform_account
-from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.github_person_identity import GitHubIdentity, GitHubNumberHeld
 from daimon.core.stores.github_person_identity import resolve as resolve_identity
 from daimon.core.stores.github_personal_links import digest, find_by_state, get_intent, mint_link
 from daimon.core.stores.security_audit import append_event
-from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.requests import Request
@@ -92,9 +84,6 @@ def _back(platform: str, workspace_id: str) -> str:
     return "In Slack, run <code>/github</code>."
 
 
-LinkedOutcome = Literal["resumed", "checking", "no_access", "ask_again", "gone"]
-
-
 async def _decide_linked_request(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
@@ -119,7 +108,7 @@ async def _decide_linked_request(
             )
     for attempt in range(3):
         try:
-            return await _commit_linked_request(
+            return await commit_linked_request(
                 sessionmaker,
                 tenant_id=tenant_id,
                 account_id=account_id,
@@ -130,69 +119,6 @@ async def _decide_linked_request(
             if sqlstate(error) not in ("40001", "40P01") or attempt == 2:
                 raise
     raise AssertionError("unreachable snapshot retry")
-
-
-async def _commit_linked_request(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    *,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-    request: AccessRequest,
-    linked_identity: GitHubIdentity | None,
-) -> LinkedOutcome:
-    """Commit one outcome from a snapshot under the workspace and grant locks."""
-    async with sessionmaker.begin() as session:
-        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
-        await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
-        locked = await acquire_github_locks(
-            session,
-            tenant_id=tenant_id,
-            request_query=select(GitHubAccessRequest).where(
-                GitHubAccessRequest.id == request.id,
-                GitHubAccessRequest.tenant_id == tenant_id,
-            ),
-        )
-        row = locked.requests[0] if locked.requests else None
-        if row is None or row.status not in ("open", "waiting_github"):
-            return "gone"
-        # This transaction reads the decision facts in one repeatable snapshot
-        # and holds the switch and grants through its commit.
-        if row.waits_for == "person":
-            facts = await read_person_request_facts_in_session(
-                session,
-                tenant_id=tenant_id,
-                agent_id=row.agent_id,
-                account_id=account_id,
-                repo_name=row.repo_names[0],
-                expected_mode="on",
-                expected_identity=linked_identity,
-            )
-            if facts.mode == "on":
-                outcome = decide_request(
-                    person=facts.person,
-                    agent_has_repo=facts.connected is not None and facts.grant is not None,
-                    workspace_limit=facts.connected.max_access if facts.connected else "write",
-                    grant_ceiling=facts.grant.ceiling_access if facts.grant else "write",
-                    own_level=facts.own_level,
-                )
-                if outcome == "person_wait":
-                    return "checking"
-        else:
-            if await github_person_mode(session, tenant_id, row.agent_id) == "on":
-                return "ask_again"
-            reach = await request_repositories(
-                session, tenant_id=tenant_id, agent_id=row.agent_id, asker=account_id
-            )
-            accepted, _ = admissible_grant_rows(reach.rows)
-            available = {repo.repo_full_name.casefold(): profile for _, repo, profile in accepted}
-            if not all(
-                (profile := available.get(name.casefold())) is not None
-                and (row.required_ability != "write" or profile == "write")
-                for name in row.repo_names
-            ):
-                return "no_access"
-        resumed = await ready_and_continue(session, tenant_id=tenant_id, request_id=row.id)
-        return "resumed" if resumed else "gone"
 
 
 def _linked_request_card(
