@@ -2,8 +2,6 @@
 
 import asyncio
 
-from daimon.core.discord_card import component_text
-
 
 async def test_unload_stops_pending_selectors_and_tells_the_held_text_was_not_sent(
     db_session_factory, monkeypatch
@@ -19,10 +17,8 @@ async def test_unload_stops_pending_selectors_and_tells_the_held_text_was_not_se
     assert cog._pending
     await cog.cog_unload()
     await asyncio.wait_for(task, 5)
-    assert view.is_finished() and view._expiry.cancelled()
+    assert view.is_finished()
     assert not cog._pending
     reply.assert_not_awaited()
-    assert (
-        "\n".join(component_text(msg.channel.send.await_args.kwargs["view"].to_components()))
-        == module._DROPPED_NOTICE
-    )
+    assert msg.channel.screen.said() == [module._UNANSWERED_NOTICE]
+    msg.channel.send.assert_awaited_once()
