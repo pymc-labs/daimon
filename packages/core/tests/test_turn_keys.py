@@ -6,6 +6,7 @@ import uuid
 from typing import Literal
 
 import pytest
+from daimon.core._models import AgentFile
 from daimon.core.credential_env import GitHubKeyMode, assemble_env_bytes
 from daimon.core.session_snapshot import hash_env_bytes
 from daimon.core.stores.agent_files import list_agent_files
@@ -19,6 +20,7 @@ from daimon.core.turn_keys import (
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
 
 async def test_list_turn_key_names_returns_ascending_by_key(db_session: AsyncSession) -> None:
@@ -41,6 +43,39 @@ async def test_list_turn_key_names_empty_for_agent_with_no_rows(db_session: Asyn
     names = await list_turn_key_names(db_session, tenant_id=tenant.id, agent_id=tenant.id)
 
     assert names == (), "an agent with no stored keys must return an empty tuple, not None"
+
+
+async def test_unreadable_saved_value_keeps_key_name_lookups_best_effort(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    db_session.info["crypto_keys"] = ()
+    db_session.add(
+        AgentFile(
+            tenant_id=tenant.id,
+            agent_id=tenant.id,
+            key="SAVED_KEY",
+            content="unreadable-ciphertext",
+            encoding="fernet_v1",
+        )
+    )
+    await db_session.flush()
+
+    assert await list_turn_key_names(db_session, tenant_id=tenant.id, agent_id=tenant.id) == (
+        "SAVED_KEY",
+    )
+    with capture_logs() as logs:
+        names = await list_mounted_key_names(
+            db_session,
+            tenant_id=tenant.id,
+            agent_id=tenant.id,
+            env_sha256="recorded-hash-of-the-existing-session",
+        )
+    assert names == ()
+    assert [
+        entry["error"] for entry in logs if entry["event"] == "turn_keys.names_unavailable"
+    ] == ["ValueError"]
+    assert "unreadable-ciphertext" not in str(logs)
 
 
 async def test_list_turn_key_names_returns_a_plain_tuple_of_str(db_session: AsyncSession) -> None:

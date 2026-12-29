@@ -51,7 +51,9 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import GithubAppSettings, McpSettings
 from daimon.core.credential_env import (
     ENV_REQUIREMENT_PREFIX,
+    KEY_FILE_UNSPECIFIED,
     GitHubKeyMode,
+    KeyFileChoice,
     github_repo_map_sha256,
     github_repo_script_sha256,
     upload_env_and_mount,
@@ -729,6 +731,7 @@ async def create_session(
     tenant_id: uuid.UUID | None = None,
     agent_uuid: uuid.UUID | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
+    key_file_decision: KeyFileChoice = KEY_FILE_UNSPECIFIED,
     fernet: MultiFernet | None = None,
     github_fallback_pat: str | None = None,
     github_app_id: str | None = None,
@@ -1231,6 +1234,7 @@ async def create_session(
                     tenant_id=tenant_id,
                     agent_id=agent_uuid,
                     exclude_github=app_mode,
+                    decision=key_file_decision,
                 )
                 if toolset.env_file
                 else None

@@ -4951,7 +4951,7 @@ async def test_create_fence_rechecks_inherited_seals(db_session, db_committing_e
     account = await _account_of(factory, first.admission.account_id)
     await _handoff_policy(factory, tenant.id, TenantAccessPolicy())
     assert (await _click_hand_over(admission_deps, tenant)).switched
-    original = prepare_module._env_bytes_sha256
+    original = prepare_module.agent_key_file
     stamped = False
 
     async def stamp_during_build(*args, **kwargs):
@@ -4968,7 +4968,7 @@ async def test_create_fence_rechecks_inherited_seals(db_session, db_committing_e
             )
         return value
 
-    monkeypatch.setattr(prepare_module, "_env_bytes_sha256", stamp_during_build)
+    monkeypatch.setattr(prepare_module, "agent_key_file", stamp_during_build)
     creates = transport.creates
     with pytest.raises(SessionBusyError):
         await _prepare(

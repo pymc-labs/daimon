@@ -230,7 +230,12 @@ async def _replace_env_file(
     )
     file_id = (
         await upload_env_file(
-            anthropic, sessionmaker, rows=list(decided.rows), github=decided.mode, scope=scope
+            anthropic,
+            sessionmaker,
+            rows=list(decided.rows),
+            github=decided.mode,
+            body=decided.body,
+            scope=scope,
         )
         if decided is not None
         else None

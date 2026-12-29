@@ -335,14 +335,14 @@ async def test_create_rechecks_right_before_sessions_create(
     )
     from daimon.core.turn import prepare
 
-    original = prepare._env_bytes_sha256
+    original = prepare.agent_key_file
 
     async def env_hash_then_change(*args, **kwargs):
         result = await original(*args, **kwargs)
         await policy(change)
         return result
 
-    monkeypatch.setattr(prepare, "_env_bytes_sha256", env_hash_then_change)
+    monkeypatch.setattr(prepare, "agent_key_file", env_hash_then_change)
     before = transport.creates
     with pytest.raises(AdmissionDenied if change == "pin" else SessionBusyError):
         await bind(admitted())

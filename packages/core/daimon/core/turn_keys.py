@@ -37,10 +37,13 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 from xml.sax.saxutils import quoteattr
 
+import structlog
 from daimon.core.credential_env import decide_key_file, key_mode
 from daimon.core.env_file import env_row_skip_reason
-from daimon.core.stores.agent_files import list_agent_files
+from daimon.core.stores.agent_files import list_agent_file_revisions, list_agent_files
 from sqlalchemy.ext.asyncio import AsyncSession
+
+_log = structlog.get_logger(__name__)
 
 if TYPE_CHECKING:
     from daimon.core.stores.domain import ThreadSessionRow
@@ -65,8 +68,8 @@ async def list_turn_key_names(
     through which a stored value is reachable. That is what makes the
     values-never-ride property a type guarantee rather than a convention.
     """
-    rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
-    return tuple(row.key for row in rows)
+    rows = await list_agent_file_revisions(session, tenant_id=tenant_id, agent_id=agent_id)
+    return tuple(key for key, _ in rows)
 
 
 async def list_mounted_key_names(
@@ -90,7 +93,13 @@ async def list_mounted_key_names(
     """
     if env_sha256 is None:
         return ()
-    rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
+    try:
+        rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
+    except ValueError as error:
+        # This context is best-effort. File assembly still raises on unreadable
+        # values, but a continued session needs no new file to send its turn.
+        _log.warning("turn_keys.names_unavailable", error=type(error).__name__)
+        return ()
     if not rows:
         return ()
     github = await key_mode(session, tenant_id, agent_id)

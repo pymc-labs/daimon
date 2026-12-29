@@ -523,6 +523,72 @@ async def test_create_session_mounts_env_resource_when_agent_has_secrets(
     )
 
 
+@pytest.mark.parametrize("first_mode", ("on", "off"))
+@pytest.mark.usefixtures("empty_app_vault")
+async def test_session_creation_uses_the_decided_file_when_the_switch_changes(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    first_mode: str,
+) -> None:
+    from daimon.core.credential_env import agent_key_file
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+
+    tenant = await make_tenant(db_session)
+    agent_uuid = uuid.uuid4()
+    await new_agent_file(db_session, tenant, agent_id=agent_uuid, key="GH_PAT", content="saved")
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value=first_mode,
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    decided = await agent_key_file(
+        db_session_factory, tenant_id=tenant.id, agent_id=agent_uuid, exclude_github=True
+    )
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="off" if first_mode == "on" else "on",
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    bodies: list[dict[str, Any]] = []
+    uploaded: list[bytes] = []
+    handler = _files_and_session_handler(
+        file_id="file_decided", session_id="sess_decided", session_create_bodies=bodies
+    )
+
+    def observe(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/files":
+            uploaded.append(request.content)
+        return handler(request)
+
+    await create_session(
+        build_fake_anthropic_http(observe),
+        agent=_make_agent(anthropic_id="ag_decided"),
+        environment=_make_env(anthropic_id="env_decided"),
+        tenant_id=tenant.id,
+        agent_uuid=agent_uuid,
+        session_factory=db_session_factory,
+        key_file_decision=decided,
+        tool_safety=OPEN_TOOL_SAFETY,
+    )
+    resources = _without_memory_resource(bodies[0].get("resources"))
+    if decided is None:
+        assert resources == [] and uploaded == []
+    else:
+        assert resources == [{"type": "file", "file_id": "file_decided", "mount_path": ".env"}]
+        assert len(uploaded) == 1 and decided.body in uploaded[0]
+
+
 @pytest.mark.usefixtures("empty_app_vault")
 async def test_create_session_omits_resources_when_agent_has_no_secrets(
     db_session: AsyncSession,

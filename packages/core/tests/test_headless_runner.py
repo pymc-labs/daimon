@@ -2248,7 +2248,7 @@ async def test_continued_workflow_keeps_the_file_mounted_at_creation_across_mode
         environment_id="env_x",
         resources=[{"type": "file", "file_id": uploaded.id, "mount_path": ".env"}],
     )
-    initial_resource_id = state.resources[created.id][0].id
+    original_resources = tuple(state.resources[created.id])
     for mode in ("off", "on", "off"):
         await set_feature_value(
             db_session,
@@ -2277,7 +2277,7 @@ async def test_continued_workflow_keeps_the_file_mounted_at_creation_across_mode
             ),
         )
         assert state.sandbox[created.id]["/mnt/session/uploads/.env"] == original
-        assert state.resources[created.id][0].id == initial_resource_id
+        assert tuple(state.resources[created.id]) == original_resources
 
 
 async def test_a_workflow_step_session_is_stamped_and_settles_through_usage_recording(

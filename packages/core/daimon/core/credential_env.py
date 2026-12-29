@@ -61,6 +61,14 @@ class KeyFileDecision:
     mode: GitHubKeyMode
 
 
+class KeyFileUnspecified:
+    """Ask for a key-file decision at the point a new session is made."""
+
+
+KEY_FILE_UNSPECIFIED = KeyFileUnspecified()
+KeyFileChoice = KeyFileDecision | None | KeyFileUnspecified
+
+
 def decide_key_file(rows: list[AgentFileRow], *, mode: GitHubKeyMode) -> KeyFileDecision | None:
     """One delivery decision wherever a key file is made or handed over."""
     delivered = tuple(row for row in rows if row.key not in withheld_keys(rows, mode))
@@ -213,6 +221,7 @@ async def upload_env_file(
     *,
     rows: list[AgentFileRow],
     github: GitHubKeyMode = "keep",
+    body: bytes | None = None,
     ttl_hours: int = 1,
     scope: Scope | None = None,
 ) -> str:
@@ -226,7 +235,7 @@ async def upload_env_file(
     file_id = await _upload_disposable(
         anthropic,
         session_factory,
-        content=assemble_env_bytes(rows, github=github),
+        content=assemble_env_bytes(rows, github=github) if body is None else body,
         mount_path=_MOUNT_PATH,
         ttl_hours=ttl_hours,
         secret_values=[row.content for row in rows],
@@ -309,6 +318,7 @@ async def upload_env_and_mount(
     agent_id: uuid.UUID,
     ttl_hours: int = 1,
     exclude_github: bool = False,
+    decision: KeyFileChoice = KEY_FILE_UNSPECIFIED,
 ) -> BetaManagedAgentsFileResourceParams | None:
     """Fetch the agent's tenant-scoped secrets, upload them as a `.env`, mount it.
 
@@ -322,12 +332,13 @@ async def upload_env_and_mount(
     The requested mount_path is ".env"; MA serves it at
     `/mnt/session/uploads/.env` (skills read from there).
     """
-    decision = await agent_key_file(
-        session_factory,
-        tenant_id=tenant_id,
-        agent_id=agent_id,
-        exclude_github=exclude_github,
-    )
+    if isinstance(decision, KeyFileUnspecified):
+        decision = await agent_key_file(
+            session_factory,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            exclude_github=exclude_github,
+        )
     if decision is None:
         return None
 
@@ -336,6 +347,7 @@ async def upload_env_and_mount(
         session_factory,
         rows=list(decision.rows),
         github=decision.mode,
+        body=decision.body,
         ttl_hours=ttl_hours,
         scope=resource_scope(tenant_id=str(tenant_id)),
     )

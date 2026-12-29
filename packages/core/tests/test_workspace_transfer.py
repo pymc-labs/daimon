@@ -57,7 +57,7 @@ from daimon.core.checkpoint_prompt import (
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.model_presets import OPUS, OPUS_FAST
-from daimon.core.session_snapshot import SessionSnapshot
+from daimon.core.session_snapshot import SessionSnapshot, hash_env_bytes
 from daimon.core.stores.pending_file_deletes import list_due_pending_file_deletes
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolSafetyPolicy
 from daimon.core.workspace_transfer import (
@@ -357,7 +357,9 @@ async def test_checkpoint_keeps_the_existing_key_file_across_off_on_off(
             client,
             db_session_factory,
             old_session_id=old_session,
-            old_snapshot=_snapshot(),
+            old_snapshot=_snapshot().model_copy(
+                update={"ma_agent_id": agent.id, "env_sha256": hash_env_bytes(saved)}
+            ),
             tenant_id=tenant.id,
             account_id=account.id,
         )
