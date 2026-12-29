@@ -332,7 +332,7 @@ def _live_door_clock(monkeypatch: pytest.MonkeyPatch) -> None:  # pyright: ignor
     [
         ("owner_fire", "private"),
         ("person_dm", "private"),
-        ("person_contained", True),
+        ("person_team_room", True),
         ("room_job_thread", True),
         ("thread_wake", True),
         ("foreign_sender", "private"),
@@ -487,7 +487,7 @@ async def test_real_door_compares_minted_facts(
                 if facts
                 else None,
                 dm_owner=ASKER,
-                private_kind=(shape in {"person_dm", "person_contained"})
+                private_kind=(shape in {"person_dm", "person_team_room"})
                 or (facts and shape == "owner_fire"),
             )
         with execution_origin(origin.id):
@@ -568,7 +568,7 @@ async def test_real_door_compares_minted_facts(
             assert paired[0][0][2].document == paired[1][0][2].document
             assert cast("dict[str, object]", paired[0][0][0]["params"])["name"] == "read"
             assert cast("dict[str, object]", paired[1][0][0]["params"])["name"] == "read"
-    main_sent = shape in {"person_dm", "person_contained"}
+    main_sent = shape in {"person_dm", "person_team_room"}
     if shape == "room_job_thread":
         assert len(address_calls[0]) == 0
         assert len(connection_calls[0]) == 1, responses
