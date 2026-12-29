@@ -21,6 +21,7 @@ from daimon.core._models import (
     LeadMailboxMessageRecord,
     LeadMailboxScanRecord,
     LeadMailboxState,
+    LeadNamedHold,
     LeadOpportunityRecord,
     LeadResolutionAudit,
 )
@@ -382,6 +383,13 @@ class IntakeStore:
         connection = "gmail" if source.kind == "gmail" else "discord"
         return hashlib.sha256(f"{self.tenant_id}:{connection}:{source.key}".encode()).hexdigest()
 
+    async def _lock_source(self, session: AsyncSession, digest: str) -> None:
+        """Share the source lock with the database guard used by older submitters."""
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:source, 0))"),
+            {"source": f"{self.tenant_id}:{digest}"},
+        )
+
     async def existing(self, source: LeadSource) -> IntakeRecord | None:
         """The record already stored for `source`, if any; a replay returns it unchanged.
 
@@ -403,6 +411,92 @@ class IntakeStore:
                 await self._before_decision(session)
             await self._settle(session, digest, row.id, row.status)
         return await self.get(row.id)
+
+    async def capture_named_hold(
+        self,
+        config: IntakeConfig,
+        source: LeadSource,
+        kind: str,
+        people: tuple[str, ...],
+    ) -> IntakeRecord | None:
+        """Settle the ledger and save only a sealed link and fixed people in one transaction."""
+        digest = self.digest_of(source)
+        existing_id: UUID | None = None
+        async with self.sessions() as session, session.begin():
+            if self._before_decision is not None:
+                await self._before_decision(session)
+            await self._lock_source(session, digest)
+            now = datetime.now(UTC)
+            ordinary = (
+                await session.execute(
+                    select(LeadIntakeRecord.id, LeadIntakeRecord.status).where(
+                        LeadIntakeRecord.tenant_id == self.tenant_id,
+                        LeadIntakeRecord.source_digest == digest,
+                    )
+                )
+            ).first()
+            await session.execute(
+                insert(LeadMailboxMessageRecord)
+                .values(
+                    tenant_id=self.tenant_id,
+                    source_digest=digest,
+                    mailbox_key=self.mailbox_key(config),
+                    encrypted_message_id=self.seal(source.message_id),
+                    disposition="discovered",
+                    discovered_at=now,
+                    expires_at=now + timedelta(days=config.retention_days),
+                )
+                .on_conflict_do_nothing(index_elements=["tenant_id", "source_digest"])
+            )
+            ledger = (
+                await session.execute(
+                    select(LeadMailboxMessageRecord)
+                    .where(
+                        LeadMailboxMessageRecord.tenant_id == self.tenant_id,
+                        LeadMailboxMessageRecord.source_digest == digest,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one()
+            if ordinary is not None:
+                existing_id = ordinary.id
+                await self._settle(session, digest, ordinary.id, ordinary.status)
+            elif ledger.intake_id is not None:
+                existing_id = ledger.intake_id
+            elif ledger.disposition != "discovered" or ledger.expires_at <= now:
+                exists = await session.scalar(
+                    select(LeadNamedHold.source_digest).where(
+                        LeadNamedHold.tenant_id == self.tenant_id,
+                        LeadNamedHold.source_digest == digest,
+                    )
+                )
+                if exists is None:
+                    raise ValueError("mail_already_settled")
+            else:
+                # Main's seen_source treats only an expired ledger row without a record
+                # as seen. Use that ordinary tombstone so an older scanner cannot put
+                # this unread message id in its scan result during a rolling deploy.
+                retains_until = ledger.expires_at
+                session.add(
+                    LeadNamedHold(
+                        tenant_id=self.tenant_id,
+                        source_digest=digest,
+                        encrypted_link=self.seal(
+                            json.dumps({"mailbox": source.mailbox, "message_id": source.message_id})
+                        ),
+                        guild_id=config.guild_id,
+                        kind=kind,
+                        recipient_ids=list(dict.fromkeys(people)),
+                        deliveries={},
+                        created_at=now,
+                        expires_at=retains_until,
+                    )
+                )
+                ledger.disposition = "expired"
+                ledger.encrypted_message_id = None
+                ledger.mailbox_key = ""
+                ledger.expires_at = datetime(1970, 1, 1, tzinfo=UTC)
+        return await self.get(existing_id) if existing_id is not None else None
 
     async def record_failure(
         self,
@@ -1359,6 +1453,10 @@ async def _delete_children(
 async def _purge(session: AsyncSession, now: datetime, tenant_id: UUID | None) -> None:
     """Expire lead content in one tenant, or in every tenant when `tenant_id` is None."""
     await purge_auxiliary(session, now, tenant_id)
+    named_scope = () if tenant_id is None else (LeadNamedHold.tenant_id == tenant_id,)
+    await session.execute(
+        delete(LeadNamedHold).where(*named_scope, LeadNamedHold.expires_at <= now)
+    )
     expired: list[UUID] | list[tuple[UUID, UUID]]
     if tenant_id is None:
         expired = list(
@@ -1426,6 +1524,40 @@ async def erase_actor(session: AsyncSession, tenant_id: UUID, actor_id: str) -> 
         )
     )
     return len(identities)
+
+
+async def count_named_holds_for_user(session: AsyncSession, tenant_id: UUID, user_id: str) -> int:
+    return int(
+        await session.scalar(
+            select(func.count()).where(
+                LeadNamedHold.tenant_id == tenant_id,
+                LeadNamedHold.recipient_ids.contains([user_id]),
+            )
+        )
+        or 0
+    )
+
+
+async def erase_named_holds_for_user(session: AsyncSession, tenant_id: UUID, user_id: str) -> int:
+    """Forget one recipient; keep the hold until its last recipient leaves."""
+    rows = list(
+        await session.scalars(
+            select(LeadNamedHold)
+            .where(
+                LeadNamedHold.tenant_id == tenant_id,
+                LeadNamedHold.recipient_ids.contains([user_id]),
+            )
+            .with_for_update()
+        )
+    )
+    for row in rows:
+        remaining = [person for person in row.recipient_ids if person != user_id]
+        if not remaining:
+            await session.delete(row)
+        else:
+            row.recipient_ids = remaining
+            row.deliveries = {k: v for k, v in row.deliveries.items() if k != user_id}
+    return len(rows)
 
 
 async def count_actor(session: AsyncSession, tenant_id: UUID, actor_id: str) -> int:

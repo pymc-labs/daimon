@@ -22,6 +22,8 @@ from daimon.core._models import (
     CliPrincipal,
     GitHubIssuedToken,
     GitHubUserLink,
+    LeadMailboxMessageRecord,
+    LeadNamedHold,
     MessageFeedback,
     PlatformPrincipal,
     Routine,
@@ -1083,6 +1085,64 @@ async def test_github_connect_request_is_previewed_and_purged(
     assert report.db.github_connect_click_intents == 1
 
 
+async def test_named_hold_preview_and_purge_follow_each_recipient(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session)
+    sender = await make_account(db_session, tenant=tenant)
+    first = await make_account(db_session, tenant=tenant)
+    other = await make_account(db_session, tenant=tenant)
+    for account, user in ((sender, "9"), (first, "8"), (other, "10")):
+        await make_platform_principal(
+            db_session, platform="discord", external_id=user, tenant=tenant, account=account
+        )
+    digest = uuid.uuid4().hex
+    now = datetime.now(UTC)
+    db_session.add(
+        LeadMailboxMessageRecord(
+            tenant_id=tenant.id,
+            source_digest=digest,
+            mailbox_key="",
+            encrypted_message_id=None,
+            disposition="expired",
+            discovered_at=now,
+            expires_at=datetime(1970, 1, 1, tzinfo=UTC),
+        )
+    )
+    db_session.add(
+        LeadNamedHold(
+            tenant_id=tenant.id,
+            source_digest=digest,
+            encrypted_link=b"sealed",
+            guild_id="1",
+            kind="legal",
+            recipient_ids=["8", "10"],
+            deliveries={},
+            created_at=now,
+            expires_at=now + timedelta(days=1),
+        )
+    )
+    await db_session.commit()
+    assert (
+        await collect_purge_preview(sm=db_session_factory, account_id=sender.id)
+    ).lead_named_holds.count == 0
+    preview = await collect_purge_preview(sm=db_session_factory, account_id=first.id)
+    assert preview.lead_named_holds.count == 1
+    assert "held mail notice" in summary_line(preview)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=first.id
+    )
+    assert report.db.lead_named_holds == 1
+    assert (
+        await collect_purge_preview(sm=db_session_factory, account_id=other.id)
+    ).lead_named_holds.count == 1
+    async with db_session_factory() as session:
+        row = await session.scalar(
+            select(LeadNamedHold).where(LeadNamedHold.tenant_id == tenant.id)
+        )
+        assert row is not None and row.recipient_ids == ["10"]
+
+
 async def test_collect_purge_preview_matches_purge_account_coverage_field_for_field() -> None:
     """If `PurgeReport` grows a new int field, `PurgePreview` MUST mirror it.
 
@@ -1101,6 +1161,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "platform_principals": "linked_principals",
         "principal_links": "principal_links",
         "lead_intakes": "lead_intakes",
+        "lead_named_holds": "lead_named_holds",
         "routines": "routines",
         "watches": "watches",
         "user_configs": "user_configs",
