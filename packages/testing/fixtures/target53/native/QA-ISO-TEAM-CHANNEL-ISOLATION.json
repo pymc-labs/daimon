@@ -1199,7 +1199,7 @@
           "session_id": "qa-session-3ec46d2611c9f331",
           "root_id": "qa-gemini-3ec46d2611c9f331-turn-2",
           "request": {
-            "agent": "antigravity-preview-05-2026",
+            "agent": "antigravity-preview-09-2026",
             "agent_config": {
               "type": "antigravity",
               "model": "gemini-3.8-flash"
@@ -1333,7 +1333,7 @@
           "session_id": "qa-session-7d74e1a82527b0dd",
           "root_id": "qa-gemini-7d74e1a82527b0dd-turn-3",
           "request": {
-            "agent": "antigravity-preview-05-2026",
+            "agent": "antigravity-preview-09-2026",
             "agent_config": {
               "type": "antigravity",
               "model": "gemini-3.8-flash"
@@ -1503,7 +1503,7 @@
           "session_id": "qa-session-7d74e1a82527b0dd",
           "root_id": "qa-gemini-7d74e1a82527b0dd-turn-4",
           "request": {
-            "agent": "antigravity-preview-05-2026",
+            "agent": "antigravity-preview-09-2026",
             "agent_config": {
               "type": "antigravity",
               "model": "gemini-3.8-flash"

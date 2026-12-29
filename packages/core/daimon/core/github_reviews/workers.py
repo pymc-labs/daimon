@@ -25,7 +25,7 @@ from daimon.core.pricing import UsageTokens, provider_cost_of_bucket, provider_p
 from daimon.core.stores.github_asks import RunCost, Step
 from mux.contracts.completions import CompletionResult, Completions
 from mux.contracts.ids import Scope
-from mux.drivers.gemini import OUTCOMES, EnvironmentTransport, Transport
+from mux.drivers.gemini import BASE_AGENT, OUTCOMES, EnvironmentTransport, Transport
 from mux.errors import ProviderError
 from mux.profiles import INLINE_REUSE
 from pydantic import JsonValue
@@ -34,7 +34,6 @@ log = structlog.get_logger(__name__)
 
 MODEL: Final = "gemini-4-neon"
 PACKAGE_SITES: Final = ("files.pythonhosted.org", "pypi.org")
-_ANTIGRAVITY: Final = "antigravity-preview-05-2026"
 
 _GOING: Final = ("in_progress", "queued")
 
@@ -260,7 +259,7 @@ class NeonWorker:
             price = provider_price_on(MODEL, datetime.now(UTC).date())
             assert price is not None, "the model has a price"
             request: dict[str, JsonValue] = {
-                "agent": _ANTIGRAVITY,
+                "agent": BASE_AGENT,
                 "agent_config": {
                     "type": "antigravity",
                     "model": MODEL,

@@ -482,7 +482,7 @@
           "session_id": "qa-session-2d7241d73b896ac5",
           "root_id": "qa-gemini-2d7241d73b896ac5-turn-1",
           "request": {
-            "agent": "antigravity-preview-05-2026",
+            "agent": "antigravity-preview-09-2026",
             "agent_config": {
               "type": "antigravity",
               "model": "gemini-3.8-flash"
