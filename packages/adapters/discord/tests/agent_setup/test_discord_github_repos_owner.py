@@ -164,7 +164,7 @@ async def test_home_keeps_suspended_repo_count_for_managers_only(
         state.roster_agents = (_AGENT,)
         state.is_admin = admin
         state.owned_agent_ids = {_AGENT.ma_agent_id} if owned else set()
-        home = await load_home(state, runtime=runtime, user_id=user)
+        home = await load_home(state, runtime=runtime, user_id=user, platform_admin=admin)
         rendered = "\n".join(component_text(home.to_components()))
         manages = admin or owned
         assert ("helper: 1 repo" in rendered) == manages

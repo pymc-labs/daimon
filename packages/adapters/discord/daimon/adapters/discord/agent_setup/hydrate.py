@@ -295,6 +295,7 @@ async def load_roster_state(
     *,
     tenant_id: uuid.UUID,
     is_admin: bool,
+    github_link_offered: bool | None = None,
 ) -> PanelState:
     """Everything the roster screen renders, in one session.
 
@@ -309,6 +310,10 @@ async def load_roster_state(
         raise UserFacingError("Run `/agent-setup` in a server channel.")
 
     async with runtime.sessionmaker() as session:
+        if github_link_offered is None:
+            from daimon.core.features.staged import personal_link_offered
+
+            github_link_offered = await personal_link_offered(session, tenant_id)
         principal = await get_or_create_platform_principal(
             session,
             tenant_id=tenant_id,
@@ -385,6 +390,7 @@ async def load_roster_state(
         guild_account_id=derive_guild_account_uuid(tenant_id),
         default_mcp_url=public_mcp_url(runtime),
         is_admin=is_admin,
+        github_link_offered=github_link_offered,
         can_manage_github_agents=is_admin,
         guild_id=interaction.guild_id,
         channel_id=int(channel_id),
