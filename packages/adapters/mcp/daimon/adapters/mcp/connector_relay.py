@@ -45,8 +45,10 @@ from daimon.adapters.mcp.identity_relay import (
 )
 from daimon.adapters.mcp.middleware.host_call_gate import schema_problem
 from daimon.adapters.mcp.provider_signing import (
+    ProviderDMJob,
     SignedReach,
     SignedRefused,
+    classify_provider_dm_job,
     provider_caller,
     signed_server,
 )
@@ -608,6 +610,24 @@ class ConnectorRelay:
         lets run without a card."""
         method = str(message["method"])
         turn, credential = relay_turn(claims), session_credential(claims)
+        dm_job = classify_provider_dm_job(
+            claims,
+            turn,
+            enabled=turn is not None
+            and deployment_on(self._settings, "provider_dm_signing", turn.platform),
+        )
+        if isinstance(dm_job, SignedRefused):
+            return _hosted_refusal(key, message.get("id"), method, dm_job.reason)
+        if dm_job is not None and any(
+            door.name == key for door in self._settings.mcp_identity.doors
+        ):
+            return _hosted_refusal(
+                key,
+                message.get("id"),
+                method,
+                "dm_job_data_unavailable",
+                text="This job can't read company data here yet.",
+            )
         if connection and credential is not None:
             credential = replace(credential, connection=True, by_rule=by_rule)
         declared = any(door.name == key for door in self._settings.mcp_identity.doors)
@@ -634,6 +654,7 @@ class ConnectorRelay:
             self._switched_off(turn, claims),
             progress,
             connection,
+            dm_job,
         )
         who = turn or _chat_turn(claims)
         with self._recorded(key, who, claims, message) if declared else nullcontext():
@@ -781,6 +802,7 @@ class ConnectorRelay:
         relay_off: bool,
         progress: _RelayProgress,
         connection: bool,
+        dm_job: ProviderDMJob | None,
     ) -> Response:
         method = str(message["method"])
         request_id = message.get("id")
@@ -854,6 +876,8 @@ class ConnectorRelay:
                 # Through the connection, a server of the agent's own never takes the call.
                 connector = None if connection else connectors.get(key)
         progress.lookup = None
+        if origin is None and dm_job is not None:
+            return _hosted_refusal(key, request_id, method, "caller_not_proven")
         if hosted_receiver and connector is None:
             served = served_receiver(self._settings, key)
             asker = claims.get("platform_user_id")
@@ -927,15 +951,6 @@ class ConnectorRelay:
             )
             return _hosted_refusal(key, request_id, method, refusal, text=message_text)
         if origin is None or connector is None:
-            if (
-                origin is None
-                and turn is not None
-                and turn.carded
-                and deployment_on(self._settings, "provider_dm_signing", turn.platform)
-                and "dm_routine" in claims
-                and tools_rpc
-            ):
-                return _hosted_refusal(key, request_id, method, "caller_not_proven")
             return Response(status_code=403 if origin is None else 404)
         assert turn is not None
         if (call := open_call()) is not None:
@@ -943,6 +958,14 @@ class ConnectorRelay:
         if (answer := _handshake(request_id, method, key)) is not None:
             return answer
         signed = bool(identity_relay_urls((connector.url,), public_url=self._public_url))
+        if dm_job is not None and not signed:
+            return _hosted_refusal(
+                key,
+                request_id,
+                method,
+                "dm_job_data_unavailable",
+                text="This job can't read company data here yet.",
+            )
         if not signed and turn.held and key not in held_connectors((key,)):
             return _error(request_id, -32001, REFUSED_TEXT)
         progress.failure_kind = "refresh"
@@ -950,7 +973,7 @@ class ConnectorRelay:
         try:
             if signed:
                 return await self._signed_request(
-                    turn, origin, connector, claims, request_id, method, params, progress
+                    turn, origin, connector, claims, request_id, method, params, progress, dm_job
                 )
             token = await self._token_for(turn, connector)
             progress.failure_kind = "transport"
@@ -1027,6 +1050,7 @@ class ConnectorRelay:
         method: str,
         params: Mapping[str, JsonValue],
         progress: _RelayProgress,
+        dm_job: ProviderDMJob | None,
     ) -> Response:
         """A list or a call at a server Daimon signs for: `SignedServers` decides, as on
         Claude, before anything reaches the server and again for each request that does. The
@@ -1056,13 +1080,7 @@ class ConnectorRelay:
         async def caller() -> SignedCaller:
             now_running = await self._origin(turn, include_hosted_receivers=False)
             if now_running is None or now_running.id != origin.id:
-                raise SignedRefused(
-                    "caller_not_proven"
-                    if turn.carded
-                    and deployment_on(self._settings, "provider_dm_signing", turn.platform)
-                    and "dm_routine" in claims
-                    else "turn_over"
-                )
+                raise SignedRefused("caller_not_proven" if dm_job is not None else "turn_over")
             return await provider_caller(
                 self._sessionmaker,
                 turn,
@@ -1071,6 +1089,7 @@ class ConnectorRelay:
                 now=self._clock(),
                 dm_facts=deployment_on(self._settings, "provider_dm_signing", turn.platform),
                 pressed=pressed(),
+                dm_job=dm_job,
             )
 
         progress.failure_kind = "transport"
@@ -1297,6 +1316,8 @@ class ConnectorRelay:
         if connector.permission(name) == "disabled":
             return _tool_text(REFUSED_TEXT)
         decision = None
+        call: ToolCall | None = None
+        step = None
         if turn.confirmed_call_id is None:
             call = ToolCall(
                 tool_use_id=f"relay-{uuid.uuid4()}",
@@ -1319,6 +1340,27 @@ class ConnectorRelay:
             if turn.workflow_run_id is not None and step is None:
                 # A step's credential outside its one running step decides nothing: refused.
                 return _tool_text(REFUSED_TEXT)
+            if step is None:
+                decision = await relay_verdict(
+                    self._settings.tool_safety,
+                    connector,
+                    call,
+                    attended=origin.attended,
+                    rules_for=origin_rule_lookup(
+                        self._sessionmaker, origin, {connector.key: connector.url}
+                    ),
+                )
+                if decision.verdict == "refuse":
+                    log.info("connector_relay.call_refused", server_key=connector.key, tool=name)
+                    return _tool_text(decision.text or REFUSED_TEXT)
+        tool = await self._find(turn, connector, reach, name)
+        if tool is None:
+            return _tool_text(REFUSED_TEXT)
+        schema = tool.get("inputSchema")
+        if isinstance(schema, dict) and (problem := schema_problem(schema, args)) is not None:
+            return _tool_text(problem)
+        if turn.confirmed_call_id is None and step is not None:
+            assert call is not None
             decision = await relay_verdict(
                 self._settings.tool_safety,
                 connector,
@@ -1332,12 +1374,6 @@ class ConnectorRelay:
             if decision.verdict == "refuse":
                 log.info("connector_relay.call_refused", server_key=connector.key, tool=name)
                 return _tool_text(decision.text or REFUSED_TEXT)
-        tool = await self._find(turn, connector, reach, name)
-        if tool is None:
-            return _tool_text(REFUSED_TEXT)
-        schema = tool.get("inputSchema")
-        if isinstance(schema, dict) and (problem := schema_problem(schema, args)) is not None:
-            return _tool_text(problem)
         if turn.confirmed_call_id is not None:
             return await self._run_confirmed(turn, connector, reach, name, args, progress)
         assert decision is not None

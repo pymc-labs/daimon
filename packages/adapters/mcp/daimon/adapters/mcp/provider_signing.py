@@ -15,7 +15,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 import httpx
 from daimon.adapters.mcp.auth.verifier import TOKEN_LABEL_CLAIM
@@ -35,6 +35,7 @@ from daimon.core.mcp_hold import HOLD_CLAIM
 from daimon.core.mcp_identity import (
     RelayBinding,
     provider_dm_routine_binding,
+    provider_dm_routine_facts_shape,
     relay_server_name,
     routine_destination_key,
 )
@@ -74,6 +75,41 @@ def _refusal(refused: NotSent) -> SignedRefused:
     return SignedRefused(refused.reason)
 
 
+@dataclass(frozen=True)
+class ProviderDMJob:
+    """The one kind a verified credential with DM-job facts can name."""
+
+    routine_id: uuid.UUID
+    execution_id: uuid.UUID
+    facts: Mapping[str, object]
+
+
+def classify_provider_dm_job(
+    claims: Mapping[str, object], turn: RelayTurn | None, *, enabled: bool
+) -> ProviderDMJob | SignedRefused | None:
+    """Classify DM facts once, before any receiving route chooses a caller."""
+    if "dm_routine" not in claims:
+        return None
+    if not enabled or turn is None:
+        return SignedRefused("caller_not_proven")
+    if not turn.carded:
+        return SignedRefused("routine_malformed")
+    routine, execution, facts = (
+        claims.get("routine_id"),
+        claims.get("execution_id"),
+        claims["dm_routine"],
+    )
+    if not provider_dm_routine_facts_shape(turn.carded, routine, execution, facts):
+        return SignedRefused("routine_malformed")
+    assert isinstance(routine, str) and isinstance(execution, str)
+    assert isinstance(facts, Mapping)
+    if turn.execution_id != uuid.UUID(execution):
+        return SignedRefused("caller_not_proven")
+    return ProviderDMJob(
+        uuid.UUID(routine), uuid.UUID(execution), cast("Mapping[str, object]", facts)
+    )
+
+
 async def provider_caller(
     sessions: async_sessionmaker[AsyncSession],
     turn: RelayTurn,
@@ -83,6 +119,7 @@ async def provider_caller(
     now: datetime,
     dm_facts: bool = False,
     pressed: PressedCall | None = None,
+    dm_job: ProviderDMJob | SignedRefused | None = None,
 ) -> SignedCaller:
     """Who the turn's own credential names, as a Claude session's credential would name them.
 
@@ -93,6 +130,9 @@ async def provider_caller(
     `pressed` is the call it is about to make. Raises `SignedRefused` for a turn that no
     Claude session could have.
     """
+    dm_job = classify_provider_dm_job(claims, turn, enabled=dm_facts) if dm_job is None else dm_job
+    if isinstance(dm_job, SignedRefused):
+        raise dm_job
     if turn.shared:
         # On Claude a shared thread's session gets no credential of any one person's.
         raise SignedRefused("shared_turn")
@@ -102,7 +142,14 @@ async def provider_caller(
     person = claims.get("platform_user_id")
     owner = person if isinstance(person, str) else None
     found = SessionTurn()
-    if turn.confirmed_call_id is not None:
+    if dm_job is not None:
+        if turn.confirmed_call_id is not None or not _is_turns_own(
+            turn, claims.get(TOKEN_LABEL_CLAIM)
+        ):
+            raise SignedRefused("caller_not_proven")
+        binding = await _routine_binding(sessions, turn, origin, claims, owner=owner, dm_job=dm_job)
+        found = SessionTurn(origin, granted=True)
+    elif turn.confirmed_call_id is not None:
         # Its label is a one-shot credential's own (`host_calls`): the card is the proof.
         asked = (
             await pressed_turn(sessions, origin, pressed, now=now)
@@ -117,11 +164,7 @@ async def provider_caller(
     elif not _is_turns_own(turn, claims.get(TOKEN_LABEL_CLAIM)):
         raise SignedRefused("not_a_template_turn", text=NOT_LISTED_TEXT)
     elif claims.get("routine_id") is not None:
-        binding = await _routine_binding(
-            sessions, turn, origin, claims, owner=owner, dm_facts=dm_facts
-        )
-        if binding.dm_channel is not None:
-            found = SessionTurn(origin, granted=True)
+        binding = await _routine_binding(sessions, turn, origin, claims, owner=owner, dm_job=dm_job)
     elif turn.workflow_run_id is not None:
         binding = RelayBinding(
             origin.responder_name,
@@ -158,7 +201,7 @@ async def _routine_binding(
     claims: Mapping[str, object],
     *,
     owner: str | None,
-    dm_facts: bool,
+    dm_job: ProviderDMJob | None,
 ) -> RelayBinding:
     """The run's routine, owner and destination, while the routine is as its fire began.
 
@@ -176,15 +219,13 @@ async def _routine_binding(
         started = await fire_revision(session, turn.tenant_id, routine_id, turn.execution_id)
         row = await get_routine(session, routine_id, tenant_id=turn.tenant_id)
         if started is None or row is None or await revision_now(session, row) != started:
-            raise SignedRefused(
-                "caller_not_proven" if dm_facts and "dm_routine" in claims else "routine_changed"
-            )
-    if dm_facts and "dm_routine" in claims:
+            raise SignedRefused("caller_not_proven" if dm_job is not None else "routine_changed")
+    if dm_job is not None:
         bound = provider_dm_routine_binding(
             origin.responder_name,
             routine_id,
             turn.execution_id,
-            claims["dm_routine"],
+            dm_job.facts,
             provider_turn=turn.carded,
         )
         if bound is None:

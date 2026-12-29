@@ -24,8 +24,10 @@ import httpx
 import jwt as pyjwt
 import pytest
 from anthropic import AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, ConnectorRelay, RelayTurn
+from daimon.adapters.mcp.door_relay import SessionRequest
 from daimon.adapters.mcp.identity_relay import (
     REFUSED_TEXT,
     RELAY_METHODS,
@@ -92,6 +94,7 @@ from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
+from starlette.responses import JSONResponse
 from starlette.routing import Route
 from structlog.testing import capture_logs
 
@@ -175,6 +178,7 @@ class SignedServer:
     """The remote server: every request that reached it."""
 
     requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
+    write_schema: dict[str, Any] = field(default_factory=lambda: {"type": "object"})
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -185,7 +189,11 @@ class SignedServer:
         if message["method"] == "tools/list":
             result = {
                 "tools": [
-                    {"name": name, "inputSchema": {"type": "object"}} for name in ("read", "write")
+                    {
+                        "name": name,
+                        "inputSchema": self.write_schema if name == "write" else {"type": "object"},
+                    }
+                    for name in ("read", "write")
                 ]
             }
         elif message["method"] == "tools/call":
@@ -213,6 +221,10 @@ class Case:
     signed: SignedServers | None = None
     anthropic: AsyncAnthropic | None = None
     settings: Settings | None = None
+    door: DoorServer | None = None
+    door_requests: list[SessionRequest] = field(default_factory=list[SessionRequest])
+    relay: ConnectorRelay | None = None
+    auth: DaimonJWTVerifier | None = None
     connector_permissions: Mapping[str, Permission] = field(
         default_factory=lambda: {"read": "auto", "write": "ask"}
     )
@@ -220,14 +232,34 @@ class Case:
     def build(self) -> Starlette:
         """Both relays over one server declaration, as the MCP service mounts them."""
         settings = self.settings or _settings()
+        if self.door is not None:
+            settings = settings.model_copy(
+                update={
+                    "mcp_identity": McpIdentitySettings.model_validate(
+                        {"servers": [self.door.model_dump(mode="json")]}
+                    )
+                }
+            )
         auth = DaimonJWTVerifier(secret=SECRET, sessionmaker=self.sessions, settings=settings)
+        self.auth = auth
         clients = {
             self.server.name: httpx.AsyncClient(transport=httpx.MockTransport(self.upstream.handle))
         }
 
         async def load(_turn: RelayTurn, _origin: object) -> Mapping[str, Connector]:
+            if self.door is not None:
+                return {}
             url = relay_url(PUBLIC, self.server.name)
             return {KEY: Connector(KEY, url, "ask", self.connector_permissions)}
+
+        async def load_agent(
+            _turn: RelayTurn, _origin: object
+        ) -> tuple[Mapping[str, Connector], BetaManagedAgentsAgent]:
+            return {}, ma_agent(id="agent_a", name="Helper")
+
+        async def signed_door(request: SessionRequest) -> JSONResponse:
+            self.door_requests.append(request)
+            return JSONResponse({"jsonrpc": "2.0", "id": 1, "result": {"signed": True}})
 
         async def no_sign_in(_turn: RelayTurn, _connector: Connector) -> str | None:
             return None
@@ -259,7 +291,10 @@ class Case:
             token_for=no_sign_in,
             post_card=post_card,
             signed=signed,
+            signed_door=signed_door if self.door is not None else None,
+            load_hosted_agent=load_agent if self.door is not None else None,
         )
+        self.relay = connectors
         return Starlette(
             routes=[
                 Route(RELAY_ROUTE, identity_relay, methods=RELAY_METHODS),
@@ -1175,6 +1210,44 @@ async def test_a_workflows_step_is_signed_as_that_workflow_until_it_ends(
     assert '"read"' not in (await case.rpc("tools/list")).text
     assert len(case.upstream.requests) == sent, "its run is over"
     case.assert_nothing_leaks()
+
+
+async def test_invalid_workflow_write_creates_no_proposal(db_session: AsyncSession) -> None:
+    world, run_id, lane = await _running(
+        db_session, {"at": "home", "writes": {"records/write": "ask"}}
+    )
+    step = (await world.steps(run_id))["a"]
+    async with world.sm.begin() as session:
+        await session.execute(
+            text(
+                "INSERT INTO workflow_attempts (id, tenant_id, step_id, number, started_at) "
+                "VALUES (:id, :tenant, :step, 1, now())"
+            ),
+            {"id": uuid.uuid4(), "tenant": world.tenant_id, "step": step.id},
+        )
+    person = _workflow_person(world)
+    await _facts(world.sm, person, {"555": TEAM})
+    case = Case(world.sm, "gemini", person)
+    case.connector_permissions = {"read": "auto", "write": "auto"}
+    case.server = LISTED.model_copy(update={"agents": ("helper",)})
+    case.upstream.write_schema = {
+        "type": "object",
+        "properties": {"title": {"type": "string"}},
+        "required": ["title"],
+    }
+    case.credential, _ = await _turn(world.sm, person, "gemini", agent="helper")
+    await _claims(case, workflow_run_id=str(run_id), execution_id=str(lane_grant(run_id, lane)))
+    listed = await case.rpc("tools/list")
+    assert '"write"' in listed.text, (listed.text, case.refusals())
+    response = await case.rpc("tools/call", {"name": "write", "arguments": {}})
+    async with world.sm() as session:
+        proposals = await session.scalar(
+            text("SELECT count(*) FROM workflow_proposals WHERE tenant_id = :tenant"),
+            {"tenant": world.tenant_id},
+        )
+    assert proposals == 0, (proposals, response.text)
+    assert "title" in response.text, (response.text, case.refusals())
+    assert "tools/call" not in case.upstream.methods()
 
 
 @pytest.mark.parametrize("provider", HOSTS)
