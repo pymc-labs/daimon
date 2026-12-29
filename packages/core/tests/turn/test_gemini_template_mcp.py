@@ -1425,6 +1425,7 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
         run_dm_watch,
     )
     from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.door_selection import eligible_agent_doors
     from daimon.core.lead_intake_execution import current_intake_execution
     from daimon.core.mcp_identity import DmRoutineRelay
     from daimon.core.membership import CachedMembershipResolver, Membership
@@ -1452,18 +1453,37 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
     async def member(*_args):
         return Membership(is_member=True, is_admin=False)
 
+    async with request.deps.sessionmaker() as db:
+        tenant = await db.get(Tenant, request.tenant_id)
+        assert tenant is not None
     server = door_settings("company-data").mcp_identity.doors[0]
     identity = McpIdentitySettings.model_validate(
-        {"servers": [server.model_dump(mode="json") | {"channel_scoped": False}]}
+        {
+            "servers": [
+                server.model_dump(mode="json")
+                | {
+                    "channel_scoped": False,
+                    "workspaces": [f"discord:{tenant.external_id}"],
+                    "agents": sorted(
+                        {request.admission.agent.name, request.admission.config.agent_name}
+                    ),
+                }
+            ]
+        }
     )
     configured = bare_settings().model_copy(
         update={
-            "features": {"provider_dm_signing": "on" if signing else "off"},
+            "features": {
+                "provider_dm_signing": "on" if signing else "off",
+                "mcp_connector_relay": "on",
+                "host_call_gate": "on",
+            },
             "mcp": request.deps.mcp,
             "mcp_identity": identity,
         }
     )
     assert eligible_door_registrations(configured)
+    assert eligible_agent_doors(configured, request.admission.agent, provider="gemini")
     deps = replace(
         request.deps,
         settings=configured,
@@ -1509,7 +1529,7 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
                 account_id=account.id,
                 route_key="456",
                 external_user_id=owner,
-                scope_id=f"dm:{uuid.uuid4()}",
+                scope_id="dm:attended-proof",
                 source_channel_id=None,
             )
         else:
@@ -1534,6 +1554,7 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
     )
     seen: list[tuple[str, str | None, str | None, int | None, bool, bool]] = []
     binding_rows: list[tuple[object, ...]] = []
+    full_person_rows: list[dict[str, object]] = []
     original = httpx.MockTransport.handle_async_request
 
     async def inspect(self, call: httpx.Request) -> httpx.Response:
@@ -1575,6 +1596,18 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
                         ),
                     )
                 )
+                if kind == "person":
+                    full_person_rows.append(
+                        dict(
+                            (
+                                await db.execute(
+                                    select(TurnOrigin.__table__).where(TurnOrigin.id == origin.id)
+                                )
+                            )
+                            .mappings()
+                            .one()
+                        )
+                    )
                 if signing and kind == "dm_routine":
                     assert origin.chat_session_id == str(origin.id)
                     held_lease = await db.scalar(
@@ -1641,17 +1674,33 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
                 prompt="Use a Daimon tool",
             )
         elif kind == "person":
-            await reply_to_dm(
-                deps,
-                platform="discord",
-                route_key="456",
-                external_user_id=owner,
-                message_id="message-1",
-                expected_scope_id=row.scope_id,
-                text="Use a Daimon tool",
-                role=Role.USER,
-                verified_membership=True,
-            )
+            from daimon.core import turn_origin as turn_origin_module
+            from daimon.core.turn import persistence
+            from daimon.core.turn_origin import wake_turn
+
+            fixed_now = datetime.now(UTC)
+            fixed_origin_id = uuid.UUID("00000000-0000-4000-8000-000000000444")
+
+            class FrozenDateTime(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
+
+            monkeypatch.setattr(turn_origin_module, "datetime", FrozenDateTime)
+            monkeypatch.setattr(persistence.secrets, "token_hex", lambda length: "a" * (length * 2))
+            with wake_turn(str(fixed_origin_id)):
+                await reply_to_dm(
+                    deps,
+                    platform="discord",
+                    route_key="456",
+                    external_user_id=owner,
+                    message_id="message-1",
+                    expected_scope_id=row.scope_id,
+                    text="Use a Daimon tool",
+                    role=Role.USER,
+                    verified_membership=True,
+                    platform_channel_id="456",
+                )
         else:
             with pytest.raises(DirectMessageAccessRevoked):
                 await run_dm_watch(
@@ -1683,11 +1732,33 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
     if kind == "dm_routine" and not signing:
         assert binding_rows == [(True, None, None, False, False, False, None, None)]
     if kind == "person":
-        assert binding_rows == [(True, None, None, True, False, True, None, None)]
+        assert len(full_person_rows) == 1
+        whole_row = full_person_rows[0].copy()
+        assert whole_row["tenant_id"] == request.tenant_id
+        assert whole_row["account_id"] == request.admission.account_id
+        assert whole_row["id"] == fixed_origin_id
+        assert whole_row["created_at"] == fixed_now
+        assert whole_row["expires_at"] == fixed_now + timedelta(hours=2)
+        assert set(whole_row) == {column.name for column in TurnOrigin.__table__.columns}
+        whole_row.update(
+            tenant_id="<tenant>",
+            account_id="<account>",
+            created_at="<frozen-now>",
+            expires_at="<frozen-now-plus-two-hours>",
+        )
+        # Captured under merged main d4ffa033d9, verified under 266ea6b29c; all columns participate.
+        baseline = (
+            (Path(__file__).parents[1] / "fixtures" / "attended_provider_origin_main.json")
+            .read_text()
+            .strip()
+        )
+        assert json.dumps(whole_row, sort_keys=True, default=str, separators=(",", ":")) == baseline
+        assert binding_rows[0][3:] == (True, False, True, ["company-data"], None)
+        assert seen[0][2] is not None and seen[0][3] is not None
     if signing and kind == "dm_routine":
         assert seen[0][1] == seen[0][0]
         assert seen[0][2] is not None and seen[0][3] is not None
-    else:
+    elif kind != "person":
         assert seen[0][2:4] == (None, None), seen
     assert seen[0][5] is (kind == "person")
 

@@ -392,28 +392,43 @@ class HostedReadPin:
     lease: Lease
 
 
+async def _hosted_run_origin(session: AsyncSession, credential: SessionCredential) -> TurnOriginRow:
+    origin = await read_execution_origin(
+        session,
+        tenant_id=credential.tenant_id,
+        account_id=credential.account_id,
+        grant=credential.grant,
+        lock="none",
+    )
+    if (
+        isinstance(origin, str)
+        or str(origin.id) != credential.grant
+        or derive_agent_uuid(tenant_id=origin.tenant_id, ma_agent_id=origin.responder_ma_agent_id)
+        != credential.agent_id
+        or not is_dm_routine_turn(origin, now=await mux_state.database_clock(session))
+    ):
+        raise ExecutionRefused("changed")
+    return origin
+
+
+def _hosted_run_binding(
+    binding: ProviderBinding | str, credential: SessionCredential
+) -> ProviderBinding:
+    if (
+        isinstance(binding, str)
+        or binding.provider != credential.provider
+        or binding.provider not in OWNED_PROVIDERS
+    ):
+        raise ExecutionRefused("changed")
+    return binding
+
+
 async def identify_hosted_run(
     session: AsyncSession, *, credential: SessionCredential
 ) -> HostedReadPin:
     """Find an unattended owner-DM fire through its stamped lease."""
     with _execution_errors():
-        origin = await read_execution_origin(
-            session,
-            tenant_id=credential.tenant_id,
-            account_id=credential.account_id,
-            grant=credential.grant,
-            lock="none",
-        )
-        if (
-            isinstance(origin, str)
-            or str(origin.id) != credential.grant
-            or derive_agent_uuid(
-                tenant_id=origin.tenant_id, ma_agent_id=origin.responder_ma_agent_id
-            )
-            != credential.agent_id
-            or not is_dm_routine_turn(origin, now=await mux_state.database_clock(session))
-        ):
-            raise ExecutionRefused("changed")
+        origin = await _hosted_run_origin(session, credential)
         channel = await mux_state.held_lease_channel(session, origin=origin)
         if channel is None:
             raise ExecutionRefused("changed")
@@ -426,13 +441,9 @@ async def identify_hosted_run(
             ),
             account_id=str(origin.account_id),
         )
-        binding = await mux_state.read_execution_binding(session, slot, lock=False)
-        if (
-            isinstance(binding, str)
-            or binding.provider != credential.provider
-            or binding.provider not in OWNED_PROVIDERS
-        ):
-            raise ExecutionRefused("changed")
+        binding = _hosted_run_binding(
+            await mux_state.read_execution_binding(session, slot, lock=False), credential
+        )
         active = await mux_state.current_lease(session, slot, lock=False)
         if isinstance(active, str):
             raise ExecutionRefused("changed")
@@ -453,12 +464,14 @@ async def lock_hosted_run(
     """Lock and recheck the DM fire, its generation, and its live token."""
     with _execution_errors():
         slot = pin.lease.slot
-        binding = await mux_state.read_execution_binding(session, slot, lock=True)
-        if (
-            isinstance(binding, str)
-            or (binding.id, binding.generation, binding.provider, binding.profile)
-            != (pin.binding.id, pin.binding.generation, pin.binding.provider, pin.binding.profile)
-            or binding.provider != credential.provider
+        binding = _hosted_run_binding(
+            await mux_state.read_execution_binding(session, slot, lock=True), credential
+        )
+        if (binding.id, binding.generation, binding.provider, binding.profile) != (
+            pin.binding.id,
+            pin.binding.generation,
+            pin.binding.provider,
+            pin.binding.profile,
         ):
             raise ExecutionRefused("changed")
         active = await mux_state.current_lease(session, slot, lock=True, expected=pin.lease)
@@ -467,20 +480,10 @@ async def lock_hosted_run(
         lease, _ = active
         await lock_origin_grant(session, grant=credential.grant)
         await _require_not_cancelled(session, pin=lease)
-        origin = await read_execution_origin(
-            session,
-            tenant_id=credential.tenant_id,
-            account_id=credential.account_id,
-            grant=credential.grant,
-            lock="none",
-        )
-        if isinstance(origin, str) or not is_dm_routine_turn(
-            origin, now=await mux_state.database_clock(session)
-        ):
-            raise ExecutionRefused("changed")
+        origin = await _hosted_run_origin(session, credential)
         _confirm_private_stamp(
             origin,
-            pin=PrivateReadPin(origin.id, credential.grant, lease),
+            pin=PrivateReadPin(pin.origin.id, credential.grant, lease),
             lease=lease,
             confirming=True,
         )

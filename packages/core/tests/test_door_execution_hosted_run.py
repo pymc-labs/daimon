@@ -293,7 +293,28 @@ async def test_on_stamps_the_owners_dm_fire_under_its_lease(hosted_fire: FireFix
         assert pin.lease == lease
         before = asyncio.get_running_loop().time()
         deadline = await door_execution.lock_hosted_run(db, credential=credential, pin=pin)
-        assert 60 <= deadline - before < 61
+        after = asyncio.get_running_loop().time()
+        assert before + 60 <= deadline <= after + 60
+
+
+@pytest.mark.parametrize("difference", ["grant", "agent", "provider"])
+async def test_lock_hosted_run_rechecks_the_pinned_credential(
+    hosted_fire: FireFixture, difference: str
+) -> None:
+    async with hosted_fire() as (clock, credential, _origin, _binding, _lease):
+        async with clock.sessions.begin() as db:
+            pin = await door_execution.identify_hosted_run(db, credential=credential)
+        changed = replace(
+            credential,
+            **{
+                "grant": str(uuid4()) if difference == "grant" else credential.grant,
+                "agent_id": uuid4() if difference == "agent" else credential.agent_id,
+                "provider": "anthropic" if difference == "provider" else credential.provider,
+            },
+        )
+        async with clock.sessions.begin() as db:
+            with pytest.raises(door_execution.ExecutionRefused, match="changed"):
+                await door_execution.lock_hosted_run(db, credential=changed, pin=pin)
 
 
 async def test_a_persons_hosted_stamp_is_unchanged(hosted_fire: FireFixture) -> None:
