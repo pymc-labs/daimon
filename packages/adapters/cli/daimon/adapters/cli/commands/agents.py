@@ -55,6 +55,7 @@ from daimon.core.agent_rename import AgentRenamePlan, rename_user_agent
 from daimon.core.agent_servers import server_url
 from daimon.core.authz import Subject
 from daimon.core.backend_check import (
+    ACCEPTABLE_KINDS,
     SECTIONS,
     CheckContext,
     CheckIdentity,
@@ -72,6 +73,7 @@ from daimon.core.defaults.ma_index import (
     list_agents_by_tenant,
 )
 from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_MANAGED,
     MA_METADATA_KEY_NAME,
 )
 from daimon.core.defaults.owned import AgentNameTaken, owned_scope
@@ -1107,11 +1109,12 @@ def agents_backend_check_command(
 
     Zero means nothing known blocks and every read completed; staging proves what works.
     """
-    from daimon.core.agent_identity import is_builtin_agent
+    from daimon.core.agent_ownership import own_agent_names
     from daimon.core.db import read_only_session_factory
     from daimon.core.signed_server_access import mounted_signed_server_names, mounted_signed_servers
     from daimon.core.stores.agent_backends import current as current_backend_revision
     from mux.contracts.config import BackendConfig
+    from sqlalchemy.exc import SQLAlchemyError
 
     try:
         target = BackendConfig.model_validate({"backend": to}).backend
@@ -1137,12 +1140,16 @@ def agents_backend_check_command(
             if agent.source is None:
                 routing_name = agent.name
                 source_id = str(agent.agent_id)
-                names = (agent.name,)
+                names = (name, agent.name)
             else:
                 metadata = agent.source.spec.metadata or {}
                 routing_name = metadata.get(MA_METADATA_KEY_NAME) or agent.name
                 source_id = agent.source.ref.id
-                names = (agent.name, agent.source.spec.name, routing_name)
+                names = (
+                    own_agent_names(name, agent.source.spec)  # pyright: ignore[reportArgumentType]
+                    if metadata
+                    else tuple(dict.fromkeys((name, agent.source.spec.name)))
+                )
             identity = CheckIdentity.of(
                 tenant_id,
                 routing_name=routing_name,
@@ -1156,7 +1163,6 @@ def agents_backend_check_command(
                 capture_source=channel_backend.NO_CAPTURE,
                 deployment=settings,
             )
-            preview = await service.preview(agent, target, model)
             public_url = str(settings.mcp.public_url) if settings.mcp.public_url else None
             packs: tuple[tuple[str, bool | None, str | None], ...]
             if agent.source is None:
@@ -1173,11 +1179,8 @@ def agents_backend_check_command(
                     mounted,
                     workspace=f"{tenant.platform}:{tenant.external_id}",
                     identity=identity,
-                    seeded=is_builtin_agent(
-                        name=routing_name,
-                        metadata=agent.source.spec.metadata,
-                        default_agent_name=rt.deployment_default.agent_name,
-                    ),
+                    seeded=(agent.source.spec.metadata or {}).get(MA_METADATA_KEY_MANAGED)
+                    == "true",
                 )
                 configured = {server.name for server in settings.mcp_identity.servers}
                 packs += tuple(
@@ -1188,13 +1191,27 @@ def agents_backend_check_command(
                 )
             async with readonly() as session:
                 current = await current_backend_revision(session, tenant_id, agent.agent_id)
+                planned = None
+                refusal = None
+                if not service.enabled:
+                    refusal = "feature_disabled"
+                else:
+                    expected_revision = current.local if current else 0
+                    operation = "set"
+                    try:
+                        planned = await service.plan_revision(
+                            session, agent, target, expected_revision, operation, model=model
+                        )
+                    except channel_backend.AgentBackendRefused as error:
+                        refusal = error.reason
                 read = await read_backend_inventory(
                     session,
                     CheckContext(
                         platform=tenant.platform,
                         identity=identity,
                         current=current,
-                        preview=preview,
+                        planned=planned,
+                        target_refusal=refusal,
                         packs=packs,
                         settings=settings,
                     ),
@@ -1203,8 +1220,7 @@ def agents_backend_check_command(
                 )
             items = read.rows
             chosen = set(accept or ())
-            allowed = {"watch", "private-job-create", "long-job-wake"}
-            if invalid := chosen - allowed:
+            if invalid := chosen - ACCEPTABLE_KINDS:
                 raise typer.BadParameter(
                     "--accept must name an acceptable broken kind in this check: "
                     + ", ".join(sorted(invalid))
@@ -1216,7 +1232,7 @@ def agents_backend_check_command(
             }
             notes = (
                 "Run backend set --dry-run to see capture losses; rehearse listed work on staging.",
-                "Skill uploads are checked with --upload-skills in the later change.",
+                "Skill uploads are checked separately.",
             )
             if as_json:
                 console.print(
@@ -1227,7 +1243,9 @@ def agents_backend_check_command(
                             "current_revision": current.model_dump(mode="json")
                             if current
                             else None,
-                            "preview": preview.model_dump(mode="json"),
+                            "planned_revision": planned.model_dump(mode="json")
+                            if planned
+                            else None,
                             "notes": notes,
                         },
                         indent=2,
@@ -1256,7 +1274,7 @@ def agents_backend_check_command(
             await perform_check()
         except (typer.BadParameter, typer.Exit):
             raise
-        except Exception as error:
+        except (SQLAlchemyError, ValidationError) as error:
             rows = unreadable_rows(error)
             sections = {
                 section.name: [item.__dict__ for item in rows if item.section == section.name]
@@ -1269,7 +1287,7 @@ def agents_backend_check_command(
                             "sections": sections,
                             "complete": False,
                             "current_revision": None,
-                            "preview": None,
+                            "planned_revision": None,
                         },
                         indent=2,
                     ),

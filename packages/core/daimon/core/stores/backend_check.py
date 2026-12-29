@@ -23,8 +23,10 @@ from daimon.core._models import (
     WriteProof,
 )
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.long_jobs import scope as long_job_scope
 from daimon.core.stores.mux_state import current_lease
+from daimon.core.stores.routines import _open_claim  # pyright: ignore[reportPrivateUsage]
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.spec import AgentNode, ForEachNode, parse_spec, slug
 from mux.contracts.ids import ChannelRef, ThreadRef
@@ -98,20 +100,6 @@ async def list_claimed_agent_work(
                 LongJobRecord.state.in_(("queued", "launching", "running")),
             ),
         ),
-        (
-            "routine_fire",
-            select(Routine.id).where(
-                Routine.tenant_id == tenant_id,
-                or_(Routine.agent_id.in_(spellings), Routine.agent_name.in_(names)),
-                or_(
-                    Routine.delivery_status.in_(("pending", "claimed")),
-                    and_(
-                        Routine.last_fired_at.is_not(None),
-                        Routine.last_finished_claim_at.is_distinct_from(Routine.last_fired_at),
-                    ),
-                ),
-            ),
-        ),
     )
     lease_queries = (
         select(
@@ -134,7 +122,8 @@ async def list_claimed_agent_work(
             ThreadLease.active.is_not(None),
             ThreadSession.ma_agent_id.in_(spellings),
             ThreadSession.status == "live",
-        ),
+        )
+        .distinct(),
         select(
             ThreadLease.id,
             ThreadLease.platform,
@@ -173,7 +162,8 @@ async def list_claimed_agent_work(
             ThreadLease.tenant_id == tenant_id,
             ThreadLease.active.is_not(None),
             ChannelConfigRevision.agent_backend_ref[0].astext == str(agent_uuid),
-        ),
+        )
+        .distinct(),
     )
     result: list[ClaimedWork] = []
     truncated = False
@@ -181,6 +171,26 @@ async def list_claimed_agent_work(
         ids = (await session.scalars(query.limit(501))).all()
         result.extend(ClaimedWork(kind, str(value)) for value in ids[:500])
         truncated |= len(ids) > 500
+    candidates = (
+        await session.scalars(
+            select(Routine)
+            .where(
+                Routine.tenant_id == tenant_id,
+                or_(Routine.agent_id.in_(spellings), Routine.agent_name.in_(names)),
+                or_(
+                    Routine.delivery_status.in_(("pending", "claimed")),
+                    Routine.last_fired_at.is_not(None),
+                ),
+            )
+            .limit(501)
+        )
+    ).all()
+    for candidate in candidates[:500]:
+        stored = RoutineRow.model_validate(candidate)
+        open_claim = await session.scalar(select(Routine.id).where(_open_claim(stored)))
+        if stored.delivery_status in ("pending", "claimed") or open_claim is not None:
+            result.append(ClaimedWork("routine_fire", str(stored.id)))
+    truncated |= len(candidates) > 500
     held_ids: set[str] = set()
     for query in lease_queries:
         rows = (await session.execute(query.limit(501))).all()

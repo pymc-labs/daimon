@@ -15,12 +15,12 @@ import httpx
 import pytest
 from daimon.adapters.cli.commands.agents import agents_backend_check_command
 from daimon.adapters.cli.main import app
-from daimon.core.backend_check import target_rows
+from daimon.core.backend_check import CheckContext, CheckIdentity, target_rows
 from daimon.core.db import read_only_session_factory
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.stores.domain import BackendAgent, CompatibilityPreview
+from daimon.core.stores import workflows
 from daimon.testing.db import DatabasePreflight
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.selfhosted_offer import offer_hosted_agent, offer_hosted_models
 from mux.contracts.ids import ModelRef
@@ -34,29 +34,17 @@ from sqlalchemy.pool import NullPool
 from typer.testing import CliRunner
 
 
-def test_target_preview_refuses_disallowed_provider() -> None:
-    agent = BackendAgent(
-        tenant_id=uuid.uuid4(),
-        agent_id=uuid.uuid4(),
-        name="example",
-        configuration_digest="source",
+def test_target_refusal_is_one_break() -> None:
+    tenant_id = uuid.uuid4()
+    context = CheckContext(
+        platform="cli",
+        identity=CheckIdentity.of(
+            tenant_id, routing_name="example", agent_id="agent-example", names=("example",)
+        ),
+        target_refusal="model_not_offered",
     )
-    preview = CompatibilityPreview(
-        tenant_id=agent.tenant_id,
-        agent_id=agent.agent_id,
-        target_backend="openai",
-        setting_revision=0,
-        policy_revision="one",
-        unsupported_skills=(),
-        unsupported_mcps=(),
-        unsupported_capabilities=(),
-        shared_thread_limits=(),
-        cost_line="",
-        allowed=False,
-        digest="preview",
-    )
-    assert [(item.kind, item.verdict) for item in target_rows(preview, None, "openai")] == [
-        ("target", "breaks")
+    assert [(item.kind, item.verdict, item.reason) for item in target_rows(context, "openai")] == [
+        ("target", "breaks", "model_not_offered")
     ]
 
 
@@ -86,7 +74,7 @@ def test_check_command_uses_only_read_only_sessions() -> None:
 
 
 @pytest.mark.no_cli_local_seed
-async def test_real_backend_check_cli_accepts_each_target_and_canonical_name(
+async def test_backend_check_cli_reads_each_target_and_agent_alias(
     db_preflight: DatabasePreflight,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -222,7 +210,24 @@ async def test_real_backend_check_cli_accepts_each_target_and_canonical_name(
                 "conversations",
                 "claimed_work",
             }
-            assert bool(payload["sections"]["storage"]) == (target != "anthropic")
+            assert bool(payload["sections"]["storage"]) == (target == "selfhosted")
+        plain = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            [
+                "agents",
+                "--tenant",
+                str(tenant.id),
+                "backend",
+                "check",
+                "Research",
+                "--to",
+                "anthropic",
+            ],
+        )
+        assert plain.exit_code == 0, (plain.output, plain.exception)
+        assert "Target:" in plain.output
+        assert "listed: target anthropic: Target row read; rehearse on staging." in plain.output
         async with sessions() as db:
             assert (
                 await db.scalar(
@@ -425,6 +430,81 @@ async def test_real_backend_check_cli_accepts_each_target_and_canonical_name(
         )
         assert no_key.exit_code == 1, (no_key.output, no_key.exception)
         assert json.loads(no_key.output[no_key.output.index('{\n  "sections"') :])["sections"]
+        monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "offline-owned")
+        async with sessions.begin() as db:
+            owner = await make_account(db, tenant=tenant)
+            spec = {
+                "schema": "daimon.workflow/v1",
+                "name": "Legacy route",
+                "start": "a",
+                "nodes": {
+                    "a": {"kind": "agent", "agent": "daimon", "instructions": "Read", "next": "f"},
+                    "f": {"kind": "finish", "output": "done"},
+                },
+            }
+            flow = await workflows.create_workflow(
+                db, tenant_id=tenant.id, owner_account_id=owner.id, name="Legacy route", spec=spec
+            )
+            await workflows.publish_version(
+                db,
+                tenant_id=tenant.id,
+                workflow_id=flow.id,
+                spec=spec,
+                spec_hash="legacy-route",
+                source="web",
+                published_by=owner.id,
+            )
+            run_id = await db.scalar(
+                text(
+                    "INSERT INTO workflow_runs "
+                    "(tenant_id, workflow_id, version, number, status, triggered_by, "
+                    "trigger_kind, trigger_key, budget_usd) "
+                    "VALUES (:tenant, :workflow, 1, 1, 'running', "
+                    "jsonb_build_object('kind', 'person', 'account_id', CAST(:owner AS text)), "
+                    "'manual', 'manual', 5) RETURNING id"
+                ),
+                {"tenant": tenant.id, "workflow": flow.id, "owner": str(owner.id)},
+            )
+            step_id = str(
+                await db.scalar(
+                    text(
+                        "INSERT INTO workflow_steps (tenant_id, run_id, node_id, status) "
+                        "VALUES (:tenant, :run, 'a', 'running') RETURNING id"
+                    ),
+                    {"tenant": tenant.id, "run": run_id},
+                )
+            )
+        alias_sections = []
+        for checked_name in ("default", "daimon"):
+            result = await asyncio.to_thread(
+                CliRunner().invoke,
+                app,
+                [
+                    "agents",
+                    "--tenant",
+                    str(tenant.id),
+                    "backend",
+                    "check",
+                    checked_name,
+                    "--to",
+                    "anthropic",
+                    "--json",
+                ],
+            )
+            assert result.exit_code == 1, (checked_name, result.output, result.exception)
+            sections = json.loads(result.output[result.output.index('{\n  "sections"') :])[
+                "sections"
+            ]
+            assert any(
+                row["ref"] == step_id and row["verdict"] == "breaks"
+                for row in sections["claimed_work"]
+            )
+            assert any(
+                row["ref"] == "Legacy route/a" and row["verdict"] == "listed"
+                for row in sections["workflow_steps"]
+            )
+            alias_sections.append((sections["claimed_work"], sections["workflow_steps"]))
+        assert alias_sections[0] == alias_sections[1]
         assert remote_calls and all(method == "GET" for method, _ in remote_calls)
         assert all(path.startswith(("/v1/agents", "/v1/environments")) for _, path in remote_calls)
     finally:

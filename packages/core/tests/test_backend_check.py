@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from daimon.core._models import LongJobRecord, TaskContinuation, WorkflowRun, WorkflowStep
+from daimon.core._models import LongJobRecord, WorkflowRun, WorkflowStep
 from daimon.core.backend_check import (
     CheckContext,
     CheckIdentity,
@@ -22,8 +22,8 @@ from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_backends, mux_state, watches, workflows
 from daimon.core.stores.agent_rekey import open_agent_work
-from daimon.core.stores.domain import ContinuationReason
-from daimon.core.stores.routines import claim_due_fireable
+from daimon.core.stores.domain import AgentBackendRevision, ContinuationReason
+from daimon.core.stores.routines import claim_due_fireable, release_unstarted_slot
 from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.testing.factories import (
@@ -48,18 +48,33 @@ def _context(
     platform: str,
     agent_id: str,
     agent_name: str = "Agent One",
-    shared_mode: bool = False,
+    planned_backend: str | None = None,
     settings: Settings | None = None,
     packs: tuple[tuple[str, bool | None, str | None], ...] = (),
     now: datetime | None = None,
 ) -> CheckContext:
-    del shared_mode
+    planned = (
+        AgentBackendRevision(
+            tenant_id=tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id),
+            local=1,
+            backend=planned_backend,
+            agent_name=agent_name,
+            preview_digest="preview",
+            digest="digest",
+            previous_local=None,
+            created_at=datetime.now(UTC),
+        )
+        if planned_backend is not None
+        else None
+    )
     return CheckContext(
         platform=platform,
         identity=CheckIdentity.of(
             tenant_id, routing_name=agent_name, agent_id=agent_id, names=(agent_name,)
         ),
         settings=settings,
+        planned=planned,
         packs=packs,
         now=now,
     )
@@ -72,7 +87,7 @@ async def test_saved_routine_lists_its_place_and_provider(
     row = await make_routine(db_session, tenant=tenant, agent_id="agent-1", agent_name="Agent One")
     items = await check_backend(
         db_session,
-        _context(tenant.id, platform="discord", agent_id="agent-1", shared_mode=False),
+        _context(tenant.id, platform="discord", agent_id="agent-1", planned_backend="gemini"),
         tenant_id=tenant.id,
         target="gemini",
     )
@@ -119,15 +134,15 @@ async def test_pending_timer_and_wake_list_due_time_and_place(
         )
     items = await check_backend(
         db_session,
-        _context(tenant.id, platform="discord", agent_id="agent-1", shared_mode=False),
+        _context(tenant.id, platform="discord", agent_id="agent-1", planned_backend="openai"),
         tenant_id=tenant.id,
         target="openai",
     )
     pending = [item for item in items if item.section == "pending_wakes" and item.kind != "read"]
-    assert len(pending) == 2
+    assert len(pending) == 4
     assert {item.verdict for item in pending} == {"listed", "breaks"}
-    assert all("provider at fire" in item.reason for item in pending)
-    assert check_blocks(pending)
+    assert all("provider at fire" not in item.reason for item in pending)
+    assert {item.kind for item in pending} == {"wake", "timer-wake"}
 
 
 async def test_watch_and_old_conversation_are_listed(
@@ -181,13 +196,15 @@ async def test_watch_and_old_conversation_are_listed(
             tenant.id,
             platform="discord",
             agent_id="agent-1",
-            shared_mode=False,
+            planned_backend="openai",
             now=now + timedelta(days=2),
         ),
         tenant_id=tenant.id,
-        target="selfhosted",
+        target="openai",
     )
-    watched = next(item for item in items if item.kind == "watch" and item.ref == str(watch.id))
+    watched = next(
+        item for item in items if item.kind == "watch_item" and item.ref == str(watch.id)
+    )
     assert watched.verdict == "listed"
     assert "fired 0" in watched.reason and "past end date True" in watched.reason
 
@@ -231,7 +248,7 @@ async def test_held_lease_and_claimed_routine_block(
     await db_session.flush()
     items = await check_backend(
         db_session,
-        _context(tenant.id, platform="discord", agent_id="agent-1", shared_mode=False),
+        _context(tenant.id, platform="discord", agent_id="agent-1"),
         tenant_id=tenant.id,
         target="gemini",
     )
@@ -242,153 +259,29 @@ async def test_held_lease_and_claimed_routine_block(
     assert await open_agent_work(db_session, tenant_id=tenant.id, agent_id="agent-1") >= 1
 
 
-async def test_claimed_lister_matches_every_open_work_source_kind(
+async def test_returned_routine_slot_does_not_block(
     db_session: AsyncSession,
 ) -> None:
-    from daimon.core._models import WriteProof
-    from daimon.core.stores import helper_asks, host_call_cards, turn_origins
-    from daimon.core.stores.agent_rekey import open_agent_work_checks
     from daimon.core.stores.backend_check import list_claimed_agent_work
-    from daimon.core.stores.domain import Role
-    from daimon.testing.factories import make_task_continuation
-    from sqlalchemy import insert
-
-    from .factories.write_proofs import proof_values
 
     tenant = await make_tenant(db_session)
-    owner = await make_account(db_session, tenant=tenant)
-    principal = await make_platform_principal(
-        db_session, tenant=tenant, account=owner, platform="discord", external_id="member"
-    )
-    agent_id = "agent-1"
-    agent_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id)
-    source_kinds = {kind for kind, _ in open_agent_work_checks(tenant.id, agent_id)}
     now = datetime.now(UTC)
-    for kind in source_kinds:
-        if kind == "write_proof":
-            values = proof_values(tenant.id, owner.id, principal.id)
-            values["agent_id"] = agent_uuid
-            await db_session.execute(insert(WriteProof).values(**values))
-        elif kind == "claimed_wake":
-            wake = await make_task_continuation(
-                db_session,
-                tenant_id=tenant.id,
-                platform="discord",
-                parent_channel_id="room",
-                thread_id="thread",
-                requester_account_id=owner.id,
-                requester_external_user_id="member",
-                target_ma_agent_id=agent_id,
-                target_name="Agent One",
-                reason="timer",
-                idempotency_key=uuid.uuid4(),
-            )
-            await db_session.execute(
-                update(TaskContinuation)
-                .where(TaskContinuation.id == wake.id)
-                .values(status="claimed")
-            )
-        elif kind == "host_call":
-            await host_call_cards.create_card(
-                db_session,
-                tenant_id=tenant.id,
-                origin_id=uuid.uuid4(),
-                requester_account_id=owner.id,
-                requester_platform_user_id="member",
-                platform="discord",
-                channel_id="room",
-                thread_id="thread",
-                executing_agent_id=agent_uuid,
-                executing_ma_agent_id=agent_id,
-                agent_name="Agent One",
-                tool_name="read",
-                args_digest="digest",
-                reference={},
-                expires_at=now + timedelta(minutes=5),
-            )
-        elif kind == "helper_ask":
-            origin = await turn_origins.create_origin(
-                db_session,
-                tenant_id=tenant.id,
-                account_id=owner.id,
-                platform="discord",
-                parent_channel_id="room",
-                thread_id="thread",
-                responder_ma_agent_id=agent_id,
-                responder_name="Agent One",
-                configuration_target_ma_agent_id=None,
-                configuration_target_name=None,
-                role=Role.USER,
-                sender_foreign=False,
-                shared_channel=False,
-                expires_at=now + timedelta(minutes=5),
-                now=now,
-            )
-            await helper_asks.create_ask(
-                db_session,
-                tenant_id=tenant.id,
-                origin_id=origin.id,
-                helper_agent_id=agent_id,
-                helper_name="Agent One",
-                message="check",
-                now=now,
-            )
-        elif kind == "long_job":
-            db_session.add(
-                LongJobRecord(
-                    tenant_id=tenant.id,
-                    owner_account_id=owner.id,
-                    owner_external_user_id="member",
-                    agent_id=agent_id,
-                    agent_name="Agent One",
-                    agent_version=1,
-                    environment_id="env",
-                    environment_updated_at=now,
-                    platform="discord",
-                    parent_channel_id="room",
-                    thread_id="thread",
-                    parent_session_id="parent",
-                    tool_use_id="tool",
-                    command="true",
-                    title="job",
-                    deadline_minutes=5,
-                    max_usd=Decimal("1"),
-                    state="running",
-                )
-            )
-        elif kind == "thread_lease":
-            thread = await make_thread_session(db_session, tenant=tenant, ma_agent_id=agent_id)
-            await mux_state.acquire_lease(
-                db_session,
-                Slot(
-                    thread=ThreadRef(
-                        channel=ChannelRef(
-                            tenant_id=str(tenant.id), platform=thread.platform, channel_id="c1"
-                        ),
-                        thread_id=thread.thread_id,
-                    ),
-                    account_id=None,
-                ),
-                holder="worker-1",
-                turn_id="turn-1",
-                clock=mux_state.database_clock,
-                ttl=timedelta(minutes=5),
-            )
-        else:
-            pytest.fail(f"Open-work source kind has no real-row seed: {kind}")
-    await db_session.flush()
-    listed, incomplete = await list_claimed_agent_work(
+    routine = await make_routine(
         db_session,
-        tenant_id=tenant.id,
-        agent_id=agent_id,
-        agent_uuid=agent_uuid,
+        tenant=tenant,
+        agent_id="agent-1",
         agent_name="Agent One",
+        next_fire_at=now,
+    )
+    claimed = await claim_due_fireable(db_session, now=now, limit=1)
+    assert [row.id for row in claimed] == [routine.id]
+    assert await release_unstarted_slot(db_session, claimed[0])
+    work, incomplete = await list_claimed_agent_work(
+        db_session, tenant_id=tenant.id, agent_id="agent-1", agent_name="Agent One"
     )
     assert not incomplete
-    assert {item.kind for item in listed} == source_kinds
-    assert await open_agent_work(db_session, tenant_id=tenant.id, agent_id=agent_id) == len(
-        source_kinds
-    )
+    assert not any(item.kind == "routine_fire" and item.ref == str(routine.id) for item in work)
+    assert await open_agent_work(db_session, tenant_id=tenant.id, agent_id="agent-1") == 0
 
 
 async def test_hosted_binding_lease_blocks_while_thread_is_listed(
@@ -454,7 +347,7 @@ async def test_hosted_binding_lease_blocks_while_thread_is_listed(
     await db_session.flush()
     items = await check_backend(
         db_session,
-        _context(tenant.id, platform="discord", agent_id="agent-1", shared_mode=False),
+        _context(tenant.id, platform="discord", agent_id="agent-1"),
         tenant_id=tenant.id,
         target="gemini",
     )
@@ -497,21 +390,23 @@ async def test_active_long_job_is_listed_on_every_provider(
     for target in ("anthropic", "openai", "gemini", "selfhosted"):
         items = await check_backend(
             db_session,
-            _context(tenant.id, platform="discord", agent_id="agent-1", shared_mode=False),
+            _context(tenant.id, platform="discord", agent_id="agent-1"),
             tenant_id=tenant.id,
             target=target,
         )
-        found = next(item for item in items if item.kind == "long_job" and item.ref == str(job.id))
-        assert found.verdict == "listed"
-        assert "room/thread" in found.reason
+        found = next(
+            item for item in items if item.kind == "claimed_work" and item.ref == str(job.id)
+        )
+        assert found.verdict == "breaks"
+        assert "long_job" in found.reason
 
 
 @pytest.mark.parametrize(
     ("agent_choice", "spec_default", "checked_name", "step_word"),
     [
         ("agent-one", "Agent One", "Agent One", "listed"),
-        (None, "Agent One", "Agent One", "breaks"),
-        (None, None, "default", "breaks"),
+        (None, "Agent One", "Agent One", "listed"),
+        (None, None, "default", "listed"),
     ],
 )
 async def test_running_workflow_step_blocks_by_slug_or_default(
@@ -572,7 +467,6 @@ async def test_running_workflow_step_blocks_by_slug_or_default(
             platform="discord",
             agent_id="agent-1",
             agent_name=checked_name,
-            shared_mode=False,
             settings=settings,
         ),
         tenant_id=tenant.id,
@@ -612,7 +506,7 @@ async def test_signed_server_workspace_refusal_breaks(
     tenant = await make_tenant(db_session)
     items = await check_backend(
         db_session,
-        _context(tenant.id, platform="discord", agent_id="agent-1", shared_mode=False, packs=facts),
+        _context(tenant.id, platform="discord", agent_id="agent-1", packs=facts),
         tenant_id=tenant.id,
         target="gemini",
     )

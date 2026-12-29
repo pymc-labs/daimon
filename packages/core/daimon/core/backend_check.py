@@ -13,9 +13,9 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal
 
+from daimon.core.channel_backend import revision_selection
 from daimon.core.config import Settings, SignedIdentityServer
-from daimon.core.continuity.timers import provider_at_fire, timer_dispatch_scope
-from daimon.core.continuity.watch_turn import watch_delivery_scope
+from daimon.core.continuity.timers import timer_dispatch_scope
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.provider_switch_rules import (
     private_job_provider_allowed,
@@ -31,11 +31,9 @@ from daimon.core.stores.backend_check import list_claimed_agent_work
 from daimon.core.stores.domain import (
     SANDBOX_KEY,
     AgentBackendRevision,
-    CompatibilityPreview,
     stored_pin,
 )
 from daimon.core.stores.feature_values import list_feature_values
-from daimon.core.stores.long_jobs import list_agent_switch_jobs
 from daimon.core.stores.mux_state import list_agent_binding_facts, list_channel_pin_facts
 from daimon.core.stores.routines import list_routines_for_tenant
 from daimon.core.stores.task_continuations import list_agent_switch_wakes
@@ -43,22 +41,19 @@ from daimon.core.stores.thread_models import list_agent_thread_model_choices
 from daimon.core.stores.thread_sessions import list_recent_live_sessions_for_agent
 from daimon.core.stores.watches import list_tenant_watches
 from daimon.core.stores.workflows import get_version, list_workflows
-from daimon.core.turn.runtimes import shared_agent_thread_supported
 from daimon.core.workflows.lanes import agent_of
-from daimon.core.workflows.preflight import (
-    Place,
-    default_agent_name,
-    provider_refusals,
-    step_provider,
-)
+from daimon.core.workflows.preflight import default_agent_name
 from daimon.core.workflows.spec import AgentNode, ForEachNode, parse_spec, slug
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
-from mux.profiles import backend_profile
-from sqlalchemy.exc import DBAPIError
+from pydantic import ValidationError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 Word = Literal["listed", "changes", "breaks", "unknown"]
+ACCEPTABLE_KINDS = frozenset(
+    {"watch", "private-job-create", "long-job-wake", "dm-signing", "timer-wake"}
+)
 
 
 @dataclass(frozen=True)
@@ -70,7 +65,7 @@ class Section:
 
 # The closed inventory. The JSON names every section, including empty ones.
 SECTIONS: tuple[Section, ...] = (
-    Section("target", "service.preview without capture", "preview.allowed"),
+    Section("target", "service.plan_revision without capture", "target refusal"),
     Section("backend", "stored agent revision", None),
     Section("storage", "operator target id", None),
     Section(
@@ -81,12 +76,12 @@ SECTIONS: tuple[Section, ...] = (
     Section("private_job_creation", "stored agent provider", "private_job_provider_allowed"),
     Section("opt_ins", "feature values and opted_in_by_many", "provider_pin_matches_provider"),
     Section("pins_and_picks", "channel pins, bindings, explicit models", None),
-    Section("pending_wakes", "continuations and provider_at_fire", "wake_profile_supported"),
+    Section("pending_wakes", "stored continuations", "wake_profile_supported"),
     Section("watches", "watch activity", "watch_report_supported"),
-    Section("workflow_steps", "live workflow versions", "provider_refusals"),
+    Section("workflow_steps", "live workflow versions", None),
     Section("signed_servers", "mounted signed servers", "list_refusal(must_be_named=True)"),
-    Section("shared_conversations", "agent bindings", "shared_agent_thread_supported"),
-    Section("conversations", "live thread sessions", None),
+    Section("shared_conversations", "stored thread mode and bindings", None),
+    Section("conversations", "live conversations", None),
     Section("claimed_work", "claimed-work lister", None),
 )
 
@@ -140,7 +135,8 @@ class CheckContext:
     platform: str
     identity: CheckIdentity
     current: AgentBackendRevision | None = None
-    preview: CompatibilityPreview | None = None
+    planned: AgentBackendRevision | None = None
+    target_refusal: str | None = None
     now: datetime | None = None
     packs: tuple[tuple[str, bool | None, str | None], ...] = ()
     settings: Settings | None = None
@@ -153,7 +149,7 @@ def row(section: str, kind: str, ref: str, word: Word, reason: str) -> CheckItem
 def complete_rows(section: str, rows: list[CheckItem], *, complete: bool) -> list[CheckItem]:
     """One rule for every reader: absence is printed only after a complete read."""
     if not complete:
-        rows.append(row(section, "read", section, "unknown", "Read was incomplete; run again."))
+        return [row(section, "read", section, "unknown", "Read was incomplete; run again.")]
     elif not rows:
         rows.append(row(section, "read", section, "listed", "None."))
     return rows
@@ -193,79 +189,29 @@ async def read_backend_inventory(
     rows: list[CheckItem] = []
     try:
         await check_backend(session, context, tenant_id=tenant_id, target=target, rows=rows)
-    except Exception as error:
+    except (SQLAlchemyError, ValidationError) as error:
         completed = {item.section for item in rows}
-        if target == (context.current.backend if context.current else DEFAULT_BACKEND):
+        if target == ((context.current.backend if context.current else None) or DEFAULT_BACKEND):
             completed.add("storage")
         rows.extend(unreadable_rows(error, completed=frozenset(completed)))
         return InventoryRead(rows, complete=False)
     return InventoryRead(rows, complete=not any(item.verdict == "unknown" for item in rows))
 
 
-def target_rows(
-    preview: CompatibilityPreview | None, current: AgentBackendRevision | None, target: Provider
-) -> list[CheckItem]:
-    if preview is None:
-        return [
-            row(
-                "target",
-                "target",
-                target,
-                "unknown",
-                "Target preview could not be read; run again.",
-            )
-        ]
-    if preview.setting_revision != (current.local if current else 0):
-        return [
-            row("target", "target", target, "unknown", "Backend changed while reading; run again.")
-        ]
-    if not preview.allowed:
-        return [
-            row(
-                "target",
-                "target",
-                target,
-                "breaks",
-                "provider_policy: target is not allowed or configured.",
-            )
-        ]
-    return [
-        row(
-            "target",
-            "target",
-            target,
-            "listed",
-            "Allowed by the workspace policy; rehearse on staging.",
-        )
-    ]
-
-
-def proposed_revision(
-    context: CheckContext, tenant_id: uuid.UUID, target: Provider, now: datetime
-) -> AgentBackendRevision:
-    """The unsaved row seen by the exact live readers inside revision_view."""
-    selected = context.preview.target_settings if context.preview is not None else None
-    profile = selected.get("profile") if selected is not None else None
-    return AgentBackendRevision(
-        tenant_id=tenant_id,
-        agent_id=context.identity.uuid,
-        local=context.current.local + 1 if context.current is not None else 1,
-        backend=target,
-        model=context.preview.target_model if context.preview is not None else None,
-        profile=profile if isinstance(profile, str) else None,
-        digest="read-only-switch-check",
-        previous_local=context.current.local if context.current is not None else None,
-        agent_name=context.identity.routing_name,
-        preview_digest="read-only-switch-check",
-        created_at=now,
-    )
+def target_rows(context: CheckContext, target: Provider) -> list[CheckItem]:
+    if context.target_refusal is not None:
+        return [row("target", "target", target, "breaks", context.target_refusal)]
+    if context.planned is None:
+        return [row("target", "target", target, "unknown", "Target row is unreadable.")]
+    if context.planned.previous_local != (context.current.local if context.current else None):
+        return [row("target", "target", target, "unknown", "Agent setting changed while reading.")]
+    return [row("target", "target", target, "listed", "Target row read; rehearse on staging.")]
 
 
 def accepted_items(items: list[CheckItem], accepted: set[str]) -> list[CheckItem]:
-    allowed = {"watch", "private-job-create", "long-job-wake"}
     return [
         replace(item, accepted=True)
-        if item.kind in accepted & allowed and item.verdict == "breaks"
+        if item.kind in accepted & ACCEPTABLE_KINDS and item.verdict == "breaks"
         else item
         for item in items
     ]
@@ -315,10 +261,12 @@ async def check_backend(
     """Read one snapshot of the closed section list without predicting a live run."""
     identity = context.identity
     now = context.now or datetime.now(UTC)
-    proposed = proposed_revision(context, tenant_id, target, now)
+    proposed = context.planned
+    selection = revision_selection(proposed)
+    current_selection = revision_selection(context.current)
     items = rows if rows is not None else []
-    items.extend(target_rows(context.preview, context.current, target))
-    current_provider = context.current.backend if context.current else DEFAULT_BACKEND
+    items.extend(target_rows(context, target))
+    current_provider = current_selection.backend if current_selection else DEFAULT_BACKEND
     items.append(
         row(
             "backend",
@@ -327,10 +275,11 @@ async def check_backend(
             "listed",
             f"Revision {context.current.local if context.current else 0}; "
             f"provider {current_provider}; settings "
-            f"{context.current.model_dump(mode='json') if context.current else {}}.",
+            f"{context.current.model_dump(mode='json') if context.current else {}}."
+            + (" Already on this provider." if target == current_provider else ""),
         )
     )
-    if target != current_provider:
+    if proposed is not None and target != current_provider:
         items.append(
             row(
                 "storage",
@@ -353,6 +302,18 @@ async def check_backend(
         place = f"{routine.destination_kind}:{routine.destination_id}"
         try:
             before = await routine_fire_provider(session, routine, platform=context.platform)
+            if proposed is None:
+                jobs.append(
+                    row(
+                        "jobs",
+                        "routine",
+                        str(routine.id),
+                        "listed",
+                        f"{routine.name}; {place}; provider now {before}; "
+                        "not computed: the target is refused.",
+                    )
+                )
+                continue
             async with revision_view(session, proposed):
                 after = await routine_fire_provider(session, routine, platform=context.platform)
         except (ValueError, KeyError) as error:
@@ -381,27 +342,52 @@ async def check_backend(
                     f"private_job_provider_allowed: {facts}",
                 )
             )
-        elif (
-            routine.destination_kind == "dm"
-            and context.packs
-            and not provider_dm_binding_enabled(after, context.settings)
-        ):
+        else:
+            jobs.append(row("jobs", "routine", str(routine.id), "listed", facts))
+    if any(routine.destination_kind == "dm" for routine in routines):
+        if proposed is None:
             jobs.append(
                 row(
                     "jobs",
                     "dm-signing",
-                    str(routine.id),
-                    "breaks",
-                    "provider_dm_binding_enabled: signed servers cannot bind to the owner's "
-                    f"DM; {facts}",
+                    identity.routing_name,
+                    "listed",
+                    "DM binding not computed: the target is refused.",
+                )
+            )
+        elif context.settings is None:
+            jobs.append(
+                row(
+                    "jobs",
+                    "dm-signing",
+                    identity.routing_name,
+                    "unknown",
+                    "DM signing setting is unreadable.",
                 )
             )
         else:
-            jobs.append(row("jobs", "routine", str(routine.id), "listed", facts))
+            enabled = provider_dm_binding_enabled(
+                proposed.backend, context.settings, profile=proposed.profile
+            )
+            jobs.append(
+                row(
+                    "jobs",
+                    "dm-signing",
+                    identity.routing_name,
+                    "listed" if enabled else "breaks",
+                    "provider_dm_binding_enabled: target provider DM binding; "
+                    f"{sum(r.destination_kind == 'dm' for r in routines)} DM jobs. "
+                    "A kept conversation may use another provider.",
+                )
+            )
     items.extend(complete_rows("jobs", jobs, complete=True))
 
     private_word: Word = (
-        "listed" if private_job_provider_allowed(native=target != DEFAULT_BACKEND) else "breaks"
+        "listed"
+        if proposed is None
+        else (
+            "listed" if private_job_provider_allowed(native=target != DEFAULT_BACKEND) else "breaks"
+        )
     )
     items.append(
         row(
@@ -409,7 +395,9 @@ async def check_backend(
             "private-job-create",
             identity.routing_name,
             private_word,
-            "private_job_provider_allowed: saving a private job on this provider.",
+            "private_job_provider_allowed: saving a private job on this provider."
+            if proposed is not None
+            else "Not computed: the target is refused.",
         )
     )
 
@@ -436,7 +424,34 @@ async def check_backend(
                 )
             )
             continue
-        after = provider_after.get(value.routine_id, target) if value.routine_id else target
+        if proposed is None:
+            opt_ins.append(
+                row(
+                    "opt_ins",
+                    "sandbox_opt_in",
+                    str(value.routine_id or value.agent_id),
+                    "listed",
+                    f"Tier {value.tier}; stored provider {pin.provider}; "
+                    "not computed: the target is refused.",
+                )
+            )
+            continue
+        after = (
+            provider_after.get(value.routine_id)
+            if value.routine_id
+            else (selection.backend if selection is not None else None)
+        )
+        if after is None:
+            opt_ins.append(
+                row(
+                    "opt_ins",
+                    "sandbox_opt_in",
+                    str(value.routine_id or value.agent_id),
+                    "unknown",
+                    "Job provider is unreadable.",
+                )
+            )
+            continue
         word: Word = "listed" if provider_pin_matches_provider(pin, after) else "changes"
         opt_ins.append(
             row(
@@ -450,6 +465,17 @@ async def check_backend(
     for routine in routines:
         tier = tiers.get(routine.id)
         if tier is None:
+            continue
+        if proposed is None:
+            opt_ins.append(
+                row(
+                    "opt_ins",
+                    "job_opt_in",
+                    str(routine.id),
+                    "listed",
+                    f"Job uses {tier} opt-in; not computed: the target is refused.",
+                )
+            )
             continue
         after = provider_after.get(routine.id)
         if after is None:
@@ -519,64 +545,57 @@ async def check_backend(
 
     wakes = await list_agent_switch_wakes(session, tenant_id=tenant_id, agent_ids=set(identity.ids))
     wake_rows: list[CheckItem] = []
+    reasons = {wake.reason: wake for wake in wakes[:500]}
     for wake in wakes[:500]:
         scope = timer_dispatch_scope(wake.platform, wake.thread_id)
-        place = f"{scope} {wake.parent_channel_id}/{wake.thread_id}"
-        async with revision_view(session, proposed):
-            provider = await provider_at_fire(
-                session,
-                tenant_id=tenant_id,
-                platform=wake.platform,
-                channel_id=wake.parent_channel_id,
-                thread_id=wake.thread_id,
-                caller_id=wake.requester_external_user_id,
-                target_ma_agent_id=identity.agent_id,
-            )
         due = wake.available_at.isoformat() if wake.available_at else "due now"
-        if provider is None:
-            wake_rows.append(
-                row(
-                    "pending_wakes",
-                    "wake",
-                    str(wake.id),
-                    "unknown",
-                    f"{wake.reason}; {place}; {due}; provider unreadable.",
-                )
+        wake_rows.append(
+            row(
+                "pending_wakes",
+                "wake",
+                str(wake.id),
+                "listed",
+                f"{wake.reason}; {scope} {wake.parent_channel_id}/{wake.thread_id}; {due}.",
             )
-            continue
-        facts = f"{wake.reason}; {place}; {due}; provider at fire {provider}."
-        if not wake_profile_supported(backend_profile(provider), wake.reason):
-            kind = "long-job-wake" if wake.reason == "job_finished" else "wake-profile"
+        )
+    for reason, example in reasons.items():
+        kind = (
+            "watch"
+            if reason in ("watch_fired", "watch_report")
+            else "long-job-wake"
+            if reason == "job_finished"
+            else "timer-wake"
+            if reason == "timer"
+            else "wake"
+        )
+        count = sum(wake.reason == reason for wake in wakes)
+        if proposed is None:
             wake_rows.append(
                 row(
                     "pending_wakes",
                     kind,
-                    str(wake.id),
-                    "breaks",
-                    f"wake_profile_supported: {facts}",
+                    reason,
+                    "listed",
+                    f"{count} pending; not computed: the target is refused.",
                 )
             )
-        else:
-            wake_rows.append(row("pending_wakes", "wake", str(wake.id), "listed", facts))
-    active_jobs = await list_agent_switch_jobs(
-        session, tenant_id=tenant_id, agent_ids=set(identity.ids), agent_names=set(identity.names)
-    )
-    for job in active_jobs[:500]:
-        wake_rows.append(
-            row(
-                "pending_wakes",
-                "long_job",
-                str(job.id),
-                "listed",
-                f"Active in {job.platform}:{job.parent_channel_id}/{job.thread_id}; "
-                "completion needs rehearsal.",
+        elif selection is None:
+            wake_rows.append(
+                row("pending_wakes", kind, reason, "unknown", "Target profile is unreadable.")
             )
-        )
-    items.extend(
-        complete_rows(
-            "pending_wakes", wake_rows, complete=len(wakes) <= 500 and len(active_jobs) <= 500
-        )
-    )
+        else:
+            supported = wake_profile_supported(selection.profile, example.reason)
+            wake_rows.append(
+                row(
+                    "pending_wakes",
+                    kind,
+                    reason,
+                    "listed" if supported else "breaks",
+                    f"wake_profile_supported: target profile {selection.profile} for "
+                    f"{count} {reason} wakes. A kept conversation may use another provider.",
+                )
+            )
+    items.extend(complete_rows("pending_wakes", wake_rows, complete=len(wakes) <= 500))
 
     watches = await list_tenant_watches(session, tenant_id=tenant_id, now=now, limit=501)
     watched: list[CheckItem] = []
@@ -585,130 +604,120 @@ async def check_backend(
         if watch.agent_id not in identity.ids and watch.agent_name not in identity.names:
             continue
         ended = watch.expires_at is not None and watch.expires_at <= now
-        delivery = watch_delivery_scope(watch)
-        thread_id = (
-            f"dm:{watch.id}"
-            if delivery == "dm"
-            else f"report:{watch.id}"
-            if delivery == "new_thread"
-            else watch.thread_id
-        )
-        async with revision_view(session, proposed):
-            provider = await provider_at_fire(
-                session,
-                tenant_id=tenant_id,
-                platform=watch.platform,
-                channel_id=watch.parent_channel_id,
-                thread_id=thread_id,
-                caller_id=watch.owner_external_id,
-                target_ma_agent_id=identity.agent_id,
-            )
-        word: Word = (
-            "unknown"
-            if provider is None
-            else "listed"
-            if watch_report_supported(backend_profile(provider))
-            else "breaks"
-        )
         watched.append(
             row(
                 "watches",
-                "watch",
+                "watch_item",
                 str(watch.id),
-                word,
+                "listed",
                 f"Delivery {watch.delivery}; {watch.parent_channel_id}/{watch.thread_id}; "
-                f"fired {watch.fire_count}; past end date {ended}; provider at fire {provider}; "
-                "watch_report_supported.",
+                f"fired {watch.fire_count}; past end date {ended}.",
             )
         )
+    if watched:
+        if proposed is None:
+            watched.append(
+                row(
+                    "watches",
+                    "watch",
+                    identity.routing_name,
+                    "listed",
+                    "Not computed: the target is refused.",
+                )
+            )
+        elif selection is None:
+            watched.append(
+                row(
+                    "watches",
+                    "watch",
+                    identity.routing_name,
+                    "unknown",
+                    "Target profile is unreadable.",
+                )
+            )
+        else:
+            supported = watch_report_supported(selection.profile)
+            watched.append(
+                row(
+                    "watches",
+                    "watch",
+                    identity.routing_name,
+                    "listed" if supported else "breaks",
+                    f"watch_report_supported: target profile {selection.profile} for "
+                    f"{len(watched)} watches. A kept conversation may use another provider.",
+                )
+            )
     items.extend(complete_rows("watches", watched, complete=len(watches) <= 500))
 
     steps: list[CheckItem] = []
     default = default_agent_name(context.settings) if context.settings is not None else None
-    aliases = {slug(name) for name in identity.names}
-    for workflow in await list_workflows(session, tenant_id=tenant_id):
-        if workflow.status != "active" or workflow.live_version is None:
-            continue
-        version = await get_version(
-            session, tenant_id=tenant_id, workflow_id=workflow.id, number=workflow.live_version
-        )
-        if version is None:
-            steps.append(
-                row(
-                    "workflow_steps",
-                    "workflow",
-                    str(workflow.id),
-                    "unknown",
-                    "Live version is missing.",
-                )
+    if context.settings is None:
+        steps.append(
+            row(
+                "workflow_steps",
+                "read",
+                "default agent setting",
+                "unknown",
+                "Default agent setting is unreadable.",
             )
-            continue
-        try:
-            spec = parse_spec(version.spec)
-        except ValueError:
-            steps.append(
-                row(
-                    "workflow_steps",
-                    "workflow",
-                    str(workflow.id),
-                    "unknown",
-                    "Workflow spec is unreadable.",
-                )
-            )
-            continue
-        place = Place(
-            tenant_id=tenant_id,
-            workflow=workflow,
-            spec=spec,
-            version=workflow.live_version,
-            mode="live",
-            run_as_account_id=None,
         )
-        if context.settings is not None:
-            async with revision_view(session, proposed):
-                refusals = await provider_refusals(
-                    session, context.settings, place, context.platform
-                )
-        else:
-            refusals = []
-        for node_id, node in spec.nodes.items():
-            active = node.do if isinstance(node, ForEachNode) else node
-            if not isinstance(active, AgentNode):
+    else:
+        aliases = {slug(name) for name in identity.names}
+        for workflow in await list_workflows(session, tenant_id=tenant_id):
+            if workflow.status != "active" or workflow.live_version is None:
                 continue
-            chosen = agent_of(spec, active) or default
-            if chosen is None:
+            version = await get_version(
+                session, tenant_id=tenant_id, workflow_id=workflow.id, number=workflow.live_version
+            )
+            if version is None:
                 steps.append(
                     row(
                         "workflow_steps",
-                        "step",
-                        f"{workflow.name}/{node_id}",
+                        "workflow",
+                        str(workflow.id),
                         "unknown",
-                        "Step agent is unreadable.",
+                        "Live version is missing.",
                     )
                 )
-            elif slug(chosen) in aliases:
-                if context.settings is not None:
-                    async with revision_view(session, proposed):
-                        provider = await step_provider(
-                            session, context.settings, place, active, context.platform
-                        )
-                else:
-                    provider = None
-                refusal = next((value for value in refusals if value.node == node_id), None)
+                continue
+            try:
+                spec = parse_spec(version.spec)
+            except ValueError:
                 steps.append(
                     row(
                         "workflow_steps",
-                        "step",
-                        f"{workflow.name}/{node_id}",
-                        "breaks" if refusal is not None else "listed" if provider else "unknown",
-                        f"Agent {chosen}; provider after {provider}; "
-                        + (
-                            f"{refusal.reason}: {refusal.message}"
-                            if refusal is not None
-                            else "provider_refusals did not refuse this step."
-                        ),
+                        "workflow",
+                        str(workflow.id),
+                        "unknown",
+                        "Workflow spec is unreadable.",
                     )
                 )
+                continue
+            for node_id, node in spec.nodes.items():
+                active = node.do if isinstance(node, ForEachNode) else node
+                if not isinstance(active, AgentNode):
+                    continue
+                chosen = agent_of(spec, active) or default
+                if chosen is None:
+                    steps.append(
+                        row(
+                            "workflow_steps",
+                            "step",
+                            f"{workflow.name}/{node_id}",
+                            "unknown",
+                            "Step agent is unreadable.",
+                        )
+                    )
+                elif slug(chosen) in aliases:
+                    steps.append(
+                        row(
+                            "workflow_steps",
+                            "step",
+                            f"{workflow.name}/{node_id}",
+                            "listed",
+                            f"Agent {chosen}; preflight is not asked by this check.",
+                        )
+                    )
     items.extend(complete_rows("workflow_steps", steps, complete=True))
 
     signed: list[CheckItem] = []
@@ -725,22 +734,32 @@ async def check_backend(
         )
     items.extend(complete_rows("signed_servers", signed, complete=True))
 
-    shared: list[CheckItem] = []
+    stored_mode = (
+        proposed.thread_mode
+        if proposed is not None
+        else (context.current.thread_mode if context.current is not None else None)
+    )
+    shared: list[CheckItem] = [
+        row(
+            "shared_conversations",
+            "thread_mode",
+            identity.routing_name,
+            "listed",
+            f"Stored thread mode {stored_mode}; "
+            "shared conversation rule is not asked by this check.",
+        )
+    ]
     for binding in bindings:
         if not binding.shared:
             continue
-        if shared_agent_thread_supported(backend_profile(target), shared=True, agent_choice=True):
-            word = "listed"
-        else:
-            word = "breaks"
         shared.append(
             row(
                 "shared_conversations",
                 "shared_thread",
                 binding.thread_id,
-                word,
-                f"shared_agent_thread_supported: current provider {binding.provider}; "
-                f"target {target}; agent choice.",
+                "listed",
+                f"Stored provider {binding.provider}; origin {binding.origin}; "
+                "shared conversation rule is not asked by this check.",
             )
         )
     items.extend(complete_rows("shared_conversations", shared, complete=True))
