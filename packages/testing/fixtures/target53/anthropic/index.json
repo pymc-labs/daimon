@@ -15,7 +15,7 @@
   },
   "input_index": {
     "path": "index.json",
-    "sha256": "3ebaa2d4c6d45b7367ef8797d0d2354acaabbed77011c05ca19d89fbab4039ab"
+    "sha256": "158c50f1517abcb8b15b2232c9d32d02e0665cc21583792da1c7412db9bbcdb4"
   },
   "entries": [
     {
@@ -26,7 +26,7 @@
       },
       "input": {
         "path": "native/QA-D11-FOOTER-COST-MATCHES-LEDGER.json",
-        "sha256": "a0aebcb91114a3e84c98e829a9360d2ee3e5b4682c3612b3a9c1c52405f38896"
+        "sha256": "565599cbb3fcbf14178f9d2f75bac76fe5a2d3fcdd66ea8f6904bb90d96cdb50"
       },
       "bindings": [
         {
@@ -148,7 +148,7 @@
       },
       "input": {
         "path": "native/QA-D1-CANARY-TWO-TURN.json",
-        "sha256": "9524892df943c28d10c738e92d90053d62cf95f4e3a24865d3153f8626f5fd70"
+        "sha256": "fcc016d8ade350e7e646be2a36df6ffe4a1992e08122a7847f08206b1a878fe6"
       },
       "bindings": [
         {
@@ -195,7 +195,7 @@
       },
       "input": {
         "path": "native/QA-D1-REPLACE-NOTICE-HIDDEN-FOR-SKILLS.json",
-        "sha256": "72353dc725df0df7f0274ba2dc04745149c109859f8a7871a0b8406239eae4d0"
+        "sha256": "34a98cfa13ff4064f56eb9630300e8328343d18db17e98ef10169eee008a76bc"
       },
       "bindings": [
         {
@@ -268,7 +268,7 @@
       },
       "input": {
         "path": "native/QA-D22-WHO-ANSWERS-HERE.json",
-        "sha256": "c989f91454bc90628b76509c261560ed88f4a6573273299d7fb9ae34e372cb6e"
+        "sha256": "8d68b1824807c8b97305cfd7588d3c3fd65f76a9b6e87ab150b9f6b82079b3c1"
       },
       "bindings": [
         {
@@ -329,7 +329,7 @@
       },
       "input": {
         "path": "native/QA-D5-UNBOUND-AGENT-EDIT-REFUSED.json",
-        "sha256": "07ba3505a5aa38e597d9dd3ebe0c2260804d7b8f419dfc9690844655247dfb18"
+        "sha256": "da4e293256a9445783f0be24cc2aece0cd747b6835d950e189575d6e7bb63fab"
       },
       "bindings": [
         {
@@ -369,7 +369,7 @@
       },
       "input": {
         "path": "native/QA-D6-LONG-TURN-CARD-LIFECYCLE.json",
-        "sha256": "21150828ecdb76383c0517509e27de98556af470ef12d6a8f9a8bb4659c3a459"
+        "sha256": "348291783a17ae964da806c3f8aaebadaf442930d2cbe642379f22160cc22d7b"
       },
       "bindings": [
         {
@@ -409,7 +409,7 @@
       },
       "input": {
         "path": "native/QA-D7-BIG-WORKSPACE-CHECKPOINT.json",
-        "sha256": "2c316b91c1a14dc228f4da6444b37520c022a2668ed1c86983f88a4a568fb2fe"
+        "sha256": "7caa8b77b67f200953284819279b121bf6ed6a30fb5cedf28c102828d63c2eff"
       },
       "bindings": [
         {
@@ -456,7 +456,7 @@
       },
       "input": {
         "path": "native/QA-D8-GITHUB-CONNECT-OFFERED.json",
-        "sha256": "4d2ece5582df49ed5df6499cb6cc65052115e686cbd9f79a64f28757a5c6536f"
+        "sha256": "5d7f93a867f5896d8d6c56f5fb59902a6134fad84821592543f0c342f89ab489"
       },
       "bindings": [
         {
@@ -516,7 +516,7 @@
       },
       "input": {
         "path": "native/QA-I3-TOOL-ONLY-NO-EMPTY-RESPONSE.json",
-        "sha256": "0625d11866eaf4320e75c7134486c896579006ac66750e921a541b667491ef97"
+        "sha256": "e7c509003f7284fed98e540e5b2f0ecdc664d2e95082edab4864fcf8fa3b503e"
       },
       "bindings": [
         {
@@ -544,7 +544,7 @@
       },
       "input": {
         "path": "native/QA-I6-BARE-MENTION-THREAD-TITLE.json",
-        "sha256": "a4abcc9f863ee9b4175a3a8e00c0b2b1da6fc5b9f5189fd6a75f71ec0e4bad07"
+        "sha256": "7e6b59e927966115d05a67a72587cab097509f8ee5371bd87efe3053dba70cf9"
       },
       "bindings": [
         {
@@ -592,7 +592,7 @@
       },
       "input": {
         "path": "native/QA-ISO-TEAM-CHANNEL-ISOLATION.json",
-        "sha256": "f18271a575fbd9447d3fd29576cf41e8627d450bdb362af860276369714ff54a"
+        "sha256": "2e8a6c6f0d2108b5a3d96ade41b473106b513259d984e140f049ab2ce323a832"
       },
       "bindings": [
         {
@@ -664,7 +664,7 @@
       },
       "input": {
         "path": "native/QA-NEW10-SPLIT-ANSWER-AND-CHUNK-REPLY.json",
-        "sha256": "0b74f2813d532f0b2fda07526dacb75a8376b41a7954ec5888a86b71354f0dc9"
+        "sha256": "6bdd365856d0c527b445e2f530a16f8c1e61b1b477227b8c839dcd00c7cd35cd"
       },
       "bindings": [
         {
@@ -692,7 +692,7 @@
       },
       "input": {
         "path": "native/QA-NEW12-AGENT-SWITCH-HANDOFF-COPY.json",
-        "sha256": "11a820f417cf1adc5c3be7ea678b7a591e2f84018d6bb9f8b9cd96d5f0bb725e"
+        "sha256": "813f734340debb740354d677afe4a61430eee697b17504fb3dac7c15ff217da7"
       },
       "bindings": [
         {
@@ -817,7 +817,7 @@
       },
       "input": {
         "path": "native/QA-NEW15-CHANNEL-BUDGET-EXHAUSTED.json",
-        "sha256": "4afac2b2f341c6ca133f1c80574c3fadc8086f8bf3d239aa2f16153a8210aca9"
+        "sha256": "490d9ac8637de279d66202cab640426f378ee044f289be570e0c3eee53745c54"
       },
       "bindings": [
         {
@@ -895,7 +895,7 @@
       },
       "input": {
         "path": "native/QA-NEW17-MCP-USABLE-NEXT-MESSAGE.json",
-        "sha256": "507ebc49dcdd3afa3e967ad92afdb2009e8ae04bcefe69107202e3ac46f8a907"
+        "sha256": "cadd0ad1fc89b7a0c6de2eb06f7c6b0db9d7fb44d42916712ac28dd49de3efb7"
       },
       "bindings": [
         {
@@ -960,7 +960,7 @@
       },
       "input": {
         "path": "native/QA-NEW18-SKILL-ADD-YES-PLEASE.json",
-        "sha256": "4feda6b493e056b5f8bf8b6f66d1c1a58b8702ad90bf1f8d835016f357e2be53"
+        "sha256": "473ede86d9b473396e1b3bae5cf2e45b72bcd136198e82b87769c14184136b39"
       },
       "bindings": [
         {
@@ -1026,7 +1026,7 @@
       },
       "input": {
         "path": "native/QA-NEW19-SKILL-DELETE-WHILE-ATTACHED.json",
-        "sha256": "946e673cb103ca7fd0354c824db40d0f67c7d8036ef2f77da49840ccd89cd2eb"
+        "sha256": "056e0b6570c93959c5a411a61e358ef4af1cbbe9f215f025ae1d56d1aa6f5770"
       },
       "bindings": [
         {
@@ -1072,7 +1072,7 @@
       },
       "input": {
         "path": "native/QA-NEW1-PDF-BARE-MENTION-NO-DROP.json",
-        "sha256": "0eb5dbe59ef831b30dda9b6f47d0fa99e36b669115021882540272d5487353e2"
+        "sha256": "5939a6a4be8fa0b1ef78ebd714cead51bc958c0e159934cc61855faea7bf7676"
       },
       "bindings": [
         {
@@ -1100,7 +1100,7 @@
       },
       "input": {
         "path": "native/QA-NEW21-FORM-EXPIRY-UPDATES-CARD.json",
-        "sha256": "89b73bee902e92a3ddd767137f5f6d68f0181d1626765f5fcd6b88e7d2b3c89a"
+        "sha256": "96403383574678de77721ae73f04e167d3828cad53b6ecf1b5d94136deebba82"
       },
       "bindings": [
         {
@@ -1134,7 +1134,7 @@
       },
       "input": {
         "path": "native/QA-NEW22-ROUTINE-OUTPUT-NOT-TRUNCATED.json",
-        "sha256": "4d181032358a197a55739f73d81703b74872296f9b18e71e82ee185814f64cae"
+        "sha256": "6f35a9fac5893585e404334829d517456612d017c35aa36c2861e8134424812c"
       },
       "bindings": [
         {
@@ -1174,7 +1174,7 @@
       },
       "input": {
         "path": "native/QA-NEW23-ROUTINE-WITHOUT-DESTINATION.json",
-        "sha256": "39e8af4626224509e275c54a8845d604fa90c1787f685aeecc5bd2c37772cd44"
+        "sha256": "4c7a8371451eb1f033c1f5d2a090e84510cfd01b98e231e766f08d5e4cf0ef88"
       },
       "bindings": [
         {
@@ -1360,7 +1360,7 @@
       },
       "input": {
         "path": "native/QA-NEW2-CSV-ATTACHMENT-READ.json",
-        "sha256": "203d6e85a1bbfd9260f7c1e37fd642c1597e77b9136950b4e8fd24c51673e254"
+        "sha256": "9601e03748e93a6127d1111eb120e4d428c3403788faa2821cdbac6774ff2d7b"
       },
       "bindings": [
         {
@@ -1488,7 +1488,7 @@
       },
       "input": {
         "path": "native/QA-NEW35-ROUTINE-FAILURE-IS-REPORTED.json",
-        "sha256": "4278c64a62c86a599c3fa1db1c16430582f116e33f2e5da1884fc5248958602b"
+        "sha256": "96709de158adcf624f6f97bdd9a59e9b7860faf181774885ab4c75d84f36831c"
       },
       "bindings": [
         {
@@ -1569,7 +1569,7 @@
       },
       "input": {
         "path": "native/QA-NEW37-MARKDOWN-TABLE-READABLE.json",
-        "sha256": "ce6f6b35576ed8665edec7f4c48a371d399a512a3a2558a3231c852710d84f5c"
+        "sha256": "bbfed11526b8ca7719c8fa5636b9df5c0a8fd4f2532cc9657edbb96d6d34bdc5"
       },
       "bindings": [
         {
@@ -1590,7 +1590,7 @@
       },
       "input": {
         "path": "native/QA-NEW3-BURST-CHANNEL-MENTIONS.json",
-        "sha256": "b5f9a7a8c246ea93a139ecebe2f739bbf87ddba66098b341eb7b8c579560c4eb"
+        "sha256": "b923b1097d950de3dc1fe7aa4fc7a9eeeb38e71d4a58372959d6bf7619c0c823"
       },
       "bindings": [
         {
@@ -1644,7 +1644,7 @@
       },
       "input": {
         "path": "native/QA-NEW4-DOUBLE-MENTION-DEDUPE.json",
-        "sha256": "d6fc4b0cea9cfd967f5037401b55480cce4c3f9528fa7c3018de416a4fc38c4d"
+        "sha256": "45881046b58b03d93aee6ba2f9d7764252f1abef15849f6aadc6cd429f59b573"
       },
       "bindings": [
         {
@@ -1678,7 +1678,7 @@
       },
       "input": {
         "path": "native/QA-NEW5-THREAD-QUEUE-WHILE-BUSY.json",
-        "sha256": "e2cc10b5adf572e247b3a89031b2f6f67063e8728c3f293163a08db79374aa95"
+        "sha256": "a1dc9f388212aa51362261e037c7218955a823ce327932778c10efdf1c7b6b37"
       },
       "bindings": [
         {
@@ -1725,7 +1725,7 @@
       },
       "input": {
         "path": "native/QA-NEW6-TENANT-CAP-QUEUE.json",
-        "sha256": "3948a3cfd1cc029e21185724d20d7f9bf8b40df9fec3e29f3a8b52dd0904a5a7"
+        "sha256": "9ca56bc23d9aa778bb276f07f745e9f12bcb42120594a18c494b7da7c9ee7074"
       },
       "bindings": [
         {
@@ -1815,7 +1815,7 @@
       },
       "input": {
         "path": "native/QA-NEW8-LINK-PAGE-THREAD-TITLE.json",
-        "sha256": "1cdfc70183b4e30fc7503dab48efef09adff55a14759247d90951032e6a53804"
+        "sha256": "874f7e9365c6c0dc2651c49a0a3844536f5a10076ce35c51a543403e4348d98c"
       },
       "bindings": [
         {
@@ -1836,7 +1836,7 @@
       },
       "input": {
         "path": "native/QA-NEW9-NO-INTERNAL-PLUMBING.json",
-        "sha256": "8bbe2b99b563c0092a63cfdccb40066a345508853550c5e645ae484f8e1b635b"
+        "sha256": "647b0721c7e56ff4af53d91d5a5605e499240fbfb887cf4a559abf0f4d7bfe9f"
       },
       "bindings": [
         {

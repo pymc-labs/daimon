@@ -1,0 +1,1 @@
+- **Link your own GitHub account from the GitHub page.** When personal GitHub access is on for a workspace or an agent, everyone can open GitHub from the Discord or Slack setup panel and link their account. Admins have a separate button to connect repositories for the workspace.

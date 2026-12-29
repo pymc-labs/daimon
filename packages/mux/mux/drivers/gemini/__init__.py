@@ -14,6 +14,7 @@ from mux.drivers.gemini.catalog import GeminiCatalogAdapter
 from mux.drivers.gemini.catalog_transport import AgentCatalogTransport
 from mux.drivers.gemini.completions import GeminiCompletions
 from mux.drivers.gemini.core import (
+    BASE_AGENT,
     Base,
     GeminiAgents,
     GeminiEnvironments,
@@ -182,6 +183,7 @@ class GeminiManagedAgents:
 
 
 __all__ = [
+    "BASE_AGENT",
     "EnvironmentTransport",
     "SelfHostedTransport",
     "self_hosted_id",
