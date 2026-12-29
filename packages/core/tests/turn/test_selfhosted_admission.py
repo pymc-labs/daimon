@@ -417,7 +417,10 @@ async def test_a_converted_agents_first_turn_makes_its_environment_record(
     await db_session.commit()
     authorized = scope(str(tenant.id), str(account.id))
     await SelfHostedAgents(db_session_factory).create(authorized, agent_spec(), key="agent")
-    at_anthropic = ma_environment(id="env_ws", name="default", tenant_id=tenant.id)
+    # ma_environment shares its default cloud config; this test changes its network.
+    at_anthropic = ma_environment(id="env_ws", name="default", tenant_id=tenant.id).model_copy(
+        deep=True
+    )
     assert at_anthropic.config.type == "cloud"
     if network == "limited":
         at_anthropic.config.networking = BetaLimitedNetwork(
