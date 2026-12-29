@@ -312,7 +312,6 @@ class RosterView(PanelViewBase):
                 view=notice_card("This panel is private."), ephemeral=True
             )
             return
-        from daimon.adapters.discord.agent_setup.hydrate import load_roster_state
         from daimon.core.features.staged import personal_link_offered
         from daimon.core.ma_identity import derive_tenant_uuid
 
@@ -325,15 +324,11 @@ class RosterView(PanelViewBase):
                 view=notice_card("Only a server admin can connect GitHub."), ephemeral=True
             )
             return
+        self.state.github_link_offered = offered
         await interaction.response.defer()
-        state = await load_roster_state(
-            self.runtime,
-            interaction,
-            tenant_id=tenant_id,
-            is_admin=admin,
-            github_link_offered=offered,
+        home = await load_home(
+            self.state, runtime=self.runtime, user_id=interaction.user.id, platform_admin=admin
         )
-        home = await load_home(state, runtime=self.runtime, user_id=interaction.user.id)
         await self.swap_to(interaction, home)
 
     def _attach_details_callbacks(

@@ -24,7 +24,8 @@ from daimon.core.github_panel import (
     sync_connect_admin,
 )
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
-from daimon.core.roster import RosterAgent
+from daimon.core.roster import RosterAgent, load_roster
+from daimon.core.rule_views import load_rule_viewer
 from daimon.core.stores.github_access import list_agent_repos, request_repositories
 from daimon.core.stores.github_access_requests import list_asker_requests
 from daimon.core.stores.github_links import account_link_status
@@ -64,9 +65,11 @@ class GitHubHomeView(PanelViewBase):
         agent_counts: tuple[tuple[RosterAgent, int], ...] = (),
         linked_login: str | None = None,
         own_waiting_count: int = 0,
+        platform_admin: bool,
     ) -> None:
         super().__init__(state, runtime=runtime, allowed_user_id=allowed_user_id)
         self.linked_login = linked_login
+        self.platform_admin = platform_admin
         container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container()
         shown = agent_counts[:HOME_AGENT_LIMIT]
         lines = [agent_count_line(agent.name, count) for agent, count in shown]
@@ -87,7 +90,7 @@ class GitHubHomeView(PanelViewBase):
             )
             personal.callback = self._on_personal_link  # type: ignore[method-assign]
             actions.add_item(personal)
-        if not state.github_link_offered or state.is_admin:
+        if not state.github_link_offered or self.platform_admin:
             connect: discord.ui.Button[GitHubHomeView] = discord.ui.Button(
                 label="Connect repos" if state.github_link_offered else "Connect GitHub",
                 style=discord.ButtonStyle.secondary,
@@ -215,14 +218,48 @@ class GitHubHomeView(PanelViewBase):
         )
 
 
-async def load_home(state: PanelState, *, runtime: DiscordRuntime, user_id: int) -> GitHubHomeView:
+async def load_home(
+    state: PanelState, *, runtime: DiscordRuntime, user_id: int, platform_admin: bool
+) -> GitHubHomeView:
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(state.guild_id))
     counts: list[tuple[RosterAgent, int]] = []
     async with runtime.sessionmaker() as session:
-        for agent in state.roster_agents:
+        agents = state.roster_agents
+        if state.is_admin != platform_admin:
+            # A setup admin can have a wider roster than the GitHub page allows;
+            # a member promoted since opening the panel needs the full roster.
+            viewer = (
+                None
+                if platform_admin
+                else await load_rule_viewer(
+                    session,
+                    runtime.anthropic,
+                    tenant_id=tenant_id,
+                    channel_id=str(state.channel_id),
+                    is_admin=False,
+                    platform="discord",
+                    thread_id=state.thread_id,
+                    default=state.deployment_default,
+                    records=runtime.sessionmaker,
+                )
+            )
+            agents = (
+                await load_roster(
+                    session,
+                    runtime.anthropic,
+                    tenant_id=tenant_id,
+                    platform="discord",
+                    channel_id=str(state.channel_id),
+                    thread_id=state.thread_id,
+                    default=state.deployment_default,
+                    viewer=viewer,
+                    records=runtime.sessionmaker,
+                )
+            ).rows
+        for agent in agents:
             agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.ma_agent_id)
             if may_read_grant_inventory(
-                manages=state.is_admin or agent.ma_agent_id in state.owned_agent_ids
+                manages=platform_admin or agent.ma_agent_id in state.owned_agent_ids
             ):
                 repos = await list_agent_repos(session, tenant_id=tenant_id, agent_id=agent_id)
                 count = sum(repo.status == "active" for repo in repos)
@@ -246,4 +283,5 @@ async def load_home(state: PanelState, *, runtime: DiscordRuntime, user_id: int)
         agent_counts=tuple(counts),
         linked_login=linked_login,
         own_waiting_count=len(own_waiting),
+        platform_admin=platform_admin,
     )

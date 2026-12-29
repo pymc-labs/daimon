@@ -16,7 +16,8 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -42,7 +43,7 @@ from daimon.adapters.slack.agent_setup.panel_views import (
     ACTION_EXPAND_CONNECTIONS,
     ACTION_EXPAND_KEYS,
     ACTION_GITHUB_BACK,
-    ACTION_GITHUB_LINK_ACCOUNT,
+    ACTION_GITHUB_CONNECT,
     ACTION_GITHUB_PERSONAL_LINK,
     ACTION_NEW,
     ACTION_OPERATOR_MINT,
@@ -65,16 +66,19 @@ from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.agent_lifecycle import AgentDiscardFailedError
 from daimon.core.github_credentials import build_multifernet, encrypt_token
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
-from daimon.core.stores import agent_avatars
+from daimon.core.stores import agent_avatars, agent_owners
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.daimon_admins import change_grant
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_agent_bindings import get_binding
 from daimon.core.stores.thread_sessions import create_thread_session
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_platform_principal, make_tenant, make_tenant_github_repo
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.slack_notices import shown_text
 from daimon.testing.turn_fakes import deps_for
@@ -86,6 +90,7 @@ from mux.testing.drivers.anthropic.ma import (
     make_fake_ma_handler,
 )
 from pydantic import HttpUrl, SecretStr
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _TEAM_ID = "T_PANEL_TESTS"
@@ -260,6 +265,31 @@ def _override(mock: AioResponsesMock, method: str, payload: dict[str, Any]) -> N
     ]:
         del mock._matches[key]  # type: ignore[attr-defined]
     mock.post(url, payload=payload, repeat=True)  # pyright: ignore[reportUnknownMemberType]
+
+
+def _verified_user(mock: AioResponsesMock, *, platform_admin: bool) -> None:
+    pattern = re.compile(r"https://slack\.com/api/users\.info.*")
+    for key in [
+        key
+        for key, matcher in mock._matches.items()  # type: ignore[attr-defined]
+        if getattr(matcher, "url_or_pattern", None) == pattern
+    ]:
+        del mock._matches[key]  # type: ignore[attr-defined]
+    mock.get(  # pyright: ignore[reportUnknownMemberType]
+        pattern,
+        payload={
+            "ok": True,
+            "user": {
+                "id": _USER_ID,
+                "team_id": _TEAM_ID,
+                "deleted": False,
+                "is_bot": False,
+                "name": "admin",
+                "is_admin": platform_admin,
+            },
+        },
+        repeat=True,
+    )
 
 
 async def _mark_tenant_default(
@@ -811,10 +841,12 @@ async def test_github_link_from_channel_setup_posts_to_channel(
     assert "https://github.test/link" in json.dumps(ephemerals[0])
 
 
+@pytest.mark.parametrize("linked", [False, True])
 async def test_personal_github_page_link_still_works_after_switch_turns_off(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
+    linked: bool,
 ) -> None:
     from daimon.adapters.slack.agent_setup import actions as panel_actions
     from daimon.core.stores.domain import FeatureTarget
@@ -831,17 +863,45 @@ async def test_personal_github_page_link_still_works_after_switch_turns_off(
         set_by=None,
         surface="cli",
     )
+    if linked:
+        principal = await get_or_create_platform_principal(
+            db_session, tenant_id=tenant_id, platform="slack", external_id=_USER_ID
+        )
+        await db_session.execute(
+            text(
+                "INSERT INTO github_user_links "
+                "(github_user_id, login, encrypted_access_token, access_expires_at) "
+                "VALUES (909, 'linked-person', :token, :expires_at)"
+            ),
+            {"token": b"encrypted", "expires_at": datetime.now(UTC) + timedelta(hours=1)},
+        )
+        await db_session.execute(
+            text(
+                "INSERT INTO account_github_links "
+                "(account_id, github_user_id, platform, platform_user_id, verified_via) "
+                "VALUES (:account_id, 909, 'slack', :user_id, 'slack_oidc')"
+            ),
+            {"account_id": principal.account_id, "user_id": _USER_ID},
+        )
     await db_session.commit()
     runtime = _build_runtime(fernet_key, db_session_factory, handler=_ma_handler([]))
     runtime.settings.mcp.public_url = HttpUrl("https://example.test/mcp")
     view = await panel_actions.github_home_view(
         runtime,
         tenant_id=tenant_id,
-        meta=_meta(view="github_home"),
+        meta=_meta(view="github_home", thread_id="123.456"),
         user_id=_USER_ID,
         is_admin=False,
     )
-    assert "Link GitHub" in json.dumps(view)
+    label = "Use another GitHub account" if linked else "Link GitHub"
+    assert label in json.dumps(view)
+    link_action = next(
+        element["action_id"]
+        for block in view["blocks"]
+        if block["type"] == "actions"
+        for element in block["elements"]
+        if element["text"]["text"] == label
+    )
     async with db_session_factory.begin() as session:
         await set_feature_value(
             session,
@@ -854,13 +914,16 @@ async def test_personal_github_page_link_still_works_after_switch_turns_off(
         )
 
     await handle_agent_setup_action(
-        runtime, _action_payload(ACTION_GITHUB_LINK_ACCOUNT, meta=_meta(view="github_home"))
+        runtime,
+        _action_payload(link_action, meta=_meta(view="github_home", thread_id="123.456")),
     )
     ephemerals = _sent(
         fake_slack_web_client.mock,
         ("POST", yarl.URL(f"{_SLACK_API_BASE}/chat.postEphemeral")),
     )
     assert len(ephemerals) == 1
+    assert ephemerals[0]["thread_ts"] == "123.456"
+    assert label in json.dumps(ephemerals[0])
     assert "Link your GitHub account." in shown_text(ephemerals[0])
     body = json.dumps(ephemerals[0])
     assert "/oauth/github/link/" in body
@@ -868,6 +931,192 @@ async def test_personal_github_page_link_still_works_after_switch_turns_off(
     async with db_session_factory() as session:
         intent = await get_intent(session, token_hash=digest(token))
     assert intent is not None
+
+
+async def test_setup_admin_github_button_uses_member_inventory(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+
+    tenant_id, fernet_key = await _seed_team(db_session)
+    tenant = await get_tenant(db_session, tenant_id)
+    assert tenant is not None
+    await make_platform_principal(db_session, tenant=tenant, platform="slack", external_id=_USER_ID)
+    await change_grant(
+        db_session,
+        tenant_id=tenant_id,
+        platform="slack",
+        subject_kind="user",
+        subject_id=_USER_ID,
+        actor_user_id="U_PLATFORM",
+        is_platform_admin=True,
+    )
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant_id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="on",
+        set_by=None,
+        surface="cli",
+    )
+    await make_tenant_github_repo(
+        db_session,
+        tenant_id=tenant_id,
+        repo_id=101,
+        full_name="example/private",
+        installation_id=999,
+    )
+    await db_session.execute(
+        text(
+            "INSERT INTO agent_github_grants "
+            "(tenant_id, agent_id, repo_id, baseline_access, ceiling_access) "
+            "VALUES (:tenant_id, :agent_id, 101, 'read', 'write')"
+        ),
+        {
+            "tenant_id": tenant_id,
+            "agent_id": derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="ag_helper"),
+        },
+    )
+    await db_session.commit()
+    runtime = _build_runtime(
+        fernet_key,
+        db_session_factory,
+        handler=_ma_handler(
+            [_agent_payload(tenant_id=tenant_id, name="helper", agent_id="ag_helper")]
+        ),
+    )
+    _verified_user(fake_slack_web_client.mock, platform_admin=False)
+    await handle_agent_setup_action(
+        runtime, _action_payload(ACTION_GITHUB_CONNECT, meta=_meta(view="agents"))
+    )
+    pushed = _sent(fake_slack_web_client.mock, _VIEWS_PUSH_KEY)
+    assert len(pushed) == 1
+    body = json.dumps(pushed[0]["view"])
+    assert "Link GitHub" in body
+    assert "Connect repos" not in body
+    assert "helper: 1 repo" not in body
+    assert "helper:" not in body
+
+
+@pytest.mark.parametrize("offered", [False, True])
+@pytest.mark.parametrize("role", ["platform_admin", "setup_admin", "owner", "member"])
+async def test_slack_github_button_press_writes_only_its_link_kind(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    offered: bool,
+    role: str,
+) -> None:
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+
+    tenant_id, fernet_key = await _seed_team(db_session)
+    if offered:
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant_id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+    if role == "setup_admin":
+        tenant = await get_tenant(db_session, tenant_id)
+        assert tenant is not None
+        await make_platform_principal(
+            db_session, tenant=tenant, platform="slack", external_id=_USER_ID
+        )
+        await change_grant(
+            db_session,
+            tenant_id=tenant_id,
+            platform="slack",
+            subject_kind="user",
+            subject_id=_USER_ID,
+            actor_user_id="U_PLATFORM",
+            is_platform_admin=True,
+        )
+    elif role == "owner":
+        principal = await get_or_create_platform_principal(
+            db_session, tenant_id=tenant_id, platform="slack", external_id=_USER_ID
+        )
+        await agent_owners.set_owner(
+            db_session,
+            tenant_id=tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="ag_helper"),
+            owner_account_id=principal.account_id,
+            source="admin_assigned",
+        )
+    await db_session.commit()
+    runtime = _build_runtime(fernet_key, db_session_factory, handler=_ma_handler([]))
+    runtime.settings.mcp.app_root_url = "https://example.test"
+    runtime.settings.web = None
+    runtime.settings.github_app = SimpleNamespace(
+        app_id="app",
+        app_slug="app",
+        private_key="key",
+        client_id="client",
+        client_secret="secret",
+    )
+    platform_admin = role == "platform_admin"
+    _verified_user(fake_slack_web_client.mock, platform_admin=platform_admin)
+    await handle_agent_setup_action(
+        runtime, _action_payload(ACTION_GITHUB_CONNECT, meta=_meta(view="agents"))
+    )
+    pushed = _sent(fake_slack_web_client.mock, _VIEWS_PUSH_KEY)
+    if not platform_admin and not offered:
+        assert pushed == []
+        ephemerals = _sent(
+            fake_slack_web_client.mock,
+            ("POST", yarl.URL(f"{_SLACK_API_BASE}/chat.postEphemeral")),
+        )
+        assert len(ephemerals) == 1
+        assert "Only a platform admin" in shown_text(ephemerals[0])
+        async with db_session_factory() as session:
+            assert (
+                await session.scalar(text("SELECT count(*) FROM github_personal_link_intents")) == 0
+            )
+            assert (
+                await session.scalar(text("SELECT count(*) FROM github_connect_invitations")) == 0
+            )
+        return
+    assert len(pushed) == 1
+    home = pushed[0]["view"]
+    actions = {
+        element["text"]["text"]: element["action_id"]
+        for block in home["blocks"]
+        if block["type"] == "actions"
+        for element in block["elements"]
+    }
+    expected_labels = ({"Link GitHub"} if offered else {"Connect GitHub"}) | {"◀ Back"}
+    if offered and platform_admin:
+        expected_labels.add("Connect repos")
+    assert set(actions) == expected_labels
+    personal = workspace = 0
+    for label in ("Link GitHub", "Connect repos", "Connect GitHub"):
+        if label not in actions:
+            continue
+        await handle_agent_setup_action(
+            runtime,
+            _action_payload(actions[label], meta=_meta(view="github_home")),
+        )
+        if label == "Link GitHub":
+            personal += 1
+        else:
+            workspace += 1
+        async with db_session_factory() as session:
+            assert (
+                await session.scalar(text("SELECT count(*) FROM github_personal_link_intents"))
+                == personal
+            )
+            assert (
+                await session.scalar(text("SELECT count(*) FROM github_connect_invitations"))
+                == workspace
+            )
 
 
 async def test_member_can_go_back_from_github_after_switch_turns_off(

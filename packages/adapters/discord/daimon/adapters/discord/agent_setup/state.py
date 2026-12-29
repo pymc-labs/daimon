@@ -1,4 +1,4 @@
-"""PanelState — per-View state for the /agent-setup panel."""
+"""PanelState — one state shared by every page of an open panel."""
 
 from __future__ import annotations
 
@@ -78,9 +78,9 @@ class WebhookBlock:
 
 @dataclasses.dataclass
 class PanelState:
-    """State held for the lifetime of an /agent-setup View.
+    """State held for one /agent-setup or /github home panel.
 
-    Mutated by callbacks (select / new / fork / delete / section modals).
+    Shared by its pages and mutated by callbacks (select / new / fork / delete / section modals).
     Recreated from MA on every /agent-setup invocation — no DB persistence.
     """
 
@@ -108,6 +108,7 @@ class PanelState:
     # Set by the hydrate callers from runtime settings; display-only.
     last_sync_error: str | None = None
     default_mcp_url: str | None = None
+    # Setup-panel authority. The GitHub page keeps its live platform-admin fact on the page.
     is_admin: bool = False
     github_link_offered: bool = False
     can_manage_github_agents: bool = False
@@ -125,7 +126,7 @@ class PanelState:
     )
     # Deployment-level default injected from the runtime (config.yaml); not from DB.
     deployment_default: DeploymentDefault = dataclasses.field(default_factory=DeploymentDefault)
-    # Render generation of the single /agent-setup ephemeral. Bumped by
+    # Render generation of the panel's single ephemeral. Bumped by
     # ExpiringView.bind_render_interaction on every render; a view holding a
     # stale generation is off screen and must not rewrite the message.
     render_seq: int = 0

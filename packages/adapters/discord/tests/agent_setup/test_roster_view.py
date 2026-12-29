@@ -47,9 +47,10 @@ from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.thread_agent_bindings import get_binding
 from daimon.core.turn.deps import build_turn_deps
 from daimon.testing.discord_builders import discord_runtime
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 GUILD_ID = 111
@@ -426,9 +427,21 @@ def test_only_admins_get_connect_github_on_shared_roster() -> None:
     assert _structure(member) == admin_components
 
 
+async def test_page_swap_rejects_a_second_panel_state() -> None:
+    state = _state(agents=(), is_admin=True)
+    view = RosterView(state, runtime=MagicMock(), allowed_user_id=42)
+    other = RosterView(_state(agents=(), is_admin=False), runtime=MagicMock(), allowed_user_id=42)
+    with pytest.raises(ValueError, match="keep its panel state"):
+        await view.swap_to(_clicker(), other)
+
+
 async def test_setup_admin_opens_github_as_a_member_when_not_platform_admin(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
+    from daimon.adapters.discord.agent_setup.github_home import load_home
+    from daimon.core.access_policy import AgentRule, TenantAccessPolicy
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.domain import FeatureTarget
     from daimon.core.stores.feature_values import set_feature_value
 
@@ -443,15 +456,37 @@ async def test_setup_admin_opens_github_as_a_member_when_not_platform_admin(
             set_by=None,
             surface="cli",
         )
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_helper")
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=101,
+            full_name="example/private",
+            installation_id=999,
+        )
+        await session.execute(
+            text(
+                "INSERT INTO agent_github_grants "
+                "(tenant_id, agent_id, repo_id, baseline_access, ceiling_access) "
+                "VALUES (:tenant_id, :agent_id, 101, 'read', 'write')"
+            ),
+            {"tenant_id": tenant.id, "agent_id": agent_id},
+        )
+        await set_access_policy(
+            session,
+            tenant_id=tenant.id,
+            policy=TenantAccessPolicy(agent_rules={"hidden": AgentRule(runs_in=("333",))}),
+        )
     agent = ma_agent(id="ag_helper", name="helper", tenant_id=tenant.id)
+    hidden = ma_agent(id="ag_hidden", name="hidden", tenant_id=tenant.id)
     router = MARouter()
-    router.add_agent_list(agent)
+    router.add_agent_list(agent, hidden)
     runtime = _runtime(
         sessionmaker=db_session_factory,
         anthropic=build_fake_anthropic(router.dispatch),
         default=DeploymentDefault(agent_name="helper"),
     )
-    state = _state(agents=(_agent("helper"),), is_admin=True)
+    state = _state(agents=(_agent("helper"), _agent("hidden")), is_admin=True)
     state.github_link_offered = True
     view = RosterView(state, runtime=runtime, allowed_user_id=42)
     interaction = _clicker(responded=True)
@@ -465,9 +500,28 @@ async def test_setup_admin_opens_github_as_a_member_when_not_platform_admin(
     await view._on_connect_github(interaction)  # pyright: ignore[reportPrivateUsage]
 
     home = interaction.edit_original_response.call_args.kwargs["view"]
-    assert home.state.is_admin is False
+    assert home.state is state
+    assert home.state.is_admin is True
+    assert home.platform_admin is False
+    assert "helper: 1 repo" not in _text(home)
+    assert "hidden" not in _text(home)
     assert "Connect repos" not in _text(home)
     assert ("Button", "Link GitHub", None) in _structure(home)
+    back_click = _clicker(responded=True)
+    back_click.user.id = 42
+    back_click.guild_id = GUILD_ID
+    await home._on_back(back_click)  # pyright: ignore[reportPrivateUsage]
+    roster = back_click.edit_original_response.call_args.kwargs["view"]
+    assert roster.state is state and roster.state.is_admin
+    assert "hidden" in _text(roster)
+    edits_before_timeout = interaction.edit_original_response.await_count
+    await home.on_timeout()
+    assert interaction.edit_original_response.await_count == edits_before_timeout
+
+    member_state = _state(agents=(_agent("helper"),), is_admin=False)
+    promoted_page = await load_home(member_state, runtime=runtime, user_id=42, platform_admin=True)
+    assert "hidden" in _text(promoted_page)
+    assert len(member_state.roster_agents) == 1
 
 
 def test_the_webhook_fix_line_renders_only_when_hydrate_supplied_a_link() -> None:

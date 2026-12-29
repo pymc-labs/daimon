@@ -1262,6 +1262,7 @@ async def _dispatch_panel_action(
                     platform_user_id=user_id,
                     root_url=str(root),
                 )
+                linked_login = await account_link_status(session, account_id=principal.account_id)
         except ValueError:
             await post_ephemeral(
                 client,
@@ -1274,6 +1275,7 @@ async def _dispatch_panel_action(
         await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
             channel=meta.channel_id or user_id,
             user=user_id,
+            thread_ts=meta.thread_id or None,
             text="Link your GitHub account.",
             blocks=[
                 {
@@ -1285,7 +1287,12 @@ async def _dispatch_panel_action(
                     "elements": [
                         {
                             "type": "button",
-                            "text": {"type": "plain_text", "text": "Link GitHub"},
+                            "text": {
+                                "type": "plain_text",
+                                "text": (
+                                    "Use another GitHub account" if linked_login else "Link GitHub"
+                                ),
+                            },
                             "url": url,
                             "action_id": "github_personal_open",
                         }

@@ -61,3 +61,51 @@ async def test_personal_link_offered_by_deployment_and_stopped_by_lock(
         assert not await personal_link_offered(db_session, tenant.id)
     finally:
         env_features.cache_clear()
+
+
+@pytest.mark.parametrize(("workspace", "offered"), [(None, True), ("off", False)])
+async def test_agent_on_respects_workspace_ceiling(
+    db_session: AsyncSession, workspace: str | None, offered: bool
+) -> None:
+    tenant = await make_tenant(db_session)
+    if workspace is not None:
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value=workspace,
+            set_by=None,
+            surface="cli",
+        )
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("agent", agent_id="one"),
+        key="github_user_access",
+        value="on",
+        set_by=None,
+        surface="cli",
+    )
+    assert await personal_link_offered(db_session, tenant.id) is offered
+
+
+async def test_deployment_lock_prevents_workspace_offer(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant = await make_tenant(db_session)
+    monkeypatch.setenv("DAIMON_FEATURES__GITHUB_USER_ACCESS", "off:locked")
+    env_features.cache_clear()
+    try:
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        assert not await personal_link_offered(db_session, tenant.id)
+    finally:
+        env_features.cache_clear()
