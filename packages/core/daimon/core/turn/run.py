@@ -1312,8 +1312,16 @@ async def _replace_dead_session_locked(
             label = resolve_space_label(
                 dead_origin.space if dead_origin is not None else None, current_space
             )
+            # This turn already sent to the dead session as prepared.admission.agent.
+            # Older rows did not record that responder; the in-flight turn is evidence
+            # for this recovery only. A recorded different responder still wins.
+            recovery_origin = dead_origin or (
+                Origin(agent=prepared.admission.agent.id, space=recorded_space)
+                if dead_row is not None and dead_row.ma_session_id == dead_session_id
+                else None
+            )
             clean_start = not may_carry(
-                dead_origin, Origin(agent=admission.agent.id, space=current_space)
+                recovery_origin, Origin(agent=admission.agent.id, space=current_space)
             )
             successor_space = label.value
             from_agent_name = (

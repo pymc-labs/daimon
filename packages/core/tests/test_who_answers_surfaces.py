@@ -256,6 +256,145 @@ def test_every_turn_admission_caller_is_a_person_or_a_named_stored_turn() -> Non
     } & {"admit", "admit_helper", "pick_agent"}
 
 
+# Every dynamic call is named so a newly added **kwargs cannot hide a missing
+# required role argument. The first three forward calls from product ingress.
+_DYNAMIC_ADMISSION_CALLS = {
+    (
+        "packages/adapters/slack/tests/test_continuity_copy.py",
+        "admitted",
+        "real_admit",
+    ): "passes through the app's admission keywords",
+    (
+        "packages/adapters/slack/tests/test_shared_channels.py",
+        "_spy",
+        "admit",
+    ): "records the app's admission keywords unchanged",
+    (
+        "packages/testing/tests/test_admission_evidence.py",
+        "observed",
+        "admit",
+    ): "passes through the Discord ingress keywords",
+    (
+        "packages/core/tests/turn/test_admission.py",
+        "test_a_budget_refusal_sends_the_notice_unless_the_tenant_opted_out",
+        "admit",
+    ): "the test's args contain event_role_ids",
+    (
+        "packages/core/tests/turn/test_admission.py",
+        "test_admit_attributes_the_channel_and_a_dm_to_its_source",
+        "admit",
+    ): "the test's args contain event_role_ids",
+    (
+        "packages/core/tests/turn/test_admission.py",
+        "test_admit_holds_an_isolated_teams_channel_to_its_own_agent",
+        "admit",
+    ): "the test's args contain event_role_ids",
+    (
+        "packages/core/tests/turn/test_agent_origin_admission.py",
+        "test_real_admission_refuses_even_a_reader_accepting_the_native_component",
+        "admit_impl",
+    ): "the test's kwargs contain event_role_ids",
+    (
+        "packages/testing/tests/test_admission_evidence.py",
+        "test_observer_preserves_real_acceptance_denial_and_warm_dispatch",
+        "admit",
+    ): "the test's kwargs contain event_role_ids",
+}
+_PLATFORM_FORWARDERS = frozenset(
+    {
+        ("packages/adapters/slack/tests/test_continuity_copy.py", "admitted", "real_admit"),
+        ("packages/adapters/slack/tests/test_shared_channels.py", "_spy", "admit"),
+        ("packages/testing/tests/test_admission_evidence.py", "observed", "admit"),
+    }
+)
+
+
+def _role_argument_gaps(path: str, source: str) -> tuple[set[tuple[str, str, str]], set[str]]:
+    tree = ast.parse(source)
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        if node.module == "daimon.core.turn.admission":
+            imported.update(
+                alias.asname or alias.name
+                for alias in node.names
+                if alias.name in {"admit", "admit_impl"}
+            )
+        elif node.module == "daimon.core.direct_messages":
+            imported.update(
+                alias.asname or alias.name for alias in node.names if alias.name == "admit_cold_dm"
+            )
+    if path == "packages/core/daimon/core/turn/admission.py":
+        imported.add("admit_impl")
+    forwarding: set[tuple[str, str, str]] = set()
+    missing: set[str] = set()
+
+    def visit(node: ast.AST, owner: ast.AST | None = None) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = node
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in imported
+            and not any(keyword.arg == "event_role_ids" for keyword in node.keywords)
+        ):
+            key = (path, getattr(owner, "name", "<module>"), node.func.id)
+            unpacked = any(keyword.arg is None for keyword in node.keywords)
+            owner_source = ast.get_source_segment(source, owner) if owner is not None else ""
+            if (
+                unpacked
+                and key in _DYNAMIC_ADMISSION_CALLS
+                and (key in _PLATFORM_FORWARDERS or "event_role_ids" in (owner_source or ""))
+            ):
+                forwarding.add(key)
+            else:
+                missing.add(f"{path}:{node.lineno}:{node.func.id}")
+        for child in ast.iter_child_nodes(node):
+            visit(child, owner)
+
+    visit(tree)
+    return forwarding, missing
+
+
+def test_every_direct_admission_call_passes_or_forwards_event_roles() -> None:
+    """Include tests and fixtures, where type checking may miss an untyped call."""
+    forwarding: set[tuple[str, str, str]] = set()
+    missing: set[str] = set()
+    for root in (ROOT / "packages", ROOT / "tests"):
+        for path in root.rglob("*.py"):
+            source = path.read_text()
+            if (
+                "daimon.core.turn.admission" not in source
+                and "daimon.core.direct_messages" not in source
+                and path != ROOT / "packages/core/daimon/core/turn/admission.py"
+            ):
+                continue
+            found, gaps = _role_argument_gaps(path.relative_to(ROOT).as_posix(), source)
+            forwarding.update(found)
+            missing.update(gaps)
+    assert forwarding == _DYNAMIC_ADMISSION_CALLS.keys()
+    assert all(_DYNAMIC_ADMISSION_CALLS.values())
+    assert not missing, f"admission calls without event roles: {sorted(missing)}"
+
+
+@pytest.mark.parametrize(
+    ("module", "name"),
+    [
+        ("daimon.core.turn.admission", "admit_impl"),
+        ("daimon.core.turn.admission", "admit"),
+        ("daimon.core.direct_messages", "admit_cold_dm"),
+    ],
+)
+def test_direct_admission_scan_catches_a_new_missing_role_argument(module: str, name: str) -> None:
+    source = f"from {module} import {name}\nasync def turn(deps):\n    await {name}(deps, origin='chat')\n"
+    _, missing = _role_argument_gaps("synthetic.py", source)
+    assert missing == {f"synthetic.py:3:{name}"}
+    source = f"from {module} import {name}\nasync def turn(deps, kwargs):\n    await {name}(deps, **kwargs)\n"
+    _, missing = _role_argument_gaps("synthetic.py", source)
+    assert missing == {f"synthetic.py:3:{name}"}
+
+
 @pytest.mark.parametrize(
     "name,allowed", [("pick_agent", {"scope.py"}), ("resolve", {"dm_access.py"})]
 )

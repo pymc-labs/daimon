@@ -93,6 +93,9 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
         ("mcp_oauth_flows", "agent_id"),
         ("mcp_tokens", "agent_id"),
         ("pending_skill_adds", "ma_agent_id"),
+        # Unsent framing follows its responder, or a same-agent recovery would
+        # silently discard it after the agent's id changes.
+        ("pending_carry_overs", "agent_id"),
         ("routines", "agent_id"),
         # A pending reveal rechecks Secret sharing for the share's agent.
         ("secret_shares", "agent_id"),

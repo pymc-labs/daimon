@@ -114,6 +114,7 @@ async def _dead_session_turn(
     refused: bool = False,
     channel: str = "vault",
     archived: bool = False,
+    recorded_agent_id: str | None = "ag_1",
 ):
     """A turn bound to a dead `sess_old`; its recovery creates `sess_1`."""
     db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
@@ -126,7 +127,7 @@ async def _dead_session_turn(
         platform="discord",
         thread_id=thread_id,
         ma_session_id="sess_old",
-        ma_agent_id="ag_1",
+        ma_agent_id=recorded_agent_id,
     )
     await db_session.commit()
     bodies, batches = [], []
@@ -169,6 +170,33 @@ async def _dead_session_turn(
         session_account_id=account.id,
     )
     return tenant, db_session_factory, deps, prepared, bodies, batches
+
+
+@pytest.mark.parametrize(("recorded_agent_id", "carries"), [(None, True), ("ag_2", False)])
+async def test_recovery_uses_the_turns_responder_only_when_its_old_row_is_unstamped(
+    db_session, db_committing_engine, recorded_agent_id: str | None, carries: bool
+) -> None:
+    tenant, _, deps, prepared, _, _ = await _dead_session_turn(
+        db_session,
+        db_committing_engine,
+        thread_id="thread-recovery-responder",
+        vault=False,
+        replay=True,
+        recorded_agent_id=recorded_agent_id,
+    )
+    recovered = await _replace_dead_session_locked(
+        deps,
+        prepared,
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id="thread-recovery-responder",
+        dead_session_id="sess_old",
+        dead_mapping_id=prepared.mapping_id,
+    )
+    assert (recovered.previous_session is not None) is carries
+    assert recovered.clean_start is not carries
+    if carries:
+        assert "MARKER-K7VD22" in recovered.previous_session
 
 
 @pytest.mark.parametrize(
