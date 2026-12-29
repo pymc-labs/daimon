@@ -37,11 +37,13 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 from xml.sax.saxutils import quoteattr
 
-from daimon.core.credential_env import assemble_env_bytes
+import structlog
+from daimon.core.credential_env import decide_key_file, key_mode
 from daimon.core.env_file import env_row_skip_reason
-from daimon.core.session_snapshot import hash_env_bytes
-from daimon.core.stores.agent_files import list_agent_files
+from daimon.core.stores.agent_files import list_agent_file_revisions, list_agent_files
 from sqlalchemy.ext.asyncio import AsyncSession
+
+_log = structlog.get_logger(__name__)
 
 if TYPE_CHECKING:
     from daimon.core.stores.domain import ThreadSessionRow
@@ -66,8 +68,8 @@ async def list_turn_key_names(
     through which a stored value is reachable. That is what makes the
     values-never-ride property a type guarantee rather than a convention.
     """
-    rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
-    return tuple(row.key for row in rows)
+    rows = await list_agent_file_revisions(session, tenant_id=tenant_id, agent_id=agent_id)
+    return tuple(key for key, _ in rows)
 
 
 async def list_mounted_key_names(
@@ -81,21 +83,34 @@ async def list_mounted_key_names(
 
     `env_sha256` is what the answering session froze
     (`thread_sessions.effective_config.env_sha256`). When it differs from
-    `hash_env_bytes(assemble_env_bytes(rows))` the session runs an older `.env`
+    the shared key-file decision's hash, the session runs an older `.env`
     and naming today's keys would tell the model a key is available that it
     cannot read — returns `()`.
 
-    A session that froze no hash mounted no `.env` at all, so it has nothing
-    to name either. Rows `assemble_env_bytes` leaves out are never named.
+    A session with no recorded hash cannot prove which keys its mounted file
+    contains, so it has no names to report. Rows `assemble_env_bytes` leaves out
+    are never named.
     """
     if env_sha256 is None:
         return ()
-    rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
-    if not rows or hash_env_bytes(assemble_env_bytes(rows)) != env_sha256:
+    try:
+        rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
+    except ValueError as error:
+        # This context is best-effort. File assembly still raises on unreadable
+        # values, but a continued session needs no new file to send its turn.
+        _log.warning("turn_keys.names_unavailable", error=type(error).__name__)
+        return ()
+    if not rows:
+        return ()
+    github = await key_mode(session, tenant_id, agent_id)
+    decided = decide_key_file(rows, mode=github)
+    if decided is None or decided.sha256 != env_sha256:
         return ()
     # A row the assembler leaves out (hard-denied name, NUL value) is not in the
     # mounted file; naming it would promise the model a key it cannot read.
-    return tuple(row.key for row in rows if env_row_skip_reason(row.key, row.content) is None)
+    return tuple(
+        row.key for row in decided.rows if env_row_skip_reason(row.key, row.content) is None
+    )
 
 
 def answering_env_sha256(prepared: PreparedTurn, live: ThreadSessionRow | None) -> str | None:

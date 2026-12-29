@@ -27,6 +27,27 @@ if TYPE_CHECKING:
     from daimon.core.mcp_auth import SessionCredential
 
 
+def routine_uses_dm_fire(row: RoutineFacts) -> bool:
+    """The scheduler's DM/private branch, which ignores its budget channel's pin."""
+    return row.destination_kind == "dm" or row.private
+
+
+async def routine_fire_provider(
+    session: AsyncSession,
+    row: RoutineFacts,
+    *,
+    platform: str,
+    home: str | None = None,
+) -> Provider:
+    """Resolve the actual fire path's provider, including a fresh DM scope."""
+    if routine_uses_dm_fire(row):
+        provider = await agent_native_provider(
+            session, tenant_id=row.tenant_id, agent_id=row.agent_id, agent_name=row.agent_name
+        )
+        return provider or DEFAULT_BACKEND
+    return await place_provider(session, row, platform=platform, home=home)
+
+
 async def place_provider(
     session: AsyncSession, row: RoutineFacts, *, platform: str, home: str | None = None
 ) -> Provider:

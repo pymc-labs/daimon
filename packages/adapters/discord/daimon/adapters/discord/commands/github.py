@@ -73,19 +73,25 @@ class GitHubCog(commands.GroupCog, group_name="github", group_description="GitHu
                 view=notice_card("GitHub is unavailable here."), ephemeral=True
             )
             return
+        platform_admin = is_platform_admin(interaction)  # pyright: ignore[reportArgumentType]
         state = await load_roster_state(
             runtime,
             interaction,
             tenant_id=tenant_id,
-            is_admin=is_platform_admin(interaction),  # pyright: ignore[reportArgumentType]
+            is_admin=platform_admin,
         )
-        home = await load_home(state, runtime=runtime, user_id=interaction.user.id)
+        home = await load_home(
+            state,
+            runtime=runtime,
+            user_id=interaction.user.id,
+            platform_admin=platform_admin,
+        )
         message = await interaction.edit_original_response(
             view=home.bind_render_interaction(interaction, panel=state),
             allowed_mentions=discord.AllowedMentions.none(),
         )
         home.attach_message(message)
-        if is_platform_admin(interaction):  # pyright: ignore[reportArgumentType]
+        if platform_admin:
             from daimon.adapters.discord.agent_setup.github_new_repo import (
                 send_pending_notice as send_pending_new_repo_notice,
             )
