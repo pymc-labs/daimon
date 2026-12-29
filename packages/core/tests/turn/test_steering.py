@@ -320,6 +320,33 @@ async def test_a_dm_burst_drops_what_its_reply_took():
     assert answered == [["m0"], ["changed", "m1"]], "a different answer waits for the next turn"
 
 
+async def test_a_stopped_dm_reply_is_asked_again_with_what_it_took_and_nothing_twice():
+    burst: DmBurst[str] = DmBurst("m0", str, str)
+    harness = Harness("processed", ENDED)
+    asked: list[list[str]] = []
+
+    async def mark(item: str, on: bool) -> None:
+        pass
+
+    async def answer(group: list[str]) -> None:
+        asked.append(list(group))
+        if len(asked) > 1:
+            return
+        reply = steering.bind("ann", "s")
+        assert reply is not None
+        reply.open("s", harness, harness.end)
+        for item in ("taken", "left"):
+            burst.add(item)
+            await burst.offer("ann", item)
+        await steering.settle(reply)
+        await burst.ask_again(group)
+        assert steering.bind("ann", "s2") is burst.reply, "the next reply can be steered too"
+        asked.append(list(group))
+
+    await asyncio.wait_for(burst.answer(0.01, mark, answer), 5)
+    assert asked == [["m0"], ["m0", "taken"], ["left"]]
+
+
 async def test_an_interrupted_dm_burst_keeps_only_messages_still_waiting() -> None:
     burst = DmBurst("first", str, str)
     burst.add("second")

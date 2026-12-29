@@ -67,7 +67,8 @@ and admits them, chosen like this:
 3. **Pick, rule agent, default.** Otherwise the first available of the person's
    pick, the rule's agent and the server default. When several agents remain, a
    picker (a dropdown, or buttons on Teams) lets the person choose, and the choice is
-   remembered for the next conversation. Messages sent before the choice wait for
+   remembered for the next conversation. On Discord, **Change** in the DM offers every
+   agent they may DM, also before the server has a rule. Messages sent before the choice wait for
    it, up to five minutes, and are answered in one turn. A refused choice ends the
    wait at once.
 
@@ -118,18 +119,23 @@ member, pass the invoker policy and have an agent that admits them.
   `/dm-me` guidance, which names no server: for example a person no agent
   admits, or a server with DMs off or no agent to route to.
 
-The opening message names the server and agent, and offers **Switch server**
-and **New conversation**. `/dm-settings` shows those buttons again, and `/new`
-starts an empty conversation with the same server and the agent routing picks.
-Buttons expire after fifteen minutes, and only the latest set works. When
-workspace admins [monitor](admins.md#read-monitored-conversations) the agent,
-Daimon does not say so in the conversation.
+If Daimon can answer their DMs in several servers, a card names the agent and
+server when a conversation starts. It comes back above a reply after four quiet
+hours, at most once per 20 messages or 24 hours. `/dm-settings` shows the card to
+anyone still in that server.
 
-A cold conversation starts with no history and no channel access. Switching
-server or starting a new one never carries the old history across. Messages
-normally stay in the open conversation. Messages sent while a switch is open
-wait for the selected conversation. If the switch fails or expires, open the
-conversation you want from `/dm-settings` before sending those messages again.
+The card's **Change** button lists the agents they may DM in each server, and
+**New conversation**. A pick switches at once. If a reply is running, it stops
+and the chosen agent answers those messages instead. `/new` starts an empty
+conversation with the same agent, or the one routing picks if that agent is
+closed to them. When workspace admins
+[monitor](admins.md#read-monitored-conversations) the agent, Daimon does not say
+so in the conversation.
+
+A cold conversation starts with no history and no channel access. Changing
+agent or starting a new one never carries the old history across. Messages
+stay in the open conversation until the person changes it. If a change fails
+after it stopped a reply, Daimon asks the person to send the message again.
 
 ## Settings for direct messages
 
@@ -181,8 +187,9 @@ gets role changes and departures at once.
 
 ## Limits
 
-- Discovery and server switching share three attempts per person, refilling
-  one every 20 seconds. Running out is silent.
+- Finding a server, opening **Change** and starting a new conversation share
+  three attempts per person, refilling one every 20 seconds. A press or command
+  over the limit is told to try again; a message gets no answer.
 - A picker carries its own expiry: a late pick is refused, and the person sends
   a new message. A process that stops while a pick is open says the held
   messages were not sent, except on Teams, which takes them up after the restart.
