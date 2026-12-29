@@ -1,0 +1,88 @@
+"""An admin cannot act on a saved request waiting for the person."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Mapping
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from daimon.adapters.discord.agent_setup import github_requests as module
+from daimon.core.discord_card import component_text
+from daimon.core.stores.github_access_requests import get_request, request_access
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from sqlalchemy import text
+
+
+def _said(kwargs: Mapping[str, Any]) -> str:
+    return "\n".join(component_text(kwargs["view"].to_components()))
+
+
+@pytest.mark.parametrize("action", ["approve", "connect", "decline"])
+async def test_person_wait_admin_action_acknowledges_without_editing_card(
+    committing_sessionmaker, action: str
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id="123")
+        asker = await make_account(session, tenant=tenant)
+        admin = await make_account(session, tenant=tenant)
+        await session.execute(
+            text("UPDATE accounts SET role = 'admin' WHERE id = :id"), {"id": admin.id}
+        )
+        await make_platform_principal(
+            session, platform="discord", external_id="99", tenant=tenant, account=admin
+        )
+        request = await request_access(
+            session,
+            tenant_id=tenant.id,
+            requester_account_id=asker.id,
+            requester_platform_user_id="88",
+            platform="discord",
+            parent_channel_id="100",
+            thread_id="200",
+            agent_id=uuid.uuid4(),
+            ma_agent_id="agent",
+            agent_name="Helper",
+            repo_name="one/repo",
+            requested_work="Continue task",
+            is_admin=False,
+            waits_for="person",
+        )
+        await session.execute(
+            text("UPDATE github_access_requests SET admin_card_message_id = '42' WHERE id = :id"),
+            {"id": request.id},
+        )
+    member = SimpleNamespace(
+        id=99,
+        guild_permissions=SimpleNamespace(administrator=True, manage_guild=True),
+    )
+    guild = SimpleNamespace(owner_id=1, get_member=lambda _id: member)
+    interaction = MagicMock()
+    interaction.data = {"custom_id": f"github_request:{request.id}:{action}:42"}
+    interaction.message.id = 42
+    interaction.channel_id = 200
+    interaction.user.id = 99
+    interaction.client.get_guild.return_value = guild
+    interaction.response.defer = AsyncMock()
+    interaction.response.send_message = AsyncMock()
+    interaction.response.edit_message = AsyncMock()
+    interaction.edit_original_response = AsyncMock()
+    interaction.followup.send = AsyncMock()
+    runtime = SimpleNamespace(sessionmaker=committing_sessionmaker)
+    assert await module.handle_request_card(interaction, runtime)  # type: ignore[arg-type]
+    interaction.response.defer.assert_awaited_once()
+    assert "This request isn't waiting for an admin." in _said(
+        interaction.followup.send.await_args.kwargs
+    )
+    interaction.response.edit_message.assert_not_awaited()
+    interaction.edit_original_response.assert_not_awaited()
+    interaction.followup.send.assert_awaited_once()
+    async with committing_sessionmaker() as session:
+        saved = await get_request(session, tenant_id=tenant.id, request_id=request.id)
+        assert saved is not None and saved.status == "open"
+        assert not await session.scalar(
+            text("SELECT count(*) FROM github_connect_invitations WHERE tenant_id = :tenant_id"),
+            {"tenant_id": tenant.id},
+        )

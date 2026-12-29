@@ -33,9 +33,11 @@ from daimon.core.github_request_decisions import (
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.github_access import list_authorized_repos
 from daimon.core.stores.github_access_requests import (
+    PERSON_WAIT_ERROR,
     cancel_request,
     dismiss_delivery,
     get_delivery,
+    is_person_wait,
     lock_delivery_slot,
     lookup_request,
     record_reposted_requester_card,
@@ -401,6 +403,18 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
                 error=error,
             )
 
+    async def refusal(error: ValueError) -> None:
+        if str(error) == PERSON_WAIT_ERROR:
+            await post_ephemeral(
+                client,
+                channel_id=channel_id,
+                user_id=user_id,
+                text=PERSON_WAIT_ERROR,
+                error=True,
+            )
+        else:
+            await respond(safe_github_error(error), error=True)
+
     if decision == "cancel":
         async with runtime.sessionmaker.begin() as session:
             changed = await cancel_request(
@@ -429,8 +443,15 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
     if not is_admin:
         await respond("Only a workspace admin can approve GitHub requests.", error=True)
         return
+    if decision in {"approve", "connect", "decline"} and is_person_wait(request):
+        await refusal(ValueError(PERSON_WAIT_ERROR))
+        return
     if decision == "decline":
-        changed = await decline(runtime.sessionmaker, tenant_id=tenant_id, request=request)
+        try:
+            changed = await decline(runtime.sessionmaker, tenant_id=tenant_id, request=request)
+        except ValueError as error:
+            await refusal(error)
+            return
         await respond("Declined." if changed else "This request is unavailable.", error=not changed)
         if changed:
             await update_requester_card(
@@ -452,7 +473,7 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
                 account_id=principal.account_id,
             )
         except ValueError as error:
-            await respond(safe_github_error(error), error=True)
+            await refusal(error)
             return
         await respond(
             added_text(request.agent_name) if changed else "This request is unavailable.",
@@ -493,7 +514,7 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
             ),
         )
     except ValueError as error:
-        await respond(safe_github_error(error), error=True)
+        await refusal(error)
         return
     await respond(WAITING.text, url=url if modal else None)
     if not modal:
