@@ -54,28 +54,29 @@ class MessageTriggerCog(commands.Cog):
     async def _reads(
         self, guild: discord.Guild, channel: discord.abc.MessageableChannel, who: str
     ) -> bool:
-        """Whether a member can read the channel, by the rule `channel_member_check` asks
-        Discord for: its own permissions, a thread's channel's, and membership of a private
-        thread. A Discord error also means no, so it stops this trigger and no other."""
+        """Whether a member can read the channel, as Discord decides it: a thread by its
+        channel, and a private one also by joining it or managing threads. A Discord error
+        also means no, so it stops this trigger and no other."""
         member_id = int(who)
-        room: object = channel
+        thread = channel if isinstance(channel, discord.Thread) else None
+        room = channel if thread is None else thread.parent
         try:
             member = guild.get_member(member_id) or await self._find(
                 guild.id, member_id, guild.fetch_member
             )
-            if member is None:
+            if member is None or not isinstance(room, discord.abc.GuildChannel):
                 return False
-            if isinstance(channel, discord.Thread):
-                joined = not channel.is_private() or any(m.id == member_id for m in channel.members)
-                if not joined and not await self._find(channel.id, member_id, channel.fetch_member):
-                    return False
-                room = channel.parent
+            can = room.permissions_for(member)
+            if not can.view_channel:
+                return False
+            if thread is None or not thread.is_private() or can.manage_threads:
+                return True
+            if any(m.id == member_id for m in thread.members):
+                return True
+            return await self._find(thread.id, member_id, thread.fetch_member) is not None
         except discord.HTTPException as err:
             log.warning("message_triggers.read_check_failed", status=err.status)
             return False
-        return (
-            isinstance(room, discord.abc.GuildChannel) and room.permissions_for(member).view_channel
-        )
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:

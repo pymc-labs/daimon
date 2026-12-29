@@ -61,11 +61,11 @@ CAN = discord.Permissions(view_channel=True, read_message_history=True, add_reac
 
 
 class Server:
-    """A fake Discord server whose members may do `CAN` in every channel but `hidden`."""
+    """A fake Discord server whose members may do `can` in every channel but `hidden`."""
 
     def __init__(self) -> None:
         self.reactions: list[tuple[int, str]] = []
-        self.hidden: set[int] = set()
+        self.hidden, self.can = set[int](), CAN
         self.refuses: discord.HTTPException | None = None
         #: Who the bot's cache holds, who is in the server, who is in the private thread.
         self.cached, self.members, self.joined = {PUBLISHER}, {PUBLISHER}, set[int]()
@@ -109,7 +109,7 @@ class Server:
 
         def permissions(who: Any) -> discord.Permissions:
             hidden = channel_id in self.hidden and who is not self.guild.me
-            return discord.Permissions.none() if hidden else CAN
+            return discord.Permissions.none() if hidden else self.can
 
         def message(message_id: int) -> Any:
             async def react(emoji: str) -> None:
@@ -490,16 +490,21 @@ async def test_a_publisher_who_left_or_cannot_be_looked_up_starts_nothing(
     assert server.lookups == lookups
 
 
-async def test_a_private_thread_the_publisher_joined_reacts_though_the_cache_lacks_them(
-    db_session: AsyncSession,
+@pytest.mark.parametrize(
+    ("joined", "can", "lookups"),
+    [({PUBLISHER}, CAN, 1), (set[int](), CAN | discord.Permissions(manage_threads=True), 0)],
+)
+async def test_a_private_thread_reacts_for_a_publisher_who_joined_it_or_manages_threads(
+    db_session: AsyncSession, joined: set[int], can: discord.Permissions, lookups: int
 ) -> None:
+    """Discord shows a private thread to both; the bot's cache does not name who joined."""
     world, server = await _world(db_session), Server()
     private = server.channels[THREAD]
     private.is_private.return_value, private.members = True, []
-    server.joined = {PUBLISHER}
+    server.joined, server.can = joined, can
     message = server.message(ALICE, channel=THREAD)
     await _said(world, server, message)
-    assert server.reactions == [(message.id, BEACH)]
+    assert (server.reactions, server.lookups) == ([(message.id, BEACH)], lookups)
 
 
 async def test_a_channel_kept_to_its_own_agents_gives_the_trigger_no_words(
