@@ -5,12 +5,16 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from daimon.core import github_person_answers
 from daimon.core._models import (
     Account,
     AccountGitHubLink,
@@ -33,9 +37,10 @@ from daimon.core.stores import (
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.external_ids import ExternalId
 from daimon.core.stores.feature_values import set_feature_value
-from daimon.core.stores.github_access_requests import request_access
+from daimon.core.stores.github_access_requests import get_request, request_access, resume_settled
 from daimon.core.stores.github_person_identity import resolve
 from daimon.core.stores.github_user_access import DueAnswer
+from daimon.core.stores.task_continuations import get_continuation
 from daimon.testing.eventually import eventually
 from daimon.testing.factories import (
     make_account,
@@ -45,6 +50,7 @@ from daimon.testing.factories import (
 )
 from daimon.testing.github_api import GitHubUsers
 from daimon.testing.hang_limit import hang_limit
+from daimon.testing.stopped_clock import stopped_clock
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy import event, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -114,6 +120,38 @@ async def _world(
     return tenant.id, agent_id, person.id
 
 
+class _PausingIdentitySessions:
+    def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
+        self.sessions = sessions
+        self.identity_read = asyncio.Event()
+        self.resume = asyncio.Event()
+
+    @asynccontextmanager
+    async def __call__(self) -> AsyncIterator[AsyncSession]:
+        async with self.sessions() as session:
+            yield session
+        self.identity_read.set()
+        await self.resume.wait()
+
+    def begin(self) -> object:
+        return self.sessions.begin()
+
+
+class _NotifyingIdentitySessions:
+    def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
+        self.sessions = sessions
+        self.entered = asyncio.Event()
+
+    @asynccontextmanager
+    async def __call__(self) -> AsyncIterator[AsyncSession]:
+        self.entered.set()
+        async with self.sessions() as session:
+            yield session
+
+    def begin(self) -> object:
+        return self.sessions.begin()
+
+
 @pytest.mark.asyncio
 async def test_switch_off_keeps_the_existing_grants_without_asking_github(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
@@ -168,7 +206,7 @@ async def test_link_soon_after_unlinked_request_still_fetches_and_continues(
             set_by=None,
             surface="cli",
         )
-        await request_access(
+        saved = await request_access(
             session,
             tenant_id=tenant,
             requester_account_id=person,
@@ -182,6 +220,7 @@ async def test_link_soon_after_unlinked_request_still_fetches_and_continues(
             repo_name="example/repo-0",
             requested_work="Continue the task",
             is_admin=False,
+            waits_for="person",
         )
     api = GitHubUsers(
         logins={9001: "account-one"},
@@ -219,6 +258,15 @@ async def test_link_soon_after_unlinked_request_still_fetches_and_continues(
         )
     assert reach.settled and reach.state == "known"
     assert any("/collaborators/account-one/permission" in path for _, path, _ in api.seen)
+    pending, continued = await resume_settled(
+        committing_sessionmaker, _settings(), None, tenant, person
+    )
+    assert [row.id for row in pending] == [saved.id]
+    assert continued == {saved.id}
+    async with committing_sessionmaker() as session:
+        request = await get_request(session, tenant_id=tenant, request_id=saved.id)
+        assert request is not None and request.status == "ready"
+        assert await get_continuation(session, idempotency_key=saved.id) is not None
 
 
 @pytest.mark.asyncio
@@ -270,6 +318,290 @@ async def test_switching_github_account_fetches_within_pair_pause(
             session, tenant_id=tenant, accounts={person: 9002}, repo_ids={6101}
         )
     assert answers[(person, 6101)].level == "write"
+
+
+async def test_an_earlier_identity_check_cannot_replace_the_new_accounts_answer(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker, repos=1)
+    api = GitHubUsers(
+        logins={9001: "account-one", 9002: "account-two"},
+        installations={INSTALLATION: {6101: "private"}},
+        permissions={(6101, 9001): "read", (6101, 9002): "write"},
+    )
+    instant = datetime.now(UTC)
+    clock = [instant]
+
+    class CheckClock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            assert tz is UTC
+            return clock[0]
+
+    monkeypatch.setattr(github_person_answers, "datetime", CheckClock)
+    first_identity_read = asyncio.Event()
+    resume_first = asyncio.Event()
+    first_session = True
+
+    @asynccontextmanager
+    async def session_after_identity() -> AsyncIterator[AsyncSession]:
+        nonlocal first_session
+        pause = first_session
+        first_session = False
+        async with committing_sessionmaker() as session:
+            yield session
+        if pause:
+            first_identity_read.set()
+            await resume_first.wait()
+
+    class PausingSessions:
+        def __call__(self) -> object:
+            return session_after_identity()
+
+        def begin(self) -> object:
+            return committing_sessionmaker.begin()
+
+    sessions = cast(async_sessionmaker[AsyncSession], PausingSessions())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        first = asyncio.create_task(
+            ensure(
+                sessions, _settings(), None, tenant, agent, person, mode="on", wait=None, http=http
+            )
+        )
+        try:
+            async with hang_limit("first check to read the old identity"):
+                await first_identity_read.wait()
+            async with committing_sessionmaker.begin() as session:
+                await external_ids.link(
+                    session,
+                    tenant_id=tenant,
+                    account_id=person,
+                    tie=ExternalId("github", "9002", "imported", label="account-two"),
+                )
+            clock[0] = instant + timedelta(seconds=1)
+            second = asyncio.create_task(
+                ensure(
+                    sessions,
+                    _settings(),
+                    None,
+                    tenant,
+                    agent,
+                    person,
+                    mode="on",
+                    wait=None,
+                    http=http,
+                    now=instant + timedelta(seconds=1),
+                )
+            )
+            resume_first.set()
+            await first
+            await second
+            clock[0] = instant + timedelta(seconds=2)
+        finally:
+            resume_first.set()
+            await first
+    async with committing_sessionmaker() as session:
+        answers, _ = await github_user_access.load(
+            session, tenant_id=tenant, accounts={person: 9002}, repo_ids={6101}
+        )
+    assert answers[(person, 6101)].level == "write"
+    assert answers[(person, 6101)].checked_at == instant + timedelta(seconds=1)
+    seen = list(api.seen)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=instant + timedelta(seconds=3),
+        )
+    assert api.seen == seen, "the new account's pair pause survives the older check"
+
+
+async def test_a_resuming_old_account_cannot_reset_the_new_accounts_pause(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    sessions = committing_sessionmaker
+    tenant, agent, person = await _world(sessions, repos=1)
+    api = GitHubUsers(
+        logins={9001: "account-one", 9002: "account-two", 9003: "account-three"},
+        installations={INSTALLATION: {6101: "private"}},
+        permissions={(6101, 9001): "read", (6101, 9002): "read", (6101, 9003): "write"},
+    )
+    pause = _PausingIdentitySessions(sessions)
+    second_sessions = _NotifyingIdentitySessions(sessions)
+    instant = datetime.now(UTC)
+    pair = (asyncio.get_running_loop(), tenant, agent, person)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await ensure(
+            sessions,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=instant,
+        )
+        async with sessions.begin() as session:
+            await external_ids.link(
+                session,
+                tenant_id=tenant,
+                account_id=person,
+                tie=ExternalId("github", "9002", "imported", label="account-two"),
+            )
+        first = asyncio.create_task(
+            ensure(
+                cast(async_sessionmaker[AsyncSession], pause),
+                _settings(),
+                None,
+                tenant,
+                agent,
+                person,
+                mode="on",
+                wait=None,
+                http=http,
+                now=instant + timedelta(seconds=1),
+            )
+        )
+        second: asyncio.Task[None] | None = None
+        try:
+            async with hang_limit("first check to read the old account"):
+                await pause.identity_read.wait()
+            async with sessions.begin() as session:
+                await external_ids.link(
+                    session,
+                    tenant_id=tenant,
+                    account_id=person,
+                    tie=ExternalId("github", "9003", "imported", label="account-three"),
+                )
+            second = asyncio.create_task(
+                ensure(
+                    cast(async_sessionmaker[AsyncSession], second_sessions),
+                    _settings(),
+                    None,
+                    tenant,
+                    agent,
+                    person,
+                    mode="on",
+                    wait=None,
+                    http=http,
+                    now=instant + timedelta(seconds=2),
+                )
+            )
+            with stopped_clock() as clock:
+                await clock.settle()
+            assert not second_sessions.entered.is_set(), "second check waits for the pair lock"
+            assert not second.done()
+        finally:
+            pause.resume.set()
+            await first
+            if second is not None:
+                await second
+        current = github_person_answers._active[pair]
+        assert current[0] == 9003
+        assert github_person_answers._finished[pair][0] is current[1]
+        seen = list(api.seen)
+        await ensure(
+            sessions,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=instant + timedelta(seconds=3),
+        )
+        assert api.seen == seen, "the new account's pause survives the older check"
+
+
+async def test_two_checks_for_a_new_account_join_one_fill(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    sessions = committing_sessionmaker
+    tenant, agent, person = await _world(sessions, repos=1)
+    api = GitHubUsers(
+        logins={9001: "account-one", 9002: "account-two"},
+        installations={INSTALLATION: {6101: "private"}},
+        permissions={(6101, 9001): "read", (6101, 9002): "write"},
+    )
+    pause = _PausingIdentitySessions(sessions)
+    second_sessions = _NotifyingIdentitySessions(sessions)
+    instant = datetime.now(UTC)
+    pair = (asyncio.get_running_loop(), tenant, agent, person)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await ensure(
+            sessions,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=instant,
+        )
+        async with sessions.begin() as session:
+            await external_ids.link(
+                session,
+                tenant_id=tenant,
+                account_id=person,
+                tie=ExternalId("github", "9002", "imported", label="account-two"),
+            )
+        first = asyncio.create_task(
+            ensure(
+                cast(async_sessionmaker[AsyncSession], pause),
+                _settings(),
+                None,
+                tenant,
+                agent,
+                person,
+                mode="on",
+                wait=None,
+                http=http,
+                now=instant + timedelta(seconds=1),
+            )
+        )
+        second: asyncio.Task[None] | None = None
+        try:
+            async with hang_limit("first check to read the new account"):
+                await pause.identity_read.wait()
+            second = asyncio.create_task(
+                ensure(
+                    cast(async_sessionmaker[AsyncSession], second_sessions),
+                    _settings(),
+                    None,
+                    tenant,
+                    agent,
+                    person,
+                    mode="on",
+                    wait=None,
+                    http=http,
+                    now=instant + timedelta(seconds=2),
+                )
+            )
+            with stopped_clock() as clock:
+                await clock.settle()
+            assert not second_sessions.entered.is_set(), "second check waits for the pair lock"
+            assert not second.done()
+        finally:
+            pause.resume.set()
+            await first
+            if second is not None:
+                await second
+        assert github_person_answers._active[pair][0] == 9002
+        permissions = [path for _, path, _ in api.seen if "/collaborators/account-two/" in path]
+        assert len(permissions) == 1, "both checks join the same fill"
 
 
 async def test_switching_back_to_a_recent_account_fetches_again(

@@ -18,7 +18,7 @@ from daimon.core.stores.github_access import (
     ReadOnlyMultiInstallationError,
     SessionVaultBudgetError,
 )
-from daimon.core.stores.github_access_requests import ready_and_continue
+from daimon.core.stores.github_access_requests import ready_and_continue, require_admin_wait
 from daimon.core.stores.github_links import account_link_status
 from daimon.core.stores.github_panel_grants import (
     activate_grants,
@@ -89,6 +89,8 @@ async def approve_connected_request(
     if actor is None or actor.tenant_id != tenant_id or actor.role != "admin":
         raise ValueError("Only an admin can approve this request.")
     request = await session.get(GitHubAccessRequest, request_id, with_for_update=True)
+    if request is not None and request.tenant_id == tenant_id:
+        require_admin_wait(request)
     if (
         request is None
         or request.tenant_id != tenant_id
@@ -195,6 +197,8 @@ async def approve_connection_request(
     if actor is None or actor.tenant_id != tenant_id or actor.role != "admin":
         raise ValueError("Only an admin can connect repos.")
     request = await session.get(GitHubAccessRequest, request_id, with_for_update=True)
+    if request is not None and request.tenant_id == tenant_id:
+        require_admin_wait(request)
     if (
         request is None
         or request.tenant_id != tenant_id

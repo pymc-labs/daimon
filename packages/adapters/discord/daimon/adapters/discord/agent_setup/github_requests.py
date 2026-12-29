@@ -28,9 +28,11 @@ from daimon.core.github_request_decisions import (
 from daimon.core.operation_policy import TargetFacts, decide_operation
 from daimon.core.stores.github_access import list_authorized_repos
 from daimon.core.stores.github_access_requests import (
+    PERSON_WAIT_ERROR,
     cancel_request,
     dismiss_delivery,
     get_delivery,
+    is_person_wait,
     lookup_request,
 )
 from daimon.core.stores.github_app_installations import get as get_app_installation
@@ -188,6 +190,9 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         else:
             await interaction.response.edit_message(**card_edit(view))
 
+    async def refusal(error: ValueError) -> None:
+        await reply(safe_github_error(error))
+
     if shared_action:
         if (
             not request.admin_card_message_id
@@ -217,6 +222,9 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
                 return True
         if not is_member_guild_admin(member, guild_owner_id=guild.owner_id):
             await reply("Only a server admin can review GitHub requests.")
+            return True
+        if action in {"approve", "connect", "decline"} and is_person_wait(request):
+            await refusal(ValueError(PERSON_WAIT_ERROR))
             return True
         async with runtime.sessionmaker.begin() as session:
             await sync_connect_admin(
@@ -364,6 +372,9 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
     if not is_admin:
         await reply("Only a server admin can approve GitHub requests.")
         return True
+    if action in {"approve", "connect", "decline"} and is_person_wait(request):
+        await refusal(ValueError(PERSON_WAIT_ERROR))
+        return True
     live_agent = await find_agent_by_derived_uuid(
         runtime.anthropic,
         tenant_id=request.tenant_id,
@@ -396,7 +407,13 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         await reply("You cannot change this agent's GitHub repos.")
         return True
     if action == "decline":
-        declined = await decline(runtime.sessionmaker, tenant_id=request.tenant_id, request=request)
+        try:
+            declined = await decline(
+                runtime.sessionmaker, tenant_id=request.tenant_id, request=request
+            )
+        except ValueError as error:
+            await refusal(error)
+            return True
         await edit_card(github_card("Declined." if declined else "This request is unavailable."))
         if declined:
             await update_requester_card(
@@ -417,7 +434,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
                 account_id=principal.account_id,
             )
         except ValueError as error:
-            await reply(safe_github_error(error))
+            await refusal(error)
             return True
         await edit_card(
             github_card(
@@ -454,7 +471,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
             ),
         )
     except ValueError as error:
-        await reply(safe_github_error(error))
+        await refusal(error)
         return True
     if not changed:
         await reply("This request is unavailable.")
