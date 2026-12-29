@@ -19,11 +19,14 @@ from anthropic.types.beta.agent_create_params import Tool
 from daimon.core.errors import UserFacingError
 from daimon.core.features.model_input import SessionToolset, builtin_enabled
 from daimon.core.features.registry import BUILTIN_TOOLS, FEATURES
+from daimon.core.features.resolver import ResolvedFeature, extent
 from daimon.core.features.snapshot import FeatureSnapshot
 from daimon.core.features.tool_gate import GATED_KEYS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, same_mcp_url
+from daimon.core.permissions import agent_permissions
 from daimon.core.stores import agent_tool_rules, connections
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import BackendAgent, HelperSetup
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from mux.contracts.config import DEFAULT_BACKEND
@@ -57,6 +60,20 @@ OFF_FEATURES: Final[tuple[str, ...]] = (
     "mcp_briefing", "context_provider", "origin_fragments",
 )  # fmt: skip
 """What a temporary helper goes without, whatever its place says."""
+
+AGENT_LIMITS: Final = tuple(
+    key
+    for key, spec in FEATURES.items()
+    if "agent" in spec.tiers
+    and key != "approvals"  # A helper's turn already follows its asker's.
+    and (
+        spec.effect in ("capability", "guardrail")
+        or key in GATED_KEYS
+        or key.startswith(("outbound_", "long_jobs_"))
+    )
+)
+"""The features that limit what an agent does with Daimon's tools when set for it alone. Each
+lists its strictest value last, or is a number."""
 
 
 class HelperRefused(UserFacingError):
@@ -358,10 +375,20 @@ async def _lists_the_sandbox(deps: TurnDeps, admission: Admission, tools: list[T
     return all(map(here.on, keys)) and not off & SANDBOX_TOOLS
 
 
+def _stricter(own: ResolvedFeature, others: ResolvedFeature) -> bool:
+    """Whether a feature set for one agent holds it to more than the others in its place."""
+    spec = FEATURES[own.key]
+    if own.tier != "agent":
+        return False
+    if spec.effect == "limit":
+        return extent(spec, own.value) < extent(spec, others.value)
+    return own.value == list(spec.values)[-1] != others.value
+
+
 async def _limited_servers(deps: TurnDeps, admission: Admission) -> set[str]:
     """The servers `admission`'s agent has only in part: a tool off in its own toolset, a rule
-    that refuses or asks first, or, for Daimon's, a feature off for it alone. Those limits are
-    kept for that agent, so one it makes would have the server without them."""
+    that refuses or asks first, or, for Daimon's, a stricter feature or a rule on where it runs.
+    Those limits are kept for that agent, so one it makes would have the server without them."""
     from daimon.core.features.snapshot import resolve_features
     from daimon.core.turn.approvals import channel_for_tool_rules
 
@@ -385,22 +412,31 @@ async def _limited_servers(deps: TurnDeps, admission: Admission) -> set[str]:
             )
             if rule.rule in ("ask", "deny") and rule.channel_id in (None, channel_id)
         ]
+        policy = await load_access_policy(db, tenant_id=tenant_id)
         connected = {row.url for row in await connections.list_connections(db, tenant_id=tenant_id)}
     if deps.tool_safety.enabled and deps.tool_safety.agent_rules:
         limited.update(rule.tool_key.partition("/")[0] for rule in rules)
     # A connection is used through Daimon's own tools, and its rules hold whatever the switches say.
     if any(rule.server_url in connected for rule in rules):
         limited.add(DAIMON_SERVER_NAME)
-    assert admission.features is not None, "an admitted turn keeps its features"
-    keys = [
-        key
-        for key, spec in FEATURES.items()
-        if "agent" in spec.tiers and (spec.effect == "capability" or key in GATED_KEYS)
-    ]
-    here = await resolve_features(
-        deps.sessionmaker, deps.settings, admission.features.place, keys=keys, server_setup=False
+    assert admission.grant is not None and admission.features is not None, (
+        "an admitted turn keeps both"
     )
-    if any(found.tier == "agent" and not found.on for found in map(here.get, keys)):
+    # Kept to some channels, it posts only there and publishes only after asking.
+    if agent_permissions(policy, admission.grant.agent.names).runs_in:
+        limited.add(DAIMON_SERVER_NAME)
+    place = admission.features.place
+    own, others = [
+        await resolve_features(
+            deps.sessionmaker,
+            deps.settings,
+            replace(place, agent_id=agent_id),
+            keys=AGENT_LIMITS,
+            server_setup=False,
+        )
+        for agent_id in (place.agent_id, None)
+    ]
+    if any(_stricter(own.get(key), others.get(key)) for key in AGENT_LIMITS):
         limited.add(DAIMON_SERVER_NAME)
     return limited
 

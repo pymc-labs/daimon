@@ -49,10 +49,13 @@ The shared folder and temporary helpers need Daimon's public address
 
 A lasting agent is made only when the person asks for one. While it helps in the turn
 that made it, it has only its maker's tools and connections, and no keys or
-repositories. It goes without a server that is limited for its maker: a tool switched
-off, or a [tool rule](permissions.md#agent-tool-rules) that refuses or asks first. For a
-lasting copy on another model, the agent calls `fork_agent` with `as_helper` set:
-switching that copy's model never moves the conversation to it.
+repositories. For a lasting copy on another model, the agent calls `fork_agent` with
+`as_helper` set: switching that copy's model never moves the conversation to it.
+
+A new agent also goes without a server that is limited for its maker, by a tool switched
+off or a [tool rule](permissions.md#agent-tool-rules) that refuses or asks first. Daimon's
+own tools stay behind when a feature is switched off, set to ask or given a lower limit
+for its maker alone. They also stay behind when its maker is kept to some channels.
 
 ## Work together
 

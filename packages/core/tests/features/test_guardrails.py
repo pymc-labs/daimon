@@ -26,12 +26,15 @@ from daimon.core.features.snapshot import (
     place_feature_or_none,
     place_guardrail,
 )
+from daimon.core.temporary_helpers import AGENT_LIMITS
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing.factories import make_tenant
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+STRICTEST = {"reach_budget": "on", "watch_approval": "ask", "compute_approval": "ask"}
+"""The strictest value of the features where it is not Off."""
 GUARDRAILS = [key for key, spec in FEATURES.items() if spec.combine == "stricter"]
 
 
@@ -160,3 +163,13 @@ async def test_an_opted_in_routine_loses_its_builtins_when_the_guardrail_is_off(
         tier="workspace", value="off", place=place,
     )  # fmt: skip
     assert not await allowed(db_session_factory, settings, tenant.id, "slack", "agent_1")
+
+
+@pytest.mark.parametrize("key", AGENT_LIMITS)
+def test_a_feature_that_limits_an_agent_lists_its_strictest_value_last(key: str) -> None:
+    """An agent made in a turn is held to its maker's by that order (`_limited_servers`)."""
+    values = list(FEATURES[key].values)
+    if FEATURES[key].effect == "limit":
+        assert values == sorted(values, key=float, reverse=True)
+    else:
+        assert values[-1] == STRICTEST.get(key, "off")

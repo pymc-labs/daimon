@@ -26,6 +26,7 @@ from daimon.adapters.mcp.tools import helpers as tool
 from daimon.adapters.mcp.tools._session_gate import session_card_gap
 from daimon.adapters.mcp.tools.agents import _fork_agent_impl  # pyright: ignore[reportPrivateUsage]
 from daimon.core import helpers, output_delivery
+from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import record_born_backend
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
@@ -45,6 +46,7 @@ from daimon.core.stores import (
     thread_models,
     turn_origins,
 )
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_tool_rules import Rule
 from daimon.core.stores.domain import FeatureTarget, Role, TurnOriginRow, helper_thread_key
 from daimon.core.stores.feature_values import set_feature_value
@@ -337,6 +339,11 @@ async def _hire(team: Team, agent_id: str, name: str, *, made: datetime) -> None
 
 
 async def _switch_off(team: Team, key: str) -> None:
+    await _set_here(team, key, "off")
+
+
+async def _set_here(team: Team, key: str, value: str) -> None:
+    """A feature set for the workspace."""
     e2e = team.moves.e2e
     async with e2e.sessionmaker.begin() as db:
         await set_workspace_feature(
@@ -345,7 +352,7 @@ async def _switch_off(team: Team, key: str) -> None:
             tenant_id=e2e.tenant_id,
             platform=PLATFORM,
             key=key,
-            value="off",
+            value=value,
             account_id=None,
             surface="cli",
         )
@@ -707,6 +714,21 @@ async def _rule(team: Team, tool_key: str, rule: Rule, url: str, channel: str | 
         )
 
 
+async def _set_for_it(team: Team, key: str, value: str) -> None:
+    """A feature set for the asking agent alone."""
+    e2e = team.moves.e2e
+    async with e2e.sessionmaker.begin() as db:
+        await set_feature_value(
+            db,
+            tenant_id=e2e.tenant_id,
+            target=FeatureTarget("agent", agent_id=team.moves.claude.agent.id),
+            key=key,
+            value=value,
+            set_by=None,
+            surface="chat",
+        )
+
+
 async def _made_with(team: Team, *, rules_on: bool = True) -> list[str]:
     """The servers of an agent made in the turn, whose maker has both of them."""
     agent, e2e = team.moves.claude.agent, team.moves.e2e
@@ -728,7 +750,11 @@ async def _made_with(team: Team, *, rules_on: bool = True) -> list[str]:
         ("rule on a Daimon tool", ["extra"]),
         ("rule on a connection's tool", ["extra"]),
         ("tool off in its toolset", ["daimon-mcp"]),
+        ("server listed twice", ["daimon-mcp"]),
         ("feature off for it alone", ["extra"]),
+        ("must ask where others need not", ["extra"]),
+        ("may tag fewer people", ["extra"]),
+        ("kept to this channel", ["extra"]),
     ],
 )
 async def test_an_agent_made_in_this_turn_goes_without_a_server_limited_for_its_maker(
@@ -759,16 +785,25 @@ async def test_an_agent_made_in_this_turn_goes_without_a_server_limited_for_its_
         off = _asks("mcp_toolset", "always_allow", mcp_server_name="notes")
         off["configs"] = [{**off["default_config"], "name": "read", "enabled": False}]
         agent.tools[2] = type(agent.tools[2]).model_validate(off)
+    elif limited == "server listed twice":
+        await _rule(team, "notes/read", "ask", EXTRA, None)
+        agent.mcp_servers.append(
+            agent.mcp_servers[1].model_copy(update={"name": "again", "url": EXTRA})
+        )
+        agent.tools.append(agent.tools[2].model_copy(update={"mcp_server_name": "again"}))
+    elif limited == "feature off for it alone":
+        await _set_for_it(team, "agent_connections", "off")
+    elif limited == "must ask where others need not":
+        await _set_here(team, "watch_approval", "skip")
+        await _set_for_it(team, "watch_approval", "ask")
+    elif limited == "may tag fewer people":
+        await _set_for_it(team, "outbound_people", "1")
     else:
         async with e2e.sessionmaker.begin() as db:
-            await set_feature_value(
+            await set_access_policy(
                 db,
                 tenant_id=e2e.tenant_id,
-                target=FeatureTarget("agent", agent_id=agent.id),
-                key="agent_connections",
-                value="off",
-                set_by=None,
-                surface="chat",
+                policy=TenantAccessPolicy(agent_rules={agent.name: AgentRule(runs_in=(CHANNEL,))}),
             )
     assert await _made_with(team) == left
 
@@ -779,6 +814,11 @@ async def test_what_does_not_limit_its_maker_alone_leaves_an_agent_made_in_this_
     await _rule(team, "notes/read", "deny", EXTRA, "elsewhere")
     await _rule(team, "notes/read", "allow", EXTRA, None)
     await _switch_off(team, "routines")
+    await _set_for_it(team, "routines", "off")
+    # Off for everyone: by default, and without a support channel.
+    await _set_for_it(team, "compute", "off")
+    await _set_for_it(team, "support_feedback", "on")
+    team.moves.e2e.deps = replace(team.moves.e2e.deps, settings=team.moves.settings)
     assert await _made_with(team) == ["daimon-mcp", "extra"]
 
 
