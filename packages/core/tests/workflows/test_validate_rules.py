@@ -112,6 +112,10 @@ _SEEN: dict[str, JsonValue] = {
 }
 
 
+#: Compares every two people a message tags, so its cost grows with their square.
+_PAIRS = "message.mentions.all(a, message.mentions.exists(b, a.id == b.id))"
+
+
 def _react(**extra: JsonValue) -> dict[str, JsonValue]:
     deliver: dict[str, JsonValue] = {"to": "origin", "react": "🐢", **extra}
     return {"nodes.done": {"kind": "finish", "deliver": deliver}}
@@ -574,6 +578,40 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
         "a message trigger with neither channels nor a match",
         {"triggers": [{"id": "m", "kind": "message", "inputs": {"q": "x"}}]},
         {"error:message_shape"},
+    ),
+    (
+        "a message trigger whose match reads a field that is not there",
+        {"triggers": [_SEEN | {"match": "message.mention.exists(p, p.away != null)"}]},
+        {"warning:message_sample"},
+    ),
+    (
+        "a message trigger whose match costs too much on many tags",
+        {"triggers": [_SEEN | {"match": _PAIRS}]},
+        {"warning:message_sample"},
+    ),
+    (
+        "a message trigger whose inputs fail on a message without tags",
+        {
+            "triggers": [
+                {
+                    "id": "m",
+                    "kind": "message",
+                    "channels": ["1"],
+                    "inputs": {"q": "${{ message.mentions[0].id }}"},
+                }
+            ]
+        },
+        {"warning:message_sample"},
+    ),
+    (
+        "a message trigger whose inputs are of another type",
+        {"triggers": [_SEEN | {"inputs": {"q": "${{ size(message.mentions) }}"}}]},
+        {"warning:message_sample"},
+    ),
+    (
+        "a message trigger whose match fails only on a message without tags",
+        {"triggers": [_SEEN | {"match": "message.mentions[0].away == 'away'"}]},
+        set[str](),
     ),
     ("a reaction to a chat message", {"triggers": [_SEEN], **_react()}, set[str]()),
     (

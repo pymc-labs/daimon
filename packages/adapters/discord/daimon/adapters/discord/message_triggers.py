@@ -8,11 +8,13 @@ this names the message and answers who can read its channel, from the cache or D
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING
 
 import structlog
+from cachetools import TTLCache
 from daimon.adapters.discord.gating import mentioned_people, person_wrote
 from daimon.adapters.discord.outsiders import is_public_thread
 from daimon.core.ma_identity import derive_tenant_uuid
@@ -28,34 +30,50 @@ if TYPE_CHECKING:
 log = structlog.get_logger()
 
 
-async def reads_channel(
-    guild: discord.Guild, channel: discord.abc.MessageableChannel, who: str
-) -> bool:
-    """Whether a member can read the channel, by the rule `channel_member_check` asks Discord
-    for: its own permissions, a thread's channel's, and membership of a private thread.
-    Someone the cache does not hold is fetched, as the bot loads its members only after
-    start; one who has left, or never joined a private thread, cannot. Any other Discord
-    error also means no, so it stops this trigger and no other."""
-    member_id = int(who)
-    try:
-        member = guild.get_member(member_id) or await guild.fetch_member(member_id)
-        room: object = channel
-        if isinstance(channel, discord.Thread):
-            if channel.is_private() and all(m.id != member_id for m in channel.members):
-                await channel.fetch_member(member_id)  # raises NotFound when not in it
-            room = channel.parent
-    except discord.HTTPException as err:
-        if err.status != 404:
-            log.warning("message_triggers.read_check_failed", status=err.status)
-        return False
-    return isinstance(room, discord.abc.GuildChannel) and room.permissions_for(member).view_channel
-
-
 class MessageTriggerCog(commands.Cog):
     """Records a new server message for each workflow whose message trigger it matches."""
 
     def __init__(self, bot: DaimonBot) -> None:
         self._bot = bot
+        #: Who Discord said is not in a server or thread: not asked again for five minutes.
+        self._absent = TTLCache[tuple[int, int], bool](1000, 300)
+
+    async def _find[T](
+        self, place_id: int, member_id: int, fetch: Callable[[int], Awaitable[T]]
+    ) -> T | None:
+        """Someone the cache does not hold, as the bot loads its members only after start;
+        None for one who has left, or never joined."""
+        if (place_id, member_id) in self._absent:
+            return None
+        try:
+            return await fetch(member_id)
+        except discord.NotFound:
+            self._absent[place_id, member_id] = True
+            return None
+
+    async def _reads(
+        self, guild: discord.Guild, channel: discord.abc.MessageableChannel, who: str
+    ) -> bool:
+        """Whether a member can read the channel, by the rule `channel_member_check` asks
+        Discord for: its own permissions, a thread's channel's, and membership of a private
+        thread. A Discord error also means no, so it stops this trigger and no other."""
+        member_id = int(who)
+        room: object = channel
+        try:
+            member = guild.get_member(member_id) or await self._find(
+                guild.id, member_id, guild.fetch_member
+            )
+            if isinstance(channel, discord.Thread):
+                joined = not channel.is_private() or any(m.id == member_id for m in channel.members)
+                if not joined and not await self._find(channel.id, member_id, channel.fetch_member):
+                    return False
+                room = channel.parent
+        except discord.HTTPException as err:
+            log.warning("message_triggers.read_check_failed", status=err.status)
+            return False
+        if member is None or not isinstance(room, discord.abc.GuildChannel):
+            return False
+        return room.permissions_for(member).view_channel
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
@@ -88,7 +106,7 @@ class MessageTriggerCog(commands.Cog):
                     thread_link=thread.jump_url if thread else None,
                 ),
                 tagged=mentioned_people(message),
-                reads=partial(reads_channel, guild, channel),
+                reads=partial(self._reads, guild, channel),
                 public_thread=is_public_thread(channel),
                 category_id=None if category is None else str(category),
             ),
@@ -96,4 +114,4 @@ class MessageTriggerCog(commands.Cog):
         )
 
 
-__all__ = ["MessageTriggerCog", "reads_channel"]
+__all__ = ["MessageTriggerCog"]

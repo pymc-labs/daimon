@@ -161,7 +161,7 @@ _DEFAULT_SPEND_CAP_USD: Final = 20.0
 _DEFAULT_DEADLINE: Final = timedelta(days=7)
 #: How many workflows deep a call chain may go (`runs.MAX_CHAIN_DEPTH`).
 _MAX_CHAIN_DEPTH: Final = 3
-#: A date to look for cron slots from when no `now` is given.
+#: The time to look for cron slots from, and to try samples at, when no `now` is given.
 _SOME_DAY: Final = datetime(2026, 1, 1, tzinfo=UTC)
 _POLL_EVERY: Final = (timedelta(minutes=1), timedelta(days=1))
 #: Names a Post, Finish or agent place takes besides a channel or thread id.
@@ -329,6 +329,7 @@ def validate_spec(
     _check_step_budgets(spec, catalog, report)
     _check_message_inputs(spec, report)
     _check_limits(spec, catalog, run_budget_usd, caps, report)
+    _check_samples(spec, now, report)
     tainted = tainted_steps(spec, catalog)
     classes, grants = _classes_and_grants(spec, catalog, tainted, run_budget_usd)
     for node_id, node in nodes.items():
@@ -2082,6 +2083,17 @@ def _check_message_inputs(spec: Spec, report: _Report) -> None:
                     f"Input {name} takes the message text but holds {cap} characters; "
                     "a longer message is refused and no run starts",
                 )
+
+
+def _check_samples(spec: Spec, now: datetime | None, report: _Report) -> None:
+    """A message trigger with no error yet, tried on sample messages: nobody sees a live one
+    fail."""
+    from daimon.core.workflows.messages import sample_problems  # it imports this module
+
+    for trigger in spec.triggers or []:
+        if isinstance(trigger, MessageTrigger) and not report.errors:
+            for problem in sample_problems(spec, trigger, now=now or _SOME_DAY):
+                report.warn("message_sample", f"Trigger {trigger.id}: {problem}")
 
 
 def _check_schedule(

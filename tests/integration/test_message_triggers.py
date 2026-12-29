@@ -37,6 +37,7 @@ from daimon.testing.factories import make_ledger_entry, make_platform_principal
 from daimon.testing.workflows import World, make_world
 from discord.ext import commands
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
 GUILD, ROOM, OUTSIDE, UNKNOWN, VOICE, THREAD = 4000, 5001, 5002, 5003, 5004, 5005
 AUTHOR, ALICE, BOB, PRESENT, SOME_BOT, PUBLISHER = 11, 21, 22, 23, 24, 31
@@ -67,8 +68,9 @@ class Server:
         self.refuses: discord.HTTPException | None = None
         #: Who the bot's cache holds, who is in the server, who is in the private thread.
         self.cached, self.members, self.joined = {PUBLISHER}, {PUBLISHER}, set[int]()
-        #: What Discord answers a member lookup with instead (a 5xx).
+        #: What Discord answers a member lookup with instead (a 5xx), and how many it got.
         self.lookup_fails: discord.HTTPException | None = None
+        self.lookups = 0
         self.guild = MagicMock(spec=discord.Guild)
         self.guild.id = GUILD
         self.guild.get_member = self._cached
@@ -93,6 +95,7 @@ class Server:
         return await self._lookup(who, self.joined)
 
     async def _lookup(self, who: int, among: set[int]) -> Any:
+        self.lookups += 1
         if self.lookup_fails is not None:
             raise self.lookup_fails
         if who not in among:
@@ -138,11 +141,13 @@ class Server:
         return SimpleNamespace(**fields | kw)
 
 
-async def _world(db: AsyncSession, trigger: dict[str, Any] = TAGGED) -> World:
+async def _world(
+    db: AsyncSession, trigger: dict[str, Any] = TAGGED, *others: dict[str, Any]
+) -> World:
     """The away workflow live in a workspace whose balance is spent; ALICE is away and BOB
     limited, and so are the author and a bot."""
     takes = {k: {"type": "boolean"} for k in trigger["inputs"]}
-    fields = {"triggers": [trigger], "inputs": {"type": "object", "properties": takes}}
+    fields = {"triggers": [trigger, *others], "inputs": {"type": "object", "properties": takes}}
     world = await make_world(db, REACT, "react", workspace_id=str(GUILD), spec_fields=fields)
     now = datetime.now(UTC)
     async with world.sm.begin() as s:
@@ -214,10 +219,17 @@ async def _said(world: World, server: Server, *messages: Any) -> None:
     await poll_once(world.sm, platform="discord", post=JobPoster(AsyncMock(), poster))
 
 
-async def _recorded(world: World) -> Sequence[workflow_triggers.EventRow]:
+async def _trigger(world: World, kind: str = "message") -> workflow_triggers.TriggerRow:
     async with world.sm() as s:
-        [trigger] = await workflow_triggers.list_triggers(s, workflow_id=world.workflow_id)
-        return await workflow_triggers.list_events(s, trigger_id=trigger.id, limit=9)
+        triggers = await workflow_triggers.list_triggers(s, workflow_id=world.workflow_id)
+    [found] = [t for t in triggers if t.kind == kind]
+    return found
+
+
+async def _recorded(world: World) -> Sequence[workflow_triggers.EventRow]:
+    trigger = await _trigger(world)
+    async with world.sm() as s:
+        return await workflow_triggers.list_events(s, trigger_id=trigger.id, limit=100)
 
 
 async def _only_run(world: World) -> workflow_runs.RunRow:
@@ -295,13 +307,59 @@ async def test_a_burst_reacts_to_sixty_a_minute_and_counts_the_rest(
         await workflow_runs.add_cost(s, run_id=earlier.id, step_id=None, cost_usd=Decimal(5))
         await workflow_runs.update_run(s, earlier.id, ended_at=datetime.now(UTC))
     await _said(world, server, *(server.message(ALICE, id=n) for n in range(1, 63)))
-    async with world.sm() as s:
-        [trigger] = await workflow_triggers.list_triggers(s, workflow_id=world.workflow_id)
-        events = await workflow_triggers.list_events(s, trigger_id=trigger.id, limit=100)
+    events = await _recorded(world)
     taken = [e for e in events if e.status != "rejected"]
-    [dropped] = [e for e in events if e.reason == "rate_limited"]
-    assert (len(taken), dropped.payload) == (60, {"dropped": 2}), "the other two are counted"
+    # One row a clock minute, which the burst may cross.
+    dropped = sum((e.payload or {})["dropped"] for e in events if e.reason == "rate_limited")
+    assert (len(taken), dropped) == (60, 2), "the other two are counted"
     assert len([e for e in taken if e.run_id is not None]) > 20, "the daily limit stops none"
+
+
+async def test_a_workspaces_messages_and_webhooks_share_one_limit(
+    db_session: AsyncSession,
+) -> None:
+    webhook = {"id": "hook", "kind": "webhook", "verify": "bearer"}
+    world, server = await _world(db_session, TAGGED, webhook), Server()
+    limits = world.settings.workflows
+    assert limits.webhook_tenant_per_minute == 600, "the documented limit"
+    limits = limits.model_copy(update={"webhook_tenant_per_minute": 2})
+    world.settings = world.settings.model_copy(update={"workflows": limits})
+    hook, now = await _trigger(world, "webhook"), datetime.now(UTC)
+    async with world.sm.begin() as s:
+        await workflow_triggers.record_event(s, trigger=hook, status="skipped", received_at=now)
+    await _said(world, server, server.message(ALICE, id=1), server.message(ALICE, id=2))
+    assert server.reactions == [(1, BEACH)], "the webhook call took the other place"
+
+
+async def test_a_match_too_costly_for_the_bot_starts_nothing(db_session: AsyncSession) -> None:
+    """It runs in the bot, which answers nobody meanwhile. This one compares every two people."""
+    pairs = "message.mentions.all(a, message.mentions.exists(b, a.id == b.id))"
+    world, server = await _world(db_session, TAGGED | {"match": pairs}), Server()
+    await _said(world, server, server.message(ALICE, BOB, id=1))
+    await _said(world, server, server.message(ALICE, *range(100, 144), id=2))
+    assert server.reactions == [(1, BEACH)]
+
+
+@pytest.mark.parametrize(
+    ("source", "reason", "why"),
+    [
+        ("message.mentions[5].away == 'away'", "mapping", "`message.mentions[5].away"),
+        ("message.text", "invalid_inputs", "Input away must be a boolean"),
+    ],
+)
+async def test_a_message_whose_inputs_fail_is_recorded_and_logged(
+    db_session: AsyncSession, source: str, reason: str, why: str
+) -> None:
+    trigger = TAGGED | {"inputs": {"away": f"${{{{ {source} }}}}"}}
+    world, server = await _world(db_session, trigger), Server()
+    with capture_logs() as logs:
+        await _said(world, server, server.message(ALICE))
+    [event] = await _recorded(world)
+    assert (event.status, event.reason, event.run_id) == ("rejected", reason, None)
+    assert why in (event.message or ""), event.message
+    [refused] = [e for e in logs if e["event"] == "trigger.refused"]
+    assert (refused["kind"], refused["reason"]) == ("message", reason), refused
+    assert not server.reactions
 
 
 async def test_a_message_trigger_reads_the_message_it_was_given(db_session: AsyncSession) -> None:
@@ -383,7 +441,8 @@ async def test_a_message_the_publisher_cannot_read_starts_nothing(
     world, server = await _world(db_session), Server()
     private = server.channels[THREAD]
     private.is_private.return_value, private.members = True, []
-    await _said(world, server, server.message(ALICE, channel=THREAD))
+    await _said(world, server, *(server.message(ALICE, channel=THREAD, id=n) for n in (1, 2)))
+    assert server.lookups == 1, "Discord is not asked again on each message"
     private.is_private.return_value, server.hidden = False, {ROOM}
     await _said(world, server, server.message(ALICE), server.message(ALICE, channel=THREAD))
     assert not server.reactions and not await _recorded(world)
@@ -398,14 +457,18 @@ async def test_a_publisher_the_cache_does_not_hold_is_fetched(db_session: AsyncS
     assert server.reactions == [(message.id, BEACH)]
 
 
-@pytest.mark.parametrize("failure", [None, discord.HTTPException(MagicMock(status=500), "down")])
+@pytest.mark.parametrize(
+    ("failure", "lookups"), [(None, 1), (discord.HTTPException(MagicMock(status=500), "down"), 2)]
+)
 async def test_a_publisher_who_left_or_cannot_be_looked_up_starts_nothing(
-    db_session: AsyncSession, failure: discord.HTTPException | None
+    db_session: AsyncSession, failure: discord.HTTPException | None, lookups: int
 ) -> None:
+    """Discord is asked again only when it gave no answer."""
     world, server = await _world(db_session), Server()
     server.cached, server.members, server.lookup_fails = set(), set(), failure
-    await _said(world, server, server.message(ALICE))
+    await _said(world, server, server.message(ALICE, id=1), server.message(ALICE, id=2))
     assert not server.reactions and not await _recorded(world)
+    assert server.lookups == lookups
 
 
 async def test_a_private_thread_the_publisher_joined_reacts_though_the_cache_lacks_them(

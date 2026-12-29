@@ -4,15 +4,20 @@ The bot calls `record_message` for each new message. It only records: an accepte
 starts loop turns into a run as the live version's publisher, as for a webhook. Nobody
 addressed Daimon, so the message still goes to chat, its author gets no row and no answer,
 and one that matches nothing leaves no trace. It fires only where the publisher can read.
+Nobody sees it fail, so publishing tries it on samples first (`sample_problems`).
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+import asyncio
+import uuid
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Final
 
 import structlog
+from daimon.core.away import AwayKind
 from daimon.core.config import Settings
 from daimon.core.permissions import channel_permissions
 from daimon.core.stores import workflow_triggers as store
@@ -24,12 +29,15 @@ from daimon.core.stores.workflow_triggers import TriggerRow
 from daimon.core.workflows import engine, gate, runs
 from daimon.core.workflows.ingress import over_rate_limit
 from daimon.core.workflows.mentions import Mention
+from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.runs import Sessions
-from daimon.core.workflows.spec import parse_spec
+from daimon.core.workflows.spec import MessageTrigger, Spec, parse_spec
 from daimon.core.workflows.triggers import MappingError, map_inputs, passes
 from pydantic import JsonValue
 from sqlalchemy import func, select
 
+#: What one expression may cost: they run in the chat bot, which does nothing else meanwhile.
+_STEPS: Final = 20_000
 log = structlog.get_logger(__name__)
 
 
@@ -75,10 +83,39 @@ async def record_message(
         # With or without its words: `_record` knows which this channel allows.
         if any(_matches(trigger, said, mentions, now, content=c) for c in (True, False)):
             await _record(sm, settings, trigger, seen, mentions, now)
+        await asyncio.sleep(0)  # let the bot answer people between two matches
+
+
+def sample_problems(spec: Spec, trigger: MessageTrigger, *, now: datetime) -> Iterator[str]:
+    """Why a message with only text, or one with many tags and files, would start no run. One
+    whose `match` fails for want of a tag or a file is only a message it does not take."""
+    away = (AwayKind.AWAY, AwayKind.LIMITED, None)
+    for name, count in (("with no tags or files", 0), ("with many tags and files", 200)):
+        said = Mention(
+            tenant_id=uuid.UUID(int=0),
+            platform="discord",
+            author="1",
+            message_id="2",
+            text="Hello",
+            channel_id="3",
+            files=tuple(f"{n}.pdf" for n in range(count // 20)),
+            link="https://discord.com/channels/4/3/2",
+        )
+        mentions: list[JsonValue] = [{"id": str(n), "away": away[n % 3]} for n in range(count)]
+        facts = _facts(trigger.id, said, mentions, content=True)
+        problem = None
+        try:
+            if passes(trigger.match, facts, now=now, steps=_STEPS):
+                inputs = _inputs(spec, trigger.inputs, facts, now)
+                problem = inputs.message if isinstance(inputs, Refusal) else None
+        except MappingError as err:
+            problem = str(err) if count else None
+        if problem is not None:
+            yield f"A message {name} starts no run: {problem}"
 
 
 def _facts(
-    trigger: TriggerRow, said: Mention, mentions: list[JsonValue], *, content: bool
+    trigger_id: str, said: Mention, mentions: list[JsonValue], *, content: bool
 ) -> dict[str, JsonValue]:
     """What `match` and `inputs` read. `content`: with the text and files."""
     facts = said.context()
@@ -88,7 +125,7 @@ def _facts(
     return {
         **facts,
         "message": {**message, **withheld, "mentions": mentions},
-        "trigger": {"id": trigger.trigger_key},
+        "trigger": {"id": trigger_id},
     }
 
 
@@ -100,11 +137,27 @@ def _matches(
     *,
     content: bool,
 ) -> bool:
+    facts = _facts(trigger.trigger_key, said, mentions, content=content)
     try:
-        facts = _facts(trigger, said, mentions, content=content)
-        return passes((trigger.live or {}).get("match"), facts, now=now)
+        return passes((trigger.live or {}).get("match"), facts, now=now, steps=_STEPS)
     except MappingError:
         return False
+
+
+def _inputs(
+    spec: Spec, mapping: JsonValue, facts: dict[str, JsonValue], now: datetime
+) -> dict[str, JsonValue] | Refusal:
+    """The run's inputs, or what is wrong with them."""
+    if mapping is None:  # only what the workflow takes: the text is kept nowhere it did not ask for
+        takes = spec.inputs.properties if spec.inputs else {}
+        given = {k: facts[k] for k in ("message", "thread") if k in takes}
+    else:
+        try:
+            given = map_inputs(mapping, facts, now=now, steps=_STEPS)
+        except MappingError as err:
+            return Refusal("mapping", str(err))
+    inputs, problems = engine.resolve_inputs(spec, given)
+    return Refusal("invalid_inputs", problems[0]) if problems else inputs
 
 
 async def _record(
@@ -161,40 +214,35 @@ async def _record(
             return
         if await over_rate_limit(session, settings, trigger, now):
             await store.note_rate_limited(session, trigger=trigger, now=now, test=False)
+            log.info("workflow_message.rate_limited", trigger_id=str(trigger.id))
             return
-        spec = parse_spec(live.spec)
-        facts = _facts(trigger, said, mentions, content=content)
-        mapping = (trigger.live or {}).get("inputs")
-        reason = message = None
-        inputs: dict[str, JsonValue] = {}
-        try:
-            if mapping is not None:
-                inputs = map_inputs(mapping, facts, now=now)
-            else:  # only what the workflow takes: the text is kept nowhere it did not ask for
-                takes = spec.inputs.properties if spec.inputs else {}
-                inputs = {k: facts[k] for k in ("message", "thread") if k in takes}
-        except MappingError as err:
-            reason, message = "mapping", str(err)
-        else:
-            inputs, problems = engine.resolve_inputs(spec, inputs)
-            if problems:
-                reason, message = "invalid_inputs", problems[0]
+        facts = _facts(trigger.trigger_key, said, mentions, content=content)
+        inputs = _inputs(parse_spec(live.spec), (trigger.live or {}).get("inputs"), facts, now)
+        refused = inputs if isinstance(inputs, Refusal) else None
         event, first = await store.record_event(
             session,
             trigger=trigger,
-            status="rejected" if reason else "accepted",
+            status="rejected" if refused else "accepted",
             received_at=now,
             delivery_id=f"{said.platform}:{said.message_id}",
             verified=True,
-            reason=reason,
+            reason=refused.reason if refused else None,
             payload={"origin": said.origin()},
-            inputs=None if reason else inputs,
+            inputs=None if isinstance(inputs, Refusal) else inputs,
         )
         if first is not None:
             return
-        if reason:
-            await store.mark_event(
-                session, event.id, status="rejected", reason=reason, message=message
-            )
-        else:
+        if refused is None:
             await session.execute(select(func.pg_notify(runs.START_CHANNEL, "message")))
+            return
+        log.warning(
+            "trigger.refused",
+            event_id=str(event.id),
+            trigger_id=str(trigger.id),
+            workflow_id=str(trigger.workflow_id),
+            kind=trigger.kind,
+            reason=refused.reason,
+        )
+        await store.mark_event(
+            session, event.id, status="rejected", reason=refused.reason, message=refused.message
+        )
