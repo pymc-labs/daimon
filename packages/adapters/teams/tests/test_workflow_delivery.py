@@ -226,6 +226,7 @@ async def test_a_file_teams_cannot_take_is_a_line_and_the_post_still_counts_as_d
 
 async def test_a_failed_run_sends_the_owner_an_error_card(db_session: AsyncSession) -> None:
     world = await _world(db_session, {"f": {"kind": "finish", "outcome": "failed"}})
+    await world.share()
     await world.run()
     web = WebLinks("https://daimon.example", frozenset({"workflows"}))
     [message] = await _deliver(world, web=web)

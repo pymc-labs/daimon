@@ -170,7 +170,8 @@ def may_answer(who: Who, wait: Wait, *, sees_run: bool) -> bool:
     )
 
 
-async def _sees_run(session: AsyncSession, who: Who, run: RunRow) -> bool:
+async def sees_run(session: AsyncSession, who: Who, run: RunRow) -> bool:
+    """Whether `who` may open this run."""
     workflow = await workflows.get_workflow(
         session, tenant_id=run.tenant_id, workflow_id=run.workflow_id
     )
@@ -198,7 +199,7 @@ async def _trusted(session: AsyncSession, who: Who, run: RunRow) -> bool:
 
 
 async def answerable(session: AsyncSession, who: Who, wait: Wait, run: RunRow) -> bool:
-    return may_answer(who, wait, sees_run=await _sees_run(session, who, run))
+    return may_answer(who, wait, sees_run=await sees_run(session, who, run))
 
 
 # ---------- opening ----------

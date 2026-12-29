@@ -228,9 +228,13 @@ async def test_a_file_that_changed_or_is_gone_is_a_line_and_the_post_still_goes(
 async def test_a_failed_run_sends_the_owner_a_notice_card(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    async def shared(world: World) -> dict[str, Any]:
+        await world.share()
+        return {}
+
     nodes = {"f": {"kind": "finish", "outcome": "failed"}}
     web = WebLinks("https://daimon.example", frozenset({"workflows"}))
-    [posted] = await _all_delivered(db_session, nodes, monkeypatch, links=web)
+    [posted] = await _all_delivered(db_session, nodes, monkeypatch, links=web, inputs=shared)
     payload = json.loads(posted.payload_json)
     assert not payload.get("embeds"), "a notice is a card, not an embed"
     (text,) = component_text(payload["components"])

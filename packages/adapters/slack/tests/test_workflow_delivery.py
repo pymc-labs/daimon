@@ -154,6 +154,7 @@ async def test_a_failed_run_sends_the_owner_an_error_card(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world = await _world(db_session, FAILS)
+    await world.share()
     await world.run()
     [message] = (await _deliver(world, monkeypatch)).surviving_messages()
     title, facts = message.card_texts

@@ -9,6 +9,8 @@ from typing import Any
 import pytest
 from daimon.core._models import WorkflowDelivery
 from daimon.core.stores import tenants
+from daimon.core.stores.accounts import set_role
+from daimon.core.stores.domain import Role
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.workflows import engine, notices, runs
 from daimon.core.workflows.spec import parse_spec
@@ -38,34 +40,58 @@ async def _fail(world: World, message: str = SECRET, reason: str | None = None) 
     return run.id
 
 
+async def _reads(world: World, nodes: dict[str, Any], run_id: uuid.UUID, reader: uuid.UUID) -> str:
+    spec = parse_spec(
+        {"schema": "daimon.workflow/v1", "name": "T", "start": "read_notes", "nodes": nodes}
+    )
+    async with world.sm() as s:
+        return await notices.failure_text(s, run_id, spec, reader=reader)
+
+
+async def _member(world: World, db_session: AsyncSession, role: Role = Role.USER) -> uuid.UUID:
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    assert tenant is not None
+    member = (await make_account(db_session, tenant=tenant)).id
+    await set_role(db_session, member, role)
+    await db_session.commit()
+    return member
+
+
 async def test_a_private_steps_cause_is_for_the_person_the_run_runs_as(
     db_session: AsyncSession,
 ) -> None:
     nodes = _nodes(memory="personal")
     world = await make_world(db_session, nodes, "read_notes", home="555")
-    tenant = await tenants.get_tenant(db_session, world.tenant_id)
-    assert tenant is not None
-    other = (await make_account(db_session, tenant=tenant)).id
-    await db_session.commit()
+    await world.share()
+    other = await _member(world, db_session)
     run_id = await _fail(world)
-    spec = parse_spec(
-        {"schema": "daimon.workflow/v1", "name": "T", "start": "read_notes", "nodes": nodes}
-    )
 
-    async def told(reader: uuid.UUID | None) -> str:
-        async with world.sm() as s:
-            return await notices.failure_text(s, run_id, spec, reader=reader)
-
-    assert SECRET in await told(world.owner), "the person it ran as reads why"
-    for reader in (other, None):
-        text = await told(reader)
-        assert SECRET not in text, f"not for {reader}"
+    assert SECRET in await _reads(world, nodes, run_id, world.owner), "the person it ran as"
+    posted = await _notice(world)
+    assert posted.target["kind"] == "channel", posted.target
+    for text in (await _reads(world, nodes, run_id, other), str(posted.payload["text"])):
+        assert SECRET not in text, text
         assert re.search(r"\nCause: Private\. Only .+ can see it\.$", text), text
         assert "\nStep: Read the notes\n" in text, "where it failed is not private"
+
+
+async def test_what_failed_in_a_private_workflow_is_for_those_who_may_open_it(
+    db_session: AsyncSession,
+) -> None:
+    nodes = _nodes()
+    world = await make_world(db_session, nodes, "read_notes", home="555")
+    member = await _member(world, db_session)
+    admin = await _member(world, db_session, Role.ADMIN)
+    run_id = await _fail(world)
+
+    for reader in (world.owner, admin):
+        text = await _reads(world, nodes, run_id, reader)
+        assert SECRET in text and "\nStep: Read the notes\n" in text, text
     posted = await _notice(world)
-    assert posted.target["kind"] == "channel" and SECRET not in str(posted.payload), (
-        "a channel's readers are not told"
-    )
+    assert posted.target["kind"] == "channel", posted.target
+    for text in (await _reads(world, nodes, run_id, member), str(posted.payload["text"])):
+        assert SECRET not in text and "Read the notes" not in text, text
+        assert re.search(r"\nCause: Private\. Only .+ or an admin can see it\.$", text), text
 
 
 @pytest.mark.parametrize("agent", [{}, {"memory": "personal"}], ids=["normal", "private"])
@@ -82,8 +108,9 @@ async def test_the_owners_dm_says_what_failed_where_when_and_why(
     ), "one fact a line, the step by its title"
 
 
-async def test_a_normal_steps_cause_shows_in_a_channel(db_session: AsyncSession) -> None:
+async def test_a_shared_workflows_cause_shows_in_a_channel(db_session: AsyncSession) -> None:
     world = await make_world(db_session, _nodes(), "read_notes", home="555")
+    await world.share()
     await _fail(world)
     assert (await _notice(world)).payload["text"].endswith(f"\nCause: {SECRET}"), "nothing private"
 

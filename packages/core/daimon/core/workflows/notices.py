@@ -1,6 +1,7 @@
 """What a notice about a run that failed says: which run, when, at which step and why.
 
-A private step's cause is for the person the run runs as; anyone else reads who that is.
+The step and the cause are for those who may open the run, and a private step's cause only for
+the person the run runs as. Anyone else reads who can see it.
 """
 
 from __future__ import annotations
@@ -12,11 +13,12 @@ from typing import Final, cast
 
 from daimon.core.delivery import note_words
 from daimon.core.notice_facts import fact_lines, moment
-from daimon.core.stores import workflow_runs
+from daimon.core.stores import workflow_runs, workflows
 from daimon.core.stores.domain import ChatPlatform
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.workflows import run_views, waits
+from daimon.core.workflows.access import who_of
 from daimon.core.workflows.preflight import GATE_MESSAGES
 from daimon.core.workflows.spec import FinishNode, Spec
 from daimon.core.workflows.views import GONE_PERSON, names_of
@@ -58,17 +60,31 @@ async def failure_text(
     """The facts of a failed run as `reader` may know them (None: a channel's readers)."""
     run = await workflow_runs.get_run(session, run_id)
     assert run is not None, "a run that just ended is there"
-    [run_as] = await names_of(session, run.tenant_id, [run.run_as_account_id])
+    workflow = await workflows.get_workflow(
+        session, tenant_id=run.tenant_id, workflow_id=run.workflow_id
+    )
+    assert workflow is not None, "and so is its workflow"
+    if reader is None:
+        opens = workflow.visibility == "shared"
+    else:
+        who = await who_of(session, run.tenant_id, reader)
+        opens = who is not None and await waits.sees_run(session, who, run)
+    people = [run.run_as_account_id, workflow.owner_account_id]
+    run_as, owner = await names_of(session, run.tenant_id, people)
     node_id = None if run.failure_step is None else run_views.node_of(run.failure_step)
     node = spec.nodes.get(node_id or "")
-    step = None if node_id is None else waits.step_title(node, node_id)
+    step = None if node_id is None or not opens else waits.step_title(node, node_id)
     cause = cause_of(run, run_as=run_as)
     if isinstance(node, FinishNode):  # its message only names the step
         rejected = run.failure_reason == "approval_rejected"
         cause = "It was rejected." if rejected else "The workflow ends as failed at this step."
-    if cause is not None and await run_views.failure_hidden(session, run, reader):
-        who = "the person it ran as" if run_as == GONE_PERSON else run_as
-        cause = f"Private. Only {who} can see it."
+    if cause is not None:
+        if await run_views.failure_hidden(session, run, reader):
+            only = "the person it ran as" if run_as == GONE_PERSON else run_as
+            cause = f"Private. Only {only} can see it."
+        elif not opens:
+            only = "its owner" if owner == GONE_PERSON else owner
+            cause = f"Private. Only {only} or an admin can see it."
     platform = await chat_platform(session, run.tenant_id)
     return fact_lines(
         ("Run", str(run.number)),
