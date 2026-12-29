@@ -44,8 +44,9 @@ TEMPORARY_PROMPT: Final = (
 WEB_TOOLS: Final = ("web_search", "web_fetch")
 SANDBOX_TOOLS: Final = frozenset(BUILTIN_TOOLS).difference(WEB_TOOLS)
 """What other providers than Claude and self-hosted run as one tool: any one off cuts all."""
-MADE_LEEWAY: Final = timedelta(minutes=1)
-"""How far an agent's `created_at`, its provider's clock, may be behind ours."""
+MADE_LEEWAY: Final = timedelta(seconds=5)
+"""How far an agent's `created_at`, its provider's clock, may be behind ours. One made in the
+turn is a model call younger than its start; one from the message before is older than this."""
 OFF_FEATURES: Final[tuple[str, ...]] = (
     "platform_prompt", "platform_skills", "agent_skills", "channel_skills",
     "memory_personal", "memory_shared", "memory_channel", "agent_env_file",

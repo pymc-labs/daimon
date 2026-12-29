@@ -214,10 +214,10 @@ async def test_an_agent_made_during_the_turn_gets_no_more_than_its_maker_has(
     assert toolset.builtins == dict.fromkeys({*BUILTIN_TOOLS} - {"read"}, False)
     assert helper.limits is not None and not helper.limits.bare, "it keeps its own prompt"
 
-    ours = replace(maker, since=since + timedelta(seconds=30))
+    ours = replace(maker, since=since + timedelta(seconds=3))
     assert (await _helper(deps, made, maker=ours)).limits, "its provider's clock may be behind"
-    earlier = replace(maker, since=since + timedelta(minutes=2))
-    assert (await _helper(deps, made, maker=earlier)).limits is None, "an older agent is untouched"
+    earlier = replace(maker, since=since + timedelta(seconds=10))
+    assert (await _helper(deps, made, maker=earlier)).limits is None, "one from the message before"
 
     has = await helper_maker(deps, made, since=since)
     assert has.server_urls == {DAIMON, DOCS}, "what the person can't use is not passed on"
