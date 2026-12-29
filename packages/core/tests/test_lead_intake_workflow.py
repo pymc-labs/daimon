@@ -63,7 +63,7 @@ from daimon.core.lead_intake_service import (
     SubmitRefused,
     VerifiedSource,
 )
-from daimon.core.lead_source import EmailAttachment, _part_counts_for_hold
+from daimon.core.lead_source import EmailAttachment, _part_counts_for_hold, _part_hold_facts
 from daimon.core.membership import Membership
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.lead_intake import IntakeStore, erase_actor, routine_execution
@@ -1963,7 +1963,7 @@ async def test_other_mail_with_an_unread_part_uses_existing_hold_only_if_archive
                 update={
                     "attachments": items,
                     "has_unread_part_to_hold": bool(kind)
-                    and _part_counts_for_hold(part, pruned=True),
+                    and _part_counts_for_hold(_part_hold_facts(part), pruned=True),
                 }
             )
 

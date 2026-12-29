@@ -1,10 +1,13 @@
 """Pruned mail parts are visible as metadata and govern the existing hold."""
 
+import ast
 import base64
 import importlib.util
 import sys
 from datetime import UTC, datetime, timedelta
+from email import policy
 from email.message import EmailMessage
+from email.parser import BytesParser
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,7 +15,7 @@ import httpx
 import pytest
 from daimon.core.lead_intake import IntakeConfig, LeadSource, LeadSourceKind
 from daimon.core.lead_intake_ports import HttpIntakePorts
-from daimon.core.lead_source import _part_counts_for_hold, decode_email
+from daimon.core.lead_source import _part_counts_for_hold, _part_hold_facts, decode_email
 
 
 def _mail(shape: str) -> str:
@@ -278,6 +281,164 @@ def test_hold_uses_complete_arrived_part_facts(
         assert len(decoded.attachments[0].name or "") <= 255
 
 
+@pytest.mark.parametrize(
+    ("part_headers", "alternative", "report", "names"),
+    [
+        pytest.param(
+            "Content-Type: application/octet-stream\n"
+            'Content-Disposition: attachment; filename="photo.png"; '
+            "filename*=UTF-8''contract.pdf",
+            False,
+            False,
+            ("photo.png", "contract.pdf"),
+            id="plain_and_extended_filename_disagree",
+        ),
+        pytest.param(
+            "Content-Type: application/octet-stream\n"
+            'Content-Disposition: attachment; filename="photo.png"; filename="contract.pdf"',
+            False,
+            False,
+            ("photo.png", "contract.pdf"),
+            id="repeated_filename_parameter",
+        ),
+        pytest.param(
+            "Content-Type: multipart/report; report-type=delivery-status; "
+            "report-type=feedback-report; boundary=report",
+            False,
+            True,
+            (),
+            id="repeated_report_type_parameter",
+        ),
+        pytest.param(
+            "Content-Type: text/x-amp-html\nContent-Type: application/pdf",
+            True,
+            False,
+            (),
+            id="alternative_child_two_content_types",
+        ),
+        pytest.param(
+            "Content-Type: text/x-amp-html\nContent-Disposition: inline\n"
+            'Content-Disposition: attachment; filename="contract.pdf"',
+            True,
+            False,
+            ("contract.pdf",),
+            id="alternative_child_two_dispositions",
+        ),
+        pytest.param(
+            'Content-Type: image/png\nContent-Disposition: attachment; filename="photo.png"; foo',
+            False,
+            False,
+            ("photo.png",),
+            id="header_defect_without_part_defect",
+        ),
+    ],
+)
+def test_doubtful_part_headers_always_hold(
+    part_headers: str, alternative: bool, report: bool, names: tuple[str, ...]
+) -> None:
+    report_body = (
+        "--report\nContent-Type: text/plain\n\nDelivery details\n"
+        "--report\nContent-Type: message/rfc822\n\n"
+        "From: Other <other@example.test>\n\nReturned message\n--report--\n"
+    )
+    raw_bytes = (
+        "From: Person <person@example.test>\nTo: sales@example.test\n"
+        "MIME-Version: 1.0\n"
+        f"Content-Type: multipart/{'alternative' if alternative else 'mixed'}; boundary=outer\n\n"
+        "--outer\nContent-Type: text/plain\n\nReadable copy\n"
+        f"--outer\n{part_headers}\n\n"
+        f"{report_body if report else 'Unread copy'}\n--outer--\n"
+    ).encode()
+    parsed = BytesParser(policy=policy.default).parsebytes(raw_bytes)
+    child = parsed.get_payload()[1]
+    facts = _part_hold_facts(child)
+    assert facts.names == names
+    assert len(facts.content_types) == part_headers.count("Content-Type:")
+    assert len(facts.content_dispositions) == part_headers.count("Content-Disposition:")
+    assert facts.doubtful
+    if "foo" in part_headers:
+        assert child.defects == []
+        assert any(header.defects for header in child.get_all("Content-Disposition", []))
+    encoded = base64.urlsafe_b64encode(raw_bytes).decode()
+    decoded = decode_email(encoded)
+    assert decoded.text == _main_text(encoded)
+    assert decoded.has_unread_part_to_hold
+
+
+_HOLD_HEADER_ACCESSORS = {
+    "get_filename",
+    "get_content_type",
+    "get_content_maintype",
+    "get_content_disposition",
+    "get_param",
+    "get_params",
+    "get_all",
+    "raw_items",
+    "get",
+}
+
+
+def _hold_accessor_violations(source: str) -> list[tuple[str, str, int]]:
+    class Scan(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.functions: list[str] = []
+            self.violations: list[tuple[str, str, int]] = []
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self.functions.append(node.name)
+            self.generic_visit(node)
+            self.functions.pop()
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _HOLD_HEADER_ACCESSORS:
+                self._record(node.func.value, node.func.attr, node.lineno)
+            self.generic_visit(node)
+
+        def visit_Attribute(self, node: ast.Attribute) -> None:
+            if node.attr == "defects":
+                self._record(node.value, node.attr, node.lineno)
+            self.generic_visit(node)
+
+        def _record(self, receiver: ast.expr, accessor: str, line: int) -> None:
+            # _pruned_from_text is the decoder's existing text-pruning path.
+            if self.functions and self.functions[-1] in {"_part_hold_facts", "_pruned_from_text"}:
+                return
+            if (
+                accessor == "get"
+                and isinstance(receiver, ast.Name)
+                and receiver.id == "_IGNORED_PART_TYPES"
+            ):
+                return
+            # Outer-message headers are unrelated to the part-hold rule.
+            if (
+                self.functions == ["decode_email"]
+                and isinstance(receiver, ast.Name)
+                and receiver.id == "message"
+            ):
+                return
+            self.violations.append((".".join(self.functions), accessor, line))
+
+    scan = Scan()
+    scan.visit(ast.parse(source))
+    return scan.violations
+
+
+def test_part_hold_header_accessors_have_one_reader() -> None:
+    source = (Path(__file__).parents[1] / "daimon/core/lead_source.py").read_text()
+    assert _hold_accessor_violations(source) == []
+
+
+def test_part_hold_accessor_contract_detects_an_added_reader() -> None:
+    source = (Path(__file__).parents[1] / "daimon/core/lead_source.py").read_text()
+    marker = '    """Decide from the complete MIME facts, before shortening names for display."""'
+    assert marker in source
+    changed = source.replace(marker, marker + "\n    part.get_filename()", 1)
+    assert any(
+        function == "_part_counts_for_hold" and accessor == "get_filename"
+        for function, accessor, _ in _hold_accessor_violations(changed)
+    )
+
+
 def test_every_ignored_type_and_suffix_pair_is_consistent() -> None:
     from daimon.core.lead_source import _IGNORED_PART_TYPES
 
@@ -287,7 +448,7 @@ def test_every_ignored_type_and_suffix_pair_is_consistent() -> None:
             part["Content-Type"] = kind
         if name is not None:
             part["Content-Disposition"] = f'attachment; filename="{name}"'
-        return _part_counts_for_hold(part, pruned=True)
+        return _part_counts_for_hold(_part_hold_facts(part), pruned=True)
 
     assert not counts("text/calendar", "invite.ical")
     for kind, suffixes in _IGNORED_PART_TYPES.items():

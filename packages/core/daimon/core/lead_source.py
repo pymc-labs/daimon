@@ -61,31 +61,80 @@ def _pruned_from_text(part: Message) -> bool:
     )
 
 
-def _ignored_report(part: Message) -> bool:
-    return part.get_content_type() == "multipart/report" and str(
-        part.get_param("report-type") or ""
-    ).casefold() in {"delivery-status", "disposition-notification"}
+@dataclass(frozen=True)
+class _PartHoldFacts:
+    content_types: tuple[str, ...]
+    content_dispositions: tuple[str, ...]
+    names: tuple[str, ...]
+    declared_type: str
+    disposition: str
+    report_type: str
+    display_kind: str
+    doubtful: bool
 
 
-def _part_counts_for_hold(part: Message, *, pruned: bool, child_counts: bool = False) -> bool:
-    """Decide from the complete MIME facts, before shortening names for display."""
-    declared = part.get_all("Content-Type", [])
-    if len(declared) > 1:
-        return True  # conflicting declarations cannot establish an ignored type
-    if not pruned:
-        return child_counts and not _ignored_report(part)
-
-    kind = str(declared[0]).partition(";")[0].strip().casefold() if declared else ""
-    names = tuple(
-        collapse_rfc2231_value(value).casefold()
-        for header, parameter in (
-            ("content-disposition", "filename"),
-            ("content-type", "name"),
-        )
-        for header_value in part.get_all(header, [])
-        for key, value in _single_header_params(header, str(header_value))
-        if key.casefold() == parameter and value
+def _part_hold_facts(part: Message) -> _PartHoldFacts:
+    """Read every arrived MIME header once for the hold and display metadata."""
+    raw_headers = tuple((name.casefold(), value) for name, value in part.raw_items())
+    content_types = tuple(value for name, value in raw_headers if name == "content-type")
+    content_dispositions = tuple(
+        value for name, value in raw_headers if name == "content-disposition"
     )
+    doubtful = bool(part.defects) or len(content_types) > 1 or len(content_dispositions) > 1
+    for header in ("content-type", "content-disposition"):
+        doubtful |= any(bool(getattr(value, "defects", ())) for value in part.get_all(header, []))
+
+    names: list[str] = []
+    report_type = ""
+    for header, values in (
+        ("content-disposition", content_dispositions),
+        ("content-type", content_types),
+    ):
+        for raw_value in values:
+            single = Message()
+            single[header] = raw_value
+            seen: set[str] = set()
+            for key, value in (single.get_params(header=header) or [])[1:]:
+                key = key.casefold()
+                if key in seen:
+                    doubtful = True
+                seen.add(key)
+                if key in {"name", "filename"}:
+                    names.append(collapse_rfc2231_value(value))
+                if header == "content-type" and key == "report-type" and not report_type:
+                    report_type = str(value).casefold()
+
+    return _PartHoldFacts(
+        content_types=content_types,
+        content_dispositions=content_dispositions,
+        names=tuple(names),
+        declared_type=content_types[0].partition(";")[0].strip().casefold()
+        if content_types
+        else "",
+        disposition=content_dispositions[0].partition(";")[0].strip().casefold()
+        if content_dispositions
+        else "",
+        report_type=report_type,
+        display_kind=part.get_content_type() if content_types else "",
+        doubtful=doubtful,
+    )
+
+
+def _part_counts_for_hold(
+    facts: _PartHoldFacts, *, pruned: bool, child_counts: bool = False
+) -> bool:
+    """Decide from the complete MIME facts, before shortening names for display."""
+    if facts.doubtful:
+        return True
+    if not pruned:
+        ignored_report = facts.declared_type == "multipart/report" and facts.report_type in {
+            "delivery-status",
+            "disposition-notification",
+        }
+        return child_counts and not ignored_report
+
+    kind = facts.declared_type
+    names = tuple(name.casefold() for name in facts.names)
     if kind in {"", "application/octet-stream"}:
         return not names or any(
             not any(
@@ -97,12 +146,6 @@ def _part_counts_for_hold(part: Message, *, pruned: bool, child_counts: bool = F
         )
     suffixes = _IGNORED_PART_TYPES.get(kind)
     return suffixes is None or any(not name.endswith(suffixes) for name in names)
-
-
-def _single_header_params(header: str, value: str) -> list[tuple[str, Any]]:
-    single = Message()
-    single[header] = value
-    return single.get_params(header=header) or []
 
 
 @dataclass(frozen=True)
@@ -140,63 +183,70 @@ def decode_email(raw: str) -> EmailEvidence:
 
     doubtful = False
 
-    def attachment(part: Message) -> bool:
-        counts = _part_counts_for_hold(part, pruned=True)
-        name = part.get_filename() or part.get_param("name")
+    def attachment(facts: _PartHoldFacts) -> bool:
+        counts = _part_counts_for_hold(facts, pruned=True)
+        name = facts.names[0] if facts.names else None
         item = EmailAttachment(
             name=" ".join(str(name).split())[:255] if name else None,
-            kind=part.get_content_type() if part.get("Content-Type") is not None else "",
+            kind=facts.display_kind,
         )
         attachments.append(item)
         return counts
 
-    def collect(part: Message) -> tuple[bool, bool]:
+    def collect(part: Message) -> tuple[bool, bool, _PartHoldFacts]:
         nonlocal doubtful
-        if part.defects:
-            doubtful = True
         # Attachment containers prune their whole subtree, including forwarded
         # bodies whose descendants have no disposition or filename themselves.
         if _pruned_from_text(part):
-            return False, attachment(part)
+            facts = _part_hold_facts(part)
+            doubtful |= facts.doubtful
+            return False, attachment(facts), facts
         if part.is_multipart():
+            facts = _part_hold_facts(part)
+            doubtful |= facts.doubtful
             # Message.is_multipart() means its payload is a list. Visit each child
             # once, even when its report or alternative context excludes a hold.
             children = cast("list[object]", part.get_payload())
-            results: list[tuple[Message[Any, Any], bool, bool]] = []
+            results: list[tuple[_PartHoldFacts, bool, bool]] = []
             for child in children:
                 if isinstance(child, Message):
                     message_child = cast("Message[Any, Any]", child)
-                    read, counts = collect(message_child)
-                    results.append((message_child, read, counts))
+                    read, counts, child_facts = collect(message_child)
+                    results.append((child_facts, read, counts))
                 else:
                     doubtful = True
             read_any = any(read for _, read, _ in results)
-            if part.get_content_type() == "multipart/alternative" and read_any:
+            if facts.declared_type == "multipart/alternative" and read_any:
                 child_counts = any(
                     counts
                     and not (
-                        child.get_content_maintype() == "text"
-                        and child.get_filename() is None
-                        and child.get_content_disposition() != "attachment"
+                        not child_facts.doubtful
+                        and child_facts.declared_type.startswith("text/")
+                        and not child_facts.names
+                        and child_facts.disposition != "attachment"
                     )
-                    for child, _, counts in results
+                    for child_facts, _, counts in results
                 )
             else:
                 child_counts = any(counts for _, _, counts in results)
-            return read_any, _part_counts_for_hold(part, pruned=False, child_counts=child_counts)
+            return (
+                read_any,
+                _part_counts_for_hold(facts, pruned=False, child_counts=child_counts),
+                facts,
+            )
         payload = part.get_payload(decode=True)
-        if part.defects:
-            doubtful = True  # decoding can reveal corrupt transfer encoding
+        facts = _part_hold_facts(part)  # decoding can reveal corrupt transfer encoding
+        doubtful |= facts.doubtful
         if not isinstance(payload, bytes):
-            return False, attachment(part)
+            return False, attachment(facts), facts
         try:
             text = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
         except LookupError:  # a charset Python does not know: read it as UTF-8
             text = payload.decode("utf-8", errors="replace")
         parts.append(text)
-        return bool(text.strip()), False
+        return bool(text.strip()), facts.doubtful, facts
 
-    _, countable = collect(message)
+    _, countable, _ = collect(message)
     recipients = frozenset(
         address.casefold()
         for _, address in getaddresses(
