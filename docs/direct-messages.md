@@ -146,7 +146,7 @@ after it stopped a reply, Daimon asks the person to send the message again.
 
 ## Settings for direct messages
 
-Each setting is a [feature](features.md), set with `daimon features set` or in
+Each setting is a [feature](features.md), set with `daimon features set`.
 
 | Feature | Default | Effect |
 | --- | --- | --- |

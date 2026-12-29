@@ -14,6 +14,7 @@ import re
 import uuid
 from typing import Any, Final, cast
 
+import aiohttp
 import httpx
 import structlog
 from daimon.adapters.slack.blockkit import notice_fields
@@ -90,7 +91,8 @@ async def _settle(runtime: SlackRuntime, team_id: str, update: DeliveryRow) -> N
         await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
             channel=str(update.target["channel_id"]), ts=str(update.target["message_id"]), **fields
         )
-    except SlackApiError as err:  # the answer is saved and its update queued
+    except (SlackApiError, aiohttp.ClientError, TimeoutError) as err:
+        # The answer is saved and its update queued.
         log.warning("workflow_ask.edit_failed", err_type=type(err).__name__)
 
 

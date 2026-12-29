@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import time
+import uuid
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 
+import aiohttp
 import pytest
 from daimon.adapters.slack import workflow_asks, workflow_delivery
 from daimon.adapters.slack.runtime import SlackRuntime
@@ -36,8 +38,11 @@ class AskClient(OfflineSlackClient):
         self.replies: list[dict[str, Any]] = []
         self.deleted: list[str] = []
         self.whispers: list[dict[str, Any]] = []
+        self.offline = False
 
     async def api_call(self, api_method: str, **kwargs: Any) -> AsyncSlackResponse:
+        if self.offline:
+            raise aiohttp.ClientConnectionError("no route to Slack")
         body = cast("dict[str, Any]", kwargs.get("json") or kwargs.get("data") or {})
         reads: dict[str, dict[str, Any]] = {
             "conversations.info": {"channel": {"id": HOME, "is_member": True}},
@@ -116,6 +121,21 @@ async def _deliver(world: World, runtime: SlackRuntime) -> None:
         pass
 
 
+async def _press(world: World, wait_id: uuid.UUID, user: str) -> dict[str, Any]:
+    """What Slack sends for a press of Approve on the posted question."""
+    async with world.sm() as s:
+        [post] = await workflow_waits.posts_of_wait(s, wait_id)
+        tenant = await tenants.get_tenant(s, world.tenant_id)
+    assert tenant is not None
+    return {
+        "actions": [{"action_id": f"wfa:{wait_id}:approve"}],
+        "container": {"message_ts": post.message_id},
+        "team": {"id": tenant.external_id},
+        "channel": {"id": HOME},
+        "user": {"id": user},
+    }
+
+
 async def _claims(runtime: SlackRuntime, world: World, user: str, text: str, ts: str) -> bool:
     async with world.sm() as s:
         tenant = await tenants.get_tenant(s, world.tenant_id)
@@ -166,33 +186,39 @@ async def test_a_press_shows_its_answer_on_the_question_and_its_reminder_goes(
     wait_id = await world.park(run.id, "ok")
     await _deliver(world, runtime)
     async with world.sm.begin() as s:
-        [post] = await workflow_waits.posts_of_wait(s, wait_id)
         wait = await workflow_waits.get_wait(s, wait_id)
         assert wait is not None
         await asks.queue_reminders(s, wait)
-        tenant = await tenants.get_tenant(s, world.tenant_id)
-    assert tenant is not None
     await _deliver(world, runtime)
     assert "still waiting" in str(client.replies), client.replies
 
-    def press(user: str) -> dict[str, Any]:
-        return {
-            "actions": [{"action_id": f"wfa:{wait_id}:approve"}],
-            "container": {"message_ts": post.message_id},
-            "team": {"id": tenant.external_id},
-            "channel": {"id": HOME},
-            "user": {"id": user},
-        }
-
-    await workflow_asks.handle_ask_action(runtime, press("U9"))
+    await workflow_asks.handle_ask_action(runtime, await _press(world, wait_id, "U9"))
     [refused] = client.whispers
     assert "Ask " in str(refused), "only the presser reads why not"
-    await workflow_asks.handle_ask_action(runtime, press("U2"))
+    await workflow_asks.handle_ask_action(runtime, await _press(world, wait_id, "U2"))
     [closed] = client.recorder.surviving_messages()
     assert "Approved.\\n" in str(closed.body_texts) and "actions" not in str(closed), closed
     assert len(client.whispers) == 1, "nothing beside the question"
     await _deliver(world, runtime)
     assert client.deleted == ["9.9"], "a settled question needs no reminder"
+
+
+async def test_an_answer_slack_cannot_show_at_once_shows_with_its_queued_update(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, derick = await _world(db_session, {"approvers": ["${{ inputs.who }}"]})
+    client, runtime = _surface(world, monkeypatch)
+    run = await world.run(inputs={"who": str(derick)})
+    wait_id = await world.park(run.id, "ok")
+    await _deliver(world, runtime)
+
+    client.offline = True
+    await workflow_asks.handle_ask_action(runtime, await _press(world, wait_id, "U2"))
+    assert (await world.get(run.id)).status == "succeeded"
+    client.offline = False
+    await _deliver(world, runtime)
+    [closed] = client.recorder.surviving_messages()
+    assert "Approved.\\n" in str(closed.body_texts), closed
 
 
 async def test_ask_reviewer_in_a_thread_refuses_strangers(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime
 from functools import partial
 from time import time
@@ -73,6 +73,8 @@ from daimon.core.handoff_context import TranscriptTurn
 from daimon.core.host_calls import wake_prefix
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
+from daimon.core.notice_facts import brief
+from daimon.core.slack_mrkdwn import escape_mrkdwn
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import DirectMessageRow, dm_enabled, get_conversation
 from daimon.core.stores.domain import Role, TaskContinuationRow
@@ -745,6 +747,24 @@ async def go_on_in_private(
         dispatch_errors=(SlackApiError,),
         reasons=_NEXT_TURN,
     )
+
+
+async def tell_lapsed_reminders(
+    client: AsyncWebClient, rows: Iterable[TaskContinuationRow]
+) -> None:
+    """Say which reminders came due after their conversation was replaced: they ran nowhere."""
+    for row in rows:
+        if row.reason != "timer" or row.requested_work is None:
+            continue
+        text = (
+            "A reminder from an earlier conversation is due:\n"
+            f"“{escape_mrkdwn(brief(row.requested_work, 300))}”"
+            "\n\nAsk Daimon here if you still want it done."
+        )
+        with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
+            await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
+                channel=row.parent_channel_id, **notice_fields(text)
+            )
 
 
 async def _post_answer(

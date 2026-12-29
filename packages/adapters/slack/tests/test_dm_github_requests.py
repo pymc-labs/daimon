@@ -23,7 +23,7 @@ from daimon.core.github_request_expiry import poll_expired_requests_once
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import github_app_installations
 from daimon.core.stores.credential_requests import create_credential_request
-from daimon.core.stores.direct_messages import start_conversation
+from daimon.core.stores.direct_messages import set_dm_enabled, start_conversation
 from daimon.core.stores.domain import ContinuationReason
 from daimon.core.stores.github_access_requests import (
     AccessRequest,
@@ -261,5 +261,21 @@ async def test_queued_work_of_a_replaced_conversation_never_runs(
     chat = await _Private.of(scene)
     await queued(chat, reason)
     await replaced(chat, "member")
-    assert await chat.poll() == [] and chat.rooms.asked() == []
+    said = await chat.poll()
+    assert chat.rooms.asked() == []
+    if reason == "timer":
+        [told] = said
+        assert "A reminder from an earlier conversation is due:\n“fix the footer”" in told
+    else:
+        assert said == []
     assert await waiting(chat) == 0, "and nothing waits for it to come back"
+    assert await chat.poll() == [], "told once"
+
+
+async def test_a_reminder_stays_silent_while_direct_messages_are_off(scene: Scene) -> None:
+    chat = await _Private.of(scene)
+    await queued(chat, "timer")
+    async with scene.runtime.sessionmaker.begin() as session:
+        await set_dm_enabled(session, tenant_id=scene.tenant_id, enabled=False)
+    assert await chat.poll() == [] and chat.rooms.asked() == []
+    assert await waiting(chat) == 0

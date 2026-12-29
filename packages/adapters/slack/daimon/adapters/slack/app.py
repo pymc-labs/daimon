@@ -108,6 +108,7 @@ from daimon.adapters.slack.direct_messages import (
     handle_dm_agent_pick,
     handle_dm_command,
     is_direct_message_event,
+    tell_lapsed_reminders,
 )
 from daimon.adapters.slack.errors import (
     TURN_ERRORS,
@@ -289,7 +290,7 @@ from daimon.core.continuity.messages import (
 from daimon.core.continuity.wakes import WakeThread, run_wake_poller, skip_thread_wakes
 from daimon.core.credential_requests import SLACK_ACTION_ID as SLACK_CREDENTIAL_ACTION_ID
 from daimon.core.defaults.provisioning import teardown_slack_install
-from daimon.core.dm_access import private_chat_over
+from daimon.core.dm_access import CHAT_OVER, private_chat_over
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.features.registry import limit_int
 from daimon.core.features.snapshot import FeaturePlace, place_feature
@@ -4130,7 +4131,7 @@ class SlackApp:
                     scope_id=thread_id,
                 )
             if over is not None:
-                await skip_thread_wakes(
+                skipped = await skip_thread_wakes(
                     self.runtime.sessionmaker,
                     thread=WakeThread(
                         tenant_id=tenant_id,
@@ -4142,6 +4143,8 @@ class SlackApp:
                     reason="thread_unavailable",
                     now=datetime.now(UTC),
                 )
+                if over == CHAT_OVER:
+                    await tell_lapsed_reminders(web_client, skipped)
                 return
         async with self.runtime.sessionmaker() as _live_session:
             live_row = await get_live_thread_session(

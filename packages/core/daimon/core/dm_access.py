@@ -71,7 +71,7 @@ SEALED_SINCE_MESSAGE = (
     "This DM was closed because its channel no longer lets its conversation move to a DM."
     "\n\nKeep working in that channel."
 )
-_CHAT_OVER = "This private conversation is over, so nothing was done.\n\nAsk Daimon again."
+CHAT_OVER = "This private conversation is over, so nothing was done.\n\nAsk Daimon again."
 
 
 @dataclass(frozen=True)
@@ -417,7 +417,7 @@ async def private_chat_over(
         session, tenant_id=tenant_id, account_id=account_id, scope_id=scope_id
     )
     if conversation is None:
-        return _CHAT_OVER
+        return CHAT_OVER
     policy = await load_access_policy(session, tenant_id=tenant_id)
     return SEALED_SINCE_MESSAGE if source_is_sealed(policy, conversation) else None
 
