@@ -43,10 +43,13 @@ numbers"), or use a panel:
   due at once.
 <!-- /knowledge -->
 
-The CLI creates routines for an owner (`daimon routines create`), sets
+`daimon routines list --tenant TENANT_UUID` shows destinations and schedules.
+`--provider` shows run providers; `--to BACKEND` previews a switch.
+`--texts FILE` writes prompts to a new private file.
+The CLI also creates routines (`daimon routines create`), sets
 [sandbox tools](unattended.md#opt-a-routine-into-sandbox-tools), checks
 [owners' roles](admins.md#limit-an-agent-to-roles) and
-[moves routines in from another system](imports.md#routines).
+[imports routines](imports.md#routines).
 
 `--destination dm|channel|thread` (with `--destination-id`) runs the checks
 below; `--dry-run` saves nothing. The operator may name any agent, counted as the

@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import difflib
 import json
+import os
 import re
 import uuid
 from dataclasses import dataclass
@@ -53,6 +54,7 @@ from daimon.core.routine_move import (
     routine_rollback_document,
     seed_scheduler_action,
 )
+from daimon.core.routine_provider import routine_fire_provider
 from daimon.core.routine_sandbox import (
     AgentSandboxPin,
     SandboxPin,
@@ -98,12 +100,119 @@ from daimon.core.stores.routines import (
 from daimon.core.stores.tenants import get_tenant, list_all_tenant_ids
 from daimon.core.workflows import convert
 from daimon.core.workflows.service import WorkflowError
+from mux.contracts.ids import PROVIDERS
 from pydantic import JsonValue, ValidationError
 from rich.console import Console
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 routines_app = typer.Typer(help=f"{LEGACY_USE_WORKFLOWS} (daimon workflows). Routines admin tasks.")
+
+
+def write_private_json(path: Path, payload: object) -> None:
+    """Create a local capture without making it readable by other users or replacing one."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump(payload, out, indent=2)
+            out.write("\n")
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+async def run_list(
+    *,
+    rt: CliRuntime,
+    console: Console,
+    tenant_id: uuid.UUID,
+    agent_name: str | None,
+    as_json: bool,
+    texts: Path | None,
+    provider: bool,
+    target: str | None,
+) -> None:
+    """Read an operator inventory; prompts go only to a private file when requested."""
+    if target is not None and (not provider or target not in PROVIDERS):
+        raise UserFacingError("Use --to with --provider and name an available backend.")
+    async with rt.sessionmaker() as session:
+        tenant = await get_tenant(session, tenant_id)
+        if tenant is None:
+            raise UserFacingError("Workspace not found.")
+        rows = [
+            row
+            for row in await list_routines_for_tenant(session, tenant_id=tenant_id)
+            if agent_name is None or row.agent_name == agent_name
+        ]
+        rows.sort(key=lambda row: str(row.id))
+        result: list[dict[str, str | bool | None]] = []
+        for row in rows:
+            item = {
+                "id": str(row.id),
+                "name": row.name,
+                "agent": row.agent_name,
+                "enabled": row.enabled,
+                "private": row.private,
+                "destination_kind": row.destination_kind,
+                "schedule": row.cron_expr,
+                "timezone": row.timezone,
+                "owner_id": row.created_by_user_id,
+                "next_fire_at": row.next_fire_at.isoformat() if row.next_fire_at else None,
+            }
+            if provider:
+                item["provider"] = await routine_fire_provider(
+                    session, row, platform=tenant.platform
+                )
+                if target is not None:
+                    item["proposed_provider"] = await routine_fire_provider(
+                        session,
+                        row,
+                        platform=tenant.platform,
+                        agent_provider=target,
+                    )
+            result.append(item)
+        if texts is not None:
+            write_private_json(
+                texts,
+                [
+                    {**item, "trigger_message": row.trigger_message}
+                    for item, row in zip(result, rows, strict=True)
+                ],
+            )
+    if as_json:
+        console.print(json.dumps(result, indent=2, default=str), markup=False, highlight=False)
+    else:
+        for item in result:
+            console.print("  ".join(f"{key}: {value}" for key, value in item.items()), markup=False)
+        console.print(f"{len(result)} routine(s)", markup=False)
+
+
+@routines_app.command("list")
+def list_command(
+    tenant: Annotated[uuid.UUID, typer.Option("--tenant")],
+    agent: Annotated[str | None, typer.Option("--agent")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    texts: Annotated[Path | None, typer.Option("--texts")] = None,
+    provider: Annotated[bool, typer.Option("--provider")] = False,
+    to: Annotated[str | None, typer.Option("--to")] = None,
+) -> None:
+    """List saved routines; write their trigger text only with --texts FILE."""
+    console = Console(highlight=False)
+
+    async def work() -> None:
+        async with build_runtime(load_settings()) as rt:
+            await run_list(
+                rt=rt,
+                console=console,
+                tenant_id=tenant,
+                agent_name=agent,
+                as_json=as_json,
+                texts=texts,
+                provider=provider,
+                target=to,
+            )
+
+    run_cli(work(), console=console)
 
 
 @routines_app.command("create")
