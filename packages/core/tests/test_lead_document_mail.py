@@ -172,7 +172,7 @@ def _main_text(raw: str) -> str:
         ("alternative_only_amp", True),
         ("inline_pdf", True),
         ("inline_image", False),
-        ("missing_image", False),
+        ("missing_image", True),
         ("generic_image", False),
         ("unnamed_generic", True),
         ("truncated", True),
@@ -365,16 +365,67 @@ def test_doubtful_part_headers_always_hold(
     assert decoded.has_unread_part_to_hold
 
 
-_HOLD_HEADER_ACCESSORS = {
-    "get_filename",
-    "get_content_type",
-    "get_content_maintype",
-    "get_content_disposition",
-    "get_param",
-    "get_params",
-    "get_all",
-    "raw_items",
-    "get",
+@pytest.mark.parametrize(
+    ("container", "part_headers", "expected_kind"),
+    [
+        pytest.param(
+            "digest",
+            'Content-Disposition: inline; filename="photo.png"',
+            "message/rfc822",
+            id="named_digest_child_with_picture_suffix",
+        ),
+        pytest.param(
+            "alternative",
+            "Content-Type: text/x-amp-html\nContent-Disposition: attachment (c)",
+            "text/x-amp-html",
+            id="attachment_with_trailing_comment",
+        ),
+        pytest.param(
+            "alternative",
+            "Content-Type: text/x-amp-html\nContent-Disposition: (c) attachment",
+            "text/x-amp-html",
+            id="attachment_with_leading_comment",
+        ),
+        pytest.param(
+            "alternative",
+            "Content-Type: text/x-amp-html\nContent-Disposition: form-data",
+            "text/x-amp-html",
+            id="form_data_text_alternative",
+        ),
+        pytest.param(
+            "digest",
+            "",
+            "message/rfc822",
+            id="unnamed_digest_child_kind",
+        ),
+    ],
+)
+def test_effective_part_view_and_hold_agree(
+    container: str, part_headers: str, expected_kind: str
+) -> None:
+    first = "" if container == "digest" else "--outer\nContent-Type: text/plain\n\nReadable copy\n"
+    body = (
+        "From: Other <other@example.test>\n\nUnread forwarded message"
+        if container == "digest"
+        else "Unread alternative"
+    )
+    raw = (
+        "From: Person <person@example.test>\nTo: sales@example.test\n"
+        f"MIME-Version: 1.0\nContent-Type: multipart/{container}; boundary=outer\n\n"
+        f"{first}--outer\n{part_headers}\n\n{body}\n--outer--\n"
+    )
+    encoded = base64.urlsafe_b64encode(raw.encode()).decode()
+    decoded = decode_email(encoded)
+    assert decoded.text == _main_text(encoded)
+    assert decoded.has_unread_part_to_hold
+    assert len(decoded.attachments) == 1
+    assert decoded.attachments[0].kind == expected_kind
+
+
+_MESSAGE_NAMES = {"part", "child", "message_child", "message", "single", "mail"}
+_ALLOWED_MESSAGE_READS = {
+    ("decode_email",): {"items", "get_all", "get"},
+    ("decode_email", "collect"): {"is_multipart", "get_payload", "get_content_charset"},
 }
 
 
@@ -389,32 +440,21 @@ def _hold_accessor_violations(source: str) -> list[tuple[str, str, int]]:
             self.generic_visit(node)
             self.functions.pop()
 
-        def visit_Call(self, node: ast.Call) -> None:
-            if isinstance(node.func, ast.Attribute) and node.func.attr in _HOLD_HEADER_ACCESSORS:
-                self._record(node.func.value, node.func.attr, node.lineno)
-            self.generic_visit(node)
-
         def visit_Attribute(self, node: ast.Attribute) -> None:
-            if node.attr == "defects":
-                self._record(node.value, node.attr, node.lineno)
+            if isinstance(node.value, ast.Name) and node.value.id in _MESSAGE_NAMES:
+                self._record(node.attr, node.lineno)
             self.generic_visit(node)
 
-        def _record(self, receiver: ast.expr, accessor: str, line: int) -> None:
+        def visit_Subscript(self, node: ast.Subscript) -> None:
+            if isinstance(node.value, ast.Name) and node.value.id in _MESSAGE_NAMES:
+                self._record("[]", node.lineno)
+            self.generic_visit(node)
+
+        def _record(self, accessor: str, line: int) -> None:
             # _pruned_from_text is the decoder's existing text-pruning path.
             if self.functions and self.functions[-1] in {"_part_hold_facts", "_pruned_from_text"}:
                 return
-            if (
-                accessor == "get"
-                and isinstance(receiver, ast.Name)
-                and receiver.id == "_IGNORED_PART_TYPES"
-            ):
-                return
-            # Outer-message headers are unrelated to the part-hold rule.
-            if (
-                self.functions == ["decode_email"]
-                and isinstance(receiver, ast.Name)
-                and receiver.id == "message"
-            ):
+            if accessor in _ALLOWED_MESSAGE_READS.get(tuple(self.functions), set()):
                 return
             self.violations.append((".".join(self.functions), accessor, line))
 
@@ -428,14 +468,24 @@ def test_part_hold_header_accessors_have_one_reader() -> None:
     assert _hold_accessor_violations(source) == []
 
 
-def test_part_hold_accessor_contract_detects_an_added_reader() -> None:
+@pytest.mark.parametrize(
+    ("expression", "accessor"),
+    [
+        ("part.get_filename()", "get_filename"),
+        ('part["Content-Type"]', "[]"),
+        ("part.is_attachment()", "is_attachment"),
+    ],
+)
+def test_part_hold_accessor_contract_detects_an_added_reader(
+    expression: str, accessor: str
+) -> None:
     source = (Path(__file__).parents[1] / "daimon/core/lead_source.py").read_text()
     marker = '    """Decide from the complete MIME facts, before shortening names for display."""'
     assert marker in source
-    changed = source.replace(marker, marker + "\n    part.get_filename()", 1)
+    changed = source.replace(marker, marker + f"\n    {expression}", 1)
     assert any(
-        function == "_part_counts_for_hold" and accessor == "get_filename"
-        for function, accessor, _ in _hold_accessor_violations(changed)
+        function == "_part_counts_for_hold" and found == accessor
+        for function, found, _ in _hold_accessor_violations(changed)
     )
 
 
@@ -457,7 +507,7 @@ def test_every_ignored_type_and_suffix_pair_is_consistent() -> None:
         for suffix in suffixes:
             assert not counts(kind, f"file{suffix}")
             assert not counts("application/octet-stream", f"file{suffix}")
-            assert not counts("", f"file{suffix}")
+            assert counts("", f"file{suffix}")
             assert counts("application/pdf", f"file{suffix}")
     assert counts("application/octet-stream", None)
 

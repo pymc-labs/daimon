@@ -18,7 +18,7 @@ _PROVIDER_ACCOUNT_SENDERS = frozenset(
 
 
 # A declared type and file suffix agree only within one row. The same suffixes
-# admit generic octet-stream and missing types; all other unknown types count.
+# admit generic octet-stream; a missing type cannot establish a pair.
 _IGNORED_PART_TYPES: dict[str, tuple[str, ...]] = {
     "image/png": (".png",),
     "image/jpeg": (".jpg", ".jpeg"),
@@ -69,7 +69,8 @@ class _PartHoldFacts:
     declared_type: str
     disposition: str
     report_type: str
-    display_kind: str
+    effective_type: str
+    effective_disposition: str
     doubtful: bool
 
 
@@ -81,8 +82,12 @@ def _part_hold_facts(part: Message) -> _PartHoldFacts:
         value for name, value in raw_headers if name == "content-disposition"
     )
     doubtful = bool(part.defects) or len(content_types) > 1 or len(content_dispositions) > 1
-    for header in ("content-type", "content-disposition"):
-        doubtful |= any(bool(getattr(value, "defects", ())) for value in part.get_all(header, []))
+    parsed_headers = {
+        header: tuple(part.get_all(header, []))
+        for header in ("content-type", "content-disposition")
+    }
+    for values in parsed_headers.values():
+        doubtful |= any(bool(getattr(value, "defects", ())) for value in values)
 
     names: list[str] = []
     report_type = ""
@@ -104,18 +109,31 @@ def _part_hold_facts(part: Message) -> _PartHoldFacts:
                 if header == "content-type" and key == "report-type" and not report_type:
                     report_type = str(value).casefold()
 
+    declared_type = content_types[0].partition(";")[0].strip().casefold() if content_types else ""
+    disposition = (
+        content_dispositions[0].partition(";")[0].strip().casefold() if content_dispositions else ""
+    )
+    effective_type = part.get_content_type().casefold()
+    effective_disposition = (part.get_content_disposition() or "").casefold()
+    parsed_disposition = (
+        str(
+            getattr(parsed_headers["content-disposition"][0], "content_disposition", "") or ""
+        ).casefold()
+        if parsed_headers["content-disposition"]
+        else ""
+    )
+    doubtful |= bool(content_types) and declared_type != effective_type
+    doubtful |= disposition != effective_disposition or disposition != parsed_disposition
+
     return _PartHoldFacts(
         content_types=content_types,
         content_dispositions=content_dispositions,
         names=tuple(names),
-        declared_type=content_types[0].partition(";")[0].strip().casefold()
-        if content_types
-        else "",
-        disposition=content_dispositions[0].partition(";")[0].strip().casefold()
-        if content_dispositions
-        else "",
+        declared_type=declared_type,
+        disposition=disposition,
         report_type=report_type,
-        display_kind=part.get_content_type() if content_types else "",
+        effective_type=effective_type,
+        effective_disposition=effective_disposition,
         doubtful=doubtful,
     )
 
@@ -135,7 +153,7 @@ def _part_counts_for_hold(
 
     kind = facts.declared_type
     names = tuple(name.casefold() for name in facts.names)
-    if kind in {"", "application/octet-stream"}:
+    if kind == "application/octet-stream":
         return not names or any(
             not any(
                 name.endswith(suffix)
@@ -188,7 +206,7 @@ def decode_email(raw: str) -> EmailEvidence:
         name = facts.names[0] if facts.names else None
         item = EmailAttachment(
             name=" ".join(str(name).split())[:255] if name else None,
-            kind=facts.display_kind,
+            kind=facts.effective_type,
         )
         attachments.append(item)
         return counts
@@ -223,7 +241,7 @@ def decode_email(raw: str) -> EmailEvidence:
                         not child_facts.doubtful
                         and child_facts.declared_type.startswith("text/")
                         and not child_facts.names
-                        and child_facts.disposition != "attachment"
+                        and child_facts.effective_disposition in {"", "inline"}
                     )
                     for child_facts, _, counts in results
                 )
