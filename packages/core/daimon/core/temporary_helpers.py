@@ -328,7 +328,7 @@ def _tools_here(admission: Admission) -> list[dict[str, Any]]:
 
 def _reply_tools(deps: TurnDeps, admission: Admission) -> list[Tool]:
     """The toolsets `admission`'s own reply runs; a record its provider keeps may list none, and
-    then runs its host's. None at all when that can't be told."""
+    then runs its host's. No tools when that can't be told."""
     from daimon.core.mux_backend import resource_scope
     from daimon.core.mux_compat import source_agent_record
     from daimon.core.turn.runtime_manifest import hosted_spec
