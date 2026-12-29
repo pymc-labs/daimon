@@ -107,6 +107,10 @@ CASES: dict[str, dict[str, Any]] = {
         "triggers": [{"id": "m", "kind": "mention", "channels": ["111"]}],
         "settings": _off("workflow_mentions"),
     },
+    "messages_off": {
+        "triggers": [{"id": "m", "kind": "message", "channels": ["111"]}],
+        "settings": _off("workflow_messages"),
+    },
     "webhooks_off": {
         "triggers": [{"id": "h", "kind": "webhook"}],
         "settings": _off("workflow_webhooks"),

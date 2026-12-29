@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 from daimon.core.workflows.spec import (
+    can_spend,
     dump_spec,
     parse_duration,
     parse_spec,
@@ -84,3 +85,30 @@ def test_nested_properties_required_and_spend_cap_parse_and_are_checked() -> Non
     mention = {"id": "m", "kind": "mention", "channels": ["C1"], "spend_cap_usd": 5}
     document = copy.deepcopy(SEEDS[0]) | {"triggers": [mention]}
     assert parse_spec(document).triggers is not None, "a mention trigger takes a spend cap"
+
+
+POLL = {"agent": "helper", "tool": "x/y", "every": "5m", "until": "true"}
+
+
+@pytest.mark.parametrize(
+    ("node", "spends"),
+    [
+        ({"kind": "approval", "approvers": ["owner"], "next": "f"}, False),
+        ({"kind": "wait", "for": "1h", "next": "f"}, False),
+        ({"kind": "wait", "poll": POLL, "next": "f"}, True),
+        ({"kind": "code", "source": "pass", "next": "f"}, True),
+        (
+            {
+                "kind": "for_each",
+                "items": "${{ [] }}",
+                "next": "f",
+                "do": {"kind": "agent", "instructions": "x"},
+            },
+            True,
+        ),
+    ],
+)
+def test_a_spec_spends_only_through_a_step_that_costs(node: dict[str, Any], spends: bool) -> None:
+    nodes = {"a": node, "f": {"kind": "finish"}}
+    document = {"schema": "daimon.workflow/v1", "name": "T", "start": "a", "nodes": nodes}
+    assert can_spend(parse_spec(document)) is spends, node

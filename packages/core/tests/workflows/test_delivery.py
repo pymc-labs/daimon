@@ -15,7 +15,7 @@ from cryptography.fernet import Fernet
 from daimon.core._models import WorkflowDelivery
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.config import DirectMessagePolicy, WebSettings
-from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
+from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once, run_poller
 from daimon.core.errors import UserFacingError
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import IntakeConfig, IntakePolicy
@@ -46,9 +46,10 @@ from daimon.core.workflows.delivery import (
 from daimon.core.workflows.engine import RunFacts
 from daimon.core.workflows.spec import parse_spec
 from daimon.testing.factories import make_account, make_platform_principal
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.workflows import NOW, World, make_world
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 DIGEST: dict[str, Any] = {
@@ -122,6 +123,85 @@ async def test_a_finish_queues_its_post_and_the_shared_poller_settles_it(
     assert await poll_once(world.sm, platform="slack", post=JobPoster(routine), now=NOW) == 0, (
         "an adapter without a workflow poster leaves workflow posts alone"
     )
+
+
+async def test_a_queued_post_wakes_the_poller(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine
+) -> None:
+    world = await make_world(db_session, _digest("home"), "t", platform="slack", home="C0HOME")
+    world.sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    posted: asyncio.Queue[str] = asyncio.Queue()
+
+    async def routine(row: RoutineRow) -> DeliveryOutcome:
+        raise AssertionError("no routine is due")
+
+    async def workflow(row: DeliveryRow) -> DeliveryOutcome:
+        posted.put_nowait(row.payload["text"])
+        return DeliveryOutcome(status="delivered")
+
+    poster = JobPoster(routine, workflow)
+    # An interval no test waits out: only the queued post can start the next round.
+    poller = asyncio.create_task(
+        run_poller(
+            world.sm, platform="slack", post=poster, should_stop=lambda: False, interval_s=3600
+        )
+    )
+    try:
+        async with hang_limit("the queued posts"):
+            while not await _listens(world):
+                await asyncio.sleep(0)
+            for n in (1, 2):
+                await world.run(inputs={"n": n})
+                assert await posted.get() == f"Count: {n}"
+    finally:
+        poller.cancel()
+        await asyncio.gather(poller, return_exceptions=True)
+
+
+async def _listens(world: World) -> bool:
+    async with world.sm() as s:
+        found = await s.scalar(
+            text(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+                " AND query LIKE 'LISTEN%workflow_posts%'"
+            )
+        )
+        return bool(found)
+
+
+async def test_a_machine_started_runs_lost_results_tell_the_owner_once_a_day(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, _digest("home"), "t", platform="slack", home="C0HOME")
+
+    async def routine(row: RoutineRow) -> DeliveryOutcome:
+        raise AssertionError("no routine is due")
+
+    async def lost(row: DeliveryRow) -> DeliveryOutcome:
+        return DeliveryOutcome(status="skipped", note="channel_archived")
+
+    async def notices(kind: str) -> int:
+        """The notices after two more runs of a `kind` trigger lost their results."""
+        for n in (1, 2):
+            await world.run(inputs={"n": n}, trigger_kind=kind)
+        await poll_once(world.sm, platform="slack", post=JobPoster(routine, lost), now=NOW)
+        return len(await world.delivery_notes("notice"))
+
+    assert await notices("webhook") == 1, "one a day, however many runs"
+    assert await notices("manual") == 3, "a person's run is told each time"
+
+
+async def test_a_reaction_with_no_message_to_go_on_skips(db_session: AsyncSession) -> None:
+    deliver = {"to": "origin", "react": "🐢"}
+    world = await make_world(db_session, {"f": {"kind": "finish", "deliver": deliver}}, "f")
+    origin = {"platform": "discord", "channel": "1", "thread": None, "message": "2"}
+    for kw in ({}, {"origin": origin, "mode": "test"}, {"origin": origin}):
+        await world.run(**kw)
+    assert [(r.status, r.note) for r in await _rows(world)] == [
+        ("skipped", "nothing_to_post"),
+        ("skipped", "nothing_to_post"),
+        ("pending", None),
+    ], "a run no message started and a test run put nothing in chat"
 
 
 @pytest.mark.fresh_schema
@@ -561,7 +641,7 @@ async def test_threads_and_mention_channels_are_asked_about_as_they_run(
     )
     assert found.errors == [], found
     assert found.warnings == [
-        "Mentions in C0LISTEN may not reach Daimon: Daimon isn't in C0LISTEN."
+        "Messages in C0LISTEN may not reach Daimon: Daimon isn't in C0LISTEN."
     ]
 
 

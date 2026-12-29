@@ -79,6 +79,7 @@ from daimon.core.workflows.spec import (
     Spec,
     WebhookTrigger,
     WorkflowNode,
+    can_spend,
     dump_spec,
     parse_spec,
     same_steps,
@@ -246,15 +247,15 @@ _STRICTNESS = {"allow": 0, "ask": 1, "deny": 2}
 
 
 def _rule_channels(spec: object) -> list[str | None]:
-    """Where a run reads its agents' tool rules: agent-wide, home, and each mention channel
-    (a mention run's origin, `action_step._origin_channel`)."""
+    """Where a run reads its agents' tool rules: agent-wide, home, and each channel a mention
+    or message trigger names (the run's origin, `action_step._origin_channel`)."""
     raw = obj(spec)
     home = obj(raw.get("home")).get("channel")
     found: list[str | None] = [None, home if isinstance(home, str) else None]
     triggers = raw.get("triggers")
     for trigger in cast("list[object]", triggers) if isinstance(triggers, list) else []:
         channels = obj(trigger).get("channels")
-        if obj(trigger).get("kind") == "mention" and isinstance(channels, list):
+        if obj(trigger).get("kind") in ("mention", "message") and isinstance(channels, list):
             found += [c for c in cast("list[object]", channels) if isinstance(c, str)]
     return list(dict.fromkeys(found))
 
@@ -460,10 +461,14 @@ async def publish_checks(
         warnings += await _access_warnings(session, homed, spec, catalog, maker)
         home = place.workflow.home_channel_id
         if (
-            block := await spend_block(
-                session, env.settings, tenant.id, tenant.platform, home, by, now=env.now
+            can_spend(spec)
+            and (
+                block := await spend_block(
+                    session, env.settings, tenant.id, tenant.platform, home, by, now=env.now
+                )
             )
-        ) is not None:
+            is not None
+        ):
             warnings.append(Refusal(block.reason, f"Runs wait for now: {block.message}"))
         if probe:
             errors += await _environment_refusals(env, spec)

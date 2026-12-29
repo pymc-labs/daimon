@@ -30,7 +30,7 @@ from daimon.core.workflows.clock import add_duration
 from daimon.core.workflows.expressions import ExpressionError, evaluate, render
 from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.runs import Sessions
-from daimon.core.workflows.spec import CallTrigger, Spec, parse_spec
+from daimon.core.workflows.spec import CallTrigger, Spec, can_spend, parse_spec
 from daimon.core.workflows.taint import UNTRUSTED_TRIGGERS
 from pydantic import JsonValue, ValidationError
 from sqlalchemy import func, select
@@ -200,7 +200,7 @@ async def _over_cap(
 
 
 #: Trigger kinds behind their own feature flag (`WorkflowFeatures` field).
-_FEATURE_OF: Final = {"poll": "polls", "mention": "mentions"}
+_FEATURE_OF: Final = {"poll": "polls", "mention": "mentions", "message": "messages"}
 
 
 async def _start_one(
@@ -266,6 +266,7 @@ async def _start_one(
     if (
         not event.test
         and trigger.kind in UNTRUSTED_TRIGGERS
+        and can_spend(spec)
         and await _over_cap(session, trigger, config, spec, now)
     ):
         return "spend_cap"
@@ -291,7 +292,7 @@ async def _start_one(
             inputs=inputs,
             mode="test" if event.test else "live",
             untrusted_inputs=trigger.kind in UNTRUSTED_TRIGGERS,
-            origin=_origin(payload) if trigger.kind == "mention" else None,
+            origin=_origin(payload) if trigger.kind in ("mention", "message") else None,
         ),
         now=now,
     )

@@ -63,6 +63,7 @@ from daimon.core.workflows.graph import (
 from daimon.core.workflows.lanes import FRESH, agent_of, lane_skills
 from daimon.core.workflows.people import names_person
 from daimon.core.workflows.spec import (
+    MACHINE_TRIGGERS,
     MAX_AGENT_TIMEOUT,
     MAX_CODE_TIMEOUT,
     MAX_DEADLINE,
@@ -79,6 +80,7 @@ from daimon.core.workflows.spec import (
     FinishNode,
     ForEachNode,
     MentionTrigger,
+    MessageTrigger,
     PollTrigger,
     PostNode,
     ScheduleTrigger,
@@ -90,6 +92,7 @@ from daimon.core.workflows.spec import (
     WorkflowNode,
     WriteScope,
     business_days,
+    can_spend,
     node_hash,
     parse_duration,
     parse_spec,
@@ -150,8 +153,6 @@ _ROOTS: Final[dict[str, frozenset[str]]] = {
 _NO_FILES: Final = frozenset({"transform", "branch", "wait", "post", "finish"})
 #: Step kinds a failure can retry; others never fail in a way that retries.
 _RETRIED: Final = frozenset({"agent", "code", "action", "post"})
-#: Trigger kinds no person starts: `triggered_by` names nobody for a run they start.
-_MACHINE: Final = frozenset({"schedule", "webhook", "event", "poll"})
 _OUTPUTS_PATH: Final = re.compile(r"(?<!/mnt/session/)(?<![\w-])outputs/")
 _MOVING: Final = frozenset({("workflow", "state"), ("workflow", "last_run")})
 #: The daily limit of a trigger that names none (`triggers.DEFAULT_SPEND_CAP_USD`).
@@ -169,6 +170,8 @@ _PLACE_WORDS: Final = frozenset({"home", "origin", "owner", "run_as"})
 _DM: Final = re.compile(r"owner|run_as|person:\S.*|\$\{\{.+\}\}")
 _MENTION: Final = re.compile(r"(person|role):\S.*|\$\{\{.+\}\}")
 
+#: Triggers whose `inputs` map what started the run.
+_Mapped = WebhookTrigger | EventTrigger | MentionTrigger | MessageTrigger | PollTrigger
 Severity = Literal["error", "warning"]
 RuleClass = Literal["U", "S", "W"]
 GrantKind = Literal[
@@ -925,7 +928,9 @@ def _is_path(text: str) -> bool:
 def _check_deliver(spec: Spec, node_id: str, deliver: Deliver, report: _Report) -> None:
     if deliver.to == "home" and spec.home is None:
         report.error("no_home", "Delivery to home needs a home channel", node_id)
-    if deliver.to == "origin" and spec.home is None:
+    if deliver.react is not None:
+        _check_react(spec, node_id, deliver, report)
+    elif deliver.to == "origin" and spec.home is None:
         report.warn("no_home", "A run that no chat message started delivers home", node_id)
     for target in deliver.also or []:
         if not _DM.fullmatch(target):
@@ -939,6 +944,19 @@ def _check_deliver(spec: Spec, node_id: str, deliver: Deliver, report: _Report) 
     _check_templated(spec, node_id, deliver, report)
     if isinstance(deliver.files, list) and len(deliver.files) > MAX_FILES:
         report.warn("too_many_files", f"A post carries at most {MAX_FILES} files", node_id)
+
+
+def _check_react(spec: Spec, node_id: str, deliver: Deliver, report: _Report) -> None:
+    """A reaction goes on the message that started the run, and is all the step does."""
+    others = {"message", "files", "thread", "also", "mention", "as_agent"}
+    if deliver.to != "origin" or deliver.model_dump(include=others, exclude_none=True):
+        report.error("react_shape", "A reaction goes to origin and carries nothing else", node_id)
+    if not any(isinstance(t, MentionTrigger | MessageTrigger) for t in spec.triggers or []):
+        report.error(
+            "react_no_message",
+            "A reaction needs a mention or message trigger: it goes on that message",
+            node_id,
+        )
 
 
 def _check_templated(spec: Spec, node_id: str, deliver: Deliver, report: _Report) -> None:
@@ -1293,7 +1311,12 @@ def _check_writes(spec: Spec, node_id: str, node: AgentNode, report: _Report) ->
     if isinstance(node.tools, list) and (off := set(_ruled(node)) - set(node.tools)):
         report.error("unknown_tool", f"This step does not use {', '.join(sorted(off))}", node_id)
     kinds = [t.kind for t in spec.triggers or []]
-    if node.can_ask and node.ask_in in (None, "dm") and kinds and all(k in _MACHINE for k in kinds):
+    if (
+        node.can_ask
+        and node.ask_in in (None, "dm")
+        and kinds
+        and all(k in MACHINE_TRIGGERS for k in kinds)
+    ):
         message = "Nobody starts these runs, so a question goes to the owner by DM"
         report.warn("ask_owner_only", message, node_id)
     review = node.review if isinstance(node.review, list) else []
@@ -1397,7 +1420,7 @@ def _check_approvers(
     kinds = [t.kind for t in spec.triggers] if spec.triggers else ["manual"]
     for token in approvers:
         _check_person(token, node_id, report)
-    if "triggered_by" in approvers and kinds and all(k in _MACHINE for k in kinds):
+    if "triggered_by" in approvers and kinds and all(k in MACHINE_TRIGGERS for k in kinds):
         report.error(
             "approver_triggered_by",
             "No person starts this workflow's runs, so no one is the one who started it",
@@ -1614,10 +1637,10 @@ def _check_triggers(
 ) -> None:
     run_budget = (spec.limits and spec.limits.budget_usd) or budget
     for trigger in spec.triggers or []:
-        if isinstance(trigger, WebhookTrigger | EventTrigger | MentionTrigger | PollTrigger):
+        if isinstance(trigger, _Mapped):
             _check_mapping(spec, trigger, report)
             cap = trigger.spend_cap_usd or _DEFAULT_SPEND_CAP_USD
-            if run_budget >= cap:
+            if can_spend(spec) and run_budget >= cap:
                 report.warn(
                     "spend_cap",
                     f"A run may spend {fmt_usd(run_budget)}, the whole {fmt_usd(cap)} "
@@ -1628,6 +1651,8 @@ def _check_triggers(
                 _check_schedule(spec, trigger, now, report)
             case MentionTrigger() if not trigger.channels and not trigger.match:
                 report.error("mention_shape", "A mention trigger needs channels or a match")
+            case MessageTrigger() if not trigger.channels and not trigger.match:
+                report.error("message_shape", "A message trigger needs channels or a match")
             case PollTrigger():
                 _check_poll(None, trigger.agent, trigger.tool, trigger.every, catalog, report)
                 paths = [trigger.items or ".", trigger.key, *(trigger.watch or [])]
@@ -1641,7 +1666,7 @@ def _check_triggers(
 
 def _check_mapping(
     spec: Spec,
-    trigger: WebhookTrigger | EventTrigger | MentionTrigger | PollTrigger,
+    trigger: _Mapped,
     report: _Report,
 ) -> None:
     """A trigger's inputs mapping gives the keys the workflow takes, and every required one."""
@@ -1655,7 +1680,9 @@ def _check_mapping(
                 "unmapped_webhook",
                 f"Trigger {trigger.id} has no inputs mapping, so the payload is the inputs",
             )
-        elif isinstance(trigger, MentionTrigger) and set(schema.properties) - {"message", "thread"}:
+        elif isinstance(trigger, MentionTrigger | MessageTrigger) and (
+            set(schema.properties) - {"message", "thread"}
+        ):
             report.error(
                 "unmapped_mention",
                 f"Trigger {trigger.id} needs an inputs mapping: a message gives only "
@@ -1684,7 +1711,7 @@ def _check_channels(spec: Spec, platform: str | None, report: _Report) -> None:
         return
     named: list[tuple[str | None, str]] = [(None, spec.home.channel)] if spec.home else []
     for trigger in spec.triggers or []:
-        if isinstance(trigger, MentionTrigger):
+        if isinstance(trigger, MentionTrigger | MessageTrigger):
             named += [(None, c) for c in trigger.channels or []]
     named += [(None, d) for d in spec.destinations or [] if not d.startswith("person:")]
     for node_id, node in spec.nodes.items():
@@ -1708,10 +1735,15 @@ def _check_platform(spec: Spec, platform: str | None, report: _Report) -> None:
     messages, which find the person through the home channel's team."""
     limits = PLATFORM_LIMITS.get(platform or "")
     dms = False
+    elsewhere = platform not in (None, "discord")
+    if elsewhere and any(isinstance(t, MessageTrigger) for t in spec.triggers or []):
+        report.error("platform_limit", "Message triggers work only on Discord")
     for node_id, node in spec.nodes.items():
         inner = node.do if isinstance(node, ForEachNode) else node
         deliver = inner.deliver if isinstance(inner, FinishNode) else inner
         if isinstance(deliver, Deliver):
+            if elsewhere and deliver.react is not None:
+                report.error("platform_limit", "Reactions work only on Discord", node_id)
             dms = dms or bool(deliver.also) or deliver.to.startswith(("owner", "run_as", "person:"))
         if isinstance(inner, AgentNode):
             dms = dms or bool(inner.can_ask and inner.ask_in in (None, "dm"))
@@ -2032,10 +2064,12 @@ def _worst_steps(spec: Spec) -> int:
 
 
 def _check_message_inputs(spec: Spec, report: _Report) -> None:
-    """A mention trigger's message text fed to an input that caps it short."""
+    """A mention or message trigger's message text fed to an input that caps it short."""
     fields = spec.inputs.properties if spec.inputs else {}
     for trigger in spec.triggers or []:
-        if not isinstance(trigger, MentionTrigger) or not isinstance(trigger.inputs, dict):
+        if not isinstance(trigger, MentionTrigger | MessageTrigger) or not isinstance(
+            trigger.inputs, dict
+        ):
             continue
         for name, value in trigger.inputs.items():
             cap = fields[name].max_length if name in fields else None
