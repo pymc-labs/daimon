@@ -584,8 +584,7 @@ async def decide_continuation(
         "job_finished",
         "confirmed_call",
     ) and any(
-        message.author_id == request.requester_external_user_id
-        and message.sent_at > row.created_at
+        message.author_id == request.requester_external_user_id and message.sent_at > row.created_at
         for message in recent_messages.items
     ):
         return ContinuationDecision(action="skip_superseded")
