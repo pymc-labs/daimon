@@ -21,6 +21,16 @@ daimon.core.routine_approval.approval_for
 # read (Spaces, audience, access policy)
 daimon.core.door_private_execution.prepare_private_execution
 daimon.core.door_private_execution.read_private_execution_records
+daimon.core.door_private_execution.private_execution_port
+daimon.core.door_private_execution.HostedPrivateExecution.identify
+daimon.core.door_private_execution.HostedPrivateExecution.prepare
+daimon.core.door_private_execution.HostedPrivateExecution.records
+daimon.core.door_private_execution.HostedPrivateExecution.lock
+daimon.core.door_private_execution.HOSTED_PRIVATE_EXECUTION
+daimon.core.door_routine.prove_dm_routine
+daimon.core.mcp_auth.check_door_authority_fields
+daimon.core.door_selection.hosted_receiver_conflicts
+daimon.adapters.mcp.tools._live_asker._hosted_dm_fire
 daimon.core.door_comparison.private_memory_access_permitted
 daimon.core.spaces.decide
 daimon.core.spaces._may_use

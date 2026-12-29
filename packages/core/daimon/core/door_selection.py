@@ -47,7 +47,8 @@ from daimon.core.stores.thread_sessions import read_execution_mapping, thread_id
 from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
 from daimon_door import ToolKind, may_run_under_sitting, needs_exact_card
-from mux.profiles import MANAGED_AGENTS
+from mux.profiles import DAIMON_RECORD_PROVIDERS, MANAGED_AGENTS
+from mux.profiles.gemini import INLINE_REUSE
 from mux.profiles.selfhosted import LOOP
 from pydantic import BaseModel, TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -131,6 +132,41 @@ def routine_read_receivers(
 def personal_google(door: DoorSettings, tool: str) -> bool:
     """Recognize personal Google tools from the entry and the existing names."""
     return tool in PERSONAL_GOOGLE_TOOLS or door.from_apps.get(tool) in ("file", "facts")
+
+
+def unsupported_hosted_run_personal_google(
+    door: DoorSettings, tool: str, *, hosted_dm_run: bool
+) -> bool:
+    """The same personal-data refusal before a connection call and at the door."""
+    kind = dict(door.tools).get(tool)
+    return hosted_dm_run and (may_run_under_sitting(kind) or personal_google(door, tool))
+
+
+def hosted_saved_agent_allowed(
+    settings: Settings,
+    saved: BetaManagedAgentsAgent,
+    *,
+    tenant_id: uuid.UUID,
+    credential_agent_id: uuid.UUID,
+    record_agent_id: str,
+    record_agent_name: str,
+    provider: str | None,
+) -> bool:
+    """The saved hosted agent is the one the execution names and may relay receivers."""
+    return (
+        provider in DAIMON_RECORD_PROVIDERS
+        and saved.id == record_agent_id
+        and derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=record_agent_id)
+        == credential_agent_id
+        and saved_agent_matches(
+            saved,
+            tenant_id=tenant_id,
+            ma_agent_id=record_agent_id,
+            agent_name=record_agent_name,
+            provider=provider,
+        )
+        and relays_allow_receivers(settings, (server.url for server in saved.mcp_servers))
+    )
 
 
 def run_may_read(door: DoorSettings, tool: str) -> bool:
@@ -467,6 +503,34 @@ def door_conflicts(
         same_receiver_endpoint(address, url) is not False
         for address in (registration.local_url, registration.upstream_url, *other_receiver_urls)
         for url in urls
+    )
+
+
+def hosted_receiver_conflicts(
+    settings: Settings,
+    registration: DoorRegistration,
+    *,
+    saved: BetaManagedAgentsAgent,
+    provider: str,
+    connections: DoorConnections,
+) -> bool:
+    """The connection conflicts checked for hosted reads, whether live or a DM fire."""
+    root = settings.mcp.public_url
+    if root is None:
+        return True
+    normalize_name: Callable[[str], str] = str
+    if provider == INLINE_REUSE.provider:
+        from mux.drivers.gemini import native_server_name
+
+        normalize_name = native_server_name
+    return door_conflicts(
+        registration,
+        saved=saved,
+        servers=(),
+        tools=(),
+        connections=connections,
+        other_receiver_urls=(registration.for_session(str(root)).local_url,),
+        normalize_name=normalize_name,
     )
 
 
