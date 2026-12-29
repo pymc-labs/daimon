@@ -2397,6 +2397,121 @@ async def test_a_reply_past_its_spend_limit_is_stopped_by_the_host_guard(
     assert len(cancellations) == 1, "the harness turn is cancelled"
 
 
+async def test_an_older_harness_delivered_receipt_survives_the_released_fence(composed):
+    from daimon.core.turn import steering
+    from daimon.core.turn.hosted_io import SelfHostedTurnIO
+    from mux.contracts.actions import UserMessage
+    from mux.contracts.events import TextPart
+    from mux.state.lease import StaleFence
+
+    request, wire, _, _ = composed
+    wire.capabilities = ["steer"]  # This harness cannot report taken inputs.
+    prepared = await prepare_selfhosted(request)
+    sent = await prepared.backend.events.send(
+        SCOPE, prepared.session_ref, (UserMessage(content=(TextPart(text="first"),)),), key="first"
+    )
+    assert sent.turn_id is not None
+    wire.events.pop()
+
+    def input_receipt(call):
+        if call.url.path.endswith("/input"):
+            body = json.loads(call.content)
+            return httpx.Response(202, json={"input_id": body["input_id"], "state": "delivered"})
+        return None
+
+    wire.intercept = input_receipt
+
+    class Persistence:
+        async def record(self, session, event, *, source_key=None):
+            raise StaleFence("turn", 1)
+
+    io = SelfHostedTurnIO(
+        prepared.backend,
+        SCOPE,
+        prepared.session_ref,
+        persistence=Persistence(),
+        root_turn_id=sent.turn_id,
+    )
+    reply = steering.begin()
+    assert steering.bind("ann", prepared.session_ref.id, profile=PROFILE) is reply
+    reply.open(prepared.session_ref.id, io._steer, io._end)
+    assert await steering.offer(reply, "ann", "also this", "follow-up")
+    await steering.settle(reply)
+    assert await steering.took("follow-up")
+    assert not await steering.took("follow-up")
+
+
+@pytest.mark.parametrize("fallback_lost", [True, False])
+async def test_replay_records_a_taken_input_after_the_stream_is_lost(composed, fallback_lost):
+    from daimon.core.turn import steering
+    from daimon.core.turn.hosted_io import SelfHostedTurnIO
+    from mux.contracts.actions import UserMessage
+    from mux.contracts.events import TextPart, UserMessagePayload
+
+    request, wire, _, _ = composed
+    wire.capabilities = ["steer", "open_events"]
+    prepared = await prepare_selfhosted(request)
+    sent = await prepared.backend.events.send(
+        SCOPE, prepared.session_ref, (UserMessage(content=(TextPart(text="first"),)),), key="first"
+    )
+    assert sent.turn_id is not None
+    wire.events.pop()  # Keep the harness's first turn running for the follow-up.
+
+    def handle(call):
+        if call.url.path.endswith("/input"):
+            body = json.loads(call.content)
+            wire.events.append(
+                dict(
+                    seq=len(wire.events) + 1,
+                    session_id=prepared.session_ref.id,
+                    turn_id=sent.turn_id,
+                    at=datetime.now(UTC).isoformat(),
+                    type="user_input",
+                    data={"input_id": body["input_id"]},
+                )
+            )
+            return httpx.Response(202, json={"input_id": body["input_id"], "state": "queued"})
+        return None
+
+    wire.intercept = handle
+    recorded = {}
+    fallback = fallback_lost
+
+    class Persistence:
+        async def record(self, session, event, *, source_key=None):
+            nonlocal fallback
+            if event.id == "selfhosted:message:steer:follow-up" and fallback:
+                fallback = False  # The live stream and fallback write were lost.
+                raise ScopeViolation(session.id, "turn does not hold its binding's lease")
+            recorded.setdefault(source_key, event)
+
+    async def baseline(session, roots, after):
+        return (), True, 0
+
+    io = SelfHostedTurnIO(
+        prepared.backend,
+        SCOPE,
+        prepared.session_ref,
+        persistence=Persistence(),
+        root_turn_id=sent.turn_id,
+        baseline_loader=baseline,
+    )
+    reply = steering.begin()
+    assert steering.bind("ann", prepared.session_ref.id, profile=PROFILE) is reply
+    reply.open(prepared.session_ref.id, io._steer, io._end)
+    assert await steering.offer(reply, "ann", "also this", "follow-up")
+    assert len([e for e in recorded.values() if e.type == "user.message"]) == (
+        0 if fallback_lost else 1
+    )
+    await io.replay()
+    taken = [e for e in recorded.values() if e.type == "user.message"]
+    assert len(taken) == 1
+    payload = UserMessagePayload.model_validate(taken[0].payload)
+    assert [part.text for part in payload.content if isinstance(part, TextPart)] == ["also this"]
+    assert await steering.took("follow-up")
+    assert not await steering.took("follow-up")
+
+
 async def test_replay_pages_past_five_thousand_records_in_one_turn(composed, monkeypatch):
     from daimon.core.turn.hosted_io import SelfHostedTurnIO
     from daimon.core.turn.reducers import apply

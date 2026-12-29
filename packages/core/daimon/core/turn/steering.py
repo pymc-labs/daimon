@@ -81,15 +81,22 @@ class Reply:
         self._offers: dict[str, asyncio.Task[str | None]] = {}
         self._posts: dict[str, tuple[str, list[MediaBlockParam]]] = {}
         self._confirmed: set[str] = set()
+        self._confirmation_events: dict[str, asyncio.Event] = {}
 
     def confirm(self, key: str) -> None:
         """The running turn journaled the harness's proof that it took this input."""
         if key in self._offers:
             self._confirmed.add(key)
+            self._confirmation_events[key].set()
+            _unsettled.pop(key, None)
             _hold(_taken, key, None)
 
     def confirmed(self, key: str) -> bool:
         return key in self._confirmed
+
+    def offered(self, key: str, state: str | None) -> bool:
+        """One answer for every exit: the running reply's proof wins over the receipt."""
+        return self.confirmed(key) or state in ("queued", "processed")
 
     def open(self, session: str, steer: Steer, end: End) -> None:
         """The backend can take steered messages from now on; only the session of the turn
@@ -127,6 +134,7 @@ class Reply:
             return None
         task = asyncio.get_running_loop().create_task(self._post(self._steer, text, key, load))
         self._offers[key] = task
+        self._confirmation_events[key] = asyncio.Event()
         return task
 
     async def _post(self, steer: Steer, text: str, key: str, load: Load | None) -> str | None:
@@ -155,12 +163,43 @@ class Reply:
         """Close, then record each offer the backend delivered; one still waiting ends the
         turn, so its answer becomes final. One undecided at the bound waits for `took`."""
         self._closed = True
-        offers = list(self._offers.items())
+        offers = [(key, task) for key, task in self._offers.items() if not self.confirmed(key)]
         for key, _ in offers:
             _hold(_unsettled, key, self)
-        firsts = await asyncio.gather(*(task for _, task in offers), return_exceptions=True)
-        for (key, _), first in zip(offers, firsts, strict=True):
-            await self.decide(key, first if isinstance(first, str | None) else "unknown")
+        try:
+            await asyncio.gather(*(self._settle_offer(key, task) for key, task in offers))
+        finally:
+            if (caller := asyncio.current_task()) is not None and caller.cancelling():
+                for key, task in offers:
+                    if not self.confirmed(key) and not task.done():
+                        task.cancel()
+
+    async def _settle_offer(self, key: str, task: asyncio.Task[str | None]) -> None:
+        confirmed = asyncio.create_task(self._confirmation_events[key].wait())
+        decision: asyncio.Task[None] | None = None
+        try:
+            done, _ = await asyncio.wait((task, confirmed), return_when=asyncio.FIRST_COMPLETED)
+            if confirmed in done:
+                return
+            try:
+                first = task.result()
+            except (Exception, asyncio.CancelledError):
+                first = "unknown"
+            decision = asyncio.create_task(self.decide(key, first))
+            done, _ = await asyncio.wait((decision, confirmed), return_when=asyncio.FIRST_COMPLETED)
+            if confirmed not in done:
+                await decision
+        except asyncio.CancelledError:
+            if not self.confirmed(key) and not task.done():
+                task.cancel()
+            raise
+        finally:
+            confirmed.cancel()
+            if decision is not None and not decision.done():
+                decision.cancel()
+            await asyncio.gather(
+                confirmed, *((decision,) if decision is not None else ()), return_exceptions=True
+            )
 
     async def decide(self, key: str, state: str | None) -> None:
         """Ask until the offer's answer is final; a resend of the same key is safe."""
@@ -242,19 +281,19 @@ async def offer(
 ) -> bool:
     """Whether the running reply took or holds the message (keyed `key`) for now; `load`
     reads the files it carries."""
-    task = reply.offer(person, text, key, load) if reply is not None else None
+    if reply is None:
+        return False
+    task = reply.offer(person, text, key, load)
     if task is None:
         return False
     try:
-        return await asyncio.shield(task) in ("queued", "processed") or (
-            reply is not None and reply.confirmed(key)
-        )
+        return reply.offered(key, await asyncio.shield(task))
     except asyncio.CancelledError:
         caller = asyncio.current_task()
         if not task.cancelled() or (caller is not None and caller.cancelling()):
             raise
         # Settling cut the offer short (its files still loading): the next reply takes it.
-        return False
+        return reply.offered(key, None)
 
 
 async def settle(reply: Reply | None) -> None:

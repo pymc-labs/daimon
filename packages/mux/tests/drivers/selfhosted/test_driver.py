@@ -322,18 +322,14 @@ async def test_request_needing_an_unlisted_capability_is_refused_before_sending(
 STEER = UserMessage(content=(TextPart(text="more"),), mode="steer")
 
 
-@pytest.mark.parametrize(
-    ("capabilities", "missing"),
-    [(("open_events",), ("steer",)), (("steer",), ("open_events",))],
-)
-async def test_steer_is_refused_unless_the_harness_lists_it(capabilities, missing):
-    fake = Harness("running", capabilities=capabilities)
+async def test_steer_is_refused_unless_the_harness_lists_it():
+    fake = Harness("running", capabilities=("open_events",))
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
         driver, session = await setup(client, fake)
         await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
         with pytest.raises(UnsupportedCapability) as refused:
             await driver.events.send(SCOPE, session.ref, [STEER], key="steer-1")
-    assert refused.value.missing == missing
+    assert refused.value.missing == ("steer",)
     assert fake.inputs == [], "nothing was sent"
 
 

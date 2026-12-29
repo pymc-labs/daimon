@@ -1,15 +1,19 @@
 """A message sent while a reply runs is answered once: taken by that reply, or by the next."""
 
 import asyncio
+from itertools import permutations
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 from daimon.core.dm_debounce import DmBurst
 from daimon.core.media.files import WorkspaceFile, kept
-from daimon.core.turn import steering
+from daimon.core.turn import selfhosted_state, steering
 from daimon.core.turn.hosted_io import HostedTurnIO, SelfHostedTurnIO
 from daimon.core.turn.thread_queue import HeldThreads, ThreadQueue
+from daimon.testing.hang_limit import hang_limit
+from mux.contracts.actions import UserMessage
+from mux.contracts.events import Event, TextPart, UserMessagePayload
 from mux.contracts.ids import ResourceRef, Scope
 from mux.contracts.receipts import SendReceipt
 from mux.errors import ProviderError, UnsupportedCapability
@@ -52,6 +56,185 @@ def running(harness: Harness, person: str = "ann") -> steering.Reply:
     assert steering.bind(person, "s", profile="selfhosted.loop") is reply
     reply.open("s", harness, harness.end)
     return reply
+
+
+def _offer_orders() -> list[tuple[str, bool, tuple[str, ...]]]:
+    orders = []
+    for route in ("stream", "replay", "none"):
+        for answer_lost in (False, True):
+            events = (
+                ("answer", "complete", "window")
+                if route == "none"
+                else ("answer", "taken", "complete", "window")
+            )
+            for order in permutations(events):
+                if order.index("complete") > order.index("window"):
+                    continue
+                if route != "none" and order.index("taken") > order.index("complete"):
+                    continue  # the turn's fence has ended; it cannot journal a new input
+                orders.append((route, answer_lost, order))
+    return orders
+
+
+@pytest.mark.parametrize(("route", "answer_lost", "order"), _offer_orders())
+async def test_generated_offer_orders_answer_once(route, answer_lost, order):
+    """Events use barriers; the reply's journal proof wins at every offer exit."""
+    entered, answer_gate, answered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    journal: dict[str, Event] = {}
+    ended = False
+
+    class Events:
+        def steer_key(self, session: ResourceRef, input_id: str) -> str | None:
+            return "m1" if input_id == "selfhosted:message:m1" else None
+
+    class Journal:
+        async def record(self, session: ResourceRef, event: Event, *, source_key=None) -> None:
+            journal.setdefault(source_key, event)
+
+    scope = Scope(tenant_id="t", account_id="a", principal_id="p", authorization_id="z")
+    session = ResourceRef(
+        id="s",
+        kind="session",
+        provider="selfhosted",
+        account_scope_id="t",
+        tenant_id="t",
+        account_id="a",
+    )
+    backend = SimpleNamespace(
+        events=Events(), capabilities=lambda: SimpleNamespace(profile_id="selfhosted.loop")
+    )
+    io = SelfHostedTurnIO(
+        cast(Any, backend), scope, session, persistence=cast(Any, Journal()), root_turn_id="root"
+    )
+    io._steer_messages["m1"] = UserMessage(content=(TextPart(text="also this"),), mode="steer")
+    input_event = selfhosted_state.message_event(
+        session, UserMessage(content=(), mode="steer"), "m1", cursor=None
+    ).model_copy(update={"turn_id": "root"})
+
+    async def send(text: str, key: str, media: Any) -> str:
+        entered.set()
+        await answer_gate.wait()
+        answered.set()
+        if ended:
+            raise ENDED
+        if answer_lost:
+            raise ConnectionError("harness answer lost")
+        return "processed"
+
+    async def end() -> None:
+        nonlocal ended
+        ended = True
+
+    reply = steering.begin()
+    assert steering.bind("ann", "s", profile="selfhosted.loop") is reply
+    reply.open("s", send, end)
+    offer_task = asyncio.create_task(steering.offer(reply, "ann", "also this", "m1"))
+    await entered.wait()
+    settle_task = None
+    for event in order:
+        if event == "answer":
+            answer_gate.set()
+            if (settle_task is None or not settle_task.done()) and not offer_task.done():
+                await answered.wait()
+            if route == "none" and order.index("answer") < order.index("window"):
+                await offer_task
+        elif event == "taken":
+            if route == "stream":
+                await io.accept_record(input_event)
+            else:
+                await io._record_event(input_event)  # replay's shared journal hook
+        elif event == "complete":
+            started = asyncio.Event()
+
+            async def close(started: asyncio.Event = started) -> None:
+                started.set()
+                await reply.settle()
+
+            settle_task = asyncio.create_task(close())
+            await started.wait()
+        else:
+            assert settle_task is not None
+            if not offer_task.done() and not settle_task.done():
+                settle_task.cancel()
+            async with hang_limit("the settle window to finish or cancel"):
+                await asyncio.gather(settle_task, return_exceptions=True)
+    assert settle_task is not None
+    offered = await offer_task
+    taken = await steering.took("m1")
+    assert not await steering.took("m1")
+    messages = [
+        UserMessagePayload.model_validate(value.payload)
+        for value in journal.values()
+        if value.type == "user.message"
+    ]
+    assert len(messages) == (0 if route == "none" else 1)
+    if route != "none":
+        assert [part.text for part in messages[0].content if isinstance(part, TextPart)] == [
+            "also this"
+        ]
+    if route != "none":
+        assert offered and taken
+    elif answer_lost or order.index("answer") > order.index("window"):
+        assert not offered and not taken
+    else:
+        assert offered and taken
+
+
+async def test_settle_finishes_when_an_in_flight_offer_is_confirmed():
+    entered, answer = asyncio.Event(), asyncio.Event()
+
+    async def send(text: str, key: str, media: Any) -> str:
+        entered.set()
+        await answer.wait()
+        return "processed"
+
+    async def end() -> None:
+        pass
+
+    reply = steering.begin()
+    assert steering.bind("ann", "s", profile="selfhosted.loop") is reply
+    reply.open("s", send, end)
+    offer_task = asyncio.create_task(steering.offer(reply, "ann", "also this", "m1"))
+    await entered.wait()
+    started = asyncio.Event()
+
+    async def settle() -> None:
+        started.set()
+        await reply.settle()
+
+    settle_task = asyncio.create_task(settle())
+    await started.wait()
+    async with hang_limit("confirmed offer settling without its lost answer"):
+        reply.confirm("m1")
+        await settle_task
+    assert not offer_task.done(), "settle must leave the confirmed offer in flight"
+    answer.set()
+    assert await offer_task
+    assert await steering.took("m1")
+    assert not await steering.took("m1")
+
+
+async def test_settle_stops_asking_when_a_queued_offer_is_confirmed():
+    ending, release_end = asyncio.Event(), asyncio.Event()
+
+    async def send(text: str, key: str, media: Any) -> str:
+        return "queued"
+
+    async def end() -> None:
+        ending.set()
+        await release_end.wait()
+
+    reply = steering.begin()
+    assert steering.bind("ann", "s", profile="selfhosted.loop") is reply
+    reply.open("s", send, end)
+    assert await steering.offer(reply, "ann", "also this", "m1")
+    settle_task = asyncio.create_task(reply.settle())
+    await ending.wait()
+    async with hang_limit("queued offer settling after the harness took it"):
+        reply.confirm("m1")
+        await settle_task
+    assert await steering.took("m1")
+    assert not await steering.took("m1")
 
 
 @pytest.mark.parametrize(

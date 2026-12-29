@@ -67,6 +67,29 @@ def _calls(node: ast.AST, name: str) -> list[ast.Call]:
     return found
 
 
+def test_live_and_replayed_taken_inputs_use_one_journal_hook() -> None:
+    tree = _tree(ROOT / "packages/core/daimon/core/turn/hosted_io.py")
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+
+    def method(cls: str, name: str) -> ast.AsyncFunctionDef:
+        return next(
+            node
+            for node in classes[cls].body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == name
+        )
+
+    for route in ("accept_record", "replay"):
+        assert _calls(method("HostedTurnIO", route), "_record_event")
+        assert not _calls(method("HostedTurnIO", route), "record")
+    assert not any(
+        isinstance(node, ast.AsyncFunctionDef) and node.name == "accept_record"
+        for node in classes["SelfHostedTurnIO"].body
+    )
+    hook = method("SelfHostedTurnIO", "_record_event")
+    assert _calls(hook, "_record_event")
+    assert not _calls(hook, "record")
+
+
 @pytest.mark.parametrize(("source", "function"), ARRIVALS.items())
 def test_each_arrival_offers_the_message_to_the_running_reply(source: str, function: str) -> None:
     (found,) = [

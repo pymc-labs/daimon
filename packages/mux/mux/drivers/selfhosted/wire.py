@@ -933,7 +933,7 @@ def required_capabilities(request: TurnRequest | SteerRequest | CompleteRequest)
     needed: set[str] = set()
     match request:
         case SteerRequest():
-            needed.update(("open_events", "steer"))
+            needed.add("steer")
         case CompleteRequest():
             needed.add("complete")
             if request.effort != "none":

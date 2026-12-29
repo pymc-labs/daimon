@@ -256,6 +256,19 @@ class Running(RecordingLifecycle):
             self.completed.set()
 
 
+class HeldRelease(PostgresStateStore):
+    """Let the database release the fence while the caller still holds its lease object."""
+
+    def __init__(self, sessions: async_sessionmaker[Any]) -> None:
+        super().__init__(sessions)
+        self.released, self.finish_release = asyncio.Event(), asyncio.Event()
+
+    async def release_lease(self, lease: Lease) -> None:
+        await super().release_lease(lease)
+        self.released.set()
+        await self.finish_release.wait()
+
+
 async def test_a_message_the_running_reply_took_is_known_as_taken(e2e: E2E) -> None:
     """Though the harness's answer was lost: else the message is answered a second time."""
     prompted, asked, *said = replying("Both")
@@ -274,15 +287,8 @@ async def test_a_message_the_running_reply_took_is_known_as_taken(e2e: E2E) -> N
 
 async def test_a_completed_reply_records_the_message_it_took(e2e: E2E) -> None:
     """The database released the completed turn's fence before its offer records the input."""
-    released, finish_release = asyncio.Event(), asyncio.Event()
-
-    class HeldRelease(PostgresStateStore):
-        async def release_lease(self, lease: Lease) -> None:
-            await super().release_lease(lease)
-            released.set()
-            await finish_release.wait()
-
-    e2e.deps = replace(e2e.deps, state_store=HeldRelease(e2e.sessionmaker))
+    store = HeldRelease(e2e.sessionmaker)
+    e2e.deps = replace(e2e.deps, state_store=store)
     prompted, asked, *said = replying("Both")
     taken = {"role": "user", "content": [{"type": "text", "text": "{prompt}"}]}
     e2e.pi.script(
@@ -319,12 +325,12 @@ async def test_a_completed_reply_records_the_message_it_took(e2e: E2E) -> None:
     try:
         await asyncio.wait_for(retried.wait(), 30)
         await asyncio.wait_for(running.completed.wait(), 30)
-        await asyncio.wait_for(released.wait(), 30)
+        await asyncio.wait_for(store.released.wait(), 30)
         answer.set()
         was_offered = await asyncio.wait_for(offered, 30)
     finally:
         answer.set()
-        finish_release.set()
+        store.finish_release.set()
     assert "Both" in (await reply).text
     assert was_offered and await steering.took("m2")
     assert not await steering.took("m2"), "the next reply must not answer it again"
