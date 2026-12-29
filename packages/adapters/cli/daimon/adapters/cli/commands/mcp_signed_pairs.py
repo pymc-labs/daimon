@@ -68,9 +68,6 @@ async def signed_pairs(rt: CliRuntime) -> list[SignedPair]:
     settings = rt.settings
     if settings.mcp.public_url is None:
         raise ConfigError("DAIMON_MCP__PUBLIC_URL is unset, so no signed address can be told.")
-    public_url = str(settings.mcp.public_url)
-    servers = {server.name: server for server in settings.mcp_identity.ordinary_servers}
-    doors = {door.name for door in settings.mcp_identity.doors}
     tenants = [
         tenant
         for tenant in await list_tenants_by_platform(rt.sessionmaker)
@@ -81,36 +78,52 @@ async def signed_pairs(rt: CliRuntime) -> list[SignedPair]:
     )
     pairs: list[SignedPair] = []
     for tenant in tenants:
-        attached = [(a, names) for a in agents[tenant.id] if (names := _attached(a, public_url))]
-        ids = {a.id: derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=a.id) for a, _ in attached}
-        async with read_only_snapshot(rt.sessionmaker) as session:
-            chosen = await agent_backends.current_many(session, tenant.id, list(ids.values()))
-        for agent, names in attached:
-            revision = chosen.get(ids[agent.id])
-            # Admission's own rule: one channel-scoped server holds the agent for all of them.
-            held_in_rooms = agent_has_identity_relay(
-                (server.url for server in agent.mcp_servers),
-                public_url=public_url,
-                unscoped=settings.mcp_identity.unscoped_names,
+        for agent in agents[tenant.id]:
+            pairs.extend(await signed_pairs_for_agent(rt, tenant, agent))
+    return sorted(pairs, key=lambda p: (p.closed is not None, p.workspace, p.agent, p.server))
+
+
+async def signed_pairs_for_agent(
+    rt: CliRuntime, tenant: TenantRow, agent: BetaManagedAgentsAgent
+) -> list[SignedPair]:
+    """Inventory one agent's attached signed servers under the current stored revision."""
+    settings = rt.settings
+    if settings.mcp.public_url is None:
+        raise ConfigError("DAIMON_MCP__PUBLIC_URL is unset, so no signed address can be told.")
+    public_url = str(settings.mcp.public_url)
+    names = _attached(agent, public_url)
+    if not names:
+        return []
+    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.id)
+    async with read_only_snapshot(rt.sessionmaker) as session:
+        revision = await agent_backends.current(session, tenant.id, agent_id)
+    # Admission's own rule: one channel-scoped server holds the agent for all of them.
+    held_in_rooms = agent_has_identity_relay(
+        (server.url for server in agent.mcp_servers),
+        public_url=public_url,
+        unscoped=settings.mcp_identity.unscoped_names,
+    )
+    servers = {server.name: server for server in settings.mcp_identity.ordinary_servers}
+    doors = {door.name for door in settings.mcp_identity.doors}
+    pairs: list[SignedPair] = []
+    for name in names:
+        if name in doors:
+            continue  # An attached server has its own route and check.
+        server = servers.get(name)
+        closed = await _closed(rt, tenant, agent, server)
+        pairs.append(
+            SignedPair(
+                workspace=f"{tenant.platform}:{tenant.external_id}",
+                agent=agent.name,
+                agent_id=agent.id,
+                list_id=str(agent_id),
+                answers_on=(revision.backend if revision else None) or "default",
+                server=name,
+                auth="unknown" if server is None else server.auth,
+                closed=closed,
+                private_only=closed is None and held_in_rooms,
             )
-            for name in names:
-                if name in doors:
-                    continue  # An attached server has its own route and check.
-                server = servers.get(name)
-                closed = await _closed(rt, tenant, agent, server)
-                pairs.append(
-                    SignedPair(
-                        workspace=f"{tenant.platform}:{tenant.external_id}",
-                        agent=agent.name,
-                        agent_id=agent.id,
-                        list_id=str(ids[agent.id]),
-                        answers_on=(revision.backend if revision else None) or "default",
-                        server=name,
-                        auth="unknown" if server is None else server.auth,
-                        closed=closed,
-                        private_only=closed is None and held_in_rooms,
-                    )
-                )
+        )
     return sorted(pairs, key=lambda p: (p.closed is not None, p.workspace, p.agent, p.server))
 
 
@@ -212,4 +225,10 @@ def register_signed_pairs_command(app: typer.Typer) -> None:
         run_cli(run(), console=console)
 
 
-__all__ = ["SignedPair", "register_signed_pairs_command", "show_pairs", "signed_pairs"]
+__all__ = [
+    "SignedPair",
+    "register_signed_pairs_command",
+    "show_pairs",
+    "signed_pairs",
+    "signed_pairs_for_agent",
+]

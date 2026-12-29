@@ -40,7 +40,7 @@ CORE = "packages/core/daimon/core/"
 SWITCH_EXPORTS = {
     (CORE + "provider_switch_rules.py", "private_job_provider_allowed"): (
         CORE + "stores/routines.py",
-        "_private_can_run",
+        "private_job_save_allowed",
     ),
     (CORE + "provider_switch_rules.py", "require_private_job_provider"): (
         CORE + "direct_messages.py",

@@ -13,8 +13,12 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import pytest_asyncio
 from daimon.core._models import Routine, Tenant
+from daimon.core.channel_backend import agent_native_provider
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.errors import StoreError
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.provider_switch_rules import private_job_provider_allowed
+from daimon.core.stores.agent_backends import put_revision
 from daimon.core.stores.routines import (
     advance_stale,
     claim_due_fireable,
@@ -26,6 +30,7 @@ from daimon.core.stores.routines import (
     list_routines_for_tenant,
     mark_due,
     pause_routine,
+    private_job_save_allowed,
     record_result,
     release_claimed_slot,
     resume_routine,
@@ -128,6 +133,34 @@ async def test_private_destination_is_checked_at_every_store_save(db_session: As
             db_session, private.id, tenant_id=tenant.id,
             agent_name="another", edited_by="123",
         )  # fmt: skip
+
+
+async def test_private_job_save_reader_matches_the_inline_provider_check(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    await put_revision(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_openai"),
+        local=1,
+        backend="openai",
+        digest="0" * 64,
+        previous_local=None,
+        agent_name="Selected",
+        preview_digest="0" * 64,
+    )
+    for agent_id, agent_name in (
+        ("agent_plain", "Plain"),
+        ("agent_openai", "Selected"),
+        ("agent_stale", "Selected"),
+    ):
+        row = Routine(tenant_id=tenant.id, agent_id=agent_id, agent_name=agent_name)
+        provider = await agent_native_provider(
+            db_session, tenant_id=tenant.id, agent_id=agent_id, agent_name=agent_name
+        )
+        expected = private_job_provider_allowed(native=provider is not None)
+        assert await private_job_save_allowed(db_session, row) is expected
 
 
 @pytest.mark.parametrize("platform", ["slack", "teams"])
