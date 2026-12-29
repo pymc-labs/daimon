@@ -192,10 +192,25 @@ async def test_a_selfhosted_reply_carries_only_its_agents_keys_in_its_own_tenant
         tenant = await make_tenant(session)
         agent = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-1")
         await new_agent_file(session, tenant, agent_id=agent, key="API_KEY", content="s3cret")
+        await new_agent_file(
+            session,
+            tenant,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-2"),
+            key="OTHER_AGENT",
+            content="other-agent-secret",
+        )
+        other_tenant = await make_tenant(session)
+        await new_agent_file(
+            session,
+            other_tenant,
+            agent_id=derive_agent_uuid(tenant_id=other_tenant.id, ma_agent_id="agent-1"),
+            key="OTHER_TENANT",
+            content="other-tenant-secret",
+        )
     monkeypatch.setattr(snapshot, "deployment_on_everywhere", lambda _s, _k, _p: True)
     text = await _keys_file(sh_request(tenant_id=tenant.id, sessionmaker=committing_sessionmaker))
     assert text == "API_KEY=s3cret\n"
-    assert agent == derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-1")
+    assert "OTHER_AGENT" not in text and "OTHER_TENANT" not in text
 
 
 @pytest.mark.asyncio

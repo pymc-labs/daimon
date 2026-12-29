@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
-import re
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any, cast
@@ -32,13 +32,16 @@ from daimon.core.turn.ceiling import CEILING_MESSAGE
 from daimon.core.turn.io import TurnIO
 from daimon.core.turn.state import TurnState
 from daimon.testing.builders import new_agent_file
+from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
     MARouter,
     build_fake_anthropic,
-    send_events_response,
+    combine_handlers,
+    make_fake_ma_handler,
+    make_fake_memory_store_handler,
     sse_response,
 )
-from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy.ext.asyncio import AsyncSession
 from typer.testing import CliRunner
 
@@ -122,62 +125,48 @@ async def test_run_with_a_session_snapshot_keeps_its_resources_across_mode_chang
     tenant_id = await discover_tenant(db_session)
     tenant = await get_tenant(db_session, tenant_id)
     assert tenant is not None
+    state = FakeSessionsState(ma=FakeMAState())
+    resource_writes: list[str] = []
+    sessions_handler = make_fake_sessions_handler(state)
+
+    def observe_resources(request: httpx.Request) -> httpx.Response:
+        if "/resources" in request.url.path and request.method in {"POST", "DELETE"}:
+            resource_writes.append(request.url.path)
+        return sessions_handler(request)
+
+    client = build_fake_anthropic(
+        combine_handlers(
+            observe_resources,
+            make_fake_memory_store_handler(),
+            make_fake_ma_handler(state.ma),
+        )
+    )
+    agent = await client.beta.agents.create(name="agent_cli", model="claude-sonnet-5")
+    mounted_bytes = b"GH_PAT=old-token\n"
+    uploaded = await client.beta.files.upload(
+        file=(".env", io.BytesIO(mounted_bytes), "text/plain")
+    )
+    snapshot = await client.beta.sessions.create(
+        agent=agent.id,
+        environment_id="env_cli",
+        resources=[{"type": "file", "file_id": uploaded.id, "mount_path": ".env"}],
+    )
+    original = tuple(state.resources[snapshot.id])
     await new_agent_file(
         db_session,
         tenant,
-        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_cli"),
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id),
         key="GH_PAT",
         content="secret-value",
     )
     await new_agent_file(
         db_session,
         tenant,
-        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_cli"),
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id),
         key="OTHER",
         content="ordinary",
     )
     await db_session.commit()
-    sent: list[str] = []
-    requests: list[tuple[str, str]] = []
-    router = MARouter()
-    idle = BetaManagedAgentsSessionStatusIdleEvent(
-        id="evt_idle_notice",
-        type="session.status_idle",
-        processed_at=datetime.now(UTC),
-        stop_reason=BetaManagedAgentsSessionEndTurn(type="end_turn"),
-    )
-    router.add(
-        "GET",
-        r"/v1/sessions/[^/]+/events/stream",
-        lambda _request, _match: sse_response([idle.model_dump(mode="json")]),
-    )
-
-    def send(request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
-        sent.append(request.content.decode())
-        return send_events_response()
-
-    router.add("POST", r"/v1/sessions/[^/]+/events", send)
-    stamp = datetime.now(UTC).isoformat()
-    snapshot = ma_session(
-        id="s1",
-        agent_id="agent_cli",
-        environment_id="env_cli",
-        resources=[
-            {
-                "type": "file",
-                "id": "res_env",
-                "file_id": "file_env",
-                "mount_path": ".env",
-                "created_at": stamp,
-                "updated_at": stamp,
-            }
-        ],
-    )
-
-    def dispatch(request: httpx.Request) -> httpx.Response:
-        requests.append((request.method, request.url.path))
-        return router.dispatch(request)
-
     for mode in ("off", "on", "off"):
         await set_feature_value(
             db_session,
@@ -190,12 +179,17 @@ async def test_run_with_a_session_snapshot_keeps_its_resources_across_mode_chang
         )
         await db_session.commit()
         assert (
-            await _run_conversation(rt=make_rt(build_fake_anthropic(dispatch)), snapshot=snapshot)
+            await run_conversation(
+                rt=make_rt(client), session_id=snapshot.id, user_message="hello", snapshot=snapshot
+            )
             == 0
         )
-    assert len(sent) == 3
-    assert all("secret-value" not in message for message in sent)
-    assert not any("/resources" in path for _, path in requests), requests
+        assert tuple(state.resources[snapshot.id]) == original
+        assert state.sandbox[snapshot.id]["/mnt/session/uploads/.env"] == mounted_bytes
+        assert resource_writes == []
+    assert len(state.sent_batches) == 3
+    assert all("secret-value" not in str(batch) for _, batch in state.sent_batches)
+    assert len(state.resources[snapshot.id]) == 1
 
 
 @pytest.mark.asyncio

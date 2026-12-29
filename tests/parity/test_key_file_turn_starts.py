@@ -76,6 +76,7 @@ DRIVER_SENDS = {
     CLI + "run/command.py": {"run_conversation_observed": 1},
 }
 EXISTING_SESSION = {
+    (CORE + "headless_runner.py", "run_turn_impl"),
     (CORE + "headless_runner.py", "_continued_session"),
     (CORE + "workspace_transfer.py", "transfer_workspace"),
     (CLI + "run/command.py", "run_conversation_observed"),
@@ -153,7 +154,7 @@ DIRECT_FAMILIES = {
 
 @cache
 def _modules() -> dict[str, ast.Module]:
-    result = {}
+    result: dict[str, ast.Module] = {}
     for base in ("core/daimon", "adapters", "mux/mux/drivers"):
         for path in (PACKAGES / base).rglob("*.py"):
             if "/tests/" in str(path):
@@ -201,6 +202,8 @@ def _imported_aliases(tree: ast.Module, module: str, symbol: str) -> set[str]:
 def _attribute_chain(node: ast.expr) -> str | None:
     if isinstance(node, ast.Name):
         return node.id
+    if isinstance(node, ast.Call):
+        return _attribute_chain(node.func)
     if isinstance(node, ast.Attribute):
         parent = _attribute_chain(node.value)
         return f"{parent}.{node.attr}" if parent else None
@@ -221,6 +224,52 @@ def _module_aliases(tree: ast.Module, module: str) -> set[str]:
                     if alias.name == first:
                         names.add((alias.asname or first) + (f".{rest}" if rest else ""))
     return names
+
+
+def _module_name(path: str) -> str:
+    return ".".join(Path(path).with_suffix("").parts[1:])
+
+
+def _canonical_calls(tree: ast.Module, path: str) -> Counter[tuple[str, str]]:
+    """Resolve imports and local calls to their full targets, per function."""
+    current = _module_name(path)
+    bindings: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bindings[alias.asname or alias.name.split(".")[0]] = (
+                    alias.name if alias.asname else alias.name.split(".")[0]
+                )
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            module = node.module
+            if node.level:
+                base = current.split(".")[: -node.level]
+                module = ".".join([*base, module])
+            for alias in node.names:
+                bindings[alias.asname or alias.name] = f"{module}.{alias.name}"
+    # The package exports the driver's primitive under the same name.
+    reexports = {"daimon.core.turn.run_turn": "daimon.core.turn.driver.run_turn"}
+    found: Counter[tuple[str, str]] = Counter()
+    stack: list[str] = []
+
+    class Visitor(ast.NodeVisitor):
+        def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            stack.append(node.name)
+            self.generic_visit(node)
+            stack.pop()
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_Call(self, node: ast.Call) -> None:
+            chain = _attribute_chain(node.func)
+            if chain:
+                first, *rest = chain.split(".")
+                target = ".".join([bindings.get(first, f"{current}.{first}"), *rest])
+                found[stack[-1] if stack else "<module>", reexports.get(target, target)] += 1
+            self.generic_visit(node)
+
+    Visitor().visit(tree)
+    return found
 
 
 def _function(tree: ast.Module, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
@@ -250,7 +299,7 @@ def _mux_importing_senders(modules: dict[str, ast.Module]) -> set[str]:
             )
             for node in ast.walk(tree)
         )
-        and _calls(tree, {"send"})
+        and any(target.endswith(".send") for _, target in _canonical_calls(tree, path))
     }
 
 
@@ -277,23 +326,50 @@ def _existing_owner_is_unchanged(tree: ast.Module, owner: str) -> bool:
     )
 
 
+def _existing_owner_has_no_key_policy(tree: ast.Module, path: str, owner: str) -> bool:
+    calls = _canonical_calls(tree, path)
+    blocked = {
+        "sync_session_key_file",
+        "upload_env_file",
+        "upload_env_and_mount",
+        "agent_key_file",
+        "decide_key_file",
+        "add_session_file_record",
+        "remove_session_resource_record",
+    }
+    for (function, target), count in calls.items():
+        if function == owner and count and target.rsplit(".", 1)[-1] in blocked:
+            return False
+        if function == owner and count and ".agent_notices." in target:
+            return False
+    return _existing_owner_is_unchanged(tree, owner)
+
+
 def _resolved_sends(
     modules: dict[str, ast.Module], module: str, symbol: str
 ) -> dict[str, Counter[str]]:
-    result = {}
+    target = f"{module}.{symbol}"
+    return {
+        path: Counter(
+            {
+                owner: count
+                for (owner, name), count in _canonical_calls(tree, path).items()
+                if name == target
+            }
+        )
+        for path, tree in modules.items()
+        if any(name == target for _, name in _canonical_calls(tree, path))
+    }
+
+
+def _initial_message_creators(modules: dict[str, ast.Module]) -> Counter[tuple[str, str]]:
+    found: Counter[tuple[str, str]] = Counter()
     for path, tree in modules.items():
-        aliases = _imported_aliases(tree, module, symbol)
-        if symbol == "run_turn":
-            aliases |= _imported_aliases(tree, "daimon.core.turn", symbol)
-        # An imported module can also be used as driver.run_turn(...).
-        module_aliases = _module_aliases(tree, module)
 
         class Visitor(ast.NodeVisitor):
-            def __init__(self, names: set[str], module_names: set[str]) -> None:
-                self.found: Counter[str] = Counter()
+            def __init__(self, module_path: str) -> None:
+                self.path = module_path
                 self.stack: list[str] = []
-                self.aliases = names
-                self.module_aliases = module_names
 
             def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
                 self.stack.append(node.name)
@@ -303,36 +379,109 @@ def _resolved_sends(
             visit_AsyncFunctionDef = visit_FunctionDef
 
             def visit_Call(self, node: ast.Call) -> None:
-                direct = isinstance(node.func, ast.Name) and node.func.id in self.aliases
-                qualified = (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == symbol
-                    and _attribute_chain(node.func.value) in self.module_aliases
-                )
-                if direct or qualified:
-                    self.found[self.stack[-1] if self.stack else "<module>"] += 1
+                chain = _attribute_chain(node.func)
+                if (
+                    chain
+                    and (chain == "sessions.create" or chain.endswith(".sessions.create"))
+                    and any(kw.arg == "initial" for kw in node.keywords)
+                ):
+                    found[self.path, self.stack[-1] if self.stack else "<module>"] += 1
                 self.generic_visit(node)
 
-        visitor = Visitor(aliases, module_aliases)
-        visitor.visit(tree)
-        if visitor.found:
-            result[path] = visitor.found
-    return result
+        Visitor(path).visit(tree)
+    return found
+
+
+def _long_job_has_no_key_file(tree: ast.Module, owner: str) -> bool:
+    for node in ast.walk(_function(tree, owner)):
+        if not isinstance(node, ast.Call):
+            continue
+        chain = _attribute_chain(node.func) or ""
+        if chain.endswith(("run_turn", "events.send", "create_isolated_session")) and any(
+            kw.arg in {"keys_file", "env_file", "key_file"} for kw in node.keywords
+        ):
+            return False
+    return True
+
+
+def _prepared_owner_is_bound(tree: ast.Module, path: str, owner: str) -> bool:
+    calls = _canonical_calls(tree, path)
+    target = "daimon.core.turn.prepare.bind_session"
+    if owner == "_run_admitted_dm_turn":
+        return all(
+            calls[binder, target] == 1
+            for binder in ("reply_to_dm_result", "run_channel_timer", "_run_dm_fire")
+        )
+    return calls[owner, target] == 1
+
+
+def _families_are_valid(families: dict[tuple[str, str], tuple[str, ...]]) -> bool:
+    allowed = {
+        "chat turn",
+        "new or adopted replacement",
+        "recovery adoption",
+        "backfilled snapshot",
+        "unreadable snapshot",
+        "new Claude session",
+        "existing Claude session",
+        "holds no agent keys",
+        "same turn",
+    }
+    if not all(family in allowed for names in families.values() for family in names):
+        return False
+    if families.get((CORE + "turn/run.py", "_run")) != (
+        "chat turn",
+        "new or adopted replacement",
+        "recovery adoption",
+        "backfilled snapshot",
+        "unreadable snapshot",
+    ):
+        return False
+    if families.get((CORE + "headless_runner.py", "run_turn_impl")) != (
+        "new Claude session",
+        "existing Claude session",
+    ):
+        return False
+    if any(
+        "existing Claude session" not in families.get((path, owner), ())
+        for path, owner in EXISTING_SESSION
+        if (path, owner) in families
+    ):
+        return False
+    return all(
+        families.get(row) == ("holds no agent keys",)
+        for row in (
+            (CORE + "long_jobs_ma.py", "drive"),
+            (CORE + "long_jobs_selfhosted.py", "drive"),
+        )
+    )
+
+
+def _send_counts(tree: ast.Module, path: str) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for (owner, target), count in _canonical_calls(tree, path).items():
+        if target.endswith(".send"):
+            counts[owner] += count
+    return counts
 
 
 def test_only_recorded_policy_helpers_make_key_files() -> None:
     modules = _modules()
     found = Counter(
         {
-            (path, owner, primitive): count
+            (path, owner, target.rsplit(".", 1)[-1]): count
             for path, tree in modules.items()
-            for (owner, primitive), count in _calls(tree, KEY_PRIMITIVES).items()
+            for (owner, target), count in _canonical_calls(tree, path).items()
+            if target.rsplit(".", 1)[-1] in KEY_PRIMITIVES
         }
     )
     assert found == Counter(POLICY_HELPERS)
     assert set(hosted_profiles()) == PROVIDERS.keys()
     for path in PROVIDERS.values():
-        assert _calls(modules[path], {"turn_env_file"})
+        assert any(
+            target == "daimon.core.turn.provider_env.turn_env_file"
+            for _, target in _canonical_calls(modules[path], path)
+        )
     for path, tree in modules.items():
         if _imports_key_policy(tree):
             assert not _calls(tree, {"download"}), path
@@ -347,8 +496,9 @@ def test_every_driver_and_prepared_send_has_a_family() -> None:
     assert _resolved_sends(modules, "daimon.core.turn.run", "run_prepared_turn") == {
         path: Counter(owners) for path, owners in PREPARED_SENDS.items()
     }
-    for path in PREPARED_SENDS:
-        assert _calls(modules[path], {"bind_session"}), path
+    for path, owners in PREPARED_SENDS.items():
+        for owner in owners:
+            assert _prepared_owner_is_bound(modules[path], path, owner), (path, owner)
     # The two sends in turn/run.py are distinct: normal chat and recovery.
     assert _calls(modules[CORE + "turn/run.py"], {"run_turn"})[("_run", "run_turn")] == 2
 
@@ -372,9 +522,7 @@ def test_non_chat_sends_and_forwarders_are_accounted_for() -> None:
         modules, "daimon.adapters.mcp.resource_ports", "send_session_events"
     ) == {MCP + "tools/agent_chat.py": Counter({"_send_billed": 1, "_cancel_turn_impl": 1})}
     for path, owners in SEND_EDGE_ROWS.items():
-        assert Counter(
-            {owner: count for (owner, _), count in _calls(modules[path], {"send"}).items()}
-        ) == Counter(owners), path
+        assert _send_counts(modules[path], path) == Counter(owners), path
     # A new module with a turn IO, or a new send in one already using it, fails.
     importers = {
         path
@@ -402,17 +550,11 @@ def test_non_chat_sends_and_forwarders_are_accounted_for() -> None:
         CORE + "agent_chat_turns.py": Counter({"_send": 1}),
     }
     for path, owner in EXISTING_SESSION:
-        assert _existing_owner_is_unchanged(modules[path], owner), (path, owner, EXISTING_REASON)
-        forbidden = {
-            "message_with_github_key_notice",
-            "github_key_notice_for",
-            "github_withheld_keys_notice",
-        }
-        assert not _calls(_function(modules[path], owner), forbidden), (path, owner)
-        assert not any(
-            _imported_aliases(modules[path], "daimon.core.turn.agent_notices", name)
-            for name in forbidden
-        ), path
+        assert _existing_owner_has_no_key_policy(modules[path], path, owner), (
+            path,
+            owner,
+            EXISTING_REASON,
+        )
 
 
 def test_each_entry_family_keeps_its_file_boundary() -> None:
@@ -433,27 +575,32 @@ def test_each_entry_family_keeps_its_file_boundary() -> None:
         }
     )
     assert direct == DIRECT_FAMILIES.keys()
-    assert _calls(modules[MCP + "tools/agent_chat.py"], {"create_session"})
-    assert _calls(modules[CORE + "headless_runner.py"], {"create_session"})
-    assert _calls(modules[CORE + "turn/run.py"], {"create_ma_session"})
-    assert not _calls(modules[CORE + "long_jobs_ma.py"], {"create_session"})
-    assert not any(
-        isinstance(node, ast.keyword) and node.arg == "keys_file"
-        for node in ast.walk(modules[CORE + "long_jobs_selfhosted.py"])
+    assert _families_are_valid(DIRECT_FAMILIES)
+    mcp_calls = _canonical_calls(modules[MCP + "tools/agent_chat.py"], MCP + "tools/agent_chat.py")
+    for symbol in ("create_session", "create_isolated_session"):
+        assert mcp_calls["_start_turn_impl", f"daimon.core.sessions.{symbol}"] == 1
+    headless_calls = _canonical_calls(
+        modules[CORE + "headless_runner.py"], CORE + "headless_runner.py"
     )
+    assert headless_calls["_assemble_session", "daimon.core.sessions.create_session"] == 1
+    run_calls = _canonical_calls(modules[CORE + "turn/run.py"], CORE + "turn/run.py")
+    assert (
+        run_calls["_replace_dead_session_locked", "daimon.core.turn.prepare.create_ma_session"] == 1
+    )
+    assert not any(
+        target == "daimon.core.sessions.create_session"
+        for _, target in _canonical_calls(
+            modules[CORE + "long_jobs_ma.py"], CORE + "long_jobs_ma.py"
+        )
+    )
+    for path in (CORE + "long_jobs_ma.py", CORE + "long_jobs_selfhosted.py"):
+        assert _long_job_has_no_key_file(modules[path], "drive"), path
     for path in PROVIDERS.values():
         assert _calls(modules[path], {"turn_env_file"})
     # OpenAI smoke makes its turn with an initial message; its later send is
     # only a tool result. Gemini's raw review call has no agent key file.
-    openai = modules[CLI + "commands/openai.py"]
-    assert (
-        sum(
-            isinstance(node, ast.Call)
-            and getattr(node.func, "attr", None) == "create"
-            and any(keyword.arg == "initial" for keyword in node.keywords)
-            for node in ast.walk(openai)
-        )
-        == 1
+    assert _initial_message_creators(modules) == Counter(
+        {(CLI + "commands/openai.py", "_do_smoke"): 1}
     )
     assert _calls(modules[CORE + "github_reviews/workers.py"], {"create"})[("run", "create")] == 1
 
@@ -463,6 +610,8 @@ def test_each_entry_family_keeps_its_file_boundary() -> None:
     (
         "from daimon.core.turn import driver\nasync def extra(): await driver.run_turn()",
         "import daimon.core.turn.driver\nasync def extra(): await daimon.core.turn.driver.run_turn()",
+        "from daimon.core.turn.driver import run_turn as drive\nasync def extra(): await drive()",
+        "import daimon.core.turn.driver as drive\nasync def extra(): await drive.run_turn()",
     ),
 )
 def test_unlisted_module_import_send_is_detected(source: str) -> None:
@@ -474,6 +623,88 @@ def test_unlisted_module_import_send_is_detected(source: str) -> None:
         assert _resolved_sends(changed, "daimon.core.turn.driver", "run_turn") == {
             path: Counter(owners) for path, owners in DRIVER_SENDS.items()
         }
+
+
+def test_missing_continuation_binding_is_detected_in_its_own_function() -> None:
+    path = "adapters/discord/daimon/adapters/discord/bot.py"
+    probe = copy.deepcopy(_modules()[path])
+    owner = _function(probe, "_run_continuation_turn_observed")
+
+    class RemoveBinding(ast.NodeTransformer):
+        def visit_Call(self, node: ast.Call) -> ast.expr:
+            if isinstance(node.func, ast.Name) and node.func.id == "bind_session":
+                return ast.Constant(value=None)
+            return self.generic_visit(node)  # type: ignore[return-value]
+
+    RemoveBinding().visit(owner)
+    assert _calls(probe, {"bind_session"}), "another function still binds in this module"
+    assert (
+        _resolved_sends({path: probe}, "daimon.core.turn.run", "run_prepared_turn")[path][
+            owner.name
+        ]
+        == 1
+    )
+    assert not _prepared_owner_is_bound(probe, path, owner.name)
+
+
+def test_initial_message_session_in_another_module_is_detected() -> None:
+    changed = {
+        **_modules(),
+        "probe.py": ast.parse("async def extra(sessions): await sessions.create(initial='hello')"),
+    }
+    assert _initial_message_creators(changed)["probe.py", "extra"] == 1
+    assert _initial_message_creators(changed) != Counter(
+        {(CLI + "commands/openai.py", "_do_smoke"): 1}
+    )
+
+
+def test_renamed_key_policy_call_is_detected() -> None:
+    path = "probe.py"
+    probe = ast.parse(
+        "from daimon.core.credential_env import decide_key_file as choose\ndef extra(): choose()"
+    )
+    assert not _calls(probe, KEY_PRIMITIVES), "the spelled-name scan misses this call"
+    assert _canonical_calls(probe, path)["extra", "daimon.core.credential_env.decide_key_file"] == 1
+
+
+def test_renamed_mux_send_is_detected() -> None:
+    path = "probe.py"
+    changed = {
+        **_modules(),
+        path: ast.parse(
+            "from mux.drivers.anthropic import send as wire\nasync def extra(): await wire()"
+        ),
+    }
+    assert not _calls(changed[path], {"send"}), "the spelled-name scan misses this call"
+    assert path in _mux_importing_senders(changed)
+
+
+def test_family_value_change_is_detected() -> None:
+    changed = {**DIRECT_FAMILIES, (CORE + "long_jobs_ma.py", "drive"): ("new Claude session",)}
+    assert changed.keys() == DIRECT_FAMILIES.keys()
+    assert not _families_are_valid(changed)
+
+
+@pytest.mark.parametrize(
+    "source",
+    (
+        "from daimon.core.session_update_ops import add_session_file_record as add_key\nadd_key()",
+        "import daimon.core.session_update_ops as ops\nops.remove_session_resource_record()",
+        "from daimon.core.turn import agent_notices as notices\nnotices.unavailable()",
+    ),
+)
+def test_headless_existing_turn_rejects_resource_changes_and_notices(source: str) -> None:
+    path, owner = CORE + "headless_runner.py", "run_turn_impl"
+    probe = copy.deepcopy(_modules()[path])
+    _function(probe, owner).body.extend(ast.parse(source).body)
+    assert not _existing_owner_has_no_key_policy(probe, path, owner)
+
+
+@pytest.mark.parametrize("path", (CORE + "long_jobs_ma.py", CORE + "long_jobs_selfhosted.py"))
+def test_long_job_send_rejects_a_key_file_argument(path: str) -> None:
+    probe = copy.deepcopy(_modules()[path])
+    _function(probe, "drive").body.append(ast.parse("await run_turn(keys_file='secret')").body[0])
+    assert not _long_job_has_no_key_file(probe, "drive")
 
 
 def test_download_after_package_import_is_detected() -> None:

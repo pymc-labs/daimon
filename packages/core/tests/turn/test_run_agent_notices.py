@@ -274,7 +274,6 @@ def _outcome(
 
 async def _run(
     monkeypatch: pytest.MonkeyPatch,
-    db_session_factory: async_sessionmaker[AsyncSession],
     outcome: Any,
     *,
     sent: bool,
@@ -329,17 +328,14 @@ async def _run(
         continuity=CONTINUED,
     )
     deps = SimpleNamespace(
-        sessionmaker=db_session_factory,
         running_turns=SimpleNamespace(track=contextlib.nullcontext),
         backend_selection_enabled=False,
     )
-    async with db_session_factory.begin() as db:
-        tenant = await make_tenant(db)
     with contextlib.suppress(RuntimeError):
         await run_module.run_prepared_turn(
             deps,  # pyright: ignore[reportArgumentType]
             prepared,  # pyright: ignore[reportArgumentType]
-            tenant_id=tenant.id,
+            tenant_id=uuid.uuid4(),
             platform="discord",
             thread_id="T",
             external_user_id="42",
@@ -354,12 +350,10 @@ async def _run(
 
 async def test_an_answered_turn_without_a_server_queues_it_for_the_agent(
     monkeypatch: pytest.MonkeyPatch,
-    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """The dropped server is the agent's to mention next turn; sent notices are not kept."""
     queued = await _run(
         monkeypatch,
-        db_session_factory,
         _outcome(TurnState(content=[], mcp_failures=(_DROPPED,))),
         sent=True,
     )
@@ -369,34 +363,27 @@ async def test_an_answered_turn_without_a_server_queues_it_for_the_agent(
 
 async def test_notices_go_back_when_the_turn_never_sent_its_message(
     monkeypatch: pytest.MonkeyPatch,
-    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """The agent never saw them, so the next turn still has them."""
-    queued = await _run(
-        monkeypatch, db_session_factory, RuntimeError("provider failed"), sent=False
-    )
+    queued = await _run(monkeypatch, RuntimeError("provider failed"), sent=False)
     assert queued == [["earlier"]], "taken notices are queued again"
 
 
 async def test_a_failed_turn_after_a_lost_workspace_queues_the_loss_not_the_servers(
     monkeypatch: pytest.MonkeyPatch,
-    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """The person saw the error card; the agent hears of the loss next turn."""
     failed = TurnState(error=TurnError(kind="upstream", message="boom"), mcp_failures=(_DROPPED,))
     lost = ContinuityOutcome(state="replaced_after_loss", transfer_kind="history")
-    queued = await _run(monkeypatch, db_session_factory, _outcome(failed, lost), sent=True)
+    queued = await _run(monkeypatch, _outcome(failed, lost), sent=True)
     assert queued == [[LOST_WORKSPACE_NOTICE]], "only the loss; the card covered the failure"
 
 
 async def test_a_failed_turn_whose_replacement_heard_of_the_loss_queues_nothing(
     monkeypatch: pytest.MonkeyPatch,
-    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """The replacement was sent its loss framing; telling it again would repeat it."""
     failed = TurnState(error=TurnError(kind="upstream", message="boom"))
     lost = ContinuityOutcome(state="replaced_after_loss", transfer_kind="history")
-    queued = await _run(
-        monkeypatch, db_session_factory, _outcome(failed, lost, loss_told=True), sent=True
-    )
+    queued = await _run(monkeypatch, _outcome(failed, lost, loss_told=True), sent=True)
     assert queued == [[]], "no loss notice the agent already had"

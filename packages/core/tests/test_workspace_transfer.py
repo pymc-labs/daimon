@@ -55,6 +55,7 @@ from daimon.core.checkpoint_prompt import (
     handoff_filename,
 )
 from daimon.core.features.service import set_workspace_feature
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.model_presets import OPUS, OPUS_FAST
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.pending_file_deletes import list_due_pending_file_deletes
@@ -71,6 +72,7 @@ from daimon.core.workspace_transfer import (
     as_prepared_replacement,
     transfer_workspace,
 )
+from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_sessions import (
     FakeSessionsState,
@@ -298,8 +300,30 @@ async def test_checkpoint_keeps_the_existing_key_file_across_off_on_off(
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     state = FakeSessionsState(ma=FakeMAState())
-    client = _client(state)
+    resource_writes: list[tuple[str, str]] = []
+    sessions_handler = make_fake_sessions_handler(state)
+
+    def observe_resources(request: httpx.Request) -> httpx.Response:
+        if "/resources" in request.url.path and request.method in {"POST", "DELETE"}:
+            resource_writes.append((request.method, request.url.path))
+        return sessions_handler(request)
+
+    client = build_fake_anthropic(
+        combine_handlers(
+            observe_resources,
+            make_fake_memory_store_handler(),
+            make_fake_ma_handler(state.ma),
+        )
+    )
     agent = await client.beta.agents.create(name="analysis-bot", model="claude-sonnet-5")
+    await new_agent_file(
+        db_session,
+        tenant,
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.id),
+        key="GH_PAT",
+        content="old-token",
+    )
+    await db_session.commit()
     saved = b"GH_PAT=old-token\n"
     uploaded = await client.beta.files.upload(file=(".env", io.BytesIO(saved), "text/plain"))
     resource: BetaManagedAgentsFileResourceParams = {
@@ -340,6 +364,7 @@ async def test_checkpoint_keeps_the_existing_key_file_across_off_on_off(
         assert isinstance(result, FullHandoff)
         assert tuple(state.resources[old_session]) == original
         assert state.sandbox[old_session]["/mnt/session/uploads/.env"] == saved
+        assert not any(f"/sessions/{old_session}/resources" in path for _, path in resource_writes)
     assert len(state.sent_batches) == 3
     turn_io_used.assert_ran()
 
