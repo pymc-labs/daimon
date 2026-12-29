@@ -21,6 +21,7 @@ async def test_an_old_switch_button_says_the_pick_already_applies():
     assert match is not None, "an old card's custom_id is matched"
     interaction = MagicMock()
     interaction.response.send_message = AsyncMock()
+    interaction.response.is_done = MagicMock(return_value=False)
     item = await StaleThreadSwitchButton.from_custom_id(interaction, MagicMock(), match)
     await item.callback(interaction)
     sent = interaction.response.send_message.await_args

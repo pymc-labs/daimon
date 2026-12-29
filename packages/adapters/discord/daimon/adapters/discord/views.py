@@ -31,8 +31,9 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 import structlog
-from daimon.adapters.discord.card import LiveCardView, notice_card
+from daimon.adapters.discord.card import LiveCardView
 from daimon.adapters.discord.checks import ADMIN_NOUN, admin_caller
+from daimon.adapters.discord.press import tell_presser
 from daimon.adapters.discord.turn_card_recovery import turn_card_custom_id
 
 import discord
@@ -87,16 +88,10 @@ class _Guard:
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.allowed_user_id:
-            await interaction.response.send_message(
-                view=notice_card("Only the command invoker can use these buttons."),
-                ephemeral=True,
-            )
+            await tell_presser(interaction, "Only the command invoker can use these buttons.")
             return False
         if self._handled:
-            await interaction.response.send_message(
-                view=notice_card("Already handled."),
-                ephemeral=True,
-            )
+            await tell_presser(interaction, "Already handled.")
             return False
         return True
 
@@ -162,14 +157,10 @@ class CancelView(_Guard, LiveCardView):
         if interaction.user.id == self.allowed_user_id:
             return await super().interaction_check(interaction)
         if not admin_caller(interaction.user).is_server_admin:
-            await interaction.response.send_message(
-                view=notice_card(STOP_NOT_ALLOWED), ephemeral=True
-            )
+            await tell_presser(interaction, STOP_NOT_ALLOWED)
             return False
         if self._handled:
-            await interaction.response.send_message(
-                view=notice_card("Already handled."), ephemeral=True
-            )
+            await tell_presser(interaction, "Already handled.")
             return False
         return True
 

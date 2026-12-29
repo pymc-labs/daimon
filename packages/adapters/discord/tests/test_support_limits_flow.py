@@ -152,12 +152,15 @@ def _interaction(bot: Any, *, user_id: int = 7, channel_id: int | None = None) -
     interaction.client = bot
     interaction.user.id = user_id
     interaction.user.mention = f"<@{user_id}>"
-    interaction.guild_id = None
+    interaction.guild_id = _GUILD
     interaction.channel_id = channel_id
     interaction.channel = MagicMock(spec=discord.TextChannel)
-    interaction.response.is_done = MagicMock(return_value=False)
+    answered: list[bool] = []
+    interaction.response.is_done = MagicMock(side_effect=lambda: bool(answered))
     for name in ("defer", "send_modal", "send_message"):
-        setattr(interaction.response, name, AsyncMock())
+        setattr(
+            interaction.response, name, AsyncMock(side_effect=lambda *a, **k: answered.append(True))
+        )
     interaction.followup.send = AsyncMock()
     interaction.edit_original_response = AsyncMock()
     return interaction

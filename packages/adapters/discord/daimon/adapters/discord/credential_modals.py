@@ -95,7 +95,6 @@ import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.beta_managed_agents_skill_params import BetaManagedAgentsSkillParams
 from daimon.adapters.discord.bot import DaimonBot
-from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import admin_caller, is_guild_admin
 from daimon.adapters.discord.credential_origin import (
     is_credential_interaction_valid,
@@ -107,6 +106,7 @@ from daimon.adapters.discord.credential_repo_bind import (
     resolve_repo_binding_credential,
 )
 from daimon.adapters.discord.posted_controls import edit_posted_card
+from daimon.adapters.discord.press import tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.agent_pins import FormPinRefused, agent_pin_names
 from daimon.core.agent_reach import load_target_facts
@@ -349,7 +349,7 @@ class _DiscordCredentialPort:
         return is_credential_interaction_valid(self.interaction, row)
 
     async def reply(self, text: str) -> None:
-        await self.interaction.followup.send(view=notice_card(text), ephemeral=True)
+        await tell_presser(self.interaction, text, fresh=True)
 
     async def edit_card(
         self, row: CredentialRequestRow, state: CardState, **card: Unpack[CardEdit]
@@ -398,19 +398,18 @@ class EnvCredentialModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         if not is_credential_interaction_valid(interaction, self._row):
-            await interaction.followup.send(view=notice_card(_NO_LONGER_VALID), ephemeral=True)
+            await tell_presser(interaction, _NO_LONGER_VALID, fresh=True)
             return
         raw_value = str(self.value_input.value or "")
 
         if not raw_value.strip():
-            await interaction.followup.send(
-                view=notice_card("Key value cannot be empty — try again."), ephemeral=True
-            )
+            await tell_presser(interaction, "Key value cannot be empty — try again.", fresh=True)
             return
         if len(raw_value.encode()) > MAX_SECRET_VALUE_BYTES:
-            await interaction.followup.send(
-                view=notice_card(f"Key value is too large. Max {MAX_SECRET_VALUE_BYTES} bytes."),
-                ephemeral=True,
+            await tell_presser(
+                interaction,
+                f"Key value is too large. Max {MAX_SECRET_VALUE_BYTES} bytes.",
+                fresh=True,
             )
             return
 
@@ -423,9 +422,8 @@ class EnvCredentialModal(discord.ui.Modal):
         is_admin = await is_guild_admin(interaction, action=None)  # pyright: ignore[reportArgumentType]
         name_problem = env_name_problem(self._row.target, is_admin=is_admin)
         if name_problem is not None:
-            await interaction.followup.send(
-                view=notice_card(_env_name_refusal(self._row.target, name_problem)),
-                ephemeral=True,
+            await tell_presser(
+                interaction, _env_name_refusal(self._row.target, name_problem), fresh=True
             )
             return
 
@@ -480,37 +478,34 @@ class EnvFileModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         if not is_credential_interaction_valid(interaction, self._row):
-            await interaction.followup.send(view=notice_card(_NO_LONGER_VALID), ephemeral=True)
+            await tell_presser(interaction, _NO_LONGER_VALID, fresh=True)
             return
         agent_name = _agent_name(self._row)
 
         uploads = self.file_input.values
         if not uploads:
-            await interaction.followup.send(
-                view=notice_card(
-                    f"No file arrived. Upload a .env file to add keys to {agent_name}."
-                ),
-                ephemeral=True,
+            await tell_presser(
+                interaction,
+                f"No file arrived. Upload a .env file to add keys to {agent_name}.",
+                fresh=True,
             )
             return
         upload = uploads[0]
         # Cap on the announced size BEFORE downloading: `decode_env_bytes`
         # enforces the same bound, but only once the bytes are already here.
         if upload.size > MAX_ENV_FILE_BYTES:
-            await interaction.followup.send(
-                view=notice_card(
-                    render_env_import_rejected("file_too_large", (), target_name=agent_name)
-                ),
-                ephemeral=True,
+            await tell_presser(
+                interaction,
+                render_env_import_rejected("file_too_large", (), target_name=agent_name),
+                fresh=True,
             )
             return
         try:
             raw = await upload.read()
         except discord.HTTPException:
             _log.warning("credential_modal.env_file_download_failed", size=upload.size)
-            await interaction.followup.send(
-                view=notice_card("I could not read that file. Upload it again."),
-                ephemeral=True,
+            await tell_presser(
+                interaction, "I could not read that file. Upload it again.", fresh=True
             )
             return
         try:
@@ -521,13 +516,12 @@ class EnvFileModal(discord.ui.Modal):
         except EnvFileRejected as rejected:
             # The request is deliberately NOT consumed: a typo in the file
             # must not cost the one click this card is good for.
-            await interaction.followup.send(
-                view=notice_card(
-                    render_env_import_rejected(
-                        rejected.rejection, rejected.problems, target_name=agent_name
-                    )
+            await tell_presser(
+                interaction,
+                render_env_import_rejected(
+                    rejected.rejection, rejected.problems, target_name=agent_name
                 ),
-                ephemeral=True,
+                fresh=True,
             )
             return
 
@@ -590,7 +584,7 @@ class SkillRepoModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         if not is_credential_interaction_valid(interaction, self._row):
-            await interaction.followup.send(view=notice_card(_NO_LONGER_VALID), ephemeral=True)
+            await tell_presser(interaction, _NO_LONGER_VALID, fresh=True)
             return
 
         if await refuse_if_shared_and_not_admin_for_request(
@@ -611,9 +605,7 @@ class SkillRepoModal(discord.ui.Modal):
 
         pat = str(self.pat_in.value or "").strip()
         if not pat:
-            await interaction.followup.send(
-                view=notice_card("Enter a GitHub token."), ephemeral=True
-            )
+            await tell_presser(interaction, "Enter a GitHub token.", fresh=True)
             return
 
         agent = await resolve_credential_target(interaction, runtime=self._runtime, row=self._row)
@@ -629,10 +621,10 @@ class SkillRepoModal(discord.ui.Modal):
                 location_verified=is_credential_interaction_valid(interaction, self._row),
             )
         except FormPinRefused as refused:
-            await interaction.followup.send(view=notice_card(refused.refusal), ephemeral=True)
+            await tell_presser(interaction, refused.refusal, fresh=True)
             return
         if consumed_row is None:
-            await interaction.followup.send(view=notice_card(_NO_LONGER_VALID), ephemeral=True)
+            await tell_presser(interaction, _NO_LONGER_VALID, fresh=True)
             return
 
         async with guard_credential_save(
@@ -673,12 +665,11 @@ class SkillRepoModal(discord.ui.Modal):
                             await credential_requests.set_credential_request_outcome(
                                 session, token=consumed_row.token, outcome="token_rejected"
                             )
-                        await interaction.followup.send(
-                            view=notice_card(
-                                f"That token cannot read `{normalize_owner_repo(url)}`. "
-                                "Nothing was stored. Try again using the same form."
-                            ),
-                            ephemeral=True,
+                        await tell_presser(
+                            interaction,
+                            f"That token cannot read `{normalize_owner_repo(url)}`. "
+                            "Nothing was stored. Try again using the same form.",
+                            fresh=True,
                         )
                         return
                     # Reuse the repo kind's resolver rather than calling
@@ -724,9 +715,8 @@ class SkillRepoModal(discord.ui.Modal):
                     else "Could not finish saving the token and importing skills. "
                     "Some changes may have been saved."
                 )
-                await interaction.followup.send(
-                    view=notice_card(f"{progress} Try again using the same form."),
-                    ephemeral=True,
+                await tell_presser(
+                    interaction, f"{progress} Try again using the same form.", fresh=True
                 )
                 if is_token_saved:
                     await self._render_import_failed(interaction, consumed_row, repo=owner_repo)
@@ -743,9 +733,8 @@ class SkillRepoModal(discord.ui.Modal):
                     else "Could not finish saving the token and importing skills. "
                     "Some changes may have been saved."
                 )
-                await interaction.followup.send(
-                    view=notice_card(f"{progress} Try again using the same form."),
-                    ephemeral=True,
+                await tell_presser(
+                    interaction, f"{progress} Try again using the same form.", fresh=True
                 )
                 if is_token_saved:
                     await self._render_import_failed(interaction, consumed_row, repo=owner_repo)
@@ -769,13 +758,11 @@ class SkillRepoModal(discord.ui.Modal):
             if attach_failure is not None:
                 # The skills are in the library but not on the agent: the waiting
                 # task gets nothing to resume with, and the card says so.
-                await interaction.followup.send(
-                    view=notice_card(
-                        "Skills imported to the library, but not added to "
-                        f"{_agent_name(consumed_row)}. "
-                        f"{attach_failure}"
-                    ),
-                    ephemeral=True,
+                await tell_presser(
+                    interaction,
+                    "Skills imported to the library, but not added to "
+                    f"{_agent_name(consumed_row)}. {attach_failure}",
+                    fresh=True,
                 )
                 is_queued = await _settle_spent_request(
                     self._runtime, row=consumed_row, outcome="write_failed", carries_work=False
@@ -976,7 +963,7 @@ class RepoBindModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         if not is_credential_interaction_valid(interaction, self._row):
-            await interaction.followup.send(view=notice_card(_NO_LONGER_VALID), ephemeral=True)
+            await tell_presser(interaction, _NO_LONGER_VALID, fresh=True)
             return
 
         if await refuse_if_shared_and_not_admin_for_request(
@@ -1015,10 +1002,10 @@ class RepoBindModal(discord.ui.Modal):
                 location_verified=is_credential_interaction_valid(interaction, self._row),
             )
         except FormPinRefused as refused:
-            await interaction.followup.send(view=notice_card(refused.refusal), ephemeral=True)
+            await tell_presser(interaction, refused.refusal, fresh=True)
             return
         if consumed_row is None:
-            await interaction.followup.send(view=notice_card(_NO_LONGER_VALID), ephemeral=True)
+            await tell_presser(interaction, _NO_LONGER_VALID, fresh=True)
             return
 
         async with guard_credential_save(
@@ -1068,11 +1055,10 @@ class RepoBindModal(discord.ui.Modal):
                     )
             except DaimonError:
                 # Only fixed copy: domain errors can carry upstream details.
-                await interaction.followup.send(
-                    view=notice_card(
-                        "Repository access could not be saved. Try again using the same form."
-                    ),
-                    ephemeral=True,
+                await tell_presser(
+                    interaction,
+                    "Repository access could not be saved. Try again using the same form.",
+                    fresh=True,
                 )
                 return
             except Exception as err:
@@ -1083,12 +1069,11 @@ class RepoBindModal(discord.ui.Modal):
                 )
                 # Keep exception details in the operator log; SDK failures can
                 # include the request envelope.
-                await interaction.followup.send(
-                    view=notice_card(
-                        "Connecting the working repo did not finish. "
-                        "Some changes may have been saved. Try again using the same form."
-                    ),
-                    ephemeral=True,
+                await tell_presser(
+                    interaction,
+                    "Connecting the working repo did not finish. Some changes may have been saved. "
+                    "Try again using the same form.",
+                    fresh=True,
                 )
                 return
 
