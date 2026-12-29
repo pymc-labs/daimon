@@ -111,6 +111,7 @@ from mux.profiles.anthropic import MULTIAGENT_NAMESPACE
 from mux.state.lease import Slot
 from mux.state.store import ConfigRevisionConflict
 from pydantic import JsonValue
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -204,8 +205,6 @@ async def thread_follow(
     providers: tuple[Provider, ...],
     thread: ThreadBackend | None = None,
     retained_local: int | None = None,
-    agent_provider: Provider | None = None,
-    agent_model: str | None = None,
 ) -> ThreadFollow | None:
     """Whether this conversation must follow its agent's switch (M03).
 
@@ -224,26 +223,17 @@ async def thread_follow(
     A slot bound by an earlier choice (`retained_local`) that no longer holds
     (cleared, changed, or its consent replaced) moves even to the same model.
     """
-    if thread is not None:
-        preference = thread.consent
-    elif agent_provider is not None:
-        preference = None
-    else:
-        preference = await current_agent_backend(session, tenant_id, agent_id)
-    if agent_provider is not None and thread is None:
-        provider: Provider = agent_provider
-    elif preference is not None and preference.backend is not None:
-        provider = preference.backend
-    else:
-        provider = MANAGED_AGENTS.provider
-    model = effective_model(
-        provider,
-        agent_model
-        if agent_provider is not None and thread is None
-        else preference.model
-        if preference is not None
-        else None,
+    preference = (
+        thread.consent
+        if thread is not None
+        else await current_agent_backend(session, tenant_id, agent_id)
     )
+    provider: Provider = (
+        preference.backend
+        if preference is not None and preference.backend is not None
+        else MANAGED_AGENTS.provider
+    )
+    model = effective_model(provider, preference.model if preference is not None else None)
     pin = (
         await mux_state.config_thread_pin(session, channel, retained_local)
         if retained_local
@@ -266,17 +256,11 @@ async def thread_follow(
     # Only toward a provider that can run here: an unavailable preference never
     # strands a conversation that still works where it is.
     try:
-        proposed = backend_selection(provider, model)
-        if agent_provider is not None:
-            # A proposed provider's key can live in another deployment. The
-            # switch preview validates its offer; this read only needs its route.
-            if provider not in providers:
-                raise BackendUnsupported("provider_not_configured")
-        else:
-            check_backend(ConfigRevision.create(channel, 0, proposed), providers=providers)
+        check_backend(
+            ConfigRevision.create(channel, 0, backend_selection(provider, model)),
+            providers=providers,
+        )
     except (BackendUnsupported, InvalidConfig):
-        if agent_provider is not None:
-            raise
         return None
     return ThreadFollow("stays" if shared else "moved", provider, model)
 
@@ -291,8 +275,6 @@ async def effective_thread_backend(
     caller_id: str | None,
     agent_id: uuid.UUID | None = None,
     daimon_record: bool = False,
-    agent_provider: Provider | None = None,
-    agent_model: str | None = None,
 ) -> Provider:
     """Honor the retained shared/caller binding before the current channel selection.
 
@@ -338,9 +320,6 @@ async def effective_thread_backend(
         daimon_record=daimon_record,
     )
     if kept is not None:
-        providers = await configured_providers(session, tenant_id=tenant_id)
-        if agent_provider is not None and agent_provider not in providers:
-            providers = (*providers, agent_provider)
         follow = await thread_follow(
             session,
             tenant_id=tenant_id,
@@ -349,15 +328,11 @@ async def effective_thread_backend(
             bound_provider=kept.provider,
             bound_model=kept.model,
             shared=False,
-            providers=providers,
+            providers=await configured_providers(session, tenant_id=tenant_id),
             thread=picked,
             retained_local=kept.local,
-            agent_provider=agent_provider,
-            agent_model=agent_model,
         )
         return follow.provider if follow is not None else kept.provider
-    if picked is None and agent_provider is not None:
-        return agent_provider
     revision = (
         picked.consent
         if picked is not None
@@ -1860,7 +1835,7 @@ class AgentBackendService:
         captured: BackendAgent | None = None,
         *,
         may_capture: bool = True,
-    ) -> tuple[CompatibilityPreview, AgentSpec | None]:
+    ) -> CompatibilityPreview:
         """`may_capture` False: the caller holds the policy lock and captured beforehand."""
         capture = self._capture_source if target is not None else None
         if capture is not None and captured is None and not may_capture:
@@ -1914,18 +1889,15 @@ class AgentBackendService:
                 if model is None
                 else _default_cost(agent, target, model=model)
             )
-        return (
-            compatibility_preview(
-                agent,
-                target,
-                await self._policy(session, agent.tenant_id),
-                setting_revision=current.local if current else 0,
-                cost_line=cost,
-                model=model,
-                settings=settings,
-                declared_drops=None if proposed is None else proposed.declared_drops,
-            ),
-            proposed,
+        return compatibility_preview(
+            agent,
+            target,
+            await self._policy(session, agent.tenant_id),
+            setting_revision=current.local if current else 0,
+            cost_line=cost,
+            model=model,
+            settings=settings,
+            declared_drops=None if proposed is None else proposed.declared_drops,
         )
 
     async def preview(
@@ -1942,26 +1914,7 @@ class AgentBackendService:
             model = await _offered(
                 session, agent.tenant_id, target_backend, model, self._deployment
             )
-            preview, _ = await self._preview(session, agent, target_backend, model, settings)
-            return preview
-
-    async def preview_with_source(
-        self, agent: BackendAgent, target_backend: Provider, model: str | None = None
-    ) -> tuple[CompatibilityPreview, BackendAgent, AgentSpec | None]:
-        """Read the preview and the same captured source used to build its target tool list."""
-        self._require_enabled()
-        if self._capture_source is None:
-            raise AgentBackendRefused("source_unavailable")
-        model = picked_model(target_backend, model)
-        async with self._sessions() as session:
-            model = await _offered(
-                session, agent.tenant_id, target_backend, model, self._deployment
-            )
-            captured = await self._capture_source(agent)
-            preview, proposed = await self._preview(
-                session, agent, target_backend, model, captured=captured, may_capture=False
-            )
-            return preview, captured, proposed
+            return await self._preview(session, agent, target_backend, model, settings)
 
     async def preview_settings(
         self, agent: BackendAgent, settings: AgentSettings
@@ -1970,14 +1923,13 @@ class AgentBackendService:
         self._require_enabled()
         async with self._sessions() as session:
             current = await agent_backends.current(session, agent.tenant_id, agent.agent_id)
-            preview, _ = await self._preview(
+            return await self._preview(
                 session,
                 agent,
                 current.backend if current else None,
                 current.model if current else None,
                 settings,
             )
-            return preview
 
     async def thread_revision(
         self, agent: BackendAgent, target_backend: Provider | None, model: str | None
@@ -2007,7 +1959,7 @@ class AgentBackendService:
                 carried=settings.effort,
                 deployment=self._deployment,
             )
-            preview, _ = await self._preview(session, agent, target, picked, settings, captured)
+            preview = await self._preview(session, agent, target, picked, settings, captured)
         if not preview.allowed:
             raise AgentBackendRefused("provider_not_configured", provider=target_backend)
         revision = AgentBackendRevision.model_validate(
@@ -2059,6 +2011,78 @@ class AgentBackendService:
         except AgentBackendRefused:
             return None
 
+    async def plan_revision(
+        self,
+        session: AsyncSession,
+        agent: BackendAgent,
+        backend: Provider | None,
+        expected_revision: int,
+        operation: Literal["set", "clear", "revert", "settings"],
+        *,
+        model: str | None = None,
+        settings: AgentSettings | None = None,
+        captured: BackendAgent | None = None,
+        preview_out: list[CompatibilityPreview] | None = None,
+    ) -> AgentBackendRevision:
+        """Build the exact revision the writer would save, without actor policy or a write."""
+        if operation == "set" and backend is not None:
+            model = picked_model(backend, model)
+        current, _, _, backend, model, settings = await _plan_change(
+            session, captured or agent, operation, backend, model, settings, expected_revision
+        )
+        model = await _offered(session, agent.tenant_id, backend, model, self._deployment)
+        settings = await _checked_effort(
+            session,
+            agent.tenant_id,
+            backend,
+            model,
+            settings,
+            carried=current.effort if current else None,
+            deployment=self._deployment,
+        )
+        preview = await self._preview(
+            session, agent, backend, model, settings, captured, may_capture=False
+        )
+        if not preview.allowed:
+            raise AgentBackendRefused("provider_not_configured")
+        if preview_out is not None:
+            preview_out.append(preview)
+        if (
+            operation == "set"
+            and current is not None
+            and (current.backend, current.model) == (backend, model)
+            and AgentSettings.of(current) == settings
+        ):
+            return current
+        check_backend(
+            ConfigRevision.create(
+                ChannelRef(tenant_id=str(agent.tenant_id), platform="cli", channel_id=agent.name),
+                1,
+                agent_selection(preview.target_backend, model, settings),
+            )
+        )
+        created_at = await session.scalar(select(func.now()))
+        assert isinstance(created_at, datetime)
+        return AgentBackendRevision.model_validate(
+            {
+                "tenant_id": agent.tenant_id,
+                "agent_id": agent.agent_id,
+                "agent_name": agent.name,
+                "local": (current.local if current else 0) + 1,
+                "backend": backend,
+                "previous_local": current.local if current else None,
+                "digest": _revision_digest(agent, backend, model, settings),
+                "preview_digest": preview.digest,
+                "model": model,
+                "profile": settings.profile,
+                "requires": settings.facts().get("requires"),
+                "thread_mode": settings.thread_mode,
+                "effort": settings.effort,
+                "hosts": settings.host_rule,
+                "created_at": created_at,
+            }
+        )
+
     async def _change(
         self,
         agent: BackendAgent,
@@ -2096,66 +2120,31 @@ class AgentBackendService:
             self._sessions, tenant_id=agent.tenant_id
         ) as session:
             admin = await self._authorize_edit(session, agent, actor)
+            stated_settings = settings
             # The captured source states the effort that carries over.
             plan = await _plan_change(
                 session, captured or agent, operation, backend, model, settings, expected_revision
             )
-            current, _, kept, backend, model, settings = plan
-            local = current.local if current else 0
+            current, _, kept, _, _, settings = plan
             if not admin:
                 _refuse_admin_only_settings(agent, current, kept, settings)
-            model = await _offered(session, agent.tenant_id, backend, model, self._deployment)
-            settings = await _checked_effort(
+            previews: list[CompatibilityPreview] = []
+            planned = await self.plan_revision(
                 session,
-                agent.tenant_id,
+                agent,
                 backend,
-                model,
-                settings,
-                carried=current.effort if current else None,
-                deployment=self._deployment,
+                expected_revision,
+                operation,
+                model=model,
+                settings=stated_settings,
+                captured=captured,
+                preview_out=previews,
             )
-            preview, _ = await self._preview(
-                session, agent, backend, model, settings, captured, may_capture=False
-            )
-            if not preview.allowed:
-                raise AgentBackendRefused("provider_not_configured")
-            if (
-                operation == "set"
-                and current is not None
-                and (current.backend, current.model) == (backend, model)
-                and AgentSettings.of(current) == settings
-            ):
-                # Saving what is already saved adds no revision, audit row or reset.
+            if planned is current or planned == current:
+                assert current is not None
                 return current
-            previous_local = local or None
-            # Validation is the same owner used for explicit channel selections.
-            check_backend(
-                ConfigRevision.create(
-                    ChannelRef(
-                        tenant_id=str(agent.tenant_id), platform="cli", channel_id=agent.name
-                    ),
-                    1,
-                    agent_selection(preview.target_backend, model, settings),
-                )
-            )
             try:
-                revision = await agent_backends.put_revision(
-                    session,
-                    tenant_id=agent.tenant_id,
-                    agent_id=agent.agent_id,
-                    agent_name=agent.name,
-                    local=local + 1,
-                    backend=backend,
-                    previous_local=previous_local,
-                    digest=_revision_digest(agent, backend, model, settings),
-                    preview_digest=preview.digest,
-                    model=model,
-                    profile=settings.profile,
-                    requires=cast(JsonValue, settings.facts().get("requires")),
-                    thread_mode=settings.thread_mode,
-                    effort=settings.effort,
-                    hosts=settings.host_rule,
-                )
+                revision = await agent_backends.save_revision(session, planned)
             except IntegrityError:
                 raise AgentBackendRefused("stale_revision") from None
             await security_audit.append_event(
@@ -2170,8 +2159,8 @@ class AgentBackendService:
                 outcome="allowed",
                 reason="completed"
                 + (
-                    "; declared_drops=" + ",".join(preview.declared_drops)
-                    if preview.declared_drops
+                    "; declared_drops=" + ",".join(previews[0].declared_drops)
+                    if previews[0].declared_drops
                     else ""
                 ),
                 scope=f"agent_backend:{agent.agent_id}:{revision.local}",

@@ -19,6 +19,9 @@ daimon.core.turn.admission.refresh_approval_gate
 daimon.core.routine_approval.approval_for
 
 # read (Spaces, audience, access policy)
+daimon.core.door_private_execution.prepare_private_execution
+daimon.core.door_private_execution.read_private_execution_records
+daimon.core.door_comparison.private_memory_access_permitted
 daimon.core.spaces.decide
 daimon.core.spaces._may_use
 daimon.core.spaces._all_viewers_in
@@ -42,6 +45,15 @@ daimon.core.access_policy.is_invoker_allowed
 daimon.core.dm_access.sender_admission
 daimon.core.dm_access.sender_admits
 daimon.core.dm_access.decide_dm
+daimon.core.turn.prepare.private_routine_receiver
+daimon.core.turn.prepare.hosted_dm_fire_receiver
+daimon.core.turn.run.hosted_dm_fire_stamp
+daimon.core.door_execution.identify_hosted_run
+daimon.core.door_execution.lock_hosted_run
+daimon.core.turn.prepare.private_receiver_listing
+daimon.core.turn.prepare.session_kind
+daimon.core.turn.prepare.owner_dm_binding_enabled
+daimon.core.provider_switch_rules.provider_dm_binding_enabled
 daimon.adapters.mcp.tools._session_access.source_metadata_readable
 daimon.adapters.mcp.tools._session_access.require_session_outside_seals
 daimon.adapters.mcp.watch_polling.authorize_poll

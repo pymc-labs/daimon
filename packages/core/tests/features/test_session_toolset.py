@@ -241,6 +241,26 @@ def test_a_tool_an_isolated_agent_has_turned_off_stays_off() -> None:
     assert _daimon_reach(agent, toolset) == (1, ISOLATED_AGENT_TOOLS - {"make_change"})
 
 
+def test_a_named_list_with_call_tool_gets_the_connection_asks_only_where_connections_are_open() -> (
+    None
+):
+    agent = _agent()
+    allow = {"type": "always_allow"}
+    listed = {
+        "default_config": {"enabled": False, "permission_policy": allow},
+        "configs": [{"name": "call_tool", "enabled": True, "permission_policy": allow}],
+    }
+    agent = agent.model_validate(
+        agent.model_dump() | {"tools": [agent.tools[1].model_dump() | listed]}
+    )
+    for connections, asks in (("on", {"make_change", "use_my_connections"}), ("off", set[str]())):
+        tools = session_tools(
+            agent, frozenset(), tool_safety=ToolSafetyPolicy(enabled=True), public_url=PUBLIC,
+            toolset=agent_toolset(_snapshot(connections=connections), agent),
+        )  # fmt: skip
+        assert enabled_daimon_tools(_dicts(tools)) == {"call_tool"} | asks, connections
+
+
 def test_the_drift_hash_follows_the_toolset() -> None:
     """A changed toolset reads as drift, so the session is updated in place next turn."""
 

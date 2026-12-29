@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from daimon.core.config import Settings
     from daimon.core.door_hosted import HostedCredential
     from daimon.core.door_registration import DoorRegistration
+    from daimon.core.mcp_identity import DmRoutineRelay
 
 
 def read_private_credential_bytes(path: Path) -> bytes:
@@ -769,6 +770,10 @@ async def mint_agent_mcp_token(
     isolated: bool = False,
     routine_fire: tuple[uuid.UUID, uuid.UUID] | None = None,
     template_turn: bool = False,
+    settings: Settings | None = None,
+    dm_routine_relay: DmRoutineRelay | None = None,
+    dm_owner: str | None = None,
+    private_kind: bool = False,
 ) -> str:
     """Mint a long-lived, revocable, agent-scoped MCP JWT.
 
@@ -786,6 +791,10 @@ async def mint_agent_mcp_token(
 
     `now` and `secret` are injected per guideline:architecture — no globals,
     no datetime.now() inside core logic.
+
+    A template turn with DM credentials enabled carries an opened owner's DM facts only
+    when its relay names this routine fire and its owner. The private kind needs both
+    those facts and the caller's eligible private-kind decision.
 
     `ttl_days` defaults to 90 days (long-lived, revoked via revoke_mcp_token
     rather than token rotation).
@@ -866,6 +875,32 @@ async def mint_agent_mcp_token(
         raise ValueError("only a provider-turn credential carries turn flags")
     if workflow_execution is not None and routine_fire is not None:
         raise ValueError("a turn runs in a routine's fire or a workflow's step, never both")
+    from daimon.core.features.snapshot import deployment_on
+
+    dm_facts: dict[str, str | bool] | None = None
+    if (
+        deployment_on(settings, "provider_dm_signing", "*")
+        and label in TEMPLATE_TURN_LABELS
+        and hold is None
+        and dm_routine_relay is not None
+        and dm_routine_relay.routine_id is not None
+        and dm_routine_relay.channel is not None
+    ):
+        relay = dm_routine_relay
+        if (
+            routine_fire is None
+            or relay.routine_id != routine_fire[0]
+            or relay.execution != routine_fire[1]
+            or relay.owner != dm_owner
+        ):
+            raise ValueError("DM relay differs from the routine fire or its owner")
+        dm_facts = {
+            "owner": relay.owner,
+            "channel": relay.channel or "",
+            "revision": relay.revision or "",
+        }
+        if not dm_routine_facts_shape(dm_facts):
+            raise ValueError("DM relay has invalid facts")
     jti = jti or uuid.uuid4()
     if hold is not None:
         if platform is not None:
@@ -917,6 +952,10 @@ async def mint_agent_mcp_token(
         claims["routine_id"], claims["execution_id"] = map(str, routine_fire)
         if (private := routine_start_private(routine_fire)) is not None:
             claims[ROUTINE_STARTED_PRIVATE_CLAIM] = private
+    if dm_facts is not None:
+        claims["dm_routine"] = dm_facts
+        if private_kind:
+            claims[SESSION_KIND_CLAIM] = "private"
     return pyjwt.encode(claims, secret, algorithm="HS256")
 
 

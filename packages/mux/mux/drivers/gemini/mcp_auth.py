@@ -497,6 +497,15 @@ def _gained_no_tools_sentinel(persisted: Object, expected: Object) -> bool:
     )
 
 
+def _on_current_base_agent(persisted: Object, expected: Object) -> Object:
+    """A session saved on an earlier base agent goes on with the current one."""
+    from mux.drivers.gemini.core import BASE_AGENT, PRIOR_BASE_AGENTS
+
+    if persisted.get("agent") in PRIOR_BASE_AGENTS and expected.get("agent") == BASE_AGENT:
+        return {**persisted, "agent": BASE_AGENT}
+    return persisted
+
+
 def validate_intent(
     persisted: Object, expected: Object, connections: Sequence[MCPConnection], *, enabled: bool
 ) -> None:
@@ -508,5 +517,6 @@ def validate_intent(
     matches = [t for t in native if isinstance(t, dict) and t.get("type") == "mcp_server"]
     if matches != compiled:
         refuse("changed_mcp_request_intent")
+    persisted = _on_current_base_agent(persisted, expected)
     if persisted != expected and not _gained_no_tools_sentinel(persisted, expected):
         refuse("changed_mcp_request_intent")

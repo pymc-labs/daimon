@@ -109,6 +109,11 @@ def test_grant_admission_error_copy_is_safe_to_show(error_type: type[ValueError]
     assert safe_github_error(error_type(message)) == message
 
 
+def test_person_wait_refusal_is_safe_to_show() -> None:
+    message = "This request isn't waiting for an admin."
+    assert safe_github_error(ValueError(message)) == message
+
+
 async def _setup(
     session: AsyncSession, *, ma_agent_id: str | None = None
 ) -> tuple[uuid.UUID, uuid.UUID]:

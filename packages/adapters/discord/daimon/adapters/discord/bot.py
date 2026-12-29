@@ -1615,6 +1615,7 @@ class DaimonBot(commands.Bot):
         from daimon.adapters.discord.commands.agent_setup import AgentSetupCog
         from daimon.adapters.discord.commands.away import AwayCog
         from daimon.adapters.discord.commands.billing import BillingCog
+        from daimon.adapters.discord.commands.cold_dm_views import ChangeButton
         from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
         from daimon.adapters.discord.commands.github import GitHubCog
         from daimon.adapters.discord.commands.help import HelpCog
@@ -1718,6 +1719,8 @@ class DaimonBot(commands.Bot):
         from daimon.adapters.discord.private_answer import PrivateAnswerButton
 
         self.add_dynamic_items(PrivateAnswerButton)
+        # Change on the card naming who answers a DM: works on every such card there is.
+        self.add_dynamic_items(ChangeButton)
         # Switch on a conversation model card from before picks applied at once.
         from daimon.adapters.discord.stale_thread_switch import StaleThreadSwitchButton
 

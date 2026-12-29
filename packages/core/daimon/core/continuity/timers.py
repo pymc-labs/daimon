@@ -50,6 +50,7 @@ __all__ = [
     "provider_at_fire",
     "schedule_timer",
     "set_by_person",
+    "timer_dispatch_scope",
 ]
 
 #: Nearer than this is not a timer, it is the current turn.

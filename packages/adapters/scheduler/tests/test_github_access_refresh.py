@@ -13,12 +13,15 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from daimon.adapters.scheduler import staged
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
+from daimon.core.github_person_answers import reach_for_request
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import external_ids, github_user_access, thread_sessions
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.external_ids import ExternalId
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.github_access_requests import get_request, request_access, resume_settled
 from daimon.core.stores.github_user_access import DueAnswer
+from daimon.core.stores.task_continuations import get_continuation
 from daimon.testing.factories import (
     make_account,
     make_github_app_installation,
@@ -58,6 +61,97 @@ def _settings() -> Settings:
 
 def test_the_fill_is_registered_from_its_own_module() -> None:
     assert _keep_warm().step is staged.keep_warm
+
+
+async def test_warm_keep_before_sign_in_does_not_pause_the_new_account(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    sessions = committing_sessionmaker
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session)
+        person = await make_account(session, tenant=tenant)
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-example")
+        await make_github_app_installation(
+            session,
+            installation_id=4401,
+            account_login="example",
+            repo_full_names=["example/repo"],
+            github_repo_full_names=["example/repo"],
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=6101,
+            full_name="example/repo",
+            installation_id=4401,
+        )
+        await session.execute(
+            text("""
+                INSERT INTO agent_github_grants
+                    (tenant_id, agent_id, repo_id, baseline_access, ceiling_access)
+                VALUES (:tenant, :agent, 6101, 'write', 'write')
+            """),
+            {"tenant": tenant.id, "agent": agent_id},
+        )
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        saved = await request_access(
+            session,
+            tenant_id=tenant.id,
+            requester_account_id=person.id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="thread",
+            agent_id=agent_id,
+            ma_agent_id="agent-example",
+            agent_name="Helper",
+            repo_name="example/repo",
+            requested_work="Continue task",
+            is_admin=False,
+            waits_for="person",
+        )
+    api = GitHubUsers(
+        logins={9001: "account-one"},
+        installations={4401: {6101: "private"}},
+        permissions={(6101, 9001): "write"},
+    )
+    settings = _settings()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await staged.keep_warm(sessions, settings, tenant.id, http=http)
+        async with sessions.begin() as session:
+            await external_ids.link(
+                session,
+                tenant_id=tenant.id,
+                account_id=person.id,
+                tie=ExternalId("github", "9001", "imported", label="account-one"),
+            )
+        reach = await reach_for_request(
+            sessions,
+            settings,
+            None,
+            tenant.id,
+            agent_id,
+            person.id,
+            wait=None,
+            http=http,
+        )
+    assert reach.mode == "on" and reach.state == "known" and reach.settled
+    assert any("/collaborators/account-one/permission" in path for _, path, _ in api.seen)
+    pending, continued = await resume_settled(sessions, settings, None, tenant.id, person.id)
+    assert [row.id for row in pending] == [saved.id]
+    assert continued == {saved.id}
+    async with sessions() as session:
+        request = await get_request(session, tenant_id=tenant.id, request_id=saved.id)
+        assert request is not None and request.status == "ready"
+        assert await get_continuation(session, idempotency_key=saved.id) is not None
 
 
 async def test_a_tick_while_the_refresh_is_off_everywhere_is_one_read(

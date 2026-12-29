@@ -24,7 +24,7 @@ from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.hub_identity import resolve_hub_tenants
 from daimon.core.permissions import WEB_PLACE_PREFIX
 from daimon.core.spend_gate import SpendPerson, spend_person_of_account
-from daimon.core.stores import spend_allowances, usage_events, web_audit
+from daimon.core.stores import external_ids, spend_allowances, usage_events, web_audit
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores import web_identities as identities_store
@@ -278,6 +278,15 @@ async def link_web_identity(
             groups=(),
         )
         linked = await people_store.get_person(session, tenant_id=tenant.id, person_id=person.id)
+        assert linked is not None
+        await external_ids.apply_pending(
+            session,
+            tenant_id=tenant.id,
+            platform=platform,
+            platform_user_id=user_id,
+            account_id=linked.account_id,
+            github_only=True,
+        )
     assert linked is not None
     return linked
 
