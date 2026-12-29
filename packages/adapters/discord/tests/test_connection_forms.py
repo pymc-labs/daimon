@@ -443,8 +443,8 @@ class _Chat:
 
     async def run_card(self, card: PostedCard, *presses: Press) -> Pressed:
         dm, scene = AsyncMock(), self.scene
-        open_dm = AsyncMock(return_value=dm)
-        client = MagicMock(guilds=[SimpleNamespace(id=_GUILD_ID, name="Acme")])
+        acme = SimpleNamespace(id=_GUILD_ID, name="Acme")
+        open_dm, client = AsyncMock(return_value=dm), MagicMock(guilds=[acme])
         assert await card_sender(scene.runtime.sessionmaker, open_dm, client=client)(
             scene.tenant_id, str(MEMBER), card
         )
