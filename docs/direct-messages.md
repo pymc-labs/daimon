@@ -21,7 +21,7 @@ DMs are on by default; an admin turns them off with `/dm-me disable`, or
 A cold DM is a first message sent straight to the bot, with no `/dm-me`. It needs
 the server's DMs on and an agent that has DMs on and admits the person, chosen
 as [below](#choose-who-may-dm-which-agent). Until the server has a rule or a
-narrower grant, only the default agent answers.
+narrower grant, only the default agent answers a first message.
 
 ```bash
 daimon dm --guild GUILD_ID default AGENT_NAME     # who answers by default
@@ -38,7 +38,9 @@ name and audits the change.
 The web app sets it through the same writer.
 <!-- /knowledge -->
  Once the server has rules or
-narrower grants, clearing it does not stop cold DMs: turn DMs off for that.
+narrower grants, clearing it does not stop cold DMs. On Discord, a member can
+also still start a chat there through **Change**. To stop private chats, turn DMs
+off.
 
 A Slack or Teams DM belongs to one workspace, so a cold DM there starts at
 once with the agent chosen below. An admin can turn DMs off on any platform. With no default, rules or narrower grants, Slack sends the
@@ -120,12 +122,12 @@ member, pass the invoker policy and have an agent that admits them.
   admits, or a server with DMs off or no agent to route to.
 
 If Daimon can answer their DMs in several servers, a card names the agent and
-server when a conversation starts. It comes back above a reply after four quiet
+server when a conversation starts. It comes back with a reply after four quiet
 hours, at most once per 20 messages or 24 hours. `/dm-settings` shows the card to
 anyone still in that server.
 
-The card's **Change** button lists the agents they may DM in each server, and
-**New conversation**. A pick switches at once. If a reply is running, it stops
+The card's **Change** button lists the agents they may DM in each server, also
+one with no default agent, and **New conversation**. A pick switches at once. If a reply is running, it stops
 and the chosen agent answers those messages instead. `/new` starts an empty
 conversation with the same agent, or the one routing picks if that agent is
 closed to them. When workspace admins
