@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from anthropic.types import RawMessageStreamEvent
 from daimon.adapters.discord.card import (
+    DM_RESTARTED_TEXT,
     TURN_RESTARTED_TITLE,
     LiveCardView,
     card_edit,
@@ -869,8 +870,11 @@ class DiscordTurnLifecycle(OutputGate):
             return
         await self._edit_message(self._message_ref, **kwargs)
 
-    def close_after_restart(self) -> None:
-        """Retire a posted private progress card within the drain's retained edits budget."""
+    def close_after_restart(self, after: Callable[[], Awaitable[None]] | None = None) -> None:
+        """Retire a posted private progress card within the drain's retained edits budget.
+
+        `after` runs once the card is closed, not if closing it failed.
+        """
         if self._message_ref is None or self.ended:
             return
         self.on_render_stopped()
@@ -882,11 +886,11 @@ class DiscordTurnLifecycle(OutputGate):
                 # Write immediately. Keep the close retained until any late
                 # progress write has had a chance to queue its retained repair.
                 await self.end_card(
-                    "Check what was done before you ask again.",
-                    title=TURN_RESTARTED_TITLE,
-                    settle_progress=False,
+                    DM_RESTARTED_TEXT, title=TURN_RESTARTED_TITLE, settle_progress=False
                 )
                 await self._progress_settled.wait()
+                if after is not None:
+                    await after()
             except Exception:
                 log.warning(
                     "turn.restart_card_close_failed", turn_id=str(self._turn_id), exc_info=True
@@ -2097,6 +2101,11 @@ class DiscordTurnLifecycle(OutputGate):
 
     async def on_interrupt_sent(self, source: InterruptSource) -> None:
         pass
+
+    @property
+    def turn_id(self) -> uuid.UUID | None:
+        """The turn's durable ID, which its Stop button carries."""
+        return self._turn_id
 
     @property
     def card_message_id(self) -> str | None:

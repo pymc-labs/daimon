@@ -754,8 +754,9 @@ async def start_cold_dm(
 
 
 #: Builds the progress card for an admitted DM turn from its admission and the
-#: turn's cancel event (the card's Stop button sets it).
-DmTurnCard = Callable[[Admission, asyncio.Event], TurnLifecycle]
+#: turn's cancel event (the card's Stop button sets it). Async: the adapter records the
+#: turn before its card can show.
+DmTurnCard = Callable[[Admission, asyncio.Event], Awaitable[TurnLifecycle]]
 
 
 class _CollectReply(TurnLifecycle):
@@ -907,7 +908,7 @@ async def _run_admitted_dm_turn(
 
         cancel = asyncio.Event()
         lifecycle = (
-            card_for(prepared.admission, cancel) if card_for is not None else _CollectReply()
+            await card_for(prepared.admission, cancel) if card_for is not None else _CollectReply()
         )
         try:
             outcome = await run_prepared_turn(

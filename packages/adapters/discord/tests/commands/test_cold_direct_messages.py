@@ -657,7 +657,7 @@ async def test_membership_refusal_ends_the_posted_dm_card_without_a_second_messa
     cards = []
 
     async def refuse(*_args, card_for, **_kwargs):
-        card = card_for(row)(admission, asyncio.Event())
+        card = await card_for(row)(admission, asyncio.Event())
         cards.append(card)
         await card.post_initial()
         raise AdmissionDenied(reason="membership_unavailable")
@@ -1083,7 +1083,7 @@ async def _card_from_turn(cog, msg, reply, admission):
     await cog.on_message(msg)
     card_for = reply.await_args.kwargs["card_for"]
     claimed = await conversation(cog.bot.runtime.sessionmaker)
-    return card_for(claimed)(admission, asyncio.Event())
+    return await card_for(claimed)(admission, asyncio.Event())
 
 
 async def test_dm_turn_card_rechecks_delivery_access_before_every_write(
@@ -1353,10 +1353,14 @@ async def test_recipient_policy_closes_the_dm_turn_card(db_session_factory, monk
 
 
 class _AnsweredCard:
-    def __init__(self, *, answered: bool, ended: bool) -> None:
+    def __init__(self, *, answered: bool, ended: bool, **built: object) -> None:
         self.was_answered = answered
         self.ended = ended
         self.model_marked = False
+        self.turn_id = built.get("turn_id")
+        self.card_message_id = None
+        self.first_post_attempted = False
+        self.card_discard_failed = False
 
     def set_output_authorization(self, authorization) -> None:
         self.authorization = authorization
@@ -1375,11 +1379,11 @@ async def test_answer_is_sent_as_text_only_when_the_card_shows_no_outcome(
     monkeypatch.setattr(
         module,
         "DiscordTurnLifecycle",
-        lambda **kwargs: _AnsweredCard(answered=answered, ended=ended),
+        lambda **kwargs: _AnsweredCard(answered=answered, ended=ended, **kwargs),
     )
 
     async def answer(deps, **kwargs):
-        kwargs["card_for"](await conversation(db_session_factory))(
+        await kwargs["card_for"](await conversation(db_session_factory))(
             SimpleNamespace(
                 grant=None,
                 backend_revision=None,
@@ -1409,11 +1413,13 @@ async def test_failed_turn_adds_no_second_error_under_an_ended_card(
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch)
     await cog.on_message(message())
     monkeypatch.setattr(
-        module, "DiscordTurnLifecycle", lambda **kwargs: _AnsweredCard(answered=False, ended=True)
+        module,
+        "DiscordTurnLifecycle",
+        lambda **kwargs: _AnsweredCard(answered=False, ended=True, **kwargs),
     )
 
     async def fail(deps, **kwargs):
-        kwargs["card_for"](await conversation(db_session_factory))(
+        await kwargs["card_for"](await conversation(db_session_factory))(
             SimpleNamespace(
                 grant=None,
                 backend_revision=None,
@@ -1513,12 +1519,12 @@ async def test_dm_card_edit_drops_the_transport_only_replacement_flag(
 
     def lifecycle(**kwargs):
         built.update(kwargs)
-        return _AnsweredCard(answered=True, ended=True)
+        return _AnsweredCard(answered=True, ended=True, **kwargs)
 
     monkeypatch.setattr(module, "DiscordTurnLifecycle", lifecycle)
 
     async def answer(deps, **kwargs):
-        kwargs["card_for"](await conversation(db_session_factory))(
+        await kwargs["card_for"](await conversation(db_session_factory))(
             SimpleNamespace(
                 grant=None,
                 backend_revision=None,

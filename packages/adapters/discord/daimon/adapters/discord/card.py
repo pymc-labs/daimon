@@ -22,6 +22,7 @@ import discord
 __all__ = [
     "CardView",
     "LiveCardView",
+    "DM_RESTARTED_TEXT",
     "TURN_RESTARTED_TITLE",
     "card_container",
     "card_edit",
@@ -35,6 +36,8 @@ Container = discord.ui.Container[discord.ui.LayoutView]
 Row = discord.ui.ActionRow[discord.ui.LayoutView]
 
 TURN_RESTARTED_TITLE = "Daimon restarted before this request finished."
+#: What a direct message's card says under it, where a thread says to @mention Daimon again.
+DM_RESTARTED_TEXT = "Check what was done before you ask again."
 
 #: Discord fits five buttons, or one select, in an action row.
 _ROW_WIDTH = 5

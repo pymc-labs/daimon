@@ -2528,14 +2528,17 @@ class DaimonBot(commands.Bot):
     ) -> None:
         """Recover one intent independently so a delayed search cannot block others."""
         await self.wait_until_ready()
-        thread: discord.Thread | None = None
+        thread: discord.Thread | discord.DMChannel | None = None
         candidate_message_ids: set[int] = set()
         for attempt in range(3):
             try:
-                channel = self.get_channel(int(intent.thread_id)) or await self.fetch_channel(
-                    int(intent.thread_id)
+                # A direct message's scope is no channel: its card is in the DM channel.
+                in_dm = intent.thread_id.startswith(DM_SCOPE_PREFIX)
+                room = (
+                    int(intent.channel_id) if in_dm and intent.channel_id else int(intent.thread_id)
                 )
-                if not isinstance(channel, discord.Thread):
+                channel = self.get_channel(room) or await self.fetch_channel(room)
+                if not isinstance(channel, discord.Thread | discord.DMChannel):
                     log.warning(
                         "turn.card_intent_thread_unavailable",
                         intent_id=str(intent.id),
@@ -2607,7 +2610,7 @@ class DaimonBot(commands.Bot):
         self,
         intent: TurnCardIntentRow,
         *,
-        thread: discord.Thread | None,
+        thread: discord.Thread | discord.DMChannel | None,
         candidate_message_ids: set[int] | None = None,
     ) -> None:
         """Count unresolved passes, then retire an aged intent at the configured limit."""
