@@ -3666,7 +3666,9 @@ async def _capture_backend_source(
             # Only those keys: the target, which narrows others by backend, is not known here.
             ids = (context.tenant_id, read_on, context.channel_id, context.thread_id)
             here = FeaturePlace.of(*ids, agent_id=actual.id)
-            features = await place_features(deps, here, actual, HIDING_KEYS)
+            features = await place_features(
+                deps, here, actual, (*HIDING_KEYS, GITHUB_PERSON_ACCESS_KEY)
+            )
             relay = agent_has_identity_relay(
                 (server.url for server in actual.mcp_servers),
                 public_url=deps.public_url,

@@ -12,6 +12,7 @@ take the real-Postgres session factory.
 
 from __future__ import annotations
 
+import io
 import json
 import re
 from datetime import UTC, datetime, timedelta
@@ -23,7 +24,10 @@ from uuid import UUID
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
-from anthropic.types.beta import BetaManagedAgentsMCPServerURLDefinition
+from anthropic.types.beta import (
+    BetaManagedAgentsFileResourceParams,
+    BetaManagedAgentsMCPServerURLDefinition,
+)
 from anthropic.types.beta.sessions.beta_managed_agents_agent_message_event import (
     BetaManagedAgentsAgentMessageEvent,
 )
@@ -50,6 +54,7 @@ from daimon.core.checkpoint_prompt import (
     HANDOFF_TOO_LARGE_MARKER,
     handoff_filename,
 )
+from daimon.core.features.service import set_workspace_feature
 from daimon.core.model_presets import OPUS, OPUS_FAST
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.pending_file_deletes import list_due_pending_file_deletes
@@ -281,6 +286,61 @@ async def test_transfer_rehosts_the_bundle_and_enqueues_its_deletion(
         "the re-hosted bundle must be queued for deletion, not left forever"
     )
     assert state.sent_batches, "a full handoff must send its checkpoint"
+    turn_io_used.assert_ran()
+
+
+async def test_checkpoint_keeps_the_existing_key_file_across_off_on_off(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    turn_io_used: TurnIOSpy,
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    state = FakeSessionsState(ma=FakeMAState())
+    client = _client(state)
+    agent = await client.beta.agents.create(name="analysis-bot", model="claude-sonnet-5")
+    saved = b"GH_PAT=old-token\n"
+    uploaded = await client.beta.files.upload(file=(".env", io.BytesIO(saved), "text/plain"))
+    resource: BetaManagedAgentsFileResourceParams = {
+        "type": "file",
+        "file_id": uploaded.id,
+        "mount_path": ".env",
+    }
+    old_session = (
+        await client.beta.sessions.create(
+            agent=agent.id, environment_id="env_test", resources=[resource]
+        )
+    ).id
+    original = tuple(state.resources[old_session])
+    _seed_conversation(state, old_session, with_reply=True)
+
+    for mode in ("off", "on", "off"):
+        await set_workspace_feature(
+            db_session,
+            None,
+            tenant_id=tenant.id,
+            platform="discord",
+            key="github_user_access",
+            value=mode,
+            account_id=None,
+            surface="cli",
+        )
+        await db_session.commit()
+        _script_checkpoint_reply(state, old_session, "-rw-r--r-- 1 root root 42 handoff.tar.gz")
+        state.write_output(old_session, handoff_filename(TRANSFER_ID), TARBALL)
+        result = await _transfer_workspace(
+            client,
+            db_session_factory,
+            old_session_id=old_session,
+            old_snapshot=_snapshot(),
+            tenant_id=tenant.id,
+            account_id=account.id,
+        )
+        assert isinstance(result, FullHandoff)
+        assert tuple(state.resources[old_session]) == original
+        assert state.sandbox[old_session]["/mnt/session/uploads/.env"] == saved
+    assert len(state.sent_batches) == 3
     turn_io_used.assert_ran()
 
 

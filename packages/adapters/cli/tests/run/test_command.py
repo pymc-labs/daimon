@@ -129,17 +129,9 @@ async def test_run_with_a_session_snapshot_names_withheld_keys_without_the_value
         key="GH_PAT",
         content="secret-value",
     )
-    await set_feature_value(
-        db_session,
-        tenant_id=tenant_id,
-        target=FeatureTarget("workspace"),
-        key="github_user_access",
-        value="on",
-        set_by=None,
-        surface="cli",
-    )
     await db_session.commit()
     sent: list[str] = []
+    requests: list[tuple[str, str]] = []
     router = MARouter()
     idle = BetaManagedAgentsSessionStatusIdleEvent(
         id="evt_idle_notice",
@@ -159,14 +151,30 @@ async def test_run_with_a_session_snapshot_names_withheld_keys_without_the_value
 
     router.add("POST", r"/v1/sessions/[^/]+/events", send)
     snapshot = ma_session(id="s1", agent_id="agent_cli", environment_id="env_cli")
-    assert (
-        await _run_conversation(
-            rt=make_rt(build_fake_anthropic(router.dispatch)), snapshot=snapshot
+
+    def dispatch(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        return router.dispatch(request)
+
+    for mode in ("off", "on", "off"):
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant_id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value=mode,
+            set_by=None,
+            surface="cli",
         )
-        == 0
-    )
-    assert len(sent) == 1 and "GH_PAT" in sent[0]
-    assert "secret-value" not in sent[0]
+        await db_session.commit()
+        assert (
+            await _run_conversation(rt=make_rt(build_fake_anthropic(dispatch)), snapshot=snapshot)
+            == 0
+        )
+    assert len(sent) == 3
+    assert "GH_PAT" not in sent[0] and "GH_PAT" in sent[1] and "GH_PAT" not in sent[2]
+    assert all("secret-value" not in message for message in sent)
+    assert not any("/resources" in path for _, path in requests), requests
 
 
 @pytest.mark.asyncio

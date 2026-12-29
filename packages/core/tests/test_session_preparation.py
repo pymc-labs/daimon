@@ -1625,6 +1625,42 @@ def _with_features(admission: Admission, **values: str) -> Admission:
     return replace(admission, features=FeatureSnapshot(place, 1, resolved))
 
 
+async def test_key_file_off_with_personal_github_on_never_mounts_a_file(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    agent_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_AGENT_ID)
+    await new_agent_file(db_session, tenant, agent_id=agent_uuid, key="GH_PAT", content="saved")
+    await set_workspace_feature(
+        db_session,
+        None,
+        tenant_id=tenant.id,
+        platform="discord",
+        key="github_user_access",
+        value="on",
+        account_id=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    admission = _with_features(
+        _admission(account=account), agent_env_file="off", github_user_access="on"
+    )
+
+    first = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn)
+    assert not [r for r in transport.state.resources[first.ma_session_id] if r.type == "file"]
+    second = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(second, PreparedTurn)
+    assert second.ma_session_id == first.ma_session_id
+    assert not [r for r in transport.state.resources[first.ma_session_id] if r.type == "file"]
+    assert not transport.paths("POST", "/resources")
+    assert not transport.paths("DELETE", "/resources")
+
+
 async def test_identity_features_keep_a_live_session_and_apply_on_new(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],

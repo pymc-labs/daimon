@@ -7,10 +7,12 @@ Adding a send or a key-file writer requires an explicit row here.
 from __future__ import annotations
 
 import ast
+import copy
 from collections import Counter
 from functools import cache
 from pathlib import Path
 
+import pytest
 from daimon.core.turn.runtimes import hosted_profiles
 
 PACKAGES = Path(__file__).resolve().parents[2] / "packages"
@@ -192,11 +194,82 @@ def _imported_aliases(tree: ast.Module, module: str, symbol: str) -> set[str]:
     }
 
 
+def _attribute_chain(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        parent = _attribute_chain(node.value)
+        return f"{parent}.{node.attr}" if parent else None
+    return None
+
+
+def _module_aliases(tree: ast.Module, module: str) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.asname or module for alias in node.names if alias.name == module)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            prefix = node.module + "."
+            if module.startswith(prefix):
+                suffix = module.removeprefix(prefix)
+                first, _, rest = suffix.partition(".")
+                for alias in node.names:
+                    if alias.name == first:
+                        names.add((alias.asname or first) + (f".{rest}" if rest else ""))
+    return names
+
+
 def _function(tree: ast.Module, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
     return next(
         node
         for node in ast.walk(tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
+    )
+
+
+def _imports_key_policy(tree: ast.Module) -> bool:
+    return bool(_module_aliases(tree, "daimon.core.credential_env")) or any(
+        isinstance(node, ast.ImportFrom) and node.module == "daimon.core.credential_env"
+        for node in ast.walk(tree)
+    )
+
+
+def _mux_importing_senders(modules: dict[str, ast.Module]) -> set[str]:
+    return {
+        path
+        for path, tree in modules.items()
+        if any(
+            (isinstance(node, ast.ImportFrom) and (node.module or "").startswith("mux.drivers"))
+            or (
+                isinstance(node, ast.Import)
+                and any(alias.name.startswith("mux.drivers") for alias in node.names)
+            )
+            for node in ast.walk(tree)
+        )
+        and _calls(tree, {"send"})
+    }
+
+
+def _existing_owner_is_unchanged(tree: ast.Module, owner: str) -> bool:
+    body = _function(tree, owner)
+    return not _calls(
+        body,
+        {
+            "sync_session_key_file",
+            "upload_env_file",
+            "upload_env_and_mount",
+            "agent_key_file",
+            "decide_key_file",
+            "add_session_file_record",
+            "remove_session_resource_record",
+        },
+    ) and not any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"add", "delete"}
+        and isinstance(node.func.value, ast.Attribute)
+        and node.func.value.attr == "resources"
+        for node in ast.walk(body)
     )
 
 
@@ -209,13 +282,7 @@ def _resolved_sends(
         if symbol == "run_turn":
             aliases |= _imported_aliases(tree, "daimon.core.turn", symbol)
         # An imported module can also be used as driver.run_turn(...).
-        module_aliases = {
-            alias.asname or alias.name.rsplit(".", 1)[-1]
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Import)
-            for alias in node.names
-            if alias.name == module
-        }
+        module_aliases = _module_aliases(tree, module)
 
         class Visitor(ast.NodeVisitor):
             def __init__(self, names: set[str], module_names: set[str]) -> None:
@@ -236,8 +303,7 @@ def _resolved_sends(
                 qualified = (
                     isinstance(node.func, ast.Attribute)
                     and node.func.attr == symbol
-                    and isinstance(node.func.value, ast.Name)
-                    and node.func.value.id in self.module_aliases
+                    and _attribute_chain(node.func.value) in self.module_aliases
                 )
                 if direct or qualified:
                     self.found[self.stack[-1] if self.stack else "<module>"] += 1
@@ -264,15 +330,7 @@ def test_only_recorded_policy_helpers_make_key_files() -> None:
     for path in PROVIDERS.values():
         assert _calls(modules[path], {"turn_env_file"})
     for path, tree in modules.items():
-        imports_key_policy = any(
-            (isinstance(node, ast.ImportFrom) and node.module == "daimon.core.credential_env")
-            or (
-                isinstance(node, ast.Import)
-                and any(alias.name == "daimon.core.credential_env" for alias in node.names)
-            )
-            for node in ast.walk(tree)
-        )
-        if imports_key_policy:
+        if _imports_key_policy(tree):
             assert not _calls(tree, {"download"}), path
     assert "sync_session_key_file" not in (PACKAGES / CORE / "session_update_ops.py").read_text()
 
@@ -331,41 +389,16 @@ def test_non_chat_sends_and_forwarders_are_accounted_for() -> None:
         if path.startswith("mux/mux/drivers/") and _calls(tree, {"send"})
     }
     assert mux_senders == {path for path in SEND_EDGE_ROWS if path.startswith("mux/")}
-    mux_importing_senders = {
-        path
-        for path, tree in modules.items()
-        if any(
-            isinstance(node, ast.ImportFrom) and (node.module or "").startswith("mux.drivers.")
-            for node in ast.walk(tree)
-        )
-        and _calls(tree, {"send"})
-    }
-    assert mux_importing_senders <= SEND_EDGE_ROWS.keys()
+    assert _mux_importing_senders(modules) <= SEND_EDGE_ROWS.keys()
     assert _calls(modules[CLI + "commands/openai.py"], {"create"})[("_do_smoke", "create")] >= 1
     assert _calls(modules[CORE + "github_reviews/workers.py"], {"create"})[("run", "create")] == 1
-    assert _calls(modules[CORE + "turn/thread_queue.py"], {"offer"})[("offer", "offer")] == 1
-    assert _calls(modules[CORE + "dm_debounce.py"], {"offer"})[("offer", "offer")] == 1
-    assert _calls(modules[CORE + "agent_chat_turns.py"], {"offer"})[("_send", "offer")] == 1
+    assert _resolved_sends(modules, "daimon.core.turn.steering", "offer") == {
+        CORE + "turn/thread_queue.py": Counter({"offer": 1}),
+        CORE + "dm_debounce.py": Counter({"offer": 1}),
+        CORE + "agent_chat_turns.py": Counter({"_send": 1}),
+    }
     for path, owner in EXISTING_SESSION:
-        tree = _function(modules[path], owner)
-        assert not _calls(
-            tree,
-            {
-                "sync_session_key_file",
-                "upload_env_file",
-                "upload_env_and_mount",
-                "agent_key_file",
-                "decide_key_file",
-            },
-        ), (path, owner, EXISTING_REASON)
-        assert not any(
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr in {"add", "delete"}
-            and isinstance(node.func.value, ast.Attribute)
-            and node.func.value.attr == "resources"
-            for node in ast.walk(tree)
-        ), (path, owner, EXISTING_REASON)
+        assert _existing_owner_is_unchanged(modules[path], owner), (path, owner, EXISTING_REASON)
 
 
 def test_each_entry_family_keeps_its_file_boundary() -> None:
@@ -389,6 +422,11 @@ def test_each_entry_family_keeps_its_file_boundary() -> None:
     assert _calls(modules[MCP + "tools/agent_chat.py"], {"create_session"})
     assert _calls(modules[CORE + "headless_runner.py"], {"create_session"})
     assert _calls(modules[CORE + "turn/run.py"], {"create_ma_session"})
+    assert not _calls(modules[CORE + "long_jobs_ma.py"], {"create_session"})
+    assert not any(
+        isinstance(node, ast.keyword) and node.arg == "keys_file"
+        for node in ast.walk(modules[CORE + "long_jobs_selfhosted.py"])
+    )
     for path in PROVIDERS.values():
         assert _calls(modules[path], {"turn_env_file"})
     # OpenAI smoke makes its turn with an initial message; its later send is
@@ -404,3 +442,104 @@ def test_each_entry_family_keeps_its_file_boundary() -> None:
         == 1
     )
     assert _calls(modules[CORE + "github_reviews/workers.py"], {"create"})[("run", "create")] == 1
+
+
+@pytest.mark.parametrize(
+    "source",
+    (
+        "from daimon.core.turn import driver\nasync def extra(): await driver.run_turn()",
+        "import daimon.core.turn.driver\nasync def extra(): await daimon.core.turn.driver.run_turn()",
+    ),
+)
+def test_unlisted_module_import_send_is_detected(source: str) -> None:
+    changed = {**_modules(), "probe.py": ast.parse(source)}
+    assert _resolved_sends(changed, "daimon.core.turn.driver", "run_turn")["probe.py"] == {
+        "extra": 1
+    }
+    with pytest.raises(AssertionError):
+        assert _resolved_sends(changed, "daimon.core.turn.driver", "run_turn") == {
+            path: Counter(owners) for path, owners in DRIVER_SENDS.items()
+        }
+
+
+def test_download_after_package_import_is_detected() -> None:
+    probe = ast.parse(
+        "from daimon.core import credential_env\nasync def extra(): await files.download()"
+    )
+    assert _imports_key_policy(probe)
+    with pytest.raises(AssertionError):
+        assert not _calls(probe, {"download"})
+
+
+@pytest.mark.parametrize("name", ("add_session_file_record", "remove_session_resource_record"))
+def test_existing_session_resource_mutation_is_detected(name: str) -> None:
+    path, owner = CORE + "workspace_transfer.py", "transfer_workspace"
+    probe = copy.deepcopy(_modules()[path])
+    _function(probe, owner).body.append(ast.parse(f"{name}()").body[0])
+    with pytest.raises(AssertionError):
+        assert _existing_owner_is_unchanged(probe, owner)
+
+
+def test_unlisted_steering_offer_is_detected() -> None:
+    changed = {
+        **_modules(),
+        "probe.py": ast.parse(
+            "from daimon.core.turn import steering\nasync def extra(): await steering.offer()"
+        ),
+    }
+    found = _resolved_sends(changed, "daimon.core.turn.steering", "offer")
+    assert found["probe.py"] == {"extra": 1}
+    with pytest.raises(AssertionError):
+        assert set(found) == {
+            CORE + "turn/thread_queue.py",
+            CORE + "dm_debounce.py",
+            CORE + "agent_chat_turns.py",
+        }
+
+
+@pytest.mark.parametrize(
+    "source",
+    (
+        "from mux.drivers import selfhosted\nasync def extra(): await driver.send()",
+        "import mux.drivers.selfhosted\nasync def extra(): await driver.send()",
+    ),
+)
+def test_unlisted_mux_importing_sender_is_detected(source: str) -> None:
+    changed = {**_modules(), "probe.py": ast.parse(source)}
+    assert "probe.py" in _mux_importing_senders(changed)
+    with pytest.raises(AssertionError):
+        assert _mux_importing_senders(changed) <= SEND_EDGE_ROWS.keys()
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "blocked"),
+    (
+        (CORE + "long_jobs_ma.py", "create_session()", "create_session"),
+        (CORE + "long_jobs_selfhosted.py", "run(keys_file='secret')", "keys_file"),
+    ),
+)
+def test_long_job_key_file_violation_is_detected(path: str, source: str, blocked: str) -> None:
+    probe = copy.deepcopy(_modules()[path])
+    probe.body.extend(ast.parse(source).body)
+    if blocked == "create_session":
+        with pytest.raises(AssertionError):
+            assert not _calls(probe, {blocked})
+    else:
+        with pytest.raises(AssertionError):
+            assert not any(
+                isinstance(node, ast.keyword) and node.arg == blocked for node in ast.walk(probe)
+            )
+
+
+def test_backend_preview_reads_personal_github_mode() -> None:
+    preview = _function(_modules()[CORE + "turn/admission.py"], "_capture_backend_source")
+    places = [
+        node
+        for node in ast.walk(preview)
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "place_features"
+    ]
+    assert any(
+        len(call.args) >= 4
+        and "GITHUB_PERSON_ACCESS_KEY" in ast.unparse(call.args[3])
+        for call in places
+    )
