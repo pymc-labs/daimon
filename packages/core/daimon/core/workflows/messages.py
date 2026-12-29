@@ -119,7 +119,7 @@ async def _record(
     features = await gate.home_features(sm, settings, trigger.tenant_id, trigger.workflow_id)
     if features is None or not (features.enabled and features.messages):
         return
-    async with sm.begin() as session:
+    async with sm() as session:
         workflow = await workflows.get_workflow(
             session, tenant_id=trigger.tenant_id, workflow_id=trigger.workflow_id
         )
@@ -141,9 +141,11 @@ async def _record(
             platform=said.platform,
             account_ids=[live.maker_account_id],
         )
-        if not (who := publisher.get(live.maker_account_id)) or not await seen.reads(who):
-            log.info("workflow_message.unread", trigger_id=str(trigger.id))
-            return
+    # With no session open: it may ask the platform.
+    if not (who := publisher.get(live.maker_account_id)) or not await seen.reads(who):
+        log.info("workflow_message.unread", trigger_id=str(trigger.id))
+        return
+    async with sm.begin() as session:
         try:
             policy = await load_access_policy(session, tenant_id=trigger.tenant_id)
         except AccessPolicyUnreadable:
