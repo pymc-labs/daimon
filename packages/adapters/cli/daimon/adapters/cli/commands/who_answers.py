@@ -41,7 +41,12 @@ from daimon.core.stores.discord_raw_facts import read_raw_facts
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.web_workspace_settings import get_settings
 from daimon.core.stores.workspace_members import member_role_ids
-from daimon.core.turn.admission import requester_is_client, require_turn_start, turn_start_hold
+from daimon.core.turn.admission import (
+    requester_is_client,
+    require_known_answer,
+    require_turn_start,
+    turn_start_hold,
+)
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.who_answers import Answers, Place, describe_no_answer
 from rich.console import Console
@@ -101,6 +106,17 @@ async def inspect_answer(
             )
         else:
             person = None
+        evidence = (
+            "For a member with these roles. "
+            if user is None and roles
+            else "A real DM asks Discord at that moment; this is the stored record. "
+            if user is not None and kind == "dm"
+            else "From the stored member record. "
+            if user is not None and recorded_roles is not None
+            else "No stored record for this person: membership is not known. "
+            if user is not None
+            else ""
+        )
         verified_membership = (
             True if (user is None and roles) or recorded_roles is not None else None
         )
@@ -141,14 +157,15 @@ async def inspect_answer(
                 verified_membership=verified_membership,
             )
         except AdmissionDenied as exc:
-            return f"Turn refused: {exc.reason}."
+            live_check = " A live check decides." if kind == "dm" and user is not None else ""
+            return f"{evidence}Turn refused: {exc.reason}.{live_check}"
         web_settings = await get_settings(session, tenant_id=tenant_id) if kind == "web" else None
         if (
             web_settings is not None
             and web_settings.default_agent is not None
             and web_settings.default_agent not in by_id
         ):
-            return "The configured web agent is not available."
+            return f"{evidence}The configured web agent is not available."
         answer = await answering(
             session,
             tenant_id=tenant_id,
@@ -167,10 +184,15 @@ async def inspect_answer(
             deployment_agent=deployment_agent,
         )
         if not isinstance(answer, Answers):
-            return describe_no_answer(answer)
+            try:
+                require_known_answer(answer.reason)
+            except AdmissionDenied as exc:
+                live_check = " A live check decides." if kind == "dm" and user is not None else ""
+                return f"{evidence}Turn refused: {exc.reason}.{live_check}"
+            return f"{evidence}{describe_no_answer(answer)}"
         chosen = by_name.get(answer.agent_name)
         if chosen is None:
-            return f'Row {answer.row}: agent "{answer.agent_name}" is not available.'
+            return f'{evidence}Row {answer.row}: agent "{answer.agent_name}" is not available.'
         surface = {
             "room": Surface.CHANNEL,
             "dm": Surface.DM,
@@ -189,7 +211,7 @@ async def inspect_answer(
         )
         if not decision:
             return (
-                f'Row {answer.row}: agent "{answer.agent_name}" answers; '
+                f'{evidence}Row {answer.row}: agent "{answer.agent_name}" answers; '
                 f"refused: {decision.reason}."
             )
         if kind == "dm" and not await permits_dm(
@@ -202,8 +224,11 @@ async def inspect_answer(
             subject=subject,
             groups=frozenset(person.role_ids or ()) if person else frozenset(),
         ):
-            return f'Row {answer.row}: agent "{answer.agent_name}" answers; DM access refused.'
-        return f'Row {answer.row}: agent "{answer.agent_name}" answers.'
+            return (
+                f'{evidence}Row {answer.row}: agent "{answer.agent_name}" answers; '
+                "DM access refused."
+            )
+        return f'{evidence}Row {answer.row}: agent "{answer.agent_name}" answers.'
 
 
 def who_answers_command(

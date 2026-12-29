@@ -227,7 +227,7 @@ async def test_the_command_reads_the_feature_for_the_channels_agent(
 ) -> None:
     refusal = AsyncMock(return_value=words.OFF)
     monkeypatch.setattr(flow, "sharing_refusal", refusal)
-    monkeypatch.setattr(cmd, "channel_agent_id", AsyncMock(return_value="ag_1"))
+    monkeypatch.setattr(cmd, "channel_agent_selection", AsyncMock(return_value=("ag_1", None)))
     monkeypatch.setattr(cmd, "resolve_tenant_for_interaction", AsyncMock(return_value=TENANT))
     interaction = _click(1)
     interaction.channel_id = 5

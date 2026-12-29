@@ -11,6 +11,7 @@ from daimon.adapters.cli.commands.who_answers import inspect_answer
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.config import Settings
 from daimon.core.scope import DeploymentDefault
+from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -29,15 +30,16 @@ pytestmark = pytest.mark.no_cli_local_seed
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("kind", "roles", "user", "hold", "expected"),
+    ("kind", "roles", "user", "hold", "space_agent", "expected"),
     [
-        ("room", ("123",), None, "off", 'Row 3: agent "agent-a" answers.'),
-        ("room", ("456",), None, "off", "Turn refused: invoker_not_allowed."),
-        ("room", (), "actual-person", "off", "Turn refused: invoker_not_allowed."),
-        ("room", (), "unknown-person", "on", 'Row 3: agent "agent-a" answers.'),
-        ("room", (), "unknown-person", "off", 'Row 3: agent "agent-a" answers.'),
-        ("dm", (), "unknown-person", "on", "Turn refused: client_requester."),
-        ("dm", (), "unknown-person", "off", "Turn refused: invoker_not_allowed."),
+        ("room", ("123",), None, "off", False, 'Row 3: agent "agent-a" answers.'),
+        ("room", ("456",), None, "off", False, "Turn refused: invoker_not_allowed."),
+        ("room", (), "actual-person", "off", False, "Turn refused: invoker_not_allowed."),
+        ("room", (), "unknown-person", "on", False, 'Row 3: agent "agent-a" answers.'),
+        ("room", (), "unknown-person", "off", False, 'Row 3: agent "agent-a" answers.'),
+        ("room", (), "unknown-person", "on", True, "Turn refused: membership_unavailable."),
+        ("dm", (), "unknown-person", "on", False, "Turn refused: client_requester."),
+        ("dm", (), "unknown-person", "off", False, "Turn refused: invoker_not_allowed."),
     ],
 )
 async def test_preview_agrees_with_admission_turn_start_table(
@@ -49,12 +51,29 @@ async def test_preview_agrees_with_admission_turn_start_table(
     roles,
     user,
     hold,
+    space_agent,
     expected,
 ) -> None:
     sessions = schema_sessionmaker
-    policy = TenantAccessPolicy(
-        invoker_role_ids=("123",) if kind == "room" and user != "unknown-person" else (),
-        internal_role_ids=("999",) if kind != "room" else (),
+    policy = TenantAccessPolicy.model_validate(
+        {
+            **(
+                from_yaml_spaces(
+                    {
+                        "outside": {
+                            "rooms": ["2004"],
+                            "guest_roles": ["456"],
+                            "agent": "space-agent",
+                        }
+                    },
+                    strict_ids=False,
+                )
+                if space_agent
+                else {}
+            ),
+            "invoker_role_ids": ("123",) if kind == "room" and user != "unknown-person" else (),
+            "internal_role_ids": ("999",) if kind != "room" else (),
+        }
     )
     async with sessions.begin() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id="1004")
@@ -78,6 +97,16 @@ async def test_preview_agrees_with_admission_turn_start_table(
                 tenant_id=tenant.id,
                 target=FeatureTarget("workspace"),
                 key="audience_hold",
+                value="on",
+                set_by=None,
+                surface="cli",
+            )
+        if space_agent:
+            await set_feature_value(
+                session,
+                tenant_id=tenant.id,
+                target=FeatureTarget("workspace"),
+                key="spaces",
                 value="on",
                 set_by=None,
                 surface="cli",
@@ -138,7 +167,21 @@ async def test_preview_agrees_with_admission_turn_start_table(
             roles=roles,
         )
     assert admission_decision == expected
-    assert preview == admission_decision
+    evidence = (
+        "For a member with these roles. "
+        if user is None and roles
+        else "A real DM asks Discord at that moment; this is the stored record. "
+        if user is not None and kind == "dm"
+        else "From the stored member record. "
+        if user == "actual-person"
+        else "No stored record for this person: membership is not known. "
+    )
+    live_check = (
+        " A live check decides."
+        if kind == "dm" and user is not None and admission_decision.startswith("Turn refused")
+        else ""
+    )
+    assert preview == evidence + admission_decision + live_check
 
 
 @pytest.mark.asyncio
@@ -171,7 +214,7 @@ async def test_a_workspace_without_a_role_rule_keeps_its_room_agent(
             user=None,
             roles=("3001",),
         )
-    assert answer == 'Row 3: agent "agent-a" answers.'
+    assert answer == 'For a member with these roles. Row 3: agent "agent-a" answers.'
 
 
 @pytest.mark.asyncio
@@ -232,7 +275,11 @@ async def test_role_preview_checks_the_same_agent_role_gate_as_a_person(
             user="actual-person",
             roles=(),
         )
-    assert answer == actual
+    assert answer.startswith("For a member with these roles. ")
+    assert actual.startswith("From the stored member record. ")
+    assert answer.removeprefix("For a member with these roles. ") == actual.removeprefix(
+        "From the stored member record. "
+    )
     assert ("refused" not in answer) is allowed, answer
     if not allowed:
         assert "invoker_not_allowed" in answer

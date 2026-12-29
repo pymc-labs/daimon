@@ -453,8 +453,6 @@ async def is_thread_turn_refused(
         from daimon.core.stores.answering import person_for_request
 
         policy = await load_access_policy(session, tenant_id=tenant_id)
-        if not (any_agent_rules(policy) or any_own_readers(policy)):
-            return False
         person = (
             await person_for_request(
                 session,
@@ -483,6 +481,10 @@ async def is_thread_turn_refused(
         try:
             config = await resolve(session, context=context, default=default)
         except DaimonError:  # a deleted binding: admission words that refusal
+            return False
+        if config.answer_reason == "not_known":
+            return True
+        if not (any_agent_rules(policy) or any_own_readers(policy)):
             return False
     if config.agent_name is None:
         return caller_id is not None

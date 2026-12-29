@@ -21,6 +21,7 @@ from typing import Literal, cast
 import structlog
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.checks import (
+    event_roles,
     is_guild_admin,
     require_registered_guild_or_dm,
     resolve_tenant_for_interaction,
@@ -151,11 +152,7 @@ async def _pick_in(interaction: BotInteraction, place: _Place, *, admin: bool) -
 async def _pick_of(interaction: BotInteraction, place: _Place, *, admin: bool) -> ThreadPick | None:
     runtime = _runtime_of(interaction)
     tenant_id = place.tenant_id
-    event_roles = (
-        tuple(str(role.id) for role in interaction.user.roles)
-        if isinstance(interaction.user, discord.Member)
-        else None
-    )
+    role_ids_from_event = event_roles(interaction.user)
     async with runtime.sessionmaker() as session:
         principal = await get_or_create_platform_principal(
             session,
@@ -167,8 +164,8 @@ async def _pick_of(interaction: BotInteraction, place: _Place, *, admin: bool) -
     subject = build_subject(
         is_admin=admin,
         platform_user_id=str(interaction.user.id),
-        role_ids=event_roles or (),
-        verified_membership=True if event_roles is not None else None,
+        role_ids=role_ids_from_event or (),
+        verified_membership=True if role_ids_from_event is not None else None,
     )
     actor = channel_backend.BackendActor(
         tenant_id=tenant_id, account_id=principal.account_id, subject=subject
@@ -192,7 +189,7 @@ async def _pick_of(interaction: BotInteraction, place: _Place, *, admin: bool) -
         channel_id=place.channel_id,
         thread_id=place.conversation_id,
         platform_user_id=str(interaction.user.id),
-        event_role_ids=event_roles,
+        event_role_ids=role_ids_from_event,
     )
 
 

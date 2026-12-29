@@ -1430,7 +1430,7 @@ async def run_channel_timer(
     try:
         admission = await admit(
             deps,
-            event_role_ids=None,
+            event_role_ids=role_ids,
             tenant_id=row.tenant_id,
             requester_org=requester_org,
             platform="discord",

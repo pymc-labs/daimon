@@ -38,7 +38,7 @@ from daimon.core.stores.feature_values import MODE_READS_KEY
 from daimon.core.stores.platform_names import get_channel_row
 from daimon.core.stores.shared_channels import is_channel_shared
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.stores.workspace_members import member_is_internal
+from daimon.core.stores.workspace_members import member_role_ids
 from daimon.core.teams_threads import is_group_chat
 from daimon.core.turn_hold import RequesterOrg
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -353,6 +353,7 @@ async def requester_standing(
     resolver: MembershipResolver | None = None,
     mode: AudienceMode | None = None,
     known: Standing | None = None,
+    roles_read: list[tuple[str, ...]] | None = None,
 ) -> RequesterOrg:
     """HOST or OUTSIDER for a Discord requester: whether they hold an internal role.
 
@@ -383,6 +384,7 @@ async def requester_standing(
             internal_roles=internal_roles,
             event_role_ids=event_role_ids,
             resolver=resolver,
+            roles_read=roles_read,
         )
         if known is None
         else known == "internal"
@@ -408,6 +410,7 @@ async def person_standing(
     user_id: str,
     event_role_ids: Collection[str] | None = None,
     resolver: MembershipResolver | None = None,
+    roles_read: list[tuple[str, ...]] | None = None,
 ) -> Standing:
     """Whether a Discord person holds an internal role now, in any mode.
 
@@ -427,6 +430,7 @@ async def person_standing(
         internal_roles=internal_roles,
         event_role_ids=event_role_ids,
         resolver=resolver,
+        roles_read=roles_read,
     )
     if internal is None:
         return "unknown"
@@ -441,15 +445,18 @@ async def _is_internal(
     internal_roles: Collection[str],
     event_role_ids: Collection[str] | None,
     resolver: MembershipResolver | None,
+    roles_read: list[tuple[str, ...]] | None = None,
 ) -> bool | None:
     """Whether the person holds an internal role; None when no source could answer."""
     if event_role_ids is not None:
+        if roles_read is not None:
+            roles_read.append(tuple(event_role_ids))
         return bool(set(event_role_ids) & set(internal_roles))
-    mirrored = await member_is_internal(
-        session, tenant_id=tenant_id, user_id=user_id, internal_role_ids=internal_roles
-    )
-    if mirrored is not None:
-        return mirrored
+    mirrored_roles = await member_role_ids(session, tenant_id=tenant_id, user_id=user_id)
+    if mirrored_roles is not None:
+        if roles_read is not None:
+            roles_read.append(tuple(mirrored_roles))
+        return bool(set(mirrored_roles) & set(internal_roles))
     if resolver is None:
         return None
     try:
@@ -462,6 +469,8 @@ async def _is_internal(
         return None
     if found.is_member is None:
         return None
+    if roles_read is not None:
+        roles_read.append(tuple(found.role_ids) if found.is_member else ())
     return found.is_member and bool(set(found.role_ids) & set(internal_roles))
 
 

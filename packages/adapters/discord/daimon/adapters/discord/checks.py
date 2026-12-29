@@ -75,6 +75,11 @@ def member_role_ids(member: discord.Member) -> list[str]:
     return [str(role.id) for role in member.roles if not role.is_default()]
 
 
+def event_roles(user: discord.User | discord.Member) -> tuple[str, ...] | None:
+    """The roles carried by this event, including an explicit empty member list."""
+    return tuple(member_role_ids(user)) if isinstance(user, discord.Member) else None
+
+
 def admin_caller(user: discord.User | discord.Member) -> AdminCaller:
     """The user's live native server-admin status."""
     if not isinstance(user, discord.Member):

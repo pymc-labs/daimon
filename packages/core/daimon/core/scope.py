@@ -120,6 +120,7 @@ class ResolvedConfig(BaseModel):
 
     agent_name: str | None = None
     agent_name_tier: ConfigTier | None = None
+    answer_reason: str | None = None
     environment_name: str | None = None
     environment_name_tier: ConfigTier | None = None
     responder_ma_agent_id: str | None = None

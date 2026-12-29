@@ -225,6 +225,7 @@ async def test_unknown_requester_keeps_the_room_answer_unless_roles_can_choose_a
         default=DeploymentDefault(agent_name="deployment-agent"),
     )
     assert config.agent_name == "deployment-agent"
+    assert config.answer_reason is None
     await set_access_policy(
         db_session,
         tenant_id=tenant.id,
@@ -248,6 +249,7 @@ async def test_unknown_requester_keeps_the_room_answer_unless_roles_can_choose_a
         db_session, context=context, default=DeploymentDefault(agent_name="deployment-agent")
     )
     assert config.agent_name is None
+    assert config.answer_reason == "not_known"
 
 
 async def test_requester_reader_gets_roles_and_outside_standing(db_session: AsyncSession) -> None:

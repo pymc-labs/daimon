@@ -37,6 +37,7 @@ from daimon.adapters.discord.channel_agent import channel_agent_id
 from daimon.adapters.discord.checks import (
     NOT_REGISTERED_NOTICE,
     admin_caller,
+    event_roles,
     is_member_guild_admin,
     member_role_ids,
 )
@@ -3496,11 +3497,7 @@ class DaimonBot(commands.Bot):
         """The agent this message's author will ask, before admission."""
         channel = message.channel
         channel_id = channel.parent_id if isinstance(channel, discord.Thread) else channel.id
-        roles = (
-            tuple(str(role.id) for role in message.author.roles)
-            if isinstance(message.author, discord.Member)
-            else None
-        )
+        roles = event_roles(message.author)
         return await channel_agent_id(
             self.runtime,
             tenant_id,
@@ -4250,11 +4247,7 @@ class DaimonBot(commands.Bot):
             from daimon.core.stores.answering import current_answer_name
 
             channel = message.channel
-            roles = (
-                tuple(str(role.id) for role in message.author.roles)
-                if isinstance(message.author, discord.Member)
-                else None
-            )
+            roles = event_roles(message.author)
             return await current_answer_name(
                 self.runtime.sessionmaker,
                 tenant_id=tenant_id,
@@ -6382,11 +6375,7 @@ class DaimonBot(commands.Bot):
             if isinstance(message.channel, discord.Thread)
             else None,
             caller_id=str(message.author.id),
-            event_role_ids=(
-                tuple(str(role.id) for role in message.author.roles)
-                if isinstance(message.author, discord.Member)
-                else None
-            ),
+            event_role_ids=event_roles(message.author),
             default=self.runtime.deployment_default,
             force=False,
         ):
@@ -6544,18 +6533,15 @@ class DaimonBot(commands.Bot):
                 log.debug("discord.facts_wait_typing_failed", error=str(exc))
 
         try:
+            request_roles = event_roles(author)
             admission = await admit(
                 self.runtime.turn_deps,
-                event_role_ids=(
-                    tuple(member_role_ids(author)) if isinstance(author, discord.Member) else None
-                ),
+                event_role_ids=request_roles,
                 origin="chat",
                 tenant_id=tenant_id,
                 requester_org=RequesterOrg.HOST,
                 # Admission works out the standing in its own transaction.
-                standing=StandingRequest(
-                    tuple(member_role_ids(author)) if isinstance(author, discord.Member) else None
-                ),
+                standing=StandingRequest(request_roles),
                 platform="discord",
                 external_user_id=str(message.author.id),
                 channel_id=parent_channel_id,

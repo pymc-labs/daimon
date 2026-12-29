@@ -1268,7 +1268,7 @@ async def test_a_web_chat_is_judged_on_its_linked_discord_member_in_a_discord_se
 
     async def person(
         tenant_row: TenantRow, linked: str | None, org: RequesterOrg = RequesterOrg.HOST
-    ) -> tuple[str, str | None]:
+    ) -> tuple[str, str | None, tuple[str, ...] | None]:
         return await _turn_person(
             db_session,
             deps,
@@ -1282,10 +1282,10 @@ async def test_a_web_chat_is_judged_on_its_linked_discord_member_in_a_discord_se
             event_role_ids=None,
         )
 
-    assert await person(tenant, "discord") == ("shadow", "not_internal")
-    assert await person(tenant, "web") == ("shadow", "not_internal"), "not linked: no member"
-    assert await person(tenant, "web", RequesterOrg.OTHER) == ("shadow", "not_internal")
-    assert await person(slack, "web") == ("off", None), "a Slack workspace has no room rule"
+    assert await person(tenant, "discord") == ("shadow", "not_internal", ("1",))
+    assert await person(tenant, "web") == ("shadow", "not_internal", None), "not linked: no member"
+    assert await person(tenant, "web", RequesterOrg.OTHER) == ("shadow", "not_internal", None)
+    assert await person(slack, "web") == ("off", None, None), "a Slack workspace has no room rule"
 
 
 async def test_the_standing_comes_from_the_persons_roles_not_the_organisation_passed_in(

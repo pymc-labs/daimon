@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 from daimon.core._models import ChannelConfig, FeatureValue
-from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.roster import load_roster
 from daimon.core.scope import DeploymentDefault
@@ -374,11 +374,8 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
     assert unmirrored.agent.name == "space-agent", "live event roles work before membership sync"
 
     async def fetched(tenant_id, workspace_id, user_id):
-        assert (tenant_id, workspace_id, user_id) == (
-            tenant.id,
-            tenant.external_id,
-            "fresh-outside-user",
-        )
+        assert (tenant_id, workspace_id) == (tenant.id, tenant.external_id)
+        assert user_id in {"fresh-outside-user", "fetched-outside-user"}
         return Membership(is_member=True, role_ids=(role,))
 
     fetched_roles = await admit(
@@ -394,7 +391,22 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
         standing=StandingRequest(()),
         origin="chat",
     )
-    assert fetched_roles.agent.name == "space-agent", "verified roles fill an empty event list"
+    assert fetched_roles.agent.name == "room-agent", "empty event roles outrank a later fetch"
+    fetched_without_event = await admit(
+        replace(deps, membership_resolver=CachedMembershipResolver(fetched)),
+        event_role_ids=None,
+        tenant_id=tenant.id,
+        platform="discord",
+        external_user_id="fetched-outside-user",
+        channel_id=room,
+        thread_id="730000000000000007",
+        now=datetime.now(UTC),
+        requester_org=RequesterOrg.OUTSIDER,
+        origin="chat",
+    )
+    assert fetched_without_event.agent.name == "space-agent", (
+        "the standing's fresh fetch supplies the answer when no event roles were given"
+    )
     removed_role = await admit(
         deps,
         event_role_ids=(),
@@ -429,7 +441,7 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
         standing=StandingRequest(()),
         origin="chat",
     )
-    assert mixed.agent.name == "room-agent", "one fetched membership owns roles and standing"
+    assert mixed.agent.name == "room-agent", "empty event roles outrank cached mixed roles"
     assert (
         await current_answer_name(
             db_session_factory,
@@ -471,6 +483,41 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
         own_agent_name="room-agent",
     )
     assert stored.agent.name == "room-agent", "row 0 runs the explicitly stored agent"
+    from daimon.core.rule_views import is_thread_turn_refused
+
+    for with_agent_rule in (False, True):
+        if with_agent_rule:
+            await set_access_policy(
+                db_session,
+                tenant_id=tenant.id,
+                policy=TenantAccessPolicy.model_validate(
+                    from_yaml_spaces(
+                        {
+                            "outside": {
+                                "rooms": [room],
+                                "guest_roles": [role],
+                                "agent": "space-agent",
+                            }
+                        }
+                    )
+                ).model_copy(
+                    update={
+                        "internal_role_ids": ("710000000000000002",),
+                        "agent_rules": {"room-agent": AgentRule(invoker_role_ids=(role,))},
+                    }
+                ),
+            )
+            await db_session.commit()
+        assert await is_thread_turn_refused(
+            db_session_factory,
+            deps.anthropic,
+            tenant_id=tenant.id,
+            platform="discord",
+            channel_id=room,
+            thread_id="730000000000000008",
+            default=deps.deployment_default,
+            caller_id="unresolved-user",
+        ), "unknown role-based answers skip automatic participation with or without agent rules"
 
 
 async def test_unmirrored_person_keeps_room_commands_and_auto_reply_without_a_role_agent(

@@ -96,7 +96,7 @@ async def person_for_request(
     mode: AudienceMode | None = None,
 ) -> Person:
     """Use recorded membership and standing for a per-request lookup."""
-    from daimon.core.channel_audience import audience_mode, person_standing
+    from daimon.core.channel_audience import audience_mode
     from daimon.core.features.snapshot import FeaturePlace
     from daimon.core.stores.workspace_members import member_role_ids
 
@@ -105,21 +105,38 @@ async def person_for_request(
         if event_role_ids is not None
         else await member_role_ids(session, tenant_id=tenant_id, user_id=user_id)
     )
-    if (
-        platform != "discord"
-        or (mode or await audience_mode(session, FeaturePlace(tenant_id, platform, channel_id)))
-        != "on"
-    ):
+    effective_mode = (
+        mode or await audience_mode(session, FeaturePlace(tenant_id, platform, channel_id))
+        if platform == "discord"
+        else "off"
+    )
+    internal_roles = (
+        (await load_access_policy(session, tenant_id=tenant_id)).internal_role_ids
+        if effective_mode == "on"
+        else ()
+    )
+    return person_of(
+        roles,
+        platform=platform,
+        mode=effective_mode,
+        internal_role_ids=internal_roles,
+    )
+
+
+def person_of(
+    roles: tuple[str, ...] | list[str] | None,
+    *,
+    platform: str,
+    mode: AudienceMode,
+    internal_role_ids: frozenset[str] | tuple[str, ...] | list[str],
+) -> Person:
+    """Make the answer rule's person from one observation of their roles."""
+    if platform != "discord" or mode != "on":
         return Person(True, frozenset(roles or ()))
     if roles is None:
         return Person(None, None)
-    standing = await person_standing(
-        session, tenant_id=tenant_id, user_id=user_id, event_role_ids=roles
-    )
-    return Person(
-        None if standing == "unknown" else standing == "internal",
-        frozenset(roles),
-    )
+    role_set = frozenset(roles)
+    return Person(bool(role_set & set(internal_role_ids)), role_set)
 
 
 async def answering(
