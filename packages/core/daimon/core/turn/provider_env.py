@@ -15,12 +15,10 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from daimon.core.credential_env import assemble_env_bytes, session_env_key
+from daimon.core.credential_env import agent_key_file
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.sandbox_paths import WORKSPACE
 from daimon.core.self_helpers import is_self_helper_thread
-from daimon.core.session_snapshot import hash_env_bytes
-from daimon.core.stores.agent_files import list_agent_files
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
@@ -44,13 +42,8 @@ async def agent_env_file(
     The tenant-scoped rows `upload_env_and_mount` reads, less the GitHub tokens an
     App session leaves out.
     """
-    async with sessionmaker() as session:
-        rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
-    rows = [row for row in rows if session_env_key(row.key, exclude_github=True)]
-    if not rows:
-        return None
-    body = assemble_env_bytes(rows)
-    return EnvFile(body=body, sha256=hash_env_bytes(body))
+    decided = await agent_key_file(sessionmaker, tenant_id=tenant_id, agent_id=agent_id)
+    return None if decided is None else EnvFile(body=decided.body, sha256=decided.sha256)
 
 
 def carries_keys(request: ProviderPreparationRequest) -> bool:
