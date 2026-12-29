@@ -8,7 +8,8 @@ the person core named. The rules every workflow post passes come from
 only the people it tags pinged; its files go on its last message while they fit the upload
 limit together, the rest after it (`prepare_files`). An ask carries its buttons on its last message,
 opens its thread when asked to, and records where it landed; a reminder replies there and
-an update edits the ask, its buttons gone. A titled post finds its thread by record, then by
+an update edits the ask, its buttons gone. A reaction goes on the message its run started
+from. A titled post finds its thread by record, then by
 exact name among the channel's active and archived threads (unarchived), else opens one; an
 origin message not in a thread gets the thread on it.
 """
@@ -64,6 +65,7 @@ from daimon.core.workflows.delivery import (
     clear_post,
     files_after_post,
     load_files,
+    place_refusal,
     post_refusal,
     post_text,
     prepare_files,
@@ -83,6 +85,15 @@ log = structlog.get_logger(__name__)
 
 _DISCORD_MAX_CHARS = 2000
 _Placed = discord.TextChannel | discord.Thread | discord.DMChannel
+#: Every kind of server channel that holds messages.
+_REACTS_IN = (
+    discord.TextChannel,
+    discord.VoiceChannel,
+    discord.StageChannel,
+    discord.Thread,
+)
+#: Discord's answer for an emoji it has not, or one this bot cannot use.
+_UNKNOWN_EMOJI = 10014
 
 
 def _skipped(note: str) -> DeliveryOutcome:
@@ -164,6 +175,17 @@ def _placed(sent: discord.Message, opened: bool) -> dict[str, str | bool | None]
         "link": sent.jump_url,
         "opened": opened,
     }
+
+
+def bot_cannot_react(channel: discord.abc.GuildChannel | discord.Thread) -> list[str]:
+    """What the bot may not do in `channel`, of any kind, that a reaction needs."""
+    perms = channel.permissions_for(channel.guild.me)
+    needs = {
+        "view the channel": perms.view_channel,
+        "read message history": perms.read_message_history,
+        "add reactions": perms.add_reactions,
+    }
+    return [what for what, ok in needs.items() if not ok]
 
 
 def make_discord_workflow_poster(
@@ -249,6 +271,53 @@ def make_discord_workflow_poster(
             category_id=category,
             limits=reach_limits(settings),
             mentioned=mentioned,
+        )
+
+    async def react(post: WorkflowPost) -> DeliveryOutcome:
+        """The post's emoji on the message its run started from. Nothing is written, so only
+        the room's audience holds it, not who may post there."""
+        async with sessionmaker() as session:
+            tenant = await get_tenant(session, post.row.tenant_id)
+        try:
+            channel = await fetch_channel(int(post.channel_id))
+        except discord.HTTPException as err:
+            return _skipped(_unreachable("channel", err))
+        thread = channel if isinstance(channel, discord.Thread) else None
+        if not isinstance(channel, _REACTS_IN):
+            return _skipped(_unplaceable("holds_no_messages", channel))
+        if tenant is None or str(channel.guild.id) != tenant.external_id:
+            return _skipped(_unplaceable("other_server", channel))
+        if lacking := bot_cannot_react(channel):
+            log.warning("workflow.discord_bot_missing_permissions", lacks=lacking)
+            return _skipped("bot_missing_permissions")
+        assert post.gate is not None, "a reaction is not a DM"
+        refused = await place_refusal(
+            post.gate,
+            post.policy,
+            place_id=post.channel_id,
+            parent_channel_id=str(thread.parent_id) if thread else None,
+            posts=False,
+        )
+        if refused is not None:
+            return _skipped(refused)
+        message = channel.get_partial_message(int(post.message_id or 0))
+        try:
+            await message.add_reaction(str(post.row.payload.get("text")))
+        except discord.HTTPException as err:
+            if _bot_denied(err):
+                return _skipped("bot_missing_permissions")
+            if err.code == _UNKNOWN_EMOJI:
+                return _skipped("unknown_emoji")
+            return _skipped(_unreachable("message", err))
+        return DeliveryOutcome(
+            status="delivered",
+            placed={
+                "channel": str(thread.parent_id if thread else channel.id),
+                "thread": str(thread.id) if thread else None,
+                "message": str(message.id),
+                "link": message.jump_url,
+                "opened": False,
+            },
         )
 
     async def cleared(row: DeliveryRow) -> WorkflowPost | str:
@@ -352,6 +421,8 @@ def make_discord_workflow_poster(
         post = await cleared(row)
         if isinstance(post, str):
             return _skipped(post)
+        if post.reaction:
+            return await react(post)
         files = PostFiles()
         if job_payload(row).files:
             try:
