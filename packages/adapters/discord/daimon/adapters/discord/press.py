@@ -47,30 +47,32 @@ async def tell_presser(
     *,
     title: str | None = None,
     done: bool = False,
-    theirs: bool = False,
+    card: discord.ui.LayoutView | None = None,
 ) -> None:
     """Say `text` to the presser: under the pressed message in a direct message, which keeps
-    its buttons, and in a server as a notice only they see. `theirs` says that nobody else
-    sees the pressed message, so a server's takes the line too. `done` is for the last word
-    of a form that worked: the message then loses its buttons."""
-    if (interaction.message if theirs else pressed_in_dm(interaction)) is not None:
+    its buttons, and in a server as a notice only they see. `done` is for the last word of a
+    form that worked: the message then loses its buttons. `card` is for a message nobody else
+    sees: that card is drawn with the line, whatever the message shows by now."""
+    if card is not None or pressed_in_dm(interaction) is not None:
         try:
             if not interaction.response.is_done():
                 await interaction.response.defer()
-            # The message as it is now. It may have changed since the press (an answer, a card
-            # redrawn), and the one the press carries would bring the old words back.
-            now = await interaction.original_response()
-            await interaction.edit_original_response(
-                **_with_line(now, text, done=done), allowed_mentions=_NONE
-            )
+            if card is not None:
+                _put_line(card, text, done=done)
+                edit: dict[str, Any] = {"view": card}
+            else:
+                # The message as it is now. It may have changed since the press (an answer, a
+                # card redrawn), and the one the press carries would bring the old words back.
+                edit = _with_line(await interaction.original_response(), text, done=done)
+            await interaction.edit_original_response(**edit, allowed_mentions=_NONE)
             return
         except discord.HTTPException as err:  # too long with the line, or already deleted
             log.info("discord.press.line_not_shown", status=err.status, code=err.code)
-    card = notice_card(text, title=title)
+    notice = notice_card(text, title=title)
     if interaction.response.is_done():
-        await interaction.followup.send(view=card, ephemeral=True, allowed_mentions=_NONE)
+        await interaction.followup.send(view=notice, ephemeral=True, allowed_mentions=_NONE)
     else:
-        await interaction.response.send_message(view=card, ephemeral=True, allowed_mentions=_NONE)
+        await interaction.response.send_message(view=notice, ephemeral=True, allowed_mentions=_NONE)
 
 
 async def tell_expired(interaction: discord.Interaction[Any], text: str) -> None:
@@ -86,13 +88,21 @@ async def tell_expired(interaction: discord.Interaction[Any], text: str) -> None
 
 
 def _with_line(message: discord.Message, text: str, *, done: bool) -> dict[str, Any]:
-    """The edit that shows `message` as it is with `text` under it, and no earlier line.
-
-    When `done` its buttons go, and the separator before them."""
+    """The edit that shows `message` as it is with `text` under it, and no earlier line."""
     if not is_card_message(message):
         own = message.content.partition(_LINE_MARK)[0]
         return {"content": f"{own}{_LINE_MARK}\n\n{text}", **({"view": None} if done else {})}
     view = discord.ui.LayoutView.from_message(message, timeout=None)
+    _put_line(view, text, done=done)
+    # A finished view is sent but not listened to: the buttons keep the callbacks they have.
+    view.stop()
+    return {"view": view}
+
+
+def _put_line(view: discord.ui.LayoutView, text: str, *, done: bool) -> None:
+    """Put `text` under a card, in place of an earlier line.
+
+    When `done` its buttons go, and the separator before them."""
     card = next((c for c in view.children if isinstance(c, discord.ui.Container)), view)
     for earlier in [c for c in card.children if c.id == LINE_ID]:
         card.remove_item(earlier)
@@ -102,6 +112,3 @@ def _with_line(message: discord.Message, text: str, *, done: bool) -> dict[str, 
         ]:
             card.remove_item(gone)
     card.add_item(discord.ui.TextDisplay(text, id=LINE_ID))
-    # A finished view is sent but not listened to: the buttons keep the callbacks they have.
-    view.stop()
-    return {"view": view}

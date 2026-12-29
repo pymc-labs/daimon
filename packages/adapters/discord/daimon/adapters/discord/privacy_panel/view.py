@@ -45,7 +45,7 @@ class PrivacyCard(discord.ui.LayoutView):
 
     async def tell(self, interaction: discord.Interaction, text: str) -> None:
         """Say `text` under the card, which keeps its buttons."""
-        await tell_presser(interaction, text, theirs=True)
+        await tell_presser(interaction, text, card=self)
         self.shown_by(interaction)
 
     async def turn_into(

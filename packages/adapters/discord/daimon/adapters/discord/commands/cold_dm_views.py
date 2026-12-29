@@ -28,6 +28,7 @@ MATCH_ROWS = 5
 FORM_SECONDS = 300
 _ALL_SERVERS = "all"
 _CONTROL_FAILED = "Something went wrong.\n\nPress Change to try again."
+_PRESS_AGAIN = "Something went wrong. Try that again."
 _NONE = discord.AllowedMentions.none()
 
 
@@ -195,15 +196,25 @@ class AgentPicker(CardView):
     async def on_error(
         self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]
     ) -> None:
+        if self._leave is None and not self.settled:
+            # Messages wait for the answer to a chat's first question, so it is asked again.
+            _log_control_failure(interaction, error)
+            self._server, self._query = None, ""
+            self.render(_PRESS_AGAIN)
+            with suppress(discord.HTTPException):
+                await self._draw(interaction)
+            return
         self.settled = True
         await _show_failure(interaction, error)
 
-    def render(self) -> None:
+    def render(self, problem: str = "") -> None:
         self.clear_items()
         shown = [row for row in self.rows if self._server in (None, row.tenant_id)]
         listed = [row for row in shown if row.matches(self._query)]
         hint = "" if self._leave is None else "\n-# Switching starts a new conversation."
         items: list[discord.ui.Item[Any]] = [discord.ui.TextDisplay[Any](self._heading + hint)]
+        if problem:
+            items.append(discord.ui.TextDisplay[Any](problem))
         items += card_rows(self._server_dropdown())
         if self._query:
             items.append(discord.ui.TextDisplay[Any](self._result(len(listed))))
@@ -217,7 +228,16 @@ class AgentPicker(CardView):
 
     async def _show(self, interaction: discord.Interaction) -> None:
         self.render()
-        await interaction.response.edit_message(view=self, allowed_mentions=_NONE)
+        await self._draw(interaction)
+
+    async def _draw(self, interaction: discord.Interaction) -> None:
+        """Put the form on its message: as the bot once the press is too old to change it."""
+        try:
+            await interaction.response.edit_message(view=self, allowed_mentions=_NONE)
+        except discord.HTTPException:
+            if self.message is None:
+                raise
+            await self.message.edit(view=self, allowed_mentions=_NONE)
 
     def _result(self, count: int) -> str:
         query = f"“{discord.utils.escape_markdown(self._query)}”"

@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
+from daimon.adapters.discord.card import DM_RESTARTED_TEXT, TURN_RESTARTED_TITLE
 from daimon.adapters.discord.commands import direct_messages as module
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.direct_messages import SEALED_SINCE_MESSAGE
@@ -212,3 +213,41 @@ async def test_queued_work_cut_off_midway_leaves_no_card_at_work(real_dm: Any, e
         await _ends(real_dm, screen, turn, meanwhile, fails=bug)
     assert (screen.says, screen.buttons) == (said, [])
     assert {row.status for row in await _rows(real_dm)} == {"retired"}
+
+
+@pytest.mark.parametrize("when", ["waiting for a reply", "before its card", "with its card"])
+async def test_a_restart_during_queued_work_is_told_once(real_dm: Any, when: str) -> None:
+    """Its wake never runs again, and there is no message to send again."""
+    channel = (await _talking(real_dm)).channel
+    real_dm.cog.bot.get_user = lambda _id: SimpleNamespace(
+        id=999, create_dm=AsyncMock(return_value=channel)
+    )
+    chat, screen = await active(real_dm), _Screen(channel)
+    turns, running = real_dm.cog.bot.runtime.turn_deps.running_turns, _Running(real_dm)
+    said = [f"### {TURN_RESTARTED_TITLE}\n{DM_RESTARTED_TEXT}"]
+
+    async def until(check: Callable[[], bool]) -> None:
+        while not check():
+            await asyncio.sleep(0)
+
+    with stopped_clock() as clock:
+        if when == "waiting for a reply":
+            asked = _typed("a question", 101)
+            asked.channel = channel
+            asyncio.ensure_future(real_dm.cog.on_message(asked))
+            await clock.finish(running.started.wait())
+            said.append(module._DROPPED_NOTICE)  # pyright: ignore[reportPrivateUsage]
+        work = asyncio.ensure_future(
+            real_dm.cog.go_on(_queued_work(chat), chat, "go on with the report")
+        )
+        if when == "waiting for a reply":
+            await clock.finish(until(lambda: turns.count() == 2))
+        else:
+            await clock.finish(running.started.wait())
+        if when == "with its card":
+            await clock.advance(3)  # past the first render
+            await clock.finish(screen.card.wait())
+        await clock.finish(turns.cancel_for_shutdown(timeout=1))
+        await clock.finish(until(lambda: "Stop" not in screen.buttons))
+    assert work.cancelled()
+    assert sorted(screen.says) == sorted(said)

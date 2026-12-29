@@ -128,7 +128,16 @@ def _make_press(
     it.followup = MagicMock(send=AsyncMock())
     it.edit_original_response = AsyncMock()
     it.delete_original_response = AsyncMock()
-    data: Any = card and {
+    it.message = card and _posted(card)
+    it.original_response = AsyncMock(
+        side_effect=lambda: _posted(drawn[-1]) if (drawn := _draws(it)) else it.message
+    )
+    return it
+
+
+def _posted(card: discord.ui.LayoutView) -> discord.Message:
+    """The private message that shows `card`."""
+    data: Any = {
         "id": "888",
         "channel_id": "555",
         "type": 0,
@@ -146,10 +155,7 @@ def _make_press(
         "timestamp": "2026-12-29T15:00:00+00:00",
         "edited_timestamp": None,
     }
-    channel = MagicMock(spec=discord.DMChannel)
-    it.message = data and discord.Message(state=MagicMock(), channel=channel, data=data)
-    it.original_response = AsyncMock(return_value=it.message)
-    return it
+    return discord.Message(state=MagicMock(), channel=MagicMock(spec=discord.DMChannel), data=data)
 
 
 def _draws(interaction: MagicMock) -> list[Any]:
@@ -170,9 +176,12 @@ def _buttons(view: discord.ui.LayoutView) -> list[str | None]:
 
 
 def _assert_said(interaction: MagicMock, card: discord.ui.LayoutView, text: str) -> None:
-    """The message ends as `card`, buttons included, with `text` under it; nothing was sent."""
+    """The message ends as the pressed `card`, whose buttons go on answering, with `text`
+    under it; nothing was sent."""
+    pressed = discord.ui.LayoutView.from_message(interaction.message)
     shown = _draws(interaction)[-1]
-    assert _text(shown) == f"{_text(card)}\n{text}"
-    assert _buttons(shown) == _buttons(card)
+    assert _text(shown) == f"{_text(pressed)}\n{text}"
+    assert shown is card and not card.is_finished()
+    assert _buttons(shown) == _buttons(pressed)
     interaction.response.send_message.assert_not_awaited()
     interaction.followup.send.assert_not_awaited()

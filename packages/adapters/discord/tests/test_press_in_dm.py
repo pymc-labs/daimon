@@ -111,11 +111,15 @@ async def test_a_server_press_and_a_command_get_a_private_notice(acknowledged) -
         it.edit_original_response.assert_not_awaited()
 
 
-async def test_a_server_message_only_the_presser_sees_takes_the_line() -> None:
-    it = press(posted(view=approval()), guild_id=77)
-    await tell_presser(it, "Try that again.", theirs=True)
-    view = it.edit_original_response.await_args.kwargs["view"]
-    assert component_text(view.to_components()) == ["Delete the file?", "Try that again."]
+async def test_a_server_message_only_the_presser_sees_comes_back_with_the_line() -> None:
+    card = approval()
+    it = press(posted(view=card), guild_id=77)
+    it.original_response.return_value = posted(view=card_view("Deleting…"))
+    for words in ("Try that again.", "Still not deleted."):
+        await tell_presser(it, words, card=card)
+        view = it.edit_original_response.await_args.kwargs["view"]
+        assert component_text(view.to_components()) == ["Delete the file?", words]
+        assert view is card and not view.is_finished(), "its buttons go on answering"
     it.response.send_message.assert_not_awaited()
 
 

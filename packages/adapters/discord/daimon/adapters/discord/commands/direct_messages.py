@@ -25,7 +25,7 @@ from daimon.adapters.discord.bot import (
     admission_refusal_message,
     log_anthropic_overload,
 )
-from daimon.adapters.discord.card import notice_card
+from daimon.adapters.discord.card import DM_RESTARTED_TEXT, TURN_RESTARTED_TITLE, notice_card
 from daimon.adapters.discord.checks import (
     is_member_daimon_admin,
     is_member_guild_admin,
@@ -1478,13 +1478,22 @@ class DirectMessageCog(commands.Cog):
         channel = await user.create_dm()
         # Its own id each time: the wake runs once, and one offered again was not answered.
         request = _DmRequest(uuid.uuid4(), user, channel, seed, continues=row)
-        with self.bot.runtime.turn_deps.running_turns.track():
-            async with self._lock((user.id, channel.id)):
-                current = await self._conversation(request)
-                if current is None or current.scope_id != conversation.scope_id:
-                    self._suppress(request, "conversation_moved")
-                    raise AdmissionDenied(reason="invoker_not_allowed")
-                await self._turn(request, current, ())
+        turns, closed_card = self.bot.runtime.turn_deps.running_turns, asyncio.Event()
+        with turns.track():
+            try:
+                async with self._lock((user.id, channel.id)):
+                    current = await self._conversation(request)
+                    if current is None or current.scope_id != conversation.scope_id:
+                        self._suppress(request, "conversation_moved")
+                        raise AdmissionDenied(reason="invoker_not_allowed")
+                    await self._turn(request, current, (), on_interrupted=closed_card.set)
+            except asyncio.CancelledError:
+                # Its wake never runs again. A restart that no card shows is told here.
+                if turns.is_drain_cancel() and not closed_card.is_set():
+                    said = notice_card(DM_RESTARTED_TEXT, title=TURN_RESTARTED_TITLE)
+                    with contextlib.suppress(discord.HTTPException):
+                        await self._post(request, said)
+                raise
 
     @app_commands.command(name="new", description=DESCRIPTIONS["new"])
     # Listed in servers too, for threads where `thread_new` is on; elsewhere in a

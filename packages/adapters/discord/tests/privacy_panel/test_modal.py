@@ -350,8 +350,9 @@ async def test_on_submit_purge_failure_answers_on_the_preview_and_no_completion_
     monkeypatch.setattr("daimon.adapters.discord.privacy_panel.modal.log", log_mock)
     interaction = _make_press(modal.card)
     await modal.on_submit(interaction)
-    assert "Something went wrong on our side." in _text(_draws(interaction)[-1])
-    assert _buttons(_draws(interaction)[-1]) == _buttons(modal.card)
+    end = _draws(interaction)[-1]
+    assert "Something went wrong on our side." in _text(end)
+    assert "Deleting your data." not in _text(end) and end is modal.card, "and can try again"
     interaction.followup.send.assert_not_awaited()
     info_calls = [
         c

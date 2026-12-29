@@ -838,6 +838,37 @@ async def test_expired_selector_requests_new_message_and_cleans_pending(
     )
 
 
+@pytest.mark.parametrize("outage", [False, True], ids=["late press", "both edits refused"])
+async def test_a_failed_press_on_the_question_leaves_it_open(
+    db_session_factory, monkeypatch, outage
+):
+    """A message waits for the answer, so the question must go on taking one."""
+    cog, tenants, _fetch, reply = await setup(db_session_factory, monkeypatch, count=2)
+    msg = message()
+    task = await offered(cog, msg)
+    form, screen = selector(msg), msg.channel.screen
+    servers = dropdown(form, "dmp:server")
+    servers._values = [str(tenants[1].id)]
+    click = interaction(form.message.id, channel=msg.channel)
+    refused = discord.HTTPException(SimpleNamespace(status=404, reason="Not Found"), "too late")
+    click.response.edit_message.side_effect = refused
+    if outage:
+        screen.refuse = refused
+        with pytest.raises(discord.HTTPException):
+            await servers.callback(click)
+        screen.refuse = None
+        await form.on_error(click, refused, servers)
+        assert "Something went wrong. Try that again." in screen.said()[-1]
+        assert len(labels(screen.view())) == 2, "as it was first asked"
+    else:
+        await servers.callback(click)
+        assert labels(screen.view()) == ["private-1 in Server 700000102"]
+    await pick(screen.view(), "private-1 in Server 700000102", msg.channel)
+    await asyncio.wait_for(task, 5)
+    assert reply.await_args.kwargs["text"] == msg.content
+    assert is_card(screen.view(), "private-1")
+
+
 async def test_rate_limit_does_not_limit_active_replies(db_session_factory, monkeypatch):
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch)
     await cog.on_message(message())
