@@ -283,6 +283,7 @@ _fills: dict[tuple[_Pair, object], asyncio.Task[None]] = {}
 # A token also keeps an older fill from replacing a newer account's finish.
 _active: dict[_Pair, tuple[int | None, object]] = {}
 _finished: dict[_Pair, tuple[object, datetime]] = {}
+_pair_locks: dict[_Pair, asyncio.Lock] = {}
 
 
 async def _fill(
@@ -385,69 +386,68 @@ async def ensure(
     if config.github_app.app_id is None or config.github_app.private_key is None:
         return
     account = asker if isinstance(asker, uuid.UUID) else None
-    async with sessions() as session:
-        identity = await resolve(session, account_id=account) if account is not None else None
-    active_user_id = (
-        identity.github_user_id if identity is not None and identity.status == "active" else None
-    )
     pair = (asyncio.get_running_loop(), tenant_id, agent_id, account)
-    current = _active.get(pair)
-    if current is not None and current[0] != active_user_id and account is not None:
-        # A check may have read this identity before another check observed a switch.
+    pair_lock = _pair_locks.setdefault(pair, asyncio.Lock())
+    async with pair_lock:
         async with sessions() as session:
-            latest = await resolve(session, account_id=account)
-        latest_user_id = latest.github_user_id if latest and latest.status == "active" else None
-        if latest_user_id != active_user_id:
+            identity = await resolve(session, account_id=account) if account is not None else None
+        active_user_id = (
+            identity.github_user_id
+            if identity is not None and identity.status == "active"
+            else None
+        )
+        current = _active.get(pair)
+        if current is None or current[0] != active_user_id:
+            # A change in either direction invalidates the pause and the fill to join.
+            current = (active_user_id, object())
+            _active[pair] = current
+            _finished.pop(pair, None)
+        token = current[1]
+        key = (pair, token)
+        task = _fills.get(key)
+        instant = now or datetime.now(UTC)
+        ended = _finished.get(pair)
+        if (
+            task is None
+            and ended is not None
+            and ended[0] is token
+            and instant - ended[1] < _PAIR_PAUSE
+        ):
             return
-    if current is None or current[0] != active_user_id:
-        # A change in either direction invalidates the pause and the fill to join.
-        current = (active_user_id, object())
-        _active[pair] = current
-        _finished.pop(pair, None)
-    token = current[1]
-    key = (pair, token)
-    task = _fills.get(key)
-    instant = now or datetime.now(UTC)
-    ended = _finished.get(pair)
-    if (
-        task is None
-        and ended is not None
-        and ended[0] is token
-        and instant - ended[1] < _PAIR_PAUSE
-    ):
-        return
-    if task is None:
-        started = asyncio.get_running_loop().time()
+        if task is None:
+            started = asyncio.get_running_loop().time()
 
-        async def run_fill() -> None:
-            try:
-                await _fill(
-                    sessions,
-                    config,
-                    tenant_id,
-                    agent_id,
-                    account,
-                    identity=identity,
-                    background=background,
-                    http=http,
-                    now=instant,
-                )
-            finally:
-                if _active.get(pair) == current:
-                    _finished[pair] = (
-                        token,
-                        instant + timedelta(seconds=asyncio.get_running_loop().time() - started),
+            async def run_fill() -> None:
+                try:
+                    await _fill(
+                        sessions,
+                        config,
+                        tenant_id,
+                        agent_id,
+                        account,
+                        identity=identity,
+                        background=background,
+                        http=http,
+                        now=instant,
                     )
-                _fills.pop(key, None)
+                finally:
+                    async with pair_lock:
+                        if _active.get(pair) == current:
+                            _finished[pair] = (
+                                token,
+                                instant
+                                + timedelta(seconds=asyncio.get_running_loop().time() - started),
+                            )
+                        _fills.pop(key, None)
 
-        task = asyncio.create_task(run_fill())
-        _fills[key] = task
+            task = asyncio.create_task(run_fill())
+            _fills[key] = task
 
-        def finished(done: asyncio.Task[None]) -> None:
-            if not done.cancelled() and (error := done.exception()) is not None:
-                _log.warning("github_person.fill_failed", error=str(error))
+            def finished(done: asyncio.Task[None]) -> None:
+                if not done.cancelled() and (error := done.exception()) is not None:
+                    _log.warning("github_person.fill_failed", error=str(error))
 
-        task.add_done_callback(finished)
+            task.add_done_callback(finished)
     try:
         if wait is None:
             await asyncio.shield(task)
