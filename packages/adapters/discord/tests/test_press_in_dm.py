@@ -250,3 +250,77 @@ def test_every_allowed_ephemeral_message_still_exists() -> None:
 
 def test_every_server_only_module_exists() -> None:
     assert [m for m in SERVER_ONLY if not (ADAPTER / m).exists()] == []
+
+
+# --- every handler of a posted card that gives up without a server says why it may ---
+
+#: (module, function) -> why a press that names no server stops there, or where it goes on.
+WITHOUT_A_SERVER = {
+    ("credential_modals.py", "_dispatch_origin_thread"): "a direct message opens its own wake",
+    (
+        "credential_origin.py",
+        "is_credential_interaction_valid",
+    ): "a direct message has its own rule",
+    ("credential_repo_bind.py", "refuse_if_shared_and_not_admin_for_request"): (
+        "no new card asks for a repo key"
+    ),
+    ("github_connect_button.py", "GitHubConnectButton._reveal"): (
+        "a server's button; in a direct message the card holds the link itself"
+    ),
+    ("posted_controls/host_call.py", "HostCallControl.callback"): (
+        "a server the bot cannot see; a direct message goes on"
+    ),
+    ("workflow_cards.py", "_presser"): "a direct message is read by `_dm_presser`",
+    ("workflow_cards.py", "_answer"): "a direct message goes on once its presser is known",
+}
+
+
+def _no_server(test: ast.expr) -> bool:
+    """Whether `test` asks if there is no server: `guild_id is None`, `not interaction.guild`."""
+    for node in ast.walk(test):
+        subject = None
+        if isinstance(node, ast.Compare) and isinstance(node.ops[0], ast.Is):
+            subject = node.left
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            subject = node.operand
+        if isinstance(subject, ast.Attribute | ast.Name) and ast.unparse(subject).rpartition(".")[
+            2
+        ] in ("guild", "guild_id"):
+            return True
+    return False
+
+
+def give_ups() -> set[tuple[str, str]]:
+    """(module, function) of every press that leaves its handler when it names no server."""
+    found: set[tuple[str, str]] = set()
+    for path in sorted(ADAPTER.rglob("*.py")):
+        module = path.relative_to(ADAPTER).as_posix()
+        if module.startswith((*SERVER_ONLY, "commands/")):
+            continue
+
+        def visit(node: ast.AST, scope: str, pressed: bool, module: str = module) -> None:
+            for child in ast.iter_child_nodes(node):
+                inner, takes = scope, pressed
+                if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                    inner = f"{scope}.{child.name}" if scope else child.name
+                if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
+                    args = child.args
+                    takes = any(a.arg == "interaction" for a in (*args.args, *args.kwonlyargs))
+                if (
+                    isinstance(child, ast.If)
+                    and pressed
+                    and _no_server(child.test)
+                    and any(isinstance(n, ast.Return | ast.Raise) for n in ast.walk(child))
+                ):
+                    found.add((module, scope))
+                visit(child, inner, takes)
+
+        visit(ast.parse(path.read_text()), "", False)
+    return found
+
+
+def test_a_posted_card_gives_up_without_a_server_only_where_listed() -> None:
+    assert give_ups() == set(WITHOUT_A_SERVER), (
+        "a press in a direct message names no server: read the card's own record "
+        "(`checks.card_presser`), or list the handler with its reason"
+    )

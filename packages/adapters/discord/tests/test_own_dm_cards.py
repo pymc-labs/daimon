@@ -168,7 +168,9 @@ async def dm(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> Async
     )
     members = {str(user): Membership(is_member=True) for user in (ADMIN, MAYA, OTHER)}
 
-    async def member(_tenant: uuid.UUID, _guild: str, user: str) -> Membership:
+    async def member(_tenant: uuid.UUID, guild: str, user: str) -> Membership:
+        if guild != str(GUILD):
+            return Membership(is_member=False)
         return members.get(user, Membership(is_member=False))
 
     resolver = CachedMembershipResolver(member)
@@ -226,13 +228,14 @@ class Card:
     done: Callable[[], Awaitable[bool]]
 
 
-async def approval(dm: Dm, *, admin: bool = False) -> Card:
+async def approval(dm: Dm, *, admin: bool = False, server: uuid.UUID | None = None) -> Card:
+    tenant_id = server or dm.tenant_id
     async with dm.sessions.begin() as session:
         made = await host_call_cards.create_card(
-            session, tenant_id=dm.tenant_id, origin_id=uuid.uuid4(),
+            session, tenant_id=tenant_id, origin_id=uuid.uuid4(),
             requester_account_id=dm.chat.account_id, requester_platform_user_id=str(MAYA),
             platform="discord", channel_id=str(CHANNEL), thread_id=dm.chat.scope_id,
-            executing_agent_id=derive_agent_uuid(tenant_id=dm.tenant_id, ma_agent_id=AGENT),
+            executing_agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=AGENT),
             executing_ma_agent_id=AGENT, agent_name="helper", tool_name="delete_allowance",
             args_digest="d1", reference={"args": {"allowance_id": "a1"}, "admin": admin},
             expires_at=datetime.now(UTC) + timedelta(minutes=10),
@@ -249,19 +252,18 @@ async def approval(dm: Dm, *, admin: bool = False) -> Card:
 
     async def done() -> bool:
         async with dm.sessions() as session:
-            now = await host_call_cards.get_card(
-                session, tenant_id=dm.tenant_id, card_id=made.row.id
-            )
+            now = await host_call_cards.get_card(session, tenant_id=tenant_id, card_id=made.row.id)
         return now is not None and now.status == "approved"
 
     return Card(pressed, done)
 
 
-async def key_form(dm: Dm) -> Card:
-    agent_id = derive_agent_uuid(tenant_id=dm.tenant_id, ma_agent_id=AGENT)
+async def key_form(dm: Dm, *, server: uuid.UUID | None = None) -> Card:
+    tenant_id = server or dm.tenant_id
+    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=AGENT)
     async with dm.sessions.begin() as session:
         row: CredentialRequestRow = await create_credential_request(
-            session, token=mint_request_token(), kind="env", tenant_id=dm.tenant_id,
+            session, token=mint_request_token(), kind="env", tenant_id=tenant_id,
             agent_id=agent_id, account_id=dm.chat.account_id, target="TOGGL_TOKEN",
             mcp_server_url=None, requester_platform_user_id=str(MAYA), channel_id=str(CHANNEL),
             platform="discord", parent_channel_id=str(CHANNEL), origin_thread_id=dm.chat.scope_id,
@@ -278,7 +280,7 @@ async def key_form(dm: Dm) -> Card:
 
     async def done() -> bool:
         async with dm.sessions() as session:
-            files = await list_agent_files(session, tenant_id=dm.tenant_id, agent_id=agent_id)
+            files = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
         return [file.key for file in files] == ["TOGGL_TOKEN"]
 
     return Card(pressed, done)
@@ -334,6 +336,17 @@ async def test_a_card_of_a_replaced_conversation_says_so_and_does_nothing(
     assert not await card.done(), "nothing is approved or saved"
     assert OVER in dm.edits[-1] and "Ask Daimon again." in dm.edits[-1], dm.edits
     assert "Approved" not in dm.edits[-1], dm.edits
+
+
+@pytest.mark.parametrize("make", [approval, key_form], ids=lambda make: make.__name__)
+async def test_a_card_of_another_server_asks_that_server_who_presses(dm: Dm, make: Any) -> None:
+    """Maya's conversation is with Acme, which says nothing of a server she is not in."""
+    async with dm.sessions.begin() as session:
+        other = await make_tenant(session, platform="discord", workspace_id="222")
+    card = await make(dm, server=other.id)
+    await card.press(MAYA)
+    assert not await card.done(), "nothing is approved or saved"
+    assert "You are no longer in" in dm.edits[-1], dm.edits
 
 
 @pytest.mark.parametrize("admin", [False, True])
