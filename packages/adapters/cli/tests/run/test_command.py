@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -20,12 +21,27 @@ from anthropic.types.beta.sessions.beta_managed_agents_session_status_idle_event
 from daimon.adapters.cli import main as main_mod
 from daimon.adapters.cli.run import command as cmd_mod
 from daimon.adapters.cli.run.command import run_conversation
+from daimon.adapters.cli.tenant import discover_tenant
 from daimon.core.config import Settings
 from daimon.core.errors import TurnError
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.ceiling import CEILING_MESSAGE
 from daimon.core.turn.io import TurnIO
 from daimon.core.turn.state import TurnState
-from mux.testing.drivers.anthropic.ma import MARouter, sse_response
+from daimon.testing.builders import new_agent_file
+from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
+from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
+    MARouter,
+    build_fake_anthropic,
+    combine_handlers,
+    make_fake_ma_handler,
+    make_fake_memory_store_handler,
+    sse_response,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 from typer.testing import CliRunner
 
@@ -100,6 +116,80 @@ async def test_run_exits_0_on_end_turn(
     exit_code = await _run_conversation(rt=make_rt())
     assert exit_code == 0
     await _assert_bridge(db_session, captured)
+
+
+async def test_run_with_a_session_snapshot_keeps_its_resources_across_mode_changes(
+    make_rt: RuntimeFactory,
+    db_session: AsyncSession,
+) -> None:
+    tenant_id = await discover_tenant(db_session)
+    tenant = await get_tenant(db_session, tenant_id)
+    assert tenant is not None
+    state = FakeSessionsState(ma=FakeMAState())
+    resource_writes: list[str] = []
+    sessions_handler = make_fake_sessions_handler(state)
+
+    def observe_resources(request: httpx.Request) -> httpx.Response:
+        if "/resources" in request.url.path and request.method in {"POST", "DELETE"}:
+            resource_writes.append(request.url.path)
+        return sessions_handler(request)
+
+    client = build_fake_anthropic(
+        combine_handlers(
+            observe_resources,
+            make_fake_memory_store_handler(),
+            make_fake_ma_handler(state.ma),
+        )
+    )
+    agent = await client.beta.agents.create(name="agent_cli", model="claude-sonnet-5")
+    mounted_bytes = b"GH_PAT=old-token\n"
+    uploaded = await client.beta.files.upload(
+        file=(".env", io.BytesIO(mounted_bytes), "text/plain")
+    )
+    snapshot = await client.beta.sessions.create(
+        agent=agent.id,
+        environment_id="env_cli",
+        resources=[{"type": "file", "file_id": uploaded.id, "mount_path": ".env"}],
+    )
+    original = tuple(state.resources[snapshot.id])
+    await new_agent_file(
+        db_session,
+        tenant,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id),
+        key="GH_PAT",
+        content="secret-value",
+    )
+    await new_agent_file(
+        db_session,
+        tenant,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id),
+        key="OTHER",
+        content="ordinary",
+    )
+    await db_session.commit()
+    for mode in ("off", "on", "off"):
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant_id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value=mode,
+            set_by=None,
+            surface="cli",
+        )
+        await db_session.commit()
+        assert (
+            await run_conversation(
+                rt=make_rt(client), session_id=snapshot.id, user_message="hello", snapshot=snapshot
+            )
+            == 0
+        )
+        assert tuple(state.resources[snapshot.id]) == original
+        assert state.sandbox[snapshot.id]["/mnt/session/uploads/.env"] == mounted_bytes
+        assert resource_writes == []
+    assert len(state.sent_batches) == 3
+    assert all("secret-value" not in str(batch) for _, batch in state.sent_batches)
+    assert len(state.resources[snapshot.id]) == 1
 
 
 @pytest.mark.asyncio

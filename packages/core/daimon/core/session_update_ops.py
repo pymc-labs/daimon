@@ -55,7 +55,7 @@ from daimon.core.agent_mcp_credentials import (
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import GithubAppSettings, McpSettings
 from daimon.core.connector_relay import relay_url as connector_url
-from daimon.core.credential_env import assemble_env_bytes, upload_env_file
+from daimon.core.credential_env import agent_key_file, upload_env_file
 from daimon.core.errors import DaimonError
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.github_app_session import rotate_live_app_tokens
@@ -86,7 +86,6 @@ from daimon.core.session_snapshot import (
     MaTool,
     SessionSnapshot,
     has_daimon_toolset,
-    hash_env_bytes,
     hash_mcp_servers,
     hash_tools,
     needs_chat_session,
@@ -97,8 +96,6 @@ from daimon.core.session_snapshot import (
 )
 from daimon.core.stores import github_router_sessions
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
-from daimon.core.stores.agent_files import list_agent_files
-from daimon.core.stores.domain import AgentFileRow
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn_hold import TurnHold
 from mux.contracts.ids import Revision, Scope
@@ -221,15 +218,27 @@ async def _replace_env_file(
     (P3.c). An agent whose last secret was removed keeps no `.env` at all,
     which is what a fresh session for it would mount, as does `agent_env_file` Off.
     """
-    rows: list[AgentFileRow] = []
-    if op.keep:
-        async with sessionmaker() as session:
-            rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_uuid)
-    if snapshot.github_mode == "app":
-        rows = [row for row in rows if row.key not in ("GH_TOKEN", "GITHUB_TOKEN")]
-
+    decided = (
+        await agent_key_file(
+            sessionmaker,
+            tenant_id=tenant_id,
+            agent_id=agent_uuid,
+            exclude_github=snapshot.github_mode == "app",
+        )
+        if op.keep
+        else None
+    )
     file_id = (
-        await upload_env_file(anthropic, sessionmaker, rows=rows, scope=scope) if rows else None
+        await upload_env_file(
+            anthropic,
+            sessionmaker,
+            rows=list(decided.rows),
+            github=decided.mode,
+            body=decided.body,
+            scope=scope,
+        )
+        if decided is not None
+        else None
     )
     cleared = snapshot.model_copy(
         update={"env_sha256": None, "env_file_id": None, "env_resource_id": None}
@@ -248,6 +257,7 @@ async def _replace_env_file(
 
     if file_id is None:
         return cleared
+    assert decided is not None
 
     try:
         added = await add_session_file_record(
@@ -264,7 +274,7 @@ async def _replace_env_file(
 
     return snapshot.model_copy(
         update={
-            "env_sha256": hash_env_bytes(assemble_env_bytes(rows)),
+            "env_sha256": decided.sha256,
             "env_file_id": file_id,
             "env_resource_id": added.id,
         }

@@ -14,10 +14,16 @@ from daimon.core.features import snapshot
 from daimon.core.self_helpers import self_helper_thread_key
 from daimon.core.session_compat import ReplaceSession
 from daimon.core.session_snapshot import hash_env_bytes
-from daimon.core.stores.domain import AgentFileRow
+from daimon.core.stores.agent_files import delete_agent_file
+from daimon.core.stores.domain import AgentFileRow, FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.turn import provider_env
 from daimon.core.turn.replace_binding import BindingFacts, binding_decision
 from daimon.core.turn_keys import answering_env_sha256
+from daimon.testing.builders import new_agent_file
+from daimon.testing.factories import make_tenant
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 TENANT, AGENT = uuid.uuid4(), uuid.uuid4()
 
@@ -29,31 +35,87 @@ def row(key: str, content: str) -> AgentFileRow:
     )
 
 
-class Sessions:
-    async def __aenter__(self) -> None:
-        return None
-
-    async def __aexit__(self, *_: object) -> None:
-        return None
-
-
 @pytest.mark.asyncio
-async def test_the_file_is_claudes_bytes_and_hash_without_github_tokens(monkeypatch) -> None:
-    rows = [row("API_KEY", "s3cret"), row("GH_TOKEN", "gh"), row("GITHUB_TOKEN", "gh")]
-
-    async def listed(_session, *, tenant_id, agent_id):
-        assert (tenant_id, agent_id) == (TENANT, AGENT)
-        return rows
-
-    monkeypatch.setattr(provider_env, "list_agent_files", listed)
-    env = await provider_env.agent_env_file(cast(Any, Sessions), tenant_id=TENANT, agent_id=AGENT)
-    assert env is not None and env.body == assemble_env_bytes(rows[:1])
+async def test_the_file_is_claudes_bytes_and_hash_without_github_tokens(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    rows = [row("API_KEY", "s3cret"), row("CUSTOM_KEY", "ghs_" + "a" * 20)]
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        await new_agent_file(session, tenant, agent_id=AGENT, key="API_KEY", content="s3cret")
+        await new_agent_file(
+            session, tenant, agent_id=AGENT, key="CUSTOM_KEY", content="ghs_" + "a" * 20
+        )
+    env = await provider_env.agent_env_file(
+        committing_sessionmaker, tenant_id=tenant.id, agent_id=AGENT
+    )
+    assert env is not None and env.body == assemble_env_bytes(rows, github="keep")
     assert env.sha256 == hash_env_bytes(env.body)
     assert "s3cret" not in repr(env), "the value never reaches a log line"
-    rows[:] = rows[1:]
+    async with committing_sessionmaker.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+    personal = await provider_env.agent_env_file(
+        committing_sessionmaker, tenant_id=tenant.id, agent_id=AGENT
+    )
+    assert personal is not None and personal.body == b"API_KEY=s3cret\n"
+    async with committing_sessionmaker.begin() as session:
+        await delete_agent_file(session, tenant_id=tenant.id, agent_id=AGENT, key="API_KEY")
     assert (
-        await provider_env.agent_env_file(cast(Any, Sessions), tenant_id=TENANT, agent_id=AGENT)
+        await provider_env.agent_env_file(
+            committing_sessionmaker, tenant_id=tenant.id, agent_id=AGENT
+        )
         is None
+    )
+
+
+@pytest.mark.parametrize("mode", ("off", "shadow"))
+async def test_old_lowercase_github_row_keeps_provider_file_and_hash(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], mode: str
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        agent_id = uuid.uuid4()
+        await session.execute(
+            text("""
+            INSERT INTO agent_files (tenant_id, agent_id, key, content)
+            VALUES (:tenant, :agent, 'gh_token', 'old')
+        """),
+            {"tenant": tenant.id, "agent": agent_id},
+        )
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value=mode,
+            set_by=None,
+            surface="cli",
+        )
+    env = await provider_env.agent_env_file(
+        committing_sessionmaker, tenant_id=tenant.id, agent_id=agent_id
+    )
+    assert env is not None
+    assert env.body == b"" and env.sha256 == hash_env_bytes(b"")
+    recorded = BindingFacts(
+        profile="openai.persistent_workspace",
+        provider="openai",
+        config_revision=1,
+        agent="a",
+        account_scope="s",
+        model="m",
+        plan_digest="p",
+        env_sha256=hash_env_bytes(b""),
+    )
+    assert not isinstance(
+        binding_decision(recorded, replace(recorded, env_sha256=env.sha256)), ReplaceSession
     )
 
 
@@ -108,50 +170,79 @@ def test_a_changed_keys_file_replaces_an_openai_session() -> None:
     assert isinstance(changed, ReplaceSession)
 
 
-def sh_request(*, thread: str = "th") -> Any:
+def sh_request(
+    *, thread: str = "th", tenant_id: uuid.UUID = TENANT, sessionmaker: Any = None
+) -> Any:
     built = request(thread=thread)
-    built.tenant_id = TENANT
+    built.tenant_id = tenant_id
     built.admission.agent = SimpleNamespace(id="agent-1")
-    built.deps = SimpleNamespace(settings=object(), sessionmaker=Sessions)
+    built.deps = SimpleNamespace(settings=object(), sessionmaker=sessionmaker)
     return built
 
 
 @pytest.mark.asyncio
 async def test_a_selfhosted_reply_carries_only_its_agents_keys_in_its_own_tenant(
     monkeypatch,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.turn.selfhosted_host import _keys_file  # pyright: ignore[reportPrivateUsage]
 
-    asked: list[tuple[uuid.UUID, uuid.UUID]] = []
-
-    async def listed(_session, *, tenant_id, agent_id):
-        asked.append((tenant_id, agent_id))
-        return [row("API_KEY", "s3cret")]
-
-    monkeypatch.setattr(provider_env, "list_agent_files", listed)
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        agent = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-1")
+        await new_agent_file(session, tenant, agent_id=agent, key="API_KEY", content="s3cret")
+        await new_agent_file(
+            session,
+            tenant,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-2"),
+            key="OTHER_AGENT",
+            content="other-agent-secret",
+        )
+        other_tenant = await make_tenant(session)
+        await new_agent_file(
+            session,
+            other_tenant,
+            agent_id=derive_agent_uuid(tenant_id=other_tenant.id, ma_agent_id="agent-1"),
+            key="OTHER_TENANT",
+            content="other-tenant-secret",
+        )
     monkeypatch.setattr(snapshot, "deployment_on_everywhere", lambda _s, _k, _p: True)
-    text = await _keys_file(sh_request())
+    text = await _keys_file(sh_request(tenant_id=tenant.id, sessionmaker=committing_sessionmaker))
     assert text == "API_KEY=s3cret\n"
-    assert asked == [(TENANT, derive_agent_uuid(tenant_id=TENANT, ma_agent_id="agent-1"))]
+    assert "OTHER_AGENT" not in text and "OTHER_TENANT" not in text
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["feature_off", "self_helper", "env_file_off", "no_keys", "huge"])
 async def test_a_selfhosted_reply_carries_no_keys_where_openai_carries_none(
-    monkeypatch, case
+    monkeypatch,
+    case,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     from daimon.core.turn.selfhosted_host import _keys_file  # pyright: ignore[reportPrivateUsage]
 
     big = "x" * (64 * 1024)
 
-    async def listed(_session, *, tenant_id, agent_id):
-        return [] if case == "no_keys" else [row("API_KEY", big if case == "huge" else "s3cret")]
+    from daimon.core.ma_identity import derive_agent_uuid
 
-    monkeypatch.setattr(provider_env, "list_agent_files", listed)
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        if case != "no_keys":
+            await new_agent_file(
+                session,
+                tenant,
+                agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-1"),
+                key="API_KEY",
+                content=big if case == "huge" else "s3cret",
+            )
     monkeypatch.setattr(
         snapshot, "deployment_on_everywhere", lambda _s, _k, _p: case != "feature_off"
     )
-    built = sh_request(thread=self_helper_thread_key("th", "a") if case == "self_helper" else "th")
+    built = sh_request(
+        thread=self_helper_thread_key("th", "a") if case == "self_helper" else "th",
+        tenant_id=tenant.id,
+        sessionmaker=committing_sessionmaker,
+    )
     built.admission.toolset.env_file = case != "env_file_off"
     assert await _keys_file(built) is None
