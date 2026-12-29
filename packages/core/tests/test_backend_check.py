@@ -96,8 +96,11 @@ async def test_saved_routine_lists_its_place_and_provider(
     assert any(item.kind == "provider_storage" and item.verdict == "changes" for item in items)
 
 
+@pytest.mark.parametrize(("backend", "allowed"), [("openai", False), ("anthropic", True)])
 async def test_saved_private_job_refusal_is_exact_and_cannot_be_accepted(
     db_session: AsyncSession,
+    backend: str,
+    allowed: bool,
 ) -> None:
     tenant = await make_tenant(db_session)
     agent_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-1")
@@ -118,7 +121,7 @@ async def test_saved_private_job_refusal_is_exact_and_cannot_be_accepted(
         tenant_id=tenant.id,
         agent_id=agent_uuid,
         local=1,
-        backend="openai",
+        backend=backend,
         agent_name="Agent One",
         preview_digest="after",
         digest="after",
@@ -135,17 +138,58 @@ async def test_saved_private_job_refusal_is_exact_and_cannot_be_accepted(
             planned=proposed,
         ),
         tenant_id=tenant.id,
-        target="openai",
+        target=backend,
     )
-    saved_rows = [
-        item for item in items if item.kind == "private_job" and item.ref == str(routine.id)
-    ]
+    saved_rows = [item for item in items if item.ref == str(routine.id) and item.section == "jobs"]
     assert saved_rows, [item for item in items if item.section == "jobs"]
     saved = saved_rows[0]
-    assert saved.verdict == "breaks"
-    assert "private_job_save_allowed" in saved.reason
-    assert not accepted_items([saved], {"private-job-create", "private_job"})[0].accepted
-    assert check_blocks([saved])
+    creation = next(item for item in items if item.section == "private_job_creation")
+    assert saved.verdict == creation.verdict == ("listed" if allowed else "breaks")
+    assert "agent_may_hold_private_job" in creation.reason
+    if not allowed:
+        assert "private_job_save_allowed" in saved.reason
+        assert not accepted_items([saved], {"private-job-create", "private_job"})[0].accepted
+        assert check_blocks([saved])
+
+
+@pytest.mark.parametrize(("backend", "allowed"), [("openai", False), ("anthropic", True)])
+async def test_private_job_creation_checks_agent_without_saved_job(
+    db_session: AsyncSession, backend: str, allowed: bool
+) -> None:
+    tenant = await make_tenant(db_session)
+    items = await check_backend(
+        db_session,
+        _context(tenant.id, platform=tenant.platform, agent_id="agent-1", planned_backend=backend),
+        tenant_id=tenant.id,
+        target=backend,
+    )
+    creation = next(item for item in items if item.section == "private_job_creation")
+    assert creation.verdict == ("listed" if allowed else "breaks")
+    assert "agent_may_hold_private_job" in creation.reason
+    assert accepted_items([creation], {"private-job-create"})[0].accepted is not allowed
+
+
+async def test_private_job_creation_is_listed_when_target_is_refused(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    context = _context(tenant.id, platform=tenant.platform, agent_id="agent-1")
+    items = await check_backend(
+        db_session,
+        CheckContext(
+            platform=context.platform,
+            identity=context.identity,
+            target_refusal="model_not_offered",
+        ),
+        tenant_id=tenant.id,
+        target="openai",
+    )
+    assert [(item.kind, item.verdict) for item in items if item.section == "target"] == [
+        ("target", "breaks")
+    ]
+    creation = next(item for item in items if item.section == "private_job_creation")
+    assert creation.verdict == "listed"
+    assert creation.reason == "Not computed: the target is refused."
 
 
 async def test_job_with_unknown_thread_parent_lists_current_refusal_without_provider(

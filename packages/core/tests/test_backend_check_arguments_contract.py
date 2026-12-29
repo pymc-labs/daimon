@@ -7,13 +7,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 
-# Private job creation has no stored row to pass to the save reader. Its separate
-# per-kind predicate is covered by CLI tests until a row-based rule exists.
 DECISIONS: dict[str, tuple[str, ...]] = {
     "routine_subject": ("row",),
     "is_routine_parent_unknown": ("row",),
     "routine_fire_provider": ("session", "row", "platform", "home"),
     "private_job_save_allowed": ("session", "row"),
+    "agent_may_hold_private_job": ("session", "tenant_id", "agent_id", "agent_name"),
     "signed_pairs_for_agent": ("rt", "tenant", "agent", "session", "revisions"),
     "revision_view": ("session", "revision"),
     "provider_dm_binding_enabled": ("provider", "settings", "profile"),
@@ -47,13 +46,12 @@ def _read_value(node: ast.expr) -> bool:
     return isinstance(node, ast.Attribute) and _read_value(node.value)
 
 
-def argument_violations(
+def decision_calls(
     source: str,
     *,
     decisions: dict[str, tuple[str, ...]] = DECISIONS,
-    omitted: dict[str, frozenset[str]] = OMITTED,
     function: str | None = None,
-) -> list[str]:
+) -> list[tuple[str, ast.Call]]:
     tree = ast.parse(source)
     if function is not None:
         matches = [
@@ -63,7 +61,7 @@ def argument_violations(
         ]
         assert len(matches) == 1, function
         tree = matches[0]
-    problems: list[str] = []
+    found: list[tuple[str, ast.Call]] = []
     for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
         name = (
             call.func.id
@@ -72,6 +70,19 @@ def argument_violations(
         )
         if name not in decisions:
             continue
+        found.append((name, call))
+    return found
+
+
+def argument_violations(
+    source: str,
+    *,
+    decisions: dict[str, tuple[str, ...]] = DECISIONS,
+    omitted: dict[str, frozenset[str]] = OMITTED,
+    function: str | None = None,
+) -> list[str]:
+    problems: list[str] = []
+    for name, call in decision_calls(source, decisions=decisions, function=function):
         params = decisions[name]
         supplied = set(params[: len(call.args)]) | {kw.arg for kw in call.keywords if kw.arg}
         for value in (*call.args, *(kw.value for kw in call.keywords)):
@@ -85,8 +96,11 @@ def argument_violations(
 def test_check_decision_arguments_are_read_values() -> None:
     core = ROOT / "packages/core/daimon/core/backend_check.py"
     cli = ROOT / "packages/adapters/cli/daimon/adapters/cli/commands/agents.py"
-    assert argument_violations(core.read_text()) == []
-    assert argument_violations(cli.read_text(), function="agents_backend_check_command") == []
+    core_source = core.read_text()
+    cli_source = cli.read_text()
+    assert argument_violations(core_source) == []
+    assert argument_violations(cli_source, function="agents_backend_check_command") == []
+    assert sum(name == "agent_may_hold_private_job" for name, _ in decision_calls(core_source)) == 1
 
 
 def test_argument_scan_rejects_built_values_and_missing_defaults() -> None:
@@ -114,6 +128,7 @@ def test_argument_scan_rejects_built_values_and_missing_defaults() -> None:
 def test_shared_reader_calls_reject_built_arguments() -> None:
     for call in (
         "private_job_save_allowed(session, row or other)",
+        "agent_may_hold_private_job(session, tenant_id=tenant_id or other, agent_id=agent_id, agent_name=agent_name)",
         "signed_pairs_for_agent(rt, tenant, agent, session=session or other)",
     ):
         assert any(

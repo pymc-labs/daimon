@@ -19,7 +19,6 @@ from daimon.core.continuity.timers import timer_dispatch_scope
 from daimon.core.fire.subject import routine_subject
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.provider_switch_rules import (
-    private_job_provider_allowed,
     provider_dm_binding_enabled,
     wake_profile_supported,
     watch_report_supported,
@@ -36,7 +35,11 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.stores.feature_values import list_feature_values
 from daimon.core.stores.mux_state import list_agent_binding_facts, list_channel_pin_facts
-from daimon.core.stores.routines import list_routines_for_tenant, private_job_save_allowed
+from daimon.core.stores.routines import (
+    agent_may_hold_private_job,
+    list_routines_for_tenant,
+    private_job_save_allowed,
+)
 from daimon.core.stores.task_continuations import list_agent_switch_wakes
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_models import list_agent_thread_model_choices
@@ -75,7 +78,7 @@ SECTIONS: tuple[Section, ...] = (
         "routines and routine_fire_provider",
         "private_job_save_allowed / provider_dm_binding_enabled",
     ),
-    Section("private_job_creation", "stored agent provider", "private_job_provider_allowed"),
+    Section("private_job_creation", "stored agent identity", "agent_may_hold_private_job"),
     Section("opt_ins", "feature values and opted_in_by_many", "provider_pin_matches_provider"),
     Section("pins_and_picks", "channel pins, bindings, explicit models", None),
     Section("pending_wakes", "stored continuations", "wake_profile_supported"),
@@ -399,20 +402,24 @@ async def check_backend(
             )
     items.extend(complete_rows("jobs", jobs, complete=True))
 
-    private_word: Word = (
-        "listed"
-        if proposed is None
-        else (
-            "listed" if private_job_provider_allowed(native=target != DEFAULT_BACKEND) else "breaks"
-        )
-    )
+    if proposed is None:
+        private_word: Word = "listed"
+    else:
+        async with revision_view(session, proposed):
+            private_allowed = await agent_may_hold_private_job(
+                session,
+                tenant_id=tenant_id,
+                agent_id=identity.agent_id,
+                agent_name=identity.routing_name,
+            )
+        private_word = "listed" if private_allowed else "breaks"
     items.append(
         row(
             "private_job_creation",
             "private-job-create",
             identity.routing_name,
             private_word,
-            "private_job_provider_allowed: saving a private job on this provider."
+            "agent_may_hold_private_job: saving a private job on this provider."
             if proposed is not None
             else "Not computed: the target is refused.",
         )
