@@ -6,7 +6,6 @@ import uuid
 
 import pytest
 from daimon.adapters.scheduler.github_requests_resume import resume_github_requests
-from daimon.core._models import TenantGitHubRepo
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
 from daimon.core.stores import github_access, github_app_installations
 from daimon.core.stores.accounts import set_role
@@ -15,7 +14,7 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access_requests import get_request, request_access
 from daimon.core.stores.github_person_identity import pair
 from daimon.core.stores.task_continuations import get_continuation
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
 from pydantic import PostgresDsn
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -95,20 +94,9 @@ async def test_a_repo_an_admin_added_lets_a_direct_message_go_on(
         await github_app_installations.upsert(
             session, installation_id=7, account_login="one", repo_full_names=["one/repo"]
         )
-        session.add(
-            TenantGitHubRepo(
-                tenant_id=tenant.id,
-                repo_id=70,
-                owner_id=7,
-                installation_id=7,
-                repo_full_name="one/repo",
-                max_access="write",
-                authorized_by_github_user_id=7,
-                status="active",
-                version=1,
-            )  # fmt: skip
+        await make_tenant_github_repo(
+            session, tenant_id=tenant.id, repo_id=70, full_name="one/repo", installation_id=7
         )
-        await session.flush()
         await github_access.stage_grant(
             session, tenant_id=tenant.id, agent_id=request.agent_id, repo_id=70,
             baseline_access="none", ceiling_access="write", granted_by_account_id=admin.id,

@@ -28,7 +28,6 @@ from daimon.adapters.mcp.tools.github_requests import (
     GitHubRequestResult,
     request_github_access_impl,
 )
-from daimon.core._models import TenantGitHubRepo, TurnOrigin
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.github_request_cards import RequestCard
 from daimon.core.ma_identity import derive_agent_uuid
@@ -37,8 +36,8 @@ from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon.core.stores.github_access_requests import lookup_request
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
-from daimon.testing.factories import make_platform_principal, make_tenant
-from sqlalchemy import update
+from daimon.testing.factories import make_platform_principal, make_tenant, make_tenant_github_repo
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .test_own_dm_cards import _github_runtime, _turn, _words
@@ -111,20 +110,9 @@ async def connect(dm: Dm, *, granted: bool = False) -> None:
         await github_app_installations.upsert(
             session, installation_id=701, account_login="acme", repo_full_names=[SITE]
         )
-        session.add(
-            TenantGitHubRepo(
-                tenant_id=dm.auth.tenant_id,
-                repo_id=701,
-                owner_id=7,
-                installation_id=701,
-                repo_full_name=SITE,
-                max_access="write",
-                authorized_by_github_user_id=7,
-                status="active",
-                version=1,
-            )  # fmt: skip
+        await make_tenant_github_repo(
+            session, tenant_id=dm.auth.tenant_id, repo_id=701, full_name=SITE, installation_id=701
         )
-        await session.flush()
         if granted:
             await set_role(session, dm.auth.account_id, Role.ADMIN)
             await github_access.stage_grant(
@@ -242,14 +230,11 @@ async def test_a_slack_direct_message_is_named_as_no_thread(
         db_session, team_id="T1", encrypted_token=encrypt_token(runtime.fernet, "xoxb-test")
     )
     await db_session.execute(
-        update(TurnOrigin)
-        .where(TurnOrigin.id == origin.id)
-        .values(
-            tenant_id=tenant.id,
-            account_id=maya.account_id,
-            platform="slack",
-            parent_channel_id="D1",
-        )  # fmt: skip
+        text(
+            "UPDATE turn_origins SET tenant_id = :tenant, account_id = :account, "
+            "platform = 'slack', parent_channel_id = 'D1' WHERE id = :id"
+        ),
+        {"tenant": tenant.id, "account": maya.account_id, "id": origin.id},
     )
     await db_session.commit()
     auth = replace(

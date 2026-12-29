@@ -6,10 +6,10 @@ the agent's model are fakes; the tool that posts the card is tested with the MCP
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -18,13 +18,6 @@ import pytest
 from cryptography.fernet import Fernet, MultiFernet
 from daimon.adapters.discord.agent_setup.github_requests import handle_request_card
 from daimon.adapters.discord.card import card_rows, card_view
-from daimon.core._models import (
-    AgentGitHubGrant,
-    GitHubAccessRequest,
-    GitHubAccessRequestDelivery,
-    GitHubConnectInvitation,
-    TenantGitHubRepo,
-)
 from daimon.core.config import CryptoSettings, GithubAppSettings
 from daimon.core.discord_card import component_text
 from daimon.core.github_connect_delivery import poll_once
@@ -47,9 +40,9 @@ from daimon.core.stores.github_request_actions import (
     go_on_with_granted_dms,
 )
 from daimon.testing.connect_contract import AGENT, ANSWER
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_tenant, make_tenant_github_repo
 from pydantic import SecretStr
-from sqlalchemy import delete, update
+from sqlalchemy import text
 
 from .test_own_dm_cards import (
     CHANNEL,
@@ -69,6 +62,7 @@ SITE = "acme/site"
 ADDED = "✓ Added. helper is continuing."
 READY = "✓ GitHub access is ready. helper is continuing."
 STOPPED = "Stopped waiting for GitHub access. Ask again any time."
+EXPIRE = text("UPDATE github_access_requests SET expires_at = now() - interval '1 minute'")
 
 
 @dataclass
@@ -134,7 +128,7 @@ class Chat:
         """What the agent answers when its queued work runs. The grant goes first, so that the
         turn asks GitHub for nothing: what a turn does with a repo is tested elsewhere."""
         async with self.dm.sessions.begin() as session:
-            await session.execute(delete(AgentGitHubGrant))
+            await session.execute(text("DELETE FROM agent_github_grants"))
         return await self.dm.poll()
 
 
@@ -245,18 +239,12 @@ async def connect(dm: Dm, *names: str, on: int = 701) -> None:
             session, installation_id=on, account_login="acme", repo_full_names=list(names)
         )
         for number, name in enumerate(names):
-            session.add(
-                TenantGitHubRepo(
-                    tenant_id=dm.tenant_id,
-                    repo_id=on + number,
-                    owner_id=7,
-                    installation_id=on,
-                    repo_full_name=name,
-                    max_access="write",
-                    authorized_by_github_user_id=7,
-                    status="active",
-                    version=1,
-                )
+            await make_tenant_github_repo(
+                session,
+                tenant_id=dm.tenant_id,
+                repo_id=on + number,
+                full_name=name,
+                installation_id=on,
             )
 
 
@@ -268,9 +256,14 @@ async def confirm(dm: Dm, url: str, name: str) -> None:
             session, tenant_id=dm.tenant_id, approved_by_account_id=dm.chat.account_id
         )
         changed = await session.execute(
-            update(GitHubConnectInvitation)
-            .where(GitHubConnectInvitation.token_hash == digest(url.rpartition("/")[2]))
-            .values(used_at=datetime.now(UTC), connected_repos=[{"name": name}])
+            text(
+                "UPDATE github_connect_invitations SET used_at = now(), "
+                "connected_repos = CAST(:repos AS jsonb) WHERE token_hash = :token"
+            ),
+            {
+                "repos": json.dumps([{"name": name}]),
+                "token": digest(url.rpartition("/")[2]),
+            },
         )
         assert changed.rowcount == 1, "the button holds the link that was used"  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
     delivered = await poll_once(
@@ -359,8 +352,7 @@ async def test_a_cancelled_request_says_so_on_its_card(dm: Dm) -> None:
 async def test_a_request_nobody_answered_says_so_on_its_card(dm: Dm) -> None:
     chat = await ask(dm, ("Add repo", "approve"))
     async with dm.sessions.begin() as session:
-        past = datetime.now(UTC) - timedelta(minutes=1)
-        await session.execute(update(GitHubAccessRequest).values(expires_at=past))
+        await session.execute(EXPIRE)
     asked = chat.components
     await chat.press("Add repo")
     assert STOPPED in chat.text and not chat.buttons, "a press before the poller looked"
@@ -399,8 +391,7 @@ async def test_every_expired_request_of_a_chat_changes_its_own_card(dm: Dm) -> N
             platform_user_id=str(MAYA),
             message_id="445",
         )
-        past = datetime.now(UTC) - timedelta(minutes=1)
-        await session.execute(update(GitHubAccessRequest).values(expires_at=past))
+        await session.execute(EXPIRE)
     post = dm.bot._post_github_request_expiry  # pyright: ignore[reportPrivateUsage]
     await poll_expired_requests_once(dm.sessions, platform="discord", post=post)
     assert set(chat.edited) == {(CHANNEL, MESSAGE), (CHANNEL, 445)}
@@ -437,9 +428,7 @@ async def _replaced(chat: Chat) -> None:
 async def _elsewhere(chat: Chat) -> None:
     """The same button on another message of the direct message."""
     async with chat.dm.sessions.begin() as session:
-        await session.execute(
-            update(GitHubAccessRequest).values(parent_channel_id=str(CHANNEL + 5))
-        )
+        await session.execute(text("UPDATE github_access_requests SET parent_channel_id = '555'"))
     await chat.press("Add repo")
 
 
@@ -471,7 +460,9 @@ async def test_a_card_from_another_server_asks_that_server_who_presses(dm: Dm) -
     await connect(dm, SITE)
     async with dm.sessions.begin() as session:
         other = await make_tenant(session, platform="discord", workspace_id="222")
-        await session.execute(update(GitHubAccessRequest).values(tenant_id=other.id))
+        await session.execute(
+            text("UPDATE github_access_requests SET tenant_id = :id"), {"id": other.id}
+        )
     await chat.press("Add repo")
     assert "This request is unavailable." in chat.text and not await chat.granted()
 
@@ -501,8 +492,7 @@ async def test_a_connection_made_from_a_direct_message_says_so_there(
 ) -> None:
     chat = await ask(dm)
     async with dm.sessions.begin() as session:
-        await session.execute(delete(GitHubAccessRequestDelivery))
-        await session.execute(delete(GitHubAccessRequest))
+        await session.execute(text("DELETE FROM github_access_requests"))
         token = await mint_invitation(
             session,
             tenant_id=dm.tenant_id,

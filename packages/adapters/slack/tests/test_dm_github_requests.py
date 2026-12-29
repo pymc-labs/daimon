@@ -15,7 +15,6 @@ from typing import Any
 import pytest
 from daimon.adapters.slack.agent_setup.github_requests import handle_action, update_requester_card
 from daimon.adapters.slack.credential_submissions import run_env_credential_submission
-from daimon.core._models import AgentGitHubGrant, GitHubAccessRequest, TenantGitHubRepo
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.continuity.wakes import enqueue_wake
 from daimon.core.credential_requests import mint_request_token
@@ -34,7 +33,8 @@ from daimon.core.stores.github_access_requests import (
 from daimon.core.stores.github_connect_notices import ConnectNotice
 from daimon.core.stores.task_continuations import list_pending_continuations
 from daimon.testing.connect_contract import AGENT, ANSWER, Who
-from sqlalchemy import func, select, update
+from daimon.testing.factories import make_tenant_github_repo
+from sqlalchemy import text
 
 from .conftest import shown_text
 from .credential_helpers import _EPHEMERAL_URL
@@ -77,18 +77,8 @@ async def ask(chat: _Private, who: Who) -> AccessRequest:
         await github_app_installations.upsert(
             session, installation_id=701, account_login="acme", repo_full_names=[SITE]
         )
-        session.add(
-            TenantGitHubRepo(
-                tenant_id=person.tenant_id,
-                repo_id=701,
-                owner_id=7,
-                installation_id=701,
-                repo_full_name=SITE,
-                max_access="write",
-                authorized_by_github_user_id=7,
-                status="active",
-                version=1,
-            )  # fmt: skip
+        await make_tenant_github_repo(
+            session, tenant_id=person.tenant_id, repo_id=701, full_name=SITE, installation_id=701
         )
     return request
 
@@ -103,7 +93,7 @@ async def press(chat: _Private, who: Who, request: AccessRequest, choice: str) -
 
 async def grants(chat: _Private) -> int:
     async with chat.scene.runtime.sessionmaker() as session:
-        found = await session.scalar(select(func.count()).select_from(AgentGitHubGrant))
+        found = await session.scalar(text("SELECT count(*) FROM agent_github_grants"))
     return found or 0
 
 
@@ -185,9 +175,11 @@ async def test_an_expired_request_and_a_connected_repo_are_told_in_the_direct_me
     request = await ask(chat, "member")
     async with scene.runtime.sessionmaker.begin() as session:
         await session.execute(
-            update(GitHubAccessRequest)
-            .where(GitHubAccessRequest.id == request.id)
-            .values(expires_at=datetime.now(UTC) - timedelta(minutes=1))
+            text(
+                "UPDATE github_access_requests SET expires_at = now() - interval '1 minute' "
+                "WHERE id = :id"
+            ),
+            {"id": request.id},
         )
     await poll_expired_requests_once(
         scene.runtime.sessionmaker,
