@@ -29,7 +29,7 @@ from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ResourceRef, Revision, Scope, SkillRef
 from mux.contracts.resources import Agent, AgentSpec, SessionSpec
 from mux.drivers.selfhosted import DirectTransport, ModelAbilities, carries_mcp_authorization
-from mux.drivers.selfhosted.wire import Workers
+from mux.drivers.selfhosted.wire import BUILTIN_TOOLS, Workers
 from mux.errors import ProviderError, ScopeViolation
 from mux.profiles.anthropic import MANAGED_AGENTS
 from pydantic import (
@@ -332,8 +332,13 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         )
         # The place's tool features can only take tools away here: deny never widens.
         toolset = preparation.admission.toolset
+        # The harness knows only its own tools; its web search is a switch of the turn.
         host_policy.update(
-            {name: "deny" for name, enabled in toolset.builtins.items() if not enabled}
+            {
+                name: "deny"
+                for name, enabled in toolset.builtins.items()
+                if not enabled and name in BUILTIN_TOOLS
+            }
         )
         if not toolset.daimon_tools:
             # Of Daimon's tools an agent marked isolated has these alone (`SessionToolset`).
@@ -582,8 +587,6 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                         # Automatic execution must not bypass the unattended decider:
                         # every server tool waits for it (built-ins: `_builtins_allowed`).
                         # Preserve any stronger deny.
-                        from mux.drivers.selfhosted.wire import BUILTIN_TOOLS
-
                         servers = body.get("mcp_servers")
                         names = list(original_policy)
                         for server in servers if isinstance(servers, list) else ():
