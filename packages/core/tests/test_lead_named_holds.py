@@ -44,6 +44,7 @@ from daimon.testing.db import (
     _drop_schema,  # pyright: ignore[reportPrivateUsage]
     _new_schema_name,  # pyright: ignore[reportPrivateUsage]
     build_test_engine,
+    isolated_test_schema,
 )
 from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_tenant
@@ -59,9 +60,9 @@ from sqlalchemy.pool import NullPool
 from .conftest import wait_for_pg_blocker
 
 
-@pytest_asyncio.fixture
-async def ddl_engine(db_preflight: DatabasePreflight) -> AsyncIterator[AsyncEngine]:
-    """Run committed migration DDL in a schema owned only by this test."""
+@pytest_asyncio.fixture(scope="module")
+async def ddl_schema_engine(db_preflight: DatabasePreflight) -> AsyncIterator[AsyncEngine]:
+    """Build this file's private DDL schema once per worker."""
     schema = _new_schema_name("f")  # pyright: ignore[reportPrivateUsage]
     engine = build_test_engine(db_preflight.url, schema, poolclass=NullPool)
     try:
@@ -72,6 +73,25 @@ async def ddl_engine(db_preflight: DatabasePreflight) -> AsyncIterator[AsyncEngi
             await _drop_schema(engine, schema)  # pyright: ignore[reportPrivateUsage]
     finally:
         await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def ddl_engine(ddl_schema_engine: AsyncEngine) -> AsyncEngine:
+    """Restore the migration table after a downgrade, then clear committed rows."""
+    schema = isolated_test_schema(ddl_schema_engine)
+    assert schema is not None
+    async with ddl_schema_engine.begin() as connection:
+        present = await connection.scalar(
+            text("SELECT to_regclass(CAST(:name AS text))"),
+            {"name": f"{schema}.lead_named_holds"},
+        )
+        if present is None:
+            await connection.run_sync(_install_named_hold_migration)
+        # All rows these cases create belong to their test tenant. Its foreign
+        # keys clear the lead and workflow children without scanning every table.
+        await connection.execute(text("SET LOCAL daimon.workflow_ledger_maintenance = 'on'"))
+        await connection.execute(text("DELETE FROM tenants"))
+    return ddl_schema_engine
 
 
 async def _catalog(engine: AsyncEngine, schema: str) -> tuple[tuple[str, ...], ...]:
