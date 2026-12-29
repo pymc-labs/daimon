@@ -4881,6 +4881,8 @@ class DirectMessageConversation(Base):
     # and delivery, written as a time past the longest turn so an older image, which reads
     # it as a deadline (the column keeps its first name), still sees the claim live.
     claimed_at: Mapped[datetime | None] = mapped_column("active_until", DateTime(timezone=True))
+    # When Discord last named who answers here, or checked and had no need to.
+    card_shown_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Last start, claimed message or finished reply: the `conversation_retention` clock.
     updated_at: Mapped[TsNow]
 
