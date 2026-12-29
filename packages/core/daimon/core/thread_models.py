@@ -500,9 +500,9 @@ async def thread_backend(
     if not _consented(choice, consent.backend, consent.model):
         return None
     takes = await _revision_efforts(session, tenant_id, consent)
-    return _with_effort(
-        conversation_id, consent, effort, takes, explicit_choice=True
-    ) or ThreadBackend(conversation_id, consent)
+    return _with_effort(conversation_id, consent, effort, takes) or ThreadBackend(
+        conversation_id, consent
+    )
 
 
 async def _revision_efforts(
@@ -518,8 +518,6 @@ def _with_effort(
     revision: AgentBackendRevision | None,
     effort: str | None,
     takes: tuple[str, ...],
-    *,
-    explicit_choice: bool = False,
 ) -> ThreadBackend | None:
     """The conversation's own run of `revision` at `effort`; None when it changes nothing."""
     if (
@@ -532,9 +530,7 @@ def _with_effort(
         return None
     digest = hashlib.sha256(f"{revision.digest}:effort={effort}".encode()).hexdigest()
     return ThreadBackend(
-        conversation_id,
-        revision.model_copy(update={"effort": effort, "digest": digest}),
-        explicit_choice=explicit_choice,
+        conversation_id, revision.model_copy(update={"effort": effort, "digest": digest})
     )
 
 

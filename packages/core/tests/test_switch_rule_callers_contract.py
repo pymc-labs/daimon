@@ -1,4 +1,4 @@
-"""The switch admission decisions remain wired into the live paths."""
+"""Each listed extracted switch decision remains wired into its live path."""
 
 from __future__ import annotations
 
@@ -74,14 +74,9 @@ SWITCH_EXPORTS = {
         CORE + "fire/admit.py",
         "admit_place",
     ),
-    (CORE + "routine_provider.py", "place_provider"): (CORE + "routine_sandbox.py", "current_pin"),
     (CORE + "routine_sandbox.py", "provider_pin_matches_provider"): (
         CORE + "routine_sandbox.py",
         "provider_run_matches_pin",
-    ),
-    (CORE + "continuity/timers.py", "provider_at_fire"): (
-        CORE + "continuity/timers.py",
-        "_require_can_fire",
     ),
     (CORE + "continuity/timers.py", "timer_dispatch_scope"): (
         "packages/adapters/discord/daimon/adapters/discord/bot.py",
@@ -126,7 +121,7 @@ SWITCH_EXPORTS = {
 }
 
 
-def test_every_exported_switch_decision_has_a_live_caller() -> None:
+def test_each_listed_extracted_switch_decision_has_a_live_caller() -> None:
     rules_path = CORE + "provider_switch_rules.py"
     rules = ast.parse((ROOT / rules_path).read_text())
     public = {
@@ -159,6 +154,72 @@ def test_every_exported_switch_decision_has_a_live_caller() -> None:
             and node.func.id == decision
             for node in ast.walk(enclosing)
         ), f"{caller_path}:{caller_name} does not call {decision}"
+
+
+@pytest.mark.parametrize(
+    "path,function",
+    [
+        ("channel_backend.py", "thread_follow"),
+        ("channel_backend.py", "effective_thread_backend"),
+        ("continuity/timers.py", "provider_at_fire"),
+        ("routine_provider.py", "place_provider"),
+        ("routine_provider.py", "routine_fire_provider"),
+        ("workflows/preflight.py", "provider_refusals"),
+        ("workflows/preflight.py", "step_provider"),
+        ("workflows/preflight.py", "_provider"),
+    ],
+)
+def test_live_readers_have_no_proposal_override_arguments(path: str, function: str) -> None:
+    tree = ast.parse((ROOT / CORE / path).read_text())
+    reader = next(
+        node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function
+    )
+    names = {
+        arg.arg for arg in (*reader.args.posonlyargs, *reader.args.args, *reader.args.kwonlyargs)
+    }
+    assert names.isdisjoint({"agent_provider", "agent_model", "agent_providers"})
+
+
+def test_revision_view_key_is_set_only_by_its_context_manager() -> None:
+    tree = ast.parse((ROOT / CORE / "stores/agent_backends.py").read_text())
+    users = {
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and any(
+            isinstance(child, ast.Assign)
+            and any(
+                isinstance(target, ast.Subscript)
+                and isinstance(target.value, ast.Attribute)
+                and target.value.attr == "info"
+                for target in child.targets
+            )
+            for child in ast.walk(node)
+        )
+    }
+    assert users == {"revision_view"}
+
+
+def test_revision_table_has_two_direct_users_outside_its_store() -> None:
+    # The catalog asks about pin history; the rename counts and updates references.
+    mentions = {
+        path.relative_to(ROOT / CORE).as_posix()
+        for path in (ROOT / CORE).rglob("*.py")
+        if "AgentBackendRevisionRecord" in path.read_text()
+        or '"agent_backend_revision"' in path.read_text()
+    }
+    assert mentions == {
+        "_models.py",
+        "stores/agent_backends.py",
+        "stores/selfhosted_catalog.py",
+        "stores/agent_rename.py",
+        # A re-key allow-list names the table but neither reads nor writes its rows.
+        "stores/agent_rekey.py",
+    }
+    direct = mentions - {"_models.py", "stores/agent_backends.py", "stores/agent_rekey.py"}
+    assert direct == {"stores/selfhosted_catalog.py", "stores/agent_rename.py"}
 
 
 def test_wake_rule_caller_uses_the_refusing_branches() -> None:
