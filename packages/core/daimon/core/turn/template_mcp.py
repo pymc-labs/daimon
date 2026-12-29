@@ -258,6 +258,7 @@ class TemplateMCPCredential:
         try:
             await validate_agent_mcp_token(
                 request.deps.sessionmaker,
+                settings=request.deps.settings,
                 token=token,
                 secret=secret,
                 scope=scope,
