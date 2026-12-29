@@ -140,6 +140,20 @@ async def test_an_archive_never_puts_an_old_version_back(db_session: AsyncSessio
     assert (await _content(db_session, access))["a.txt"] == b"one"
 
 
+@pytest.mark.parametrize("keep_newer", [True, False], ids=["archive", "one file"])
+async def test_a_path_that_comes_twice_is_one_file_and_its_last_version_wins(
+    db_session: AsyncSession, keep_newer: bool
+) -> None:
+    origin = await _origin(db_session)
+    access = FolderAccess(origin.id, origin.tenant_id)
+    twice = [("a.txt", b"one"), ("a.txt", b"two"), ("a.txt", b"one"), ("b.txt", b"b")]
+
+    report = await _write(db_session, access, *twice, keep_newer=keep_newer)
+
+    assert report == helper_folder.WriteReport(saved=["a.txt", "b.txt"])
+    assert await _content(db_session, access) == {"a.txt": b"one", "b.txt": b"b"}
+
+
 async def test_every_version_says_whose_it_is(db_session: AsyncSession) -> None:
     origin = await _origin(db_session)
     ask = await _helper_ask(db_session, origin)

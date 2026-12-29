@@ -117,6 +117,19 @@ async def test_an_empty_folder_is_a_valid_empty_archive_and_files_go_in_and_out(
     assert missing.status_code == 404
 
 
+async def test_two_spellings_of_a_path_in_one_archive_are_one_file(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    await _turn(committing_sessionmaker)
+    async with _client(committing_sessionmaker) as client:
+        archive = _tar({"a.txt": b"first", "./a.txt": b"last"})
+        sent = await client.put(f"/helper-folder/{TOKEN}", content=archive)
+        whole = await client.get(f"/helper-folder/{TOKEN}")
+
+    assert (sent.status_code, sent.text) == (200, "Saved 1 file.\n")
+    assert _untar(whole.content) == {"a.txt": b"last"}
+
+
 async def test_a_helper_writes_in_its_own_name_only_while_it_runs(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:

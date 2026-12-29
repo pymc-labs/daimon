@@ -163,26 +163,29 @@ async def write_files(
     )
     if not await _still_allowed(session, access, now):
         raise LinkEndedError
-    held = {
-        row.path: row
-        for row in await session.execute(
-            select(
-                HelperFolderFile.path,
-                HelperFolderFile.size,
-                HelperFolderFile.sha256,
-                HelperFolderFile.old_sha256s,
-            ).where(HelperFolderFile.origin_id == access.origin_id)
-        )
-    }
-    sizes = {path: row.size for path, row in held.items()}
+    rows = await session.execute(
+        select(
+            HelperFolderFile.path,
+            HelperFolderFile.size,
+            HelperFolderFile.sha256,
+            HelperFolderFile.old_sha256s,
+        ).where(HelperFolderFile.origin_id == access.origin_id)
+    )
+    sizes: dict[str, int] = {}
+    # Each path's versions, the current one last, with what this call saves: an archive can
+    # hold a path twice, and its last entry wins.
+    versions: dict[str, list[str]] = {}
+    for row in rows:
+        sizes[row.path] = row.size
+        versions[row.path] = [*row.old_sha256s, row.sha256]
     folders = {folder for path in sizes for folder in _folders_of(path)}
     report = WriteReport()
     async for path, content in files:
         digest = (await asyncio.to_thread(hashlib.sha256, content)).hexdigest()
-        current = held.get(path)
-        if current is not None and current.sha256 == digest:
+        held = versions.get(path, [])
+        if held[-1:] == [digest]:
             continue
-        if keep_newer and current is not None and digest in current.old_sha256s:
+        if keep_newer and digest in held and path not in report.saved:
             report.kept_newer.append(path)
             continue
         if path in folders or any(folder in sizes for folder in _folders_of(path)):
@@ -192,31 +195,33 @@ async def write_files(
         if len(sizes) > MAX_FOLDER_FILES or sum(sizes.values()) > MAX_FOLDER_BYTES:
             raise FolderFullError
         folders.update(_folders_of(path))
+        older = [*dict.fromkeys(held)][-MAX_OLD_VERSIONS:]
+        versions[path] = [*older, digest]
         values = {
             "content": content,
             "size": len(content),
             "sha256": digest,
+            "old_sha256s": older,
             "ask_id": access.ask_id,
             "updated_at": now,
         }
-        if current is None:
+        if not held:
             await session.execute(
                 insert(HelperFolderFile).values(
                     origin_id=access.origin_id,
                     tenant_id=access.tenant_id,
                     path=path,
-                    old_sha256s=[],
                     **values,
                 )
             )
         else:
-            older = [*dict.fromkeys([*current.old_sha256s, current.sha256])][-MAX_OLD_VERSIONS:]
             await session.execute(
                 update(HelperFolderFile)
                 .where(
                     HelperFolderFile.origin_id == access.origin_id, HelperFolderFile.path == path
                 )
-                .values(old_sha256s=older, **values)
+                .values(**values)
             )
-        report.saved.append(path)
+        if path not in report.saved:
+            report.saved.append(path)
     return report
