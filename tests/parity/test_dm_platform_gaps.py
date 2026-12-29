@@ -13,17 +13,31 @@ No database -- this is a scope check.
 
 from __future__ import annotations
 
+import inspect
 import uuid
 from pathlib import Path
 
 import pytest
 import yaml
 from daimon.core.continuity.continuation import ContinuationRequest
+from daimon.core.door_routine import decide_private_read
 from daimon.core.features.registry import FEATURES
 from daimon.core.slack_oauth import SLACK_BOT_SCOPES
 from daimon.core.stores.watches import require_delivery
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# Claude's proven private DM job may read personal Google data. Hosted DM jobs refuse
+# that path until their private-job proof is implemented; the real-row refusal is in
+# packages/core/tests/test_door_routine_hosted.py.
+HOSTED_DM_PERSONAL_GOOGLE_GAP = "hosted DM jobs refuse personal Google reads"
+
+
+def test_hosted_dm_personal_google_difference_is_explicit() -> None:
+    source = inspect.getsource(decide_private_read)
+    assert HOSTED_DM_PERSONAL_GOOGLE_GAP
+    assert "credential.provider != MANAGED_AGENTS.provider" in source
+    assert "REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE" in source
 
 
 def test_slack_dm_groups_when_listed_then_need_the_user_groups_scope() -> None:

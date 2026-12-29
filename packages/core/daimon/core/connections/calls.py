@@ -28,6 +28,7 @@ from typing import Final, Literal
 
 import httpx
 import structlog
+from daimon.core.caller_proof import REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE
 from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.connections import review
 from daimon.core.connections.access import Sessions, reached
@@ -46,7 +47,7 @@ from daimon.core.connections.decide import (
     decide_call,
     decide_read,
 )
-from daimon.core.connections.declared import fit, within
+from daimon.core.connections.declared import fit, hosted_personal_google_refusal, within
 from daimon.core.connections.model import (
     Deps,
     Offered,
@@ -188,6 +189,13 @@ def _check_place(deps: CallDeps, caller: Caller, conn: ConnectionRow, tool: Offe
     """End a call of a tool that does not work where it is called."""
     if tool is None:
         return
+    if hosted_personal_google_refusal(
+        deps.upstream.identity,
+        conn,
+        tool.name,
+        hosted_dm_run=isinstance(caller, ByAgent) and caller.turn.dm_fire is True,
+    ):
+        raise Stop("not_here", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)
     if (text := not_here(deps.upstream.identity, conn, tool.name, _where(caller))) is not None:
         raise Stop("not_here", text)
 

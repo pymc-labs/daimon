@@ -12,11 +12,13 @@ there to answer a card.
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.connector_relay import relay_turn
 from daimon.adapters.mcp.middleware.capability_gate import find_executing_agent
+from daimon.adapters.mcp.provider_signing import ProviderDMJob, classify_provider_dm_job
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._call_place import placed_turn
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
@@ -25,11 +27,19 @@ from daimon.core.call_place import CallPlace, of_bound_key, of_personal
 from daimon.core.connections.agent_safety import inner_verdict
 from daimon.core.connections.agent_use import AgentTurn, owner_turn, turn_of
 from daimon.core.connections.calls import ByAgent, CallDeps
+from daimon.core.door_decision import ReadRefused
+from daimon.core.door_routine import dm_routine, prove_dm_routine
+from daimon.core.features.snapshot import deployment_on
+from daimon.core.mcp_auth import TEMPLATE_TURN_PROVIDERS, SessionCredential
+from daimon.core.mcp_identity import SESSION_KIND_CLAIM, parse_session_kind
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores import session_settle_state as settle_state
 from daimon.core.stores.domain import TurnOriginRow
+from daimon.core.stores.mux_state import database_clock
+from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.workflows.agent_step import StepLimits, running_step_limits
 from daimon.core.workflows.connected import turn_of_run
+from fastmcp.server.dependencies import get_access_token
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -41,6 +51,71 @@ class Asking:
     turn: AgentTurn
     origin: TurnOriginRow | None
     step: StepLimits | None = None
+
+
+async def _hosted_dm_fire(
+    runtime: McpRuntime, auth: AuthIdentity, session: AsyncSession
+) -> bool | None:
+    """The connection uses the same routine proof as the company data door."""
+    if (
+        auth.routine_id is None
+        or auth.token_label not in TEMPLATE_TURN_PROVIDERS
+        or not deployment_on(runtime.settings, "provider_dm_signing", auth.platform or "")
+    ):
+        return None
+    token = get_access_token()
+    claims = token.claims if token is not None else {}
+    turn = relay_turn(claims)
+    job = classify_provider_dm_job(claims, turn, enabled=True)
+    if (
+        not isinstance(job, ProviderDMJob)
+        or turn is None
+        or turn.held
+        or turn.shared
+        or turn.token_jti is None
+        or turn.expires_at is None
+        or parse_session_kind(claims.get(SESSION_KIND_CLAIM)) != "private"
+    ):
+        return False
+    origin = await read_execution_origin(
+        session,
+        tenant_id=turn.tenant_id,
+        account_id=turn.account_id,
+        grant=turn.chat_session_id,
+        lock="none",
+    )
+    if isinstance(origin, str) or str(origin.id) != turn.chat_session_id:
+        return False
+    asker = claims.get("platform_user_id")
+    credential = SessionCredential(
+        turn.tenant_id,
+        turn.account_id,
+        turn.agent_id,
+        turn.chat_session_id,
+        None,
+        turn.token_jti,
+        turn.expires_at,
+        asker if isinstance(asker, str) else None,
+        session_kind="private",
+        routine_execution=(job.routine_id, job.execution_id),
+        provider=TEMPLATE_TURN_PROVIDERS[auth.token_label or ""],
+        connection=True,
+    )
+    try:
+        routine = await dm_routine(session, credential, (job.routine_id, job.execution_id))
+        await prove_dm_routine(
+            session,
+            settings=runtime.settings,
+            credential=credential,
+            claim=(job.routine_id, job.execution_id),
+            routine=routine,
+            origin=origin,
+            tool_name="",
+            now=await database_clock(session),
+        )
+    except ReadRefused:
+        return False
+    return True
 
 
 async def _agent_chat(
@@ -115,6 +190,9 @@ async def live_asker(runtime: McpRuntime, auth: AuthIdentity) -> Asking | None:
         return None
     async with runtime.session_factory() as session:
         turn = await owner_turn(session, place if chat is None else chat, agent_id)
+        dm_fire = await _hosted_dm_fire(runtime, auth, session)
+        if dm_fire is not None:
+            turn = replace(turn, dm_fire=dm_fire)
     return Asking(turn, None if chat is None else origin)
 
 
