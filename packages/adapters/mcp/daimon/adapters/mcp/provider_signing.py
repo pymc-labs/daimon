@@ -176,10 +176,16 @@ async def _routine_binding(
         started = await fire_revision(session, turn.tenant_id, routine_id, turn.execution_id)
         row = await get_routine(session, routine_id, tenant_id=turn.tenant_id)
         if started is None or row is None or await revision_now(session, row) != started:
-            raise SignedRefused("routine_changed")
+            raise SignedRefused(
+                "caller_not_proven" if dm_facts and "dm_routine" in claims else "routine_changed"
+            )
     if dm_facts and "dm_routine" in claims:
         bound = provider_dm_routine_binding(
-            origin.responder_name, routine_id, turn.execution_id, claims["dm_routine"]
+            origin.responder_name,
+            routine_id,
+            turn.execution_id,
+            claims["dm_routine"],
+            provider_turn=turn.carded,
         )
         if bound is None:
             raise SignedRefused("routine_malformed")

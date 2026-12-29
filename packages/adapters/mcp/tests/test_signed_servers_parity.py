@@ -48,7 +48,7 @@ from daimon.core.config import (
     Settings,
     SignedIdentityServer,
 )
-from daimon.core.connector_relay import Connector
+from daimon.core.connector_relay import Connector, Permission
 from daimon.core.continuity.wakes import claim_wake, list_dispatchable_wakes, start_wake
 from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.ma_identity import derive_agent_uuid
@@ -213,6 +213,9 @@ class Case:
     signed: SignedServers | None = None
     anthropic: AsyncAnthropic | None = None
     settings: Settings | None = None
+    connector_permissions: Mapping[str, Permission] = field(
+        default_factory=lambda: {"read": "auto", "write": "ask"}
+    )
 
     def build(self) -> Starlette:
         """Both relays over one server declaration, as the MCP service mounts them."""
@@ -224,7 +227,7 @@ class Case:
 
         async def load(_turn: RelayTurn, _origin: object) -> Mapping[str, Connector]:
             url = relay_url(PUBLIC, self.server.name)
-            return {KEY: Connector(KEY, url, "ask", {"read": "auto", "write": "ask"})}
+            return {KEY: Connector(KEY, url, "ask", self.connector_permissions)}
 
         async def no_sign_in(_turn: RelayTurn, _connector: Connector) -> str | None:
             return None

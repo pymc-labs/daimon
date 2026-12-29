@@ -927,6 +927,15 @@ class ConnectorRelay:
             )
             return _hosted_refusal(key, request_id, method, refusal, text=message_text)
         if origin is None or connector is None:
+            if (
+                origin is None
+                and turn is not None
+                and turn.carded
+                and deployment_on(self._settings, "provider_dm_signing", turn.platform)
+                and "dm_routine" in claims
+                and tools_rpc
+            ):
+                return _hosted_refusal(key, request_id, method, "caller_not_proven")
             return Response(status_code=403 if origin is None else 404)
         assert turn is not None
         if (call := open_call()) is not None:
@@ -1047,7 +1056,13 @@ class ConnectorRelay:
         async def caller() -> SignedCaller:
             now_running = await self._origin(turn, include_hosted_receivers=False)
             if now_running is None or now_running.id != origin.id:
-                raise SignedRefused("turn_over")
+                raise SignedRefused(
+                    "caller_not_proven"
+                    if turn.carded
+                    and deployment_on(self._settings, "provider_dm_signing", turn.platform)
+                    and "dm_routine" in claims
+                    else "turn_over"
+                )
             return await provider_caller(
                 self._sessionmaker,
                 turn,
@@ -1279,6 +1294,44 @@ class ConnectorRelay:
         name, args = params.get("name"), params.get("arguments", {})
         if not isinstance(name, str) or not isinstance(args, dict):
             return _tool_text(REFUSED_TEXT)
+        if connector.permission(name) == "disabled":
+            return _tool_text(REFUSED_TEXT)
+        decision = None
+        if turn.confirmed_call_id is None:
+            call = ToolCall(
+                tool_use_id=f"relay-{uuid.uuid4()}",
+                server_name=connector.key,
+                tool_name=name,
+                input=cast("dict[str, object]", args),
+            )
+            step = (
+                await running_step_decider(
+                    self._sessionmaker,
+                    self._settings,
+                    tenant_id=turn.tenant_id,
+                    run_id=turn.workflow_run_id,
+                    execution_id=turn.execution_id,
+                    url=connector.url,
+                )
+                if turn.workflow_run_id is not None
+                else None
+            )
+            if turn.workflow_run_id is not None and step is None:
+                # A step's credential outside its one running step decides nothing: refused.
+                return _tool_text(REFUSED_TEXT)
+            decision = await relay_verdict(
+                self._settings.tool_safety,
+                connector,
+                call,
+                attended=origin.attended,
+                step=step,
+                rules_for=origin_rule_lookup(
+                    self._sessionmaker, origin, {connector.key: connector.url}
+                ),
+            )
+            if decision.verdict == "refuse":
+                log.info("connector_relay.call_refused", server_key=connector.key, tool=name)
+                return _tool_text(decision.text or REFUSED_TEXT)
         tool = await self._find(turn, connector, reach, name)
         if tool is None:
             return _tool_text(REFUSED_TEXT)
@@ -1287,41 +1340,8 @@ class ConnectorRelay:
             return _tool_text(problem)
         if turn.confirmed_call_id is not None:
             return await self._run_confirmed(turn, connector, reach, name, args, progress)
-        call = ToolCall(
-            tool_use_id=f"relay-{uuid.uuid4()}",
-            server_name=connector.key,
-            tool_name=name,
-            input=cast("dict[str, object]", args),
-        )
-        step = (
-            await running_step_decider(
-                self._sessionmaker,
-                self._settings,
-                tenant_id=turn.tenant_id,
-                run_id=turn.workflow_run_id,
-                execution_id=turn.execution_id,
-                url=connector.url,
-            )
-            if turn.workflow_run_id is not None
-            else None
-        )
-        if turn.workflow_run_id is not None and step is None:
-            # A step's credential outside its one running step decides nothing: refused.
-            return _tool_text(REFUSED_TEXT)
-        decision = await relay_verdict(
-            self._settings.tool_safety,
-            connector,
-            call,
-            attended=origin.attended,
-            step=step,
-            rules_for=origin_rule_lookup(
-                self._sessionmaker, origin, {connector.key: connector.url}
-            ),
-        )
+        assert decision is not None
         verdict = decision.verdict
-        if verdict == "refuse":
-            log.info("connector_relay.call_refused", server_key=connector.key, tool=name)
-            return _tool_text(decision.text or REFUSED_TEXT)
         if verdict == "ask" and (turn.carded or reach.signed):
             if reach.signed and reach.asked is None:
                 # The pressed call could name nobody: refused now, not after the press.

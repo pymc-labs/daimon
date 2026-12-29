@@ -499,9 +499,11 @@ def provider_dm_routine_binding(
     routine_id: uuid.UUID,
     execution: uuid.UUID,
     facts: object,
+    *,
+    provider_turn: bool,
 ) -> RelayBinding | None:
     """The signed-server binding of a provider fire with whole DM facts."""
-    if not dm_routine_facts_shape(facts):
+    if not provider_dm_routine_facts_shape(provider_turn, str(routine_id), str(execution), facts):
         return None
     assert isinstance(facts, Mapping)
     return RelayBinding(
@@ -525,6 +527,17 @@ def routine_fire_ids_shape(routine: object, execution: object) -> bool:
     except ValueError:
         return False
     return True
+
+
+def provider_dm_routine_facts_shape(
+    provider_turn: bool, routine: object, execution: object, facts: object
+) -> bool:
+    """Only a registered provider turn's whole fire and DM facts may be relayed."""
+    return (
+        provider_turn
+        and routine_fire_ids_shape(routine, execution)
+        and dm_routine_facts_shape(facts)
+    )
 
 
 def _dm_report_shape(claim: Mapping[str, object]) -> bool:

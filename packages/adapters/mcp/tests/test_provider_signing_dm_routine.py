@@ -7,7 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import uuid
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from typing import cast
 
 import httpx
@@ -34,14 +34,16 @@ from daimon.core.mcp_identity import (
 )
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores.domain import TurnOriginRow
+from daimon.core.stores.host_call_cards import list_cards
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import get_session_origin
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .test_identity_relay import OWNER, SERVER, _dm_fire, _owner, _Person, _tool_call
-from .test_identity_relay_room import _signed
-from .test_signed_servers_parity import Case, _provider_token, _settings
+from .test_identity_relay import OWNER, SERVER, _dm_fire, _owner, _Person, _routine
+from .test_identity_relay_room import _CHECKS, CONTAINED, _facts, _signed, _sql
+from .test_identity_relay_wake import _continuation
+from .test_signed_servers_parity import KEY, Case, _provider_token, _settings
 
 
 @dataclass
@@ -134,6 +136,116 @@ async def _fire(sessions: async_sessionmaker[AsyncSession]) -> Fire:
     return Fire(sessions, person, routine_id, claude_token, turn, origin, claims, server, signed)
 
 
+async def _route(fire: Fire) -> Case:
+    settings = _settings()
+    settings.features["provider_dm_signing"] = "on"
+    case = Case(fire.sessions, "gemini", fire.person, server=fire.server, settings=settings)
+    case.credential = await _provider_token(
+        fire.sessions,
+        fire.person,
+        "gemini",
+        grant="g-dm",
+        routine_id=str(fire.routine_id),
+        execution_id=str(fire.turn.execution_id),
+        dm_routine=fire.claims["dm_routine"],
+        session_kind="private",
+    )
+    return case
+
+
+@pytest.mark.parametrize("place", ["dm", "contained_room"])
+async def test_dm_facts_never_verify_a_persons_turn(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    place: str,
+) -> None:
+    fire = await _fire(db_session_factory)
+    case = await _route(fire)
+    if place == "dm":
+        await fire.sql(
+            "UPDATE turn_origins SET human_invocation = true, attended = true, "
+            "platform_channel_id = '555', platform_message_id = 'm-1'"
+        )
+    else:
+        await fire.sql(
+            "UPDATE turn_origins SET human_invocation = true, attended = true, "
+            "parent_channel_id = 'chan-1', thread_id = 'thr-1', "
+            "platform_channel_id = 'thr-1', platform_message_id = 'm-1'"
+        )
+        await _facts(fire.sessions, fire.person, {"chan-1": CONTAINED})
+    await case.rpc("tools/list")
+    assert case.upstream.requests == [], "a job credential cannot become a person's turn"
+    assert "caller_not_proven" in case.refusals()
+
+
+@pytest.mark.parametrize("reason", ["timer", "watch_report", "task_handoff"])
+@pytest.mark.parametrize("contained", [False, True])
+async def test_dm_facts_never_verify_a_thread_wake(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    reason: str,
+    contained: bool,
+) -> None:
+    fire = await _fire(db_session_factory)
+    case = await _route(fire)
+    await fire.sql("UPDATE turn_origins SET chat_session_id = 'old-grant'")
+    await _continuation(
+        fire.sessions,
+        fire.person,
+        reason=reason,
+        thread="thr-1",
+        parent="chan-1",
+        grant="g-dm",
+    )
+    await fire.sql(f"UPDATE task_continuations SET requester_external_user_id = '{OWNER}'")
+    if contained:
+        await _facts(fire.sessions, fire.person, {"chan-1": CONTAINED})
+    await case.rpc("tools/list")
+    assert case.upstream.requests == [], "a job credential cannot become a queued wake"
+    assert "caller_not_proven" in case.refusals()
+
+
+async def test_a_non_carded_turn_cannot_use_dm_facts(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    fire = await _fire(db_session_factory)
+    settings = _settings()
+    settings.features["provider_dm_signing"] = "on"
+    case = Case(fire.sessions, "selfhosted", fire.person, server=fire.server, settings=settings)
+    case.credential = await _provider_token(
+        fire.sessions,
+        fire.person,
+        "selfhosted",
+        grant="g-dm",
+        routine_id=str(fire.routine_id),
+        execution_id=str(fire.turn.execution_id),
+        dm_routine=fire.claims["dm_routine"],
+        session_kind="private",
+    )
+    await case.rpc("tools/list")
+    assert case.upstream.requests == []
+    assert "routine_malformed" in case.refusals()
+
+
+@pytest.mark.parametrize("check", _CHECKS)
+async def test_every_claude_dm_refusal_row_sends_nothing_from_a_hosted_fire(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    check: str,
+) -> None:
+    fire = await _fire(db_session_factory)
+    case = await _route(fire)
+    other = await _routine(fire.sessions, fire.person, destination_kind="dm", owner=OWNER)
+    await _sql(
+        fire.sessions,
+        _CHECKS[check],
+        routine=fire.routine_id,
+        other=other,
+        parent=uuid.uuid4(),
+        account=fire.person.account_id,
+    )
+    await case.rpc("tools/list")
+    assert case.upstream.requests == [], f"{check}: nothing reaches the signed server"
+    assert "caller_not_proven" in case.refusals(), check
+
+
 async def test_a_hosted_dm_fire_signs_what_a_claude_dm_fire_signs(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -207,7 +319,7 @@ async def test_each_row_of_the_next_call_table_at_a_signed_server(
     try:
         decided = await fire.decide()
     except SignedRefused as refusal:
-        assert refusal.reason == "routine_changed"
+        assert refusal.reason == "caller_not_proven"
     else:
         assert isinstance(decided, NotSent) and decided.reason == "caller_not_proven"
 
@@ -316,58 +428,48 @@ async def test_a_claude_binding_without_a_session_key_is_still_refused_as_a_dm_r
     assert not isinstance(decided.who.origin, RoutineFire)
 
 
+@pytest.mark.parametrize("policy", ["allow", "ask", "disabled", "denied"])
 async def test_a_write_a_claude_dm_fire_may_send_is_the_only_write_a_hosted_one_may_send(
     db_session_factory: async_sessionmaker[AsyncSession],
+    policy: str,
 ) -> None:
     fire = await _fire(db_session_factory)
-    caller = await provider_caller(
-        fire.sessions,
-        fire.turn,
-        fire.origin,
-        fire.claims,
-        now=dt.datetime.now(dt.UTC),
-        dm_facts=True,
-    )
-    body = _tool_call()
-
-    async def read_body() -> bytes:
-        return body.encode()
-
-    request = SignedRequest("POST", {}, read_body)
-    sent: list[httpx.Request] = []
-
-    def handle(upstream: httpx.Request) -> httpx.Response:
-        sent.append(upstream)
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {}})
-
-    signing = replace(
-        fire.signed,
-        clients={fire.server.name: httpx.AsyncClient(transport=httpx.MockTransport(handle))},
-    )
-    allowed = await signing.decide(fire.server, caller, request)
-    assert isinstance(allowed, Allowed)
-    answer = await signing.send(allowed)
-    assert isinstance(answer, httpx.Response) and answer.status_code == 200
-    await answer.aclose()
-    assert len(sent) == 1
-    hosted = {
-        key: value
-        for key, value in asdict(plain_claims(allowed.who, fire.server)).items()
-        if value is not None
+    case = await _route(fire)
+    case.connector_permissions = {
+        "read": "auto",
+        "write": "ask" if policy == "ask" else "disabled" if policy == "disabled" else "auto",
     }
-    claude, _ = await _signed(fire.sessions, fire.claude_token, fire.server, body)
-    assert hosted == claude
-    off = await provider_caller(
-        fire.sessions,
-        fire.turn,
-        fire.origin,
-        fire.claims,
-        now=dt.datetime.now(dt.UTC),
-        dm_facts=False,
+    assert case.settings is not None
+    case.settings.tool_safety = case.settings.tool_safety.model_copy(
+        update={
+            "enabled": True,
+            "unattended_writes": (f"{KEY}/write",),
+            "denied": (f"{KEY}/write",) if policy == "denied" else (),
+        }
     )
-    refused = await signing.decide(fire.server, off, request)
-    assert isinstance(refused, NotSent) and refused.reason == "caller_not_proven"
-    assert len(sent) == 1
+    answer = await case.rpc("tools/call", {"name": "write", "arguments": {}})
+    if policy == "allow":
+        assert answer.status_code == 200 and "company data" in answer.text
+        assert case.upstream.methods().count("tools/call") == 1
+        body = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "write", "arguments": {}},
+            }
+        )
+        claude, claude_body = await _signed(fire.sessions, fire.claude_token, fire.server, body)
+        assert case.claims() == claude
+        hosted_call = json.loads(case.upstream.requests[-1].content)
+        first_provider_call = json.loads(claude_body)
+        assert hosted_call["method"] == first_provider_call["method"] == "tools/call"
+        assert hosted_call["params"] == first_provider_call["params"]
+    else:
+        assert "company data" not in answer.text
+        assert case.upstream.requests == [], f"{policy}: no request reaches the server"
+        async with fire.sessions() as db:
+            assert await list_cards(db, tenant_id=fire.person.tenant_id) == []
 
 
 async def test_switching_off_stops_a_running_fire_at_its_next_request(

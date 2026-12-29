@@ -777,6 +777,15 @@ async def verify(
                 matched = WorkflowStep(step)
                 place, room = TurnPlace(binding.dm_channel, None), "dm"
         if (
+            on_provider
+            and binding.routine_id is not None
+            and binding.dm_channel is not None
+            and not isinstance(matched, RoutineFire)
+        ):
+            # A provider DM-job credential names only its live fire. A failed proof
+            # cannot become the turn or a wake that happens to hold its origin.
+            return LegacyOnly(source, LegacyAttribution(None, None), None, now, held, Unknown())
+        if (
             not isinstance(matched, (RoutineFire, WorkflowStep))
             and origin is not None
             and granted
