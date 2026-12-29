@@ -204,13 +204,13 @@ async def test_a_reaction_with_no_message_to_go_on_skips(db_session: AsyncSessio
     origin = {"platform": "discord", "channel": "1", "thread": None, "message": "2"}
     said: dict[str, Any] = {"origin": origin, "trigger_kind": "message"}
     # Started from a card, `origin` names Daimon's own card: no person wrote it.
-    for kw in ({"trigger_kind": "schedule"}, said | {"mode": "test"}, {"origin": origin}, said):
+    for kw in ({"trigger_kind": "schedule"}, said | {"mode": "test"}, {"origin": origin}):
         await world.run(**kw)
+    for kind in ("mention", "message"):
+        await world.run(**said | {"trigger_kind": kind})
     assert [(r.status, r.note) for r in await _rows(world)] == [
-        ("skipped", "nothing_to_post"),
-        ("skipped", "nothing_to_post"),
-        ("skipped", "nothing_to_post"),
-        ("pending", None),
+        *[("skipped", "nothing_to_post")] * 3,
+        *[("pending", None)] * 2,
     ], "only a live run that a message started reacts"
 
 

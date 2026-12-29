@@ -466,7 +466,9 @@ async def test_a_publisher_who_left_or_cannot_be_looked_up_starts_nothing(
     """Discord is asked again only when it gave no answer."""
     world, server = await _world(db_session), Server()
     server.cached, server.members, server.lookup_fails = set(), set(), failure
-    await _said(world, server, server.message(ALICE, id=1), server.message(ALICE, id=2))
+    server.channels[THREAD].is_private.return_value = True
+    in_thread = server.message(ALICE, channel=THREAD, id=2)
+    await _said(world, server, server.message(ALICE, id=1), in_thread)
     assert not server.reactions and not await _recorded(world)
     assert server.lookups == lookups
 

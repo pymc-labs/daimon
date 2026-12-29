@@ -63,6 +63,8 @@ class MessageTriggerCog(commands.Cog):
             member = guild.get_member(member_id) or await self._find(
                 guild.id, member_id, guild.fetch_member
             )
+            if member is None:
+                return False
             if isinstance(channel, discord.Thread):
                 joined = not channel.is_private() or any(m.id == member_id for m in channel.members)
                 if not joined and not await self._find(channel.id, member_id, channel.fetch_member):
@@ -71,9 +73,9 @@ class MessageTriggerCog(commands.Cog):
         except discord.HTTPException as err:
             log.warning("message_triggers.read_check_failed", status=err.status)
             return False
-        if member is None or not isinstance(room, discord.abc.GuildChannel):
-            return False
-        return room.permissions_for(member).view_channel
+        return (
+            isinstance(room, discord.abc.GuildChannel) and room.permissions_for(member).view_channel
+        )
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:

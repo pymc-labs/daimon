@@ -129,7 +129,7 @@ nodes:
 
 A trigger takes 60 messages a minute. The message and webhook triggers of one workspace take
 600 a minute together. Daimon drops the rest. A workflow that runs no agent, code, tool or
-other workflow costs nothing, so an empty balance or a daily limit does not stop it.
+other workflow costs nothing, so an empty balance or daily limit does not stop it.
 
 ## Polls
 
