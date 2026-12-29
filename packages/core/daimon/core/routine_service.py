@@ -554,13 +554,6 @@ def _store_refusal(err: StoreError) -> RoutineRefused:
     return RoutineRefused(str(err))
 
 
-def _private_owner(caller: RoutineCaller, owner: str | None) -> None:
-    if not caller.attended_owner or owner is None or caller.user_id != owner:
-        raise RoutineRefused(
-            "Only the owner can make or switch a private job, and only in a chat they started."
-        )
-
-
 def _private_save(
     *,
     owner: str | None,
@@ -577,7 +570,13 @@ async def create_routine(env: RoutineEnv, caller: RoutineCaller, new: NewRoutine
     if caller.user_id is None:
         raise RoutineRefused("creating a routine requires a platform user identity")
     if new.private:
-        _private_owner(caller, caller.user_id)
+        try:
+            routines_store.require_private_requester(
+                routines_store.PrivateRequester("owner", caller.user_id, caller.attended_owner),
+                owner=caller.user_id,
+            )
+        except StoreError as err:
+            raise _store_refusal(err) from err
         if refusal := private_platform_refusal(caller.platform):
             raise RoutineRefused(refusal)
         _private_save(
@@ -717,6 +716,29 @@ async def update_routine(
     if change.private is True and (refusal := private_platform_refusal(caller.platform)):
         raise RoutineRefused(refusal)
     tenant_id = caller.tenant_id
+    private_requester = (
+        routines_store.PrivateRequester("owner", caller.user_id or "", caller.attended_owner)
+        if change.private is not None
+        else None
+    )
+    prechecked_viewer: RuleViewer | None = None
+    if private_requester is not None:
+        # A hidden row must have the same answer as a missing one. The edit below
+        # loads the row again and repeats the visibility check before saving.
+        prechecked_viewer = (await _view(env)).viewer
+        async with env.sessionmaker() as session:
+            current = await routines_store.get_routine(session, routine_id, tenant_id=tenant_id)
+            if current is None:
+                raise await _missing(session, routine_id, tenant_id)
+            if not sees_routine(prechecked_viewer, current):
+                raise RoutineNotFound()
+            _require_owner(caller, current)
+            try:
+                routines_store.require_private_requester(
+                    private_requester, owner=current.created_by_user_id
+                )
+            except StoreError as err:
+                raise _store_refusal(err) from err
     if change.clear_destination and (
         change.destination_kind is not None or change.destination_id is not None
     ):
@@ -733,7 +755,7 @@ async def update_routine(
     new_destination_channel_id = await check_destination(
         env, caller, kind=change.destination_kind, destination_id=change.destination_id
     )
-    viewer = (await _view(env)).viewer
+    viewer = prechecked_viewer or (await _view(env)).viewer
     async with env.sessionmaker() as session, session.begin():
         row = await routines_store.get_routine(session, routine_id, tenant_id=tenant_id)
         if row is None:
@@ -741,8 +763,6 @@ async def update_routine(
         if not sees_routine(viewer, row):
             raise RoutineNotFound()
         _require_owner(caller, row)
-        if change.private is not None:
-            _private_owner(caller, row.created_by_user_id)
         destination_id = change.destination_id
         if (
             row.destination_kind == "dm"
@@ -866,6 +886,7 @@ async def update_routine(
                 channel_id=new_destination_channel_id,
                 edited_by=caller.user_id or "unknown",
                 private=change.private,
+                private_asking=private_requester,
             )
         except StoreError as err:
             raise _store_refusal(err) from err

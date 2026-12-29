@@ -48,7 +48,6 @@ from daimon.core.output_runtime import OutputRuntime
 from daimon.core.permissions import limited_among, limited_ids
 from daimon.core.platform_words import words_for
 from daimon.core.provider_switch_rules import (
-    dm_owner_binding_available,
     dm_turn_profile_supported,
     require_private_job_provider,
 )
@@ -104,7 +103,7 @@ from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied, DmSourceSealedError, SessionBusyError
 from daimon.core.turn.io import turn_io
 from daimon.core.turn.lifecycle import TurnLifecycle
-from daimon.core.turn.prepare import PreparedTurn, bind_session
+from daimon.core.turn.prepare import PreparedTurn, bind_session, owner_dm_binding_enabled
 from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.state import TurnState, extract_final_response
@@ -542,6 +541,7 @@ async def start_dm(
         history=[],
         recent_message_ids=[],
         claimed_at=None,
+        card_shown_at=datetime.now(UTC),
     )
     async with deps.sessionmaker.begin() as session:
         await start_conversation(session, conversation=conversation)
@@ -651,6 +651,7 @@ async def start_cold_dm(
         history=[],
         recent_message_ids=[],
         claimed_at=None,
+        card_shown_at=datetime.now(UTC),
     )
     async with deps.sessionmaker.begin() as session:
         await lock_route(
@@ -1592,7 +1593,7 @@ async def _run_dm_fire(
             if (
                 relay is not None
                 and open_dm is not None
-                and dm_owner_binding_available(hosted=hosted)
+                and owner_dm_binding_enabled(admission, deps.settings)
             ):
                 admission = await _with_owner_dm(
                     deps, admission, relay, open_dm, tenant_id=tenant_id

@@ -39,6 +39,8 @@ async def send_pending_notice(
     user_id: str,
 ) -> None:
     """Send one queued card to the admin who opened the setup panel."""
+    if not await resolve_is_platform_admin(client, user_id=user_id, host_team_id=team_id):
+        return
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
     async with runtime.sessionmaker.begin() as session:
         group = await claim_notice_group(session, tenant_id=tenant_id, now=datetime.now(UTC))
