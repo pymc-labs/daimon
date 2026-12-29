@@ -203,26 +203,24 @@ async def _workspace_agents(
 async def askable_agents(
     runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow
 ) -> list[HelperAgent]:
-    """The agents this turn may ask: `self` first when it may ask copies of itself, then
-    `new`, a temporary helper, then, in a turn that serves asks with `ask_agents` on, every
-    other live, named agent the person may find (`list_agents`) and ask here
-    (`Action.ASK_AGENT`). A person from another organisation asks no other agent, and
-    `new` only of an agent that may ask copies of itself."""
+    """The agents this turn may ask: `self` first when it may ask copies of itself. Then, in a
+    turn that serves asks with `ask_agents` on, `new`, a temporary helper, and every other
+    live, named agent the person may find (`list_agents`) and ask here (`Action.ASK_AGENT`).
+    A person from another organisation asks neither."""
     roster = (
         [HelperAgent(agent_id=origin.responder_ma_agent_id, name=SELF, purpose=COPY_PURPOSE)]
         if origin.self_helpers
         else []
     )
-    others = (
-        origin.serves_helpers
-        and not origin.sender_foreign
-        and await _asks_others(runtime, auth, origin)
-    )
-    # Without the token the previous release serves the turn: it would run it as the whole agent.
-    if origin.helper_folder_token is not None and (origin.self_helpers or others):
-        roster.append(HelperAgent(agent_id=NEW, name=NEW, purpose=NEW_PURPOSE))
-    if not others:
+    if (
+        not origin.serves_helpers
+        or origin.sender_foreign
+        or not await _asks_others(runtime, auth, origin)
+    ):
         return roster
+    # Without the token the previous release serves the turn: it would run it as the whole agent.
+    if origin.helper_folder_token is not None:
+        roster.append(HelperAgent(agent_id=NEW, name=NEW, purpose=NEW_PURPOSE))
     agents = await _workspace_agents(runtime, auth)
     caller = await load_caller_view(
         runtime,

@@ -245,15 +245,24 @@ async def test_with_ask_agents_off_only_copies_of_self_may_be_asked(
     ("folder", "copies", "ask_agents", "foreign", "names"),
     [
         (True, False, "on", False, ["new", "argon", "other"]),
-        (True, True, "off", False, ["self", "new"]),
-        (True, True, "on", True, ["self", "new"]),
+        (True, True, "on", False, ["self", "new", "argon", "other"]),
+        (True, True, "off", False, ["self"]),
+        (True, True, "on", True, ["self"]),
         (True, False, "off", False, []),
         (True, False, "on", True, []),
         (False, True, "off", False, ["self"]),
     ],
-    ids=["other-agents", "copies-only", "foreign-copies", "off", "foreign", "previous-release"],
+    ids=[
+        "other-agents",
+        "and-copies",
+        "copies-only",
+        "foreign-copies",
+        "off",
+        "foreign",
+        "previous-release",
+    ],
 )
-async def test_new_is_offered_wherever_other_agents_or_copies_may_be_asked(
+async def test_new_is_offered_exactly_where_other_agents_may_be_asked(
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     folder: bool,
