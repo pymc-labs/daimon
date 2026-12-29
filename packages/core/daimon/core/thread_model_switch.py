@@ -252,34 +252,38 @@ class HelperModel:
     """Its name as people say it."""
 
 
-async def pick_helper_model(
-    pick: ThreadPick, model: str, *, channel_id: str, thread_key: str, admin: bool
+async def helper_model(
+    pick: ThreadPick, model: str, *, channel_id: str, admin: bool
 ) -> HelperModel | str:
-    """Keep `model` for the temporary helper at `thread_key`, through a thread pick's own
-    gates; else why not, in plain words. `pick` is the asking agent's, in `channel_id`."""
+    """The model `model` names for a temporary helper of `pick`'s agent in `channel_id`, past
+    a thread pick's own gates; else why not, in plain words. Keeps nothing."""
     async with pick.sessionmaker() as session:
         pin = await provider_pin(
             session, tenant_id=pick.agent.tenant_id, platform=pick.platform, channel_id=channel_id
         )
     if pin is not None:
         return HELPER_CHANNEL_PINNED
-    value = pick_value(model)
-    if pick.ma_agent_id.startswith(DAIMON_ID_PREFIXES):
-        try:
-            shown, _runs = await _gated(pick, value)
-        except (AgentBackendRefused, AmbiguousModel):
-            shown = None  # Refused below, in the same words.
-        if shown is not None and shown.model.provider == DEFAULT_BACKEND:
-            return HELPER_NOT_ON_CLAUDE
-    done = await pick_thread(pick, value, thread_id=thread_key, admin=admin)
-    if isinstance(done, SwitchRefusal):
-        return done.line
-    async with pick.sessionmaker() as session:
-        kept = await get_thread_choice(
-            session, tenant_id=pick.agent.tenant_id, platform=pick.platform, thread_id=thread_key
-        )
-    assert kept is not None, "an applied pick is stored"
-    return HelperModel(value=f"{kept.provider}:{kept.id}", label=model_name(kept))
+    try:
+        shown, _runs = await _gated(pick, pick_value(model))
+    except (AgentBackendRefused, BackendUnsupported, AgentEditError) as error:
+        return refusal_of(error, admin=admin).line
+    except AmbiguousModel as error:
+        return str(error)  # Lists the models it could mean.
+    chosen = shown.model
+    if chosen.provider == DEFAULT_BACKEND and pick.ma_agent_id.startswith(DAIMON_ID_PREFIXES):
+        return HELPER_NOT_ON_CLAUDE
+    return HelperModel(value=f"{chosen.provider}:{chosen.id}", label=shown.label)
+
+
+async def pick_helper_model(
+    pick: ThreadPick, model: str, *, channel_id: str, thread_key: str, admin: bool
+) -> HelperModel | str:
+    """Keep `model` for the temporary helper at `thread_key`, where `helper_model` allows it."""
+    named = await helper_model(pick, model, channel_id=channel_id, admin=admin)
+    if isinstance(named, str):
+        return named
+    done = await pick_thread(pick, named.value, thread_id=thread_key, admin=admin)
+    return done.line if isinstance(done, SwitchRefusal) else named
 
 
 async def clear_helper_model(
