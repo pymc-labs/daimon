@@ -1,4 +1,5 @@
-"""What an asking turn's copies and temporary helpers cost together, priced as they run.
+"""What the helpers an asking turn itself started cost together, priced as they run: its
+copies, its temporary helpers and the agents made during it.
 
 They share one budget (`TURN_BUDGET_USD`). A helper's price is fixed before it starts, so
 one on a model with no known price never runs. Usage a provider had not reported when the

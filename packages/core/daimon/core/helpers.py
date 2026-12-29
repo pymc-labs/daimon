@@ -18,8 +18,8 @@ copies of itself the same way (`daimon.core.self_helpers`), each in its own lane
 A temporary helper (`daimon.core.temporary_helpers`), also in its own lane, runs one job as
 the asking agent narrowed to a sandbox and the tools it was handed, on that agent's model or
 one named for it. Nothing of it is saved: its lane's model pick is cleared when the turn ends.
-Copies and temporary helpers share one budget (`daimon.core.helper_spend`): once it is spent,
-those running stop and no other starts. An agent made during the turn has its maker's tools.
+An agent made during the turn has only its maker's tools. It, copies and temporary helpers
+share one budget (`daimon.core.helper_spend`): once spent, those running stop and no other starts.
 A turn the previous release serves has no folder (its `helper_folder_token` is empty):
 asks keep their upload links, and `/helper-files` serves them until it goes.
 """
@@ -359,12 +359,6 @@ def _is_temporary(conversation: str) -> bool:
     return conversation.startswith("new~")
 
 
-def _shares_budget(conversation: str) -> bool:
-    """Whether a conversation's cost counts toward the turn's budget: a copy's, or a temporary
-    helper's; a saved agent has its own rules."""
-    return conversation.startswith("self~") or _is_temporary(conversation)
-
-
 async def _one(path: str, content: bytes) -> AsyncIterator[tuple[str, bytes]]:
     yield path, content
 
@@ -397,7 +391,9 @@ class _Desk:
     stops: dict[str, list[asyncio.Event]] = field(default_factory=dict[str, list[asyncio.Event]])
     # The folder each conversation's outputs go to, one per conversation.
     dirs: dict[str, str] = field(default_factory=dict[str, str])
-    # What the copies and temporary helpers cost so far, together.
+    # The conversations of agents made during this turn, known once each is admitted.
+    made: set[str] = field(default_factory=set[str])
+    # What the helpers this turn started (`shares_budget`) cost so far, together.
     budget: HelperBudget = field(default_factory=HelperBudget)
     # The thread keys that may hold a temporary helper's model, and whether its pick finished.
     picked: dict[str, bool] = field(default_factory=dict[str, bool])
@@ -406,6 +402,11 @@ class _Desk:
 
     def is_copy(self, ask: HelperAskRow | HelperAskState) -> bool:
         return _is_copy(ask.lane, ask.helper_agent_id, self.self_id)
+
+    def shares_budget(self, conversation: str) -> bool:
+        """Whether a conversation's cost counts toward the turn's budget: what the turn itself
+        started, a copy, a temporary helper or an agent made during it. A saved agent's doesn't."""
+        return conversation.startswith(("self~", "new~")) or conversation in self.made
 
     async def serve(self) -> None:
         while True:
@@ -472,7 +473,7 @@ class _Desk:
                 (n for n, state in enumerate(states, 1) if state.id == ask.id), len(states) + 1
             )
             ask = ask.model_copy(update={"lane": f"self~{number}"})
-        if _shares_budget(ask.conversation) and (refusal := self.budget.refusal()) is not None:
+        if self.shares_budget(ask.conversation) and (refusal := self.budget.refusal()) is not None:
             await self._finish(ask.id, "failed", refusal)
             return
         key = ask.conversation
@@ -520,7 +521,7 @@ class _Desk:
                 await self._keep_model(ask, ask.setup.model)
             async with self._provider_context(ask):
                 status, reply = await (self.runner or self._run)(ask, cancel, ask.lane)
-            if status == "stopped" and _shares_budget(ask.conversation):
+            if status == "stopped" and self.shares_budget(ask.conversation):
                 reply = self.budget.refusal() or reply
             await self._keep_long_reply(ask, reply)
         # A helper's turn is a named boundary: whatever stops it is the asking
@@ -625,8 +626,8 @@ class _Desk:
             yield
 
     def count(self, conversation: str, run: Hashable, cost: Decimal, *, ended: bool) -> None:
-        """What `run`, one turn of a copy or temporary helper, cost so far. What spends the
-        budget stops them all, but for a turn that just ended, which keeps its reply."""
+        """What `run`, one turn of a helper that shares the budget, cost so far. What spends
+        the budget stops them all, but for a turn that just ended, which keeps its reply."""
         already = self.budget.refusal() is not None
         self.budget.note(run, cost)
         if already or self.budget.refusal() is None:
@@ -634,7 +635,7 @@ class _Desk:
         stopped = [
             key
             for key in self.current
-            if _shares_budget(key) and not (ended and key == conversation)
+            if self.shares_budget(key) and not (ended and key == conversation)
         ]
         log.warning("helpers.budget_ended", stopped=len(stopped))
         for key in stopped:
@@ -793,8 +794,13 @@ class _Desk:
             maker=self.maker if ask.lane is None else None,
         )
         admission = await admit_helper(deps, request, call, now=datetime.now(UTC))
+        if ask.lane is None and admission.limits is not None:
+            self.made.add(ask.conversation)
         price: HelperPrice | None = None
-        if _shares_budget(ask.conversation):
+        if self.shares_budget(ask.conversation):
+            # Checked before too, but an agent made this turn is known as one only here.
+            if (refusal := self.budget.refusal()) is not None:
+                return "failed", refusal
             price = await helper_price(deps, admission, now=datetime.now(UTC))
             if price is None:
                 # Its cost could not be counted toward the budget: it never starts.

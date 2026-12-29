@@ -287,6 +287,7 @@ async def _hire(team: Team, agent_id: str, name: str, *, made: datetime) -> None
     agent = ma_agent(
         id=agent_id,
         name=name,
+        model=wire.agent.model.id,
         tenant_id=e2e.tenant_id,
         mcp_servers=[{"name": n, "type": "url", "url": url} for n, url in urls.items()],
         tools=[_asks("mcp_toolset", "always_allow", mcp_server_name=n) for n in urls],
@@ -315,6 +316,18 @@ async def _hire(team: Team, agent_id: str, name: str, *, made: datetime) -> None
             agent_id=derive_agent_uuid(tenant_id=e2e.tenant_id, ma_agent_id=agent.id),
             owner_account_id=e2e.account_id,
             source="created",
+        )
+
+
+async def _credit(team: Team, usd: int) -> None:
+    e2e = team.moves.e2e
+    async with e2e.sessionmaker.begin() as db:
+        await tenant_ledger.insert_entry(
+            db,
+            tenant_id=e2e.tenant_id,
+            delta_usd=Decimal(usd),
+            reason="manual_credit",
+            idempotency_key="more",
         )
 
 
@@ -509,6 +522,31 @@ async def test_the_spending_limit_stops_temporary_helpers_and_no_saved_agent(tea
         assert (refused.status, refused.reply) == ("failed", BUDGET_SPENT)
 
 
+async def test_an_agent_made_in_this_turn_spends_the_turns_budget_and_a_saved_one_its_own(
+    team: Team,
+) -> None:
+    script = Script(team.moves.claude, {"SPEND": [_spent(24_000_000)]})  # $12 each
+    await _credit(team, 100)
+
+    async def working() -> bool:
+        return bool(script.waiting)
+
+    async with _asking(team) as turn:
+        await _hire(team, "agent_reviewer", "Reviewer", made=LONG_AGO)
+        saved = await turn.ask("Reviewer", "SPEND", wait=False)
+        assert await eventually(working)
+        await _hire(team, "agent_made", "Made", made=datetime.now(UTC))
+        first = await turn.ask("Made")
+        assert first.status == "done", first.reply
+        made = await turn.ask("Made", "SPEND")
+        assert (made.status, made.reply) == ("stopped", BUDGET_SPENT)
+        for refused in (await turn.ask("Made"), await turn.ask("new")):
+            assert (refused.status, refused.reply) == ("failed", BUDGET_SPENT)
+        script.finish(next(iter(script.waiting)))
+        [answer] = await turn.wait(saved)
+        assert (answer.status, answer.reply) == ("done", "From Claude")
+
+
 @BACKENDS
 async def test_helpers_on_any_model_leave_the_others_money_to_run(team: Team, to: Choice) -> None:
     async with _asking(team, hosted=to != A) as turn:
@@ -569,15 +607,7 @@ async def test_a_cost_known_only_once_the_turn_ended_stops_the_others(team: Team
     script = Script(team.moves.claude, {"WAIT": [], "SPEND": [_spent(18_600_000)]})
     assert team.moves.openai.usage is not None
     team.moves.openai.usage["output_tokens"] = 10_000  # $0.40, on top of the $9.30 spent
-    e2e = team.moves.e2e
-    async with e2e.sessionmaker.begin() as db:  # the team can pay for both
-        await tenant_ledger.insert_entry(
-            db,
-            tenant_id=e2e.tenant_id,
-            delta_usd=Decimal(20),
-            reason="manual_credit",
-            idempotency_key="more",
-        )
+    await _credit(team, 20)  # the team can pay for both
 
     async def working() -> bool:
         return len(script.waiting) == 1
