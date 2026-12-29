@@ -28,6 +28,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 import discord
 
 
+def server_name(client: discord.Client, external_id: str) -> str | None:
+    """The server's name, for a message read outside it; None when the bot is not in it."""
+    guild = client.get_guild(int(external_id)) if external_id.isdigit() else None
+    return None if guild is None else guild.name
+
+
 def remember_guild_user(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,

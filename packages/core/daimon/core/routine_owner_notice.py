@@ -14,11 +14,12 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Final, Literal, get_args
 
 from daimon.core.cron import InvalidScheduleError, validated_next_slot
 from daimon.core.cron_words import routine_phrase
+from daimon.core.notice_facts import moment
 from daimon.core.ops_catalog import reason_label
 from daimon.core.platform_words import words_for
 from daimon.core.stores.domain import ChatPlatform, RoutineRow
@@ -64,17 +65,6 @@ def problem_of(reason: str) -> RoutineProblem | None:
     return found if found in ROUTINE_PROBLEMS else "other"
 
 
-def _when(at: datetime, platform: ChatPlatform) -> str:
-    """Discord and Slack show their markup in the reader's own time zone; Teams reads UTC."""
-    stamp = int(at.timestamp())
-    utc = f"{at.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
-    if platform == "discord":
-        return f"<t:{stamp}:f>"
-    if platform == "slack":
-        return f"<!date^{stamp}^{{date_short_pretty}} at {{time}}|{utc}>"
-    return utc
-
-
 def _pause(platform: ChatPlatform) -> str:
     said = words_for(platform).say("routines", place="dm")
     return f"To pause it, {said}." if said else "Pause it from the web app."
@@ -112,7 +102,7 @@ def owner_notice_facts(
 ) -> OwnerNoticeFacts:
     """`error` is the failed run's recorded error; it only picks words, and is never shown."""
     try:
-        next_run: str | None = _when(
+        next_run: str | None = moment(
             validated_next_slot(row.cron_expr, row.timezone, now), platform
         )
     except InvalidScheduleError:
@@ -130,7 +120,7 @@ def owner_notice_facts(
         routine=row.name or routine_phrase(row.cron_expr, row.timezone),
         agent=agent_name,
         what_failed=what_failed,
-        failed_at=_when(now, platform),
+        failed_at=moment(now, platform),
         channel_told=channel_told,
         next_run=next_run,
         pause=_pause(platform),
