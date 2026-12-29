@@ -1898,7 +1898,7 @@ async def test_an_unlisted_grant_still_represents_no_mcp(template, monkeypatch):
     from daimon.core import tool_safety
     from daimon.core.turn.runtime_manifest import capture_preparation_source
 
-    def grant(configs, names, *, enabled):
+    def grant(configs, names, *, enabled, turned_on):
         allow = {"type": "always_allow"}
         return [
             *configs,

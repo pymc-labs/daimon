@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -28,6 +28,7 @@ from daimon.core.channel_visibility import DiscordOverwrite
 from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.discord_rest import GuildSnapshot
 from daimon.core.door_private import PrivateReadScope, private_read_document, private_read_scope
+from daimon.core.door_private_execution import PrivateExecutionPort
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_routine import gather_routine_evidence
 from daimon.core.door_selection import PERSONAL_GOOGLE_READS, PERSONAL_GOOGLE_TOOLS
@@ -647,6 +648,194 @@ async def start_fire(setup, *, digest, private=True, now=None, minutes=5):
         routine_started_private=private,
         connection=True,
     )
+
+
+@dataclass(frozen=True)
+class _OtherIdentified:
+    origin: TurnOriginRow
+
+
+@dataclass(frozen=True)
+class _OtherPrepared:
+    agent_id: str
+
+
+@dataclass(frozen=True)
+class _OtherAgent:
+    name: str
+    metadata: dict[str, str]
+
+
+@dataclass(frozen=True)
+class _OtherRecords:
+    agent: _OtherAgent
+
+
+class _OtherExecutionPort(PrivateExecutionPort):
+    """A second implementation with only the origin and shared lease in its handles."""
+
+    def __init__(self, lease, *, refuse_records: bool = False):
+        self.lease = lease
+        self.refuse_records = refuse_records
+        self.origin = None
+        self.calls = []
+
+    async def identify(self, db, *, credential):
+        from daimon.core.stores.turn_origins import read_execution_origin
+
+        self.calls.append("identify")
+        origin = await read_execution_origin(
+            db,
+            tenant_id=credential.tenant_id,
+            account_id=credential.account_id,
+            grant=credential.grant,
+            lock="none",
+        )
+        assert not isinstance(origin, str)
+        self.origin = origin
+        return _OtherIdentified(origin)
+
+    async def prepare(self, db, *, identified, settings, credential, registration, edits):
+        self.calls.append("prepare")
+        return _OtherPrepared(identified.origin.responder_ma_agent_id)
+
+    async def records(
+        self,
+        client,
+        *,
+        saved,
+        settings,
+        credential,
+        registration,
+        declaration,
+        tool_name,
+        draft,
+        edits,
+        private,
+        own_run,
+        execution,
+    ):
+        from daimon.core.door_decision import ReadRefused
+
+        self.calls.append("records")
+        assert isinstance(saved, _OtherAgent)
+        if self.refuse_records:
+            raise ReadRefused("changed")
+        return _OtherRecords(saved)
+
+    async def lock(self, db, *, execution):
+        self.calls.append("lock")
+        return self.lease
+
+    async def token_deadline(self, db, *, settings, execution):
+        self.calls.append("token_deadline")
+        return asyncio.get_running_loop().time() + 30
+
+    async def stamp(self, db, *, execution, locked_lease):
+        self.calls.append("stamp")
+        assert self.origin is not None
+        return self.origin
+
+    def memory_permitted(self, *, execution, records, current):
+        self.calls.append("memory_permitted")
+        return True
+
+
+@pytest.mark.parametrize("refuse_records", [False, True], ids=["allowed", "refused"])
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+async def test_another_execution_port_can_answer_without_managed_agent_records(
+    read_setup, monkeypatch, refuse_records: bool
+) -> None:
+    from daimon.core import door_routine
+    from daimon.core.door_decision import ReadRefused
+
+    setup = read_setup
+    monkeypatch.setattr(door_routine, "database_clock", setup.clock.read)
+    port = _OtherExecutionPort(setup.lease, refuse_records=refuse_records)
+    ready_by = asyncio.get_running_loop().time() + 30
+    request = setup.request
+    call = door_routine.decide_private_read(
+        setup.sessions,
+        settings=request["settings"],
+        discord=request["discord"],
+        client=request["client"],
+        credential=setup.issued.credential,
+        registration=request["registration"],
+        tool_name="read",
+        arguments={},
+        arguments_json=b"{}",
+        ready_by=ready_by,
+        utc_now=lambda: datetime.now(UTC),
+        saved=_OtherAgent("reader", {}),
+        port=port,
+    )
+    if refuse_records:
+        with pytest.raises(ReadRefused) as refused:
+            await call
+        assert (refused.value.reason, refused.value.message) == ("changed", None)
+        assert port.calls == ["identify", "prepare", "records"]
+    else:
+        decision = await call
+        assert decision.document.operation == Read()
+        assert decision.tool == "read"
+        assert port.calls == [
+            "identify",
+            "prepare",
+            "records",
+            "lock",
+            "token_deadline",
+            "stamp",
+            "memory_permitted",
+        ]
+
+
+@pytest.mark.parametrize(
+    ("case", "reason", "message"),
+    [
+        ("allowed", None, None),
+        ("held", "access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION),
+        ("missing origin", "changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION),
+        ("edited", "access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION),
+        ("record changed", "changed", None),
+        ("personal tool", "access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+    ],
+)
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+async def test_private_door_answers_keep_their_reason_and_message(
+    read_setup, monkeypatch, case: str, reason: str | None, message: str | None
+) -> None:
+    from daimon.core import door_decision, door_routine
+
+    setup = read_setup
+    monkeypatch.setattr(door_routine, "database_clock", setup.clock.read)
+    routine, credential = await start_fire(setup, digest=tools_digest(setup.request["settings"]))
+    if case == "held":
+        credential = replace(credential, hold=TurnHold("discord", GENERAL, client=False))
+    elif case == "missing origin":
+        credential = replace(credential, account_id=uuid4())
+    elif case == "edited":
+        async with setup.sessions.begin() as db:
+            assert await update_routine(
+                db,
+                routine.id,
+                tenant_id=routine.tenant_id,
+                trigger_message="Other",
+                edited_by=ASKER,
+            )
+    elif case == "record changed":
+        setup.queue(saved={**setup.saved, "name": "other"}, agent_only=True)
+    elif case == "allowed":
+        setup.queue()
+    tool_name = "google_mail_find" if case == "personal tool" else "read"
+    if reason is None:
+        decision = await setup.read(door_decision, token=credential, tool_name=tool_name)
+        assert decision.document.operation == Read()
+        assert decision.tool == tool_name
+        assert decision.document_bytes == document_text(decision.document).encode("utf-8")
+    else:
+        with pytest.raises(door_decision.ReadRefused) as refused:
+            await setup.read(door_decision, token=credential, tool_name=tool_name)
+        assert (refused.value.reason, refused.value.message) == (reason, message)
 
 
 @pytest.mark.parametrize("change", ["nothing", "email", "list", "switch"])
