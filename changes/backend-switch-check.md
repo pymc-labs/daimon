@@ -1,0 +1,1 @@
+- **Review a backend switch before making it.** Operators can check an agent's current backend, settings and saved work against a proposed provider. Work that has not been rehearsed is marked unknown and stops the check; `--accept KIND` acknowledges a listed break for one command without saving a setting.

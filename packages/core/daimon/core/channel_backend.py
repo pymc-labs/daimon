@@ -1860,7 +1860,7 @@ class AgentBackendService:
         captured: BackendAgent | None = None,
         *,
         may_capture: bool = True,
-    ) -> CompatibilityPreview:
+    ) -> tuple[CompatibilityPreview, AgentSpec | None]:
         """`may_capture` False: the caller holds the policy lock and captured beforehand."""
         capture = self._capture_source if target is not None else None
         if capture is not None and captured is None and not may_capture:
@@ -1914,15 +1914,18 @@ class AgentBackendService:
                 if model is None
                 else _default_cost(agent, target, model=model)
             )
-        return compatibility_preview(
-            agent,
-            target,
-            await self._policy(session, agent.tenant_id),
-            setting_revision=current.local if current else 0,
-            cost_line=cost,
-            model=model,
-            settings=settings,
-            declared_drops=None if proposed is None else proposed.declared_drops,
+        return (
+            compatibility_preview(
+                agent,
+                target,
+                await self._policy(session, agent.tenant_id),
+                setting_revision=current.local if current else 0,
+                cost_line=cost,
+                model=model,
+                settings=settings,
+                declared_drops=None if proposed is None else proposed.declared_drops,
+            ),
+            proposed,
         )
 
     async def preview(
@@ -1939,7 +1942,26 @@ class AgentBackendService:
             model = await _offered(
                 session, agent.tenant_id, target_backend, model, self._deployment
             )
-            return await self._preview(session, agent, target_backend, model, settings)
+            preview, _ = await self._preview(session, agent, target_backend, model, settings)
+            return preview
+
+    async def preview_with_source(
+        self, agent: BackendAgent, target_backend: Provider, model: str | None = None
+    ) -> tuple[CompatibilityPreview, BackendAgent, AgentSpec | None]:
+        """Read the preview and the same captured source used to build its target tool list."""
+        self._require_enabled()
+        if self._capture_source is None:
+            raise AgentBackendRefused("source_unavailable")
+        model = picked_model(target_backend, model)
+        async with self._sessions() as session:
+            model = await _offered(
+                session, agent.tenant_id, target_backend, model, self._deployment
+            )
+            captured = await self._capture_source(agent)
+            preview, proposed = await self._preview(
+                session, agent, target_backend, model, captured=captured, may_capture=False
+            )
+            return preview, captured, proposed
 
     async def preview_settings(
         self, agent: BackendAgent, settings: AgentSettings
@@ -1948,13 +1970,14 @@ class AgentBackendService:
         self._require_enabled()
         async with self._sessions() as session:
             current = await agent_backends.current(session, agent.tenant_id, agent.agent_id)
-            return await self._preview(
+            preview, _ = await self._preview(
                 session,
                 agent,
                 current.backend if current else None,
                 current.model if current else None,
                 settings,
             )
+            return preview
 
     async def thread_revision(
         self, agent: BackendAgent, target_backend: Provider | None, model: str | None
@@ -1984,7 +2007,7 @@ class AgentBackendService:
                 carried=settings.effort,
                 deployment=self._deployment,
             )
-            preview = await self._preview(session, agent, target, picked, settings, captured)
+            preview, _ = await self._preview(session, agent, target, picked, settings, captured)
         if not preview.allowed:
             raise AgentBackendRefused("provider_not_configured", provider=target_backend)
         revision = AgentBackendRevision.model_validate(
@@ -2091,7 +2114,7 @@ class AgentBackendService:
                 carried=current.effort if current else None,
                 deployment=self._deployment,
             )
-            preview = await self._preview(
+            preview, _ = await self._preview(
                 session, agent, backend, model, settings, captured, may_capture=False
             )
             if not preview.allowed:

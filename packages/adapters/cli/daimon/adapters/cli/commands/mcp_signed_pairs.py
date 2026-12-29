@@ -11,18 +11,16 @@ import typer
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.core.config import load_settings
-from daimon.core.connector_relay import connectors_of
 from daimon.core.db import read_only_snapshot
 from daimon.core.defaults.ma_index import list_agents_by_tenants
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
 from daimon.core.errors import ConfigError
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_identity import relay_server_name
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import source_agent_record
 from daimon.core.relay_scope import agent_has_identity_relay
-from daimon.core.signed_server_access import list_refusal
+from daimon.core.signed_server_access import list_refusal, mounted_signed_server_names
 from daimon.core.stores import agent_backends
 from daimon.core.stores.tenants import list_tenants_by_platform
 from rich.console import Console
@@ -119,8 +117,7 @@ def _attached(agent: BetaManagedAgentsAgent, public_url: str) -> list[str]:
     record = source_agent_record(agent, resource_scope(tenant_id="signed-pairs"))
     if record is None:
         raise ConfigError(f"Agent {agent.id} could not be read, so the list would be incomplete.")
-    found = {relay_server_name(c.url, public_url) for c in connectors_of(record.spec).values()}
-    return sorted(name for name in found if name is not None)
+    return sorted(mounted_signed_server_names(record.spec, public_url))
 
 
 async def _closed(

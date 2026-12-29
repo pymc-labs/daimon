@@ -228,6 +228,31 @@ async def list_live_sessions_for_agent(
     ]
 
 
+async def list_recent_live_sessions_for_agent(
+    session: AsyncSession, *, tenant_id: _uuid.UUID, agent_id: _uuid.UUID, since: datetime
+) -> tuple[list[ThreadSessionRow], bool]:
+    """Recent live conversations for an operator's provider-switch inventory."""
+    from daimon.core.ma_identity import derive_agent_uuid
+
+    result = await session.scalars(
+        select(ThreadSession)
+        .where(
+            ThreadSession.tenant_id == tenant_id,
+            ThreadSession.status == "live",
+            ThreadSession.updated_at >= since,
+        )
+        .order_by(ThreadSession.updated_at.desc())
+        .limit(501)
+    )
+    rows = result.all()
+    return [
+        ThreadSessionRow.model_validate(row)
+        for row in rows
+        if row.ma_agent_id is not None
+        and derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=row.ma_agent_id) == agent_id
+    ], len(rows) == 501
+
+
 async def mark_workspace_fresh_start(
     session: AsyncSession, *, tenant_id: _uuid.UUID, at: datetime, dry_run: bool
 ) -> int:

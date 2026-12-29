@@ -60,7 +60,19 @@ An OpenAI, Gemini or self-hosted agent that has them gets short open equivalents
 
 With nothing configured, every channel runs on Anthropic using the agent's own
 model. Selecting another backend uses its default model unless you pass
-`--model`. Route in one of two ways:
+`--model`.
+
+Check an agent before changing its backend. The check lists its revision,
+settings and open work. Future work without a tested admission is `unknown` and
+needs staging rehearsal. Pending timers and wakes show their places and due times.
+Breaks and unknowns exit non-zero. Use `--accept KIND` to acknowledge a listed
+break for this check only; repeat it for more than one kind.
+
+```bash
+daimon agents backend check AGENT --to gemini --model gemini-4-neon
+```
+
+Route in one of two ways:
 
 ```bash
 docker compose run --rm init "daimon agents backend set <agent-name-or-id> openai"

@@ -660,6 +660,26 @@ async def abandon_interrupted_wake_rows(
     return settled
 
 
+async def list_agent_switch_wakes(
+    session: AsyncSession, *, tenant_id: _uuid.UUID, agent_ids: set[str]
+) -> list[TaskContinuationRow]:
+    """Pending timers and other wakes addressed to an agent, for operator preflight."""
+    if not agent_ids:
+        return []
+    rows = await session.scalars(
+        select(TaskContinuation)
+        .where(
+            TaskContinuation.tenant_id == tenant_id,
+            TaskContinuation.target_ma_agent_id.in_(agent_ids),
+            TaskContinuation.status == "pending",
+            _READABLE_REASON,
+        )
+        .order_by(TaskContinuation.created_at, TaskContinuation.id)
+        .limit(501)
+    )
+    return [TaskContinuationRow.model_validate(row) for row in rows]
+
+
 async def list_pending_timer_rows(
     session: AsyncSession,
     *,

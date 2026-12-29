@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 
-from daimon.core._models import ThreadModelConsent, ThreadModelSetting
+from daimon.core._models import ThreadModelConsent, ThreadModelSetting, ThreadSession
 from daimon.core.stores.domain import AgentBackendRevision
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef, Provider
 from pydantic import TypeAdapter
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, exists, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,6 +35,69 @@ async def get_thread_model(
 
 
 _PROVIDER: TypeAdapter[Provider] = TypeAdapter(Provider)
+
+
+@dataclass(frozen=True)
+class ExplicitThreadModel:
+    platform: str
+    thread_id: str
+    model: ModelRef
+
+
+async def list_agent_thread_model_choices(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    ma_agent_id: str,
+) -> tuple[list[ExplicitThreadModel], bool]:
+    """Explicit picks attached to this agent by consent or its conversation history."""
+    selected = (
+        select(
+            ThreadModelSetting.platform,
+            ThreadModelSetting.thread_id,
+            ThreadModelSetting.model,
+            ThreadModelSetting.provider,
+        )
+        .where(
+            ThreadModelSetting.tenant_id == tenant_id,
+            ThreadModelSetting.model.is_not(None),
+            or_(
+                exists(
+                    select(ThreadModelConsent.agent_id).where(
+                        ThreadModelConsent.tenant_id == ThreadModelSetting.tenant_id,
+                        ThreadModelConsent.platform == ThreadModelSetting.platform,
+                        ThreadModelConsent.thread_id == ThreadModelSetting.thread_id,
+                        ThreadModelConsent.agent_id == agent_id,
+                    )
+                ),
+                exists(
+                    select(ThreadSession.id).where(
+                        ThreadSession.tenant_id == ThreadModelSetting.tenant_id,
+                        ThreadSession.platform == ThreadModelSetting.platform,
+                        ThreadSession.thread_id == ThreadModelSetting.thread_id,
+                        ThreadSession.ma_agent_id == ma_agent_id,
+                    )
+                ),
+            ),
+        )
+        .limit(501)
+    )
+    rows = (await session.execute(selected)).all()
+    return (
+        [
+            ExplicitThreadModel(
+                row.platform,
+                row.thread_id,
+                ModelRef(
+                    provider=_PROVIDER.validate_python(row.provider or DEFAULT_BACKEND),
+                    id=row.model,
+                ),
+            )
+            for row in rows[:500]
+        ],
+        len(rows) > 500,
+    )
 
 
 async def get_thread_choice(

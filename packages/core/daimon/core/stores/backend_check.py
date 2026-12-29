@@ -1,0 +1,239 @@
+"""Read-only inventory of work already claimed for an agent."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from daimon.core._models import (
+    ChannelConfigRevision,
+    HelperAsk,
+    HostCallCard,
+    LongJobRecord,
+    ProviderBinding,
+    ProviderBindingSlot,
+    Routine,
+    TaskContinuation,
+    ThreadLease,
+    ThreadSession,
+    WorkflowRun,
+    WorkflowStep,
+    WorkflowVersion,
+    WriteProof,
+)
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores.mux_state import current_lease
+from daimon.core.workflows.lanes import agent_of
+from daimon.core.workflows.spec import AgentNode, ForEachNode, parse_spec, slug
+from mux.contracts.ids import ChannelRef, ThreadRef
+from mux.state.lease import Slot
+from sqlalchemy import Integer, and_, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+
+@dataclass(frozen=True)
+class ClaimedWork:
+    kind: str
+    ref: str
+
+
+async def list_claimed_agent_work(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    agent_name: str,
+    agent_names: Sequence[str] = (),
+    default_agent: str | None = None,
+) -> tuple[list[ClaimedWork], bool]:
+    """List claims and running work, without treating queued wakes as a drain block."""
+    agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
+    spellings = (agent_id, str(agent_uuid))
+    queries = (
+        (
+            "write_proof",
+            select(WriteProof.id).where(
+                WriteProof.tenant_id == tenant_id,
+                WriteProof.agent_id == agent_uuid,
+                WriteProof.status.in_(("pending", "approved", "claimed")),
+            ),
+        ),
+        (
+            "claimed_wake",
+            select(TaskContinuation.id).where(
+                TaskContinuation.tenant_id == tenant_id,
+                TaskContinuation.target_ma_agent_id.in_(spellings),
+                TaskContinuation.status == "claimed",
+            ),
+        ),
+        (
+            "host_call",
+            select(HostCallCard.id).where(
+                HostCallCard.tenant_id == tenant_id,
+                or_(
+                    HostCallCard.executing_agent_id == agent_uuid,
+                    HostCallCard.executing_ma_agent_id.in_(spellings),
+                ),
+                HostCallCard.status.in_(("pending", "approved", "executing")),
+            ),
+        ),
+        (
+            "helper_ask",
+            select(HelperAsk.id).where(
+                HelperAsk.tenant_id == tenant_id,
+                HelperAsk.helper_agent_id.in_(spellings),
+                HelperAsk.status.in_(("queued", "running")),
+            ),
+        ),
+        (
+            "long_job",
+            select(LongJobRecord.id).where(
+                LongJobRecord.tenant_id == tenant_id,
+                or_(LongJobRecord.agent_id.in_(spellings), LongJobRecord.agent_name == agent_name),
+                LongJobRecord.state.in_(("queued", "launching", "running")),
+            ),
+        ),
+        (
+            "routine_fire",
+            select(Routine.id).where(
+                Routine.tenant_id == tenant_id,
+                or_(Routine.agent_id.in_(spellings), Routine.agent_name == agent_name),
+                or_(
+                    Routine.delivery_status.in_(("pending", "claimed")),
+                    and_(
+                        Routine.last_fired_at.is_not(None),
+                        Routine.last_finished_claim_at.is_distinct_from(Routine.last_fired_at),
+                    ),
+                ),
+            ),
+        ),
+    )
+    lease_queries = (
+        select(
+            ThreadLease.id,
+            ThreadLease.platform,
+            ThreadLease.channel_id,
+            ThreadLease.thread_id,
+            ThreadLease.account_id,
+        )
+        .join(
+            ThreadSession,
+            and_(
+                ThreadSession.tenant_id == ThreadLease.tenant_id,
+                ThreadSession.platform == ThreadLease.platform,
+                ThreadSession.thread_id == ThreadLease.thread_id,
+            ),
+        )
+        .where(
+            ThreadLease.tenant_id == tenant_id,
+            ThreadLease.active.is_not(None),
+            ThreadSession.ma_agent_id.in_(spellings),
+            ThreadSession.status == "live",
+        ),
+        select(
+            ThreadLease.id,
+            ThreadLease.platform,
+            ThreadLease.channel_id,
+            ThreadLease.thread_id,
+            ThreadLease.account_id,
+        )
+        .join(
+            ProviderBindingSlot,
+            and_(
+                ProviderBindingSlot.tenant_id == ThreadLease.tenant_id,
+                ProviderBindingSlot.platform == ThreadLease.platform,
+                ProviderBindingSlot.channel_id == ThreadLease.channel_id,
+                ProviderBindingSlot.thread_id == ThreadLease.thread_id,
+                ProviderBindingSlot.account_id.is_not_distinct_from(ThreadLease.account_id),
+            ),
+        )
+        .join(
+            ProviderBinding,
+            and_(
+                ProviderBinding.binding_id == ProviderBindingSlot.binding_id,
+                ProviderBinding.generation == ProviderBindingSlot.generation,
+            ),
+        )
+        .join(
+            ChannelConfigRevision,
+            and_(
+                ChannelConfigRevision.tenant_id == ProviderBindingSlot.tenant_id,
+                ChannelConfigRevision.platform == ProviderBindingSlot.platform,
+                ChannelConfigRevision.channel_id == ProviderBindingSlot.channel_id,
+                ChannelConfigRevision.local
+                == ProviderBinding.binding["config_revision"].astext.cast(Integer),
+            ),
+        )
+        .where(
+            ThreadLease.tenant_id == tenant_id,
+            ThreadLease.active.is_not(None),
+            ChannelConfigRevision.agent_backend_ref[0].astext == str(agent_uuid),
+        ),
+    )
+    result: list[ClaimedWork] = []
+    truncated = False
+    for kind, query in queries:
+        ids = (await session.scalars(query.limit(501))).all()
+        result.extend(ClaimedWork(kind, str(value)) for value in ids[:500])
+        truncated |= len(ids) > 500
+    held_ids: set[str] = set()
+    for query in lease_queries:
+        rows = (await session.execute(query.limit(501))).all()
+        for lease_id, platform, channel_id, thread_id, account_id in rows[:500]:
+            slot = Slot(
+                thread=ThreadRef(
+                    channel=ChannelRef(
+                        tenant_id=str(tenant_id), platform=platform, channel_id=channel_id
+                    ),
+                    thread_id=thread_id,
+                ),
+                account_id=account_id,
+            )
+            if isinstance(await current_lease(session, slot, lock=False), tuple):
+                held_ids.add(str(lease_id))
+        truncated |= len(rows) > 500
+    result.extend(ClaimedWork("thread_lease", lease_id) for lease_id in sorted(held_ids))
+
+    rows = (
+        await session.execute(
+            select(WorkflowStep.id, WorkflowStep.node_id, WorkflowVersion.spec)
+            .join(WorkflowRun, WorkflowRun.id == WorkflowStep.run_id)
+            .join(
+                WorkflowVersion,
+                and_(
+                    WorkflowVersion.workflow_id == WorkflowRun.workflow_id,
+                    WorkflowVersion.number == WorkflowRun.version,
+                ),
+            )
+            .where(
+                WorkflowStep.tenant_id == tenant_id,
+                WorkflowStep.status == "running",
+                WorkflowRun.status == "running",
+            )
+            .limit(501)
+        )
+    ).all()
+    aliases = {slug(name) for name in (agent_name, *agent_names)}
+    for step_id, node_id, raw_spec in rows[:500]:
+        try:
+            spec = parse_spec(raw_spec)
+            node = spec.nodes[node_id]
+        except (ValueError, KeyError):
+            result.append(ClaimedWork("workflow_step_unknown", str(step_id)))
+            continue
+        active = node.do if isinstance(node, ForEachNode) else node
+        if (
+            isinstance(active, AgentNode)
+            and (chosen := agent_of(spec, active) or default_agent) is not None
+            and slug(chosen) in aliases
+        ):
+            result.append(ClaimedWork("workflow_step", str(step_id)))
+        elif (
+            isinstance(active, AgentNode)
+            and agent_of(spec, active) is None
+            and default_agent is None
+        ):
+            result.append(ClaimedWork("workflow_step_unknown", str(step_id)))
+    truncated |= len(rows) > 500
+    return result, truncated
