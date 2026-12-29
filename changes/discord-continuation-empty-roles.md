@@ -1,0 +1,1 @@
+- **Follow-ups use current Discord roles.** A follow-up uses a member's current empty roles, or confirmed departure, instead of an older stored role when deciding room and GitHub access. A departed person's turn is refused when authorization's own membership evidence confirms the departure.

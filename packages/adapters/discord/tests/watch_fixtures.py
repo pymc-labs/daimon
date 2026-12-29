@@ -219,6 +219,8 @@ class WatchDiscordRest:
         self.guild_error = None
         self.parent_error = None
         self.bot_roles = ["77"]
+        self.member_roles = ["77"]
+        self.everyone_permissions = 0
         self.http = client.http
         self.http.get_guild = AsyncMock(side_effect=self.guild)
         self.http.get_roles = AsyncMock(side_effect=self.roles)
@@ -237,7 +239,7 @@ class WatchDiscordRest:
             raise self.roles_error
         assert guild_id == 710000099
         return [
-            {"id": "710000099", "name": "@everyone", "permissions": "0"},
+            {"id": "710000099", "name": "@everyone", "permissions": str(self.everyone_permissions)},
             {
                 "id": "77",
                 "name": "reader",
@@ -252,7 +254,7 @@ class WatchDiscordRest:
         assert guild_id == 710000099 and user_id in (555, 999)
         return {
             "user": {"id": str(user_id), "username": "owner", "discriminator": "0", "avatar": None},
-            "roles": ["77"] if user_id == 555 else self.bot_roles,
+            "roles": self.member_roles if user_id == 555 else self.bot_roles,
             "flags": 0,
         }
 
