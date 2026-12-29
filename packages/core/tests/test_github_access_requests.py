@@ -59,6 +59,24 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
+def _connect_settings(*, configured: bool = True) -> Settings:
+    return cast(
+        Settings,
+        SimpleNamespace(
+            github_app=SimpleNamespace(
+                app_id="app" if configured else None,
+                app_slug="app",
+                private_key="key",
+                client_id="client",
+                client_secret="secret",
+            ),
+            mcp=SimpleNamespace(app_root_url="https://example.invalid"),
+            web=None,
+            crypto=SimpleNamespace(keys=(SecretStr(Fernet.generate_key().decode()),)),
+        ),
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["expired", "declined"])
 async def test_refused_connect_approval_creates_no_invitation(
@@ -92,24 +110,9 @@ async def test_refused_connect_approval_creates_no_invitation(
             row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
         else:
             row.status = status
-    settings = cast(
-        Settings,
-        SimpleNamespace(
-            github_app=SimpleNamespace(
-                app_id="app",
-                app_slug="app",
-                private_key="key",
-                client_id="client",
-                client_secret="secret",
-            ),
-            mcp=SimpleNamespace(app_root_url="https://example.invalid"),
-            web=None,
-            crypto=SimpleNamespace(keys=(SecretStr(Fernet.generate_key().decode()),)),
-        ),
-    )
     url, changed = await approve_with_connect(
         committing_sessionmaker,
-        settings=settings,
+        settings=_connect_settings(),
         tenant_id=tenant_id,
         platform="discord",
         admin_user_id="admin",
@@ -121,6 +124,58 @@ async def test_refused_connect_approval_creates_no_invitation(
     assert (url, changed) == ("", False)
     async with committing_sessionmaker() as session:
         assert await session.scalar(select(func.count()).select_from(GitHubConnectInvitation)) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", [True, False])
+async def test_connect_approval_commits_link_or_rolls_back(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], configured: bool
+) -> None:
+    tenant_id, asker_id, admin_id, agent_id = (uuid.uuid4() for _ in range(4))
+    async with committing_sessionmaker.begin() as session:
+        session.add(Tenant(id=tenant_id, platform="discord", external_id="123"))
+        await session.flush()
+        session.add(Account(id=asker_id, tenant_id=tenant_id, role="user"))
+        session.add(Account(id=admin_id, tenant_id=tenant_id, role="admin"))
+        await session.flush()
+        request = await request_access(
+            session,
+            tenant_id=tenant_id,
+            requester_account_id=asker_id,
+            requester_platform_user_id="requester",
+            platform="discord",
+            parent_channel_id="100",
+            thread_id="200",
+            agent_id=agent_id,
+            ma_agent_id="ag_helper",
+            agent_name="Helper",
+            repo_name="example/repo",
+            requested_work="Continue",
+            is_admin=False,
+        )
+    args = dict(
+        settings=_connect_settings(configured=configured),
+        tenant_id=tenant_id,
+        platform="discord",
+        admin_user_id="admin",
+        is_admin=True,
+        request_id=request.id,
+        account_id=admin_id,
+        origin=ConnectOrigin(None, None, None, None, None, None),
+    )
+    if configured:
+        url, changed = await approve_with_connect(committing_sessionmaker, **args)
+        assert changed and url.startswith("https://example.invalid/oauth/github/connect/")
+    else:
+        with pytest.raises(ValueError, match="GitHub connection is not configured"):
+            await approve_with_connect(committing_sessionmaker, **args)
+    async with committing_sessionmaker() as session:
+        row = await session.get(GitHubAccessRequest, request.id)
+        assert row is not None
+        assert row.status == ("waiting_github" if configured else "open")
+        assert await session.scalar(select(func.count()).select_from(GitHubConnectInvitation)) == (
+            1 if configured else 0
+        )
 
 
 @pytest.mark.asyncio

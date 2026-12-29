@@ -19,7 +19,7 @@ from daimon.core.config import Settings
 from daimon.core.discord_card import component_text
 from daimon.core.github_connect_cards import build_connect_card
 from daimon.core.stores.github_access import InstallationLimitError
-from daimon.core.stores.github_access_requests import request_access
+from daimon.core.stores.github_access_requests import record_delivery, request_access
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from pydantic import SecretStr
 from sqlalchemy import text
@@ -75,6 +75,14 @@ async def test_refused_connect_decision_acknowledges_without_changing_cards(
             requested_work="Continue",
             is_admin=False,
         )
+        assert await record_delivery(
+            session,
+            tenant_id=tenant_id,
+            request_id=request.id,
+            recipient_account_id=asker_id,
+            platform_user_id="requester",
+            message_id="999",
+        )
         await session.execute(
             text("""UPDATE github_access_requests
                     SET admin_card_message_id = '42', status = :status, expires_at = :expires
@@ -114,6 +122,7 @@ async def test_refused_connect_decision_acknowledges_without_changing_cards(
     interaction.response.send_message = AsyncMock()
     interaction.response.edit_message = AsyncMock()
     interaction.edit_original_response = AsyncMock()
+    interaction.followup.send = AsyncMock()
     interaction.client.fetch_channel = AsyncMock()
     settings = cast(
         Settings,
@@ -141,6 +150,7 @@ async def test_refused_connect_decision_acknowledges_without_changing_cards(
         interaction.edit_original_response.await_args.kwargs
     )
     interaction.response.edit_message.assert_not_awaited()
+    interaction.followup.send.assert_not_awaited()
     interaction.client.fetch_channel.assert_not_awaited()
     async with committing_sessionmaker() as session:
         assert await session.scalar(text("SELECT count(*) FROM github_connect_invitations")) == 0

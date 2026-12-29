@@ -496,6 +496,7 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
         await respond(safe_github_error(error), error=True)
         return
     if not changed:
+        await respond("This request is unavailable.", error=True)
         return
     await respond(WAITING.text, url=url if modal else None)
     if not modal:

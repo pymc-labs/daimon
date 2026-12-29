@@ -20,7 +20,7 @@ from daimon.core.github_connect_cards import build_connect_card
 from daimon.core.github_request_cards import RequestCard
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.github_access import InstallationLimitError
-from daimon.core.stores.github_access_requests import request_access
+from daimon.core.stores.github_access_requests import record_delivery, request_access
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from pydantic import SecretStr
 from sqlalchemy import text
@@ -39,10 +39,12 @@ class _Sessions:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["expired", "declined"])
-async def test_refused_connect_decision_sends_no_link_or_card_edit(
+@pytest.mark.parametrize("surface", ["modal", "ephemeral"])
+async def test_refused_connect_decision_answers_without_link_or_requester_edit(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     status: str,
+    surface: str,
 ) -> None:
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id="T1")
     asker_id, admin_id, agent_id = (uuid.uuid4() for _ in range(3))
@@ -71,6 +73,22 @@ async def test_refused_connect_decision_sends_no_link_or_card_edit(
             requested_work="Continue",
             is_admin=False,
         )
+        assert await record_delivery(
+            session,
+            tenant_id=tenant_id,
+            request_id=request.id,
+            recipient_account_id=asker_id,
+            platform_user_id="requester",
+            message_id="999",
+        )
+        assert await record_delivery(
+            session,
+            tenant_id=tenant_id,
+            request_id=request.id,
+            recipient_account_id=admin_id,
+            platform_user_id="U1",
+            message_id="123.456",
+        )
         await session.execute(
             text("""UPDATE github_access_requests
                     SET admin_card_message_id = '123.456', status = :status, expires_at = :expires
@@ -83,7 +101,11 @@ async def test_refused_connect_decision_sends_no_link_or_card_edit(
                 else request.expires_at,
             },
         )
-    client = SimpleNamespace(views_update=AsyncMock(), chat_postEphemeral=AsyncMock())
+    client = SimpleNamespace(
+        views_update=AsyncMock(),
+        chat_postEphemeral=AsyncMock(return_value={"message_ts": "123.789"}),
+        chat_postMessage=AsyncMock(),
+    )
     monkeypatch.setattr(  # patch-ok: substitute the Slack network client
         module,
         "resolve_web_client",
@@ -113,21 +135,31 @@ async def test_refused_connect_decision_sends_no_link_or_card_edit(
     payload = {
         "team": {"id": "T1", "name": "Team"},
         "user": {"id": "U1", "name": "Admin"},
-        "view": {
-            "id": "V1",
-            "private_metadata": json.dumps(
-                {
-                    "request_id": str(request.id),
-                    "channel_id": "C1",
-                    "message_id": "123.456",
-                }
-            ),
-        },
         "actions": [{"action_id": "github_request__decision", "value": f"{request.id}:connect"}],
     }
+    if surface == "modal":
+        payload["view"] = {
+            "id": "V1",
+            "private_metadata": json.dumps(
+                {"request_id": str(request.id), "channel_id": "C1", "message_id": "123.456"}
+            ),
+        }
+    else:
+        payload["channel"] = {"id": "C1"}
+        payload["container"] = {"message_ts": "123.456"}
     await module.handle_action(runtime, payload)  # type: ignore[arg-type]
-    client.views_update.assert_not_awaited()
-    client.chat_postEphemeral.assert_not_awaited()
+    if surface == "modal":
+        client.views_update.assert_awaited_once()
+        view = client.views_update.await_args.kwargs["view"]
+        assert "This request is unavailable." in str(view["blocks"])
+        assert not any(block["type"] == "actions" for block in view["blocks"])
+        client.chat_postEphemeral.assert_not_awaited()
+    else:
+        client.views_update.assert_not_awaited()
+        client.chat_postEphemeral.assert_awaited_once()
+        assert client.chat_postEphemeral.await_args.kwargs["user"] == "U1"
+        assert "This request is unavailable." in str(client.chat_postEphemeral.await_args.kwargs)
+    client.chat_postMessage.assert_not_awaited()
     async with committing_sessionmaker() as session:
         assert await session.scalar(text("SELECT count(*) FROM github_connect_invitations")) == 0
 
