@@ -208,13 +208,20 @@ async def test_a_helpers_turn_is_guarded_by_its_own_self_hosted_model(
         preview_digest="d",
     )
     await db_session.commit()
-    desk = SimpleNamespace(
-        request=SimpleNamespace(
-            tenant_id=tenant.id, platform="slack", channel_id="C", external_user_id="U"
+    desk = _Desk(
+        deps=cast(TurnDeps, SimpleNamespace(sessionmaker=db_session_factory)),
+        request=cast(
+            Any,
+            SimpleNamespace(
+                tenant_id=tenant.id, platform="slack", channel_id="C", external_user_id="U"
+            ),
         ),
-        origin=SimpleNamespace(thread_id="T"),
-        deps=SimpleNamespace(sessionmaker=db_session_factory),
+        origin=_origin(helper_of=None),
+        asker_name="lead",
+        deadline=NOW,
+        confirm_write=None,
+        provider_action=None,
     )
-    ask = SimpleNamespace(helper_agent_id="agent_helper", conversation="agent_helper")
-    async with _Desk._provider_context(desk, ask):  # type: ignore[arg-type]  # pyright: ignore[reportPrivateUsage, reportArgumentType]
+    ask = SimpleNamespace(helper_agent_id="agent_helper", conversation="agent_helper", lane=None)
+    async with desk._provider_context(cast(Any, ask)):  # pyright: ignore[reportPrivateUsage]
         assert anthropic_disabled()

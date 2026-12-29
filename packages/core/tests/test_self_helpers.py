@@ -18,8 +18,8 @@ from daimon.core.helpers import (
 )
 from daimon.core.self_helpers import (
     TURN_BUDGET_USD,
+    is_self_helper_thread,
     is_self_roster,
-    self_helper_thread_key,
     translates_self_roster,
 )
 from daimon.core.stores import helper_asks
@@ -70,8 +70,11 @@ def test_only_providers_without_multiagent_translate() -> None:
 
 
 def test_each_copy_has_its_own_conversation() -> None:
-    keys = {self_helper_thread_key("1.2", 1), self_helper_thread_key("1.2", 2)}
-    assert keys == {"1.2~helper~self~1", "1.2~helper~self~2"}
+    turns = uuid.uuid4(), uuid.uuid4()
+    keys = {
+        helper_thread_key("1.2", lane, turn=turn) for lane in ("self~1", "self~2") for turn in turns
+    }
+    assert len(keys) == 4 and all(map(is_self_helper_thread, keys))
     assert helper_thread_key("1.2", LEAD) not in keys
 
 
@@ -123,7 +126,7 @@ def test_a_copy_is_told_it_shares_no_files() -> None:
 
 
 def test_a_copys_turn_uses_its_own_key() -> None:
-    key = self_helper_thread_key("1.2", 2)
+    key = helper_thread_key("1.2", "self~2", turn=uuid.uuid4())
     origin = TurnOriginRow(
         id=uuid.uuid4(),
         tenant_id=uuid.uuid4(),
@@ -315,7 +318,7 @@ async def test_one_model_that_cannot_be_forgotten_keeps_no_other_and_ends_nothin
     async with sm.begin() as db:
         for lane in lanes:
             await set_thread_model(db, **where, thread_id=lane, model="m", provider="openai")
-    desk.picked.update(lanes)
+    desk.picked.update(dict.fromkeys(lanes, True))
     tried: list[str] = []
 
     def fail_first(_c: Any, _cur: Any, statement: str, *_: Any) -> None:

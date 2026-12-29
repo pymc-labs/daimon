@@ -5,7 +5,8 @@ row. The process running the asking turn serves those rows (`serve_helpers`):
 each ask is a turn of the helper agent, admitted for the same person in the same
 channel and thread, so every rule, seal, hold, budget and confirmation applies as
 if that person had asked the helper there. A helper keeps its own conversation
-per thread (`helper_thread_key`), posts nothing, and its last message is the reply.
+per thread, and a copy or temporary helper per turn (`helper_thread_key`). It posts
+nothing, and its last message is the reply.
 The turn shares one folder with its helpers (`daimon.core.helper_folder`): a helper pulls
 it and pushes back with curl, and what it saves as outputs is added when it finishes.
 Images and videos also ride the helper's turn directly (`helper_media`): images on
@@ -394,25 +395,17 @@ class _Desk:
     # The ask each running conversation is on.
     current: dict[str, uuid.UUID] = field(default_factory=dict[str, uuid.UUID])
     stops: dict[str, list[asyncio.Event]] = field(default_factory=dict[str, list[asyncio.Event]])
-    # The conversations whose session this turn bound: only those may be continued. A lane
-    # outlives the turn in the thread, but its session never carries over.
-    bound: set[str] = field(default_factory=set[str])
     # The folder each conversation's outputs go to, one per conversation.
     dirs: dict[str, str] = field(default_factory=dict[str, str])
     # What the copies and temporary helpers cost so far, together.
     budget: HelperBudget = field(default_factory=HelperBudget)
-    # The thread keys that may hold a temporary helper's model.
-    picked: set[str] = field(default_factory=set[str])
+    # The thread keys that may hold a temporary helper's model, and whether its pick finished.
+    picked: dict[str, bool] = field(default_factory=dict[str, bool])
     # What the asking agent has, for the agents it makes; read on the first ask of one.
     maker: HelperMaker | None = None
 
     def is_copy(self, ask: HelperAskRow | HelperAskState) -> bool:
         return _is_copy(ask.lane, ask.helper_agent_id, self.self_id)
-
-    def reuses_session(self, ask: HelperAskRow) -> bool:
-        """A saved agent keeps its conversation across turns; a lane continues only one this
-        turn started, never one an earlier turn left in the thread."""
-        return ask.lane is None or ask.conversation in self.bound
 
     async def serve(self) -> None:
         while True:
@@ -523,8 +516,8 @@ class _Desk:
         )
         status: HelperAskStatus
         try:
-            if _is_temporary(ask.conversation) and ask.conversation not in self.bound:
-                await self._keep_model(ask)
+            if ask.setup is not None and ask.setup.model is not None:
+                await self._keep_model(ask, ask.setup.model)
             async with self._provider_context(ask):
                 status, reply = await (self.runner or self._run)(ask, cancel, ask.lane)
             if status == "stopped" and _shares_budget(ask.conversation):
@@ -538,17 +531,16 @@ class _Desk:
         await self._finish(ask.id, status, reply)
 
     def _thread_key(self, ask: HelperAskRow) -> str:
-        return helper_thread_key(self.origin.thread_id, ask.conversation)
+        turn = None if ask.lane is None else self.origin.id
+        return helper_thread_key(self.origin.thread_id, ask.conversation, turn=turn)
 
-    async def _keep_model(self, ask: HelperAskRow) -> None:
-        """Keep the model named for a temporary helper as its own conversation's pick; with
-        none named, clear one an earlier turn left there."""
-        key, model = self._thread_key(ask), ask.setup.model if ask.setup is not None else None
-        if model is None:
-            await self._forget_model(key)
+    async def _keep_model(self, ask: HelperAskRow, model: str) -> None:
+        """Keep the model named for a temporary helper as its own conversation's pick."""
+        key = self._thread_key(ask)
+        if self.picked.get(key):
             return
         assert self.admission is not None, "a served turn keeps its admission"
-        self.picked.add(key)
+        self.picked[key] = False
         async with independent_wake_provider_context():
             picked = await pick_helper_model(
                 await self._asking_pick(self.admission),
@@ -559,6 +551,7 @@ class _Desk:
             )
         if isinstance(picked, str):
             raise HelperRefused(picked)
+        self.picked[key] = True
 
     async def _forget_model(self, thread_key: str) -> None:
         await clear_helper_model(
@@ -623,9 +616,7 @@ class _Desk:
                 tenant_id=request.tenant_id,
                 platform=request.platform,
                 channel_id=request.channel_id,
-                thread_id=request.thread_id
-                if unnamed
-                else helper_thread_key(self.origin.thread_id, ask.conversation),
+                thread_id=request.thread_id if unnamed else self._thread_key(ask),
                 caller_id=request.external_user_id,
                 force=ask.helper_agent_id.startswith("sh_agent_"),
                 agent=AnsweringAgent.of(request.tenant_id, ask.helper_agent_id),
@@ -801,10 +792,7 @@ class _Desk:
             setup=setup,
             maker=self.maker if ask.lane is None else None,
         )
-        reuse = self.reuses_session(ask)
-        admission = await admit_helper(
-            deps, request, call, now=datetime.now(UTC), reuse_existing=reuse
-        )
+        admission = await admit_helper(deps, request, call, now=datetime.now(UTC))
         price: HelperPrice | None = None
         if _shares_budget(ask.conversation):
             price = await helper_price(deps, admission, now=datetime.now(UTC))
@@ -827,10 +815,9 @@ class _Desk:
             external_user_id=request.external_user_id,
             thread_id=call.thread_key,
             session_account_id=admission.account_id,
-            reuse_existing=reuse,
+            reuse_existing=True,
             deadline=self.deadline,
         )
-        self.bound.add(ask.conversation)
         async with turn_origin(
             deps.sessionmaker,
             tenant_id=request.tenant_id,

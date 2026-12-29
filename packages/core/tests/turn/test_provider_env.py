@@ -11,10 +11,9 @@ from typing import Any, cast
 import pytest
 from daimon.core.credential_env import assemble_env_bytes
 from daimon.core.features import snapshot
-from daimon.core.self_helpers import self_helper_thread_key
 from daimon.core.session_compat import ReplaceSession
 from daimon.core.session_snapshot import hash_env_bytes
-from daimon.core.stores.domain import AgentFileRow
+from daimon.core.stores.domain import AgentFileRow, helper_thread_key
 from daimon.core.turn import provider_env
 from daimon.core.turn.replace_binding import BindingFacts, binding_decision
 from daimon.core.turn_keys import answering_env_sha256
@@ -78,7 +77,7 @@ def test_keys_go_where_claude_mounts_them_unless_an_admin_turns_them_off(
     monkeypatch.setattr(snapshot, "deployment_on_everywhere", lambda _s, key, _p: on)
     built = request(
         env_file=case != "env_file_off",
-        thread=self_helper_thread_key("th", "a") if case == "self_helper" else "th",
+        thread=helper_thread_key("th", "self~1") if case == "self_helper" else "th",
     )
     assert provider_env.carries_keys(built) is carried
 
@@ -152,6 +151,6 @@ async def test_a_selfhosted_reply_carries_no_keys_where_openai_carries_none(
     monkeypatch.setattr(
         snapshot, "deployment_on_everywhere", lambda _s, _k, _p: case != "feature_off"
     )
-    built = sh_request(thread=self_helper_thread_key("th", "a") if case == "self_helper" else "th")
+    built = sh_request(thread=helper_thread_key("th", "self~1") if case == "self_helper" else "th")
     built.admission.toolset.env_file = case != "env_file_off"
     assert await _keys_file(built) is None

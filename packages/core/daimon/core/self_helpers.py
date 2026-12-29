@@ -3,7 +3,7 @@
 Managed Agents runs `multiagent: {type: coordinator, agents: [{type: self}]}` in the
 agent's own session. Every other provider gets the same roster as host helpers
 (`daimon.core.helpers`): the agent asks `ask_helper(helper="self")`, and each ask runs a
-fresh copy of it under its own key (`self_helper_thread_key`), so a fan-out runs in
+fresh copy of it under its own key (`helper_thread_key`), so a fan-out runs in
 parallel. A switch records the roster as translated, never as a loss. Copies share no
 sandbox: files move by link, as for any helper.
 """
@@ -68,15 +68,6 @@ def translates_self_roster(profile_id: str) -> bool:
     return get_profile(profile_id).support_for(MULTIAGENT) not in SUPPORTED
 
 
-def self_helper_thread_key(thread_id: str, lane: int) -> str:
-    """The key of the `lane`th self-helper's conversation in a thread.
-
-    Each self ask of a turn has its own lane, so two copies never share a session
-    or a provider slot and a fan-out runs in parallel.
-    """
-    return f"{thread_id}~helper~{SELF}~{lane}"
-
-
 def is_self_helper_thread(thread_id: str) -> bool:
-    """Whether `thread_id` is a self-helper's conversation (`self_helper_thread_key`)."""
+    """Whether `thread_id` is a self-helper's conversation (`helper_thread_key`)."""
     return f"~helper~{SELF}~" in thread_id

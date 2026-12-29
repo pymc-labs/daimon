@@ -20,6 +20,7 @@ from typing import Any
 
 import httpx
 import pytest
+from anthropic.types.beta import BetaManagedAgentsAgentReference, BetaManagedAgentsMultiagent
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import helpers as tool
 from daimon.adapters.mcp.tools._session_gate import session_card_gap
@@ -38,10 +39,10 @@ from daimon.core.stores import (
     thread_models,
     turn_origins,
 )
-from daimon.core.stores.domain import Role, TurnOriginRow
+from daimon.core.stores.domain import Role, TurnOriginRow, helper_thread_key
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.turn.admission import admit
-from daimon.core.turn.outcomes import HelperLine, TurnObservation
+from daimon.core.turn.outcomes import HelperLine, TurnObservation, drain_outcomes
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_origin import turn_origin
 from daimon.testing.eventually import eventually
@@ -51,13 +52,14 @@ from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import MARouter, NotHandled
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
 from mux.testing.fake_model_server import say
+from sqlalchemy import text
 
 from packages.adapters.mcp.tests.harness import auth_identity
 
 from .selfhosted_e2e import CHANNEL, OTHER_MODEL, PERSON, PLATFORM, THREAD, replying
 from .test_selfhosted_moves import CLAUDE, OPENAI, A, Choice, ClaudeWire, _asks
 from .test_selfhosted_moves import moves as moves
-from .test_temporary_helpers import BACKENDS, DAIMON, Team
+from .test_temporary_helpers import BACKENDS, DAIMON, GEMINI, Team, _sent
 from .test_temporary_helpers import team as team
 
 pytestmark = pytest.mark.usefixtures("provider_keys")
@@ -185,12 +187,17 @@ class Turn:
         async with self.team.moves.e2e.sessionmaker() as db:
             return await store(db, tenant_id=self.origin.tenant_id, **where)
 
+    @property
+    def first_key(self) -> str:
+        """The key of this turn's first temporary helper."""
+        return helper_thread_key(THREAD, "new~1", turn=self.origin.id)
+
     async def picks(self) -> dict[str, Any]:
         """The model kept for this conversation, and for its first temporary helper."""
         return await self.read(
             thread_models.get_thread_choices,
             platform=PLATFORM,
-            thread_ids=[THREAD, f"{THREAD}~helper~new~1"],
+            thread_ids=[THREAD, self.first_key],
         )
 
 
@@ -343,15 +350,76 @@ async def test_another_models_answer_leaves_no_agent_and_no_model_behind(
         assert (answer.status, answer.helper, answer.reply) == ("done", name, reply)
         assert await turn.drawn(HelperLine(name, "Second opinion", "done"))
         kept = list(await turn.picks())
-        assert kept == [f"{THREAD}~helper~new~1"], "its own, never the conversation's"
+        assert kept == [turn.first_key], "its own, never the conversation's"
 
     assert not await turn.picks()
     assert not [c for c in claude.calls if c.method == "POST" and c.url.path == "/v1/agents"]
 
-    # The next message's first helper has the same place in the thread, and nothing of this one.
+    # The next message's first helper has nothing of this one.
     async with _asking(team, hosted=hosted) as turn:
         answer = await turn.ask("new")
         assert (answer.helper, answer.reply) == ("Helper", "From Claude")
+
+
+async def _two_turns(team: Team, helper: str, *, hosted: bool, **given: Any) -> None:
+    """The same ask in two turns of one thread; the second's helper is asked twice."""
+    e2e, held = team.moves.e2e, list[str]()
+
+    async def ask(turn: Turn, helper: str, message: str, **given: Any) -> Any:
+        e2e.pi.script(replying("Done"))
+        e2e.gateway.script([say("Working")])
+        answer = await turn.ask(helper, message, **given)
+        assert answer.status == "done", answer.reply
+        # Its session: a Claude one, or the provider conversation in its slot.
+        held.append(await _session_of(team))
+        return answer
+
+    async with _asking(team, hosted=hosted) as turn:
+        await ask(turn, helper, "ALPHA-MARK", **given)
+    before = [len(wire) for wire in team.wires()]
+    async with _asking(team, hosted=hosted) as turn:
+        first = await ask(turn, helper, "BETA-MARK", **given)
+        await ask(turn, first.ask_id, "GAMMA-MARK")
+    new = (call for wire, n in zip(team.wires(), before, strict=True) for call in wire[n:])
+    sent = "\n".join(map(_sent, new))
+    assert "BETA-MARK" in sent and "GAMMA-MARK" in sent
+    assert "ALPHA-MARK" not in sent, "an earlier turn's helper is another helper"
+    alpha, beta, gamma = held
+    assert alpha != beta == gamma, "asked again in one turn, a helper goes on"
+
+
+async def _session_of(team: Team) -> str:
+    """The session of the helper's turn that ran last."""
+    await drain_outcomes()
+    async with team.moves.e2e.sessionmaker() as db:
+        live = await db.execute(
+            text(
+                "SELECT session_id FROM turn_outcomes WHERE origin = 'helper' "
+                "ORDER BY started_at DESC LIMIT 1"
+            )
+        )
+    return str(live.scalar_one())
+
+
+@BACKENDS
+async def test_a_helper_never_starts_with_an_earlier_turns_conversation(
+    team: Team, to: Choice
+) -> None:
+    await _two_turns(team, "new", hosted=to != A, model=":".join(to))
+
+
+@pytest.mark.parametrize("to", [OPENAI, GEMINI], ids=lambda to: to[0])
+async def test_a_copy_never_starts_with_an_earlier_turns_conversation(
+    team: Team, to: Choice
+) -> None:
+    agent = team.moves.claude.agent
+    agent.multiagent = BetaManagedAgentsMultiagent(
+        type="coordinator",
+        agents=[BetaManagedAgentsAgentReference(id=agent.id, type="agent", version=agent.version)],
+    )
+    team.serve(DAIMON)
+    await team.moves.choose("setting", to)
+    await _two_turns(team, "self", hosted=True)
 
 
 async def test_a_helper_asked_again_goes_on_even_after_it_was_stopped(team: Team) -> None:

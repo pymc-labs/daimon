@@ -1393,14 +1393,16 @@ class ThreadAgentBindingRow(BaseModel):
     updated_at: datetime
 
 
-def helper_thread_key(thread_id: str, conversation: str) -> str:
+def helper_thread_key(thread_id: str, conversation: str, *, turn: uuid.UUID | None = None) -> str:
     """The key of a helper's own conversation in a thread: its session and provider slot.
 
     One per helper (`HelperAskRow.conversation`) and thread (and, as for any thread, per
-    person), so asking the same agent again in the same thread continues where it left
-    off. Pure.
+    person), so asking a saved agent again in the same thread continues where it left off.
+    A copy or a temporary helper lives for one asking `turn` (its origin's id), so its key
+    names that too: every provider carries a slot's old conversation into its next. Pure.
     """
-    return f"{thread_id}~helper~{conversation}"
+    key = f"{thread_id}~helper~{conversation}"
+    return key if turn is None else f"{key}~{turn.hex}"
 
 
 @dataclass(frozen=True)

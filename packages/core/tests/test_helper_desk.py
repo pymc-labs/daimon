@@ -1,7 +1,6 @@
 """The desk that serves a turn's helper asks: stopping, failing, the card, the folder."""
 
 import asyncio
-import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, cast
@@ -269,32 +268,6 @@ async def test_an_ask_from_the_previous_releases_tool_runs_as_a_fresh_copy(
         await asyncio.gather(serving, return_exceptions=True)
         await desk.stop()
     assert lanes == [("first", "self~1"), ("second", "self~2")]
-
-
-def test_a_copy_never_continues_a_conversation_an_earlier_turn_left() -> None:
-    desk = _desk(
-        cast(Any, None), cast(TurnOriginRow, SimpleNamespace(tenant_id=uuid.uuid4())), None
-    )
-
-    def ask(lane: str | None) -> HelperAskRow:
-        return HelperAskRow(
-            id=uuid.uuid4(),
-            tenant_id=uuid.uuid4(),
-            origin_id=uuid.uuid4(),
-            helper_agent_id="ag_a",
-            helper_name="a",
-            lane=lane,
-            message="m",
-            status="running",
-            reply=None,
-            created_at=datetime.now(UTC),
-            finished_at=None,
-        )
-
-    assert desk.reuses_session(ask(None)), "a saved agent keeps its conversation"
-    assert not desk.reuses_session(ask("self~1")), "a copy's first ask this turn starts fresh"
-    desk.bound.add("self~1")
-    assert desk.reuses_session(ask("self~1")), "its follow-up continues the session this turn bound"
 
 
 async def _running(
