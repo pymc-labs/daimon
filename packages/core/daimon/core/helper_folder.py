@@ -1,0 +1,137 @@
+"""The folder a turn's agent shares with its helpers: its limits, paths, archives and commands.
+
+Pure, no database: `daimon.core.stores.helper_folder` keeps the files and the MCP server's
+`/helper-folder` route moves them. The folder lives as long as the asking turn. People send
+it as a tar.gz of their whole copy, so reading an archive is the one parser of outside input
+here: anything wrong with it raises `BadArchiveError`, nothing else.
+"""
+
+from __future__ import annotations
+
+import gzip
+import tarfile
+import zlib
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import IO, BinaryIO, NamedTuple, Protocol, cast
+from urllib.parse import quote
+
+from daimon.core.stores.file_uploads import MAX_UPLOAD_BYTES
+
+#: What the whole folder may hold.
+MAX_FOLDER_BYTES = 200_000_000
+MAX_FOLDER_FILES = 1_000
+MAX_PATH_CHARS = 300
+#: What an archive may unpack to: the folder, and a few headers for each of its files.
+MAX_UNPACKED_BYTES = MAX_FOLDER_BYTES + MAX_FOLDER_FILES * 4096
+
+
+class BadArchiveError(Exception):
+    """The upload is not a tar.gz, or unpacks to more than a folder may hold."""
+
+
+def clean_path(raw: str) -> str | None:
+    """A path in the folder in its one spelling, or None when it is not a plain relative path.
+
+    A leading `./` goes (`tar -cz -C shared .` writes it); `..`, an empty part, a leading `/`
+    and control characters are refused.
+    """
+    parts = raw.split("/")
+    while parts[:1] == ["."]:
+        parts.pop(0)
+    if (
+        not parts
+        or len(raw) > MAX_PATH_CHARS
+        or any(part in ("", ".", "..") for part in parts)
+        or any(ord(char) < 32 or ord(char) == 127 for char in raw)
+    ):
+        return None
+    return "/".join(parts)
+
+
+@dataclass(frozen=True)
+class ArchiveFile:
+    path: str
+    content: bytes
+
+
+@dataclass(frozen=True)
+class LeftOut:
+    """An archive entry that was not taken, and why, in words for the sender."""
+
+    name: str
+    why: str
+
+
+class _Reads(Protocol):
+    def read(self, size: int = -1, /) -> bytes: ...
+
+
+class _Capped:
+    """A file that fails once more than `limit` bytes were read from it, so what an archive
+    unpacks to is bounded, not only what was sent."""
+
+    def __init__(self, inner: _Reads, limit: int) -> None:
+        self._inner, self._left = inner, limit
+
+    def read(self, size: int = -1) -> bytes:
+        # Ask for one byte past what is left, so a long header cannot fill memory first.
+        data = self._inner.read(self._left + 1 if size < 0 else min(size, self._left + 1))
+        self._left -= len(data)
+        if self._left < 0:
+            raise BadArchiveError(
+                f"The archive unpacks to more than {MAX_FOLDER_BYTES // 1_000_000} MB."
+            )
+        return data
+
+
+def read_archive(
+    source: BinaryIO, limit: int = MAX_UNPACKED_BYTES
+) -> Iterator[ArchiveFile | LeftOut]:
+    """The plain files of a tar.gz, one at a time; links, devices, paths outside the folder and
+    files over `MAX_UPLOAD_BYTES` come out as `LeftOut`. Only one file is held at once."""
+    try:
+        reader = _Capped(gzip.GzipFile(fileobj=source), limit)
+        # A stream reader calls read() and nothing else, which is all `_Capped` has.
+        with tarfile.open(fileobj=cast(IO[bytes], reader), mode="r|") as tar:
+            for member in tar:
+                if member.isdir():
+                    continue
+                path = clean_path(member.name)
+                if member.issym() or member.islnk():
+                    yield LeftOut(member.name, "it is a link")
+                elif member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE):
+                    yield LeftOut(member.name, "it is not a plain file")
+                elif path is None:
+                    yield LeftOut(member.name, "its path is not allowed")
+                elif member.size > MAX_UPLOAD_BYTES:
+                    yield LeftOut(member.name, f"it is over {MAX_UPLOAD_BYTES // 1_000_000} MB")
+                else:
+                    file = tar.extractfile(member)
+                    yield ArchiveFile(path, b"" if file is None else file.read())
+    # The one boundary for outside bytes: whatever the parsers raise is one answer.
+    except (tarfile.TarError, OSError, EOFError, zlib.error, ValueError) as error:
+        raise BadArchiveError("That is not a tar.gz archive.") from error
+
+
+class FolderCommands(NamedTuple):
+    """The three shell commands that move the folder, for a link's base URL."""
+
+    pull: str
+    push: str
+    push_file: str
+
+
+def folder_commands(base_url: str) -> FolderCommands:
+    """The commands for the folder at `base_url` (`.../helper-folder/<token>`). The same for
+    the asking agent and its helpers; only the token in the URL differs."""
+    return FolderCommands(
+        pull=f'mkdir -p shared && curl -sSf "{base_url}" | tar -xz -C shared',
+        push=f'tar -cz -C shared . | curl -sSf -T - "{base_url}"',
+        push_file=f'curl -sSf -T <file> "{base_url}/<path>"',
+    )
+
+
+def file_url(base_url: str, path: str) -> str:
+    """The link to one file of the folder."""
+    return f"{base_url}/{quote(path, safe='/')}"

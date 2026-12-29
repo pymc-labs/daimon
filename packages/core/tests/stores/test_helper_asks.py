@@ -1,13 +1,15 @@
 """Helper asks: one running ask per helper, finished once, stopped with the asking turn."""
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 from daimon.core.stores import file_uploads, helper_asks
 from daimon.core.stores.domain import HelperAskRow, Role, TurnOriginRow, UploadedFile
 from daimon.core.stores.turn_origins import create_origin, get_active_origin, mark_serving_helpers
 from daimon.testing.factories import make_account, make_tenant
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
 async def _origin(session: AsyncSession, helper_of: uuid.UUID | None = None) -> TurnOriginRow:
@@ -34,7 +36,15 @@ async def _origin(session: AsyncSession, helper_of: uuid.UUID | None = None) -> 
     )
 
 
-async def _ask(session: AsyncSession, origin: TurnOriginRow, helper: str, at: int) -> HelperAskRow:
+async def _ask(
+    session: AsyncSession,
+    origin: TurnOriginRow,
+    helper: str,
+    at: int,
+    *,
+    lane: str | None = None,
+    lane_kind: Literal["self", "new"] | None = None,
+) -> HelperAskRow:
     return await helper_asks.create_ask(
         session,
         tenant_id=origin.tenant_id,
@@ -43,6 +53,8 @@ async def _ask(session: AsyncSession, origin: TurnOriginRow, helper: str, at: in
         helper_name=helper,
         message="check it",
         now=datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=at),
+        lane=lane,
+        lane_kind=lane_kind,
     )
 
 
@@ -54,13 +66,13 @@ async def test_claims_the_oldest_ask_of_each_idle_helper(db_session: AsyncSessio
     await _ask(db_session, origin, "agent_c", 3)
 
     claimed = await helper_asks.claim_queued(
-        db_session, origin_id=origin.id, skip_helpers=(), limit=2
+        db_session, origin_id=origin.id, skip_conversations=(), limit=2
     )
 
     assert [ask.id for ask in claimed] == [first.id, other.id]
     assert {ask.status for ask in claimed} == {"running"}
     busy = await helper_asks.claim_queued(
-        db_session, origin_id=origin.id, skip_helpers={"agent_a", "agent_b"}, limit=3
+        db_session, origin_id=origin.id, skip_conversations={"agent_a", "agent_b"}, limit=3
     )
     assert [ask.helper_agent_id for ask in busy] == ["agent_c"], "a busy helper's next ask waits"
 
@@ -165,7 +177,7 @@ async def test_reply_files_are_added_only_while_running_and_up_to_the_cap(
         )
 
     queued = await add(0)
-    await helper_asks.claim_queued(db_session, origin_id=origin.id, skip_helpers=(), limit=1)
+    await helper_asks.claim_queued(db_session, origin_id=origin.id, skip_conversations=(), limit=1)
     added = [await add(n) for n in (1, 2, 3)]
     now = datetime.now(UTC)
     await helper_asks.finish_ask(db_session, ask_id=ask.id, status="done", reply="ok", now=now)
@@ -185,7 +197,7 @@ async def test_reply_files_stop_at_the_total_bytes_cap(db_session: AsyncSession)
     one that fits exactly; the files cap and the bytes cap are one check."""
     origin = await _origin(db_session)
     ask = await _ask(db_session, origin, "agent_a", 0)
-    await helper_asks.claim_queued(db_session, origin_id=origin.id, skip_helpers=(), limit=1)
+    await helper_asks.claim_queued(db_session, origin_id=origin.id, skip_conversations=(), limit=1)
 
     async def add(n: int, size: int) -> bool:
         return await helper_asks.add_reply_file(
@@ -232,7 +244,9 @@ async def test_reply_uploads_go_once_their_asks_links_expire(db_session: AsyncSe
             message="m",
             now=created,
         )
-        await helper_asks.claim_queued(db_session, origin_id=origin.id, skip_helpers=(), limit=9)
+        await helper_asks.claim_queued(
+            db_session, origin_id=origin.id, skip_conversations=(), limit=9
+        )
         file = await land(name)
         assert await helper_asks.add_reply_file(
             db_session, ask_id=ask.id, file=file, max_files=10, max_bytes=100
@@ -267,14 +281,82 @@ async def test_reply_uploads_go_once_their_asks_links_expire(db_session: AsyncSe
     )
 
 
-async def test_asks_to_the_agents_own_copies_all_run_at_once(db_session: AsyncSession) -> None:
+async def test_copies_have_their_own_conversations_and_run_at_once(
+    db_session: AsyncSession,
+) -> None:
     origin = await _origin(db_session)
-    copies = [await _ask(db_session, origin, "agent_lead", at) for at in range(3)]
+    copies = [await _ask(db_session, origin, "agent_lead", at, lane_kind="self") for at in range(3)]
     helper = await _ask(db_session, origin, "agent_a", 3)
     await _ask(db_session, origin, "agent_a", 4)
 
     claimed = await helper_asks.claim_queued(
-        db_session, origin_id=origin.id, skip_helpers=(), limit=4, parallel_helper="agent_lead"
+        db_session, origin_id=origin.id, skip_conversations=(), limit=4
     )
 
+    assert [c.lane for c in copies] == ["self~1", "self~2", "self~3"], "numbered by ask"
+    assert helper.lane is None and helper.conversation == "agent_a"
     assert [ask.id for ask in claimed] == [*(c.id for c in copies), helper.id]
+
+
+async def test_a_follow_up_keeps_its_lane_and_the_numbers_count_every_ask(
+    db_session: AsyncSession,
+) -> None:
+    origin = await _origin(db_session)
+    await _ask(db_session, origin, "agent_a", 0)
+    first = await _ask(db_session, origin, "agent_lead", 1, lane_kind="new")
+    again = await _ask(db_session, origin, "agent_lead", 2, lane=first.lane)
+
+    assert first.lane == "new~2", "the second ask of the turn"
+    assert again.lane == first.lane and again.conversation == "new~2"
+
+
+async def test_parallel_asks_cannot_pass_the_cap_and_never_share_a_lane(
+    db_committing_engine: AsyncEngine,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sm.begin() as session:
+        origin = await _origin(session)
+
+    async def ask(at: int) -> str | None:
+        try:
+            async with sm.begin() as session:
+                row = await _ask(session, origin, "agent_lead", at, lane_kind="self")
+        except helper_asks.AskLimitReachedError:
+            return None
+        return row.lane
+
+    lanes = await asyncio.gather(*(ask(at) for at in range(helper_asks.MAX_ASKS + 5)))
+
+    made = [lane for lane in lanes if lane is not None]
+    assert sorted(made) == sorted(f"self~{n}" for n in range(1, helper_asks.MAX_ASKS + 1))
+    assert lanes.count(None) == 5, "the rest were refused"
+
+
+async def test_stopping_a_conversation_ends_its_running_and_queued_asks_only(
+    db_session: AsyncSession,
+) -> None:
+    origin = await _origin(db_session)
+    copy = await _ask(db_session, origin, "agent_lead", 0, lane_kind="self")
+    queued = await _ask(db_session, origin, "agent_lead", 1, lane=copy.lane)
+    other_copy = await _ask(db_session, origin, "agent_lead", 2, lane_kind="self")
+    saved = await _ask(db_session, origin, "agent_a", 3)
+    await helper_asks.claim_queued(
+        db_session, origin_id=origin.id, skip_conversations={"agent_a"}, limit=1
+    )
+    await helper_asks.finish_ask(
+        db_session, ask_id=saved.id, status="done", reply="ok", now=datetime.now(UTC)
+    )
+
+    await helper_asks.stop_open_asks(
+        db_session, origin_id=origin.id, now=datetime.now(UTC), conversation=copy.conversation
+    )
+
+    states = {
+        s.id: s.status for s in await helper_asks.list_states(db_session, origin_id=origin.id)
+    }
+    assert states == {
+        copy.id: "stopped",
+        queued.id: "stopped",
+        other_copy.id: "queued",
+        saved.id: "done",
+    }

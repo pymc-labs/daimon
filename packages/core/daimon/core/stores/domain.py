@@ -1517,6 +1517,24 @@ class HelperAskRow(BaseModel):
         return self.lane or self.helper_agent_id
 
 
+class HelperAskState(BaseModel):
+    """An ask as the progress card and the desk's poll see it: no message, reply or files."""
+
+    model_config = ConfigDict(from_attributes=True, frozen=True)
+
+    id: uuid.UUID
+    helper_agent_id: str
+    helper_name: str
+    lane: str | None = None
+    title: str | None = None
+    status: HelperAskStatus
+    created_at: datetime
+
+    @property
+    def conversation(self) -> str:
+        return self.lane or self.helper_agent_id
+
+
 class HelperFolderFileRow(BaseModel):
     """A file in the folder a turn shares with its helpers, without its bytes."""
 
