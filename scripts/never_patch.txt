@@ -44,6 +44,9 @@ daimon.core.dm_access.sender_admits
 daimon.core.dm_access.decide_dm
 daimon.core.turn.prepare.private_routine_receiver
 daimon.core.turn.prepare.hosted_dm_fire_receiver
+daimon.core.turn.run.hosted_dm_fire_stamp
+daimon.core.door_execution.identify_hosted_run
+daimon.core.door_execution.lock_hosted_run
 daimon.core.turn.prepare.private_receiver_listing
 daimon.core.turn.prepare.session_kind
 daimon.core.turn.prepare.owner_dm_binding_enabled
