@@ -12,15 +12,27 @@ import ast
 import re
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
-from daimon.core._models import LeadIntakeConfig, WorkflowRun, WorkflowWait
+from daimon.core._models import (
+    LeadIntakeConfig,
+    LeadMailboxMessageRecord,
+    LeadNamedHold,
+    WorkflowRun,
+    WorkflowWait,
+)
 from daimon.core.stores import connection_run_asks as run_asks
 from daimon.core.stores import connections as connection_store
-from daimon.core.stores import github_asks, lead_intake_notices, workflow_runs, workflow_waits
+from daimon.core.stores import (
+    github_asks,
+    lead_intake_notices,
+    lead_named_holds,
+    workflow_runs,
+    workflow_waits,
+)
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores.tenants import set_provision_status
 from daimon.testing.factories import make_account, make_tenant
@@ -81,6 +93,42 @@ async def _lead_intake(session: AsyncSession) -> tuple[uuid.UUID, Claim]:
 
     async def claim(s: AsyncSession) -> set[uuid.UUID]:
         return set(await lead_intake_notices.configured_tenants(async_sessionmaker(bind=s.bind)))
+
+    return tenant.id, claim
+
+
+async def _named_hold(session: AsyncSession) -> tuple[uuid.UUID, Claim]:
+    tenant = await make_tenant(session)
+    digest = uuid.uuid4().hex
+    now = datetime.now(UTC)
+    session.add(
+        LeadMailboxMessageRecord(
+            tenant_id=tenant.id,
+            source_digest=digest,
+            mailbox_key="",
+            encrypted_message_id=None,
+            disposition="expired",
+            discovered_at=now,
+            expires_at=now - timedelta(days=1),
+        )
+    )
+    session.add(
+        LeadNamedHold(
+            tenant_id=tenant.id,
+            source_digest=digest,
+            encrypted_link=b"sealed",
+            guild_id="1",
+            kind="legal",
+            recipient_ids=["8"],
+            deliveries={},
+            created_at=now,
+            expires_at=now + timedelta(days=1),
+        )
+    )
+    await session.commit()
+
+    async def claim(s: AsyncSession) -> set[uuid.UUID]:
+        return {t for t, _, _ in await lead_named_holds.due(async_sessionmaker(bind=s.bind), now)}
 
     return tenant.id, claim
 
@@ -159,6 +207,7 @@ CASES: dict[str, Setup] = {
     "connection run ask": _run_ask,
     "publish request card": _publish_request,
     "lead intake notices": _lead_intake,
+    "named held mail": _named_hold,
     "ready workflow step": _ready_step,
 }
 
@@ -273,6 +322,7 @@ _FILTERED = {
     "stores/workflow_publish_requests.py": ["_on", "claim_uncarded", "claim_untold"],
     "stores/connection_run_asks.py": ["claim_uncarded"],
     "stores/lead_intake_notices.py": ["configured_tenants"],
+    "stores/lead_named_holds.py": ["due", "claim"],
     "stores/workflow_triggers.py": [
         "claim_accepted_events",
         "claim_due_schedules",

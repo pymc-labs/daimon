@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import importlib.util
 from datetime import UTC, datetime, timedelta
@@ -26,10 +27,13 @@ from daimon.core.lead_intake import (
     HeldKind,
     IntakeConfig,
     IntakePolicy,
+    IntakeRecord,
     IntakeRoute,
     LeadDraft,
+    LeadEvidence,
     LeadSource,
     LeadSourceKind,
+    LeadSubmission,
     NamedHoldReceipt,
 )
 from daimon.core.lead_intake_notices import due_lead_notices
@@ -45,10 +49,14 @@ from daimon.core.stores.lead_intake import (
 )
 from daimon.core.stores.lead_named_holds import claim, due, issues, settle
 from daimon.testing.factories import make_tenant
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.migrations import load_migration
 from sqlalchemy import Connection, and_, case, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from sqlalchemy.exc import NoResultFound
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from .conftest import wait_for_pg_blocker
 
 MAIN = "266ea6b29c832820a0a0a5d2c6243f5c7a900268"
 FROZEN = Path(__file__).parent / "fixtures/lead_intake/main_lead_source_266ea6.py"
@@ -143,6 +151,17 @@ def _config() -> IntakeConfig:
         notifier_user_ids=("7",),
         reconciliation_start=datetime.now(UTC) - timedelta(days=1),
     )
+
+
+def _install_named_hold_migration(connection: Connection) -> None:
+    migration = load_migration("named_mail_holds")
+    connection.execute(
+        text("DROP TRIGGER IF EXISTS lead_failure_settled_mail ON lead_intake_failures")
+    )
+    connection.execute(text("DROP TRIGGER IF EXISTS lead_intake_settled_mail ON lead_intakes"))
+    connection.execute(text("DROP TABLE IF EXISTS lead_named_holds"))
+    with Operations.context(MigrationContext.configure(connection)):
+        migration.upgrade()
 
 
 # Frozen selection from main 266ea6b29c832820a0a0a5d2c6243f5c7a900268,
@@ -282,7 +301,7 @@ async def test_named_hold_is_private_settled_mail_and_delivery_is_fixed(
     source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="private-1"
     )
-    result = await store.capture_named_hold(config, source, HeldKind.LEGAL, ("8",), "9")
+    result = await store.capture_named_hold(config, source, HeldKind.LEGAL, ("8",))
     assert isinstance(result, NamedHoldReceipt)
     assert await store.seen_source(config, source.message_id)
     assert isinstance(await store.decided(store.digest_of(source)), NamedHoldReceipt)
@@ -322,20 +341,191 @@ async def test_named_hold_is_private_settled_mail_and_delivery_is_fixed(
         assert await session.scalar(select(func.count()).select_from(LeadMailboxMessageRecord)) == 1
 
 
+async def test_named_hold_erasure_belongs_to_recipients(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    async with sessions() as session, session.begin():
+        tenant = await make_tenant(session)
+    store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
+    config = _config()
+    await store.configure(config, {"hubspot_access_token": "synthetic"})
+    source = LeadSource(
+        kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="shared"
+    )
+    await store.capture_named_hold(config, source, HeldKind.LEGAL, ("8", "10"))
+    async with sessions() as session, session.begin():
+        assert await count_named_holds_for_user(session, tenant.id, "9") == 0
+        assert await count_named_holds_for_user(session, tenant.id, "8") == 1
+        assert await erase_named_holds_for_user(session, tenant.id, "9") == 0
+        assert await erase_named_holds_for_user(session, tenant.id, "8") == 1
+    async with sessions() as session:
+        row = await session.scalar(
+            select(LeadNamedHold).where(LeadNamedHold.tenant_id == tenant.id)
+        )
+        assert row is not None and row.recipient_ids == ["10"]
+    assert await due(sessions, datetime.now(UTC)) == [(tenant.id, store.digest_of(source), "10")]
+
+
+@pytest.mark.fresh_schema
+@pytest.mark.parametrize("first", ["ordinary", "named"])
+async def test_main_accept_and_named_capture_cannot_both_represent_a_source(
+    db_nullpool_engine: AsyncEngine, db_clean: None, first: str
+) -> None:
+    """`IntakeStore.accept` is the unchanged real acceptance path from main at MAIN."""
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    async with sessions() as session, session.begin():
+        tenant = await make_tenant(session)
+    store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
+    config = _config()
+    await store.configure(config, {"hubspot_access_token": "synthetic"})
+    async with db_nullpool_engine.begin() as connection:
+        await connection.run_sync(_install_named_hold_migration)
+    source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id=first)
+    submission = LeadSubmission(
+        source=source,
+        evidence=LeadEvidence(original_text="ordinary mail"),
+        classification="other",
+        opportunity_description="Ordinary",
+        thread_title="Ordinary",
+        thread_content="Ordinary",
+        reason="other",
+    )
+
+    async def ordinary() -> object:
+        return await store.accept(config, submission, "9")
+
+    async def named() -> object:
+        return await store.capture_named_hold(config, source, HeldKind.LEGAL, ("8",))
+
+    if first == "ordinary":
+        await ordinary()
+        await named()
+    else:
+        await named()
+        with pytest.raises(NoResultFound):
+            await ordinary()
+    async with sessions() as session:
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(LeadIntakeRecord)
+                .where(LeadIntakeRecord.tenant_id == tenant.id)
+            )
+        ) + (
+            await session.scalar(
+                select(func.count())
+                .select_from(LeadNamedHold)
+                .where(LeadNamedHold.tenant_id == tenant.id)
+            )
+        ) == 1
+
+
+@pytest.mark.fresh_schema
+async def test_main_accept_overlaps_named_capture_with_no_prior_ledger(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    async with sessions() as session, session.begin():
+        tenant = await make_tenant(session)
+    fernet = build_multifernet((Fernet.generate_key().decode(),))
+    store = IntakeStore(sessions, fernet, tenant.id)
+    config = _config()
+    await store.configure(config, {"hubspot_access_token": "synthetic"})
+    async with db_nullpool_engine.begin() as connection:
+        await connection.run_sync(_install_named_hold_migration)
+    source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="race")
+    submission = LeadSubmission(
+        source=source,
+        evidence=LeadEvidence(original_text="ordinary mail"),
+        classification="other",
+        opportunity_description="Ordinary",
+        thread_title="Ordinary",
+        thread_content="Ordinary",
+        reason="other",
+    )
+    parked, release = asyncio.Event(), asyncio.Event()
+    pid: int | None = None
+    calls = 0
+
+    async def pause_first(session: AsyncSession) -> None:
+        nonlocal pid, calls
+        calls += 1
+        if calls == 1:
+            pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            parked.set()
+            await release.wait()
+
+    competing = IntakeStore(sessions, fernet, tenant.id, before_decision=pause_first)
+    capture = asyncio.create_task(
+        competing.capture_named_hold(config, source, HeldKind.LEGAL, ("8",))
+    )
+    ordinary: asyncio.Task[IntakeRecord] | None = None
+    try:
+        async with hang_limit("named capture holds its source lock"):
+            await parked.wait()
+        assert pid is not None
+        ordinary = asyncio.create_task(competing.accept(config, submission, "9"))
+        await wait_for_pg_blocker(sessions, blocker=pid, work=ordinary, boundary="ordinary submit")
+    finally:
+        release.set()
+    assert ordinary is not None
+    results = await asyncio.gather(capture, ordinary, return_exceptions=True)
+    assert not all(isinstance(result, Exception) for result in results)
+    async with sessions() as session:
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(LeadIntakeRecord)
+                .where(LeadIntakeRecord.tenant_id == tenant.id)
+            )
+        ) + (
+            await session.scalar(
+                select(func.count())
+                .select_from(LeadNamedHold)
+                .where(LeadNamedHold.tenant_id == tenant.id)
+            )
+        ) == 1
+
+
+@pytest.mark.fresh_schema
+async def test_downgrade_refuses_undelivered_named_holds_before_dropping(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    migration = load_migration("named_mail_holds")
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    async with sessions() as session, session.begin():
+        tenant = await make_tenant(session)
+    store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
+    config = _config()
+    await store.configure(config, {"hubspot_access_token": "synthetic"})
+    source = LeadSource(
+        kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="downgrade"
+    )
+
+    # A fresh-schema test contains ORM tables but not migration triggers.
+    async with db_nullpool_engine.begin() as connection:
+        await connection.run_sync(_install_named_hold_migration)
+    await store.capture_named_hold(config, source, HeldKind.LEGAL, ("8",))
+
+    def downgrade(connection: Connection) -> None:
+        with Operations.context(MigrationContext.configure(connection)):
+            migration.downgrade()
+
+    with pytest.raises(RuntimeError, match="undelivered"):
+        async with db_nullpool_engine.begin() as connection:
+            await connection.run_sync(downgrade)
+    async with sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(LeadNamedHold)) == 1
+
+
 @pytest.mark.fresh_schema
 async def test_main_scanner_submit_and_health_cannot_expose_a_named_hold(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
     """Use main's selection and the migration guard against a captured row."""
-    migration = load_migration("named_mail_holds")
-
-    def install(connection: Connection) -> None:
-        connection.execute(text("DROP TABLE lead_named_holds"))
-        with Operations.context(MigrationContext.configure(connection)):
-            migration.upgrade()
-
     async with db_nullpool_engine.begin() as connection:
-        await connection.run_sync(install)
+        await connection.run_sync(_install_named_hold_migration)
     sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     async with sessions() as session, session.begin():
         tenant = await make_tenant(session)
@@ -345,7 +535,7 @@ async def test_main_scanner_submit_and_health_cannot_expose_a_named_hold(
     source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="private-2"
     )
-    await store.capture_named_hold(config, source, HeldKind.LEGAL, ("8",), "9")
+    await store.capture_named_hold(config, source, HeldKind.LEGAL, ("8",))
     await store.set_policy(IntakePolicy(held_user_ids={"legal": ("10",)}))
     digest = store.digest_of(source)
 
@@ -406,6 +596,63 @@ async def test_main_scanner_submit_and_health_cannot_expose_a_named_hold(
             select(LeadMailboxMessageRecord).where(LeadMailboxMessageRecord.tenant_id == tenant.id)
         )
         assert ledger is not None and ledger.disposition == "expired"
+
+
+@pytest.mark.fresh_schema
+async def test_guard_also_drops_a_direct_submit_of_ordinary_expired_undecided_mail(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    async with db_nullpool_engine.begin() as connection:
+        await connection.run_sync(_install_named_hold_migration)
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    async with sessions() as session, session.begin():
+        tenant = await make_tenant(session)
+    store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
+    config = _config()
+    await store.configure(config, {"hubspot_access_token": "synthetic"})
+    source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="old")
+    await _main_record_discovered(store, config, source.message_id)
+    digest = store.digest_of(source)
+    async with sessions() as session, session.begin():
+        await session.execute(
+            update(LeadMailboxMessageRecord)
+            .where(
+                LeadMailboxMessageRecord.tenant_id == tenant.id,
+                LeadMailboxMessageRecord.source_digest == digest,
+            )
+            .values(
+                disposition="expired",
+                encrypted_message_id=None,
+                expires_at=datetime(1970, 1, 1, tzinfo=UTC),
+            )
+        )
+    async with sessions() as session, session.begin():
+        inserted = await session.scalar(
+            insert(LeadIntakeRecord)
+            .values(
+                tenant_id=tenant.id,
+                id=uuid4(),
+                source_digest=digest,
+                status="rejected",
+                encrypted_payload=b"old",
+                created_at=datetime.now(UTC),
+                expires_at=datetime.now(UTC) + timedelta(days=1),
+                raw_expires_at=datetime.now(UTC) + timedelta(days=1),
+                destination_guild_id="1",
+                destination_channel_id="2",
+            )
+            .returning(LeadIntakeRecord.id)
+        )
+        assert inserted is None
+    async with sessions() as session:
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(LeadNamedHold)
+                .where(LeadNamedHold.tenant_id == tenant.id)
+            )
+            == 0
+        )
 
 
 @pytest.mark.parametrize("shape", ["plain_html", "html", "unnamed_pdf", "long_enquiry"])
@@ -485,7 +732,7 @@ async def test_named_delivery_retries_and_uses_captured_recipients(
     source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="retry-1"
     )
-    await store.capture_named_hold(config, source, HeldKind.LEGAL, ("8",), "9")
+    await store.capture_named_hold(config, source, HeldKind.LEGAL, ("8",))
     await store.set_policy(IntakePolicy(held_user_ids={"legal": ("10",)}))
     calls: list[tuple[str, str, str]] = []
 

@@ -26,6 +26,16 @@ CanRead = Callable[[int, int, int], Awaitable[bool]]
 _UNREACHABLE = frozenset({10013, 50007})
 
 
+def _permanent_delivery_refusal(exc: discord.HTTPException) -> bool:
+    """The same final delivery failures for both lead notice queues."""
+    return (
+        exc.code in _UNREACHABLE
+        or exc.status == 403
+        or (exc.status == 404 and exc.code in (10003, 10004))
+        or classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member"
+    )
+
+
 def discord_lead_notifier(
     open_dm: OpenDm,
     can_read: CanRead,
@@ -59,12 +69,7 @@ def discord_lead_notifier(
             )
             return "sent"
         except discord.HTTPException as exc:
-            if (
-                exc.code in _UNREACHABLE
-                or exc.status == 403
-                or (exc.status == 404 and exc.code in (10003, 10004))  # Gone channel or server
-                or classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member"
-            ):
+            if _permanent_delivery_refusal(exc):
                 log.info("lead_intake.notice_refused", err_type=type(exc).__name__)
                 return "refused"
             log.info("lead_intake.notice_undelivered", err_type=type(exc).__name__)
@@ -108,11 +113,7 @@ def discord_named_hold_notifier(
             )
             return "sent", None
         except discord.HTTPException as exc:
-            if (
-                exc.code in _UNREACHABLE
-                or exc.status == 403
-                or classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member"
-            ):
+            if _permanent_delivery_refusal(exc):
                 return "refused", "Discord could not deliver a private message"
             return "retry", None
         except (LookupError, ValueError):

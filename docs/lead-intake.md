@@ -32,7 +32,7 @@ daimon leads policy TENANT_UUID --held-owner legal=USER_ID
 
 A routed enquiry is recorded with its route name and posted in that route's channel. Its email is archived; no CRM record is created. The owner and destination must be able to access the private thread.
 
-A named held kind sends the named people a private mailbox link. Daimon keeps no mail text or lead record for that mail. The link is the only way to read it. The named people need not read the intake channel. Use `--held-owner legal=` to restore the usual held-mail recipients. Existing mail keeps the recipients chosen when it was held.
+A named held kind sends the named people a private mailbox link. Daimon's intake and workflow records keep no text from that deciding step. The model's own session reads the mail to decide it and sits outside this record boundary. Daimon creates no lead record for the held mail; the mailbox link is the only way to read it. The named people need not read the intake channel. Use `--held-owner legal=` to restore the usual held-mail recipients. Existing mail keeps the recipients chosen when it was held.
 
 ## Modes and cutover
 
@@ -125,6 +125,11 @@ Intake sends notices by DM to configured owners. A notice contains no email text
 
 Owners receive a notice only if they can read the relevant channel. Notices wait while [Direct messages](direct-messages.md) is disabled for the workspace. A workflow sends one failure card for a failing streak; inspect the run and intake health before retrying:
 
+```bash
+daimon workflows runs --tenant TENANT_UUID --workflow WORKFLOW_UUID
+daimon workflows redrive RUN_UUID --tenant TENANT_UUID
+```
+
 For a named held kind, only the people named by policy receive the mailbox link. If a private message is refused, the operator who may run `daimon leads policy` can inspect the kind, time, recipient and reason:
 
 ```bash
@@ -133,12 +138,7 @@ daimon leads held-issues TENANT_UUID
 
 Health and intake channel readers do not see these failures. A rollback must keep the database migration; older code cannot turn the private row into a lead record or send a notice for it.
 
-```bash
-daimon workflows runs --tenant TENANT_UUID --workflow WORKFLOW_UUID
-daimon workflows redrive RUN_UUID --tenant TENANT_UUID
-```
-
-Pause the routine or workflow to stop intake. An active routine run completes; cancel an active workflow run if needed. `capture` mode stops external effects. Undecided mail can be picked up by a later run until its record expires.
+Pause the routine or workflow to stop intake. An active routine run completes; cancel an active workflow run if needed. `capture` mode stops external effects. Undecided mail can be picked up by a later run until its record expires. Once an ordinary mail expires undecided, a later direct submit is discarded without a record or failure notice.
 
 ## Who can read a lead
 

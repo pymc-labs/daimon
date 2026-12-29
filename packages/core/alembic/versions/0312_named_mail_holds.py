@@ -1,6 +1,6 @@
 """Keep named mail holds outside ordinary lead records.
 
-downgrade: safe
+downgrade: destructive
 schema: contract
 """
 
@@ -10,8 +10,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0311_named_mail_holds"
-down_revision: str | None = "0310_dm_card_shown"
+revision: str = "0312_named_mail_holds"
+down_revision: str | None = "0311_github_person_request"
 branch_labels: str | None = None
 depends_on: str | None = None
 
@@ -29,7 +29,6 @@ def upgrade() -> None:
         sa.Column(
             "deliveries", postgresql.JSONB(), server_default=sa.text("'{}'::jsonb"), nullable=False
         ),
-        sa.Column("actor_digest", sa.Text(), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
         sa.ForeignKeyConstraint(["tenant_id"], ["tenants.id"], ondelete="CASCADE"),
@@ -44,9 +43,12 @@ def upgrade() -> None:
     # Older app releases do not know the private table. Locking the ledger row here
     # serializes their insert with capture and prevents either order from making both.
     op.execute("""
-    CREATE FUNCTION lead_settled_mail_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+    CREATE OR REPLACE FUNCTION lead_settled_mail_guard() RETURNS trigger LANGUAGE plpgsql AS $$
     DECLARE settled boolean;
     BEGIN
+      PERFORM pg_advisory_xact_lock(
+        hashtextextended(NEW.tenant_id::text || ':' || NEW.source_digest, 0)
+      );
       SELECT disposition <> 'discovered' AND intake_id IS NULL INTO settled
       FROM lead_mailbox_messages
       WHERE tenant_id = NEW.tenant_id AND source_digest = NEW.source_digest
@@ -71,6 +73,24 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Refuse before touching the guard or table: rolling back code never runs this
+    # downgrade, but an explicit schema rollback must not lose pending deliveries.
+    pending = (
+        op.get_bind()
+        .execute(
+            sa.text("""
+        SELECT EXISTS (
+          SELECT 1 FROM lead_named_holds h,
+            LATERAL jsonb_array_elements_text(h.recipient_ids) AS recipient(id)
+          WHERE COALESCE(h.deliveries -> recipient.id ->> 'state', '')
+            NOT IN ('sent', 'refused')
+        )
+    """)
+        )
+        .scalar_one()
+    )
+    if pending:
+        raise RuntimeError("undelivered named mail holds prevent downgrade")
     op.execute("DROP TRIGGER lead_failure_settled_mail ON lead_intake_failures")
     op.execute("DROP TRIGGER lead_intake_settled_mail ON lead_intakes")
     op.execute("DROP FUNCTION lead_settled_mail_guard()")

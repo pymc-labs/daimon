@@ -22,7 +22,7 @@ from daimon.core import delivery as delivery_loop
 from daimon.core.billing_panel import fmt_usd
 from daimon.core.config import DirectMessagePolicy, Settings
 from daimon.core.connections.declared import declared_policy
-from daimon.core.lead_intake_execution import lane_grant
+from daimon.core.lead_intake_execution import is_decide_step, lane_grant
 from daimon.core.routine_files import files_cut_note
 from daimon.core.stores import (
     workflow_deliveries,
@@ -1612,7 +1612,11 @@ async def execute(
         try:
             outcome = await executor(work)
         except Exception as err:  # an executor bug fails its step, never the loop
-            outcome = classify_step_error(err, site=f"workflow.runs.execute.{node.kind}")
+            outcome = (
+                engine.Failed("fatal", "Mail decision failed.", "mail_decision_failed")
+                if is_decide_step(node)
+                else classify_step_error(err, site=f"workflow.runs.execute.{node.kind}")
+            )
     if isinstance(outcome, engine.Failed) and outcome.reason in GATE_REASONS:
         # A spend gate or provider cap the step met mid-way: it waits, as at preflight.
         await _block(sm, settings, claimed, Refusal(outcome.reason, outcome.message), now=clock())
@@ -1719,6 +1723,17 @@ async def settle(
         if held is None:
             return False
         run, step = held
+        # The deciding step may finish with model prose or an error after reading
+        # the mail. Strip that entire result before either the step or hash chain
+        # records it; ordinary intake steps retain their existing result.
+        node = node_of(await spec_of(session, run), step)
+        if is_decide_step(node):
+            if isinstance(outcome, engine.Succeeded):
+                outcome = replace(outcome, output=None, summary=None, files=())
+            elif isinstance(outcome, engine.Failed):
+                outcome = replace(
+                    outcome, message="Mail decision failed.", reason="mail_decision_failed"
+                )
         cap = settings.workflows.run_output_max_bytes
         if isinstance(outcome, engine.Succeeded) and outcome.output is not None:
             size = len(json.dumps(outcome.output, default=str).encode())

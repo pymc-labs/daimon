@@ -385,6 +385,13 @@ class IntakeStore:
         connection = "gmail" if source.kind == "gmail" else "discord"
         return hashlib.sha256(f"{self.tenant_id}:{connection}:{source.key}".encode()).hexdigest()
 
+    async def _lock_source(self, session: AsyncSession, digest: str) -> None:
+        """Share the source lock with the database guard used by older submitters."""
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:source, 0))"),
+            {"source": f"{self.tenant_id}:{digest}"},
+        )
+
     async def existing(self, source: LeadSource) -> IntakeRecord | None:
         """The record already stored for `source`, if any; a replay returns it unchanged.
 
@@ -424,15 +431,23 @@ class IntakeStore:
         source: LeadSource,
         kind: HeldKind,
         people: tuple[str, ...],
-        actor_id: str | None,
     ) -> IntakeRecord | NamedHoldReceipt:
         """Settle the ledger and save only a sealed link and fixed people in one transaction."""
         digest = self.digest_of(source)
         now = datetime.now(UTC)
         existing_id: UUID | None = None
         async with self.sessions() as session, session.begin():
+            await self._lock_source(session, digest)
             if self._before_decision is not None:
                 await self._before_decision(session)
+            ordinary = (
+                await session.execute(
+                    select(LeadIntakeRecord.id, LeadIntakeRecord.status).where(
+                        LeadIntakeRecord.tenant_id == self.tenant_id,
+                        LeadIntakeRecord.source_digest == digest,
+                    )
+                )
+            ).first()
             await session.execute(
                 insert(LeadMailboxMessageRecord)
                 .values(
@@ -456,7 +471,10 @@ class IntakeStore:
                     .with_for_update()
                 )
             ).scalar_one()
-            if ledger.intake_id is not None:
+            if ordinary is not None:
+                existing_id = ordinary.id
+                await self._settle(session, digest, ordinary.id, ordinary.status)
+            elif ledger.intake_id is not None:
                 existing_id = ledger.intake_id
             elif ledger.disposition != "discovered":
                 exists = await session.scalar(
@@ -483,7 +501,6 @@ class IntakeStore:
                         kind=kind.value,
                         recipient_ids=list(dict.fromkeys(people)),
                         deliveries={},
-                        actor_digest=actor_digest(self.tenant_id, actor_id) if actor_id else None,
                         created_at=now,
                         expires_at=retains_until,
                     )
@@ -491,7 +508,7 @@ class IntakeStore:
                 ledger.disposition = "expired"
                 ledger.encrypted_message_id = None
                 ledger.mailbox_key = ""
-                ledger.expires_at = now
+                ledger.expires_at = datetime(1970, 1, 1, tzinfo=UTC)
         return await self.get(existing_id) if existing_id is not None else NamedHoldReceipt()
 
     async def record_failure(
@@ -1541,8 +1558,7 @@ async def count_named_holds_for_user(session: AsyncSession, tenant_id: UUID, use
         await session.scalar(
             select(func.count()).where(
                 LeadNamedHold.tenant_id == tenant_id,
-                (LeadNamedHold.actor_digest == actor_digest(tenant_id, user_id))
-                | LeadNamedHold.recipient_ids.contains([user_id]),
+                LeadNamedHold.recipient_ids.contains([user_id]),
             )
         )
         or 0
@@ -1550,22 +1566,18 @@ async def count_named_holds_for_user(session: AsyncSession, tenant_id: UUID, use
 
 
 async def erase_named_holds_for_user(session: AsyncSession, tenant_id: UUID, user_id: str) -> int:
-    """Forget the actor's holds or remove a recipient without exposing other recipients."""
+    """Forget one recipient; keep the hold until its last recipient leaves."""
     rows = list(
         await session.scalars(
             select(LeadNamedHold)
             .where(
                 LeadNamedHold.tenant_id == tenant_id,
-                (LeadNamedHold.actor_digest == actor_digest(tenant_id, user_id))
-                | LeadNamedHold.recipient_ids.contains([user_id]),
+                LeadNamedHold.recipient_ids.contains([user_id]),
             )
             .with_for_update()
         )
     )
     for row in rows:
-        if row.actor_digest == actor_digest(tenant_id, user_id):
-            await session.delete(row)
-            continue
         remaining = [person for person in row.recipient_ids if person != user_id]
         if not remaining:
             await session.delete(row)

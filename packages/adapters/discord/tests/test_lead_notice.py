@@ -112,6 +112,16 @@ async def test_named_hold_delivery_retries_transient_failures_and_records_fixed_
     ) == ("retry", None)
 
 
+@pytest.mark.parametrize("code", [10003, 10004])
+async def test_named_hold_deleted_channel_or_server_is_final_refusal(code: int) -> None:
+    gone = discord.NotFound(MagicMock(status=404, reason="Not Found"), {"code": code})
+    send = discord_named_hold_notifier(AsyncMock(side_effect=gone), lambda: False, {})
+    assert await send(uuid.uuid4(), "1", "400", "https://mail.example.test/x") == (
+        "refused",
+        "Discord could not deliver a private message",
+    )
+
+
 @pytest.mark.parametrize("stage", ["read", "open"])
 @pytest.mark.parametrize(
     ("payload", "outcome"),

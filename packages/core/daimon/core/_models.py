@@ -6266,7 +6266,6 @@ class LeadNamedHold(Base):
     kind: Mapped[str]
     recipient_ids: Mapped[list[str]] = mapped_column(JSONB)
     deliveries: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
-    actor_digest: Mapped[str | None]
     created_at: Mapped[datetime]
     expires_at: Mapped[datetime]
 

@@ -796,7 +796,7 @@ class IntakeService:
         named_people = policy.named_for(held_kind)
         if gmail and held_kind is not None and named_people:
             return await self.store.capture_named_hold(
-                config, verified.source, held_kind, named_people, actor_id
+                config, verified.source, held_kind, named_people
             )
         route = policy.route(draft.route) if draft.outcome == DraftClassification.ROUTED else None
         if lead and draft.outcome == DraftClassification.ROUTED:

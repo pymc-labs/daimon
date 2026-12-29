@@ -1016,6 +1016,10 @@ class _Activity:
             await self._save(state)
 
     async def _save(self, state: TurnState) -> None:
+        # A mail's kind is not known while it is being read. Keep this entire
+        # deciding step content-free from its first activity write, including
+        # the pending decision and any notes the model tried to leave.
+        mail_decision = is_decide_step(self.work.node)
         plans: list[str] = []
         calls: list[tuple[str, ToolCall, CallOutcome | None]] = []
         for block in state.content:
@@ -1027,7 +1031,7 @@ class _Activity:
             plan = daimon_tool_arguments(block, "update_plan")
             if plan is not None and (key := f"{block.id}:plan") not in self.seen:
                 self.seen.add(key)
-                if text := _plan_text(plan):
+                if (text := _plan_text(plan)) and not mail_decision:
                     plans.append(text)
         made = [m for m in made_in(state, self.paths) if f"{m[0]}:made" not in self.seen]
         if not plans and not calls and not made:
@@ -1041,7 +1045,7 @@ class _Activity:
                     step_id=work.step.id,
                     call_id=call.tool_use_id,
                     tool=f"{call.server_name or 'sandbox'}/{call.tool_name}",
-                    arguments=call_text(call.input),
+                    arguments="{}" if mail_decision else call_text(call.input),
                     outcome=outcome,
                     approved=await self._approved(s, call, outcome),
                     now=self.clock(),
@@ -1175,7 +1179,7 @@ class AgentStepExecutor:
                     data: dict[str, JsonValue] = {
                         "attempt": str(attempt.id),
                         "session": sid,
-                        "brief": brief,
+                        "brief": "Mail decision step" if is_decide_step(node) else brief,
                     }
                     await self._event(s, work, key, step_tools.BRIEF_SENT, data)
 
@@ -1398,6 +1402,8 @@ class AgentStepExecutor:
             await self._close_lane(work, lane)
             if isinstance(err, TimeoutError) and bound.expired():
                 return engine.Failed("fatal", TIMED_OUT.format(node.timeout), "step_timeout")
+            if is_decide_step(node):
+                return engine.Failed("fatal", "Mail decision failed.", "mail_decision_failed")
             return classify_step_error(err, site="workflow.agent_step.turn")
 
     async def _recheck(self, work: StepWork) -> engine.Failed | None:

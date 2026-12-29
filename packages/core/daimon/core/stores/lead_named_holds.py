@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 from daimon.core._models import LeadNamedHold
+from daimon.core.stores.tenants import live_tenant_ids
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -39,7 +40,10 @@ async def due(
                     LeadNamedHold.recipient_ids,
                     LeadNamedHold.deliveries,
                 )
-                .where(LeadNamedHold.expires_at > now)
+                .where(
+                    LeadNamedHold.expires_at > now,
+                    LeadNamedHold.tenant_id.in_(live_tenant_ids()),
+                )
                 .order_by(LeadNamedHold.created_at)
             )
         ).all()
@@ -61,7 +65,11 @@ async def claim(
     async with sessions() as session, session.begin():
         row = await session.scalar(
             select(LeadNamedHold)
-            .where(LeadNamedHold.tenant_id == tenant_id, LeadNamedHold.source_digest == digest)
+            .where(
+                LeadNamedHold.tenant_id == tenant_id,
+                LeadNamedHold.source_digest == digest,
+                LeadNamedHold.tenant_id.in_(live_tenant_ids()),
+            )
             .with_for_update()
         )
         if row is None or row.expires_at <= now or person not in row.recipient_ids:
