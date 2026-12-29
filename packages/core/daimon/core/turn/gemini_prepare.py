@@ -49,6 +49,7 @@ from daimon.core.turn.replace_binding import (
     recorded_facts,
     replace_binding,
 )
+from daimon.core.turn.runtimes import require_shared_agent_thread
 from daimon.core.turn.session_skills import (
     SessionSkillFiles,
     fetches_skill_files,
@@ -113,8 +114,11 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
     # A shared thread binds the account-less slot and runs as the thread's own owner,
     # with no caller MCP; an agent-origin counterpart and its MCP are per caller.
     shared = admission.shared_owner
-    if shared is not None and admission.backend_revision_origin == "agent":
-        raise AdmissionDenied(reason="backend_unsupported")
+    require_shared_agent_thread(
+        PROFILE,
+        shared=shared is not None,
+        agent_choice=admission.backend_revision_origin == "agent",
+    )
     scope = gemini_turn_scope(request.scope, shared)
     if (
         config.channel.tenant_id != request.scope.tenant_id

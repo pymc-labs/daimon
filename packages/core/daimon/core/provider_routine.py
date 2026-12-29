@@ -262,9 +262,16 @@ async def with_routine_sandbox(
         opted_in = opted_in and await builtins_allowed(
             deps.sessionmaker, deps.settings, tenant_id, platform, admission.agent.id
         )
-    if not opted_in and shell_always_on(revision.profile):
-        raise AdmissionDenied(reason="backend_unsupported", detail=refusal)
+    require_routine_sandbox(revision.profile, opted_in=opted_in, refusal=refusal)
     return replace(admission, routine_sandbox_tools=opted_in)
+
+
+def require_routine_sandbox(
+    profile_id: str, *, opted_in: bool, refusal: str = SHELL_NEEDS_SANDBOX
+) -> None:
+    """The provider routine's built-in tool admission, shared with switch preflight."""
+    if not opted_in and shell_always_on(profile_id):
+        raise AdmissionDenied(reason="backend_unsupported", detail=refusal)
 
 
 async def run_provider_routine(

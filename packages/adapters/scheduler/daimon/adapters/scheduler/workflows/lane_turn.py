@@ -528,7 +528,9 @@ class HeadlessLaneTurn:
         Code runs in Anthropic's sandbox whichever model answers, and the worker takes nothing
         from the agent but its model."""
         agents = await list_agents_by_tenant(self.client, tenant_id=tenant_id)
-        if not agents:
+        from daimon.core.provider_switch_rules import code_worker_available
+
+        if not code_worker_available(len(agents)):
             raise CodeWorkerFailed("A code step needs an agent on Claude in this workspace")
         seeded = [a for a in agents if a.metadata.get(MA_METADATA_KEY_MANAGED) == "true"]
         return min(seeded or agents, key=lambda a: a.id).id

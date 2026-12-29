@@ -111,6 +111,7 @@ from mux.profiles.anthropic import MULTIAGENT_NAMESPACE
 from mux.state.lease import Slot
 from mux.state.store import ConfigRevisionConflict
 from pydantic import JsonValue
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -2018,6 +2019,78 @@ class AgentBackendService:
         except AgentBackendRefused:
             return None
 
+    async def plan_revision(
+        self,
+        session: AsyncSession,
+        agent: BackendAgent,
+        backend: Provider | None,
+        expected_revision: int,
+        operation: Literal["set", "clear", "revert", "settings"],
+        *,
+        model: str | None = None,
+        settings: AgentSettings | None = None,
+        captured: BackendAgent | None = None,
+        preview_out: list[CompatibilityPreview] | None = None,
+    ) -> AgentBackendRevision:
+        """Build the exact revision the writer would save, without actor policy or a write."""
+        if operation == "set" and backend is not None:
+            model = picked_model(backend, model)
+        current, _, _, backend, model, settings = await _plan_change(
+            session, captured or agent, operation, backend, model, settings, expected_revision
+        )
+        model = await _offered(session, agent.tenant_id, backend, model, self._deployment)
+        settings = await _checked_effort(
+            session,
+            agent.tenant_id,
+            backend,
+            model,
+            settings,
+            carried=current.effort if current else None,
+            deployment=self._deployment,
+        )
+        preview = await self._preview(
+            session, agent, backend, model, settings, captured, may_capture=False
+        )
+        if not preview.allowed:
+            raise AgentBackendRefused("provider_not_configured")
+        if preview_out is not None:
+            preview_out.append(preview)
+        if (
+            operation == "set"
+            and current is not None
+            and (current.backend, current.model) == (backend, model)
+            and AgentSettings.of(current) == settings
+        ):
+            return current
+        check_backend(
+            ConfigRevision.create(
+                ChannelRef(tenant_id=str(agent.tenant_id), platform="cli", channel_id=agent.name),
+                1,
+                agent_selection(preview.target_backend, model, settings),
+            )
+        )
+        created_at = await session.scalar(select(func.now()))
+        assert isinstance(created_at, datetime)
+        return AgentBackendRevision.model_validate(
+            {
+                "tenant_id": agent.tenant_id,
+                "agent_id": agent.agent_id,
+                "agent_name": agent.name,
+                "local": (current.local if current else 0) + 1,
+                "backend": backend,
+                "previous_local": current.local if current else None,
+                "digest": _revision_digest(agent, backend, model, settings),
+                "preview_digest": preview.digest,
+                "model": model,
+                "profile": settings.profile,
+                "requires": settings.facts().get("requires"),
+                "thread_mode": settings.thread_mode,
+                "effort": settings.effort,
+                "hosts": settings.host_rule,
+                "created_at": created_at,
+            }
+        )
+
     async def _change(
         self,
         agent: BackendAgent,
@@ -2055,66 +2128,31 @@ class AgentBackendService:
             self._sessions, tenant_id=agent.tenant_id
         ) as session:
             admin = await self._authorize_edit(session, agent, actor)
+            stated_settings = settings
             # The captured source states the effort that carries over.
             plan = await _plan_change(
                 session, captured or agent, operation, backend, model, settings, expected_revision
             )
-            current, _, kept, backend, model, settings = plan
-            local = current.local if current else 0
+            current, _, kept, _, _, settings = plan
             if not admin:
                 _refuse_admin_only_settings(agent, current, kept, settings)
-            model = await _offered(session, agent.tenant_id, backend, model, self._deployment)
-            settings = await _checked_effort(
+            previews: list[CompatibilityPreview] = []
+            planned = await self.plan_revision(
                 session,
-                agent.tenant_id,
+                agent,
                 backend,
-                model,
-                settings,
-                carried=current.effort if current else None,
-                deployment=self._deployment,
+                expected_revision,
+                operation,
+                model=model,
+                settings=stated_settings,
+                captured=captured,
+                preview_out=previews,
             )
-            preview = await self._preview(
-                session, agent, backend, model, settings, captured, may_capture=False
-            )
-            if not preview.allowed:
-                raise AgentBackendRefused("provider_not_configured")
-            if (
-                operation == "set"
-                and current is not None
-                and (current.backend, current.model) == (backend, model)
-                and AgentSettings.of(current) == settings
-            ):
-                # Saving what is already saved adds no revision, audit row or reset.
+            if planned is current or planned == current:
+                assert current is not None
                 return current
-            previous_local = local or None
-            # Validation is the same owner used for explicit channel selections.
-            check_backend(
-                ConfigRevision.create(
-                    ChannelRef(
-                        tenant_id=str(agent.tenant_id), platform="cli", channel_id=agent.name
-                    ),
-                    1,
-                    agent_selection(preview.target_backend, model, settings),
-                )
-            )
             try:
-                revision = await agent_backends.put_revision(
-                    session,
-                    tenant_id=agent.tenant_id,
-                    agent_id=agent.agent_id,
-                    agent_name=agent.name,
-                    local=local + 1,
-                    backend=backend,
-                    previous_local=previous_local,
-                    digest=_revision_digest(agent, backend, model, settings),
-                    preview_digest=preview.digest,
-                    model=model,
-                    profile=settings.profile,
-                    requires=cast(JsonValue, settings.facts().get("requires")),
-                    thread_mode=settings.thread_mode,
-                    effort=settings.effort,
-                    hosts=settings.host_rule,
-                )
+                revision = await agent_backends.save_revision(session, planned)
             except IntegrityError:
                 raise AgentBackendRefused("stale_revision") from None
             await security_audit.append_event(
@@ -2129,8 +2167,8 @@ class AgentBackendService:
                 outcome="allowed",
                 reason="completed"
                 + (
-                    "; declared_drops=" + ",".join(preview.declared_drops)
-                    if preview.declared_drops
+                    "; declared_drops=" + ",".join(previews[0].declared_drops)
+                    if previews[0].declared_drops
                     else ""
                 ),
                 scope=f"agent_backend:{agent.agent_id}:{revision.local}",
