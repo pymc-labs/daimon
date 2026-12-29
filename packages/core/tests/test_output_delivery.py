@@ -11,7 +11,7 @@ from __future__ import annotations
 import ast
 import re
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -46,15 +46,6 @@ from mux.testing.drivers.anthropic.ma import (
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 8, 25, 12, 0, 0, tzinfo=UTC)
-
-
-@pytest.fixture(scope="module", autouse=True)
-def production_poll_schedule() -> Iterator[None]:
-    """These tests record poll delays without sleeping and check the shipped cadence."""
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(output_delivery, "_POLL_DELAYS_S", (0.0, 2.0, 4.0, 8.0))
-        patch.setattr(output_delivery, "_MIN_SETTLE_S", 6.0)
-        yield
 
 
 def test_chat_skip_notice_names_one_link_and_the_gemini_file_cap() -> None:

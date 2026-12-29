@@ -57,6 +57,7 @@ from daimon.core.turn_queue import TurnQueue
 from daimon.testing import build_turn_router
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_ledger_entry, make_tenant
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.settings_mock import PLAIN_CARDS, mock_settings, with_open_workspace_list
 from daimon.testing.turn_router import AGENT_TEXT
@@ -447,11 +448,11 @@ async def test_concurrent_dm_claims_serialize_and_wrong_owner_has_no_route(
 
 
 async def test_a_dm_turn_whose_owner_fence_drops_stops_instead_of_running_on(
-    db_session, db_session_factory, monkeypatch
+    db_session, db_session_factory, monkeypatch, short_time_limit
 ):
     """A dropped fence connection cancels the turn's body and fails it as interrupted."""
     _tenant, deps, *_ = await _setup(db_session, db_session_factory)
-    monkeypatch.setattr(core_direct_messages, "_FENCE_CHECK_S", 0.05)
+    short_time_limit(core_direct_messages, "_FENCE_CHECK_S", 0.05)
     ran_on = False
     with pytest.raises(core_direct_messages.DirectMessageClaimLost):
         async with core_direct_messages.owner_dm_turn(
@@ -461,19 +462,19 @@ async def test_a_dm_turn_whose_owner_fence_drops_stops_instead_of_running_on(
                 await session.execute(
                     sql_text("SELECT pg_terminate_backend(:pid)"), {"pid": fence.pid}
                 )
-            await asyncio.sleep(10)
+            await asyncio.Event().wait()
             ran_on = True
     assert fence.lost.is_set(), "the holder noticed its fence is gone"
     assert not ran_on, "the body was cancelled, not left running"
 
 
 async def test_a_waiting_dm_turn_takes_over_once_the_holder_loses_its_fence(
-    db_session, db_session_factory, monkeypatch
+    db_session, db_session_factory, monkeypatch, short_time_limit
 ):
     """The waiter claims over the stopped holder, whose finish and delivery are refused."""
     tenant, deps, admission, *_ = await _setup(db_session, db_session_factory)
     route = await _start(tenant, deps, admission)
-    monkeypatch.setattr(core_direct_messages, "_FENCE_CHECK_S", 0.05)
+    short_time_limit(core_direct_messages, "_FENCE_CHECK_S", 0.05)
     turn = functools.partial(
         core_direct_messages.owner_dm_turn, deps, platform="discord", owner="42"
     )
@@ -503,8 +504,9 @@ async def test_a_waiting_dm_turn_takes_over_once_the_holder_loses_its_fence(
                 await session.execute(
                     sql_text("SELECT pg_terminate_backend(:pid)"), {"pid": held.pid}
                 )
-            await asyncio.sleep(10)
-    taken = await asyncio.wait_for(waiting, 5)
+            await asyncio.Event().wait()
+    async with hang_limit("the waiting direct message turn"):
+        taken = await waiting
     assert taken is not None and superseded is not None, "both messages are claimed"
     assert taken.claimed_at != superseded.claimed_at, "the waiter holds its own claim"
     async with db_session_factory.begin() as session:

@@ -1981,9 +1981,6 @@ async def test_door_handler_bounds_the_entire_request(
     case,
     reason,
 ):
-    # This fake clock crosses the shipped twenty-second authority window.
-    monkeypatch.setattr(door_relay, "FACTS_WAIT_S", 20.0)
-    monkeypatch.setattr(door_decision, "FACTS_WAIT_S", 20.0)
     setup = read_setup
     loop = asyncio.get_running_loop()
     now = 49.0
@@ -2095,9 +2092,6 @@ async def test_door_handler_bounds_the_entire_request(
 async def test_signed_read_reply_after_signing_deadline(
     signed_call, read_setup, wire, monkeypatch, expected, released
 ):
-    # The receiver crosses the shipped twenty-second read window without waiting.
-    monkeypatch.setattr(door_relay, "FACTS_WAIT_S", 20.0)
-    monkeypatch.setattr(door_decision, "FACTS_WAIT_S", 20.0)
     now = 100.0
     monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
     monkeypatch.setattr(door_routine, "database_clock", read_setup.clock.read)
@@ -2678,7 +2672,9 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
         ("batch-reversed", True),
     ],
 )
-async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_tools):
+async def test_room_write_from_mention_to_relay(
+    read_setup, wire, action, own_tools, approval_card_work_budget
+):
     from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
     from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier

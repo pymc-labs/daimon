@@ -14,6 +14,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from daimon.core.authz import Subject
 from daimon.core.context_provider import (
+    DETACHED_CALL_TIMEOUT_SECONDS,
     MAX_DETACHED_CALLS,
     ContextProviders,
     ContextRequest,
@@ -1198,10 +1199,7 @@ async def test_mcp_reuses_one_client_and_passes_independent_http_timeout(monkeyp
                 REQUEST,
             )
             assert provider.client is client
-            assert (
-                requests[-1].extensions["timeout"]["read"]
-                == context_module.DETACHED_CALL_TIMEOUT_SECONDS
-            )
+            assert requests[-1].extensions["timeout"]["read"] == DETACHED_CALL_TIMEOUT_SECONDS
         assert len(requests) == 2
         assert not client.follow_redirects
     finally:

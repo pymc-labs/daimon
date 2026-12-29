@@ -1,274 +1,181 @@
-"""Every live source time limit must have an explicit test policy or exception."""
+"""Tests shorten registered production limits only through the shared fixture."""
 
 from __future__ import annotations
 
 import ast
-import inspect
-import re
+import importlib
 from pathlib import Path
 
 import pytest
-from daimon.testing.time_limits import (
-    ALIASES,
-    CAPTURED_DEFAULTS,
-    EXCEPTIONS,
-    LIMITS,
-    LONG_SECONDS,
-    REAL_VALUE_EXCEPTIONS,
-    SHORT_SECONDS,
-)
-
-pytest_plugins = ["pytester"]
+from daimon.testing.time_limits import ALIASES, DEFAULTS, LIMITS, shorten_time_limit
 
 ROOT = Path(__file__).resolve().parents[3]
-SOURCE = (
-    *(ROOT / "packages/core/daimon/core").rglob("*.py"),
-    *(ROOT / "packages/adapters").glob("*/daimon/**/*.py"),
+TEST_TREES = (ROOT / "packages", ROOT / "tests")
+SOURCE_TREES = (
+    ROOT / "packages/core/daimon/core",
+    ROOT / "packages/adapters",
 )
-TIME_WORDS = (
-    "TIMEOUT",
-    "BUDGET",
-    "INTERVAL",
-    "QUIET",
-    "POLL",
-    "RETRY",
-    "WAIT",
-    "DELAY",
-    "GRACE",
-    "DEBOUNCE",
-    "SETTLE",
-    "DRAIN",
-    "WINDOW",
-    "FENCE",
-    "CHECK",
-    "GAP",
-    "CEILING",
-    "FOR",
-    "SLEEP",
-    "TTL",
-    "KEEPALIVE",
-)
-STRING_TIME_WORDS = ("TIMEOUT", "WAIT", "LOCK", "INTERVAL", "POLL", "RETRY", "DELAY", "KEEPALIVE")
-WAIT_CALLS = ("timeout", "wait_for", "sleep", "wait", "timeout_at", "wait_for_completion")
-# This test file records the shipped cadence with an injected, non-waiting sleep.
-REAL_VALUE_TESTS = {
-    (
-        "daimon.core.stores.audience_facts",
-        "FACTS_WAIT_S",
-    ): "packages/adapters/mcp/tests/test_personal_decision.py",
-    (
-        "daimon.core.discord_admission",
-        "_SCAN_S",
-    ): "packages/adapters/mcp/tests/test_personal_decision.py",
-    (
-        "daimon.core.fire.failure",
-        "FIRE_ERROR_WRITE_TIMEOUT_S",
-    ): "packages/adapters/mcp/tests/tools/test_routine_run.py",
-    ("daimon.core.db", "_ROLE_TIMEOUTS"): "packages/core/tests/test_db_timeouts.py",
-    (
-        "daimon.adapters.discord.room_write_approval",
-        "_EDIT_RETRY_DELAYS_S",
-    ): "packages/adapters/discord/tests/test_room_write_approval.py",
-    (
-        "daimon.adapters.mcp.door_write_transport",
-        "_IO_SECONDS",
-    ): "packages/adapters/mcp/tests/test_door_write_transport.py",
-    (
-        "daimon.core.output_delivery",
-        "_POLL_DELAYS_S",
-    ): "packages/core/tests/test_output_delivery.py",
-    ("daimon.core.output_delivery", "_MIN_SETTLE_S"): "packages/core/tests/test_output_delivery.py",
-    (
-        "daimon.core.place_decision",
-        "SWITCH_STATEMENT_TIMEOUT_MS",
-    ): "packages/adapters/mcp/tests/test_identity_relay_callers.py",
-    (
-        "daimon.core.turn.lifecycle",
-        "CLEANUP_BUDGET_S",
-    ): "packages/testing/daimon/testing/coordination.py",
+PRODUCTION_VALUES = {
+    ("daimon.core.direct_messages", "_FENCE_CHECK_S"): 15.0,
+    ("daimon.adapters.discord.room_write_approval", "_EDIT_BUDGET_S"): 2.0,
+    ("daimon.adapters.mcp.door_write_transport", "_IO_SECONDS"): 30.0,
 }
 
 
-def _duration_literal(value: ast.expr) -> bool:
-    if isinstance(value, ast.Name):
-        return True  # A dictionary can reuse another module constant.
-    if isinstance(value, ast.Dict):
-        return bool(value.values) and all(_duration_literal(item) for item in value.values)
-    return isinstance(value, ast.Constant) and (
-        isinstance(value.value, (int, float))
-        or isinstance(value.value, str)
-        and re.fullmatch(r"\d+(?:\.\d+)?(?:ms|s|m|h)?", value.value) is not None
-    )
+def _direct_patch(call: ast.Call) -> tuple[ast.expr, ast.expr] | None:
+    """Return the name and replacement from monkeypatch or mock.patch."""
+    name: ast.expr | None = None
+    value: ast.expr | None = None
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "setattr":
+        if len(call.args) >= 3:
+            name, value = call.args[1:3]
+        elif len(call.args) == 2:
+            name, value = call.args
+    elif (
+        isinstance(call.func, ast.Attribute) and call.func.attr == "object" and len(call.args) >= 2
+    ):
+        name = call.args[1]
+        value = call.args[2] if len(call.args) >= 3 else None
+    elif (
+        (isinstance(call.func, ast.Attribute) and call.func.attr == "patch")
+        or (isinstance(call.func, ast.Name) and call.func.id == "patch")
+    ) and call.args:
+        name = call.args[0]
+        value = call.args[1] if len(call.args) >= 2 else None
+    if value is None:
+        value = next((kw.value for kw in call.keywords if kw.arg == "new"), None)
+    return (name, value) if name is not None and value is not None else None
 
 
-def _named_time_limits() -> tuple[
-    dict[tuple[str, str], str],
-    dict[tuple[str, str], tuple[str, str]],
-    set[tuple[str, str, str, str]],
-]:
-    found: dict[tuple[str, str], str] = {}
-    aliases: dict[tuple[str, str], tuple[str, str]] = {}
-    defaults: set[tuple[str, str, str, str]] = set()
-    for path in SOURCE:
-        tree = ast.parse(path.read_text())
-        module = "daimon." + str(path).split("/daimon/", 1)[1][:-3].replace("/", ".")
-        module = module.removesuffix(".__init__")
-        all_constants: dict[str, str] = {}
-        for node in tree.body:
-            if isinstance(node, ast.ImportFrom) and node.module:
-                imported = node.module
-                if node.level:
-                    parts = module.split(".")[:-1]
-                    imported = ".".join(parts[: len(parts) - node.level + 1] + [imported])
-                for alias in node.names:
-                    source = (imported, alias.name)
-                    if source in LIMITS:
-                        aliases[module, alias.asname or alias.name] = source
+def _shorter_direct_patches() -> list[str]:
+    """Find direct monkeypatch/mock.patch calls that shorten a registered limit."""
+    original = {key: getattr(importlib.import_module(key[0]), key[1]) for key in LIMITS}
+    by_name = {name: value for (_, name), value in original.items()}
+    violations: list[str] = []
+    for root in TEST_TREES:
+        for path in root.rglob("*.py"):
+            if "tests" not in path.parts or path.name == "test_time_limits_contract.py":
                 continue
-            if isinstance(node, ast.Assign):
-                targets, value = node.targets, node.value
-            elif isinstance(node, ast.AnnAssign):
-                targets, value = (node.target,), node.value
-            else:
+            source = path.read_text()
+            if not any(name in source for name in by_name):
                 continue
-            if value is None:
-                continue
-            for target in targets:
-                if not isinstance(target, ast.Name) or not target.id.isupper():
+            tree = ast.parse(source)
+            for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+                patched = _direct_patch(call)
+                if patched is None:
                     continue
-                name = target.id
+                name, value = patched
+                if not isinstance(name, ast.Constant) or not isinstance(name.value, str):
+                    continue
+                target = name.value.rsplit(".", 1)[-1]
+                if target not in by_name:
+                    continue
                 if (
                     isinstance(value, ast.Constant)
-                    and isinstance(value.value, str)
-                    and not (
-                        name.endswith(("_S", "_SECONDS", "_MS"))
-                        or any(word in name for word in STRING_TIME_WORDS)
-                    )
+                    and isinstance(value.value, (int, float))
+                    and value.value < by_name[target]
                 ):
-                    continue
-                if isinstance(value, (ast.Constant, ast.Dict)) and not _duration_literal(value):
-                    continue
-                if isinstance(value, ast.Call) and "timedelta" not in ast.unparse(value.func):
-                    continue
-                if isinstance(value, ast.Tuple) and not all(
-                    isinstance(item, ast.Constant) and isinstance(item.value, (int, float))
-                    for item in value.elts
-                ):
-                    continue
-                if not isinstance(
-                    value,
-                    (
-                        ast.Constant,
-                        ast.Call,
-                        ast.BinOp,
-                        ast.Tuple,
-                        ast.UnaryOp,
-                        ast.Name,
-                        ast.Attribute,
-                        ast.Dict,
-                    ),
-                ):
-                    continue
-                location = f"{path.relative_to(ROOT)}:{node.lineno}"
-                all_constants[name] = location
-                if name.endswith(("_S", "_SECONDS", "_MS")) or any(
-                    word in name for word in TIME_WORDS
-                ):
-                    found[module, name] = location
+                    violations.append(f"{path.relative_to(ROOT)}:{call.lineno} {target}")
+    return violations
 
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            called = (
-                node.func.attr
-                if isinstance(node.func, ast.Attribute)
-                else (node.func.id if isinstance(node.func, ast.Name) else None)
-            )
-            if called not in WAIT_CALLS:
-                continue
-            for name in {item.id for item in ast.walk(node) if isinstance(item, ast.Name)}:
-                if name in all_constants:
-                    found[module, name] = all_constants[name]
 
-        def scan_defaults(
-            body: list[ast.stmt], qualname: str = "", module_name: str = module
-        ) -> None:
-            for node in body:
-                if isinstance(node, ast.ClassDef):
-                    scan_defaults(node.body, qualname + node.name + ".", module_name)
+def test_registered_limits_are_shortened_only_through_the_shared_fixture() -> None:
+    assert _shorter_direct_patches() == []
+
+
+def test_unrequested_limits_keep_their_production_values() -> None:
+    assert PRODUCTION_VALUES.keys() == LIMITS
+    for (module_name, name), expected in PRODUCTION_VALUES.items():
+        module = importlib.import_module(module_name)
+        assert getattr(module, name) == expected
+
+
+def test_registered_import_captures_are_accounted_for() -> None:
+    """A new by-value import must be patched by the opt-in helper too."""
+    found: dict[tuple[str, str], tuple[str, str]] = {}
+    defaults: dict[tuple[str, str, str], tuple[str, str]] = {}
+    class_fields: list[str] = []
+    for root in SOURCE_TREES:
+        for path in root.rglob("*.py"):
+            if "/daimon/" not in str(path):
+                continue
+            source = path.read_text()
+            if not any(name in source for _, name in LIMITS):
+                continue
+            module_name = "daimon." + str(path).split("/daimon/", 1)[1][:-3].replace("/", ".")
+            names = {name for owner, name in LIMITS if owner == module_name}
+            for node in ast.walk(ast.parse(source)):
+                if isinstance(node, ast.ImportFrom) and node.module is not None:
+                    for alias in node.names:
+                        imported = (node.module, alias.name)
+                        if imported in LIMITS:
+                            found[module_name, alias.asname or alias.name] = imported
                 elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    if node.args.defaults:
-                        args = node.args.posonlyargs + node.args.args
-                        for param, value in zip(
-                            args[-len(node.args.defaults) :], node.args.defaults, strict=True
-                        ):
-                            for item in ast.walk(value):
-                                if isinstance(item, ast.Name) and (module_name, item.id) in LIMITS:
-                                    assert isinstance(value, ast.Name), (
-                                        f"Derived default: {module_name}.{node.name}"
-                                    )
-                                    defaults.add(
-                                        (module_name, qualname + node.name, param.arg, item.id)
-                                    )
-                    for param, value in zip(
-                        node.args.kwonlyargs, node.args.kw_defaults, strict=True
-                    ):
-                        if value is None:
-                            continue
-                        for item in ast.walk(value):
-                            if isinstance(item, ast.Name) and (module_name, item.id) in LIMITS:
-                                assert isinstance(value, ast.Name), (
-                                    f"Derived default: {module_name}.{node.name}"
-                                )
-                                defaults.add(
-                                    (module_name, qualname + node.name, param.arg, item.id)
-                                )
+                    args = node.args.posonlyargs + node.args.args
+                    bound = (
+                        list(zip(args[-len(node.args.defaults) :], node.args.defaults, strict=True))
+                        if node.args.defaults
+                        else []
+                    )
+                    bound += [
+                        (arg, value)
+                        for arg, value in zip(
+                            node.args.kwonlyargs, node.args.kw_defaults, strict=True
+                        )
+                        if value is not None
+                    ]
+                    for arg, value in bound:
+                        if isinstance(value, ast.Name) and value.id in names:
+                            defaults[module_name, node.name, arg.arg] = (module_name, value.id)
+                elif isinstance(node, ast.ClassDef):
+                    for field in node.body:
+                        value = (
+                            field.value if isinstance(field, (ast.Assign, ast.AnnAssign)) else None
+                        )
+                        if isinstance(value, ast.Name) and value.id in names:
+                            class_fields.append(f"{module_name}.{node.name}:{field.lineno}")
+    assert found == ALIASES
+    assert defaults == DEFAULTS
+    assert class_fields == []
+    test_imports: list[str] = []
+    for root in TEST_TREES:
+        for path in root.rglob("*.py"):
+            if "tests" not in path.parts:
+                continue
+            source = path.read_text()
+            if not any(name in source for _, name in LIMITS):
+                continue
+            for node in ast.walk(ast.parse(source)):
+                if isinstance(node, ast.ImportFrom) and node.module is not None:
+                    for alias in node.names:
+                        if (node.module, alias.name) in LIMITS:
+                            test_imports.append(f"{path.relative_to(ROOT)}:{node.lineno}")
+    assert test_imports == []
 
-        scan_defaults(tree.body)
-    return found, aliases, defaults
 
-
-def test_every_source_time_limit_has_a_test_policy_or_exception() -> None:
-    found, aliases, defaults = _named_time_limits()
-    registered = set(LIMITS)
-    assert not registered & EXCEPTIONS
-    assert set(REAL_VALUE_EXCEPTIONS) <= EXCEPTIONS
-    assert set(REAL_VALUE_TESTS) <= registered
-    assert registered | EXCEPTIONS == set(found), (
-        "Unclassified source limits: "
-        f"{[(key, found[key]) for key in sorted(set(found) - registered - EXCEPTIONS)]}; "
-        f"stale entries: {sorted((registered | EXCEPTIONS) - set(found))}"
+def test_shortening_restores_the_owner_and_import_time_default() -> None:
+    module = importlib.import_module("daimon.adapters.mcp.door_write_transport")
+    original = module._IO_SECONDS  # pyright: ignore[reportPrivateUsage]
+    captured = module.exchange_guarded.__kwdefaults__["io_seconds"]
+    assert captured == original
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        shorten_time_limit(monkeypatch, module, "_IO_SECONDS", 0.02)
+        assert module._IO_SECONDS == 0.02  # pyright: ignore[reportPrivateUsage]
+        assert module.exchange_guarded.__kwdefaults__["io_seconds"] == 0.02
+    assert original == module._IO_SECONDS  # pyright: ignore[reportPrivateUsage]
+    assert module.exchange_guarded.__kwdefaults__["io_seconds"] == original
+    assert DEFAULTS[(module.__name__, "exchange_guarded", "io_seconds")] == (
+        module.__name__,
+        "_IO_SECONDS",
     )
-    assert aliases == ALIASES
-    assert defaults == set(CAPTURED_DEFAULTS)
 
 
-def test_live_budgets_are_long_and_poll_intervals_short() -> None:
-    assert LONG_SECONDS >= 60
-    assert SHORT_SECONDS <= 0.01
-
-
-def test_loaded_source_uses_test_budgets_and_intervals() -> None:
-    from daimon.adapters.discord import room_write_approval
-    from daimon.core import company_data_calls, compute_sessions, db, door_decision, erasure, purge
-    from daimon.core.stores import audience_facts, discord_admission_kv
-
-    budget = discord_admission_kv._DB_STEP_S  # pyright: ignore[reportPrivateUsage]
-    assert isinstance(budget, (int, float)) and budget >= LONG_SECONDS
-    assert room_write_approval._EDIT_BUDGET_S >= LONG_SECONDS  # pyright: ignore[reportPrivateUsage]
-    assert door_decision.FACTS_WAIT_S == audience_facts.FACTS_WAIT_S  # pyright: ignore[reportPrivateImportUsage]
-    polls = compute_sessions._INLINE_POLLS  # pyright: ignore[reportPrivateUsage]
-    assert isinstance(polls, tuple) and max(polls) <= SHORT_SECONDS
-    gather = inspect.signature(company_data_calls.CallLog.__init__).parameters["gather_s"].default
-    assert isinstance(gather, (int, float)) and gather >= LONG_SECONDS
-    assert int(db._WRITER_TIMEOUTS["lock_timeout"]) >= LONG_SECONDS * 1_000  # pyright: ignore[reportPrivateUsage]
-    assert db._ROLE_TIMEOUTS["advisory_lock"]["statement_timeout"] == "0"  # pyright: ignore[reportPrivateUsage]
-    assert purge.PURGE_LOCK_TIMEOUT == erasure.PURGE_LOCK_TIMEOUT  # pyright: ignore[reportPrivateImportUsage]
-
-
-def test_nested_pytest_keeps_the_outer_test_policy(pytester: pytest.Pytester) -> None:
-    pytester.makepyfile("def test_nested(): pass")  # pyright: ignore[reportUnknownMemberType]
-    pytester.runpytest_inprocess("-q", "-p", "no:xdist").assert_outcomes(passed=1)
-    from daimon.core.stores import discord_admission_kv
-
-    assert discord_admission_kv._DB_STEP_S >= LONG_SECONDS  # pyright: ignore[reportPrivateUsage]
+def test_shortening_rejects_longer_and_unregistered_values() -> None:
+    module = importlib.import_module("daimon.core.direct_messages")
+    original = module._FENCE_CHECK_S  # pyright: ignore[reportPrivateUsage]
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        with pytest.raises(ValueError, match="shorter"):
+            shorten_time_limit(monkeypatch, module, "_FENCE_CHECK_S", original + 1)
+        with pytest.raises(ValueError, match="Unregistered"):
+            shorten_time_limit(monkeypatch, module, "NOT_REGISTERED", 0.1)
+    assert original == module._FENCE_CHECK_S  # pyright: ignore[reportPrivateUsage]

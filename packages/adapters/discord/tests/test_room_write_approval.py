@@ -202,9 +202,8 @@ class PrivateTransport(DiscordTransport, discord.DMChannel):
 
 
 @pytest.fixture
-async def card_case(db_committing_engine, db_clean, request, monkeypatch):
+async def card_case(db_committing_engine, db_clean, request, approval_card_work_budget):
     # These card tests exercise the database outcome, not the live edit deadline.
-    monkeypatch.setattr(approval_module, "_EDIT_BUDGET_S", 60.0)
     mode = getattr(request, "param", None)
     private = mode == "private"
     thread = "dm:chat" if private else "22"

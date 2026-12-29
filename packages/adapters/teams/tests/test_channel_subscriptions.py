@@ -16,7 +16,6 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 import structlog
-from daimon.adapters.teams import channel_subscriptions as channel_subscriptions_module
 from daimon.adapters.teams.admissions import HOLDING
 from daimon.adapters.teams.app import TeamsApp
 from daimon.adapters.teams.channel_subscriptions import (
@@ -26,6 +25,7 @@ from daimon.adapters.teams.channel_subscriptions import (
     NOTIFICATIONS_PATH,
     REFUSED_BACKOFF_S,
     RENEW_MARGIN,
+    RETRY_DELAY,
     ChannelSubscriptions,
     Deliver,
     SeenChannel,
@@ -319,12 +319,12 @@ def test_client_state_is_compared_against_its_hash() -> None:
 def test_renewal_is_due_a_margin_before_expiry_and_waits_out_a_retry() -> None:
     expiry = NOW + timedelta(days=3)
     assert renewal_due_at(expiry) == expiry - RENEW_MARGIN, "renewed a margin before expiry"
-    retry = expiry - RENEW_MARGIN + channel_subscriptions_module.RETRY_DELAY
+    retry = expiry - RENEW_MARGIN + RETRY_DELAY
     assert renewal_due_at(expiry, not_before=retry) == retry, "a failed renewal waits to retry"
     assert renewal_due_at(expiry, not_before=NOW) == expiry - RENEW_MARGIN, (
         "a retry floor already passed changes nothing"
     )
-    soon = NOW + channel_subscriptions_module.RETRY_DELAY
+    soon = NOW + RETRY_DELAY
     assert renewal_due_at(expiry, due_by=soon) == soon, "a failed recreation retries early"
     assert renewal_due_at(expiry, not_before=soon, due_by=NOW) == soon, (
         "but never before its retry floor"
@@ -661,7 +661,7 @@ async def test_a_failed_recreation_retries_after_the_retry_delay(
     assert await harness.row() is not None, "a transient failure keeps the row"
 
     del graph.status["POST"]
-    harness.now = NOW + channel_subscriptions_module.RETRY_DELAY
+    harness.now = NOW + RETRY_DELAY
     task = asyncio.create_task(harness.subscriptions.run())
     try:
         for _ in range(100):
@@ -697,7 +697,7 @@ async def test_a_failed_recreation_never_retries_over_another_process_replacemen
     assert bool(superseded) == (status == 409), "a 409 is logged as superseded"
 
     del graph.status["POST"]
-    harness.now = NOW + channel_subscriptions_module.RETRY_DELAY
+    harness.now = NOW + RETRY_DELAY
     task = asyncio.create_task(harness.subscriptions.run())
     try:
         await asyncio.sleep(0.2)

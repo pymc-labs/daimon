@@ -109,8 +109,6 @@ async def test_late_problem_report_after_scheduler_cancellation(
     db_session, pooled_sessionmaker, db_committing_engine, monkeypatch, case
 ):
     """Use a scheduler-issued identity and read committed state on fresh connections."""
-    # The intercepted timer records the shipped one-second cleanup budget.
-    monkeypatch.setattr(failure, "FIRE_ERROR_WRITE_TIMEOUT_S", 1.0)
     now = datetime(2026, 10, 26, 12, tzinfo=UTC)
     tenant = await make_tenant(db_session)
     routine = await make_routine(
