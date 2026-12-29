@@ -158,6 +158,11 @@ Make a change fundamental, not a patch. A special case, a retry, a sleep, a
 swallowed error or a flag placed around a fault leaves the fault in place. Find
 why it happens and remove that, even when it takes a larger change.
 
+Before you design a fundamental fix or a redesign, diagnose the class of
+problems. Find the other faults that share this one's cause, name that cause,
+and design for it. A fix designed from one symptom removes that symptom and
+leaves the rest.
+
 The one exception is a hotfix: something people use is broken now. Give the PR the
 `hotfix` label, keep the patch small, and name in its description the follow-up
 that removes the cause.
