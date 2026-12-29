@@ -11,10 +11,10 @@ import re
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import structlog
-from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import guild_admin_of
 from daimon.adapters.discord.posted_controls.edit import edit_posted_card
 from daimon.adapters.discord.posted_controls.view import build_card_view
+from daimon.adapters.discord.press import tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.connections import chat_cards, connect
 from daimon.core.connections.model import Refused
@@ -30,13 +30,6 @@ if TYPE_CHECKING:
 log = structlog.get_logger()
 
 _NONE = discord.AllowedMentions.none()
-
-
-async def _say(interaction: discord.Interaction, text: str) -> None:
-    if interaction.response.is_done():
-        await interaction.followup.send(view=notice_card(text), ephemeral=True)
-    else:
-        await interaction.response.send_message(view=notice_card(text), ephemeral=True)
 
 
 async def _presser(
@@ -68,7 +61,8 @@ async def retire_lapsed_sign_ins(client: discord.Client, runtime: DiscordRuntime
 
 
 async def press_card(interaction: discord.Interaction, custom_id: str) -> None:
-    """A press on the card, answered on it; a refusal is shown to the presser alone."""
+    """A press on the card, answered on it; a refusal is a line under it (in a server, a notice
+    only the presser sees)."""
     bot = cast("DaimonBot", interaction.client)
     runtime = bot.runtime
     try:
@@ -82,17 +76,17 @@ async def press_card(interaction: discord.Interaction, custom_id: str) -> None:
         deps = runtime.connections
         presser = None if deps is None else await _presser(interaction, runtime, custom_id)
         if deps is None or presser is None:
-            await _say(interaction, chat_cards.UNAVAILABLE)
+            await tell_presser(interaction, chat_cards.UNAVAILABLE)
             return
         pressed = await chat_cards.press(deps, runtime.settings, presser, custom_id)
     except Exception:
         # Boundary: a failed press must answer the presser, not leave the click hanging.
         log.exception("connection.card_press_failed", custom_id=custom_id)
-        await _say(interaction, chat_cards.UNAVAILABLE)
+        await tell_presser(interaction, chat_cards.UNAVAILABLE)
         return
     try:
         if isinstance(pressed, Refused):
-            await _say(interaction, pressed.text)
+            await tell_presser(interaction, pressed.text)
         else:
             await interaction.edit_original_response(
                 view=build_card_view(pressed), allowed_mentions=_NONE

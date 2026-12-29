@@ -88,6 +88,7 @@ from daimon.adapters.discord.errors import (
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle, SendFn
 from daimon.adapters.discord.outsiders import is_public_thread
 from daimon.adapters.discord.post_transport import DiscordPostTransport
+from daimon.adapters.discord.press import tell_expired, tell_presser
 from daimon.adapters.discord.provider_actions import (
     discord_provider_action_hook,
     provider_action_options,
@@ -104,7 +105,6 @@ from daimon.adapters.discord.wizard import (
     _authorize_tap,  # pyright: ignore[reportPrivateUsage]  # shared requester-only gate the sibling dispatch classes use -- reused verbatim so authorization logic exists in exactly one place
     _load_row,  # pyright: ignore[reportPrivateUsage]  # shared row loader the sibling dispatch classes use -- reused verbatim
     _reconstruct_row,  # pyright: ignore[reportPrivateUsage]
-    _reply_or_followup,  # pyright: ignore[reportPrivateUsage]  # shared is_done()-gated reply helper the sibling dispatch classes use -- reused verbatim
 )
 from daimon.adapters.discord.wizard_render import build_wizard_view
 from daimon.core.agent_identity import (
@@ -214,7 +214,7 @@ class WizardSubmitButton(
             # dynamic-item dispatch is an adapter boundary (see module docstring); discord.py's own
             # dispatcher swallows anything raised here
             _log.exception("wizard_submit.interaction_check_failed", err_type=type(err).__name__)
-            await _reply_or_followup(interaction, _CHECK_FAILED)
+            await tell_presser(interaction, _CHECK_FAILED)
             return False
 
     async def callback(  # type: ignore[override]  # see from_custom_id
@@ -255,7 +255,7 @@ class WizardSubmitButton(
                 # refusing here leaves the form intact and tappable once a
                 # fresh process picks it up. The mention path rejects the
                 # same way in `on_message`.
-                await _reply_or_followup(interaction, _DRAINING)
+                await tell_presser(interaction, _DRAINING)
                 return
 
             now = datetime.now(UTC)
@@ -288,7 +288,7 @@ class WizardSubmitButton(
                 # summary or display an abandoned row as submitted.
                 latest = await _load_row(bot, row.id)
                 if latest is None:
-                    await _reply_or_followup(interaction, "This form is no longer available.")
+                    await tell_presser(interaction, "This form is no longer available.")
                     return
                 displayed_state = WizardState(
                     short_id=latest.id,
@@ -300,7 +300,7 @@ class WizardSubmitButton(
                     displayed_state.status is WizardStatus.ABANDONED
                     or latest.expires_at <= datetime.now(UTC)
                 ):
-                    await _reply_or_followup(interaction, "This form has expired.")
+                    await tell_expired(interaction, "This form has expired.")
                     return
 
             # Collapse to the read-only, button-free summary regardless of
@@ -319,7 +319,7 @@ class WizardSubmitButton(
             # dynamic-item dispatch is an adapter boundary (see module docstring); discord.py's own
             # dispatcher swallows anything raised here
             _log.exception("wizard_submit.callback_failed", err_type=type(err).__name__)
-            await _reply_or_followup(interaction, _CALLBACK_FAILED)
+            await tell_presser(interaction, _CALLBACK_FAILED)
 
 
 async def _render_wizard_turn_error(

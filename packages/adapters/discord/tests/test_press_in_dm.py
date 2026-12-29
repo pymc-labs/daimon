@@ -2,52 +2,20 @@
 
 from __future__ import annotations
 
+import ast
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import daimon.adapters.discord as adapter
 import discord
 import pytest
 from daimon.adapters.discord.card import card_rows, card_view
 from daimon.adapters.discord.names import server_name
-from daimon.adapters.discord.press import acknowledge, tell_presser
+from daimon.adapters.discord.press import acknowledge, tell_expired, tell_presser
 from daimon.core.discord_card import component_text
 
-
-def posted(*, content: str = "", view: discord.ui.LayoutView | discord.ui.View | None = None):
-    """The message as discord.py reads it back from Discord."""
-    card = isinstance(view, discord.ui.LayoutView)
-    return discord.Message(
-        state=MagicMock(),
-        channel=MagicMock(spec=discord.DMChannel, id=555),
-        data={
-            "id": "888",
-            "channel_id": "555",
-            "type": 0,
-            "content": content,
-            "flags": 1 << 15 if card else 0,
-            "components": [] if view is None else view.to_components(),
-            "author": {"id": "1", "username": "daimon", "discriminator": "0", "avatar": None},
-            "attachments": [],
-            "embeds": [],
-            "mentions": [],
-            "mention_roles": [],
-            "mention_everyone": False,
-            "pinned": False,
-            "tts": False,
-            "timestamp": "2026-12-29T15:00:00+00:00",
-            "edited_timestamp": None,
-        },
-    )
-
-
-def press(message, *, guild_id=None, acknowledged=False):
-    it = MagicMock(spec=discord.Interaction, guild_id=guild_id, message=message)
-    it.response.is_done = MagicMock(return_value=acknowledged)
-    for call in ("defer", "send_message", "edit_message"):
-        setattr(it.response, call, AsyncMock())
-    it.edit_original_response = AsyncMock()
-    it.followup.send = AsyncMock()
-    return it
+from .shared_fakes import posted, press
 
 
 def approval():
@@ -91,6 +59,43 @@ async def test_a_plain_message_in_a_dm_takes_the_line_and_only_the_last_one() ->
     )
 
 
+async def test_a_finished_form_says_so_and_the_message_loses_its_buttons() -> None:
+    card = press(posted(view=approval()))
+    await tell_presser(card, "Thanks for the feedback.", done=True)
+    view = card.response.edit_message.await_args.kwargs["view"]
+    assert component_text(view.to_components()) == ["Delete the file?", "Thanks for the feedback."]
+    assert not [i for i in view.walk_children() if isinstance(i, discord.ui.Button)]
+
+    plain = press(posted(content="## Send the report?"))
+    await tell_presser(plain, "Sent.", done=True)
+    assert plain.response.edit_message.await_args.kwargs["view"] is None
+
+
+async def test_a_press_that_redrew_the_card_puts_the_line_under_the_new_one() -> None:
+    old = approval()
+    redrawn = card_view("Delete the other file?")
+    it = press(posted(view=old), acknowledged=True)
+    it.original_response = AsyncMock(return_value=posted(view=redrawn))
+    await tell_presser(it, "That didn't work.", fresh=True)
+    view = it.edit_original_response.await_args.kwargs["view"]
+    assert component_text(view.to_components()) == ["Delete the other file?", "That didn't work."]
+
+
+async def test_a_question_that_ran_out_of_time_says_so_in_a_dm_and_not_in_a_server() -> None:
+    dm = press(posted(view=approval()))
+    await tell_expired(dm, "This request has ended.")
+    view = dm.response.edit_message.await_args.kwargs["view"]
+    assert component_text(view.to_components()) == [
+        "Delete the file?",
+        "**Not answered in time.**\nAsk again if it still matters.",
+    ]
+    assert not [i for i in view.walk_children() if isinstance(i, discord.ui.Button)]
+
+    server = press(posted(view=approval()), guild_id=77)
+    await tell_expired(server, "This request has ended.")
+    assert server.response.send_message.await_args.kwargs["ephemeral"] is True
+
+
 @pytest.mark.parametrize("acknowledged", [False, True])
 async def test_a_server_press_and_a_command_get_a_private_notice(acknowledged) -> None:
     for message, guild_id in ((posted(view=approval()), 77), (None, None)):
@@ -125,3 +130,102 @@ def test_a_server_is_named_only_while_the_bot_is_in_it() -> None:
     assert server_name(client, "77") == "Acme"
     assert server_name(client, "78") is None
     assert server_name(client, "web") is None
+
+
+# --- every path a direct message can reach answers through press.py ---
+
+ADAPTER = Path(adapter.__file__).parent
+
+#: Modules a direct message never reaches: server commands, panels and staff controls.
+SERVER_ONLY = {
+    "agent_setup/": "/agent-setup is a server command",
+    "billing_panel/": "/billing is a server command",
+    "routines_panel/": "/routines is a server command",
+    "commands/agent_setup.py": "server command",
+    "commands/away.py": "server command",
+    "commands/billing.py": "server command",
+    "commands/github.py": "server command",
+    "commands/help.py": "server command",
+    "commands/here.py": "server command",
+    "commands/leads.py": "server command",
+    "commands/memory.py": "server command",
+    "commands/routines.py": "server command",
+    "commands/settings.py": "server command",
+    "commands/workflows.py": "server command",
+    "checks.py": "admin and server guards run on server commands and panels only",
+    "support_settle.py": "staff settle a request in the server's support channel",
+    "thread_handoff.py": "buttons of a server conversation thread",
+}
+
+#: (module, function) -> why an ephemeral message stays. A bare module is every call in it.
+ALLOWED: dict[tuple[str, str | None], str] = {
+    ("bot.py", "DaimonBot._tell_not_registered"): "a server the bot is not set up in",
+    ("commands/model.py", "ModelCog.model"): "slash command: nothing was pressed",
+    ("commands/share_secret.py", "reveal"): "a secret's value is shown once, to its reader",
+    ("commands/share_secret.py", "ShareSecretCog.share_secret"): "slash command refusal",
+    ("connection_forms.py", "_answer"): "the sign-in link is private to the person",
+    ("document_versions.py", "hand_back"): "server only: in a DM the file is a normal message",
+    ("github_connect_button.py", "GitHubConnectButton._reveal"): "private link with a token",
+    ("support_escalation.py", "SupportEscalateButton._open"): (
+        "the menu opens from an answer, which cannot become a menu; it goes by itself"
+    ),
+    ("tool_confirmation.py", "_ConfirmationView._on_details"): (
+        "details too long for the card stay in pages, as in a server"
+    ),
+    ("commands/direct_messages.py", None): "removed on merge",  # removed on merge
+    ("commands/cold_dm_views.py", None): "removed on merge",  # removed on merge
+    ("workflow_asks.py", None): "removed on merge",  # removed on merge
+    ("workflow_cards.py", None): "removed on merge",  # removed on merge
+    ("commands/privacy.py", None): "removed on merge",  # removed on merge
+    ("privacy_panel/cascade.py", None): "removed on merge",  # removed on merge
+    ("privacy_panel/modal.py", None): "removed on merge",  # removed on merge
+    ("privacy_panel/panel.py", None): "removed on merge",  # removed on merge
+}
+
+
+def ephemeral_calls() -> set[tuple[str, str]]:
+    """(module, function) of every call that sets `ephemeral` to anything but False."""
+    found: set[tuple[str, str]] = set()
+    for path in sorted(ADAPTER.rglob("*.py")):
+        module = path.relative_to(ADAPTER).as_posix()
+        if module == "press.py" or module.startswith(tuple(SERVER_ONLY)):
+            continue
+
+        def visit(node: ast.AST, scope: str, module: str = module) -> None:
+            for child in ast.iter_child_nodes(node):
+                inner = scope
+                if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                    inner = f"{scope}.{child.name}" if scope else child.name
+                if isinstance(child, ast.Call):
+                    for kw in child.keywords:
+                        if kw.arg == "ephemeral" and not (
+                            isinstance(kw.value, ast.Constant) and kw.value.value is False
+                        ):
+                            found.add((module, scope))
+                visit(child, inner)
+
+        visit(ast.parse(path.read_text()), "")
+    return found
+
+
+def test_a_dm_reaches_no_ephemeral_message_that_press_py_does_not_choose() -> None:
+    loose = {
+        call for call in ephemeral_calls() if call not in ALLOWED and (call[0], None) not in ALLOWED
+    }
+    assert not loose, (
+        f"use press.tell_presser or press.acknowledge, or list it with a reason: {loose}"
+    )
+
+
+def test_every_allowed_ephemeral_message_still_exists() -> None:
+    calls = ephemeral_calls()
+    gone = [
+        key
+        for key in ALLOWED
+        if not any(c == key or (key[1] is None and c[0] == key[0]) for c in calls)
+    ]
+    assert not gone, f"allowed but no longer ephemeral: {gone}"
+
+
+def test_every_server_only_module_exists() -> None:
+    assert [m for m in SERVER_ONLY if not (ADAPTER / m).exists()] == []

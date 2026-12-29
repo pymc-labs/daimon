@@ -157,9 +157,13 @@ async def test_confirmation_effects_match_recording(platform, scenario, monkeypa
                         side_effect=lambda *a, **kw: trace.append(_refusal(*a, **kw))
                     ),
                     edit_message=edit,
+                    is_done=lambda: False,
                 )
                 await posted[0]._settle(
-                    SimpleNamespace(user=SimpleNamespace(id=user), response=response), answer
+                    SimpleNamespace(
+                        user=SimpleNamespace(id=user), guild_id=1, message=None, response=response
+                    ),
+                    answer,
                 )
             elif platform == "slack":
                 await cards.handle_click(

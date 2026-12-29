@@ -11,13 +11,14 @@ from contextlib import suppress
 
 import structlog
 from daimon.adapters.discord.bot import admission_refusal_message
-from daimon.adapters.discord.card import card_rows, card_view, notice_card
+from daimon.adapters.discord.card import card_rows, card_view
 from daimon.adapters.discord.checks import is_platform_admin
 from daimon.adapters.discord.credential_modals import (
     _text_input_of,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.discord.credential_origin import is_credential_interaction_valid
 from daimon.adapters.discord.posted_controls import edit_posted_card
+from daimon.adapters.discord.press import acknowledge, pressed_in_dm, tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.connections import connect
 from daimon.core.connections.connect_card import key_note
@@ -38,10 +39,6 @@ def build_invite_card(text: str, url: str) -> discord.ui.LayoutView:
     """The sign-in notice with its link button inside the card."""
     button = discord.ui.Button[discord.ui.LayoutView](label=INVITE_BUTTON_LABEL, url=url)
     return card_view(text, controls=card_rows([button]), timeout=None)
-
-
-async def _say(interaction: discord.Interaction, text: str) -> None:
-    await interaction.followup.send(view=notice_card(text), ephemeral=True)
 
 
 async def _presser(
@@ -124,31 +121,34 @@ async def _answer(
     choice: str | None,
     key: str | None = None,
 ) -> None:
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    await acknowledge(interaction)
     if not is_credential_interaction_valid(interaction, row):
-        await _say(interaction, NO_LONGER_VALID_MESSAGE)
+        await tell_presser(interaction, NO_LONGER_VALID_MESSAGE)
         return
     if (deps := runtime.connections) is None:
-        await _say(interaction, connect.UNAVAILABLE)
+        await tell_presser(interaction, connect.UNAVAILABLE)
         return
     try:
         presser = await _presser(interaction, runtime, row)
         step = await connect.press(deps, presser, row.token, choice=choice, key=key)
     except AdmissionDenied as err:
-        await _say(interaction, admission_refusal_message(err.reason, runtime.settings, in_dm=True))
+        await tell_presser(
+            interaction, admission_refusal_message(err.reason, runtime.settings, in_dm=True)
+        )
         return
     except Exception as err:
         # Class name only: the exception may carry the submitted key.
         _log.warning("connection.form_press_failed", err_type=type(err).__name__)
-        await _say(interaction, connect.FAILED)
+        await tell_presser(interaction, connect.FAILED)
         return
     if step.row is not None:
         await edit_posted_card(interaction.client, row=step.row, state=step.state)
     if step.link is not None:
+        # A sign-in link is for the person alone and does not stay in the history.
         text = connect.LINK_FOR.format(server=row.target)
         await interaction.followup.send(view=build_invite_card(text, step.link), ephemeral=True)
     elif step.text:
-        await _say(interaction, step.text)
-    else:
+        await tell_presser(interaction, step.text, fresh=step.row is not None)
+    elif pressed_in_dm(interaction) is None:
         with suppress(discord.HTTPException):
             await interaction.delete_original_response()

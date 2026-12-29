@@ -15,11 +15,13 @@ import discord
 import httpx
 import pytest
 from daimon.adapters.discord.bot import DaimonBot
+from daimon.adapters.discord.card import card_view
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
 from daimon.adapters.discord.connection_cards import ConnectionCardControl, retire_lapsed_sign_ins
 from daimon.adapters.discord.connection_forms import ConnectionKeyModal
 from daimon.adapters.discord.credential_button import CredentialRequestButton
 from daimon.adapters.discord.posted_controls import build_card_view
+from daimon.adapters.discord.press import LINE_ID
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.tool_confirmation import discord_confirmation_hook
 from daimon.adapters.discord.workflow_cards import card_sender
@@ -88,6 +90,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import make_bot
+from .shared_fakes import posted
 
 _GUILD_ID = 111
 _AGENT = "agent_01Helper"
@@ -139,20 +142,25 @@ class Scene:
         interaction.user = user
         kinds = discord.InteractionType
         interaction.type = kinds.modal_submit if form else kinds.component
-        interaction.message = None if form else SimpleNamespace(id=444)
+        interaction.message = None if form else posted(view=card_view("The card"), id=444)
         interaction.channel_id = 333
         interaction.channel = MagicMock(spec=discord.Thread)
         interaction.channel.parent_id = 222
         if private is not None:
             interaction.guild_id = interaction.guild = None
+            # A form sent from the card's button still carries the card it came from.
+            interaction.message = posted(view=card_view("The card"), id=444)
             interaction.channel_id = private
             interaction.channel = MagicMock(spec=discord.DMChannel)
+        interaction.response.is_done = MagicMock(return_value=False)
         for sends in (
             interaction.response.defer,
             interaction.response.send_modal,
             interaction.response.send_message,
             interaction.followup.send,
             interaction.delete_original_response,
+            interaction.response.edit_message,
+            interaction.edit_original_response,
         ):
             sends.side_effect = AsyncMock()
         card = interaction.client.get_partial_messageable.return_value.get_partial_message
@@ -324,7 +332,25 @@ def _private(interaction: MagicMock) -> str:
         *interaction.followup.send.call_args_list,
     ]
     assert all(call.kwargs["ephemeral"] is True for call in sent)
-    return _shown(sent)
+    if interaction.guild_id is None:
+        # In a private chat the pressed message is the card itself: it is never deleted.
+        interaction.delete_original_response.assert_not_called()
+    return "\n".join([_shown(sent), *_lines(interaction)]).strip()
+
+
+def _lines(interaction: MagicMock) -> list[str]:
+    """The line a private chat's pressed message took, where a server gets a notice."""
+    edits = [
+        *interaction.response.edit_message.call_args_list,
+        *interaction.edit_original_response.call_args_list,
+    ]
+    return [
+        item.content
+        for call in edits
+        if isinstance(call.kwargs.get("view"), discord.ui.LayoutView)
+        for item in call.kwargs["view"].walk_children()
+        if isinstance(item, discord.ui.TextDisplay) and item.id == LINE_ID
+    ]
 
 
 @dataclass

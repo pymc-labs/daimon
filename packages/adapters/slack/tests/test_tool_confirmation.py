@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -127,6 +128,18 @@ async def test_the_requesters_approve_answers_approved_and_edits_the_card() -> N
         other_waiting.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await other_waiting
+
+
+async def test_a_card_in_a_direct_message_names_nobody() -> None:
+    for channel, named in (("C1", True), ("D1", False)):
+        cards, client = SlackConfirmationCards(), _client()
+        waiting, approve_id = await _post(cards, client, channel=channel)
+        posted = json.dumps(client.chat_postMessage.await_args.kwargs["attachments"])
+        assert ("<@U1>" in posted) is named, "only a shared room says who may answer"
+        await cards.handle_click(_click(approve_id, "U1"))
+        await asyncio.wait_for(waiting, timeout=1)
+        updated = json.dumps(client.chat_update.await_args.kwargs["attachments"])
+        assert ("<@U1>" in updated) is named, "or who answered"
 
 
 @pytest.mark.parametrize("choice", ["details", "always"])

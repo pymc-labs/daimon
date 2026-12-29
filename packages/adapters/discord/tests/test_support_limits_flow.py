@@ -46,6 +46,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
+from .shared_fakes import posted
+
 _GUILD = "111"
 _THREAD = "333"
 _ANSWER = "444"
@@ -152,12 +154,15 @@ def _interaction(bot: Any, *, user_id: int = 7, channel_id: int | None = None) -
     interaction.client = bot
     interaction.user.id = user_id
     interaction.user.mention = f"<@{user_id}>"
-    interaction.guild_id = None
+    interaction.guild_id = _GUILD
     interaction.channel_id = channel_id
     interaction.channel = MagicMock(spec=discord.TextChannel)
-    interaction.response.is_done = MagicMock(return_value=False)
+    answered: list[bool] = []
+    interaction.response.is_done = MagicMock(side_effect=lambda: bool(answered))
     for name in ("defer", "send_modal", "send_message"):
-        setattr(interaction.response, name, AsyncMock())
+        setattr(
+            interaction.response, name, AsyncMock(side_effect=lambda *a, **k: answered.append(True))
+        )
     interaction.followup.send = AsyncMock()
     interaction.edit_original_response = AsyncMock()
     return interaction
@@ -341,6 +346,28 @@ async def test_pick_when_option_has_steps_then_held_until_accepted_at_its_price(
     await view.children[0].callback(click)
     assert _said(click.followup.send) == f"Charged 1 credit. {CLIENT_NOT_NOTIFIED}", "accepted"
     assert "Charged 1 credit by <@8>" in click.edit_original_response.await_args.kwargs["content"]
+
+
+async def test_button_in_a_dm_turns_the_pressed_card_into_the_menu_naming_the_server(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """In a direct message the card that offered the menu becomes it, and names the server."""
+    await _seed(db_session_factory)
+    bot = _bot(db_session_factory)
+    bot.get_guild = MagicMock(return_value=SimpleNamespace(name="Acme"))
+    interaction = _interaction(bot)
+    interaction.guild_id = None
+    interaction.message = posted()
+    interaction.response.edit_message = AsyncMock()
+    await SupportEscalateButton(guild_id=_GUILD, channel_id=_THREAD, message_id=_ANSWER).callback(
+        interaction
+    )
+    interaction.response.defer.assert_not_awaited()
+    interaction.followup.send.assert_not_awaited()
+    view = interaction.response.edit_message.await_args.kwargs["view"]
+    assert " in Acme?" in "\n".join(_blocks(view)), "the menu names the answer's server"
+    (select,) = _controls(view)
+    assert select.custom_id == f"spm:{_GUILD}:{_THREAD}:{_ANSWER}"
 
 
 async def test_pick_when_the_menu_changed_then_options_changed(

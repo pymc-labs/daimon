@@ -153,7 +153,13 @@ class _Response:
     def is_done(self) -> bool:
         return self.done
 
-    async def send_message(self, *, view: discord.ui.LayoutView, ephemeral: bool) -> None:
+    async def send_message(
+        self,
+        *,
+        view: discord.ui.LayoutView,
+        ephemeral: bool,
+        allowed_mentions: discord.AllowedMentions | None = None,
+    ) -> None:
         self.sent.append((view, ephemeral))
         self.done = True
 

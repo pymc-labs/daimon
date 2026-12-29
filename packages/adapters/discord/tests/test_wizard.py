@@ -310,6 +310,31 @@ async def test_interaction_check_rejects_an_expired_row(
     assert "expired" in message
 
 
+async def test_an_expired_form_in_a_dm_says_so_on_the_form_and_loses_its_buttons(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.adapters.discord.card import card_rows, card_view
+
+    from .shared_fakes import posted
+
+    row = await _seed(db_session_factory, expires_at=datetime.now(UTC) - timedelta(minutes=1))
+    interaction = _interaction(user_id=_REQUESTER_ID, client=_fake_bot(db_session_factory))
+    form = card_view("Tell us about it", controls=card_rows([discord.ui.Button(label="Next")]))
+    interaction.guild_id, interaction.message = None, posted(view=form, id=int(_MESSAGE_ID))
+    item = await WizardNavButton.from_custom_id(
+        interaction, MagicMock(), _nav_match(row.id, "next")
+    )
+    assert await item.interaction_check(interaction) is False
+
+    interaction.followup.send.assert_not_awaited()
+    view = interaction.edit_original_response.await_args.kwargs["view"]
+    assert component_text(view.to_components()) == [
+        "Tell us about it",
+        "**Not answered in time.**\nAsk again if it still matters.",
+    ]
+    assert not [i for i in view.walk_children() if isinstance(i, discord.ui.Button)]
+
+
 # --- callback: transitions ----------------------------------------------------
 
 
