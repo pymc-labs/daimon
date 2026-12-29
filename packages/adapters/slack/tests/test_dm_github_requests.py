@@ -1,7 +1,7 @@
 """GitHub access requests, notices and queued work in a Slack direct message.
 
-Its conversation is no Slack thread, so nothing sent there may name one: Slack drops a message
-whose `thread_ts` it does not know. The rows and the agent's turns are real.
+Its conversation is no Slack thread, so nothing sent there may name one. The rows and the
+agent's turns are real.
 """
 
 # pyright: reportPrivateUsage=false
@@ -233,6 +233,14 @@ async def test_queued_work_runs_as_the_next_turn_of_the_direct_message(
     assert await chat.poll() == [ANSWER]
     [asked] = chat.rooms.asked()
     assert "fix the footer" in asked and await waiting(chat) == 0
+
+
+async def test_a_timer_answers_in_the_direct_message(scene: Scene) -> None:
+    chat = await _Private.of(scene)
+    await queued(chat, "timer")
+    said = "\n".join([*await chat.poll(), scene.card_now()])
+    assert ANSWER in said
+    assert len(chat.rooms.asked()) == 1 and await waiting(chat) == 0
 
 
 async def test_queued_work_the_ai_service_refuses_is_told_once_and_settled(scene: Scene) -> None:

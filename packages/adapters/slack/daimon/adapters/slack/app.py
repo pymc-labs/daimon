@@ -3706,6 +3706,7 @@ class SlackApp:
         standing = decide_requester_org(requester)
         role = Role.ADMIN if standing.is_admin else Role.USER
         in_dm = thread_id.startswith(DM_SCOPE_PREFIX)
+        thread_ts = real_thread_id(thread_id)  # none in a private chat
         follow_admission = await admit(
             self.runtime.turn_deps,
             tenant_id=tenant_id,
@@ -3765,7 +3766,7 @@ class SlackApp:
                 with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
                     await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
                         channel=channel,
-                        thread_ts=real_thread_id(thread_id),
+                        thread_ts=thread_ts,
                         **notice,
                     )
             else:
@@ -3826,7 +3827,7 @@ class SlackApp:
             render_tables=follow_admission.shown("table_rendering", "slack"),
             client=web_client,
             channel=channel,
-            thread_ts=thread_id,
+            thread_ts=thread_ts,
             cancel=follow_cancel,
             author_id=row.requester_external_user_id,
             requester_is_admin=follow_admission.is_admin,
@@ -3930,7 +3931,7 @@ class SlackApp:
                 render_tables=follow_admission.shown("table_rendering", "slack"),
                 client=web_client,
                 channel=channel,
-                thread_ts=thread_id,
+                thread_ts=thread_ts,
                 cancel=cancel,
                 author_id=row.requester_external_user_id,
                 requester_is_admin=follow_admission.is_admin,
@@ -4044,7 +4045,7 @@ class SlackApp:
                         account_id=follow_admission.account_id,
                         admission=follow_admission,
                         channel=channel,
-                        thread_ts=thread_id,
+                        thread_ts=thread_ts,
                         identity=follow_identity,
                         record_post=follow_lifecycle.record_post,
                     ),
@@ -4053,7 +4054,7 @@ class SlackApp:
                         lambda: self._provider_actions.hook(
                             web_client,
                             channel=channel,
-                            thread_ts=thread_id,
+                            thread_ts=thread_ts,
                             identity=follow_identity,
                             record_post=follow_lifecycle.record_post,
                         ),

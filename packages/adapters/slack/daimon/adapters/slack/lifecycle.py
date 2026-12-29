@@ -160,7 +160,7 @@ class SlackTurnLifecycle(OutputGate):
         *,
         client: AsyncWebClient,
         channel: str,
-        thread_ts: str,
+        thread_ts: str | None,
         cancel: asyncio.Event,
         author_id: str,
         requester_is_admin: bool = False,

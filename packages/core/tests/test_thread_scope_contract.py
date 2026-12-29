@@ -34,12 +34,6 @@ SERVER_ONLY = {
     ): "a watch in a direct message reports another way",
     ("discord", "workflow_delivery.py", "unremind"): "where the reminder was really sent",
     ("mcp", "watches.py", "require_delivery_allowed"): "a direct message is answered above",
-    ("slack", "boot_sweep.py", "_retire_orphan_row"): "the card of a turn in a channel's thread",
-    (
-        "slack",
-        "boot_sweep.py",
-        "recover_slack_card_intents",
-    ): "the card of a turn in a channel's thread",
     ("slack", "workflow_delivery.py", "refusal"): "a workflow's own channel or thread",
     (
         "slack",
