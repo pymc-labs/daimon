@@ -30,6 +30,8 @@ from mux.profiles.gemini import OPT_IN_MODELS, RETIRED_MODELS
         ("gemini-4-argon", "gemini-4-carbon"),
         ("carbon", "gemini-4-carbon"),
         ("hydrogen", "gemini-4-hydrogen"),
+        ("helium", "gemini-helium"),
+        ("Gemini Helium", "gemini-helium"),
         ("neon", "gemini-4-neon"),
         ("gemini 4 neon", "gemini-4-neon"),
         ("gemini 4 carbon", "gemini-4-carbon"),
@@ -50,8 +52,11 @@ def test_every_opt_in_model_resolves_by_id_and_natural_name(model):
     from daimon.core.agent_model_names import model_name
 
     assert resolve_model(model).id == model
-    assert resolve_model(model.removeprefix("gemini-4-")).id == model
-    assert model_name(ModelRef(provider="gemini", id=model)).startswith("Gemini 4 ")
+    family = model.split("-")[-1]
+    assert resolve_model(family).id == model
+    # Google dropped the version from Helium's name.
+    version = "" if model == "gemini-helium" else "4 "
+    assert model_name(ModelRef(provider="gemini", id=model)) == f"Gemini {version}{family.title()}"
 
 
 def test_a_retired_name_keeps_a_listed_model_of_that_name():
@@ -146,6 +151,7 @@ def test_family_shorthand_never_means_the_pricier_fast_preset():
         ("gemini", "gemini-4-argon", "Gemini 4 Argon"),
         ("gemini", "gemini-4-carbon", "Gemini 4 Carbon"),
         ("gemini", "gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+        ("gemini", "gemini-helium", "Gemini Helium"),
         ("gemini", "gemini-4-neon", "Gemini 4 Neon"),
         ("gemini", "gemini-3.8-flash", "Gemini 3.8 Flash"),
         ("selfhosted", "openrouter/z-ai/glm-5.3-flash", "GLM 5.3 Flash"),
