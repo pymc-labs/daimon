@@ -11,6 +11,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from daimon.adapters.slack.agent_setup.github_requests import handle_action, update_requester_card
@@ -34,6 +35,7 @@ from daimon.core.stores.github_connect_notices import ConnectNotice
 from daimon.core.stores.task_continuations import list_pending_continuations
 from daimon.testing.connect_contract import AGENT, ANSWER, Who
 from daimon.testing.factories import make_tenant_github_repo
+from mux.errors import ProviderError
 from sqlalchemy import text
 
 from .conftest import shown_text
@@ -231,6 +233,17 @@ async def test_queued_work_runs_as_the_next_turn_of_the_direct_message(
     assert await chat.poll() == [ANSWER]
     [asked] = chat.rooms.asked()
     assert "fix the footer" in asked and await waiting(chat) == 0
+
+
+async def test_queued_work_the_ai_service_refuses_is_told_once_and_settled(scene: Scene) -> None:
+    chat = await _Private.of(scene)
+    await queued(chat, "task_handoff")
+    busy = AsyncMock(side_effect=ProviderError("overloaded", retryable=True))
+    with patch("daimon.core.direct_messages.bind_session", busy):
+        [told] = await chat.poll()
+    assert told.startswith("Daimon's AI service is busy.\n\nTry again in a minute.")
+    assert await waiting(chat) == 0
+    assert await chat.poll() == [] and chat.rooms.asked() == []
 
 
 @pytest.mark.parametrize("reason", ["github_access_ready", "timer"])
