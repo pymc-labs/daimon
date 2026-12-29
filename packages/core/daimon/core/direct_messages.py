@@ -538,6 +538,7 @@ async def start_dm(
         history=[],
         recent_message_ids=[],
         claimed_at=None,
+        card_shown_at=datetime.now(UTC),
     )
     async with deps.sessionmaker.begin() as session:
         await start_conversation(session, conversation=conversation)
@@ -647,6 +648,7 @@ async def start_cold_dm(
         history=[],
         recent_message_ids=[],
         claimed_at=None,
+        card_shown_at=datetime.now(UTC),
     )
     async with deps.sessionmaker.begin() as session:
         await lock_route(

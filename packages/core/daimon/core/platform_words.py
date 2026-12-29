@@ -65,7 +65,7 @@ DESCRIPTIONS: Mapping[Action, str] = MappingProxyType(
         "back": "End your away status early",
         "share_secret": "Send someone a secret they can see once (an admin turns it on)",
         "new": "Start a fresh conversation",
-        "dm_settings": "Switch server or start over in our DM",
+        "dm_settings": "See or change who answers our DM",
         "support": "Ask a person",
         "help": "This list",
     }
