@@ -189,6 +189,7 @@ async def confirm(
             recipient=view_of.recipient,
             label=view_of.label,
             expires_at=view_of.expires_at,
+            server=interaction.guild.name if interaction.guild else None,
         )
         sent = await user.send(view=_reveal_card(text, tenant_id, view_of.id))
         return str(sent.channel.id), str(sent.id)
@@ -240,7 +241,11 @@ async def share(
 
     async def send(view_of: ShareView) -> tuple[str, str]:
         text = words.card_text(
-            sender=sender, recipient=view_of.recipient, label=label, expires_at=view_of.expires_at
+            sender=sender,
+            recipient=view_of.recipient,
+            label=label,
+            expires_at=view_of.expires_at,
+            server=recipient.guild.name,
         )
         sent = await recipient.send(view=_reveal_card(text, tenant_id, view_of.id))
         return str(sent.channel.id), str(sent.id)

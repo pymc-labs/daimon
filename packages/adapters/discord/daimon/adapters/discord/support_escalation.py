@@ -56,6 +56,7 @@ from daimon.adapters.discord.support_post import post_to_support_channel, reques
 from daimon.adapters.discord.support_settle import settle_view
 from daimon.core.features.snapshot import FeaturePlace, place_feature
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.notice_facts import thing_in
 from daimon.core.permissions import readers_limited_at
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.domain import Role
@@ -577,8 +578,12 @@ def _menu_lines(option: SupportOption) -> str:
     return f"{line}\n{option.description}" if option.description else line
 
 
-def menu_message(origin: AnswerOrigin, view: LimitView) -> discord.ui.LayoutView:
-    """A configured menu: each option and its price, the balance, and a picker inside."""
+def menu_message(
+    origin: AnswerOrigin, view: LimitView, server: str | None = None
+) -> discord.ui.LayoutView:
+    """A configured menu: each option and its price, the balance, and a picker inside.
+
+    `server` names the answer's server, for a menu sent by direct message."""
     options = view.spec.options
     # Persistent: the picker dispatches by its custom_id (`SupportMenuSelect`).
     picker = SupportMenuSelect(
@@ -596,7 +601,12 @@ def menu_message(origin: AnswerOrigin, view: LimitView) -> discord.ui.LayoutView
     )
     footer = EXEMPT_OFFER if view.exempt else balance_text(view.balance, view.period)
     return card_view(
-        "\n\n".join([f"Need help with [this answer]({origin.link})?", *map(_menu_lines, options)]),
+        "\n\n".join(
+            [
+                f"Need help with {thing_in(f'[this answer]({origin.link})', server)}?",
+                *map(_menu_lines, options),
+            ]
+        ),
         title=ASK_THE_TEAM,
         footer=footer or None,
         controls=card_rows([picker]),

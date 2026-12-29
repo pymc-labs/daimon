@@ -70,7 +70,7 @@ async def test_a_closed_dm_deletes_the_share(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(store, "set_share_card", set_card)
     monkeypatch.setattr(store, "delete_share", delete)
     forbidden = discord.Forbidden(MagicMock(status=403, reason="x"), "closed")
-    recipient = NS(id=2, send=AsyncMock(side_effect=forbidden))
+    recipient = NS(id=2, guild=NS(name="Acme"), send=AsyncMock(side_effect=forbidden))
     tx = _Tx()
     assert await _share(tx, recipient) == (words.dm_closed_text("2"), False)
     assert tx.failed[0] is None, "the share was committed before the send"
@@ -85,7 +85,9 @@ async def test_the_card_names_the_secret_but_never_holds_it(
     monkeypatch.setattr(store, "create_share", AsyncMock(return_value=SHARE))
     set_card = AsyncMock()
     monkeypatch.setattr(store, "set_share_card", set_card)
-    recipient = NS(id=2, send=AsyncMock(return_value=NS(id=8, channel=NS(id=9))))
+    recipient = NS(
+        id=2, guild=NS(name="Acme"), send=AsyncMock(return_value=NS(id=8, channel=NS(id=9)))
+    )
     text, ok = await _share(_Tx(), recipient)
     assert ok and text == words.shared_text(recipient="2", label="Prod DB")
     card = recipient.send.await_args.kwargs["view"]
@@ -93,6 +95,7 @@ async def test_the_card_names_the_secret_but_never_holds_it(
     assert "accent_color" not in container or container["accent_color"] is None
     words_on_card = "\n".join(component_text([container]))
     assert "Prod DB" in words_on_card and "s3cret" not in str(container)
+    assert "in **Acme**" in words_on_card, "the card says which server it is from"
     (row,) = (c for c in container["components"] if c["type"] == 1)
     (button,) = row["components"]
     assert button["label"] == "Reveal"
