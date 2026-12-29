@@ -2223,13 +2223,13 @@ async def test_a_steps_memory_file_tools_follow_the_built_ins_guardrail(
 
 
 @pytest.mark.parametrize(
-    ("started", "mode", "resume", "notice"),
+    ("mode", "resume", "step_turn", "notice"),
     (
-        ("off", "off", False, False),
-        ("off", "shadow", False, False),
-        ("off", "on", False, True),
-        ("off", "on", True, False),
-        ("on", "off", False, False),
+        ("off", False, True, False),
+        ("shadow", False, True, False),
+        ("on", False, True, True),
+        ("on", True, True, False),
+        ("on", False, False, True),
     ),
 )
 async def test_continued_workflow_step_gets_key_notice_only_for_a_new_on_turn(
@@ -2237,9 +2237,9 @@ async def test_continued_workflow_step_gets_key_notice_only_for_a_new_on_turn(
     headless_identity: HeadlessIdentity,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
-    started: str,
     mode: str,
     resume: bool,
+    step_turn: bool,
     notice: bool,
 ) -> None:
     tenant_id = headless_identity.tenant_id
@@ -2258,10 +2258,47 @@ async def test_continued_workflow_step_gets_key_notice_only_for_a_new_on_turn(
         tenant_id=tenant_id,
         target=FeatureTarget("workspace"),
         key="github_user_access",
-        value=started,
+        value=mode,
         set_by=None,
         surface="cli",
     )
+    await db_session.commit()
+    sent: list[dict[str, Any]] = []
+    await run_turn(
+        anthropic=_build_client(_idle_events(), send_capture=sent, terminal_less_script=resume),
+        agent_id="agent_x",
+        environment_id="env_x",
+        trigger_message="next step",
+        agent_uuid=agent_uuid,
+        session_factory=db_session_factory,
+        session_id=_SESSION_ID,
+        step=headless_runner.StepTurn(
+            tools=StepTools(),
+            decide=lambda base: base,
+            workflow_run_id=uuid.uuid4(),
+            workflow_step_id=uuid.uuid4(),
+            on_session=AsyncMock(return_value=None),
+            resume=resume,
+        )
+        if step_turn
+        else None,
+    )
+    message = str(sent)
+    assert ("gh_pat" in message) is notice
+    assert "older-secret" not in message
+
+
+async def test_continued_workflow_keeps_the_file_mounted_at_creation_across_mode_changes(
+    run_turn: RunTurn,
+    headless_identity: HeadlessIdentity,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant_id = headless_identity.tenant_id
+    agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_x")
+    tenant = await get_tenant(db_session, tenant_id)
+    assert tenant is not None
+    await new_agent_file(db_session, tenant, agent_id=agent_uuid, key="gh_pat", content="saved")
     await db_session.commit()
     state = FakeSessionsState(ma=FakeMAState())
     state.ma.agents["agent_x"] = ma_agent(
@@ -2270,55 +2307,43 @@ async def test_continued_workflow_step_gets_key_notice_only_for_a_new_on_turn(
     client = build_fake_anthropic(
         combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
     )
-    original = b"gh_pat=older-secret\n"
-    initial_resources = None
-    if started == "off":
-        uploaded = await client.beta.files.upload(file=(".env", io.BytesIO(original), "text/plain"))
-        initial_resources = [{"type": "file", "file_id": uploaded.id, "mount_path": ".env"}]
+    original = b"gh_pat=saved\n"
+    uploaded = await client.beta.files.upload(file=(".env", io.BytesIO(original), "text/plain"))
     created = await client.beta.sessions.create(
         agent="agent_x",
         environment_id="env_x",
-        resources=initial_resources,
+        resources=[{"type": "file", "file_id": uploaded.id, "mount_path": ".env"}],
     )
-    assert state.sandbox[created.id].get("/mnt/session/uploads/.env") == (
-        original if started == "off" else None
-    )
-    original_resource_id = state.resources[created.id][0].id if started == "off" else None
-    await set_feature_value(
-        db_session,
-        tenant_id=tenant_id,
-        target=FeatureTarget("workspace"),
-        key="github_user_access",
-        value=mode,
-        set_by=None,
-        surface="cli",
-    )
-    await db_session.commit()
-    await run_turn(
-        anthropic=client,
-        agent_id="agent_x",
-        environment_id="env_x",
-        trigger_message="next step",
-        agent_uuid=agent_uuid,
-        session_factory=db_session_factory,
-        session_id=created.id,
-        step=headless_runner.StepTurn(
-            tools=StepTools(),
-            decide=lambda base: base,
-            workflow_run_id=uuid.uuid4(),
-            workflow_step_id=uuid.uuid4(),
-            on_session=AsyncMock(return_value=None),
-            resume=resume,
-        ),
-    )
-    sent = [event for _, events in state.sent_batches for event in events]
-    message = str(sent)
-    assert ("gh_pat" in message) is notice
-    assert "older-secret" not in message
-    mounted = state.sandbox[created.id].get("/mnt/session/uploads/.env")
-    assert mounted == (original if not notice else None)
-    if started == "off" and mode in ("off", "shadow"):
-        assert state.resources[created.id][0].id == original_resource_id
+    initial_resource_id = state.resources[created.id][0].id
+    for mode in ("off", "on", "off"):
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant_id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value=mode,
+            set_by=None,
+            surface="cli",
+        )
+        await db_session.commit()
+        await run_turn(
+            anthropic=client,
+            agent_id="agent_x",
+            environment_id="env_x",
+            trigger_message="next step",
+            agent_uuid=agent_uuid,
+            session_factory=db_session_factory,
+            session_id=created.id,
+            step=headless_runner.StepTurn(
+                tools=StepTools(),
+                decide=lambda base: base,
+                workflow_run_id=uuid.uuid4(),
+                workflow_step_id=uuid.uuid4(),
+                on_session=AsyncMock(return_value=None),
+            ),
+        )
+        assert state.sandbox[created.id]["/mnt/session/uploads/.env"] == original
+        assert state.resources[created.id][0].id == initial_resource_id
 
 
 async def test_a_workflow_step_session_is_stamped_and_settles_through_usage_recording(

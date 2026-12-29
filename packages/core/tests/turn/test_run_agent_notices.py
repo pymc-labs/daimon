@@ -21,6 +21,7 @@ from daimon.core.turn.agent_notices import (
     GITHUB_KEY_RESTART_NOTICE,
     LOST_WORKSPACE_NOTICE,
     github_key_notice_for,
+    message_with_github_key_notice,
 )
 from daimon.core.turn.driver import SEND_ATTEMPTED
 from daimon.core.turn.prepare import CONTINUED, ContinuityOutcome
@@ -54,6 +55,9 @@ async def test_personal_github_key_notice_names_only_withheld_keys(
         return "again"
 
     off_notice = await github_key_notice_for(db_session_factory, tenant.id, agent_id)
+    assert await message_with_github_key_notice(
+        "hello", db_session_factory, tenant.id, agent_id
+    ) == ("hello", None)
     off, off_reseed = run_module._with_person_key_notice(  # pyright: ignore[reportPrivateUsage]
         off_notice, "hello", reseed
     )
@@ -83,6 +87,11 @@ async def test_personal_github_key_notice_names_only_withheld_keys(
         )
 
     notice = await github_key_notice_for(db_session_factory, tenant.id, agent_id)
+    with_notice, same_notice = await message_with_github_key_notice(
+        "hello", db_session_factory, tenant.id, agent_id
+    )
+    assert same_notice == notice and "CUSTOM_KEY" in with_notice
+    assert "ghs_" not in with_notice
     message, recovery = run_module._with_person_key_notice(  # pyright: ignore[reportPrivateUsage]
         notice, "hello", reseed
     )
@@ -95,6 +104,9 @@ async def test_personal_github_key_notice_names_only_withheld_keys(
             {"tenant": tenant.id, "agent": agent_id},
         )
     empty_notice = await github_key_notice_for(db_session_factory, tenant.id, agent_id)
+    assert await message_with_github_key_notice(
+        "hello", db_session_factory, tenant.id, agent_id
+    ) == ("hello", None)
     empty, same_reseed = run_module._with_person_key_notice(  # pyright: ignore[reportPrivateUsage]
         empty_notice, "hello", reseed
     )

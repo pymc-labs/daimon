@@ -30,6 +30,7 @@ __all__ = [
     "dm_report_notice",
     "github_withheld_keys_notice",
     "github_key_notice_for",
+    "message_with_github_key_notice",
     "loadable_skills_notice",
     "mcp_failure_notices",
     "missing_skills_notice",
@@ -157,6 +158,25 @@ async def github_key_notice_for(
         _log.warning("turn.github_key_notice_failed", error=type(error).__name__)
         return None
     return github_withheld_keys_notice(tuple(withheld_keys(rows, "person")))
+
+
+async def message_with_github_key_notice(
+    message: str,
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    *,
+    access_on: bool | None = None,
+) -> tuple[str, str | None]:
+    """Return a new request with any withheld-key notice and its raw notice.
+
+    The raw notice lets chat join its existing notice block instead of making
+    a second block. Both forms come from the same lookup.
+    """
+    notice = await github_key_notice_for(sessions, tenant_id, agent_id, access_on=access_on)
+    if notice is None:
+        return message, None
+    return f"{render_agent_notices((notice,))}\n\n{message}", notice
 
 
 SKILLS_NOTICE_BYTES = 6000

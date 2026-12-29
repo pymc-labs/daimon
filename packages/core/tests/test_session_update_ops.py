@@ -253,6 +253,9 @@ async def test_env_replacement_deletes_the_old_resource_before_adding_the_new_on
     calls: list[tuple[str, str]] = []
 
     def _record(request: httpx.Request) -> httpx.Response:
+        assert not ("/files/" in request.url.path and request.method == "GET"), (
+            "mounted files are never downloaded"
+        )
         if "/resources" in request.url.path:
             calls.append((request.method, request.url.path))
         raise NotHandled

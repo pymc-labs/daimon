@@ -33,7 +33,7 @@ from typing import TypedDict, cast
 
 import structlog
 from anthropic import APIStatusError, AsyncAnthropic
-from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSession
+from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.beta_managed_agents_mcp_server_url_definition import (
     BetaManagedAgentsMCPServerURLDefinition,
 )
@@ -43,9 +43,6 @@ from anthropic.types.beta.beta_managed_agents_session_agent_update_param import 
 )
 from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
     BetaManagedAgentsURLMCPServerParams,
-)
-from anthropic.types.beta.sessions.beta_managed_agents_file_resource import (
-    BetaManagedAgentsFileResource,
 )
 from cryptography.fernet import MultiFernet
 from daimon.core.agent_mcp_credentials import (
@@ -58,11 +55,7 @@ from daimon.core.agent_mcp_credentials import (
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import GithubAppSettings, McpSettings
 from daimon.core.connector_relay import relay_url as connector_url
-from daimon.core.credential_env import (
-    KeyFileDecision,
-    agent_key_file,
-    upload_env_file,
-)
+from daimon.core.credential_env import agent_key_file, upload_env_file
 from daimon.core.errors import DaimonError
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.github_app_session import rotate_live_app_tokens
@@ -73,8 +66,6 @@ from daimon.core.mcp_vault import (
     refresh_mounted_mcp_vaults,
     refresh_restricted_receiver_credentials,
 )
-from daimon.core.mux_backend import managed_agents, resource_ref
-from daimon.core.mux_compat import legacy_iter
 from daimon.core.session_compat import (
     ChangeReason,
     RemirrorVaultCredentials,
@@ -95,14 +86,12 @@ from daimon.core.session_snapshot import (
     MaTool,
     SessionSnapshot,
     has_daimon_toolset,
-    hash_env_bytes,
     hash_mcp_servers,
     hash_tools,
     needs_chat_session,
     refreshed_unavailable_state,
     session_mcp_servers,
     session_tools,
-    snapshot_from_retrieved_session,
     snapshot_has_skills,
 )
 from daimon.core.stores import github_router_sessions
@@ -239,28 +228,6 @@ async def _replace_env_file(
         if op.keep
         else None
     )
-    return await _mount_decided_key_file(
-        anthropic,
-        sessionmaker,
-        decided=decided,
-        op=op,
-        session_id=session_id,
-        snapshot=snapshot,
-        scope=scope,
-    )
-
-
-async def _mount_decided_key_file(
-    anthropic: AsyncAnthropic,
-    sessionmaker: async_sessionmaker[AsyncSession],
-    *,
-    decided: KeyFileDecision | None,
-    op: ReplaceEnvFile,
-    session_id: str,
-    snapshot: SessionSnapshot,
-    scope: Scope,
-) -> SessionSnapshot:
-    """Apply an already made key-file decision to one MA mount."""
     file_id = (
         await upload_env_file(
             anthropic, sessionmaker, rows=list(decided.rows), github=decided.mode, scope=scope
@@ -306,65 +273,6 @@ async def _mount_decided_key_file(
             "env_file_id": file_id,
             "env_resource_id": added.id,
         }
-    )
-
-
-async def sync_session_key_file(
-    anthropic: AsyncAnthropic,
-    sessionmaker: async_sessionmaker[AsyncSession],
-    *,
-    session: BetaManagedAgentsSession,
-    tenant_id: uuid.UUID,
-    agent_uuid: uuid.UUID,
-    scope: Scope,
-    keys_enabled: bool = True,
-) -> None:
-    """Decide a continued turn's keys and replace its actual mount only if different."""
-    decided = (
-        await agent_key_file(sessionmaker, tenant_id=tenant_id, agent_id=agent_uuid)
-        if keys_enabled
-        else None
-    )
-    mounted = next(
-        (
-            item
-            for item in session.resources
-            if isinstance(item, BetaManagedAgentsFileResource)
-            and (item.mount_path.endswith("/.env") or item.mount_path == ".env")
-        ),
-        None,
-    )
-    if mounted is None and decided is None:
-        return
-    if mounted is not None and decided is not None:
-        backend = managed_agents(
-            anthropic, scope=scope, resources=frozenset({("file", mounted.file_id)})
-        )
-        body = b"".join(
-            [
-                chunk
-                async for chunk in legacy_iter(
-                    backend.artifacts.download(
-                        scope, resource_ref(backend, "file", mounted.file_id, scope=scope)
-                    )
-                )
-            ]
-        )
-        if hash_env_bytes(body) == decided.sha256:
-            return
-    snapshot = snapshot_from_retrieved_session(session)
-    await _mount_decided_key_file(
-        anthropic,
-        sessionmaker,
-        decided=decided,
-        op=ReplaceEnvFile(
-            old_resource_id=None if mounted is None else mounted.id,
-            old_file_id=None if mounted is None else mounted.file_id,
-            keep=decided is not None,
-        ),
-        session_id=session.id,
-        snapshot=snapshot,
-        scope=scope,
     )
 
 

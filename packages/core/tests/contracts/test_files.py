@@ -3,8 +3,7 @@ sweep is built on:
 
 (a) mounted uploads list as non-downloadable while sandbox-written outputs
     list downloadable — the security gate keeping mounted credential files
-    out of chat threads; an uploaded mount remains readable by its file id
-    to the server that created it, for key-file refresh comparisons;
+    out of chat threads;
 (b) a freshly written output is indexed within the sweep's poll window;
 (c) deleting an entry and overwriting the same path produces a FRESH entry
     (new id, new content) — post-then-delete does not strand overwrites;
@@ -198,15 +197,6 @@ async def test_mounted_upload_is_not_downloadable_while_sandbox_output_is(
     assert mounted.downloadable is not True, (
         "a mounted upload must NOT list as downloadable — without this split the sweep "
         "would post the mounted credential file into a chat thread"
-    )
-    upload = next(
-        resource
-        for resource in live_session.resources
-        if resource.type == "file" and resource.mount_path == _MOUNTED_NAME
-    )
-    response = await anthropic_client.beta.files.download(upload.file_id, betas=[_MA_BETA])
-    assert await response.read() == b"mounted upload stand-in", (
-        "the creating server must be able to compare an existing mounted upload's bytes"
     )
 
 

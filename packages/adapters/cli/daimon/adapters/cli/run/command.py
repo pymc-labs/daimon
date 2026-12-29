@@ -32,11 +32,11 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_tool_annotations import relay_catalogues
 from daimon.core.mux_backend import platform_scope, resource_scope
 from daimon.core.session_ports_compat import retrieve_session_record
-from daimon.core.session_update_ops import sync_session_key_file
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import session_owner_tenants
+from daimon.core.turn.agent_notices import message_with_github_key_notice
 from daimon.core.turn.ceiling import turn_deadline
 from daimon.core.turn.driver import run_turn, unattended_sends
 from daimon.core.turn.outcomes import current_outcome, observe_turn
@@ -283,15 +283,12 @@ async def run_conversation_observed(
     try:
         if snapshot is not None:
             await _update_vault(rt, snapshot, tenant_id=tenant_id, operator=account.id)
-        current = snapshot or await retrieve_session_record(rt.anthropic, session_id, scope=scope)
-        await sync_session_key_file(
-            rt.anthropic,
-            rt.sessionmaker,
-            session=current,
-            tenant_id=tenant_id,
-            agent_uuid=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=current.agent.id),
-            scope=scope,
-        )
+            user_message, _ = await message_with_github_key_notice(
+                user_message,
+                rt.sessionmaker,
+                tenant_id,
+                derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=snapshot.agent.id),
+            )
         state = await run_turn(
             anthropic=rt.anthropic,
             session_id=session_id,

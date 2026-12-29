@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any, cast
@@ -20,12 +21,23 @@ from anthropic.types.beta.sessions.beta_managed_agents_session_status_idle_event
 from daimon.adapters.cli import main as main_mod
 from daimon.adapters.cli.run import command as cmd_mod
 from daimon.adapters.cli.run.command import run_conversation
+from daimon.adapters.cli.tenant import discover_tenant
 from daimon.core.config import Settings
 from daimon.core.errors import TurnError
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.ceiling import CEILING_MESSAGE
 from daimon.core.turn.io import TurnIO
 from daimon.core.turn.state import TurnState
-from mux.testing.drivers.anthropic.ma import MARouter, sse_response
+from daimon.testing.builders import new_agent_file
+from mux.testing.drivers.anthropic.ma import (
+    MARouter,
+    build_fake_anthropic,
+    send_events_response,
+    sse_response,
+)
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy.ext.asyncio import AsyncSession
 from typer.testing import CliRunner
@@ -36,12 +48,7 @@ from packages.adapters.cli.tests.run.conftest import (
     cli_principal_count,
 )
 
-_run_conversation = partial(
-    run_conversation,
-    session_id="s1",
-    user_message="hello",
-    snapshot=ma_session(id="s1", agent_id="agent_x"),
-)
+_run_conversation = partial(run_conversation, session_id="s1", user_message="hello")
 
 
 def _install_run_turn(
@@ -106,6 +113,60 @@ async def test_run_exits_0_on_end_turn(
     exit_code = await _run_conversation(rt=make_rt())
     assert exit_code == 0
     await _assert_bridge(db_session, captured)
+
+
+async def test_run_with_a_session_snapshot_names_withheld_keys_without_the_value(
+    make_rt: RuntimeFactory,
+    db_session: AsyncSession,
+) -> None:
+    tenant_id = await discover_tenant(db_session)
+    tenant = await get_tenant(db_session, tenant_id)
+    assert tenant is not None
+    await new_agent_file(
+        db_session,
+        tenant,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_cli"),
+        key="GH_PAT",
+        content="secret-value",
+    )
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant_id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="on",
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    sent: list[str] = []
+    router = MARouter()
+    idle = BetaManagedAgentsSessionStatusIdleEvent(
+        id="evt_idle_notice",
+        type="session.status_idle",
+        processed_at=datetime.now(UTC),
+        stop_reason=BetaManagedAgentsSessionEndTurn(type="end_turn"),
+    )
+    router.add(
+        "GET",
+        r"/v1/sessions/[^/]+/events/stream",
+        lambda _request, _match: sse_response([idle.model_dump(mode="json")]),
+    )
+
+    def send(request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        sent.append(request.content.decode())
+        return send_events_response()
+
+    router.add("POST", r"/v1/sessions/[^/]+/events", send)
+    snapshot = ma_session(id="s1", agent_id="agent_cli", environment_id="env_cli")
+    assert (
+        await _run_conversation(
+            rt=make_rt(build_fake_anthropic(router.dispatch)), snapshot=snapshot
+        )
+        == 0
+    )
+    assert len(sent) == 1 and "GH_PAT" in sent[0]
+    assert "secret-value" not in sent[0]
 
 
 @pytest.mark.asyncio
@@ -215,7 +276,6 @@ async def test_run_conversation_past_deadline_exits_nonzero_with_a_ceiling_termi
     exit_code = await _run_conversation(
         rt=make_rt(client),
         session_id="sess_ceiling",
-        snapshot=ma_session(id="sess_ceiling", agent_id="agent_x"),
         deadline=datetime.now(UTC) - timedelta(seconds=5),
     )
 

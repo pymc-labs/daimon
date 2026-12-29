@@ -10,6 +10,7 @@ turn origins, thread mappings) and a faked Managed Agents API.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import re
 import uuid
 from typing import Any
@@ -42,9 +43,13 @@ from daimon.core.mcp_auth import mint_agent_mcp_token, mint_chat_mcp_token
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_owners import set_owner
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import create_origin
 from daimon.testing.asgi import call_mcp_tool
+from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_platform_principal, make_tenant
 from daimon.testing.ma import no_agents
 from daimon.testing.ma_models import ma_agent
@@ -79,6 +84,7 @@ class _World:
         self.platform = platform
         self.sessions: dict[str, dict[str, Any]] = {}
         self.sent: list[str] = []
+        self.sent_messages: list[str] = []
         self.agent_status = 200
 
     def add_session(self, session_id: str, **stamps: str) -> None:
@@ -185,6 +191,7 @@ class _World:
 
         def send(_r: httpx.Request, m: re.Match[str]) -> httpx.Response:
             self.sent.append(m.group(1))
+            self.sent_messages.append(json.dumps(json.loads(_r.content)))
             return list_response(
                 [
                     {
@@ -537,6 +544,33 @@ async def test_an_agent_key_minted_in_a_sealed_channel_reads_and_continues_it(
     assert world.sent == ["ses_acme"], "a key bound to the channel continues inside it"
     listed = sorted(s.id for s in await _list_my_sessions_impl(runtime, auth))
     assert listed == ["ses_acme", "ses_mine"], "the sealed conversation is listed inside it"
+
+
+async def test_mcp_follow_up_names_withheld_keys_without_changing_the_existing_file(
+    world: _World,
+) -> None:
+    tenant = await get_tenant(world.db, world.tenant_id)
+    assert tenant is not None
+    agent_id = derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id=_AGENT)
+    await new_agent_file(world.db, tenant, agent_id=agent_id, key="GH_PAT", content="secret-value")
+    world.add_session("ses_mine", daimon_agent_chat="true")
+    auth = world.agent_key_auth()
+    for mode in ("off", "on", "off"):
+        await set_feature_value(
+            world.db,
+            tenant_id=world.tenant_id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value=mode,
+            set_by=None,
+            surface="cli",
+        )
+        await world.db.commit()
+        await _continue_turn_impl(world.runtime(), auth, "ses_mine", "next")
+        sent = world.sent_messages[-1]
+        assert ("GH_PAT" in sent) is (mode == "on")
+        assert "secret-value" not in sent
+    assert world.sent == ["ses_mine"] * 3
 
 
 async def test_a_bound_key_cannot_continue_a_conversation_opened_before_the_seal(

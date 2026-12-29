@@ -24,7 +24,6 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.long_job_models import LongJob, LongJobManifest
 from daimon.core.long_jobs import WorkerBudgetReached, WorkerVanished
-from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import managed_agents
 from daimon.core.mux_compat import legacy_call, retrieve_agent, retrieve_environment
 from daimon.core.output_delivery import poll_output_files
@@ -37,7 +36,6 @@ from daimon.core.session_ports_compat import (
     sdk_session,
     session_scope,
 )
-from daimon.core.session_update_ops import sync_session_key_file
 from daimon.core.turn.ceiling import turn_deadline
 from daimon.core.turn.driver import run_turn, unattended_sends
 from daimon.core.turn.io import turn_io
@@ -280,18 +278,6 @@ class ManagedLongJobPort:
                 or datetime.fromisoformat(environment.updated_at) != job.environment_updated_at
             ):
                 raise WorkerVanished("Approved environment changed before launch")
-            # The isolated worker has no agent keys, including on a later launch.
-            await sync_session_key_file(
-                self.client,
-                self.sm,
-                session=snapshot,
-                tenant_id=job.tenant_id,
-                agent_uuid=derive_agent_uuid(
-                    tenant_id=job.tenant_id, ma_agent_id=snapshot.agent.id
-                ),
-                scope=self.scope(job),
-                keys_enabled=False,
-            )
         record = await self.recorder(job)
         with unattended_sends(
             session_gate(

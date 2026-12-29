@@ -129,8 +129,8 @@ from daimon.core.turn.admission import (
 from daimon.core.turn.agent_notices import (
     GITHUB_KEY_RESTART_NOTICE,
     LOST_WORKSPACE_NOTICE,
-    github_key_notice_for,
     mcp_failure_notices,
+    message_with_github_key_notice,
     render_agent_notices,
     without_skill_notice,
 )
@@ -1827,15 +1827,16 @@ async def run_prepared_turn(
     taken_notices: list[str] = []
     omitted_summary: list[str] = []
     features = getattr(prepared.admission, "features", None)
-    key_notice = (
-        await github_key_notice_for(
+    noticed_message, key_notice = (
+        await message_with_github_key_notice(
+            user_message,
             deps.sessionmaker,
             tenant_id,
             derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=prepared.admission.agent.id),
             access_on=True,
         )
         if github_person_on(features)
-        else None
+        else (user_message, None)
     )
     if origin in _CHAT_RENDERED_ORIGINS:
         user_message, seeded = await _with_handoff_summary(
@@ -1870,9 +1871,8 @@ async def run_prepared_turn(
             extra_notices=(key_notice,) if key_notice is not None else (),
         )
     else:
-        user_message, reseed_user_message = _with_person_key_notice(
-            key_notice, user_message, reseed_user_message
-        )
+        user_message = noticed_message
+        _, reseed_user_message = _with_person_key_notice(key_notice, "", reseed_user_message)
     chat = origin in _CHAT_RENDERED_ORIGINS
     crossings = (
         [0]

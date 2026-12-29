@@ -4,12 +4,11 @@
 
 ### What On does
 
-An admin can turn on **Personal GitHub access** for one agent. Each request
-gets only connected repositories the asking person's GitHub account can reach,
-within the workspace and agent limits. Public repositories remain readable
-without an account. Agents with multiple GitHub installations allow write
-access only. Access removed on GitHub stops reaching new requests within about
-an hour, never immediately.
+**Personal GitHub access** is not in use yet. Keep the switch Off. The report
+shows the access each person would have. That access includes connected repositories
+their GitHub account can reach, within the workspace and agent limits. Public
+repositories count as readable without an account. The report counts write
+access only for agents with multiple GitHub installations.
 
 Skill text imported from a repository stays readable by everyone who can call
 the agent. What an agent wrote into a chat stays in the chat. Existing
@@ -17,7 +16,7 @@ conversations keep work they already read.
 
 ## For operators
 
-Run the access report before turning on Personal GitHub access for an agent:
+Run the access report to see what Personal GitHub access would change for an agent:
 
 ```bash
 daimon github people report --tenant <workspace-id> --agent <agent-name>
@@ -38,7 +37,8 @@ after a fill with cold fetches completes during the report. Otherwise, they say 
 The report counts conditional refreshes separately from cold fetches.
 Measured warm capacity and its rollout comparison also say **not measured**.
 
-With the switch On, a session's keys file omits GitHub credentials. This covers
+With the switch On, a new session's keys file omits GitHub credentials. An existing
+non-chat conversation keeps its old file, so the switch is not ready to use. This covers
 the standard GitHub key names and recognizable GitHub token values. A token
 hidden inside another encoding is not detected. Report only keeps current key
 delivery while showing what On would withhold.

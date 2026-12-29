@@ -95,12 +95,11 @@ from daimon.core.routine_sandbox import builtins_allowed as _routine_builtins_al
 from daimon.core.rule_views import RoutineOrigin
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.session_snapshot import MaSkill
-from daimon.core.session_update_ops import sync_session_key_file
 from daimon.core.sessions import create_session
 from daimon.core.stores import access_policy as policy_store
 from daimon.core.thread_models import with_model_override
 from daimon.core.tool_safety import ToolSafetyPolicy
-from daimon.core.turn.agent_notices import github_key_notice_for, render_agent_notices
+from daimon.core.turn.agent_notices import message_with_github_key_notice
 from daimon.core.turn.approvals import daimon_rule_tools_for
 from daimon.core.turn.ceiling import (
     TURN_CEILING_S,
@@ -839,16 +838,6 @@ async def run_turn_impl(
         A turn already under way (`StepTurn.resume`) keeps the vault it started with."""
         try:
             session = await retrieve_session_record(anthropic, session_id, scope=turn_scope)
-            if session_factory is not None and not (step is not None and step.resume):
-                await sync_session_key_file(
-                    anthropic,
-                    session_factory,
-                    session=session,
-                    tenant_id=tenant_id,
-                    agent_uuid=agent_uuid
-                    or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=session.agent.id),
-                    scope=turn_scope,
-                )
             if session.vault_ids and not (step is not None and step.resume):
                 await sync_session_vault(
                     anthropic,
@@ -1107,8 +1096,9 @@ async def run_turn_impl(
                 )
             ),
         ):
-            key_notice = (
-                await github_key_notice_for(
+            noticed_trigger, _ = (
+                await message_with_github_key_notice(
+                    trigger_message,
                     session_factory,
                     tenant_id,
                     agent_uuid
@@ -1120,21 +1110,16 @@ async def run_turn_impl(
                     session_id is None
                     and person_access_on
                     or session_id is not None
-                    and step is not None
-                    and not step.resume
+                    and not (step is not None and step.resume)
                 )
-                else None
-            )
-            key_notice_prefix = (
-                f"{render_agent_notices((key_notice,))}\n\n" if key_notice is not None else ""
+                else (trigger_message, None)
             )
             state: TurnState = await drive_turn(
                 anthropic=anthropic,
                 scope=turn_scope,
                 session_id=session.id,
                 user_message=(
-                    key_notice_prefix
-                    + (
+                    (
                         ""
                         if step is not None
                         else context_prompt(
@@ -1152,7 +1137,7 @@ async def run_turn_impl(
                         )
                     )
                     + routine_memory
-                    + trigger_message
+                    + noticed_trigger
                 ),
                 lifecycle=_NoOpLifecycle(on_render=step.on_render if step is not None else None),
                 cancel=cancel,

@@ -93,7 +93,6 @@ from daimon.core.pricing import MODEL_PRICING
 from daimon.core.session_ports_compat import retrieve_session_record, session_scope
 from daimon.core.session_preparation_stages import PreparedReplacement
 from daimon.core.session_snapshot import SessionSnapshot
-from daimon.core.session_update_ops import sync_session_key_file
 from daimon.core.stores.domain import UnsavedWorkChoice
 from daimon.core.stores.pending_file_deletes import enqueue_pending_file_delete
 from daimon.core.tool_safety import ToolSafetyPolicy
@@ -622,19 +621,6 @@ async def transfer_workspace(
             gap_reason="unattended_capabilities",
         )
         return TranscriptOnly(transcript=transcript or "", gap_reason="checkpoint_failed")
-
-    # The checkpoint is a new turn on the old session. Its file must follow
-    # the current key decision before the transfer prompt can read the disk.
-    from daimon.core.ma_identity import derive_agent_uuid
-
-    await sync_session_key_file(
-        client,
-        sessionmaker,
-        session=old_session,
-        tenant_id=tenant_id,
-        agent_uuid=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=old_session.agent.id),
-        scope=scope,
-    )
 
     # Unattended: the old session is gated before the message and before every
     # confirmation batch, each a single attempt.

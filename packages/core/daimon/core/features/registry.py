@@ -1601,7 +1601,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _staged(
         "github_user_access",
         "Personal GitHub access",
-        "Each request gets only the repositories the asking person's own GitHub account can reach.",
+        "Each request gets only the repositories the asking person's own GitHub account "
+        "can reach. Not in use yet.",
         page="github-person-access.md#limit-each-person-to-their-own-github-access",
         category="guardrails",
         tiers=("deployment", "workspace", "agent"),
