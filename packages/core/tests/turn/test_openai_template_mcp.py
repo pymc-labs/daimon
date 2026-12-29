@@ -433,6 +433,7 @@ def _dm_connection(selected):
         "pinned",
         "mismatch",
         "room_turn",
+        "room_job",
         "other_platform",
         "wrong_provider",
     ],
