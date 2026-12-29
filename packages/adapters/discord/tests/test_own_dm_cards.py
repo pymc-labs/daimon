@@ -82,6 +82,13 @@ LEFT = "You are no longer in Acme, so you can't use this card."
 OVER = "This private conversation is over, so nothing was done."
 
 
+def snowflake(spec: type[object], id: int) -> MagicMock:
+    """A Discord object with its id."""
+    made = MagicMock(spec=spec)
+    made.id = id
+    return made
+
+
 @dataclass
 class Dm:
     """Maya's direct message with the bot of a server, whose agent she talks to there."""
@@ -123,7 +130,7 @@ class Dm:
         message.channel.id = CHANNEL
         message._state.http = self.bot.http  # pyright: ignore[reportPrivateUsage]
         it = press(message)
-        it.user = MagicMock(spec=discord.User, id=user)
+        it.user = snowflake(discord.User, user)
         it.client, it.channel_id, it.channel = self.bot, CHANNEL, message.channel
         it.type, it.guild = discord.InteractionType.component, None
 
@@ -186,7 +193,7 @@ async def dm(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> Async
     bot = make_bot(runtime)
     bot.runtime = runtime
     bot.membership_resolver = resolver  # pyright: ignore[reportAttributeAccessIssue]
-    guild = MagicMock(spec=discord.Guild, id=GUILD)
+    guild = snowflake(discord.Guild, GUILD)
     guild.name = "Acme"
     bot._connection._guilds = {GUILD: guild}  # pyright: ignore[reportPrivateUsage]
     await bot.add_cog(DirectMessageCog(bot))
@@ -198,13 +205,13 @@ async def dm(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> Async
 
     bot.http.edit_message = edited  # type: ignore[method-assign]
     bot.http.get_message = AsyncMock(return_value=posted_data())  # type: ignore[method-assign]
-    channel, maya = MagicMock(spec=discord.DMChannel, id=CHANNEL), MagicMock(spec=discord.User)
-    maya.id, notices = MAYA, list[str]()
+    channel, maya = snowflake(discord.DMChannel, CHANNEL), snowflake(discord.User, MAYA)
+    notices: list[str] = []
 
     async def told(*, view: discord.ui.LayoutView, **_: object) -> None:
         notices.append("\n".join(component_text(view.to_components())))
 
-    channel.send = AsyncMock(return_value=MagicMock(spec=discord.Message, id=555))
+    channel.send = AsyncMock(return_value=snowflake(discord.Message, 555))
     maya.create_dm, maya.send = AsyncMock(return_value=channel), told
     bot.fetch_user = AsyncMock(return_value=maya)  # type: ignore[method-assign]
     yield Dm(bot, rooms, tenant.id, members, edits, channel, notices)
@@ -392,7 +399,9 @@ async def test_a_workflow_card_in_a_dm_acts_only_for_someone_in_its_server_now(
 
     async def send(**kwargs: Any) -> Any:
         sent.append("\n".join(component_text(kwargs["view"].to_components())))
-        return MagicMock(id=555, channel=it.channel)
+        message = snowflake(discord.Message, 555)
+        message.channel = it.channel
+        return message
 
     it.channel.send = send
     button = discord.ui.Button[discord.ui.LayoutView](custom_id=f"wfc:{world.workflow_id}:{action}")
