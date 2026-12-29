@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 if TYPE_CHECKING:
     from cryptography.fernet import MultiFernet
     from daimon.core.config import GithubAppSettings, Settings
+    from daimon.core.stores.github_person_identity import GitHubIdentity
 
 _log = structlog.get_logger(__name__)
 FRESH_FOR: Final = timedelta(minutes=75)
@@ -276,14 +277,12 @@ async def _list_visibility(github: GitHub, installation_id: int) -> dict[int, Vi
         page += 1
 
 
-_fills: dict[
-    tuple[asyncio.AbstractEventLoop, uuid.UUID, uuid.UUID, uuid.UUID | None, int | None],
-    asyncio.Task[None],
-] = {}
-_finished: dict[
-    tuple[asyncio.AbstractEventLoop, uuid.UUID, uuid.UUID, uuid.UUID | None, int | None],
-    datetime,
-] = {}
+type _Pair = tuple[asyncio.AbstractEventLoop, uuid.UUID, uuid.UUID, uuid.UUID | None]
+_fills: dict[tuple[_Pair, object], asyncio.Task[None]] = {}
+# The pause belongs to the pair's latest observed account, including None.
+# A token also keeps an older fill from replacing a newer account's finish.
+_active: dict[_Pair, tuple[int | None, object]] = {}
+_finished: dict[_Pair, tuple[object, datetime]] = {}
 
 
 async def _fill(
@@ -293,6 +292,7 @@ async def _fill(
     agent_id: uuid.UUID,
     asker: uuid.UUID | None,
     *,
+    identity: GitHubIdentity | None,
     background: bool,
     http: httpx.AsyncClient | None,
     now: datetime,
@@ -302,7 +302,6 @@ async def _fill(
             session, tenant_id=tenant_id, agent_id=agent_id
         )
         installations = {repo.repo_id: repo.installation_id for _, repo in rows}
-        identity = await resolve(session, account_id=asker) if asker is not None else None
         due = (
             await github_user_access.due_for(
                 session,
@@ -391,14 +390,23 @@ async def ensure(
     active_user_id = (
         identity.github_user_id if identity is not None and identity.status == "active" else None
     )
-    key = (asyncio.get_running_loop(), tenant_id, agent_id, account, active_user_id)
+    pair = (asyncio.get_running_loop(), tenant_id, agent_id, account)
+    current = _active.get(pair)
+    if current is None or current[0] != active_user_id:
+        # A change in either direction invalidates the pause and the fill to join.
+        current = (active_user_id, object())
+        _active[pair] = current
+        _finished.pop(pair, None)
+    token = current[1]
+    key = (pair, token)
     task = _fills.get(key)
     instant = now or datetime.now(UTC)
+    ended = _finished.get(pair)
     if (
-        active_user_id is not None
-        and task is None
-        and (ended := _finished.get(key)) is not None
-        and instant - ended < _PAIR_PAUSE
+        task is None
+        and ended is not None
+        and ended[0] is token
+        and instant - ended[1] < _PAIR_PAUSE
     ):
         return
     if task is None:
@@ -412,14 +420,16 @@ async def ensure(
                     tenant_id,
                     agent_id,
                     account,
+                    identity=identity,
                     background=background,
                     http=http,
                     now=instant,
                 )
             finally:
-                if active_user_id is not None:
-                    _finished[key] = instant + timedelta(
-                        seconds=asyncio.get_running_loop().time() - started
+                if _active.get(pair) == current:
+                    _finished[pair] = (
+                        token,
+                        instant + timedelta(seconds=asyncio.get_running_loop().time() - started),
                     )
                 _fills.pop(key, None)
 

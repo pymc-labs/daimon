@@ -21,7 +21,7 @@ from daimon.core._models import (
     TenantGitHubRepo,
 )
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
-from daimon.core.github_person_answers import ensure, reach_for_request
+from daimon.core.github_person_answers import _fill, ensure, reach_for_request
 from daimon.core.github_person_epoch import person_access_epoch
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import (
@@ -34,6 +34,7 @@ from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.external_ids import ExternalId
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access_requests import request_access
+from daimon.core.stores.github_person_identity import resolve
 from daimon.core.stores.github_user_access import DueAnswer
 from daimon.testing.eventually import eventually
 from daimon.testing.factories import (
@@ -267,6 +268,302 @@ async def test_switching_github_account_fetches_within_pair_pause(
     async with committing_sessionmaker() as session:
         answers, _ = await github_user_access.load(
             session, tenant_id=tenant, accounts={person: 9002}, repo_ids={6101}
+        )
+    assert answers[(person, 6101)].level == "write"
+
+
+async def test_switching_back_to_a_recent_account_fetches_again(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker, repos=1)
+    api = GitHubUsers(
+        logins={9001: "account-one", 9002: "account-two"},
+        installations={INSTALLATION: {6101: "private"}},
+        permissions={(6101, 9001): "write", (6101, 9002): "read"},
+    )
+    instant = datetime.now(UTC)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        for offset, number, login in (
+            (0, 9001, "account-one"),
+            (1, 9002, "account-two"),
+            (2, 9001, "account-one"),
+        ):
+            if offset:
+                async with committing_sessionmaker.begin() as session:
+                    await external_ids.link(
+                        session,
+                        tenant_id=tenant,
+                        account_id=person,
+                        tie=ExternalId("github", str(number), "imported", label=login),
+                    )
+            await ensure(
+                committing_sessionmaker,
+                _settings(),
+                None,
+                tenant,
+                agent,
+                person,
+                mode="on",
+                wait=None,
+                http=http,
+                now=instant + timedelta(seconds=offset),
+            )
+        reach = await reach_for_request(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            wait=None,
+            http=http,
+        )
+    permissions = [path for _, path, _ in api.seen if "/collaborators/" in path]
+    assert len(permissions) == 3
+    assert permissions[-1].endswith("/collaborators/account-one/permission")
+    assert reach.state == "known" and reach.settled
+
+
+@pytest.mark.parametrize("caller", ["unlinked", "broken", "no_person"])
+async def test_a_missing_active_account_keeps_the_pair_pause(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    caller: str,
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker, repos=1, linked=False)
+    if caller == "broken":
+        async with committing_sessionmaker.begin() as session:
+            session.add(
+                GitHubUserLink(
+                    github_user_id=9001,
+                    login="account-one",
+                    encrypted_access_token=b"encrypted",
+                    access_expires_at=datetime.now(UTC) + timedelta(hours=1),
+                    status="broken",
+                )
+            )
+            await session.flush()
+            session.add(
+                AccountGitHubLink(
+                    account_id=person,
+                    github_user_id=9001,
+                    platform="discord",
+                    platform_user_id="person",
+                    verified_via="discord_oauth",
+                )
+            )
+    api = GitHubUsers(
+        logins={9001: "account-one"},
+        installations={INSTALLATION: {6101: "private"}},
+        permissions={},
+        failed_paths={"/installation/repositories"},
+    )
+    asker = github_access.NoPerson.NO_ACCOUNT if caller == "no_person" else person
+    instant = datetime.now(UTC)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        for offset in (0, 1):
+            await ensure(
+                committing_sessionmaker,
+                _settings(),
+                None,
+                tenant,
+                agent,
+                asker,
+                mode="on",
+                wait=None,
+                http=http,
+                now=instant + timedelta(seconds=offset),
+            )
+    listings = [path for _, path, _ in api.seen if "/installation/repositories" in path]
+    assert len(listings) == 1
+
+
+async def test_repaired_link_fetches_after_broken_link_pause(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker, repos=1, linked=False)
+    async with committing_sessionmaker.begin() as session:
+        session.add(
+            GitHubUserLink(
+                github_user_id=9001,
+                login="account-one",
+                encrypted_access_token=b"encrypted",
+                access_expires_at=datetime.now(UTC) + timedelta(hours=1),
+                status="broken",
+            )
+        )
+        await session.flush()
+        session.add(
+            AccountGitHubLink(
+                account_id=person,
+                github_user_id=9001,
+                platform="discord",
+                platform_user_id="person",
+                verified_via="discord_oauth",
+            )
+        )
+    api = GitHubUsers(
+        logins={9001: "account-one"},
+        installations={INSTALLATION: {6101: "private"}},
+        permissions={(6101, 9001): "write"},
+    )
+    instant = datetime.now(UTC)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=instant,
+        )
+        async with committing_sessionmaker.begin() as session:
+            await session.execute(
+                update(GitHubUserLink)
+                .where(
+                    GitHubUserLink.github_user_id == 9001,
+                )
+                .values(status="active")
+            )
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=instant + timedelta(seconds=1),
+        )
+    assert any("/collaborators/account-one/permission" in path for _, path, _ in api.seen)
+
+
+async def test_fill_uses_the_identity_resolved_before_the_link_changes(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker, repos=1)
+    async with committing_sessionmaker() as session:
+        identity = await resolve(session, account_id=person)
+    assert identity is not None and identity.github_user_id == 9001
+    async with committing_sessionmaker.begin() as session:
+        await external_ids.link(
+            session,
+            tenant_id=tenant,
+            account_id=person,
+            tie=ExternalId("github", "9002", "imported", label="account-two"),
+        )
+    api = GitHubUsers(
+        logins={9001: "account-one", 9002: "account-two"},
+        installations={INSTALLATION: {6101: "private"}},
+        permissions={(6101, 9001): "write", (6101, 9002): "read"},
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await _fill(
+            committing_sessionmaker,
+            _settings(),
+            tenant,
+            agent,
+            person,
+            identity=identity,
+            background=False,
+            http=http,
+            now=datetime.now(UTC),
+        )
+    permissions = [path for _, path, _ in api.seen if "/collaborators/" in path]
+    assert len(permissions) == 1
+    assert permissions[0].endswith("/collaborators/account-one/permission")
+
+
+async def test_an_older_fill_finishing_late_cannot_replace_the_newer_pause(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker, repos=1)
+    release = asyncio.Event()
+    older_api = GitHubUsers(
+        logins={9001: "account-one"},
+        installations={INSTALLATION: {6101: "private"}},
+        permissions={(6101, 9001): "read"},
+        failed_paths={"/installation/repositories"},
+        release=release,
+    )
+    newer_api = GitHubUsers(
+        logins={9002: "account-two"},
+        installations={INSTALLATION: {6101: "private"}},
+        permissions={(6101, 9002): "write"},
+        failed_paths={"/installation/repositories"},
+    )
+    instant = datetime.now(UTC)
+
+    async def older_started() -> bool:
+        return older_api.permission_started > 0
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(older_api)) as older_http,
+        httpx.AsyncClient(transport=httpx.MockTransport(newer_api)) as newer_http,
+    ):
+        older = asyncio.create_task(
+            ensure(
+                committing_sessionmaker,
+                _settings(),
+                None,
+                tenant,
+                agent,
+                person,
+                mode="on",
+                wait=None,
+                http=older_http,
+                now=instant,
+            )
+        )
+        try:
+            assert await eventually(older_started)
+            async with committing_sessionmaker.begin() as session:
+                await external_ids.link(
+                    session,
+                    tenant_id=tenant,
+                    account_id=person,
+                    tie=ExternalId("github", "9002", "imported", label="account-two"),
+                )
+            await ensure(
+                committing_sessionmaker,
+                _settings(),
+                None,
+                tenant,
+                agent,
+                person,
+                mode="on",
+                wait=None,
+                http=newer_http,
+                now=instant + timedelta(seconds=1),
+            )
+        finally:
+            release.set()
+            await older
+        before = len(newer_api.seen)
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=newer_http,
+            now=instant + timedelta(seconds=2),
+        )
+    assert len(newer_api.seen) == before
+    async with committing_sessionmaker() as session:
+        answers, _ = await github_user_access.load(
+            session,
+            tenant_id=tenant,
+            accounts={person: 9002},
+            repo_ids={6101},
         )
     assert answers[(person, 6101)].level == "write"
 
