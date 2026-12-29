@@ -2018,7 +2018,7 @@ class DirectMessageCog(commands.Cog):
                 on_admitted=(
                     None
                     if burst is None
-                    else lambda name: setattr(
+                    else lambda name, conversation=conversation: setattr(
                         burst,
                         "answer_identity",
                         (conversation.tenant_id, conversation.scope_id, name),
