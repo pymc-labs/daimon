@@ -510,7 +510,18 @@ def test_the_fallback_texts_name_the_agent_by_its_display_name() -> None:
     assert render_fallback_post(row, agent_name="Ada").startswith(
         "Result from Ada's Friday routine"
     )
-    assert render_fallback_dm(row, "destination_unavailable", "Ada").startswith("Ada, ")
+    assert render_fallback_dm(row, "destination_unavailable").startswith(
+        "Friday routine at 17:00 Europe/London"
+    ), "the agent's name is not a greeting"
+
+
+def test_the_fallback_post_names_a_named_routine() -> None:
+    row = _row(name="Weekly digest", agent_name="research")
+    assert render_fallback_post(row, agent_name="Ada").startswith(
+        'Result from Ada\'s routine "Weekly digest":'
+    )
+    failed = _row(name="Weekly digest", delivery_note="failure_notice")
+    assert 'routine "Weekly digest" failed' in render_fallback_post(failed)
 
 
 def test_the_fallback_post_keeps_a_schedule_it_cannot_say_exactly_as_cron() -> None:
@@ -552,9 +563,10 @@ def test_the_fallback_dm_names_agent_and_schedule_then_why_then_the_result(
         timezone="UTC",
         delivery_payload="All [green](/workspace/outputs/report.txt).",
     )
-    assert render_fallback_dm(row, reason) == (
-        f"research, every day at 09:00 UTC\n\n{why}\n\nAll green."
+    assert render_fallback_dm(row, reason, "Acme") == (
+        f"Daily routine at 09:00 UTC in Acme\n\n{why}\n\nAll green."
     ), "each line of the DM sits a blank line from the next"
+    assert render_fallback_dm(row, reason).startswith("Daily routine at 09:00 UTC\n"), "no server"
 
 
 def _identity_settings(*, enabled: bool) -> Settings:
@@ -1224,6 +1236,8 @@ def test_lapsed_role_card_names_the_routine_and_how_to_resume() -> None:
     assert "admin" in todo and "/routines" in todo
     unnamed = SimpleNamespace(name=None, agent_name="helper", cron_expr="0 9 * * 1", timezone="UTC")
     assert "Monday routine at 09:00 UTC" in lapsed_role_card(unnamed)[0]  # type: ignore[arg-type]
+    in_server = lapsed_role_card(row, None, "Acme")[0]  # type: ignore[arg-type]
+    assert 'Your routine "Weekly digest" in Acme' in in_server, "a DM says which server"
 
 
 @pytest.mark.parametrize(

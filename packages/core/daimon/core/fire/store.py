@@ -74,8 +74,8 @@ class FireStore(FireGuardStore, Protocol):
         """Pause for an owner who lost a role the agent needs; whether this call paused it."""
         ...
 
-    async def lapsed_role_card(self) -> tuple[str, str]:
-        """The card DMed to the owner after a lapsed-role pause."""
+    async def lapsed_role_card(self, server: str | None) -> tuple[str, str]:
+        """The card DMed to the owner after a lapsed-role pause, naming `server` if known."""
         ...
 
     async def heal_agent_id(self, agent_id: str) -> bool:

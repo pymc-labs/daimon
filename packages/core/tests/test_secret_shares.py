@@ -34,6 +34,17 @@ def test_a_label_cannot_mention_or_break_out_of_bold() -> None:
     assert "\\*\\*x\\*\\*" in text
 
 
+def test_the_cards_say_which_server_they_come_from_when_it_is_known() -> None:
+    at = datetime.now(UTC)
+    shared = words.card_text(sender="1", recipient="2", label="Key", expires_at=at, server="Acme")
+    assert "with you in **Acme**." in shared
+    assert "Acme" not in words.card_text(sender="1", recipient="2", label="Key", expires_at=at)
+    held = words.confirm_text(
+        recipient="2", label="Key", key_name="K", expires_at=at, server="Acme"
+    )
+    assert "to <@2> in **Acme**?" in held
+
+
 @pytest.mark.parametrize(
     ("confirm", "template"), [(False, words.CUSTOM_ID_TEMPLATE), (True, words.CONFIRM_ID_TEMPLATE)]
 )
