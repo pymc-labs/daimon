@@ -14,7 +14,7 @@ from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
 from daimon.core.stores import accounts, tenants, workflow_waits
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import RoutineRow
-from daimon.core.workflows import inbox
+from daimon.core.workflows import asks, inbox
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.service import Env
 from daimon.testing.factories import make_account, make_platform_principal
@@ -34,6 +34,8 @@ class AskClient(OfflineSlackClient):
     def __init__(self, recorder: SurfaceRecorder) -> None:
         super().__init__(recorder)
         self.replies: list[dict[str, Any]] = []
+        self.deleted: list[str] = []
+        self.whispers: list[dict[str, Any]] = []
 
     async def api_call(self, api_method: str, **kwargs: Any) -> AsyncSlackResponse:
         body = cast("dict[str, Any]", kwargs.get("json") or kwargs.get("data") or {})
@@ -46,6 +48,12 @@ class AskClient(OfflineSlackClient):
         if api_method == "chat.postMessage" and body.get("thread_ts"):
             self.replies.append(body)
             reads[api_method] = {"ts": "9.9"}
+        if api_method == "chat.delete":
+            self.deleted.append(kwargs["params"]["ts"])
+            reads[api_method] = {}
+        if api_method == "chat.postEphemeral":
+            self.whispers.append(body)
+            reads[api_method] = {}
         if api_method not in reads:
             return await super().api_call(api_method, **kwargs)
         return AsyncSlackResponse(
@@ -141,9 +149,50 @@ async def test_ask_derick_by_dm_resolves_in_the_thread_under_it(
     assert (await world.get(run.id)).status == "succeeded"
     answer = (await inbox.item(env, wait_id)).answer
     assert answer is not None and answer["via"] == "slack", answer
-    await _deliver(world, runtime)
     [closed] = client.recorder.surviving_messages()
-    assert "Approved by" in str(closed) and "actions" not in str(closed), closed
+    assert "Approved.\\n" in str(closed.body_texts), "the question changes at once"
+    assert "actions" not in str(closed), closed
+    await _deliver(world, runtime)
+    [queued] = client.recorder.surviving_messages()
+    assert queued.body_texts == closed.body_texts, "the queued update writes the same words"
+
+
+async def test_a_press_shows_its_answer_on_the_question_and_its_reminder_goes(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, derick = await _world(db_session, {"approvers": ["${{ inputs.who }}"]})
+    client, runtime = _surface(world, monkeypatch)
+    run = await world.run(inputs={"who": str(derick)})
+    wait_id = await world.park(run.id, "ok")
+    await _deliver(world, runtime)
+    async with world.sm.begin() as s:
+        [post] = await workflow_waits.posts_of_wait(s, wait_id)
+        wait = await workflow_waits.get_wait(s, wait_id)
+        assert wait is not None
+        await asks.queue_reminders(s, wait)
+        tenant = await tenants.get_tenant(s, world.tenant_id)
+    assert tenant is not None
+    await _deliver(world, runtime)
+    assert "still waiting" in str(client.replies), client.replies
+
+    def press(user: str) -> dict[str, Any]:
+        return {
+            "actions": [{"action_id": f"wfa:{wait_id}:approve"}],
+            "container": {"message_ts": post.message_id},
+            "team": {"id": tenant.external_id},
+            "channel": {"id": HOME},
+            "user": {"id": user},
+        }
+
+    await workflow_asks.handle_ask_action(runtime, press("U9"))
+    [refused] = client.whispers
+    assert "Ask " in str(refused), "only the presser reads why not"
+    await workflow_asks.handle_ask_action(runtime, press("U2"))
+    [closed] = client.recorder.surviving_messages()
+    assert "Approved.\\n" in str(closed.body_texts) and "actions" not in str(closed), closed
+    assert len(client.whispers) == 1, "nothing beside the question"
+    await _deliver(world, runtime)
+    assert client.deleted == ["9.9"], "a settled question needs no reminder"
 
 
 async def test_ask_reviewer_in_a_thread_refuses_strangers(

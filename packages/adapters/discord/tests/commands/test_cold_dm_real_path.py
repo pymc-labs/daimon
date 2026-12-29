@@ -405,11 +405,11 @@ async def test_a_picker_opened_during_workflow_lookup_takes_both_first_messages(
     first.add_reaction.side_effect = lambda _: held.set()
     claim = module.claim_message
 
-    async def claim_after_picker(runtime, msg, tenants):
+    async def claim_after_picker(runtime, msg, tenants, client):
         if msg is second:
             checking.set()
             await release.wait()
-        return await claim(runtime, msg, tenants)
+        return await claim(runtime, msg, tenants, client)
 
     monkeypatch.setattr(module, "claim_message", claim_after_picker)
     with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:

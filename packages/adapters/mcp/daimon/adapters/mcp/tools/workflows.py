@@ -384,7 +384,11 @@ async def _decide_publish_request_impl(
             # In chat, text the agent read could ask to decide: the person's own press does.
             web = await tenant_links(runtime, auth)
             await chat_cards.post_request(
-                env, request_id, web, lambda card: _post(runtime, auth, origin, card)
+                env,
+                request_id,
+                web,
+                lambda card: _post(runtime, auth, origin, card),
+                direct=origin.thread_id.startswith(DM_SCOPE_PREFIX),
             )
             return {"id": str(request_id), "status": "waiting", "message": REQUEST_CARD}
         await inbox.decide(env, request_id, inbox.Decide(route=route, comment=comment or None))

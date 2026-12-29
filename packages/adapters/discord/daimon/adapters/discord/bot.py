@@ -4921,14 +4921,16 @@ class DaimonBot(commands.Bot):
         """One round of the workflow cards and, where connections are set up, of the
         connection requests."""
         links = web_at(self.runtime, self._channel_by_id)
-        send = card_sender(self.runtime.sessionmaker, self.open_member_dm)
+        send = card_sender(self.runtime.sessionmaker, self.open_member_dm, client=self)
         workflows = chat_cards.follower(
             self.runtime.sessionmaker,
             self.runtime.settings,
             platform="discord",
             links=links,
             send=send,
-            edit=lambda _, place, card: card_editor(self._channel_by_id, place, card),
+            edit=lambda tenant_id, place, card: card_editor(
+                self._channel_by_id, place, card, client=self, tenant_id=tenant_id
+            ),
         )
         if self.runtime.connections is None:
             return workflows

@@ -29,7 +29,7 @@ from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.workflows import asks, callbacks, engine, people, runs
 from daimon.core.workflows.access import Who, holders, rights_of
 from daimon.core.workflows.clock import add_duration
-from daimon.core.workflows.endings import contained
+from daimon.core.workflows.endings import ASK_UNANSWERED, contained
 from daimon.core.workflows.engine import Event, Outcome
 from daimon.core.workflows.expressions import ExpressionError, expressions_in, render
 from daimon.core.workflows.runs import ENGINE, Park, Sessions, StepWork, account_actor
@@ -1057,9 +1057,7 @@ async def decide_wait(
             REJECT: "Rejected",
             OTHERWISE: "Replied",
         }.get(answer.route, "Answered")
-        await asks.queue_updates(
-            session, wait, await asks.answered_status(session, wait, by=who.account_id, label=label)
-        )
+        await asks.queue_answered(session, wait, by=who.account_id, label=label)
         if not await _trusted(session, who, run):
             # An answer from someone who is not an editor is outside input (Rule of Two).
             await workflow_runs.mark_taint(session, step_id=step.id, taint="output")
@@ -1189,7 +1187,7 @@ async def on_due(
                 by_agent=kind_of(wait_) == OTHER_TOOLS,
             )
         if wait_.kind in ("approval", "question"):
-            await asks.queue_updates(session, wait_, "Expired: no one answered in time.")
+            await asks.queue_updates(session, wait_, ASK_UNANSWERED)
         data: dict[str, JsonValue] = {
             "id": str(wait_.id),
             "decision" if event == "wait.decided" else "route": route,

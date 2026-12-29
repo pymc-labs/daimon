@@ -96,9 +96,10 @@ def stop_button(tenant_id: uuid.UUID, kind: messages.Kind) -> CardButton:
 
 
 def shared_facts(reach: Reach) -> tuple[str, ...]:
-    """Whose connection it is and where it goes, for every card that asks for a yes."""
+    """Whose connection it is and where it goes, for every card that asks for a yes. "Server" is
+    the chat's own word on a Discord DM's cards, so where it goes is its address."""
     by = (f"Shared by {card_words(reach.shared_by, limit=80)}",) if reach.shared_by else ()
-    return (*by, f"Server: {shown_host(reach.connection)}")
+    return (*by, f"Address: {shown_host(reach.connection)}")
 
 
 def ask_card(ask: RunAskRow, task: Task, reach: Reach) -> PostedCard:

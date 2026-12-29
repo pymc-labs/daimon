@@ -391,7 +391,7 @@ async def _settle(
         # Lazy: the asks module reaches this one through the routine delivery rules.
         from daimon.core.workflows.asks import tell_owner_undelivered
 
-        await tell_owner_undelivered(session, settled, outcome.note)
+        await tell_owner_undelivered(session, settled, outcome.note, now=now)
     return settled is not None
 
 

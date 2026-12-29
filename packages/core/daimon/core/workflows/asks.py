@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Final, Literal, cast
 
 from daimon.core.delivery import note_words
+from daimon.core.notice_facts import fact_lines, moment
 from daimon.core.stores import workflow_deliveries, workflow_runs, workflow_waits, workflows
 from daimon.core.stores.workflow_deliveries import DeliveryKind, DeliveryRow
 from daimon.core.stores.workflow_run_events import NewEvent, append_events
@@ -45,11 +46,14 @@ __all__ = [
     "AskShape",
     "ask_of",
     "queue",
+    "queue_answered",
     "queue_reminders",
     "queue_updates",
     "record_post",
+    "reminders_of",
     "reply_words",
     "tell_owner_undelivered",
+    "update_of",
 ]
 
 AskShape = Literal["approve", "choice", "text", "form", "question"]
@@ -279,17 +283,15 @@ async def _queue_on_posts(
     *,
     kind: DeliveryKind,
     target_kind: str,
-    text: str,
+    text: Callable[[WaitPost], str],
 ) -> int:
     run = await workflow_runs.get_run(session, wait.run_id)
     if run is None:
         return 0
-    asked = [
-        d for d in await workflow_deliveries.deliveries_of_wait(session, wait.id) if d.kind == "ask"
-    ]
-    if not asked:
+    sent = await workflow_deliveries.deliveries_of_wait(session, wait.id)
+    base = next((d.payload for d in sent if d.kind == "ask"), None)
+    if base is None:
         return 0
-    base = asked[0].payload
     posts = await workflow_waits.posts_of_wait(session, wait.id)
     for post in posts:
         await workflow_deliveries.queue_delivery(
@@ -306,47 +308,95 @@ async def _queue_on_posts(
                 "message_id": post.message_id,
             },
             payload={
-                "text": text,
+                "text": text(post),
                 "files": [],
                 "workflow": base.get("workflow"),
                 "run_number": base.get("run_number"),
                 "speaker": base.get("speaker"),
                 "update": kind == "ask_update",
+                "direct": post.addressee_account_id is not None,
+                # A settled question needs no reminder, so its update takes them away.
+                "reminders": _reminders(sent, post) if kind == "ask_update" else [],
             },
         )
     return len(posts)
+
+
+def _reminders(sent: Sequence[DeliveryRow], post: WaitPost) -> list[str]:
+    """The reminders posted under the ask at `post`, by message id."""
+    return [
+        str(d.placed["message"])
+        for d in sent
+        if d.kind == "reminder"
+        and d.placed
+        and d.placed.get("message")
+        and (d.target.get("channel_id"), d.target.get("message_id"))
+        == (post.channel_id, post.message_id)
+    ]
+
+
+def reminders_of(payload: dict[str, Any]) -> list[str]:
+    """The reminders an ask's update deletes, by message id."""
+    return [str(m) for m in cast("list[object]", payload.get("reminders") or [])]
 
 
 async def queue_reminders(session: AsyncSession, wait: Wait) -> int:
     """A reminder in each DM or thread the ask went to."""
     title = str((wait.shown or {}).get("title") or "This question")
     text = f"Reminder: {title} is still waiting for an answer."
-    return await _queue_on_posts(session, wait, kind="reminder", target_kind="reply", text=text)
+    return await _queue_on_posts(
+        session, wait, kind="reminder", target_kind="reply", text=lambda _: text
+    )
 
 
-async def queue_updates(session: AsyncSession, wait: Wait, status: str) -> int:
-    """Each posted ask edited to say how it ended; its buttons go."""
+async def queue_updates(
+    session: AsyncSession, wait: Wait, status: str, *, own: Mapping[uuid.UUID, str] | None = None
+) -> int:
+    """Each posted ask edited to say how it ended; its buttons go. A person in `own` reads
+    their own words in their DM."""
     asked = [
         d for d in await workflow_deliveries.deliveries_of_wait(session, wait.id) if d.kind == "ask"
     ]
     ask = ask_of(asked[0].payload) if asked else None
     title = " ".join(str(ask.get("title") or "").split()) if ask else ""
     body = str(ask.get("body") or "") if ask else ""
-    text = "\n\n".join(p for p in (f"## {title}" if title else "", body, status) if p)
+
+    def text(post: WaitPost) -> str:
+        account = post.addressee_account_id
+        said = (own or {}).get(account, status) if account is not None else status
+        return "\n\n".join(p for p in (f"## {title}" if title else "", body, said) if p)
+
     return await _queue_on_posts(session, wait, kind="ask_update", target_kind="edit", text=text)
 
 
-async def answered_status(session: AsyncSession, wait: Wait, *, by: uuid.UUID, label: str) -> str:
+async def queue_answered(session: AsyncSession, wait: Wait, *, by: uuid.UUID, label: str) -> int:
+    """`queue_updates` for an answer: everyone reads who gave it, except the person who did,
+    in their own DM."""
     names = await people_of(session, wait.tenant_id, [by])
     name = names[by].name if by in names else "someone"
-    return f"{label} by {name}."
+    return await queue_updates(session, wait, f"{label} by {name}.", own={by: f"{label}."})
+
+
+async def update_of(
+    session: AsyncSession, wait_id: uuid.UUID, *, channel_id: str, message_id: str
+) -> DeliveryRow | None:
+    """The newest update queued for the ask at this message: its words now that it is over."""
+    found = [
+        d
+        for d in await workflow_deliveries.deliveries_of_wait(session, wait_id)
+        if d.kind == "ask_update"
+        and (d.target.get("channel_id"), d.target.get("message_id")) == (channel_id, message_id)
+    ]
+    return found[-1] if found else None
 
 
 #: Notes that mean there was nothing to tell: the post was empty or its wait already closed.
 _QUIET: Final = frozenset({ASK_CLOSED, NOTHING_TO_POST, "no_result"})
 
 
-async def tell_owner_undelivered(session: AsyncSession, row: DeliveryRow, note: str | None) -> None:
+async def tell_owner_undelivered(
+    session: AsyncSession, row: DeliveryRow, note: str | None, *, now: datetime
+) -> None:
     """An ask or a Finish's result that did not go: tell the owner, once per wait for an ask;
     the inbox still lists an ask. The notice goes to the home channel, or to the owner by
     DM when the home channel is where the post failed."""
@@ -387,21 +437,27 @@ async def tell_owner_undelivered(session: AsyncSession, row: DeliveryRow, note: 
     run = await workflow_runs.get_run(session, row.run_id)
     if run is None or (not ask and run.mode != "live"):
         return
-    said = (
-        f"could not ask {who} on chat: {why}. The question waits in the Workflows inbox."
-        if ask
-        else f"finished, but its result was not posted: {why}."
+    # Lazy: the notices module reads the run's views, which reach this one.
+    from daimon.core.workflows.notices import chat_platform
+
+    facts = fact_lines(
+        ("Run", str(run.number)),
+        ("Tried", moment(now, await chat_platform(session, row.tenant_id))),
+        ("Step", str(details.get("title") or "") if ask else None),
+        ("Cause", f"{why[:1].upper()}{why[1:]}."),
     )
+    title = f"could not ask {who}" if ask else "result not posted"
     await queue_post(
         session,
         run=run,
         workflow=workflow,
         kind="notice",
         targets=[target],
-        text=f'Run {run.number} of "{workflow.name}" {said}',
+        text=f"{facts}\n\nThe question waits in the Workflows inbox." if ask else facts,
         files=[],
         speaker=workflow.owner_account_id,
         wait_id=row.wait_id if ask else None,
+        extra={"title": f"{workflow.name}{' ' if ask else ': '}{title}"},
     )
 
 

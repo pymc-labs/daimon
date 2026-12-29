@@ -2,8 +2,9 @@
 
 Buttons carry `wfa:` action ids (`daimon.core.workflows.answers`); Answer and a reject open
 a modal (`ASK_FORM`). `claim_event` is what the message handlers run before admitting a
-turn: a message in a thread under an ask is checked as its answer. Slack's channel access
-is the outer boundary; core checks the person against the ask.
+turn: a message in a thread under an ask is checked as its answer. An answer that settles
+the ask shows on the question itself at once, in the words of its queued update. Slack's
+channel access is the outer boundary; core checks the person against the ask.
 """
 
 from __future__ import annotations
@@ -18,15 +19,27 @@ import structlog
 from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.runtime import SlackRuntime
+from daimon.adapters.slack.tables import render_slack_tables
 from daimon.core.delivery import PLATFORM_LIMITS, fit
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.slack_files import fetch_slack_file
+from daimon.core.slack_mrkdwn import notification_text
+from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.workflows import answers
 from daimon.core.workflows.answers import Attachment, Claimed
 from daimon.core.workflows.asks import Box
+from daimon.core.workflows.delivery import post_text
 from pydantic import JsonValue
+from slack_sdk.errors import SlackApiError
 
-__all__ = ["ASK_FORM", "ask_blocks", "claim_event", "handle_ask_action", "submit_ask_form"]
+__all__ = [
+    "ASK_FORM",
+    "ask_blocks",
+    "claim_event",
+    "handle_ask_action",
+    "settled_fields",
+    "submit_ask_form",
+]
 
 ASK_FORM: Final = "wfa_form"
 LIMITS: Final = PLATFORM_LIMITS["slack"]
@@ -58,6 +71,27 @@ def ask_blocks(block: dict[str, Any], ask: dict[str, Any]) -> list[dict[str, Any
     # The primary button is the last, and a cut keeps it.
     kept = fit(elements, LIMITS.routes, what="routes", platform="slack", keep_last=True)
     return [block, {"type": "actions", "elements": kept}]
+
+
+async def settled_fields(text: str) -> dict[str, Any]:
+    """What the message with an ask's buttons reads once it is over: the status ends the
+    text, so it is in the last chunk."""
+    *_, (words, block) = await render_slack_tables(text)
+    return {"text": notification_text(words), "blocks": [block]}
+
+
+async def _settle(runtime: SlackRuntime, team_id: str, update: DeliveryRow) -> None:
+    """Show how an ask ended on the question itself, ahead of its queued update."""
+    if (client := await resolve_web_client(runtime, team_id=team_id)) is None:
+        return
+    words = await post_text(runtime.sessionmaker, update, "slack")
+    fields = await settled_fields(words.text)
+    try:
+        await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
+            channel=str(update.target["channel_id"]), ts=str(update.target["message_id"]), **fields
+        )
+    except SlackApiError as err:  # the answer is saved and its update queued
+        log.warning("workflow_ask.edit_failed", err_type=type(err).__name__)
 
 
 def _notice(claimed: Claimed) -> dict[str, Any] | None:
@@ -122,6 +156,8 @@ async def claim_event(runtime: SlackRuntime, event: dict[str, Any], *, team_id: 
     )
     if claimed is None:
         return False
+    if claimed.update is not None:
+        await _settle(runtime, team_id, claimed.update)
     fields = _notice(claimed)
     if fields is not None and (client := await resolve_web_client(runtime, team_id=team_id)):
         await client.chat_postMessage(channel=channel, thread_ts=str(thread_ts), **fields)  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
@@ -132,8 +168,15 @@ async def _tell(runtime: SlackRuntime, payload: dict[str, Any], claimed: Claimed
     team_id = _field(payload, "team", "id")
     user = _field(payload, "user", "id")
     channel = _field(payload, "channel", "id")
-    fields = _notice(claimed) or notice_fields("Your answer is in.", neutral=True)
-    if channel and (client := await resolve_web_client(runtime, team_id=team_id)):
+    if claimed.update is not None:
+        await _settle(runtime, team_id, claimed.update)
+        return
+    fields = _notice(claimed)
+    if (
+        fields is not None
+        and channel
+        and (client := await resolve_web_client(runtime, team_id=team_id))
+    ):
         await client.chat_postEphemeral(channel=channel, user=user, **fields)  # pyright: ignore[reportUnknownMemberType]
 
 
