@@ -16,12 +16,12 @@ import asyncio
 import re
 import secrets
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from daimon.adapters.discord.card import card_view, notice_card
@@ -53,6 +53,7 @@ from daimon.core.posted_controls.confirmation import (
 )
 from daimon.core.posted_controls.lifecycle import (
     STILL_WAITING_MESSAGE,
+    Unsend,
     check_confirmation_admin,
     edit_card_within,
     queue_card_edit,
@@ -189,7 +190,40 @@ class _ConfirmationView(discord.ui.LayoutView):
         #: The room-audience check (`audience_hold`), set with the card: its edit on an answer
         #: carries the agent's text again.
         self.audience_check: AudienceCheck | None = None
+        #: Made once, and every drawing lays out these: the ones on screen keep working when
+        #: the edit that shows a new drawing never lands.
+        self._buttons: list[discord.ui.Button[discord.ui.LayoutView]] = []
+        self._toggle: discord.ui.Button[discord.ui.LayoutView] | None = None
+        if card.state == "pending":
+            self._make_buttons()
         self._draw()
+
+    def _make_buttons(self) -> None:
+        prompt = self._prompt
+        yes, no = prompt.answers
+        secondary = discord.ButtonStyle.secondary
+        self._add_button(yes, discord.ButtonStyle.success, self._on_approve)
+        self._add_button(
+            no, secondary if prompt.buttons else discord.ButtonStyle.danger, self._on_deny
+        )
+        if self._card.allow_always:
+            self._add_button("Always allow", secondary, self._on_always)
+        # An admin card and one with its own buttons show all they have above them.
+        if not prompt.admin and prompt.buttons is None:
+            self._toggle = self._add_button("Details", secondary, self._on_details)
+
+    def _add_button(
+        self,
+        label: str,
+        style: discord.ButtonStyle,
+        callback: Callable[[discord.Interaction], Coroutine[Any, Any, None]],
+    ) -> discord.ui.Button[discord.ui.LayoutView]:
+        button: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
+            style=style, label=label
+        )
+        button.callback = callback  # type: ignore[method-assign]  # per-instance callback
+        self._buttons.append(button)
+        return button
 
     def _draw(self, *, details: bool = False) -> None:
         """Lay the card out; `details` shows the prompt's details in it, with a way back."""
@@ -211,37 +245,12 @@ class _ConfirmationView(discord.ui.LayoutView):
             container.add_item(
                 discord.ui.TextDisplay("\n".join(map(_safe_text, prompt.detail_lines)))
             )
-        if card.state == "pending":
+        if self._buttons:
             container.add_item(discord.ui.Separator())
-            row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
-            yes, no = prompt.answers
-            approve: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
-                style=discord.ButtonStyle.success, label=yes
-            )
-            deny: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
-                style=discord.ButtonStyle.secondary
-                if prompt.buttons
-                else discord.ButtonStyle.danger,
-                label=no,
-            )
-            toggle: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
-                style=discord.ButtonStyle.secondary, label="Back" if details else "Details"
-            )
-            approve.callback = self._on_approve
-            deny.callback = self._on_deny
-            toggle.callback = self._on_back if details else self._on_details
-            row.add_item(approve)
-            row.add_item(deny)
-            if card.allow_always:
-                always: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
-                    style=discord.ButtonStyle.secondary, label="Always allow"
-                )
-                always.callback = self._on_always
-                row.add_item(always)
-            # An admin card and one with its own buttons show all they have above them.
-            if not prompt.admin and prompt.buttons is None:
-                row.add_item(toggle)
-            container.add_item(row)
+            if self._toggle is not None:
+                self._toggle.label = "Back" if details else "Details"
+                self._toggle.callback = self._on_back if details else self._on_details
+            container.add_item(discord.ui.ActionRow(*self._buttons))
         footer = _footer(card, prompt)
         if footer is not None:
             for line in footer.splitlines():
@@ -755,16 +764,16 @@ def discord_confirmation_hook(
             view.retired = True
             await _retire(message, prompt, state, check=card_check)
 
-        async def remind() -> None:
+        async def remind() -> Unsend:
             # Once, after a while: the requester is pinged in the card's own thread.
             if direct:
                 # Nobody else is there to tell apart, so nobody is named.
-                await message.reply(
+                reminder = await message.reply(
                     view=card_view(STILL_WAITING_MESSAGE),
                     allowed_mentions=discord.AllowedMentions.none(),
                     mention_author=False,
                 )
-                return
+                return reminder.delete
             who = f"<@{prompt.requester_platform_user_id}>"
             if runtime is not None and tenant_id is not None:
                 # Someone who asked never to be tagged is named, not pinged.
@@ -774,13 +783,14 @@ def discord_confirmation_hook(
             else:
                 untagged = who
             # The mention rides in the card's text; allowed_mentions still decides the ping.
-            await message.reply(
+            reminder = await message.reply(
                 view=card_view(f"{untagged} {STILL_WAITING_MESSAGE}"),
                 allowed_mentions=discord.AllowedMentions(
                     users=untagged == who, roles=False, everyone=False, replied_user=False
                 ),
                 mention_author=False,
             )
+            return reminder.delete
 
         result = await wait_local_confirmation(
             prompt, answer, stop=view.stop, retire=retire, remind=remind

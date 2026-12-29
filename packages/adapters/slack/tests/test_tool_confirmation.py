@@ -63,6 +63,7 @@ def _client() -> MagicMock:
     client.chat_postMessage = AsyncMock(return_value={"ts": "1700.1"})
     client.chat_update = AsyncMock()
     client.chat_postEphemeral = AsyncMock()
+    client.chat_delete = AsyncMock()
     return client
 
 
@@ -1099,6 +1100,8 @@ async def test_a_card_still_open_posts_one_reminder_in_its_thread(monkeypatch) -
             ),
         }
     ], "the mention stays in text so it notifies; the words ride a neutral card"
+    await lifecycle.drain_card_edits(1)
+    client.chat_delete.assert_awaited_once_with(channel="C1", ts="1700.1")
 
 
 @pytest.mark.parametrize(("where", "inside"), [("C_SEAL", True), ("D1", False)])

@@ -19,8 +19,8 @@ its line goes:
   a team Daimon is installed in.
 - An ask posted into a thread the run did not open takes only replies to it. Slack and
   Teams messages carry no reply reference, so there it is answered by its buttons only.
-- An ask's reminder is deleted once the ask is settled on Discord and Slack. Daimon's Teams
-  sender can only post and edit, so a reminder stays there.
+- The reminder of an ask, and of an approval card, is deleted once it is settled on Discord
+  and Slack. Daimon's Teams sender can only post and edit, so a reminder stays there.
 - A workflow's direct message names its server on Discord only, where one bot's messages from
   every server share one conversation. A Slack or Teams app talks for one workspace.
 """
@@ -32,12 +32,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from daimon.adapters.discord import tool_confirmation as discord_approvals
 from daimon.adapters.discord import workflow_cards as discord_cards
 from daimon.adapters.discord import workflow_delivery as discord_posts
 from daimon.adapters.discord.commands.workflows import WorkflowsCog
+from daimon.adapters.slack import tool_confirmation as slack_approvals
 from daimon.adapters.slack import workflow_asks as slack_asks
 from daimon.adapters.slack import workflow_cards as slack_cards
 from daimon.adapters.slack import workflow_delivery as slack_posts
+from daimon.adapters.teams import tool_confirmation as teams_approvals
 from daimon.adapters.teams import workflow_asks as teams_asks
 from daimon.adapters.teams import workflow_cards as teams_cards
 from daimon.adapters.teams import workflow_delivery as teams_posts
@@ -106,6 +109,9 @@ def test_the_recorded_post_gaps_still_hold() -> None:
     assert "reply_to=" not in replies, "Slack and Teams replies carry no reply reference"
     assert "reminders_of(" in discord and "reminders_of(" in slack, "a settled ask's reminders go"
     assert "reminders_of(" not in teams, "Teams keeps the reminder"
+    assert "-> Unsend" in inspect.getsource(discord_approvals)
+    assert "-> Unsend" in inspect.getsource(slack_approvals)
+    assert "Unsend" not in inspect.getsource(teams_approvals), "Teams keeps this one too"
     assert not hasattr(TeamsSender, "delete"), "the Teams sender deletes nothing"
 
 

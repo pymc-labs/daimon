@@ -156,10 +156,10 @@ def test_a_direct_message_card_names_nobody_where_one_person_is_there() -> None:
         ]
     }
     assert [card.footer for card in said.values()] == [
-        "Approved once.",
+        None,
         "Always allowed.",
         "Always allowed.",
-        "Denied.",
+        None,
     ], "no 'by U1' and no 'Approved once by U1'"
     shared = build_confirmation_card(
         prompt, state="approved", how="once", answered_by_platform_user_id="U1"
