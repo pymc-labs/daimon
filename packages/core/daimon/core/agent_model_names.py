@@ -263,7 +263,7 @@ def resolve_model(value: str, *, available: Sequence[ModelRef] | None = None) ->
     known = {"astra", "sol", "gemini 4"} | {
         word
         for model in OPT_IN_MODELS
-        for word in (model.removeprefix("gemini-4-"), model.replace("-", " "))
+        for word in (model.split("-")[-1], model.replace("-", " "))
     }
     explanation = (
         "isn't available for agents here yet"

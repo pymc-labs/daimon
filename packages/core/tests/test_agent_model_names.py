@@ -92,6 +92,9 @@ def test_ambiguous_provider_and_unknown_names_never_pick_a_model():
     assert "luna" in str(error.value).lower() and "astra" in str(error.value).lower()
     with pytest.raises(ValueError, match="isn't a known"):
         resolve_model("nothing-like-a-model")
+    for word in ("hydrogen", "helium"):  # known, but not offered here
+        with pytest.raises(ValueError, match="isn't available for agents here yet"):
+            resolve_model(word, available=choices)
 
 
 @pytest.mark.parametrize("name", ["opuss", "sonnett", "sonet", "claud sonnet"])
