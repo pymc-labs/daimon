@@ -1,0 +1,1 @@
+- **Mail with unread parts stays in the inbox.** When intake classifies mail as other but could not read a part of it, Daimon holds it for a person instead of archiving it. Leads, existing holds and mail from senders kept in the inbox keep their usual paths.

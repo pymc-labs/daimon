@@ -352,12 +352,13 @@ class IntakeConfig(BaseModel):
 #: Why the service itself holds a mail for a person. A notice shows only these, never an
 #: agent's own words, which may quote the mail.
 PROVIDER_NOTICE = "A notice from the mail provider about this account"
+UNREAD_MAIL_PART = "A mail part could not be read by lead intake"
 SENT_ELSEWHERE = "A lead not sent to the intake addresses"
 TOO_LONG = "A lead too long to record whole"
 NOT_IN_MAIL = "The lead's sender or company is not in the mail"
 ROUTE_CLOSED = "Daimon may not post in its team's channel"
 SERVICE_HOLD_REASONS: Final = frozenset(
-    {PROVIDER_NOTICE, SENT_ELSEWHERE, TOO_LONG, NOT_IN_MAIL, ROUTE_CLOSED}
+    {PROVIDER_NOTICE, UNREAD_MAIL_PART, SENT_ELSEWHERE, TOO_LONG, NOT_IN_MAIL, ROUTE_CLOSED}
 )
 
 

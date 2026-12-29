@@ -22,6 +22,7 @@ from daimon.core.stores.agent_backends import put_revision, revision_view
 from daimon.core.stores.domain import AgentBackendRevision, RoutineRow
 from daimon.core.stores.routines import (
     advance_stale,
+    agent_may_hold_private_job,
     claim_due_fireable,
     count_routines_for_principal,
     delete_for_principal,
@@ -195,9 +196,27 @@ async def test_private_job_save_reader_matches_the_inline_provider_check(
         for row in rows:
             assert await inline_answer(row) is before
             assert await private_job_save_allowed(db_session, row) is before
+            assert (
+                await agent_may_hold_private_job(
+                    db_session,
+                    tenant_id=row.tenant_id,
+                    agent_id=row.agent_id,
+                    agent_name=row.agent_name,
+                )
+                is before
+            )
             async with revision_view(db_session, proposed):
                 assert await inline_answer(row) is after
                 assert await private_job_save_allowed(db_session, row) is after
+                assert (
+                    await agent_may_hold_private_job(
+                        db_session,
+                        tenant_id=row.tenant_id,
+                        agent_id=row.agent_id,
+                        agent_name=row.agent_name,
+                    )
+                    is after
+                )
 
 
 @pytest.mark.parametrize("platform", ["slack", "teams"])
