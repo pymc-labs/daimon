@@ -240,11 +240,15 @@ async def test_personal_link_verifies_browser_and_discord_user(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("waiting", "settled"), ((False, False), (True, False), (True, True)))
+@pytest.mark.parametrize(
+    ("waiting", "settled", "turned_off"),
+    ((False, False, False), (True, False, False), (True, True, False), (True, False, True)),
+)
 async def test_personal_link_signs_in_with_slack_before_github(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     waiting: bool,
     settled: bool,
+    turned_off: bool,
 ) -> None:
     key = Fernet.generate_key().decode()
     settings = Settings(
@@ -389,12 +393,26 @@ async def test_personal_link_signs_in_with_slack_before_github(
         assert verified.status_code == 307
         assert urlparse(verified.headers["location"]).hostname == "github.com"
         github_state = parse_qs(urlparse(verified.headers["location"]).query)["state"][0]
+        if turned_off:
+            async with committing_sessionmaker.begin() as session:
+                await set_feature_value(
+                    session,
+                    tenant_id=tenant.id,
+                    target=FeatureTarget("workspace"),
+                    key="github_user_access",
+                    value="off",
+                    set_by=None,
+                    surface="cli",
+                )
         linked = await browser.get(
             "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
         )
         assert linked.status_code == 200
         if settled:
             assert "your request is continuing." in linked.text.lower()
+        elif turned_off:
+            assert "Personal GitHub access is off here. Ask an admin for help." in linked.text
+            assert "checking your access" not in linked.text
         elif waiting:
             assert "Daimon is checking your access" in linked.text
         else:

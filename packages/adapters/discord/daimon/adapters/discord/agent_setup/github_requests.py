@@ -230,7 +230,8 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
 
     if shared_action:
         if (
-            not request.admin_card_message_id
+            request.waits_for is not None
+            or not request.admin_card_message_id
             or (str(interaction.message.id) if action == "review" else parts[3])
             != request.admin_card_message_id
         ):
@@ -367,6 +368,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
                 tenant_id=request.tenant_id,
                 request_id=request_id,
                 account_id=principal.account_id,
+                kind="person" if request.waits_for == "person" else "admin",
             )
         await edit_card(
             github_card("Request cancelled." if cancelled else "This request is unavailable.")

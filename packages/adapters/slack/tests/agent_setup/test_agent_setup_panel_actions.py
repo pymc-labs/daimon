@@ -41,6 +41,7 @@ from daimon.adapters.slack.agent_setup.panel_views import (
     ACTION_DETAILS,
     ACTION_EXPAND_CONNECTIONS,
     ACTION_EXPAND_KEYS,
+    ACTION_GITHUB_BACK,
     ACTION_GITHUB_PERSONAL_LINK,
     ACTION_NEW,
     ACTION_OPERATOR_MINT,
@@ -67,6 +68,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.stores import agent_avatars, github_app_installations
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.daimon_admins import change_grant
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_platform_principal
@@ -282,10 +284,12 @@ async def _mark_tenant_default(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("mode", ("on", "shadow", "mixed"))
 async def test_member_opens_github_page_without_admin_inventory(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
+    mode: str,
 ) -> None:
     tenant_id, key = await _seed_team(db_session)
     await set_feature_value(
@@ -293,10 +297,20 @@ async def test_member_opens_github_page_without_admin_inventory(
         tenant_id=tenant_id,
         target=FeatureTarget("workspace"),
         key="github_user_access",
-        value="on",
+        value="on" if mode == "mixed" else mode,
         set_by=None,
         surface="cli",
     )
+    if mode == "mixed":
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant_id,
+            target=FeatureTarget("agent", agent_id="agent_answering"),
+            key="github_user_access",
+            value="off",
+            set_by=None,
+            surface="cli",
+        )
     await github_app_installations.upsert(
         db_session, installation_id=71, account_login="sample", repo_full_names=["sample/private"]
     )
@@ -319,7 +333,17 @@ async def test_member_opens_github_page_without_admin_inventory(
         key,
         db_session_factory,
         handler=_ma_handler(
-            [_agent_payload(tenant_id=tenant_id, name=_ANSWERING_AGENT, agent_id="agent_answering")]
+            [
+                _agent_payload(
+                    tenant_id=tenant_id, name=_ANSWERING_AGENT, agent_id="agent_answering"
+                ),
+                *(
+                    [_agent_payload(tenant_id=tenant_id, name=_OTHER_AGENT, agent_id="agent_other")]
+                    if mode == "mixed"
+                    else []
+                ),
+            ],
+            fail_list=True,
         ),
     )
     await handle_agent_setup_command(
@@ -336,7 +360,8 @@ async def test_member_opens_github_page_without_admin_inventory(
     assert len(updates) == 1
     shown = json.dumps(updates[0]["view"])
     assert "Personal link" in shown
-    assert "no repos yet" in shown
+    assert "Each agent uses its own repos." not in shown
+    assert "no repos yet" not in shown
     assert "1 repo" not in shown
 
 
@@ -367,6 +392,82 @@ async def test_member_personal_link_uses_switch_without_loading_a_roster(
     )
     assert len(ephemerals) == 1
     assert "https://mcp.test/oauth/github/link/" in json.dumps(ephemerals[0])
+
+
+async def test_github_back_keeps_delegated_admin_roster(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    tenant_id, key = await _seed_team(db_session)
+    await change_grant(
+        db_session,
+        tenant_id=tenant_id,
+        platform="slack",
+        subject_kind="user",
+        subject_id=_USER_ID,
+        actor_user_id="owner",
+        is_platform_admin=True,
+    )
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant_id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="on",
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    await _mark_tenant_default(db_session_factory, tenant_id=tenant_id, agent_name=_ANSWERING_AGENT)
+    mock = fake_slack_web_client.mock
+    for key_match, matcher in list(mock._matches.items()):  # type: ignore[attr-defined]
+        pattern = str(getattr(matcher, "url_or_pattern", ""))
+        if "users" in pattern and "info" in pattern:
+            del mock._matches[key_match]  # type: ignore[attr-defined]
+    mock.get(
+        re.compile(r"https://slack.com/api/users.info.*"),
+        payload={
+            "ok": True,
+            "user": {
+                "id": _USER_ID,
+                "team_id": _TEAM_ID,
+                "deleted": False,
+                "is_bot": False,
+                "is_admin": False,
+            },
+        },
+        repeat=True,
+    )
+    runtime = _build_runtime(
+        key,
+        db_session_factory,
+        handler=_ma_handler(
+            [
+                _agent_payload(
+                    tenant_id=tenant_id, name=_ANSWERING_AGENT, agent_id="agent_answering"
+                ),
+                _agent_payload(tenant_id=tenant_id, name=_OTHER_AGENT, agent_id="agent_other"),
+            ]
+        ),
+    )
+    from daimon.adapters.slack.admin import resolve_is_admin
+    from daimon.adapters.slack.interactions import resolve_web_client
+    from daimon.core.admin_actions import DelegatedAction
+
+    client = await resolve_web_client(runtime, team_id=_TEAM_ID)
+    assert client is not None
+    assert await resolve_is_admin(
+        client,
+        user_id=_USER_ID,
+        host_team_id=_TEAM_ID,
+        action=DelegatedAction.AGENT_SETTINGS,
+    )
+    await handle_agent_setup_action(
+        runtime, _action_payload(ACTION_GITHUB_BACK, meta=_meta(view="github_home"))
+    )
+    (updated,) = _sent(mock, _VIEWS_UPDATE_KEY)
+    assert _OTHER_AGENT in json.dumps(updated["view"])
 
 
 async def test_command_renders_agents_view_with_answering_agent_first(

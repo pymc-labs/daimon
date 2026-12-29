@@ -149,7 +149,7 @@ async def load_github_overview(
     by_agent: dict[uuid.UUID, list[GrantedRepoRow]] = {}
     for row in granted:
         by_agent.setdefault(row.agent_id, []).append(row)
-    waiting = await requests_store.list_waiting(
+    waiting = await requests_store.list_admin_waits(
         session, tenant_id=tenant_id, visible_agent_ids=frozenset(agent_ids), now=now
     )
     return GithubOverview(

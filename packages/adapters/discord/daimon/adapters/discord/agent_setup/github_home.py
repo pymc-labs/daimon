@@ -27,7 +27,6 @@ from daimon.core.github_panel import (
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.roster import RosterAgent
 from daimon.core.stores.github_access import list_agent_repos, request_repositories
-from daimon.core.stores.github_access_requests import list_asker_requests
 from daimon.core.stores.github_links import account_link_status
 from daimon.core.stores.github_personal_links import mint_link
 
@@ -197,14 +196,10 @@ async def load_home(state: PanelState, *, runtime: DiscordRuntime, user_id: int)
                 )
             counts.append((agent, count))
         linked_login = await account_link_status(session, account_id=state.account_id)
-        own_waiting = await list_asker_requests(
-            session, tenant_id=tenant_id, account_id=state.account_id
-        )
     return GitHubHomeView(
         state,
         runtime=runtime,
         allowed_user_id=user_id,
         agent_counts=tuple(counts),
         linked_login=linked_login,
-        own_waiting_count=len(own_waiting),
     )

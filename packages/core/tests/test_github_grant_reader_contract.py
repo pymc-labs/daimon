@@ -35,7 +35,7 @@ INVENTORY_PROJECTION_CALLERS = {
 PLATFORM_INVENTORY_GATES = {
     "packages/adapters/discord/daimon/adapters/discord/agent_setup/details_view.py",
     "packages/adapters/discord/daimon/adapters/discord/agent_setup/github_home.py",
-    "packages/adapters/slack/daimon/adapters/slack/agent_setup/actions.py",
+    # Slack home splits members from admins before reading agent inventory.
     "packages/adapters/slack/daimon/adapters/slack/agent_setup/github_repos_actions.py",
     "packages/adapters/teams/daimon/adapters/teams/setup_panel.py",
 }

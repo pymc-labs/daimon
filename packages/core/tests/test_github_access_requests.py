@@ -37,8 +37,8 @@ from daimon.core.stores.github_access_requests import (
     dismiss_delivery,
     get_delivery,
     get_request,
-    list_asker_requests,
-    list_waiting,
+    list_admin_waits,
+    list_person_waits,
     mark_expiry_notice_sent,
     ready_and_continue,
     record_delivery,
@@ -300,6 +300,7 @@ async def test_scheduler_ignores_cancelled_and_expired_personal_requests(
         db_session,
         tenant_id=tenant.id,
         request_id=requests[0].id,
+        kind="person",
         expected="open",
         status="cancelled",
     )
@@ -409,11 +410,21 @@ async def test_personal_request_continues_once_when_reach_settles(
             required_ability="write",
             is_admin=False,
         )
+    async with committing_sessionmaker() as session:
+        waiting_on_admin = await list_admin_waits(
+            session, tenant_id=tenant.id, visible_agent_ids=frozenset({agent_id})
+        )
+    assert [row.id for row in waiting_on_admin] == [admin_request.id]
+    async with committing_sessionmaker() as session:
+        waiting_on_person = await list_person_waits(
+            session, tenant_id=tenant.id, account_id=account.id
+        )
+    assert [row.id for row in waiting_on_person] == [request.id]
     pending, resumed = await resume_settled(
         committing_sessionmaker, settings, fernet, tenant.id, account.id
     )
-    assert {row.id for row in pending} == {request.id, admin_request.id}
-    assert resumed == set(), "a missing GitHub tie leaves both requests waiting"
+    assert {row.id for row in pending} == {request.id}
+    assert resumed == set(), "a missing GitHub tie leaves the personal request waiting"
     async with committing_sessionmaker.begin() as session:
         await pair(
             session,
@@ -428,7 +439,7 @@ async def test_personal_request_continues_once_when_reach_settles(
     pending, resumed = await resume_settled(
         committing_sessionmaker, settings, fernet, tenant.id, account.id
     )
-    assert {row.id for row in pending} == {request.id, admin_request.id}
+    assert {row.id for row in pending} == {request.id}
     assert resumed == set(), "a linked person still waits for the GitHub answer"
     async with committing_sessionmaker.begin() as session:
         await session.execute(
@@ -443,12 +454,12 @@ async def test_personal_request_continues_once_when_reach_settles(
     pending, resumed = await resume_settled(
         committing_sessionmaker, settings, fernet, tenant.id, account.id
     )
-    assert {row.id for row in pending} == {request.id, admin_request.id}
+    assert {row.id for row in pending} == {request.id}
     assert resumed == {request.id}, "a settled denial continues so the agent can explain it"
     pending, resumed = await resume_settled(
         committing_sessionmaker, settings, fernet, tenant.id, account.id
     )
-    assert [row.id for row in pending] == [admin_request.id] and resumed == set()
+    assert not pending and not resumed
     async with committing_sessionmaker.begin() as session:
         late_request = await request_access(
             session,
@@ -652,6 +663,7 @@ async def test_declined_slack_requester_repost_rebinds_buttons(db_session: Async
         db_session,
         tenant_id=tenant_id,
         request_id=request.id,
+        kind="admin",
         expected="open",
         status="declined",
     )
@@ -790,28 +802,57 @@ async def test_request_collects_repos_and_is_asker_bound(db_session: AsyncSessio
     )
     assert (
         len(
-            await list_waiting(
+            await list_admin_waits(
                 db_session, tenant_id=tenant_id, visible_agent_ids=frozenset({agent_id}), now=now
             )
         )
         == 1
     )
     assert (
-        await list_waiting(db_session, tenant_id=tenant_id, visible_agent_ids=frozenset(), now=now)
+        await list_admin_waits(
+            db_session, tenant_id=tenant_id, visible_agent_ids=frozenset(), now=now
+        )
         == []
     )
-    assert len(await list_asker_requests(db_session, tenant_id=tenant_id, account_id=asker_id)) == 1
+    assert (
+        len(
+            await list_admin_waits(
+                db_session, tenant_id=tenant_id, visible_agent_ids=frozenset({agent_id})
+            )
+        )
+        == 1
+    )
     assert not await cancel_request(
-        db_session, tenant_id=tenant_id, request_id=first.id, account_id=other_id
+        db_session,
+        tenant_id=tenant_id,
+        request_id=first.id,
+        account_id=other_id,
+        kind="admin",
+    )
+    assert not await cancel_request(
+        db_session,
+        tenant_id=tenant_id,
+        request_id=repeated.id,
+        account_id=asker_id,
+        kind="person",
     )
     assert await cancel_request(
-        db_session, tenant_id=tenant_id, request_id=repeated.id, account_id=asker_id
+        db_session,
+        tenant_id=tenant_id,
+        request_id=repeated.id,
+        account_id=asker_id,
+        kind="admin",
     )
     assert not await set_status(
-        db_session, tenant_id=tenant_id, request_id=first.id, expected="open", status="ready"
+        db_session,
+        tenant_id=tenant_id,
+        request_id=first.id,
+        expected="open",
+        status="ready",
+        kind="admin",
     )
     assert (
-        await list_waiting(
+        await list_admin_waits(
             db_session, tenant_id=tenant_id, visible_agent_ids=frozenset({agent_id}), now=now
         )
         == []
@@ -820,7 +861,11 @@ async def test_request_collects_repos_and_is_asker_bound(db_session: AsyncSessio
     with pytest.raises(ValueError, match="already have requests"):
         await request_access(db_session, repo_name="example/third", **arguments)
     assert not await cancel_request(
-        db_session, tenant_id=tenant_id, request_id=first.id, account_id=asker_id
+        db_session,
+        tenant_id=tenant_id,
+        request_id=first.id,
+        account_id=asker_id,
+        kind="admin",
     )
 
 
@@ -964,8 +1009,15 @@ async def test_ready_request_enqueues_one_unfinished_turn(db_session: AsyncSessi
         requested_work="Finish the remaining report steps",
         is_admin=False,
     )
-    assert await ready_and_continue(db_session, tenant_id=tenant_id, request_id=request.id)
-    assert not await ready_and_continue(db_session, tenant_id=tenant_id, request_id=request.id)
+    assert not await ready_and_continue(
+        db_session, tenant_id=tenant_id, request_id=request.id, kind="person"
+    )
+    assert await ready_and_continue(
+        db_session, tenant_id=tenant_id, request_id=request.id, kind="admin"
+    )
+    assert not await ready_and_continue(
+        db_session, tenant_id=tenant_id, request_id=request.id, kind="admin"
+    )
     wake = await get_continuation(db_session, idempotency_key=request.id)
     assert wake is not None
     assert wake.reason == "github_access_ready"
@@ -1072,14 +1124,16 @@ async def test_confirmed_connection_applies_one_admin_decision(db_session: Async
     )
     assert grant_wake is not None and grant_wake.reason == "github_access_ready"
     assert (
-        await list_waiting(db_session, tenant_id=tenant_id, visible_agent_ids=frozenset({agent_id}))
+        await list_admin_waits(
+            db_session, tenant_id=tenant_id, visible_agent_ids=frozenset({agent_id})
+        )
         == []
     )
-    assert [
-        row.id
-        for row in await list_asker_requests(db_session, tenant_id=tenant_id, account_id=asker_id)
-    ] == [request.id]
-    assert await ready_and_continue(db_session, tenant_id=tenant_id, request_id=request.id)
+    saved = await get_request(db_session, tenant_id=tenant_id, request_id=request.id)
+    assert saved is not None and saved.status == "open" and saved.waits_for is None
+    assert await ready_and_continue(
+        db_session, tenant_id=tenant_id, request_id=request.id, kind="admin"
+    )
     wake = await get_continuation(db_session, idempotency_key=request.id)
     assert wake is not None and wake.reason == "github_access_ready"
 
@@ -1180,6 +1234,7 @@ async def test_expired_card_cannot_decide_new_request(db_session: AsyncSession) 
         db_session,
         tenant_id=tenant_id,
         request_id=old.id,
+        kind="admin",
         expected="open",
         status="ready",
         now=later,
@@ -1188,6 +1243,7 @@ async def test_expired_card_cannot_decide_new_request(db_session: AsyncSession) 
         db_session,
         tenant_id=tenant_id,
         request_id=fresh.id,
+        kind="admin",
         expected="open",
         status="ready",
         now=later,
@@ -1243,13 +1299,14 @@ async def test_expiry_poller_retires_each_unclicked_form_card_once(
 
 @pytest.mark.asyncio
 async def test_only_tenant_admin_can_approve_connected_request(db_session: AsyncSession) -> None:
-    tenant_id, asker_id, member_id, agent_id = (uuid.uuid4() for _ in range(4))
+    tenant_id, asker_id, member_id, admin_id, agent_id = (uuid.uuid4() for _ in range(5))
     db_session.add(Tenant(id=tenant_id, platform="discord", external_id=str(tenant_id)))
     await db_session.flush()
     db_session.add_all(
         [
             Account(id=asker_id, tenant_id=tenant_id, role="user"),
             Account(id=member_id, tenant_id=tenant_id, role="user"),
+            Account(id=admin_id, tenant_id=tenant_id, role="admin"),
         ]
     )
     await db_session.flush()
@@ -1278,6 +1335,28 @@ async def test_only_tenant_admin_can_approve_connected_request(db_session: Async
     assert (
         await get_request(db_session, tenant_id=tenant_id, request_id=request.id)
     ).status == "open"
+    personal = await request_access(
+        db_session,
+        tenant_id=tenant_id,
+        requester_account_id=asker_id,
+        requester_platform_user_id="person",
+        platform="discord",
+        parent_channel_id="channel",
+        thread_id="personal",
+        agent_id=agent_id,
+        ma_agent_id="ag_helper",
+        agent_name="Helper",
+        repo_name="example/repo",
+        requested_work="Continue",
+        is_admin=False,
+        waits_for="person",
+    )
+    assert not await approve_connected_request(
+        db_session, tenant_id=tenant_id, request_id=personal.id, account_id=admin_id
+    )
+    assert not await approve_connection_request(
+        db_session, tenant_id=tenant_id, request_id=personal.id, account_id=admin_id
+    )
 
 
 @pytest.mark.asyncio

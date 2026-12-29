@@ -37,6 +37,7 @@ async def test_review_requires_card_ts_and_live_admin(monkeypatch: pytest.Monkey
         parent_channel_id="C1",
         admin_card_message_id="123.456",
         status="open",
+        waits_for=None,
         agent_name="Helper",
         repo_names=["private/connected", "private/unconnected"],
         required_ability="write",
@@ -162,6 +163,7 @@ async def test_ephemeral_requester_buttons_use_container_ts(
         requester_account_id=account_id,
         requester_platform_user_id="U1",
         status="open",
+        waits_for=None,
         agent_name="Helper",
     )
     delivery = SimpleNamespace(message_id="123.456", dismissed_at=None)

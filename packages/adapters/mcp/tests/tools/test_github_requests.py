@@ -14,7 +14,7 @@ from daimon.core.config import DatabaseSettings, GithubAppSettings, McpSettings,
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
-from daimon.core.stores.github_access_requests import list_asker_requests
+from daimon.core.stores.github_access_requests import list_admin_waits, list_person_waits
 from daimon.core.stores.github_app_installations import upsert
 from daimon.core.stores.github_person_identity import pair
 from daimon.testing.factories import (
@@ -150,6 +150,21 @@ async def test_personal_denial_hides_repo_and_workspace_cap_names_its_own_limit(
         async with committing_sessionmaker.begin() as session:
             await session.execute(
                 text(
+                    "UPDATE agent_github_grants SET ceiling_access = 'read' WHERE tenant_id = :tenant_id AND agent_id = :agent_id AND repo_id = 101"
+                ),
+                {"tenant_id": tenant.id, "agent_id": agent_id},
+            )
+        capped_with_read_grant = await requests_module.request_github_access_impl(
+            runtime,  # type: ignore[arg-type]
+            auth,
+            origin_context_id=str(origin.id),
+            repo_name="sample/repo",
+            required_ability="write",
+            remaining_work="Continue the task",
+        )
+        async with committing_sessionmaker.begin() as session:
+            await session.execute(
+                text(
                     "UPDATE github_account_access SET level = 'read' WHERE tenant_id = :tenant_id AND account_id = :account_id AND repo_id = 101"
                 ),
                 {"tenant_id": tenant.id, "account_id": account.id},
@@ -168,9 +183,10 @@ async def test_personal_denial_hides_repo_and_workspace_cap_names_its_own_limit(
         "This team allows you to read that repository, but not change it. "
         "Ask an admin to change the team's limit."
     )
+    assert capped_with_read_grant.message == capped.message
     assert readable.status == "ready"
     async with committing_sessionmaker() as session:
-        assert not await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
+        assert not await list_person_waits(session, tenant_id=tenant.id, account_id=account.id)
     async with committing_sessionmaker.begin() as session:
         await session.execute(
             text(
@@ -192,7 +208,7 @@ async def test_personal_denial_hides_repo_and_workspace_cap_names_its_own_limit(
     assert unsettled.status == "waiting"
     assert unsettled.message.startswith("Still checking their GitHub access.")
     async with committing_sessionmaker() as session:
-        rows = await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
+        rows = await list_person_waits(session, tenant_id=tenant.id, account_id=account.id)
         assert len(rows) == 1 and rows[0].waits_for == "person"
 
 
@@ -245,8 +261,8 @@ async def test_switch_off_keeps_write_request_and_on_links_without_a_known_repo(
         )
         assert off.message == "I've asked an admin."
         async with committing_sessionmaker() as session:
-            (saved,) = await list_asker_requests(
-                session, tenant_id=tenant.id, account_id=account.id
+            (saved,) = await list_admin_waits(
+                session, tenant_id=tenant.id, visible_agent_ids=frozenset({agent_id})
             )
             assert saved.waits_for is None and saved.required_ability == "write"
         async with committing_sessionmaker.begin() as session:
@@ -269,7 +285,7 @@ async def test_switch_off_keeps_write_request_and_on_links_without_a_known_repo(
         )
     assert on.message == "I've asked them to link GitHub. The request continues when they have."
     async with committing_sessionmaker() as session:
-        rows = await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
+        rows = await list_person_waits(session, tenant_id=tenant.id, account_id=account.id)
         assert any(row.waits_for == "person" for row in rows)
     fresh = datetime.now(UTC) + timedelta(seconds=2)
     async with committing_sessionmaker.begin() as session:

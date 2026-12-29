@@ -13,14 +13,17 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from daimon.adapters.scheduler import staged
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
+from daimon.core.github_person_answers import reach_for_request
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import external_ids, github_user_access, thread_sessions
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.external_ids import ExternalId
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.github_access_requests import request_access
 from daimon.core.stores.github_user_access import DueAnswer
 from daimon.testing.factories import (
     make_account,
+    make_agent_github_grant,
     make_github_app_installation,
     make_tenant,
     make_tenant_github_repo,
@@ -58,6 +61,76 @@ def _settings() -> Settings:
 
 def test_the_fill_is_registered_from_its_own_module() -> None:
     assert _keep_warm().step is staged.keep_warm
+
+
+async def test_warm_keep_before_sign_in_does_not_pause_the_new_account(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    sessions = committing_sessionmaker
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session)
+        person = await make_account(session, tenant=tenant)
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-example")
+        await make_github_app_installation(
+            session,
+            installation_id=4401,
+            account_login="example",
+            repo_full_names=["example/repo"],
+            github_repo_full_names=["example/repo"],
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=6101,
+            full_name="example/repo",
+            installation_id=4401,
+        )
+        await make_agent_github_grant(session, tenant_id=tenant.id, agent_id=agent_id, repo_id=6101)
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        await request_access(
+            session,
+            tenant_id=tenant.id,
+            requester_account_id=person.id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="thread",
+            agent_id=agent_id,
+            ma_agent_id="agent-example",
+            agent_name="Helper",
+            repo_name="example/repo",
+            requested_work="Continue task",
+            is_admin=False,
+            waits_for="person",
+        )
+    api = GitHubUsers(
+        logins={9001: "account-one"},
+        installations={4401: {6101: "private"}},
+        permissions={(6101, 9001): "write"},
+    )
+    settings = _settings()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await staged.keep_warm(sessions, settings, tenant.id, http=http)
+        async with sessions.begin() as session:
+            await external_ids.link(
+                session,
+                tenant_id=tenant.id,
+                account_id=person.id,
+                tie=ExternalId("github", "9001", "imported", label="account-one"),
+            )
+        reach = await reach_for_request(
+            sessions, settings, None, tenant.id, agent_id, person.id, wait=None, http=http
+        )
+    assert reach.mode == "on" and reach.state == "known" and reach.settled
+    assert any("/collaborators/account-one/permission" in path for _, path, _ in api.seen)
 
 
 async def test_a_tick_while_the_refresh_is_off_everywhere_is_one_read(
@@ -102,6 +175,7 @@ async def test_an_agent_only_on_or_report_only_switch_visits_recent_people(
         old = await make_account(session, tenant=tenant)
         newer = await make_account(session, tenant=tenant)
         waiting = await make_account(session, tenant=tenant)
+        admin_waiting = await make_account(session, tenant=tenant)
         agent_name = "agent-example"
         agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_name)
         await make_github_app_installation(
@@ -131,6 +205,7 @@ async def test_an_agent_only_on_or_report_only_switch_visits_recent_people(
             (old, 9002, "account-two"),
             (newer, 9003, "account-three"),
             (waiting, 9004, "account-four"),
+            (admin_waiting, 9005, "account-five"),
         ):
             await external_ids.link(
                 session,
@@ -138,7 +213,7 @@ async def test_an_agent_only_on_or_report_only_switch_visits_recent_people(
                 account_id=account.id,
                 tie=ExternalId("github", str(number), "imported", label=login),
             )
-            if account is not waiting:
+            if account not in (waiting, admin_waiting):
                 await thread_sessions.create_thread_session(
                     session,
                     tenant_id=tenant.id,
@@ -171,18 +246,26 @@ async def test_an_agent_only_on_or_report_only_switch_visits_recent_people(
                 INSERT INTO github_access_requests
                     (id, tenant_id, requester_account_id, requester_platform_user_id,
                      platform, parent_channel_id, thread_id, agent_id, ma_agent_id,
-                     agent_name, repo_names, expires_at)
-                VALUES (:id, :tenant, :account, 'waiting', 'discord', 'channel', 'waiting',
-                        :agent, :ma_agent, 'Agent', '[]'::jsonb, :expires)
+                     agent_name, repo_names, waits_for, expires_at)
+                VALUES (:id, :tenant, :account, 'waiting', 'discord', 'channel', :thread,
+                        :agent, :ma_agent, 'Agent', '[]'::jsonb, :kind, :expires)
             """),
-            {
-                "id": uuid.uuid4(),
-                "tenant": tenant.id,
-                "account": waiting.id,
-                "agent": agent_id,
-                "ma_agent": agent_name,
-                "expires": datetime.now(UTC) + timedelta(hours=1),
-            },
+            [
+                {
+                    "id": uuid.uuid4(),
+                    "tenant": tenant.id,
+                    "account": account.id,
+                    "thread": thread,
+                    "agent": agent_id,
+                    "ma_agent": agent_name,
+                    "kind": kind,
+                    "expires": datetime.now(UTC) + timedelta(hours=1),
+                }
+                for account, thread, kind in (
+                    (waiting, "person-wait", "person"),
+                    (admin_waiting, "admin-wait", None),
+                )
+            ],
         )
         await set_feature_value(
             session,
@@ -199,6 +282,7 @@ async def test_an_agent_only_on_or_report_only_switch_visits_recent_people(
             9002: "account-two",
             9003: "account-three",
             9004: "account-four",
+            9005: "account-five",
         },
         installations={4401: {6101: "private"}},
         permissions={},
@@ -216,6 +300,7 @@ async def test_an_agent_only_on_or_report_only_switch_visits_recent_people(
             )
     asks = [path for _, path, _ in api.seen if "/collaborators/" in path]
     assert len(asks) == 3
+    assert not any("account-five" in path for path in asks)
     assert [
         next(name for name in ("account-one", "account-three", "account-four") if name in path)
         for path in asks

@@ -33,8 +33,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("on", "shadow", "off"))
 async def test_cli_pair_continues_a_saved_personal_request(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
+    mode: str,
 ) -> None:
     fresh = datetime.now(UTC) + timedelta(seconds=2)
     async with committing_sessionmaker.begin() as session:
@@ -61,7 +63,7 @@ async def test_cli_pair_continues_a_saved_personal_request(
             tenant_id=tenant.id,
             target=FeatureTarget("workspace"),
             key="github_user_access",
-            value="on",
+            value=mode,
             set_by=None,
             surface="cli",
         )
@@ -115,6 +117,22 @@ async def test_cli_pair_continues_a_saved_personal_request(
             is_admin=False,
             waits_for="person",
         )
+        admin_request = await request_access(
+            session,
+            tenant_id=tenant.id,
+            requester_account_id=person.id,
+            requester_platform_user_id="member",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="admin-thread",
+            agent_id=agent_id,
+            ma_agent_id="agent",
+            agent_name="Helper",
+            repo_name="sample/repo",
+            requested_work="Continue the admin request",
+            is_admin=False,
+            waits_for=None,
+        )
     key = Fernet.generate_key().decode()
     settings = Settings.model_validate(
         {
@@ -135,7 +153,9 @@ async def test_cli_pair_continues_a_saved_personal_request(
     )
     async with committing_sessionmaker() as session:
         saved = await get_request(session, tenant_id=tenant.id, request_id=request.id)
-        assert saved is not None and saved.status == "ready"
+        assert saved is not None and saved.status == ("ready" if mode == "on" else "open")
+        admin_wait = await get_request(session, tenant_id=tenant.id, request_id=admin_request.id)
+        assert admin_wait is not None and admin_wait.status == "open"
 
 
 async def test_cli_pair_list_and_unpair_show_a_number_without_a_missing_name(

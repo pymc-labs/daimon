@@ -48,6 +48,7 @@ async def lock_confirmed_request_repos(
                 select(GitHubAccessRequest).where(
                     GitHubAccessRequest.tenant_id == tenant_id,
                     GitHubAccessRequest.approved_by_account_id == approved_by_account_id,
+                    GitHubAccessRequest.waits_for.is_(None),
                     GitHubAccessRequest.status == "waiting_github",
                     GitHubAccessRequest.expires_at > datetime.now(UTC),
                 )
@@ -92,6 +93,7 @@ async def approve_connected_request(
     if (
         request is None
         or request.tenant_id != tenant_id
+        or request.waits_for is not None
         or request.status != "open"
         or request.expires_at <= datetime.now(UTC)
     ):
@@ -146,7 +148,7 @@ async def approve_connected_request(
     )
     request.approved_by_account_id = account_id
     if await account_link_status(session, account_id=requester.id):
-        await ready_and_continue(session, tenant_id=tenant_id, request_id=request_id)
+        await ready_and_continue(session, tenant_id=tenant_id, request_id=request_id, kind="admin")
     elif request.requested_work:
         # Continue the same request once so it can show the personal link card.
         # The request stays open; linking later queues its final continuation.
@@ -198,6 +200,7 @@ async def approve_connection_request(
     if (
         request is None
         or request.tenant_id != tenant_id
+        or request.waits_for is not None
         or request.status != "open"
         or request.expires_at <= datetime.now(UTC)
     ):
@@ -232,6 +235,7 @@ async def finish_confirmed_requests(
     query = select(GitHubAccessRequest).where(
         GitHubAccessRequest.tenant_id == tenant_id,
         GitHubAccessRequest.approved_by_account_id == approved_by_account_id,
+        GitHubAccessRequest.waits_for.is_(None),
         GitHubAccessRequest.status == "waiting_github",
         GitHubAccessRequest.expires_at > datetime.now(UTC),
     )

@@ -149,11 +149,15 @@ async def deliver_shared_admin_card(
     """Post one repo-free card, with at most three admin mention posts per thread per hour."""
     async with runtime.session_factory.begin() as session:
         request = await lookup_request(session, request_id=request_id)
-        if request is None or request.tenant_id != tenant_id:
+        if request is None or request.tenant_id != tenant_id or request.waits_for is not None:
             return False
         await lock_shared_card_slot(session, request=request)
         request = await lookup_request(session, request_id=request_id)
-        if request is None or request.status not in ("open", "waiting_github"):
+        if (
+            request is None
+            or request.waits_for is not None
+            or request.status not in ("open", "waiting_github")
+        ):
             return False
         mention = (
             request.admin_card_message_id is None

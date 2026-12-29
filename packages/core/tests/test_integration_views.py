@@ -100,6 +100,23 @@ async def _github(db: AsyncSession, tenant_id: uuid.UUID) -> tuple[uuid.UUID, uu
             expires_at=NOW + dt.timedelta(days=1),
         )
     )
+    db.add(
+        GitHubAccessRequest(
+            id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            requester_account_id=asker,
+            requester_platform_user_id="U9",
+            platform="discord",
+            parent_channel_id="c",
+            thread_id="personal",
+            agent_id=agent,
+            ma_agent_id="ag_agent",
+            agent_name="Helper",
+            repo_names=["team-a/app"],
+            waits_for="person",
+            expires_at=NOW + dt.timedelta(days=1),
+        )
+    )
     await db.flush()
     return agent, other
 

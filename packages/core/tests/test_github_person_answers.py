@@ -192,19 +192,30 @@ async def test_link_soon_after_unlinked_request_still_fetches_and_continues(
         committing_sessionmaker, settings, fernet, tenant, person
     )
     assert [row.id for row in pending] == [request.id] and not resumed
-    async with committing_sessionmaker.begin() as session:
-        await external_ids.link(
-            session,
-            tenant_id=tenant,
-            account_id=person,
-            tie=ExternalId("github", "9001", "imported", label="account-one"),
-        )
     api = GitHubUsers(
         logins={9001: "account-one"},
         installations={INSTALLATION: {6101: "private"}},
         permissions={(6101, 9001): "write"},
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await ensure(
+            committing_sessionmaker,
+            settings,
+            fernet,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+        )
+        async with committing_sessionmaker.begin() as session:
+            await external_ids.link(
+                session,
+                tenant_id=tenant,
+                account_id=person,
+                tie=ExternalId("github", "9001", "imported", label="account-one"),
+            )
         reach = await reach_for_request(
             committing_sessionmaker,
             settings,
@@ -221,6 +232,57 @@ async def test_link_soon_after_unlinked_request_still_fetches_and_continues(
         committing_sessionmaker, settings, fernet, tenant, person
     )
     assert [row.id for row in pending] == [request.id] and resumed == {request.id}
+
+
+@pytest.mark.asyncio
+async def test_switching_github_account_fetches_within_pair_pause(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker, repos=1)
+    api = GitHubUsers(
+        logins={9001: "account-one", 9002: "account-two"},
+        installations={INSTALLATION: {6101: "private"}},
+        permissions={(6101, 9001): "read", (6101, 9002): "write"},
+    )
+    instant = datetime.now(UTC)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=instant,
+        )
+        async with committing_sessionmaker.begin() as session:
+            await external_ids.link(
+                session,
+                tenant_id=tenant,
+                account_id=person,
+                tie=ExternalId("github", "9002", "imported", label="account-two"),
+            )
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=instant + timedelta(seconds=1),
+        )
+    assert any("/collaborators/account-two/permission" in path for _, path, _ in api.seen)
+    async with committing_sessionmaker() as session:
+        answers, _ = await github_user_access.load(
+            session, tenant_id=tenant, accounts={person: 9002}, repo_ids={6101}
+        )
+    assert answers[(person, 6101)].level == "write"
 
 
 @pytest.mark.parametrize("before,after", [("off", "on"), ("on", "off")])

@@ -155,26 +155,29 @@ def build_github_home_view(
     linked_login: str | None = None,
     can_choose_agent: bool = False,
     own_waiting_count: int = 0,
+    show_agents: bool = True,
 ) -> dict[str, Any]:
-    """Read-only list of agents and their repository counts."""
-    blocks: list[dict[str, Any]] = [
-        _section("Each agent uses its own repos." if agent_counts else "No agents here yet.")
-    ]
-    for name, count in agent_counts[:GITHUB_HOME_AGENT_LIMIT]:
-        line = f"{name}: {repo_count(count)}" if count else f"{name}: no repos yet"
-        blocks.append(_section(line))
-    if len(agent_counts) > GITHUB_HOME_AGENT_LIMIT:
+    """A person's link, with agent inventory only for the admin view."""
+    blocks: list[dict[str, Any]] = []
+    if show_agents:
         blocks.append(
-            {
-                "type": "context",
-                "elements": [
-                    {
-                        "type": "plain_text",
-                        "text": f"and {len(agent_counts) - GITHUB_HOME_AGENT_LIMIT} more",
-                    }
-                ],
-            }
+            _section("Each agent uses its own repos." if agent_counts else "No agents here yet.")
         )
+        for name, count in agent_counts[:GITHUB_HOME_AGENT_LIMIT]:
+            line = f"{name}: {repo_count(count)}" if count else f"{name}: no repos yet"
+            blocks.append(_section(line))
+        if len(agent_counts) > GITHUB_HOME_AGENT_LIMIT:
+            blocks.append(
+                {
+                    "type": "context",
+                    "elements": [
+                        {
+                            "type": "plain_text",
+                            "text": f"and {len(agent_counts) - GITHUB_HOME_AGENT_LIMIT} more",
+                        }
+                    ],
+                }
+            )
     status = f"Linked as @{linked_login}" if linked_login else "GitHub isn't linked."
     blocks.extend(
         [

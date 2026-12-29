@@ -287,6 +287,7 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
     if (
         request is None
         or request.tenant_id != tenant_id
+        or (shared and request.waits_for is not None)
         or request.parent_channel_id != channel_id
         or (
             request.admin_card_message_id != message_id
@@ -408,6 +409,7 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
                 tenant_id=tenant_id,
                 request_id=request_id,
                 account_id=principal.account_id,
+                kind="person" if request.waits_for == "person" else "admin",
             )
         await respond(
             "Request cancelled." if changed else "This request is unavailable.", error=not changed

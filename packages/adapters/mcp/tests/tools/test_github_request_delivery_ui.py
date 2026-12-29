@@ -88,6 +88,40 @@ def test_known_denial_card_keeps_the_link_private_without_a_saved_request() -> N
 
 
 @pytest.mark.asyncio
+async def test_person_wait_never_posts_an_admin_card(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="slack")
+        account = await make_account(session, tenant=tenant)
+        request = await request_access(
+            session,
+            tenant_id=tenant.id,
+            requester_account_id=account.id,
+            requester_platform_user_id="person",
+            platform="slack",
+            parent_channel_id="channel",
+            thread_id="thread",
+            agent_id=uuid.uuid4(),
+            ma_agent_id="agent",
+            agent_name="Helper",
+            repo_name="sample/repo",
+            requested_work="Continue task",
+            is_admin=False,
+            waits_for="person",
+        )
+    runtime = SimpleNamespace(session_factory=committing_sessionmaker)
+    assert not await delivery_module.deliver_shared_admin_card(
+        runtime,  # type: ignore[arg-type]
+        tenant_id=tenant.id,
+        request_id=request.id,
+        platform="slack",
+        workspace_id="workspace",
+        admin_user_ids=["admin"],
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("platform", ["discord", "slack"])
 async def test_known_denial_delivers_without_a_request(
     platform: str, monkeypatch: pytest.MonkeyPatch

@@ -256,7 +256,7 @@ async def request_github_access_impl(
         if person_reach is not None and person_reach.state == "known" and person_reach.settled:
             if (
                 connected is not None
-                and grant_covers
+                and grant is not None
                 and ability == "write"
                 and connected.max_access == "read"
                 and any(

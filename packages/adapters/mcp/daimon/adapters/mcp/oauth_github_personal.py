@@ -24,7 +24,7 @@ from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.github_request_cards import RequestCard
 from daimon.core.stores.github_access_requests import (
     get_delivery,
-    list_asker_requests,
+    list_person_waits,
     resume_settled,
 )
 from daimon.core.stores.github_links import save_verified_link, verified_platform_account
@@ -133,7 +133,7 @@ def build_personal_link_routes(
         if runtime is None or link_url is None:
             return
         async with sessionmaker() as session:
-            pending = await list_asker_requests(session, tenant_id=tenant_id, account_id=account_id)
+            pending = await list_person_waits(session, tenant_id=tenant_id, account_id=account_id)
         for waiting in pending:
             async with sessionmaker() as session:
                 delivery = await get_delivery(
@@ -478,6 +478,14 @@ def build_personal_link_routes(
         pending, resumed_ids = await resume_settled(
             sessionmaker, settings, fernet, intent.tenant_id, intent.account_id, wait=30
         )
+        from daimon.core.features.staged import github_person_mode
+
+        async with sessionmaker() as session:
+            on_ids = {
+                waiting.id
+                for waiting in pending
+                if await github_person_mode(session, intent.tenant_id, waiting.agent_id) == "on"
+            }
         if runtime is not None:
             for waiting in pending:
                 async with sessionmaker() as session:
@@ -489,25 +497,13 @@ def build_personal_link_routes(
                     )
                 if delivery is None or delivery.message_id is None:
                     continue
-                link_url: str | None = None
                 card = RequestCard(f"✓ Linked as @{login}", None)
-                if waiting.id not in resumed_ids and waiting.waits_for == "person":
-                    card = checking_request_card(login)
-                elif waiting.id not in resumed_ids:
-                    async with sessionmaker.begin() as session:
-                        link_url = await mint_link(
-                            session,
-                            tenant_id=intent.tenant_id,
-                            account_id=intent.account_id,
-                            platform=intent.platform,
-                            platform_user_id=intent.platform_user_id,
-                            root_url=str(root),
-                        )
+                if waiting.id not in on_ids:
                     card = RequestCard(
-                        "This GitHub account doesn't have access to what this request needs.",
-                        "Use another GitHub account",
-                        ("Cancel request",),
+                        "Personal GitHub access is off here. Ask an admin for help.", None
                     )
+                elif waiting.id not in resumed_ids:
+                    card = checking_request_card(login)
                 await deliver_private_request_card(
                     runtime,
                     tenant_id=intent.tenant_id,
@@ -517,16 +513,16 @@ def build_personal_link_routes(
                     recipient_account_id=intent.account_id,
                     platform_user_id=intent.platform_user_id,
                     card=card,
-                    link_url=link_url,
+                    link_url=None,
                 )
         message = (
             f"Linked as @{login}. You can close this tab; your request is continuing."
             if resumed_ids
+            else f"Linked as @{login}. Personal GitHub access is off here. Ask an admin for help."
+            if pending and not on_ids
             else f"Linked as @{login}. Daimon is checking your access; "
             "your request continues when that is done."
-            if any(waiting.waits_for == "person" for waiting in pending)
-            else "This GitHub account doesn't have access to what this request needs."
-            if pending
+            if on_ids
             else f"Linked as @{login}."
         )
         response = _page(

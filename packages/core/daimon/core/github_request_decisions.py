@@ -44,11 +44,14 @@ async def decline(
     sessionmaker: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, request: AccessRequest
 ) -> bool:
     """Decline a request still in the status the admin saw."""
+    if request.waits_for is not None:
+        return False
     async with sessionmaker.begin() as session:
         return await set_status(
             session,
             tenant_id=tenant_id,
             request_id=request.id,
+            kind="admin",
             expected=request.status,
             status="declined",
         )

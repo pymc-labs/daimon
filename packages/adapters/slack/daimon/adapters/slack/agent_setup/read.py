@@ -171,6 +171,7 @@ async def load_panel_answering_map(
     channel_id: str | None,
     is_admin: bool,
     records: async_sessionmaker[AsyncSession] | None = None,
+    available_agents: Sequence[BetaManagedAgentsAgent] | None = None,
 ) -> AnsweringMap:
     """Every tier of this workspace's routing, for the Who-answers-where view.
 
@@ -190,6 +191,7 @@ async def load_panel_answering_map(
             platform="slack",
             default=default,
             records=records,
+            available_agents=available_agents,
         ),
     )
 

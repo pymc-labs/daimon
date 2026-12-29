@@ -18,7 +18,6 @@ from daimon.core._models import (
     GitHubAccessRequest,
     GitHubAccessRequestDelivery,
     PlatformPrincipal,
-    TenantGitHubRepo,
 )
 from daimon.core.config import Settings
 from daimon.core.db import allow_provider_lock_wait
@@ -29,6 +28,7 @@ from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 RequestStatus = Literal["open", "waiting_github", "ready", "cancelled", "declined", "expired"]
+RequestKind = Literal["admin", "person"]
 _ACTIVE = ("open", "waiting_github")
 _REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 _LIFETIME = timedelta(days=7)
@@ -227,19 +227,21 @@ async def lookup_request(session: AsyncSession, *, request_id: uuid.UUID) -> Acc
     return AccessRequest.model_validate(row) if row is not None else None
 
 
-async def list_asker_requests(
+async def list_person_waits(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
     account_id: uuid.UUID,
     now: datetime | None = None,
 ) -> list[AccessRequest]:
+    """The asker's open requests waiting for their GitHub account."""
     current = now or datetime.now(UTC)
     rows = await session.scalars(
         select(GitHubAccessRequest)
         .where(
             GitHubAccessRequest.tenant_id == tenant_id,
             GitHubAccessRequest.requester_account_id == account_id,
+            GitHubAccessRequest.waits_for == "person",
             GitHubAccessRequest.status.in_(_ACTIVE),
             GitHubAccessRequest.expires_at > current,
         )
@@ -272,92 +274,64 @@ async def resume_settled(
     *,
     wait: float = 0,
 ) -> tuple[list[AccessRequest], set[uuid.UUID]]:
-    """Continue saved work only when the condition recorded on its request is met."""
-    from daimon.core.github_app_session import effective_repo_state
+    """Continue only requests waiting for the person's GitHub access."""
+    from daimon.core.features.staged import github_person_mode
     from daimon.core.github_person_answers import reach_for_request
+    from daimon.core.stores.github_person_identity import resolve as resolve_person
 
     async with sessions() as session:
-        if account_id is None:
-            requests = list(
-                await session.scalars(
-                    select(GitHubAccessRequest).where(
-                        GitHubAccessRequest.tenant_id == tenant_id,
-                        GitHubAccessRequest.waits_for == "person",
-                        GitHubAccessRequest.status.in_(_ACTIVE),
-                        GitHubAccessRequest.expires_at > datetime.now(UTC),
-                    )
+        if account_id is not None:
+            pending = await list_person_waits(session, tenant_id=tenant_id, account_id=account_id)
+        else:
+            requests = await session.scalars(
+                select(GitHubAccessRequest).where(
+                    GitHubAccessRequest.tenant_id == tenant_id,
+                    GitHubAccessRequest.waits_for == "person",
+                    GitHubAccessRequest.status.in_(_ACTIVE),
+                    GitHubAccessRequest.expires_at > datetime.now(UTC),
                 )
             )
             pending = [AccessRequest.model_validate(row) for row in requests]
-        else:
-            pending = await list_asker_requests(session, tenant_id=tenant_id, account_id=account_id)
-        repos = await session.execute(
-            select(TenantGitHubRepo.repo_id, TenantGitHubRepo.repo_full_name).where(
-                TenantGitHubRepo.tenant_id == tenant_id
-            )
-        )
-        by_name = {name.casefold(): repo_id for repo_id, name in repos}
     ready: set[uuid.UUID] = set()
     for request in pending:
         try:
-            if request.waits_for == "person":
-                from daimon.core.features.staged import github_person_mode
-                from daimon.core.stores.github_person_identity import resolve as resolve_person
-
-                async with sessions() as session:
-                    identity = await resolve_person(
-                        session, account_id=request.requester_account_id
-                    )
-                    if await github_person_mode(session, tenant_id, request.agent_id) != "on":
-                        continue
-                if identity is None or identity.status == "broken":
+            async with sessions() as session:
+                identity = await resolve_person(session, account_id=request.requester_account_id)
+                if await github_person_mode(session, tenant_id, request.agent_id) != "on":
                     continue
-                reach = await reach_for_request(
-                    sessions,
-                    settings,
-                    fernet,
-                    tenant_id,
-                    request.agent_id,
-                    request.requester_account_id,
-                    wait=wait,
-                )
-                satisfied = reach.state == "known" and reach.settled
-            else:
-                state = await effective_repo_state(
-                    sessions,
-                    tenant_id=tenant_id,
-                    agent_id=request.agent_id,
-                    account_id=request.requester_account_id,
-                    config=settings.github_app,
-                    fernet=fernet,
-                )
-                available = {
-                    name.removeprefix("https://github.com/").casefold() for name in state.urls
-                }
-                satisfied = all(name.casefold() in available for name in request.repo_names)
-                if satisfied and request.required_ability == "write":
-                    satisfied = all(
-                        state.permissions.get(by_name.get(name.casefold(), -1), {}).get("contents")
-                        == "write"
-                        for name in request.repo_names
-                    )
+            if identity is None or identity.status == "broken":
+                continue
+            reach = await reach_for_request(
+                sessions,
+                settings,
+                fernet,
+                tenant_id,
+                request.agent_id,
+                request.requester_account_id,
+                wait=wait,
+            )
+            satisfied = reach.mode == "on" and reach.state == "known" and reach.settled
         except (ValueError, httpx.HTTPError):
             continue
         if satisfied:
             async with sessions.begin() as session:
-                if await ready_and_continue(session, tenant_id=tenant_id, request_id=request.id):
+                if await github_person_mode(session, tenant_id, request.agent_id) != "on":
+                    continue
+                if await ready_and_continue(
+                    session, tenant_id=tenant_id, request_id=request.id, kind="person"
+                ):
                     ready.add(request.id)
     return pending, ready
 
 
-async def list_waiting(
+async def list_admin_waits(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
     visible_agent_ids: frozenset[uuid.UUID],
     now: datetime | None = None,
 ) -> list[AccessRequest]:
-    """List only requests for agents the caller has independently proved visible."""
+    """List admin waits only for agents the caller has proved visible."""
     if not visible_agent_ids:
         return []
     current = now or datetime.now(UTC)
@@ -366,6 +340,7 @@ async def list_waiting(
         .where(
             GitHubAccessRequest.tenant_id == tenant_id,
             GitHubAccessRequest.agent_id.in_(visible_agent_ids),
+            GitHubAccessRequest.waits_for.is_(None),
             GitHubAccessRequest.status.in_(_ACTIVE),
             or_(
                 GitHubAccessRequest.status == "waiting_github",
@@ -379,13 +354,19 @@ async def list_waiting(
 
 
 async def cancel_request(
-    session: AsyncSession, *, tenant_id: uuid.UUID, request_id: uuid.UUID, account_id: uuid.UUID
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    request_id: uuid.UUID,
+    account_id: uuid.UUID,
+    kind: RequestKind,
 ) -> bool:
     row = await session.get(GitHubAccessRequest, request_id, with_for_update=True)
     if (
         row is None
         or row.tenant_id != tenant_id
         or row.requester_account_id != account_id
+        or row.waits_for != ("person" if kind == "person" else None)
         or row.status not in (*_ACTIVE, "declined")
     ):
         return False
@@ -399,13 +380,19 @@ async def set_status(
     *,
     tenant_id: uuid.UUID,
     request_id: uuid.UUID,
+    kind: RequestKind,
     expected: RequestStatus,
     status: RequestStatus,
     now: datetime | None = None,
 ) -> bool:
     current = now or datetime.now(UTC)
     row = await session.get(GitHubAccessRequest, request_id, with_for_update=True)
-    if row is None or row.tenant_id != tenant_id or row.status != expected:
+    if (
+        row is None
+        or row.tenant_id != tenant_id
+        or row.status != expected
+        or row.waits_for != ("person" if kind == "person" else None)
+    ):
         return False
     if row.expires_at <= current and status not in ("expired", "cancelled"):
         row.status = "expired"
@@ -421,12 +408,18 @@ async def ready_and_continue(
     *,
     tenant_id: uuid.UUID,
     request_id: uuid.UUID,
+    kind: RequestKind,
     now: datetime | None = None,
 ) -> bool:
     """Close one pending request and enqueue its remaining work atomically."""
     current = now or datetime.now(UTC)
     row = await session.get(GitHubAccessRequest, request_id, with_for_update=True)
-    if row is None or row.tenant_id != tenant_id or row.status not in _ACTIVE:
+    if (
+        row is None
+        or row.tenant_id != tenant_id
+        or row.status not in _ACTIVE
+        or row.waits_for != ("person" if kind == "person" else None)
+    ):
         return False
     if row.expires_at <= current:
         row.status = "expired"
@@ -556,6 +549,7 @@ async def shared_card_mention_allowed(session: AsyncSession, *, request: AccessR
             GitHubAccessRequest.tenant_id == request.tenant_id,
             GitHubAccessRequest.platform == request.platform,
             GitHubAccessRequest.thread_id == request.thread_id,
+            GitHubAccessRequest.waits_for.is_(None),
             GitHubAccessRequest.admin_notified_at >= since,
         )
     )
@@ -566,7 +560,7 @@ async def record_shared_card(
     session: AsyncSession, *, request: AccessRequest, message_id: str, mentioned: bool
 ) -> None:
     row = await session.get(GitHubAccessRequest, request.id, with_for_update=True)
-    if row is None or row.tenant_id != request.tenant_id:
+    if row is None or row.tenant_id != request.tenant_id or row.waits_for is not None:
         return
     row.admin_card_message_id = message_id
     if mentioned:
@@ -591,6 +585,7 @@ async def record_delivery(
         or request.expires_at <= datetime.now(UTC)
         or recipient is None
         or recipient.tenant_id != tenant_id
+        or (recipient_account_id != request.requester_account_id and request.waits_for is not None)
     ):
         return False
     row = await session.get(GitHubAccessRequestDelivery, (request_id, recipient_account_id))

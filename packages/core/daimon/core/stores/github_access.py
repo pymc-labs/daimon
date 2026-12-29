@@ -433,6 +433,7 @@ async def warm_session_candidates(
         for agent_id, account_id in await session.execute(
             select(GitHubAccessRequest.agent_id, GitHubAccessRequest.requester_account_id).where(
                 GitHubAccessRequest.tenant_id == tenant_id,
+                GitHubAccessRequest.waits_for == "person",
                 GitHubAccessRequest.status.in_(("open", "waiting_github")),
             )
         )
