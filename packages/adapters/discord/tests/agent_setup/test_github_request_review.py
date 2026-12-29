@@ -5,17 +5,25 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
+from cryptography.fernet import Fernet
 from daimon.adapters.discord.agent_setup import github_requests as module
 from daimon.core import github_request_decisions as decisions
+from daimon.core.config import Settings
 from daimon.core.discord_card import component_text
 from daimon.core.github_connect_cards import build_connect_card
 from daimon.core.stores.github_access import InstallationLimitError
+from daimon.core.stores.github_access_requests import request_access
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from pydantic import SecretStr
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 def _said(kwargs: Mapping[str, Any]) -> str:
@@ -32,6 +40,110 @@ class _Sessions:
     @asynccontextmanager
     async def begin(self):  # type: ignore[no-untyped-def]
         yield object()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["expired", "declined"])
+async def test_refused_connect_decision_acknowledges_without_changing_cards(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+) -> None:
+    tenant_id, asker_id, admin_id, agent_id = (uuid.uuid4() for _ in range(4))
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, id=tenant_id, workspace_id="123")
+        await make_account(session, tenant=tenant, id=asker_id)
+        admin = await make_account(session, tenant=tenant, id=admin_id)
+        await session.execute(
+            text("UPDATE accounts SET role = 'admin' WHERE id = :id"), {"id": admin.id}
+        )
+        await make_platform_principal(
+            session, platform="discord", external_id="99", tenant=tenant, account=admin
+        )
+        request = await request_access(
+            session,
+            tenant_id=tenant_id,
+            requester_account_id=asker_id,
+            requester_platform_user_id="requester",
+            platform="discord",
+            parent_channel_id="100",
+            thread_id="200",
+            agent_id=agent_id,
+            ma_agent_id="ag_helper",
+            agent_name="Helper",
+            repo_name="example/repo",
+            requested_work="Continue",
+            is_admin=False,
+        )
+        await session.execute(
+            text("""UPDATE github_access_requests
+                    SET admin_card_message_id = '42', status = :status, expires_at = :expires
+                    WHERE id = :id"""),
+            {
+                "id": request.id,
+                "status": "open" if status == "expired" else status,
+                "expires": datetime.now(UTC) - timedelta(seconds=1)
+                if status == "expired"
+                else request.expires_at,
+            },
+        )
+    # The agent catalogue is the external read; approval and request reads use real rows.
+    monkeypatch.setattr(  # patch-ok: stand in for the external agent catalogue
+        module,
+        "find_agent_by_derived_uuid",
+        AsyncMock(return_value=SimpleNamespace(id="ag_helper", metadata={}, name="Helper")),
+    )
+    member = SimpleNamespace(
+        id=99,
+        display_name="Admin",
+        guild_permissions=SimpleNamespace(administrator=True, manage_guild=True),
+    )
+    guild = SimpleNamespace(
+        id=123,
+        name="Team",
+        owner_id=99,
+        get_member=lambda _id: member,
+    )
+    interaction = MagicMock()
+    interaction.data = {"custom_id": f"github_request:{request.id}:connect:42"}
+    interaction.message.id = 42
+    interaction.channel_id = 200
+    interaction.user.id = 99
+    interaction.client.get_guild.return_value = guild
+    interaction.response.defer = AsyncMock()
+    interaction.response.send_message = AsyncMock()
+    interaction.response.edit_message = AsyncMock()
+    interaction.edit_original_response = AsyncMock()
+    interaction.client.fetch_channel = AsyncMock()
+    settings = cast(
+        Settings,
+        SimpleNamespace(
+            github_app=SimpleNamespace(
+                app_id="app",
+                app_slug="app",
+                private_key="key",
+                client_id="client",
+                client_secret="secret",
+            ),
+            mcp=SimpleNamespace(app_root_url="https://example.invalid"),
+            web=None,
+            crypto=SimpleNamespace(keys=(SecretStr(Fernet.generate_key().decode()),)),
+        ),
+    )
+    runtime = SimpleNamespace(
+        sessionmaker=committing_sessionmaker,
+        settings=settings,
+        anthropic=None,
+    )
+    assert await module.handle_request_card(interaction, runtime)  # type: ignore[arg-type]
+    interaction.response.defer.assert_awaited_once()
+    assert "This request is unavailable." in _said(
+        interaction.edit_original_response.await_args.kwargs
+    )
+    interaction.response.edit_message.assert_not_awaited()
+    interaction.client.fetch_channel.assert_not_awaited()
+    async with committing_sessionmaker() as session:
+        assert await session.scalar(text("SELECT count(*) FROM github_connect_invitations")) == 0
 
 
 @pytest.mark.asyncio

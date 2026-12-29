@@ -5,16 +5,26 @@ from __future__ import annotations
 import json
 import uuid
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
+from cryptography.fernet import Fernet
 from daimon.adapters.mcp.tools.github_request_delivery import _slack_blocks
 from daimon.adapters.slack.agent_setup import github_requests as module
 from daimon.core import github_request_decisions as decisions
+from daimon.core.config import Settings
 from daimon.core.github_connect_cards import build_connect_card
 from daimon.core.github_request_cards import RequestCard
+from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.github_access import InstallationLimitError
+from daimon.core.stores.github_access_requests import request_access
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from pydantic import SecretStr
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 class _Sessions:
@@ -25,6 +35,101 @@ class _Sessions:
     @asynccontextmanager
     async def begin(self):  # type: ignore[no-untyped-def]
         yield object()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["expired", "declined"])
+async def test_refused_connect_decision_sends_no_link_or_card_edit(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+) -> None:
+    tenant_id = derive_tenant_uuid(platform="slack", workspace_id="T1")
+    asker_id, admin_id, agent_id = (uuid.uuid4() for _ in range(3))
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, id=tenant_id, platform="slack", workspace_id="T1")
+        await make_account(session, tenant=tenant, id=asker_id)
+        admin = await make_account(session, tenant=tenant, id=admin_id)
+        await session.execute(
+            text("UPDATE accounts SET role = 'admin' WHERE id = :id"), {"id": admin.id}
+        )
+        await make_platform_principal(
+            session, platform="slack", external_id="U1", tenant=tenant, account=admin
+        )
+        request = await request_access(
+            session,
+            tenant_id=tenant_id,
+            requester_account_id=asker_id,
+            requester_platform_user_id="requester",
+            platform="slack",
+            parent_channel_id="C1",
+            thread_id="123.0",
+            agent_id=agent_id,
+            ma_agent_id="ag_helper",
+            agent_name="Helper",
+            repo_name="example/repo",
+            requested_work="Continue",
+            is_admin=False,
+        )
+        await session.execute(
+            text("""UPDATE github_access_requests
+                    SET admin_card_message_id = '123.456', status = :status, expires_at = :expires
+                    WHERE id = :id"""),
+            {
+                "id": request.id,
+                "status": "open" if status == "expired" else status,
+                "expires": datetime.now(UTC) - timedelta(seconds=1)
+                if status == "expired"
+                else request.expires_at,
+            },
+        )
+    client = SimpleNamespace(views_update=AsyncMock(), chat_postEphemeral=AsyncMock())
+    monkeypatch.setattr(  # patch-ok: substitute the Slack network client
+        module,
+        "resolve_web_client",
+        AsyncMock(return_value=client),
+    )
+    monkeypatch.setattr(  # patch-ok: substitute Slack's live platform role read
+        module,
+        "resolve_is_platform_admin",
+        AsyncMock(return_value=True),
+    )
+    settings = cast(
+        Settings,
+        SimpleNamespace(
+            github_app=SimpleNamespace(
+                app_id="app",
+                app_slug="app",
+                private_key="key",
+                client_id="client",
+                client_secret="secret",
+            ),
+            mcp=SimpleNamespace(app_root_url="https://example.invalid"),
+            web=None,
+            crypto=SimpleNamespace(keys=(SecretStr(Fernet.generate_key().decode()),)),
+        ),
+    )
+    runtime = SimpleNamespace(sessionmaker=committing_sessionmaker, settings=settings)
+    payload = {
+        "team": {"id": "T1", "name": "Team"},
+        "user": {"id": "U1", "name": "Admin"},
+        "view": {
+            "id": "V1",
+            "private_metadata": json.dumps(
+                {
+                    "request_id": str(request.id),
+                    "channel_id": "C1",
+                    "message_id": "123.456",
+                }
+            ),
+        },
+        "actions": [{"action_id": "github_request__decision", "value": f"{request.id}:connect"}],
+    }
+    await module.handle_action(runtime, payload)  # type: ignore[arg-type]
+    client.views_update.assert_not_awaited()
+    client.chat_postEphemeral.assert_not_awaited()
+    async with committing_sessionmaker() as session:
+        assert await session.scalar(text("SELECT count(*) FROM github_connect_invitations")) == 0
 
 
 @pytest.mark.asyncio
