@@ -4,22 +4,25 @@
     "",
     "It works for the same person in this conversation, with its own tools, keys and",
     "rules; nothing it writes is posted, and a write skips its approval card only when",
-    "both your Approvals setting and its own allow writes. Asking the same agent again",
-    "continues its conversation in this thread. `self`, when listed, is a fresh copy of you each time:",
-    "ask it several times without waiting to work in parallel. To ask a copy of yourself",
-    "on another model, make it with `fork_agent(as_helper=true)` and ask that copy. While",
-    "`status` is `queued` or `running`, call `wait_for_helpers` with the `ask_id`.",
-    "Helpers stop when your turn ends, so wait for their replies before you answer.",
+    "both your Approvals setting and its own allow writes. `self`, when listed, is a",
+    "fresh copy of you each time: ask it several times without waiting to work in",
+    "parallel. To ask a copy of yourself on another model, make it with",
+    "`fork_agent(as_helper=true)` and ask that copy. To message a helper again, pass its",
+    "`ask_id` as `helper`: it goes on with the same conversation, a copy too. While",
+    "`status` is `queued` or `running`, call `wait_for_helpers` with the `ask_id`",
+    "(`first=true` to hear the first to finish); `stop_helper` ends one.",
+    "Helpers and the folder end with your turn, so wait for replies before you answer.",
     "",
     "A helper other than `self` runs one ask at a time; more asks to it wait until it",
     "finishes. Send each helper one job, and never ask the helper that built something",
     "to review it.",
     "",
-    "To pass it files: for each, call `create_file_upload_url`, PUT the file with the",
-    "curl it returns, and pass the handle id in `files`. Files the helper sends back",
-    "are in the answer's `files`: download one with `curl -sS -o <name> \"<url>\"`, or",
-    "pass its `id` to another helper's `files`. Deliver one to the person as you would",
-    "a file you made. The links expire an hour after the ask."
+    "You and your helpers share one folder for this message; `list_helpers` gives its",
+    "commands. Put files in it, and name their paths in `files` to show a helper images",
+    "or videos directly. Handle ids from `create_file_upload_url` still work in `files`:",
+    "the file is copied into the folder under its name. What a helper writes in the",
+    "folder comes back in the answer's `files` (`path`, `size`, `url`): download one with",
+    "`curl -sS -o <name> \"<url>\"`. Deliver one to the person as you would a file you made."
   ],
   "parameters": {
     "additionalProperties": false,
@@ -37,19 +40,31 @@
           }
         ],
         "default": null,
-        "description": "Handle ids of files to pass to the helper (see below)."
+        "description": "Paths in the shared folder to show the helper (see below)."
       },
       "helper": {
-        "description": "A helper's name or agent id from list_helpers.",
+        "description": "A helper's name or agent id from list_helpers, or the ask_id of an earlier ask to message that helper again.",
         "type": "string"
       },
       "message": {
-        "description": "Everything the helper needs: the task, the facts and what to send back. It can't see this conversation's history or files you don't pass.",
+        "description": "Everything the helper needs: the task, the facts and what to send back. It can't see this conversation's history or files you don't share.",
         "maxLength": 20000,
         "type": "string"
       },
       "origin_context_id": {
         "type": "string"
+      },
+      "title": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "What this helper is doing, in a few words, for the person. Cut at 60 characters."
       },
       "wait": {
         "default": true,
