@@ -19,7 +19,11 @@ from daimon.core.stores.github_access import (
     ReadOnlyMultiInstallationError,
     SessionVaultBudgetError,
 )
-from daimon.core.stores.github_access_requests import ready_and_continue, require_admin_wait
+from daimon.core.stores.github_access_requests import (
+    is_person_wait,
+    ready_and_continue,
+    require_admin_wait,
+)
 from daimon.core.stores.github_links import account_link_status
 from daimon.core.stores.github_panel_grants import (
     activate_grants,
@@ -114,7 +118,6 @@ async def go_on_with_granted_dms(session: AsyncSession) -> int:
         select(GitHubAccessRequest)
         .where(
             GitHubAccessRequest.thread_id.startswith(DM_SCOPE_PREFIX),
-            GitHubAccessRequest.waits_for.is_(None),
             GitHubAccessRequest.status == "open",
             GitHubAccessRequest.approved_by_account_id.is_(None),
             GitHubAccessRequest.expires_at > datetime.now(UTC),
@@ -124,6 +127,8 @@ async def go_on_with_granted_dms(session: AsyncSession) -> int:
     )
     count = 0
     for request in list(waiting):
+        if is_person_wait(request):
+            continue
         granted = {
             repo.repo_full_name.casefold(): grant
             for grant, repo in await github_access.agent_repository_inventory(

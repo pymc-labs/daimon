@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import uuid
-from typing import cast
 
 import discord
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -357,7 +356,8 @@ async def deliver_private_request_card(
                         else None,
                     )
                     if posted is not None:
-                        channel = cast("discord.Thread | discord.PartialMessageable", place.channel)
+                        channel = place.channel
+                        assert isinstance(channel, discord.Thread | discord.PartialMessageable)
                         await channel.get_partial_message(int(posted)).edit(
                             **card_edit(view), allowed_mentions=discord.AllowedMentions.none()
                         )
