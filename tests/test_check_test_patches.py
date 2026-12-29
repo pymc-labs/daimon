@@ -122,3 +122,61 @@ def test_a_listed_name_that_moved_away_is_seen() -> None:
     assert len(names) == len(set(names)) > 50
     assert not tree.defines("daimon.core.turn.admission.no_such_function")
     assert not [name for name in names if not tree.defines(name)]
+
+
+def test_a_listed_class_method_patch_is_reported(repo: Path) -> None:
+    target = "daimon.core.door_private_execution.HostedPrivateExecution.lock"
+    _commit(
+        repo,
+        {
+            "packages/core/daimon/core/door_private_execution.py": (
+                "class HostedPrivateExecution:\n    async def lock(self): ...\n"
+            ),
+            "packages/core/daimon/core/app.py": (
+                "from daimon.core.door_private_execution import HostedPrivateExecution\n"
+            ),
+        },
+    )
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    assert check.Tree(repo, base).defines(target)
+    head = _commit(
+        repo,
+        {
+            TEST: (
+                "from daimon.core import app\n\n"
+                "def test_a(monkeypatch):\n"
+                '    monkeypatch.setattr(app.HostedPrivateExecution, "lock", lambda *_: True)\n'
+            )
+        },
+    )
+    found, _ = check.added(repo, base, head, {target})
+    assert [(patch.target, patch.kind) for patch in found] == [(target, "supplies")]
+
+
+def test_replacing_the_hosted_port_singleton_is_reported(repo: Path) -> None:
+    target = "daimon.core.door_private_execution.HOSTED_PRIVATE_EXECUTION"
+    assert target in check.listed((_ROOT / check.LIST).read_text())
+    _commit(
+        repo,
+        {
+            "packages/core/daimon/core/door_private_execution.py": (
+                "class HostedPrivateExecution: pass\n"
+                "HOSTED_PRIVATE_EXECUTION = HostedPrivateExecution()\n"
+            ),
+        },
+    )
+    base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    assert check.Tree(repo, base).defines(target)
+    head = _commit(
+        repo,
+        {
+            TEST: (
+                "from daimon.core import door_private_execution\n\n"
+                "def test_a(monkeypatch):\n"
+                '    monkeypatch.setattr(door_private_execution, "HOSTED_PRIVATE_EXECUTION", '
+                "lambda *_: True)\n"
+            )
+        },
+    )
+    found, _ = check.added(repo, base, head, {target})
+    assert [(patch.target, patch.kind) for patch in found] == [(target, "supplies")]
