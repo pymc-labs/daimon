@@ -24,7 +24,7 @@ from daimon.core.db import allow_provider_lock_wait
 from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 RequestStatus = Literal["open", "waiting_github", "ready", "cancelled", "declined", "expired"]
@@ -264,6 +264,30 @@ async def list_asker_requests(
         .order_by(GitHubAccessRequest.created_at.desc())
     )
     return [AccessRequest.model_validate(row) for row in rows]
+
+
+async def list_thread_requests(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str, thread_id: str
+) -> list[tuple[AccessRequest, str | None]]:
+    """Every request made in one conversation, newest first, with its asker's card."""
+    rows = await session.execute(
+        select(GitHubAccessRequest, GitHubAccessRequestDelivery.message_id)
+        .outerjoin(
+            GitHubAccessRequestDelivery,
+            and_(
+                GitHubAccessRequestDelivery.request_id == GitHubAccessRequest.id,
+                GitHubAccessRequestDelivery.recipient_account_id
+                == GitHubAccessRequest.requester_account_id,
+            ),
+        )
+        .where(
+            GitHubAccessRequest.tenant_id == tenant_id,
+            GitHubAccessRequest.platform == platform,
+            GitHubAccessRequest.thread_id == thread_id,
+        )
+        .order_by(GitHubAccessRequest.created_at.desc())
+    )
+    return [(AccessRequest.model_validate(row), message_id) for row, message_id in rows]
 
 
 async def tenants_with_open_requests(session: AsyncSession) -> list[uuid.UUID]:

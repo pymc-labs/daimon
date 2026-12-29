@@ -48,6 +48,11 @@ from daimon.adapters.discord.context import (
     forwarded_lines,
 )
 from daimon.adapters.discord.continuation_dispatch import dispatch_pending_continuations
+from daimon.adapters.discord.dm_github_requests import (
+    show_connected,
+    show_expired,
+    show_ready,
+)
 from daimon.adapters.discord.document_versions import (
     DocumentVersions,
     SweepOwner,
@@ -131,7 +136,7 @@ from daimon.adapters.discord.watch_access import require_watch_thread_access
 from daimon.adapters.discord.workflow_asks import AskButton
 from daimon.adapters.discord.workflow_cards import card_editor, card_sender, web_at
 from daimon.adapters.discord.workflow_delivery import make_discord_workflow_poster
-from daimon.core.access_policy import DM_SCOPE_PREFIX
+from daimon.core.access_policy import DM_SCOPE_PREFIX, real_channel_id
 from daimon.core.agent_identity import (
     AgentIdentity,
     identity_enabled_for,
@@ -2532,11 +2537,7 @@ class DaimonBot(commands.Bot):
         candidate_message_ids: set[int] = set()
         for attempt in range(3):
             try:
-                # A direct message's scope is no channel: its card is in the DM channel.
-                in_dm = intent.thread_id.startswith(DM_SCOPE_PREFIX)
-                room = (
-                    int(intent.channel_id) if in_dm and intent.channel_id else int(intent.thread_id)
-                )
+                room = int(real_channel_id(intent.thread_id, intent.channel_id or intent.thread_id))
                 channel = self.get_channel(room) or await self.fetch_channel(room)
                 if not isinstance(channel, discord.Thread | discord.DMChannel):
                     log.warning(
@@ -4832,6 +4833,8 @@ class DaimonBot(commands.Bot):
         return self.get_channel(channel_id) or await self.fetch_channel(channel_id)
 
     async def _post_github_request_expiry(self, request: AccessRequest) -> bool:
+        if request.thread_id.startswith(DM_SCOPE_PREFIX):
+            return await show_expired(self, self.runtime, request)
         try:
             channel = await self._channel_by_id(int(request.thread_id))
             if not isinstance(channel, discord.abc.Messageable):
@@ -4882,6 +4885,9 @@ class DaimonBot(commands.Bot):
                         return False
                     if response.status >= 500:
                         return False
+            if (notice.origin_thread_id or "").startswith(DM_SCOPE_PREFIX):
+                await show_connected(self, self.runtime, tenant, notice)
+                return True
             # Only the person who connected hears about it, privately. Nobody else in
             # the channel needs a follow-up message.
             return True
@@ -5060,6 +5066,8 @@ class DaimonBot(commands.Bot):
             )
 
         async def run_turn(row: TaskContinuationRow, chat: DirectMessageRow, seed: str) -> None:
+            if row.reason == "github_access_ready":
+                await show_ready(self, self.runtime, row.idempotency_key)
             confirmed = row.reason == "confirmed_call"
             async with send_prefix(
                 self._confirmed_call_prefix(row.tenant_id, row) if confirmed else None

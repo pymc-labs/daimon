@@ -27,7 +27,7 @@ from daimon.adapters.mcp.tools.setup_target import (
 )
 from daimon.adapters.mcp.tools.slack._client import slack_web_client
 from daimon.adapters.mcp.tools.teams._direct import send_card_to_caller
-from daimon.core.access_policy import DM_SCOPE_PREFIX
+from daimon.core.access_policy import DM_SCOPE_PREFIX, real_thread_id
 from daimon.core.authz import Place
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
 from daimon.core.github_connect_cards import (
@@ -203,8 +203,7 @@ async def _post_slack_connect_card(
     client = await slack_web_client(runtime, team_id=auth.external_id)
     await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
         channel=channel_id,
-        # A DM's scope is not a Slack ts: the card goes to the top of the DM.
-        thread_ts=None if thread_id.startswith(DM_SCOPE_PREFIX) else thread_id,
+        thread_ts=real_thread_id(thread_id),
         user=requester_id,
         text="Connect GitHub",
         attachments=[connect_attachment(url, card=card)],

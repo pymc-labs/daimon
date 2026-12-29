@@ -450,7 +450,8 @@ _NOT_THE_TURNS_CARD = {
     "secret_shares.py::send": "a secret someone sends another person, which that person opens",
     "secret_shares.py::share_secret_with_impl": "the sender's half of the same secret",
     "github_request_delivery.py::deliver_shared_admin_card": "a request to the admins, not its asker",
-    "github_request_delivery.py::deliver_private_request_card": "the same request, to one admin",
+    "github_request_delivery.py::deliver_private_request_card": "in a server, the asker's thread; "
+    "a DM's card goes through the shared place in `_discord_place`",
     "github_connect.py::_post_discord_connect_card": "in a server, the turn's own thread, "
     "which it finds itself; a DM's card goes through the shared place",
 }
