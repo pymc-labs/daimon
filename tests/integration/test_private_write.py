@@ -810,7 +810,9 @@ async def test_private_chat_checks_current_access(
     discord = http, bot, cog = private_chat()
     # Progress updates also check delivery and can quarantine the chat while
     # the provider is claiming the approval. Exercise that guard in the reply cases.
-    world.monkeypatch.setattr(cog, "_turn_card", lambda *_args: lambda *_args: RecordingLifecycle())
+    world.monkeypatch.setattr(
+        cog, "_turn_card", lambda *_args: AsyncMock(side_effect=lambda *_args: RecordingLifecycle())
+    )
     results = []
     waiting_for_press = asyncio.Event()
     run_proof_transaction = door_issue.run_proof_transaction
@@ -1242,7 +1244,10 @@ async def private_chat(world, monkeypatch, approval_card_work_budget) -> Callabl
         bot.working_mark = AsyncMock(return_value="👀")
         bot.turn_model_marks = AsyncMock(return_value=())
         bot.runtime = SimpleNamespace(
-            sessionmaker=world.sessions, settings=world.settings, turn_deps=world.deps
+            sessionmaker=world.sessions,
+            settings=world.settings,
+            turn_deps=world.deps,
+            owner_key=1,
         )
         bot.turn_queue = TurnQueue(
             platform="discord", global_cap=2, max_queued_per_tenant=2, max_queued=10, max_wait_s=1
