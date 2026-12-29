@@ -120,8 +120,8 @@ The rule must name the agent's own Daimon endpoint. If the server cannot read
 the rules, it refuses the call. The tool part of the key allows letters,
 digits, `_`, `.` and `-`, up to 128 characters. Other names are refused on
 save, and stored ones are ignored and logged. An agent whose Daimon toolset
-enables tools by name sees only those. With `call_tool`, it also gets
-`make_change` and `use_my_connections`.
+enables tools by name sees only those, plus `make_change` and `use_my_connections`
+if it has `call_tool`.
 
 A third-party tool is a read or a write by its name, unless
 [`DAIMON_TOOL_SAFETY__EFFECTS`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__effects)

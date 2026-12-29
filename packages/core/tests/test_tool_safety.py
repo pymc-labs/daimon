@@ -527,6 +527,35 @@ def test_a_toolset_listed_by_name_with_call_tool_also_lists_the_connection_asks(
     assert session_tools_for_policy(_ON, out, trusted_servers=trusted) is None, "settled"
 
 
+@pytest.mark.parametrize(
+    ("server", "policy"),
+    [(DAIMON_SERVER_NAME, OPEN_TOOL_SAFETY), ("old-alias", _ON)],
+    ids=["tool-safety-off", "an-older-server-name"],
+)
+def test_the_connection_asks_stay_off_where_no_later_step_could_agree(
+    server: str, policy: ToolSafetyPolicy
+) -> None:
+    """With tool safety off only some sessions ask on these tools, and their lists must match.
+    The steps that turn them off (connections off, an unattended run) know one server name."""
+    stored = [
+        {
+            "type": "mcp_toolset",
+            "mcp_server_name": server,
+            "default_config": {"enabled": False},
+            "configs": [{"name": "call_tool", "enabled": True}],
+        }
+    ]
+    out = session_tools_for_policy(
+        policy,
+        stored,
+        trusted_servers=frozenset({server}),
+        confirmed_tools=frozenset(CARDED_TOOLS),
+    )
+    assert out is not None
+    on = {config["name"] for config in out[0]["configs"] if config["enabled"]}
+    assert on == {"call_tool"}
+
+
 def test_publish_tools_ask_only_in_a_session_that_asks_before_publishing() -> None:
     """With tool safety off or on, a session whose agent may not publish freely holds
     daimon's publish tools for the requester's Approve; other sessions keep them open."""

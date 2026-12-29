@@ -535,12 +535,21 @@ async def test_a_bind_from_before_new_carded_tools_proves_other_cards_never_thei
     )
 
 
-@pytest.mark.parametrize(("tool", "proven"), [("add_skill", True), ("make_change", False)])
+@pytest.mark.parametrize(
+    ("named", "tool", "proven"),
+    [
+        ((), "add_skill", True),
+        ((), "make_change", False),
+        (("make_change",), "add_skill", True),
+        (("make_change",), "make_change", True),
+        (("make_change",), "use_my_connections", False),
+    ],
+)
 async def test_a_bind_from_before_a_named_list_got_the_connection_asks_proves_other_cards(
-    monkeypatch: pytest.MonkeyPatch, tool: str, proven: bool
+    monkeypatch: pytest.MonkeyPatch, named: tuple[str, ...], tool: str, proven: bool
 ) -> None:
-    """A card shown before the upgrade still works when pressed after it. The bind held the
-    two connection tools turned off, so it proves no call to them."""
+    """A card shown before the upgrade still works when pressed after it. The bind held a
+    connection tool its list did not name turned off, so it proves no call to that one."""
     allow = {"type": "always_allow"}
     agent = ma_agent(
         id="agent",
@@ -550,7 +559,7 @@ async def test_a_bind_from_before_a_named_list_got_the_connection_asks_proves_ot
                 "mcp_server_name": "daimon-mcp",
                 "configs": [
                     {"name": name, "enabled": True, "permission_policy": allow}
-                    for name in ("add_skill", "call_tool")
+                    for name in ("add_skill", "call_tool", *named)
                 ],
                 "default_config": {"enabled": False, "permission_policy": allow},
             }
@@ -565,7 +574,7 @@ async def test_a_bind_from_before_a_named_list_got_the_connection_asks_proves_ot
     )  # fmt: skip
     [toolset] = [tool.model_dump(mode="json") for tool in now]
     for config in toolset["configs"]:
-        if config["name"] in ("make_change", "use_my_connections"):
+        if config["name"] in {"make_change", "use_my_connections"} - set(named):
             config["enabled"] = False
     older = [type(now[0]).model_validate(toolset)]
     live = cast(Any, SimpleNamespace())
