@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 GAPS = {
     "MCP agent chat, CLI and routines": "they draw no progress card",
     "Claude's own subagents": "they are not helpers: they are no ask of ours and have no title",
-    "self-hosted workers": "`delegate` runs them with no title and writes no helper line",
+    "OpenAI's agent threads": "they are no ask of ours (`agent.thread.openai.*`)",
 }
 
 _HELPERS = (

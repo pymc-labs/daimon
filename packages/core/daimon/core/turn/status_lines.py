@@ -421,7 +421,10 @@ def _is_plan_call(block: ToolUseBlock) -> bool:
 
 
 def is_helper_call(block: ToolUseBlock) -> bool:
-    """Whether the call is a `HELPER_TOOLS` one, direct or through Daimon's proxy, failed or not."""
+    """Whether the call is a `HELPER_TOOLS` one, direct or through Daimon's proxy, failed or
+    not, or the self-hosted agent's own `delegate`."""
+    if block.type == "agent.tool_use" and block.name == "delegate":
+        return True
     if block.mcp_server_name != DAIMON_SERVER_NAME:
         return False
     return (
@@ -514,6 +517,8 @@ def format_helper_lines(helpers: Sequence[HelperLine]) -> tuple[str, ...]:
 
 
 def turn_helpers() -> tuple[HelperLine, ...]:
-    """The helpers the running turn's agent has asked, as `daimon.core.helpers` keeps them."""
+    """The helpers the turn's agent asked, then a self-hosted agent's copies."""
     observation = current_outcome.get()
-    return observation.helpers if observation is not None else ()
+    if observation is None:
+        return ()
+    return (*observation.helpers, *observation.workers.values())

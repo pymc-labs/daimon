@@ -581,12 +581,13 @@ def test_the_helper_tools_get_no_tool_line_only_while_the_helpers_are_drawn() ->
         via_search,
         _call("ask_helper"),  # a tool of that name that is not Daimon's
         _call("bash"),
+        _call("delegate", "complete"),  # a self-hosted agent's own copies
     ]
     assert format_tool_lines(content, helpers_shown=True) == (
         "⏳ Ask helper",
         "⏳ Running a command",
     ), "only a call to Daimon's own helper tools goes"
-    assert len(format_tool_lines(content)) == 6, "with no helper there is no change"
+    assert len(format_tool_lines(content)) == 7, "with no helper there is no change"
 
 
 def test_the_card_reads_the_helpers_from_the_running_turn_each_time() -> None:

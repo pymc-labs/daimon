@@ -86,6 +86,7 @@ class Wire:
         self.served: list[int] = []  # the seq of every event a replay handed back
         self.unmatched_start = False
         self.pending_checkpoint_warning = False
+        self.workers: list[tuple[str, dict]] = []  # (thread, event) of a worker's own
         self.capabilities: list[str] = []
         self.intercept = None
 
@@ -143,7 +144,8 @@ class Wire:
                     ),
                 )
                 self.pending_checkpoint_warning = False
-            for kind, data in events:
+            events[1:1] = [(kind, data, thread) for thread, kind, data in self.workers]
+            for kind, data, *thread in (e if len(e) == 3 else (*e, None) for e in events):
                 self.events.append(
                     dict(
                         seq=len(self.events) + 1,
@@ -152,6 +154,7 @@ class Wire:
                         at=datetime.now(UTC).isoformat(),
                         type=kind,
                         data=data,
+                        **({"thread_id": thread[0]} if thread[0] else {}),
                     )
                 )
         return httpx.Response(202, json={"accepted": True, "turn_id": body["turn_id"]})
@@ -2558,6 +2561,61 @@ async def test_live_and_replayed_approval_permissions_match(composed, explicit, 
         assert decide_tool_call(ToolSafetyPolicy(enabled=False), call, attended=False).outcome == (
             "deny" if expected_ask else "allow"
         )
+
+
+async def test_a_selfhosted_agents_copies_reach_the_card_and_never_the_reply(composed):
+    """A worker's start and end carry its thread, which the reply drops; the turn's
+    observation keeps them for the card, the same on every replay."""
+    from daimon.core.turn.outcomes import (
+        TurnObservation,
+        current_outcome,
+        drain_outcomes,
+        note_worker,
+    )
+    from daimon.core.turn.status_lines import format_helper_lines, turn_helpers
+
+    request, wire, _, _ = composed
+    wire.capabilities = ["open_events"]
+    wire.workers = [
+        ("w1", "thread_started", dict(thread_id="w1", title="Price the plans")),
+        ("w2", "thread_started", dict(thread_id="w2", title="Check the totals")),
+        ("w1", "thread_ended", dict(thread_id="w1", outcome="completed")),
+        ("w2", "thread_ended", dict(thread_id="w2", outcome="interrupted")),
+    ]
+    prepared = await prepare_selfhosted(request)
+    observation = TurnObservation(request.deps.sessionmaker, TENANT, "slack")
+
+    async def reseed():
+        return "question"
+
+    token = current_outcome.set(observation)
+    try:
+        outcome = await run_prepared_turn(
+            request.deps,
+            prepared,
+            tenant_id=TENANT,
+            platform="slack",
+            thread_id="thread",
+            external_user_id="caller",
+            user_message="question",
+            lifecycle=RecordingLifecycle(),
+            cancel=asyncio.Event(),
+            reseed_user_message=reseed,
+            recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+            render_interval_s=0.01,
+            operation_key="workers",
+        )
+        await drain_outcomes()
+        assert outcome.state.error is None, outcome.state.error
+        assert "Price the plans" not in str(outcome.state.content)
+        lines = ("☑️ Copy: Price the plans", "🚫 Copy: Check the totals")
+        assert format_helper_lines(turn_helpers()) == lines
+        # A replay brings the same events again: the same lines.
+        note_worker("agent.thread.started", dict(thread_id="w1", title="Price the plans"))
+        note_worker("agent.thread.ended", dict(thread_id="w2", outcome="interrupted"))
+        assert format_helper_lines(turn_helpers()) == lines
+    finally:
+        current_outcome.reset(token)
 
 
 async def test_an_agent_saved_on_a_selfhosted_model_runs_a_reply(composed):

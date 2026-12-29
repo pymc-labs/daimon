@@ -9,17 +9,13 @@ out on purpose:
 - Claude's own subagents are not helpers: no helper ask of ours stands behind them and
   they have no title. The card's lines come only from `TurnObservation.helpers`, which the
   turn's reducers never write.
-- A self-hosted agent's copies are workers that its harness runs through `delegate`, and
-  the turn state keeps no record of a worker, so no line says "Copy" for one.
+- OpenAI's agent threads (`agent.thread.openai.*`) are likewise no ask of ours.
 """
 
 from __future__ import annotations
 
 import ast
-import dataclasses
 from pathlib import Path
-
-from daimon.core.turn.state import TurnState
 
 _ROOT = Path(__file__).resolve().parents[2] / "packages"
 _CARD_NAMES = {"card_state", "update_activity", "activity_lines", "format_helper_lines"}
@@ -49,8 +45,3 @@ def test_the_adapters_without_a_progress_card_build_none() -> None:
 def test_nothing_in_a_turn_but_the_helper_desk_writes_the_helpers() -> None:
     reducers = (_ROOT / "core/daimon/core/turn/reducers.py").read_text()
     assert "helpers" not in reducers, "a subagent's events never become a helper line"
-
-
-def test_the_turn_state_keeps_no_worker_of_a_self_hosted_agent() -> None:
-    fields = {field.name for field in dataclasses.fields(TurnState)}
-    assert not {name for name in fields if "worker" in name or "thread" in name}
