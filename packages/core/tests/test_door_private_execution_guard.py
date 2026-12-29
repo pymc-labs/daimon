@@ -7,6 +7,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+from daimon.core.door_private_execution import HOSTED_PRIVATE_EXECUTION
+
 ROOT = Path(__file__).resolve().parents[3]
 SPEC = importlib.util.spec_from_file_location(
     "check_test_patches", ROOT / "scripts/check_test_patches.py"
@@ -54,3 +57,8 @@ def test_replacing_a_private_execution_decision_is_reported(tmp_path: Path) -> N
     head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
     found, _ = check.added(tmp_path, base, head, {target})
     assert [(patch.target, patch.kind) for patch in found] == [(target, "supplies")]
+
+
+def test_hosted_port_does_not_allow_instance_method_shadowing() -> None:
+    with pytest.raises(AttributeError):
+        HOSTED_PRIVATE_EXECUTION.prepare = None  # pyright: ignore[reportAttributeAccessIssue]

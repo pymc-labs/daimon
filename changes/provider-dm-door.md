@@ -1,0 +1,1 @@
+- **Owner DM jobs can read company data on hosted providers.** With DM credentials enabled, a proven job can use its data-server connection for read tools while its fire is active. The switch is Off by default, and personal Google tools remain unavailable to these jobs.
