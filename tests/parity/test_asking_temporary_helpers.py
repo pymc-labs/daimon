@@ -23,13 +23,19 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import helpers as tool
 from daimon.adapters.mcp.tools._session_gate import session_card_gap
 from daimon.core import helpers, output_delivery
-from daimon.core._models import HelperAsk, SelfHostedHarnessModel, ThreadModelSetting, TurnOrigin
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.helper_spend import BUDGET_SPENT
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ScopeContext, TenantScopeRef
-from daimon.core.stores import agent_owners, scoped_config_write
+from daimon.core.stores import (
+    agent_owners,
+    helper_asks,
+    scoped_config_write,
+    selfhosted_catalog,
+    thread_models,
+    turn_origins,
+)
 from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.turn.admission import admit
@@ -43,7 +49,6 @@ from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import MARouter, NotHandled
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
 from mux.testing.fake_model_server import say
-from sqlalchemy import select, update
 
 from packages.adapters.mcp.tests.harness import auth_identity
 
@@ -166,9 +171,17 @@ class Turn:
 
         return await eventually(shown)
 
-    async def rows(self, table: Any) -> list[Any]:
+    async def read(self, store: Any, **where: Any) -> Any:
         async with self.team.moves.e2e.sessionmaker() as db:
-            return list(await db.scalars(select(table)))
+            return await store(db, tenant_id=self.origin.tenant_id, **where)
+
+    async def picks(self) -> dict[str, Any]:
+        """The model kept for this conversation, and for its first temporary helper."""
+        return await self.read(
+            thread_models.get_thread_choices,
+            platform=PLATFORM,
+            thread_ids=[THREAD, f"{THREAD}~helper~new~1"],
+        )
 
 
 @asynccontextmanager
@@ -302,11 +315,15 @@ async def test_another_models_answer_leaves_no_agent_and_no_model_behind(
 ) -> None:
     e2e, claude = team.moves.e2e, team.moves.claude
     async with e2e.sessionmaker.begin() as db:
-        await db.execute(
-            update(SelfHostedHarnessModel)
-            .where(SelfHostedHarnessModel.model_id == OTHER_MODEL)
-            .values(name="DeepSeek: DeepSeek V4.1")
-        )
+        setup = await selfhosted_catalog.get_setup(db, tenant_id=e2e.tenant_id)
+        assert setup is not None
+        named = [
+            row.model_copy(update={"name": "DeepSeek: DeepSeek V4.1"})
+            if row.model_id == OTHER_MODEL
+            else row
+            for row in await selfhosted_catalog.load_models(db, setup)
+        ]
+        await selfhosted_catalog.replace_models(db, setup, named)
     e2e.pi.script(replying("Done"))
     e2e.gateway.script([say("Working")])
 
@@ -315,10 +332,10 @@ async def test_another_models_answer_leaves_no_agent_and_no_model_behind(
         answer = await turn.ask("new", model=said, title="Second opinion")
         assert (answer.status, answer.helper, answer.reply) == ("done", name, reply)
         assert await turn.drawn(HelperLine(name, "Second opinion", "done"))
-        [kept] = await turn.rows(ThreadModelSetting)
-        assert kept.thread_id == f"{THREAD}~helper~new~1", "its own, never the conversation's"
+        kept = list(await turn.picks())
+        assert kept == [f"{THREAD}~helper~new~1"], "its own, never the conversation's"
 
-    assert not await turn.rows(ThreadModelSetting)
+    assert not await turn.picks()
     assert not [c for c in claude.calls if c.method == "POST" and c.url.path == "/v1/agents"]
 
     # The next message's first helper has the same place in the thread, and nothing of this one.
@@ -375,7 +392,7 @@ async def test_a_model_a_helper_cannot_have_is_refused_before_anything_is_asked(
     async with _asking(team, role=role) as turn:
         with pytest.raises(ToolError, match=why):
             await turn.ask("new", model=model)
-        assert not await turn.rows(HelperAsk)
+        assert not await turn.read(helper_asks.list_asks, origin_id=turn.origin.id)
 
 
 async def test_a_tool_the_agent_lacks_and_a_provider_that_is_down_stop_only_that_helper(
@@ -462,8 +479,13 @@ async def test_a_helper_with_daimons_tools_can_ask_the_person_to_approve_a_write
 
     async def approve(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
         prompts.append(prompt)
-        [row] = [row for row in await turn.rows(TurnOrigin) if row.helper_of is not None]
-        origin = TurnOriginRow.model_validate(row)
+        running = await turn.read(
+            turn_origins.list_active_origins,
+            account_id=turn.origin.account_id,
+            platform=PLATFORM,
+            now=datetime.now(UTC),
+        )
+        [origin] = [row for row in running if row.helper_of == turn.origin.id]
         auth = replace(turn.auth, chat_session_id=origin.chat_session_id)
         gaps.append(await session_card_gap(turn.runtime, auth, origin, tool_name=GATED))
         return "approved"
