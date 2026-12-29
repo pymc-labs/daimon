@@ -18,6 +18,7 @@ Pure — no I/O, no clock, no slack_sdk.
 
 from __future__ import annotations
 
+import dataclasses
 import uuid
 from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
@@ -144,6 +145,7 @@ ACTION_GITHUB_CONNECT: Final = "agent_setup__github_connect"
 ACTION_GITHUB_BACK: Final = "agent_setup__github_step_back"
 ACTION_GITHUB_REPOS: Final = "agent_setup__github_repos"
 ACTION_GITHUB_PERSONAL_LINK: Final = "agent_setup__github_personal_link"
+ACTION_GITHUB_LINK_ACCOUNT: Final = "agent_setup__github_link_account"
 ACTION_GITHUB_WAITING: Final = "agent_setup__github_waiting_open"  # stale panel only
 GITHUB_HOME_AGENT_LIMIT: Final = 20
 
@@ -155,26 +157,30 @@ def build_github_home_view(
     linked_login: str | None = None,
     can_choose_agent: bool = False,
     own_waiting_count: int = 0,
+    github_link_offered: bool = False,
+    is_platform_admin: bool = True,
 ) -> dict[str, Any]:
     """Read-only list of agents and their repository counts."""
-    blocks: list[dict[str, Any]] = [
-        _section("Each agent uses its own repos." if agent_counts else "No agents here yet.")
-    ]
-    for name, count in agent_counts[:GITHUB_HOME_AGENT_LIMIT]:
-        line = f"{name}: {repo_count(count)}" if count else f"{name}: no repos yet"
-        blocks.append(_section(line))
-    if len(agent_counts) > GITHUB_HOME_AGENT_LIMIT:
+    blocks: list[dict[str, Any]] = []
+    if is_platform_admin:
         blocks.append(
-            {
-                "type": "context",
-                "elements": [
-                    {
-                        "type": "plain_text",
-                        "text": f"and {len(agent_counts) - GITHUB_HOME_AGENT_LIMIT} more",
-                    }
-                ],
-            }
+            _section("Each agent uses its own repos." if agent_counts else "No agents here yet.")
         )
+        for name, count in agent_counts[:GITHUB_HOME_AGENT_LIMIT]:
+            line = f"{name}: {repo_count(count)}" if count else f"{name}: no repos yet"
+            blocks.append(_section(line))
+        if len(agent_counts) > GITHUB_HOME_AGENT_LIMIT:
+            blocks.append(
+                {
+                    "type": "context",
+                    "elements": [
+                        {
+                            "type": "plain_text",
+                            "text": f"and {len(agent_counts) - GITHUB_HOME_AGENT_LIMIT} more",
+                        }
+                    ],
+                }
+            )
     status = f"Linked as @{linked_login}" if linked_login else "GitHub isn't linked."
     blocks.extend(
         [
@@ -185,12 +191,21 @@ def build_github_home_view(
             {"type": "divider"},
         ]
     )
-    actions: list[dict[str, Any]] = [
-        _button(
-            action_id=ACTION_GITHUB_PERSONAL_LINK,
-            label="Connect GitHub",
+    actions: list[dict[str, Any]] = []
+    if github_link_offered:
+        actions.append(
+            _button(
+                action_id=ACTION_GITHUB_LINK_ACCOUNT,
+                label="Use another GitHub account" if linked_login else "Link GitHub",
+            )
         )
-    ]
+    if is_platform_admin or not github_link_offered:
+        actions.append(
+            _button(
+                action_id=ACTION_GITHUB_PERSONAL_LINK,
+                label="Connect repos" if github_link_offered else "Connect GitHub",
+            )
+        )
     actions.append(_button(action_id=ACTION_GITHUB_BACK, label="◀ Back"))
     blocks.append({"type": "actions", "elements": actions})
     return finish_modal(
@@ -457,6 +472,7 @@ def build_agents_view(
     meta: PanelMetadata,
     is_admin: bool,
     is_platform_admin: bool = False,
+    github_link_offered: bool = False,
     attributions: Mapping[uuid.UUID, str],
     channel_id: str,
     routed_agent_names: Collection[str] | None = None,
@@ -501,7 +517,7 @@ def build_agents_view(
     )
     elements.append(_button(action_id=ACTION_NEW, label=NEW_AGENT_LABEL))
     elements.append(_button(action_id=ACTION_ROUTING, label=ROUTING_LABEL))
-    if is_platform_admin:
+    if is_platform_admin or github_link_offered:
         elements.append(_button(action_id=ACTION_GITHUB_CONNECT, label="🐙 GitHub"))
     blocks.append({"type": "actions", "elements": elements})
     blocks.extend(_pager_blocks(page, meta=meta))
@@ -509,13 +525,7 @@ def build_agents_view(
         title="Agents",
         blocks=blocks,
         private_metadata=encode_panel_metadata(
-            PanelMetadata(
-                team_id=meta.team_id,
-                channel_id=channel_id,
-                view="agents",
-                page=page.page,
-                root_view_id=meta.root_view_id,
-            )
+            dataclasses.replace(meta, channel_id=channel_id, view="agents", page=page.page)
         ),
         callback_id=CALLBACK_AGENTS,
     )
@@ -704,13 +714,8 @@ def build_details_view(
         title=title,
         blocks=blocks,
         private_metadata=encode_panel_metadata(
-            PanelMetadata(
-                team_id=meta.team_id,
-                channel_id=channel_id,
-                view="details",
-                agent_name=details.name,
-                root_view_id=meta.root_view_id,
-                expanded=meta.expanded,
+            dataclasses.replace(
+                meta, channel_id=channel_id, view="details", agent_name=details.name
             )
         ),
         callback_id=CALLBACK_DETAILS,
@@ -1011,13 +1016,12 @@ def build_routing_view(
         title="Who answers where",
         blocks=blocks,
         private_metadata=encode_panel_metadata(
-            PanelMetadata(
-                team_id=meta.team_id,
+            dataclasses.replace(
+                meta,
                 channel_id=channel_id,
                 view="routing",
                 page=page.page,
                 agent_name=unrouted_agent_name,
-                root_view_id=meta.root_view_id,
             )
         ),
         callback_id=CALLBACK_ROUTING,

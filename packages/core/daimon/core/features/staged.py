@@ -54,6 +54,29 @@ async def github_person_mode(
     return resolve_feature(spec, values).value  # type: ignore[return-value]
 
 
+async def personal_link_offered(session: AsyncSession, tenant_id: uuid.UUID) -> bool:
+    """Whether the workspace or any agent resolves personal GitHub access to On."""
+    from daimon.core.features.deployment import deployment_value
+    from daimon.core.features.registry import FEATURES
+    from daimon.core.features.resolver import TierValue, resolve_feature
+    from daimon.core.stores.feature_values import list_feature_values
+
+    spec = FEATURES["github_user_access"]
+    values: list[TierValue] = []
+    deployment = deployment_value(None, spec)
+    if deployment is not None:
+        values.append(deployment)
+    agents: list[TierValue] = []
+    for row in await list_feature_values(session, tenant_id=tenant_id, keys=[spec.key]):
+        if row.tier == "workspace":
+            values.append(TierValue("workspace", row.value, row.locked))
+        elif row.tier == "agent":
+            agents.append(TierValue("agent", row.value, row.locked))
+    if resolve_feature(spec, values).value == "on":
+        return True
+    return any(resolve_feature(spec, [*values, agent]).value == "on" for agent in agents)
+
+
 async def switch_on(session: AsyncSession, tenant_id: uuid.UUID, key: StagedSwitch) -> bool:
     """Whether `key` is On for the workspace, read at its own platform in the caller's
     session. A workspace that is gone is Off. Imported here, not at the top: the feature

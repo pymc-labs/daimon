@@ -75,6 +75,8 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
         message afterwards. Every screen, the GitHub ones too, is a card, so
         the swap is always an edit of the same message (`card_edit`).
         """
+        if view.state is not self.state:
+            raise ValueError("A panel page must keep its panel state")
         if self._is_superseded():
             if interaction.response.is_done():
                 await interaction.followup.send(
