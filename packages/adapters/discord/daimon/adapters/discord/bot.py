@@ -1437,6 +1437,7 @@ class DaimonBot(commands.Bot):
         self._stop_write_card_refreshes()
         # Held direct messages are answered now, inside the grace window.
         self.dispatch("drain")
+        await asyncio.sleep(0)  # its listeners start, so what they do is waited for below
         # Pending auto batches are unasked-for turns that have not started;
         # dropping them is free, whereas letting a timer fire mid-drain would
         # admit a new turn the drain is trying to stop.
@@ -1629,7 +1630,7 @@ class DaimonBot(commands.Bot):
         from daimon.adapters.discord.commands.agent_setup import AgentSetupCog
         from daimon.adapters.discord.commands.away import AwayCog
         from daimon.adapters.discord.commands.billing import BillingCog
-        from daimon.adapters.discord.commands.cold_dm_views import ChangeButton
+        from daimon.adapters.discord.commands.cold_dm_views import ChangeButton, LeftPicker
         from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
         from daimon.adapters.discord.commands.github import GitHubCog
         from daimon.adapters.discord.commands.help import HelpCog
@@ -1735,6 +1736,8 @@ class DaimonBot(commands.Bot):
         self.add_dynamic_items(PrivateAnswerButton)
         # Change on the card naming who answers a DM: works on every such card there is.
         self.add_dynamic_items(ChangeButton)
+        # The form it opens, left open by a crash: a press opens it afresh.
+        self.add_view(LeftPicker())
         # Switch on a conversation model card from before picks applied at once.
         from daimon.adapters.discord.stale_thread_switch import StaleThreadSwitchButton
 

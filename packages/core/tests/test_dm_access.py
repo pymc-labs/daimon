@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
-from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.authz import AgentRef, Place, Surface, build_subject
 from daimon.core.config import DirectMessagePolicy, Settings
 from daimon.core.direct_messages import (
@@ -22,8 +22,10 @@ from daimon.core.direct_messages import (
 )
 from daimon.core.dm_access import (
     DmAgent,
+    DmAgentListing,
     decide_dm,
     groups_by_members,
+    list_routable_dm_agents,
     lookup_dm_groups,
     member_roles,
     permits_dm,
@@ -47,8 +49,11 @@ from daimon.core.stores.direct_messages import dm_enabled, set_dm_agent_name, se
 from daimon.core.turn.admission import Admission, AdmissionGrant
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.ma import MARouter
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.turn_fakes import deps_for
+from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -250,6 +255,104 @@ async def test_decide_dm_with_agent_opted_out_drops_it(db_session_factory):
     )
     decision = await decide(db_session_factory, tenant, agents)
     assert decision.route == DmStart("b", "only"), "the opted-out agent is skipped"
+
+
+async def _statements(db_engine, run) -> tuple[object, int]:
+    """What `run` returned, and how many statements it sent."""
+    sent: list[str] = []
+
+    def saw(_conn, _cursor, statement, *_rest) -> None:
+        sent.append(statement)
+
+    event.listen(db_engine.sync_engine, "before_cursor_execute", saw)
+    try:
+        return await run(), len(sent)
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", saw)
+
+
+async def test_decide_dm_when_many_agents_then_reads_once_and_admits_as_one_by_one(
+    db_engine, db_session_factory
+):
+    """One read for all the agents, and the same ones admitted as when each is asked alone."""
+    tenant, account, agents = await seed(db_session_factory, "open", "off", "listed", "ruled")
+    unknown = dm_agent("unheard-of", tenant.id)
+    async with db_session_factory.begin() as session:
+        await store.set_grant(
+            session, tenant_id=tenant.id, agent_name="listed", who="listed", user_ids=["1"],
+            group_ids=[], set_by=None, now=NOW,
+        )  # fmt: skip
+        await store.set_grant(  # names an agent the workspace no longer has
+            session, tenant_id=tenant.id, agent_name="gone", who="listed", user_ids=["999"],
+            group_ids=[], set_by=None, now=NOW,
+        )  # fmt: skip
+
+    async def _admin(_: object) -> bool:
+        return True
+
+    await change_feature(
+        db_session_factory,
+        None,
+        FeatureActor(tenant.id, None, "web", None, _admin),
+        key="direct_messages",
+        tier="agent",
+        value="off",
+        place=FeaturePlace(tenant.id, "discord", agent_id=agents[1].ma_agent_id),
+    )
+    policy = TenantAccessPolicy(agent_rules={"ruled": AgentRule(invoker_role_ids=("456",))})
+
+    async def ask(asked: list[DmAgent]):
+        async with db_session_factory() as session:
+            return await decide_dm(
+                session, None, policy, tenant_id=tenant.id, platform="discord",
+                agents=asked, subject=ADA, account_id=account.id,
+            )  # fmt: skip
+
+    together, few = await _statements(db_engine, lambda: ask([*agents, unknown]))
+    admitted = {a.name for a in [*agents, unknown] if together.may_use(a.name)}
+    alone = {a.name for a in [*agents, unknown] if (await ask([a])).may_use(a.name)}
+    assert admitted == alone, "asking together admits exactly who asking one by one does"
+    assert {"open"} == admitted & {"open", "off", "listed", "ruled"}, "the refused stay refused"
+    assert not together.may_use("gone"), "a grant alone does not make an agent"
+    more = [dm_agent(f"extra-{n}", tenant.id) for n in range(40)]
+    _, many = await _statements(db_engine, lambda: ask([*agents, *more]))
+    assert many == few, "forty more agents cost no further read"
+
+
+async def test_dm_agent_listing_when_several_workspaces_ask_then_lists_once(db_session_factory):
+    """The organisation is listed once, when first needed; each workspace gets its own agents."""
+    async with db_session_factory.begin() as session:
+        tenants = [await make_tenant(session, workspace_id=f"70000020{n}") for n in range(3)]
+        for tenant in tenants[:2]:
+            await set_dm_agent_name(session, tenant_id=tenant.id, agent_name="ada")
+    router = MARouter()
+    router.add_agent_list(
+        *(ma_agent(id=f"ag_{n}", name="ada", tenant_id=t.id) for n, t in enumerate(tenants))
+    )
+    listed = 0
+
+    def handle(request):
+        nonlocal listed
+        listed += request.url.path == "/v1/agents"
+        return router.dispatch(request)
+
+    client = build_fake_anthropic(handle)
+    listing = DmAgentListing({t.id for t in tenants}, client)
+
+    async def agents(tenant) -> list[str]:
+        async with db_session_factory() as session:
+            return [
+                a.ma_agent_id
+                for a in await list_routable_dm_agents(
+                    session, tenant_id=tenant.id, anthropic=client,
+                    records=db_session_factory, listing=listing,
+                )
+            ]  # fmt: skip
+
+    assert await agents(tenants[2]) == [], "nothing there starts a DM"
+    assert listed == 0, "so the agents were not listed for it"
+    assert [await agents(t) for t in tenants[:2]] == [["ag_0"], ["ag_1"]], "each its own"
+    assert listed == 1, "one listing answers for both"
 
 
 async def test_decide_dm_with_listed_grant_hides_agent_from_others(db_session_factory):

@@ -114,8 +114,9 @@ When someone DMs the bot, Daimon looks for servers where they are a current
 member, pass the invoker policy and have an agent that admits them.
 
 - **One server** starts a conversation and answers the message.
-- **Several servers** show a server picker only that person can use. It holds
-  their messages for five minutes and checks access again on the pick.
+- **Several servers** ask "Who should answer?" with every agent they may DM. The
+  question holds their messages for five minutes and checks access again on the
+  pick. It then becomes the card below, or says that nothing was answered.
 - **None** runs no turn. A member refused by the invoker policy, a locked rule
   or the default agent is told they may not DM Daimon. Anyone else gets the
   `/dm-me` guidance, which names no server: for example a person no agent
@@ -123,12 +124,16 @@ member, pass the invoker policy and have an agent that admits them.
 
 If Daimon can answer their DMs in several servers, a card names the agent and
 server when a conversation starts. It comes back with a reply after four quiet
-hours, at most once per 20 messages or 24 hours. `/dm-settings` shows the card to
-anyone still in that server.
+hours, at most once per 20 messages or 24 hours.
 
-The card's **Change** button lists the agents they may DM in each server, also
-one with no default agent, and **New conversation**. A pick switches at once. If a reply is running, it stops
-and the chosen agent answers those messages instead. `/new` starts an empty
+**Change** turns the card into a form with the agents they may DM in every
+server, also one with no default agent. They can filter by server and, past 25
+agents, search by name. A pick switches at once, and the form becomes the new
+agent's card. **Cancel**, a message or five minutes without a press also close
+it. `/dm-settings` opens the same form.
+
+If a reply is running, a pick stops it and the chosen agent answers those
+messages instead. `/new`, or **New conversation** in the form, starts an empty
 conversation with the same agent, or the one routing picks if that agent is
 closed to them. When workspace admins
 [monitor](admins.md#read-monitored-conversations) the agent, Daimon does not say
@@ -167,7 +172,8 @@ Each setting is a [feature](features.md), set with `daimon features set` or in
 Before every card update, output chunk and file, Daimon checks the person may
 still receive the answer. That check applies the server's DM switch, the
 recipient policy and the agent's rules, with no admin exemption. The first
-refusal ends delivery silently for that turn.
+refusal ends delivery silently for that turn. When access ended before the reply
+began, a card says the agent can't answer and offers **Change**.
 
 ## Membership checks
 
@@ -177,7 +183,7 @@ read members, roles and server details.
 
 A positive answer is cached for at most 30 seconds and a negative one for
 five. Private delivery always does a live lookup. A failed or slow lookup
-never grants access; discovery asks the person to try again instead.
+never grants access; discovery asks the person to send the message again instead.
 
 Slack user groups need the `usergroups:read` scope, so reinstall the app
 after adding it. Teams teams are read from the team's roster. A group lookup

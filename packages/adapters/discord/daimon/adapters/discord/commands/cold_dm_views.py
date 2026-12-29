@@ -1,29 +1,34 @@
-"""The controls of a private chat: the first server pick, and who answers from then on."""
+"""Who answers a private chat: the card that says so, and the form it turns into."""
 
 from __future__ import annotations
 
-import asyncio
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any, Self, cast
+from functools import partial
+from typing import TYPE_CHECKING, Any, Self, cast
 
 import structlog
 from daimon.adapters.discord.bot import DaimonBot
-from daimon.adapters.discord.card import CardView, card_rows, notice_card
+from daimon.adapters.discord.card import CardView, card_rows
+from daimon.adapters.discord.model_search import search_button
 
 import discord
 from discord.ext import commands
 
-SelectServer = Callable[[discord.Interaction, str], Awaitable[None]]
+if TYPE_CHECKING:
+    from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
+
 PAGE = 25
 """How many rows Discord fits in one dropdown."""
-PANEL_SECONDS = 300
-EXPIRED_TEXT = "This selector expired. Send a new message."
+MATCH_ROWS = 5
+"""How many search matches show as rows, each with its own button."""
+FORM_SECONDS = 300
+_ALL_SERVERS = "all"
 _CONTROL_FAILED = "Something went wrong.\n\nPress Change to try again."
-_PANEL_EXPIRED = "This list expired.\n\nPress Change to open it again."
+_NONE = discord.AllowedMentions.none()
 
 
 def _log_control_failure(interaction: discord.Interaction, error: Exception) -> None:
@@ -36,116 +41,30 @@ def _log_control_failure(interaction: discord.Interaction, error: Exception) -> 
     )
 
 
-def _page_buttons(view: ServerSelector | AgentPanel, rows: int) -> list[discord.ui.Button[Any]]:
-    """Previous and Next, when one dropdown cannot hold every row."""
-    if rows <= PAGE:
-        return []
-
-    def turn(label: str, by: int, *, disabled: bool) -> discord.ui.Button[Any]:
-        button = discord.ui.Button[Any](label=label, disabled=disabled)
-
-        async def pressed(interaction: discord.Interaction) -> None:
-            view.page += by
-            view.render()
-            await interaction.response.edit_message(view=view)
-
-        button.callback = pressed
-        return button
-
-    return [
-        turn("Previous", -1, disabled=view.page == 0),
-        turn("Next", 1, disabled=(view.page + 1) * PAGE >= rows),
-    ]
+async def _show_failure(interaction: discord.Interaction, error: Exception) -> None:
+    """Say on the pressed message that the press failed, with Change to go on from."""
+    _log_control_failure(interaction, error)
+    with suppress(discord.HTTPException):
+        if interaction.response.is_done():
+            await interaction.edit_original_response(view=change_card(_CONTROL_FAILED))
+        else:
+            await interaction.response.edit_message(view=change_card(_CONTROL_FAILED))
 
 
-class ServerSelector(discord.ui.View):
-    """The first pick of a private chat: a server, or an agent where one offers several."""
+def named(agent: str, server: str) -> str:
+    """An agent and its server, as every sentence here says them."""
+    bold = discord.utils.escape_markdown
+    return f"**{bold(agent)}** in **{bold(server)}**"
 
-    def __init__(
-        self,
-        *,
-        user_id: int,
-        route_id: int,
-        servers: Sequence[tuple[str, str]],
-        choose: SelectServer,
-        expire: Callable[[], None],
-        placeholder: str = "Choose a server",
-    ) -> None:
-        super().__init__(timeout=300)
-        self.placeholder = placeholder
-        self.user_id = user_id
-        self.route_id = route_id
-        self.servers = list(servers)
-        self.choose = choose
-        self.expire = expire
-        # Discord refreshes View.timeout on interaction; retained text has an
-        # absolute lifetime even when someone pages through the selector.
-        self._expiry = asyncio.get_running_loop().call_later(300, self._expire)
-        self.message: discord.Message | None = None
-        self.page = 0
-        self.render()
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.user_id or interaction.channel_id != self.route_id:
-            await interaction.response.send_message(
-                "This selector belongs to another conversation.", ephemeral=True
-            )
-            return False
-        return True
-
-    async def on_error(
-        self,
-        interaction: discord.Interaction,
-        error: Exception,
-        item: discord.ui.Item[discord.ui.View],
-    ) -> None:
-        _log_control_failure(interaction, error)
-
-    def complete(self) -> None:
-        """Retire an accepted selector immediately, before admission or model execution."""
-        self._expiry.cancel()
-        self.stop()
-
-    def _expire(self) -> None:
-        self.expire()
-        self.stop()
-        asyncio.create_task(self.on_timeout())
-
-    async def on_timeout(self) -> None:
-        self._expiry.cancel()
-        self.expire()
-        if self.message is not None:
-            with suppress(discord.HTTPException):
-                await self.message.edit(content=EXPIRED_TEXT, view=None)
-
-    def render(self) -> None:
-        self.clear_items()
-        selector = discord.ui.Select[ServerSelector](
-            placeholder=self.placeholder,
-            options=[
-                discord.SelectOption(label=name[:100], value=tenant)
-                for tenant, name in self.servers[self.page * PAGE : (self.page + 1) * PAGE]
-            ],
-        )
-
-        async def selected(interaction: discord.Interaction) -> None:
-            await self.choose(interaction, selector.values[0])
-
-        selector.callback = selected
-        self.add_item(selector)
-        for button in _page_buttons(self, len(self.servers)):
-            self.add_item(button)
+def talking_to(agent: str, server: str) -> str:
+    return f"You're talking to {named(agent, server)}"
 
 
 def identity_card(agent: str, server: str, *, source_url: str | None = None) -> CardView:
     """Who answers this private chat, with Change beside it."""
-    text = (
-        f"You're talking to **{discord.utils.escape_markdown(agent)}** "
-        f"in **{discord.utils.escape_markdown(server)}**"
-    )
-    if source_url is not None:
-        text += f"\n-# Continuing from {source_url}"
-    return change_card(text)
+    source = "" if source_url is None else f"\n-# Continuing from {source_url}"
+    return change_card(talking_to(agent, server) + source)
 
 
 def change_card(text: str) -> CardView:
@@ -158,6 +77,29 @@ def change_card(text: str) -> CardView:
         )
     )
     return view
+
+
+def opening(message: discord.Message) -> discord.ui.LayoutView:
+    """The pressed `message` while its form loads: as it was, with nothing left to press."""
+    view = discord.ui.LayoutView.from_message(message, timeout=None)
+    for item in view.walk_children():
+        if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+            item.disabled = True
+            if item.custom_id == "dmc:change":
+                cast(discord.ui.Button[Any], item).label = "Opening…"
+            elif item.custom_id == "dmp:agent":
+                cast(discord.ui.Select[Any], item).placeholder = "Opening…"
+    view.stop()  # sent, never listened to
+    return view
+
+
+async def _open_form(interaction: discord.Interaction[Any]) -> None:
+    """Turn the pressed message into the agent form."""
+    try:
+        cog = cast(DaimonBot, interaction.client).get_cog("DirectMessageCog")
+        await cast("DirectMessageCog", cog).open_form(interaction)
+    except Exception as error:  # the press is answered whatever broke
+        await _show_failure(interaction, error)
 
 
 class ChangeButton(discord.ui.DynamicItem[discord.ui.Button[Any]], template=r"dmc:change"):
@@ -184,99 +126,254 @@ class ChangeButton(discord.ui.DynamicItem[discord.ui.Button[Any]], template=r"dm
     async def callback(  # type: ignore[override]  # see from_custom_id
         self, interaction: discord.Interaction[commands.Bot]
     ) -> None:
-        # Imported here: the cog imports this module.
-        from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
-
-        try:
-            await interaction.response.defer(ephemeral=True, thinking=True)
-            cog = cast(DaimonBot, interaction.client).get_cog("DirectMessageCog")
-            assert isinstance(cog, DirectMessageCog), "setup_hook adds the DM commands"
-            await cog.open_panel(interaction)
-        except Exception as error:
-            _log_control_failure(interaction, error)
-            with suppress(discord.HTTPException):
-                await interaction.edit_original_response(view=notice_card(_CONTROL_FAILED))
+        await _open_form(interaction)
 
 
 @dataclass(frozen=True)
 class AgentRow:
-    """One agent the person may switch to."""
+    """One agent the person may talk to."""
 
     tenant_id: uuid.UUID
     agent: str
-    """Its config name; `label` is what the person reads."""
-    label: str
-    is_default: bool
-    is_current: bool
+    """Its config name; `name` is what the person reads."""
+    name: str
+    server: str
+    is_default: bool = False
+    is_current: bool = False
+
+    def matches(self, query: str) -> bool:
+        text = f"{self.name} {self.server}".casefold()
+        return all(word in text for word in query.casefold().split())
 
 
-class AgentPanel(CardView):
-    """What Change opens, for the presser alone: every agent they may talk to, and a restart.
+class AgentPicker(CardView):
+    """Every agent the person may talk to, in one message, filtered by server and by name.
 
-    `restart` says whether it took the panel's place."""
+    `rows` come in the order they show. `leave` closes the form, and `restart` starts a new
+    conversation; the first question of a chat has neither, since nobody answers yet."""
 
     def __init__(
         self,
         rows: Sequence[AgentRow],
         *,
-        opened: discord.Interaction,
-        pick: Callable[[discord.Interaction, AgentRow], Awaitable[None]],
-        restart: Callable[[discord.Interaction], Awaitable[bool]],
+        owner: tuple[int, int],
+        heading: str,
+        name_servers: bool,
+        choose: Callable[[discord.Interaction, AgentPicker, AgentRow], Awaitable[None]],
+        restart: Callable[[discord.Interaction, AgentPicker], Awaitable[None]] | None = None,
+        leave: Callable[[AgentPicker], Awaitable[None]] | None = None,
     ) -> None:
-        super().__init__(timeout=PANEL_SECONDS)
+        # Discord.py starts the wait over at every press.
+        super().__init__(timeout=None if leave is None else FORM_SECONDS)
         self.rows = list(rows)
-        self.page = 0
-        self._opened = opened
-        self._pick = pick
+        self.owner = owner
+        self.message: discord.PartialMessage | None = None
+        self.settled = False
+        """Set once a press decided the form; a second press that was on its way does nothing."""
+        self._heading = heading
+        self._name_servers = name_servers
+        self._choose = choose
         self._restart = restart
+        self._leave = leave
+        self._server: uuid.UUID | None = None
+        self._query = ""
         self.render()
 
-    def render(self) -> None:
-        self.clear_items()
-        first = self.page * PAGE
-        dropdown = discord.ui.Select[Any](
-            placeholder="Choose an agent",
-            options=[
-                discord.SelectOption(
-                    label=row.label[:100],
-                    value=str(at),
-                    description="Default agent" if row.is_default else None,
-                    default=row.is_current,
-                )
-                for at, row in enumerate(self.rows[first : first + PAGE], first)
-            ],
-        )
-        fresh = discord.ui.Button[Any](
-            label="New conversation", style=discord.ButtonStyle.secondary
-        )
-
-        async def picked(interaction: discord.Interaction) -> None:
-            self.stop()
-            await self._pick(interaction, self.rows[int(dropdown.values[0])])
-
-        async def restarted(interaction: discord.Interaction) -> None:
-            if await self._restart(interaction):
-                self.stop()
-
-        dropdown.callback = picked
-        fresh.callback = restarted
-        self.add_item(
-            discord.ui.Container(
-                discord.ui.TextDisplay(
-                    "Who do you want to talk to?\n-# Switching starts a new conversation."
-                ),
-                *card_rows([dropdown, *_page_buttons(self, len(self.rows))]),
-                *card_rows([fresh]),
-            )
-        )
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self.settled or (interaction.user.id, interaction.channel_id) != self.owner:
+            await interaction.response.defer()
+            return False
+        return True
 
     async def on_timeout(self) -> None:
-        with suppress(discord.HTTPException):
-            await self._opened.edit_original_response(view=notice_card(_PANEL_EXPIRED))
+        if self._leave is not None and not self.settled:
+            await self._leave(self)
 
     async def on_error(
         self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]
     ) -> None:
-        _log_control_failure(interaction, error)
-        with suppress(discord.HTTPException):
-            await interaction.edit_original_response(view=notice_card(_CONTROL_FAILED))
+        self.settled = True
+        await _show_failure(interaction, error)
+
+    def render(self) -> None:
+        self.clear_items()
+        shown = [row for row in self.rows if self._server in (None, row.tenant_id)]
+        listed = [row for row in shown if row.matches(self._query)]
+        hint = "" if self._leave is None else "\n-# Switching starts a new conversation."
+        items: list[discord.ui.Item[Any]] = [discord.ui.TextDisplay[Any](self._heading + hint)]
+        items += card_rows(self._server_dropdown())
+        if self._query:
+            items.append(discord.ui.TextDisplay[Any](self._result(len(listed))))
+        if self._query and 0 < len(listed) <= MATCH_ROWS:
+            items += [self._match(at, row) for at, row in enumerate(listed)]
+        else:
+            listed = listed or shown
+            items += card_rows([self._agent_dropdown(listed)])
+        items += card_rows(self._buttons(searchable=bool(self._query) or len(listed) > PAGE))
+        self.add_item(discord.ui.Container[Any](*items))
+
+    async def _show(self, interaction: discord.Interaction) -> None:
+        self.render()
+        await interaction.response.edit_message(view=self, allowed_mentions=_NONE)
+
+    def _result(self, count: int) -> str:
+        query = f"“{discord.utils.escape_markdown(self._query)}”"
+        if not count:
+            return f"No agent matches {query}."
+        return f"1 agent matches {query}." if count == 1 else f"{count} agents match {query}."
+
+    def _server_dropdown(self) -> list[discord.ui.Select[Any]]:
+        """All servers, then each with its default agent; nothing when there is only one."""
+        servers = dict(
+            sorted(
+                {row.tenant_id: row.server for row in self.rows}.items(),
+                key=lambda server: server[1].casefold(),
+            )
+        )
+        if len(servers) < 2:
+            return []
+        defaults = {row.tenant_id: row.name for row in self.rows if row.is_default}
+        dropdown = discord.ui.Select[Any](
+            custom_id="dmp:server",
+            options=[
+                discord.SelectOption(
+                    label="All servers", value=_ALL_SERVERS, default=self._server is None
+                ),
+                *(
+                    discord.SelectOption(
+                        label=server[:100],
+                        value=str(tenant_id),
+                        description=f"Default agent: {defaults[tenant_id]}"[:100]
+                        if tenant_id in defaults
+                        else "No default agent",
+                        default=self._server == tenant_id,
+                    )
+                    for tenant_id, server in list(servers.items())[: PAGE - 1]
+                ),
+            ],
+        )
+
+        async def picked(interaction: discord.Interaction) -> None:
+            value = dropdown.values[0]
+            self._server = None if value == _ALL_SERVERS else uuid.UUID(value)
+            await self._show(interaction)
+
+        dropdown.callback = picked
+        return [dropdown]
+
+    def _agent_dropdown(self, rows: list[AgentRow]) -> discord.ui.Select[Any]:
+        count = f" ({PAGE} of {len(rows)})" if len(rows) > PAGE else ""
+        dropdown = discord.ui.Select[Any](
+            custom_id="dmp:agent",
+            placeholder=f"Choose an agent{count}",
+            options=[
+                discord.SelectOption(
+                    label=row.name[:100], value=str(at), description=self._about(row)[:100] or None
+                )
+                for at, row in enumerate(rows[:PAGE])
+            ],
+        )
+
+        async def picked(interaction: discord.Interaction) -> None:
+            await self._pick(interaction, rows[int(dropdown.values[0])])
+
+        dropdown.callback = picked
+        return dropdown
+
+    def _match(self, at: int, row: AgentRow) -> discord.ui.Section[Any]:
+        """One search match, with a button that chooses it at once."""
+        use = discord.ui.Button[Any](
+            label="Choose", style=discord.ButtonStyle.secondary, custom_id=f"dmp:use:{at}"
+        )
+
+        async def pressed(interaction: discord.Interaction) -> None:
+            await self._pick(interaction, row)
+
+        use.callback = pressed
+        about = f"\n-# {discord.utils.escape_markdown(text)}" if (text := self._about(row)) else ""
+        return discord.ui.Section[Any](
+            discord.ui.TextDisplay[Any](f"**{discord.utils.escape_markdown(row.name)}**{about}"),
+            accessory=use,
+        )
+
+    def _about(self, row: AgentRow) -> str:
+        """What sets an agent apart, naming its server when there are several."""
+        what, joined = (
+            ("Talking now", ", in")
+            if row.is_current
+            else ("Default agent", " in")
+            if row.is_default
+            else ("", "In")
+        )
+        return f"{what}{joined} {row.server}" if self._name_servers else what
+
+    def _buttons(self, *, searchable: bool) -> list[discord.ui.Button[Any]]:
+        buttons: list[discord.ui.Button[Any]] = []
+
+        def add(
+            label: str,
+            custom_id: str,
+            pressed: Callable[[discord.Interaction[Any]], Awaitable[None]],
+        ) -> None:
+            button = discord.ui.Button[Any](
+                label=label, style=discord.ButtonStyle.secondary, custom_id=custom_id
+            )
+            button.callback = pressed  # type: ignore[method-assign]  # per-instance callback
+            buttons.append(button)
+
+        async def search(interaction: discord.Interaction, query: str) -> None:
+            if self.settled:  # the form closed while they typed
+                await interaction.response.defer()
+                return
+            self._query = query
+            await self._show(interaction)
+
+        async def restarted(interaction: discord.Interaction) -> None:
+            assert self._restart is not None, "the button shows only with a restart"
+            await self._restart(interaction, self)
+
+        async def left(interaction: discord.Interaction) -> None:
+            assert self._leave is not None, "the button shows only with a way back"
+            await interaction.response.defer()
+            await self._leave(self)
+
+        if searchable:
+            buttons.append(
+                search_button(
+                    self._query,
+                    search,
+                    label="Search",
+                    title="Search agents",
+                    field="Part of a name",
+                    custom_id="dmp:search",
+                )
+            )
+        if self._query:
+            add("Clear search", "dmp:clear", partial(search, query=""))
+        if self._restart is not None:
+            add("New conversation", "dmp:new", restarted)
+        if self._leave is not None:
+            add("Cancel", "dmp:cancel", left)
+        return buttons
+
+    async def _pick(self, interaction: discord.Interaction, row: AgentRow) -> None:
+        self.settled = True
+        await self._choose(interaction, self, row)
+
+
+class LeftPicker(CardView):
+    """Every control of an `AgentPicker` whose process is gone: a press opens the form afresh.
+
+    Registered in `setup_hook`; a form that is still open answers its own presses first."""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+        buttons = ("search", "clear", "new", "cancel", *(f"use:{at}" for at in range(MATCH_ROWS)))
+        controls: list[discord.ui.Button[Any] | discord.ui.Select[Any]] = [
+            *(discord.ui.Select[Any](custom_id=f"dmp:{kind}") for kind in ("server", "agent")),
+            *(discord.ui.Button[Any](custom_id=f"dmp:{kind}") for kind in buttons),
+        ]
+        for control in controls:
+            control.callback = _open_form
+        for row in card_rows(controls):
+            self.add_item(row)

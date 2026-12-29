@@ -54,6 +54,8 @@ def drain_poll(monkeypatch):
     clock = SimpleNamespace(entered=entered, release=release, now=0.0)
 
     async def sleep(delay):
+        if delay == 0:  # the drain listeners get to start
+            return await asyncio.sleep(0)
         assert delay == 0.5, "only the ordinary drain poll uses this scheduler"
         entered.set()
         await release.wait()
