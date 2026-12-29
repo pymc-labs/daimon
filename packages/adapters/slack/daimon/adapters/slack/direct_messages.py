@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from functools import partial
 from time import time
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import aiohttp
 import anthropic
@@ -38,7 +38,8 @@ from daimon.core.agent_identity import (
 from daimon.core.authz import Subject, build_subject
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings
-from daimon.core.continuity.private_chats import dispatch_private_continuations
+from daimon.core.continuity.continuation import WATCH_REASONS
+from daimon.core.continuity.private_chats import PRIVATE_REASONS, dispatch_private_continuations
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.direct_messages import (
     DM_AGENT_REFUSED,
@@ -69,6 +70,7 @@ from daimon.core.dm_failures import report_dm_issue
 from daimon.core.dm_routing import DmChoose, DmDecision, DmRefused, DmStart, DmUnchecked, Route
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.handoff_context import TranscriptTurn
+from daimon.core.host_calls import wake_prefix
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.stores.access_policy import load_access_policy
@@ -77,6 +79,7 @@ from daimon.core.stores.domain import Role, TaskContinuationRow
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.turn.admission import admit
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.mutation_gate import send_prefix
 from daimon.core.turn.steering import Attached
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.workspace_settings import set_dms
@@ -685,6 +688,11 @@ def _sent_at(message_id: str) -> datetime | None:
         return None
 
 
+#: A finished job is not read out in a Slack direct message, and a timer or a watch is no answer
+#: to the person: those stay with the general dispatcher.
+_NEXT_TURN: Final = PRIVATE_REASONS.difference(("job_finished",), WATCH_REASONS)
+
+
 async def go_on_in_private(
     runtime: SlackRuntime,
     client: AsyncWebClient,
@@ -693,7 +701,7 @@ async def go_on_in_private(
     team_id: str,
     scope_id: str,
 ) -> None:
-    """Run what an answered request card lets go on in the private chat `scope_id`."""
+    """Run the queued work of the private chat `scope_id` that is its next turn."""
 
     async def run_turn(row: TaskContinuationRow, chat: DirectMessageRow, seed: str) -> None:
         user_id = chat.external_user_id
@@ -705,7 +713,20 @@ async def go_on_in_private(
         )
         key = (team_id, chat.channel_id, user_id)
         answer = _answerer(runtime, client, chat, key, groups=groups, thread={}, continues=row)
-        await answer([{"ts": str(row.idempotency_key), "text": seed}])
+        prefix = (
+            wake_prefix(
+                runtime.sessionmaker,
+                runtime.settings.mcp,
+                tenant_id=tenant_id,
+                platform="slack",
+                thread_id=scope_id,
+                target_ma_agent_id=row.target_ma_agent_id,
+            )
+            if row.reason == "confirmed_call"
+            else None
+        )
+        async with send_prefix(prefix):
+            await answer([{"ts": str(row.idempotency_key), "text": seed}])
 
     async def tell(row: TaskContinuationRow, text: str) -> None:
         await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
@@ -722,6 +743,7 @@ async def go_on_in_private(
         sent_at=_sent_at,
         tell=tell,
         dispatch_errors=(SlackApiError,),
+        reasons=_NEXT_TURN,
     )
 
 
