@@ -29,6 +29,7 @@ OPT_IN_MODELS: Final = (
     "gemini-4-argon",
     "gemini-4-carbon",
     "gemini-4-hydrogen",
+    "gemini-helium",
     "gemini-4-neon",
 )
 #: Opt-in models Google retired, each with the model it now answers with. An agent or

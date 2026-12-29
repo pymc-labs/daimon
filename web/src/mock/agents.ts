@@ -32,6 +32,7 @@ const MODELS: CatalogModel[] = [
   { id: "gpt-6-luna", label: "GPT-6 Luna", backend: "openai", group: "OpenAI", in_usd: 0.1, out_usd: 0.5, efforts: LEVELS },
   { id: "gemini-4-carbon", label: "Gemini 4 Carbon", backend: "gemini", group: "Google", in_usd: 2, out_usd: 10, efforts: LEVELS },
   { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", backend: "gemini", group: "Google", in_usd: 1.5, out_usd: 7.5, efforts: LEVELS },
+  { id: "gemini-helium", label: "Gemini Helium", backend: "gemini", group: "Google", in_usd: 1.5, out_usd: 7.5, efforts: LEVELS },
   { id: "gemini-4-neon", label: "Gemini 4 Neon", backend: "gemini", group: "Google", in_usd: 3, out_usd: 15, efforts: LEVELS },
   { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", backend: "gemini", group: "Google", in_usd: 0.75, out_usd: 3.75, efforts: LEVELS },
   { id: "openrouter/acme/open-1", label: "Open 1", backend: "selfhosted", group: "Self-hosted", in_usd: 0.4, out_usd: 1.6, efforts: LEVELS, hosts: [
