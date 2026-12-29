@@ -5,19 +5,24 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
+from cryptography.fernet import Fernet
 from daimon.core._models import (
     Account,
     CredentialRequest,
     GitHubAccessRequest,
+    GitHubConnectInvitation,
     Tenant,
     TenantGitHubRepo,
 )
+from daimon.core.config import Settings
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.github_request_cards import requester_card
+from daimon.core.github_request_decisions import ConnectOrigin, approve_with_connect
 from daimon.core.github_request_expiry import (
     poll_expired_requests_once,
     retire_expired_forms_once,
@@ -49,8 +54,128 @@ from daimon.core.stores.github_request_actions import (
     lock_confirmed_request_repos,
 )
 from daimon.core.stores.task_continuations import get_continuation
-from sqlalchemy import update
+from pydantic import SecretStr
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+
+def _connect_settings(*, configured: bool = True) -> Settings:
+    return cast(
+        Settings,
+        SimpleNamespace(
+            github_app=SimpleNamespace(
+                app_id="app" if configured else None,
+                app_slug="app",
+                private_key="key",
+                client_id="client",
+                client_secret="secret",
+            ),
+            mcp=SimpleNamespace(app_root_url="https://example.invalid"),
+            web=None,
+            crypto=SimpleNamespace(keys=(SecretStr(Fernet.generate_key().decode()),)),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["expired", "declined"])
+async def test_refused_connect_approval_creates_no_invitation(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], status: str
+) -> None:
+    tenant_id, asker_id, admin_id, agent_id = (uuid.uuid4() for _ in range(4))
+    async with committing_sessionmaker.begin() as session:
+        session.add(Tenant(id=tenant_id, platform="discord", external_id="123"))
+        await session.flush()
+        session.add(Account(id=asker_id, tenant_id=tenant_id, role="user"))
+        session.add(Account(id=admin_id, tenant_id=tenant_id, role="admin"))
+        await session.flush()
+        request = await request_access(
+            session,
+            tenant_id=tenant_id,
+            requester_account_id=asker_id,
+            requester_platform_user_id="requester",
+            platform="discord",
+            parent_channel_id="100",
+            thread_id="200",
+            agent_id=agent_id,
+            ma_agent_id="ag_helper",
+            agent_name="Helper",
+            repo_name="example/repo",
+            requested_work="Continue",
+            is_admin=False,
+        )
+        row = await session.get(GitHubAccessRequest, request.id)
+        assert row is not None
+        if status == "expired":
+            row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        else:
+            row.status = status
+    url, changed = await approve_with_connect(
+        committing_sessionmaker,
+        settings=_connect_settings(),
+        tenant_id=tenant_id,
+        platform="discord",
+        admin_user_id="admin",
+        is_admin=True,
+        request_id=request.id,
+        account_id=admin_id,
+        origin=ConnectOrigin(None, None, None, None, None, None),
+    )
+    assert (url, changed) == ("", False)
+    async with committing_sessionmaker() as session:
+        assert await session.scalar(select(func.count()).select_from(GitHubConnectInvitation)) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", [True, False])
+async def test_connect_approval_commits_link_or_rolls_back(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], configured: bool
+) -> None:
+    tenant_id, asker_id, admin_id, agent_id = (uuid.uuid4() for _ in range(4))
+    async with committing_sessionmaker.begin() as session:
+        session.add(Tenant(id=tenant_id, platform="discord", external_id="123"))
+        await session.flush()
+        session.add(Account(id=asker_id, tenant_id=tenant_id, role="user"))
+        session.add(Account(id=admin_id, tenant_id=tenant_id, role="admin"))
+        await session.flush()
+        request = await request_access(
+            session,
+            tenant_id=tenant_id,
+            requester_account_id=asker_id,
+            requester_platform_user_id="requester",
+            platform="discord",
+            parent_channel_id="100",
+            thread_id="200",
+            agent_id=agent_id,
+            ma_agent_id="ag_helper",
+            agent_name="Helper",
+            repo_name="example/repo",
+            requested_work="Continue",
+            is_admin=False,
+        )
+    args = dict(
+        settings=_connect_settings(configured=configured),
+        tenant_id=tenant_id,
+        platform="discord",
+        admin_user_id="admin",
+        is_admin=True,
+        request_id=request.id,
+        account_id=admin_id,
+        origin=ConnectOrigin(None, None, None, None, None, None),
+    )
+    if configured:
+        url, changed = await approve_with_connect(committing_sessionmaker, **args)
+        assert changed and url.startswith("https://example.invalid/oauth/github/connect/")
+    else:
+        with pytest.raises(ValueError, match="GitHub connection is not configured"):
+            await approve_with_connect(committing_sessionmaker, **args)
+    async with committing_sessionmaker() as session:
+        row = await session.get(GitHubAccessRequest, request.id)
+        assert row is not None
+        assert row.status == ("waiting_github" if configured else "open")
+        assert await session.scalar(select(func.count()).select_from(GitHubConnectInvitation)) == (
+            1 if configured else 0
+        )
 
 
 @pytest.mark.asyncio
