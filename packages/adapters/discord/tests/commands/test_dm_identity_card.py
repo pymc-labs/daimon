@@ -1025,7 +1025,7 @@ async def test_a_pick_after_a_recovered_reply_does_not_ask_again(db_session_fact
 
     async def answer(deps, **kwargs):
         row = await conversation(db_session_factory)
-        kwargs["card_for"](row)(
+        await kwargs["card_for"](row)(
             SimpleNamespace(
                 grant=None,
                 backend_revision=None,

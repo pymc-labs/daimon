@@ -57,6 +57,10 @@ from daimon.adapters.discord.press import tell_presser
 from daimon.adapters.discord.private_answer import PrivateOffers
 from daimon.adapters.discord.reactions import remove_own_reaction
 from daimon.adapters.discord.tool_confirmation import discord_confirmation_hook
+from daimon.adapters.discord.turn_card_recovery import (
+    post_initial_turn_card,
+    retire_terminal_turn_card,
+)
 from daimon.adapters.discord.views import CancelView
 from daimon.adapters.discord.workflow_asks import claim_message
 from daimon.core.admin_actions import DelegatedAction
@@ -133,6 +137,7 @@ from daimon.core.stores.thread_sessions import (
     recent_agents,
     record_model_marks,
 )
+from daimon.core.stores.turn_card_intents import get_turn_card_intent
 from daimon.core.turn.admission import Admission, admit
 from daimon.core.turn.errors import (
     AdmissionDenialReason,
@@ -2046,7 +2051,7 @@ class DirectMessageCog(commands.Cog):
         continues = message.continues if isinstance(message, _DmRequest) else None
         unattended = continues is not None and not continuation_attended(continues)
 
-        def build(admission: Admission, cancel: asyncio.Event) -> DiscordTurnLifecycle:
+        async def build(admission: Admission, cancel: asyncio.Event) -> DiscordTurnLifecycle:
             grant = admission.grant
             verified = True
             if (waiting := self._stops.get(key)) is not None and waiting.is_set():
@@ -2095,40 +2100,62 @@ class DirectMessageCog(commands.Cog):
 
             pings = admission.shown("dm_completion_pings") and admission.shown("completion_pings")
             trigger = message if isinstance(message, discord.Message) else None
-            card = DiscordTurnLifecycle(
-                send=channel.send,
-                edit=edit,
-                delete=delete,
-                agent_name=admission.display_name(admission.agent.name),
-                model_id=shown_model(admission).id,
-                markup=runtime.turn_deps.markup,
-                cancel_view=CancelView(allowed_user_id=message.author.id, cancel=cancel),
-                requester_id=message.author.id,
-                requester_is_admin=admission.is_admin,
-                in_dm=True,
-                # The same reactions as a thread turn: this turn's own working mark, ✅ and
-                # the model and effort emoji on the message it answers.
-                trigger_message=trigger,
-                stopped_for_switch=partial(self._switching, key),
-                acknowledgment_managed=True,
-                model_marks_for=partial(
-                    self.bot.turn_model_marks,
-                    admission,
+
+            def make(
+                turn_id: uuid.UUID, on_first_post: Callable[[discord.Message], Awaitable[None]]
+            ) -> DiscordTurnLifecycle:
+                return DiscordTurnLifecycle(
+                    send=channel.send,
+                    edit=edit,
+                    delete=delete,
+                    agent_name=admission.display_name(admission.agent.name),
+                    model_id=shown_model(admission).id,
+                    markup=runtime.turn_deps.markup,
+                    cancel_view=CancelView(
+                        allowed_user_id=message.author.id, cancel=cancel, turn_id=turn_id
+                    ),
+                    turn_id=turn_id,
+                    on_first_post=on_first_post,
+                    requester_id=message.author.id,
+                    requester_is_admin=admission.is_admin,
+                    in_dm=True,
+                    # The same reactions as a thread turn: this turn's own working mark, ✅ and
+                    # the model and effort emoji on the message it answers.
+                    trigger_message=trigger,
+                    stopped_for_switch=partial(self._switching, key),
+                    acknowledgment_managed=True,
+                    model_marks_for=partial(
+                        self.bot.turn_model_marks,
+                        admission,
+                        tenant_id=conversation.tenant_id,
+                        thread_id=conversation.scope_id,
+                    ),
+                    conversation_id=conversation.scope_id,
+                    notify_on_completion=pings,
+                    render_tables=admission.shown("table_rendering"),
+                    status_reactions=admission.shown("status_reactions"),
+                    post_pre_tool_text=admission.shown("pre_tool_messages"),
+                    card_timer=admission.shown("card_timer"),
+                    answer_message_cap=admission.answer_message_cap,
+                    sessionmaker=runtime.sessionmaker,
                     tenant_id=conversation.tenant_id,
-                    thread_id=conversation.scope_id,
-                ),
-                conversation_id=conversation.scope_id,
-                notify_on_completion=pings,
-                render_tables=admission.shown("table_rendering"),
-                status_reactions=admission.shown("status_reactions"),
-                post_pre_tool_text=admission.shown("pre_tool_messages"),
-                card_timer=admission.shown("card_timer"),
-                answer_message_cap=admission.answer_message_cap,
-                sessionmaker=runtime.sessionmaker,
+                    budget_channel_id=admission.budget_channel_id,
+                    alert_webhook_url=runtime.settings.ops.alert_webhook_url,
+                )
+
+            # The turn is written down before its card can show, so a crash leaves a row
+            # for the next start to find the card by. The card itself comes with the first
+            # render, as before.
+            intent, card = await post_initial_turn_card(
+                runtime.sessionmaker,
                 tenant_id=conversation.tenant_id,
-                budget_channel_id=admission.budget_channel_id,
-                alert_webhook_url=runtime.settings.ops.alert_webhook_url,
+                thread_id=conversation.scope_id,
+                channel_id=str(channel.id),
+                owner_key=runtime.owner_key,
+                post=False,
+                make_lifecycle=make,
             )
+            self.bot._track_live_turn_card(intent.id)  # pyright: ignore[reportPrivateUsage]
             card.set_output_authorization(OutputAuthorization(still_allowed))
             cards.append(card)
             if admission.shown("message_feedback"):
@@ -2379,6 +2406,8 @@ class DirectMessageCog(commands.Cog):
         continues = message.continues if isinstance(message, _DmRequest) else None
         cards: list[DiscordTurnLifecycle] = []
         feedback: list[DiscordTurnLifecycle] = []
+        # Cards a planned restart is closing; each retires its turn once it has.
+        closing: set[DiscordTurnLifecycle] = set()
         key = (message.author.id, message.channel.id)
         self._stops[key] = stop = asyncio.Event()  # the wait's; the card has the turn's own
         if key in self._moves:
@@ -2599,7 +2628,9 @@ class DirectMessageCog(commands.Cog):
                 if card is not None and (card.message_ref is not None or card.ended):
                     if on_interrupted is not None:
                         on_interrupted()
-                    card.close_after_restart()
+                    if not card.ended:
+                        closing.add(card)
+                    card.close_after_restart(after=partial(self._retire_card, card))
                 elif on_interrupted is None:
                     await self._tell_dropped(
                         message, reason="burst_interrupted", tenant_id=conversation.tenant_id
@@ -2654,3 +2685,26 @@ class DirectMessageCog(commands.Cog):
             return False
         finally:
             del self._stops[key]
+            for card in cards:
+                if card not in closing:
+                    await self._retire_card(card)
+
+    async def _retire_card(self, card: DiscordTurnLifecycle) -> None:
+        """Close the turn's row, however it ended; a card left on Working is then no one's to
+        repair. The row stays while a card may still show Stop, or a post may be in doubt.
+
+        A DM card often first posts as its end, which never records its ID on the row."""
+        if card.turn_id is None or card.card_discard_failed:
+            return
+        if not (card.ended or (card.message_ref is None and not card.first_post_attempted)):
+            return
+        sessionmaker = self.bot.runtime.sessionmaker
+        async with sessionmaker() as session:
+            row = await get_turn_card_intent(session, id=card.turn_id)
+        if row is not None:
+            await retire_terminal_turn_card(
+                sessionmaker,
+                intent_id=card.turn_id,
+                expected_message_id=row.message_id,
+                allow_prepared_without_message=True,
+            )
