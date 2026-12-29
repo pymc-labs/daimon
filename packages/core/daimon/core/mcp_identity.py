@@ -494,6 +494,27 @@ def dm_routine_facts_shape(raw: object) -> bool:
     return at.tzinfo is not None
 
 
+def provider_dm_routine_binding(
+    agent_name: str,
+    routine_id: uuid.UUID,
+    execution: uuid.UUID,
+    facts: object,
+) -> RelayBinding | None:
+    """The signed-server binding of a provider fire with whole DM facts."""
+    if not dm_routine_facts_shape(facts):
+        return None
+    assert isinstance(facts, Mapping)
+    return RelayBinding(
+        agent_name,
+        routine_id=routine_id,
+        owner=cast("str", facts["owner"]),
+        destination=DM_ROUTINE_DESTINATION,
+        execution=execution,
+        revision=cast("str", facts["revision"]),
+        dm_channel=cast("str", facts["channel"]),
+    )
+
+
 def routine_fire_ids_shape(routine: object, execution: object) -> bool:
     """A whole routine fire has two UUID strings, on relays and provider credentials."""
     if not isinstance(routine, str) or not isinstance(execution, str):

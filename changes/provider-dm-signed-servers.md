@@ -1,0 +1,1 @@
+- **Hosted DM routines reach signed servers.** With DM signing enabled, a hosted routine posting to its owner's DM signs requests as that routine while its fire remains active and unchanged. Other unattended turns remain refused.

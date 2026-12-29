@@ -613,6 +613,7 @@ async def verify(
     post: bool,
     listing: bool,
     unreadable: bool,
+    on_provider: bool = False,
 ) -> Check:
     binding = source.binding
 
@@ -722,7 +723,13 @@ async def verify(
         elif (
             origin is not None
             and granted
-            and binding.session_key is not None
+            and (
+                binding.session_key is not None
+                if not on_provider
+                else binding.session_key is None
+                and binding.grant is None
+                and binding.dm_channel is not None
+            )
             and binding.dm_channel is not None
             and bool(source.person)
             and (

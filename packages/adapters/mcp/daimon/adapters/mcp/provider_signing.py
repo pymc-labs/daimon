@@ -32,7 +32,12 @@ from daimon.core.caller import Attributed, SessionTurn
 from daimon.core.config import DoorServer, SignedIdentityServer
 from daimon.core.mcp_auth import TEMPLATE_TURN_LABELS, chat_token_label
 from daimon.core.mcp_hold import HOLD_CLAIM
-from daimon.core.mcp_identity import RelayBinding, relay_server_name, routine_destination_key
+from daimon.core.mcp_identity import (
+    RelayBinding,
+    provider_dm_routine_binding,
+    relay_server_name,
+    routine_destination_key,
+)
 from daimon.core.mcp_tool_call import INTERACTIVE_LIMITS, McpToolSession
 from daimon.core.pressed_call import PressedCall, pressed_turn
 from daimon.core.routine_approval import revision_now
@@ -76,6 +81,7 @@ async def provider_caller(
     claims: Mapping[str, object],
     *,
     now: datetime,
+    dm_facts: bool = False,
     pressed: PressedCall | None = None,
 ) -> SignedCaller:
     """Who the turn's own credential names, as a Claude session's credential would name them.
@@ -111,7 +117,11 @@ async def provider_caller(
     elif not _is_turns_own(turn, claims.get(TOKEN_LABEL_CLAIM)):
         raise SignedRefused("not_a_template_turn", text=NOT_LISTED_TEXT)
     elif claims.get("routine_id") is not None:
-        binding = await _routine_binding(sessions, turn, origin, claims, owner=owner)
+        binding = await _routine_binding(
+            sessions, turn, origin, claims, owner=owner, dm_facts=dm_facts
+        )
+        if binding.dm_channel is not None:
+            found = SessionTurn(origin, granted=True)
     elif turn.workflow_run_id is not None:
         binding = RelayBinding(
             origin.responder_name,
@@ -148,6 +158,7 @@ async def _routine_binding(
     claims: Mapping[str, object],
     *,
     owner: str | None,
+    dm_facts: bool,
 ) -> RelayBinding:
     """The run's routine, owner and destination, while the routine is as its fire began.
 
@@ -166,6 +177,13 @@ async def _routine_binding(
         row = await get_routine(session, routine_id, tenant_id=turn.tenant_id)
         if started is None or row is None or await revision_now(session, row) != started:
             raise SignedRefused("routine_changed")
+    if dm_facts and "dm_routine" in claims:
+        bound = provider_dm_routine_binding(
+            origin.responder_name, routine_id, turn.execution_id, claims["dm_routine"]
+        )
+        if bound is None:
+            raise SignedRefused("routine_malformed")
+        return bound
     return RelayBinding(
         origin.responder_name,
         routine_id=routine_id,

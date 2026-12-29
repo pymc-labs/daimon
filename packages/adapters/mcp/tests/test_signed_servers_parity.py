@@ -69,7 +69,7 @@ from daimon.core.mcp_identity import (
     relay_url,
 )
 from daimon.core.routine_approval import revision_now
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import Platform, Role
 from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.tenants import get_tenant
@@ -139,7 +139,7 @@ class At:
     #: The channel their message is in, and that message.
     channel: str = "thread-1"
     message: str = "msg-thread-1"
-    platform: str = "discord"
+    platform: Platform = "discord"
     #: What the turn a press wakes records as its channel, and as its message (web only).
     woken: str = "thread-1"
     cue: str | None = None
@@ -212,10 +212,12 @@ class Case:
     app: Starlette | None = None
     signed: SignedServers | None = None
     anthropic: AsyncAnthropic | None = None
+    settings: Settings | None = None
 
     def build(self) -> Starlette:
         """Both relays over one server declaration, as the MCP service mounts them."""
-        auth = DaimonJWTVerifier(secret=SECRET, sessionmaker=self.sessions)
+        settings = self.settings or _settings()
+        auth = DaimonJWTVerifier(secret=SECRET, sessionmaker=self.sessions, settings=settings)
         clients = {
             self.server.name: httpx.AsyncClient(transport=httpx.MockTransport(self.upstream.handle))
         }
@@ -247,7 +249,7 @@ class Case:
         identity_relay = build_identity_relay_route(signed, auth=auth)
         connectors = ConnectorRelay(
             auth=auth,
-            settings=_settings(),
+            settings=settings,
             sessionmaker=self.sessions,
             public_url=PUBLIC,
             load_connectors=load,
