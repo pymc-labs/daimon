@@ -721,13 +721,17 @@ async def update_routine(
         if change.private is not None
         else None
     )
+    prechecked_viewer: RuleViewer | None = None
     if private_requester is not None:
-        # Refuse before a destination or agent lookup. The edit below loads the row
-        # again and repeats this check on its current revision before saving.
+        # A hidden row must have the same answer as a missing one. The edit below
+        # loads the row again and repeats the visibility check before saving.
+        prechecked_viewer = (await _view(env)).viewer
         async with env.sessionmaker() as session:
             current = await routines_store.get_routine(session, routine_id, tenant_id=tenant_id)
             if current is None:
                 raise await _missing(session, routine_id, tenant_id)
+            if not sees_routine(prechecked_viewer, current):
+                raise RoutineNotFound()
             _require_owner(caller, current)
             try:
                 routines_store.require_private_requester(
@@ -751,7 +755,7 @@ async def update_routine(
     new_destination_channel_id = await check_destination(
         env, caller, kind=change.destination_kind, destination_id=change.destination_id
     )
-    viewer = (await _view(env)).viewer
+    viewer = prechecked_viewer or (await _view(env)).viewer
     async with env.sessionmaker() as session, session.begin():
         row = await routines_store.get_routine(session, routine_id, tenant_id=tenant_id)
         if row is None:

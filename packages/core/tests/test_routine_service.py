@@ -9,7 +9,7 @@ from inspect import signature
 
 import pytest
 from anthropic import AsyncAnthropic
-from daimon.core.access_policy import OPEN_ACCESS_POLICY, AgentRule, TenantAccessPolicy
+from daimon.core.access_policy import OPEN_ACCESS_POLICY, AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.authz import Place, Subject, build_subject
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
@@ -267,6 +267,48 @@ async def test_chat_admin_private_switch_refuses_before_destination_or_agent_loo
         )
     assert str(refused.value) == PRIVATE_OWNER_REFUSAL
     assert lookups == []
+
+
+@pytest.mark.parametrize("private", [True, False])
+@pytest.mark.parametrize("who", ["outside admin", "unattended owner"])
+async def test_hidden_private_switch_has_the_same_answer_as_missing(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    private: bool,
+    who: str,
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    row = await new_routine(
+        db_session,
+        tenant,
+        created_by_user_id="42",
+        agent_id="ag_daimon",
+        channel_id="closed",
+        destination_kind="dm",
+    )
+    await db_session.commit()
+
+    async def hidden_view() -> CallView:
+        return CallView(
+            viewer=RuleViewer(
+                policy=TenantAccessPolicy(
+                    channel_rules={"closed": ChannelRule(readers="own", writers="own")}
+                )
+            )
+        )
+
+    env = _env(committing_sessionmaker, tenant.id, load_view=hidden_view)
+    caller = replace(
+        _caller(tenant.id, "43" if who == "outside admin" else "42", admin=who == "outside admin"),
+        platform="discord",
+        attended_owner=False,
+    )
+    answers = []
+    for routine_id in (row.id, uuid.uuid4()):
+        with pytest.raises(RoutineRefused) as refused:
+            await update_routine(env, caller, routine_id, RoutineChange(private=private))
+        answers.append(str(refused.value))
+    assert answers == [NOT_FOUND, NOT_FOUND]
 
 
 async def test_private_job_refuses_an_agent_on_another_provider(
