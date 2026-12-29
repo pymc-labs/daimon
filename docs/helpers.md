@@ -79,8 +79,9 @@ Limits keep a turn bounded:
 - Helpers and the folder end with the asking turn, so the agent waits before it answers.
 - A helper asks no helpers of its own.
 - Copies of self, temporary helpers and agents made in the turn share a $10 budget per
-  turn. When it is spent, they all stop. A helper whose provider has not reported its cost by the end counts as $1.
-  OpenAI reports cost only at the end, so helpers running there can pass the budget.
+  turn. When it is spent, they all stop. A helper whose provider has not reported its
+  cost by the end counts as $1. OpenAI reports cost only at the end, so helpers running
+  there can pass the budget.
 - A self-hosted agent's copies run as workers of its reply instead: they count toward the
   reply's spend limit, and their approval cards show on the reply.
 - An environment with a limited network must allow Daimon's address, or the agents in it
