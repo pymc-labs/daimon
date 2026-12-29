@@ -50,7 +50,7 @@ _REVIEWED_COUNTS: dict[str, tuple[int, int]] = {
     "core/daimon/core/scheduler.py": (0, 3),
     "core/daimon/core/stores/file_uploads.py": (0, 1),
     "core/daimon/core/stores/retention.py": (0, 1),
-    "core/daimon/core/stores/routines.py": (8, 36),
+    "core/daimon/core/stores/routines.py": (8, 37),
     "core/daimon/core/stores/scoped_config_read.py": (0, 6),
     "core/daimon/core/tool_titles.py": (0, 1),
     "core/daimon/core/turn/person_calls.py": (0, 5),
