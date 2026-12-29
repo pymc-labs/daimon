@@ -1,0 +1,1 @@
+- **GitHub notices reach the right admins.** Slack shows new-repository notices only to platform admins. A setup admin can open agent setup without taking a notice meant for a platform admin.

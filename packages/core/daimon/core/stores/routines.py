@@ -27,6 +27,7 @@ from daimon.core.cron import next_slot_at_or_after
 from daimon.core.errors import RoutineAlreadyRunning, StoreError
 from daimon.core.permissions import limiting_ids_at
 from daimon.core.private_job_words import (
+    PRIVATE_OWNER_REFUSAL,
     PRIVATE_PROVIDER_REFUSAL,
     private_destination_refusal,
     private_platform_refusal,
@@ -63,6 +64,24 @@ Settling replaces the note as for any post."""
 
 OWNER_LACKS_ROLE_ERROR = "owner_lacks_agent_role"
 """The `last_error` of a routine paused because its owner no longer holds a role its agent needs."""
+
+
+@dataclass(frozen=True)
+class PrivateRequester:
+    """The authenticated person asking to change a routine's private delivery."""
+
+    kind: Literal["owner", "operator"]
+    identity: str
+    attended_owner: bool = False
+
+
+def require_private_requester(requester: PrivateRequester, *, owner: str | None) -> None:
+    """Authorize a private switch by its owner in chat or the deployment operator."""
+    if requester.kind == "owner":
+        if not requester.attended_owner or owner is None or requester.identity != owner:
+            raise StoreError(PRIVATE_OWNER_REFUSAL)
+    elif requester.kind != "operator" or not requester.identity.strip():
+        raise StoreError("Set cli.local_user, the operator's name. Nothing was changed.")
 
 
 def _captured_routine(row: RoutineRow) -> ColumnElement[bool]:
@@ -353,6 +372,7 @@ async def update_routine(
     expected_updated_at: datetime | None = None,
     edited_by: str = "unknown",
     private: bool | None = None,
+    private_asking: PrivateRequester | None = None,
 ) -> RoutineRow | None:
     """PATCH: `None` leaves a field alone. A destination is set as a pair, with
     the `channel_id` it resolves to; `clear_destination=True` removes the pair
@@ -371,6 +391,34 @@ async def update_routine(
         return None
     if expected_updated_at is not None and current.updated_at != expected_updated_at:
         raise StoreError("Routine changed while being edited; reload it and try again.")
+    if private is not None:
+        if private_asking is None:
+            raise StoreError("A private change needs an authenticated requester.")
+        require_private_requester(private_asking, owner=current.created_by_user_id)
+    operator_asked = private_asking is not None and private_asking.kind == "operator"
+    if operator_asked and (
+        private is None
+        or clear_destination
+        or edited_by != "unknown"
+        or any(
+            value is not None
+            for value in (
+                cron_expr,
+                timezone_,
+                trigger_message,
+                enabled,
+                catch_up_policy,
+                agent_id,
+                agent_name,
+                name,
+                next_fire_at,
+                destination_kind,
+                destination_id,
+                channel_id,
+            )
+        )
+    ):
+        raise StoreError("An operator can change only private delivery in this call.")
     values: dict[str, str | bool | datetime | None] = {}
     if clear_destination:
         if destination_kind is not None or destination_id is not None:
@@ -413,7 +461,31 @@ async def update_routine(
     if not values:
         return current
 
-    return await _save_routine_edit(session, current, values, edited_by=edited_by)
+    changed = await _save_routine_edit(session, current, values, edited_by=edited_by)
+    if (
+        current.private != changed.private
+        and private_asking is not None
+        and private_asking.kind == "operator"
+    ):
+        tenant = await session.get(Tenant, tenant_id)
+        if tenant is None:
+            raise StoreError("Routine tenant no longer exists.")
+        await append_event(
+            session,
+            tenant_id=tenant_id,
+            account_id=None,
+            agent_id=None,
+            platform=tenant.platform,
+            platform_user_id=f"operator:{private_asking.identity.strip()}",
+            admin_subject_kind="user" if current.created_by_user_id is not None else None,
+            admin_subject_id=current.created_by_user_id,
+            tool_name="routines",
+            operation="operator_private",
+            outcome="allowed",
+            reason="on" if changed.private else "off",
+            turn_ref=f"routine:{routine_id}",
+        )
+    return changed
 
 
 #: What an admin approved when opting a routine in to sandbox tools: who runs
