@@ -4,7 +4,7 @@
   **Change** button lists every agent you may DM in each server and switches at
   once. It works on old cards too, also after a restart. Changing while a reply
   is running stops it and sends your message to the agent you chose.
-  `/dm-settings` shows the card to anyone, and names the agent that answers this
-  conversation; before, it named the server's default. `/new` keeps the agent
-  you are talking to. With one server, your first DM gets its answer
-  with no opening message.
+  `/dm-settings` shows the card to anyone still in that server, and names the
+  agent that answers this conversation; before, it named the server's default.
+  `/new` keeps the agent you are talking to. With one server, your first DM gets
+  its answer with no opening message.

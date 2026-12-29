@@ -122,7 +122,7 @@ member, pass the invoker policy and have an agent that admits them.
 If Daimon can answer their DMs in several servers, a card names the agent and
 server when a conversation starts. It comes back above a reply after four quiet
 hours, at most once per 20 messages or 24 hours. `/dm-settings` shows the card to
-anyone.
+anyone still in that server.
 
 The card's **Change** button lists the agents they may DM in each server, and
 **New conversation**. A pick switches at once. If a reply is running, it stops

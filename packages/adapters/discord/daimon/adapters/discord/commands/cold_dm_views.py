@@ -145,6 +145,11 @@ def identity_card(agent: str, server: str, *, source_url: str | None = None) -> 
     )
     if source_url is not None:
         text += f"\n-# Continuing from {source_url}"
+    return change_card(text)
+
+
+def change_card(text: str) -> CardView:
+    """`text`, with Change beside it."""
     change: discord.ui.Item[Any] = ChangeButton()
     view = CardView(timeout=None)
     view.add_item(

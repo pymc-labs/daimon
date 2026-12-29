@@ -12,16 +12,23 @@ import discord
 import pytest
 from daimon.adapters.discord.commands import direct_messages as module
 from daimon.adapters.discord.commands.cold_dm_views import ChangeButton, identity_card
+from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.authz import AgentRef
+from daimon.core.dm_access import DmAgent
 from daimon.core.membership import Membership
-from daimon.core.stores.direct_messages import mark_card_shown, set_dm_enabled
+from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.direct_messages import mark_card_shown, set_dm_agent_name, set_dm_enabled
 from daimon.core.stores.dm_access import add_rule
 from daimon.core.stores.domain import FeatureTarget, TaskContinuationRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing.hang_limit import hang_limit
 from discord.ui.view import ViewStore
+from sqlalchemy.exc import SQLAlchemyError
 
 from .test_cold_direct_messages import (
+    _AnsweredCard,  # pyright: ignore[reportPrivateUsage]
     answering,
+    conversation,
     dropdown,
     interaction,
     is_card,
@@ -30,8 +37,10 @@ from .test_cold_direct_messages import (
     pick,
     press_change,
     press_new,
+    private_reply,
     selector,
     sent_text,
+    setup,
     shown,
 )
 from .test_cold_direct_messages import (
@@ -524,3 +533,314 @@ async def test_marking_the_card_touches_only_its_conversation(real_dm):
             session, conversation=row.model_copy(update={"scope_id": "dm:replaced"}), at=at
         )
     assert (await active(real_dm)).card_shown_at == row.card_shown_at
+
+
+KEY = (999, 555)
+
+
+async def _held_by_a_selector(real_dm, first):
+    """The Change panel of a person with no conversation, and `first` held for its server pick."""
+    await _second_server(real_dm)
+    panel = shown(await press_change(real_dm.cog, first.channel))
+    return panel, await until_offered(real_dm.cog, first)
+
+
+async def _answer_the_held_pick(real_dm, first, task):
+    await selector(first).choose(interaction(), str(real_dm.tenants[1].id))
+    await task
+    assert answers(first) == ["private answer"], "the held message is answered"
+
+
+async def test_a_pick_made_while_the_first_selector_is_open_is_refused(real_dm):
+    """Messages wait for that selector: a conversation started past it never answers them."""
+    first = _typed("a question", 101)
+    async with hang_limit("the DM turn"):
+        panel, task = await _held_by_a_selector(real_dm, first)
+        click = await pick(panel, f"maya in {FIRST}", first.channel)
+        assert sent_text(click.edit_original_response.await_args) == module._PICK_FIRST_NOTICE
+        assert await active(real_dm) is None
+        await _answer_the_held_pick(real_dm, first, task)
+
+
+async def test_a_pick_waiting_for_the_lock_while_the_first_selector_opens_is_refused(real_dm):
+    cog, first = real_dm.cog, _typed("a question", 101)
+    await _second_server(real_dm)
+    panel = shown(await press_change(cog, first.channel))
+    looking, release = asyncio.Event(), asyncio.Event()
+
+    async def membership(_tenant, workspace, _user):
+        if workspace == real_dm.tenants[1].external_id:
+            looking.set()  # the first message holds the lock while it asks
+            await release.wait()
+        return Membership(is_member=True, role_ids=("123",))
+
+    real_dm.fetch.side_effect = membership
+    async with hang_limit("the DM turn"), asyncio.TaskGroup() as tasks:
+        task = tasks.create_task(cog.on_message(first))
+        await looking.wait()
+        picking = tasks.create_task(pick(panel, f"maya in {FIRST}", first.channel))
+        while KEY not in cog._moves:  # the pick is admitted and waits for the lock
+            await asyncio.sleep(0)
+        release.set()
+        click = await picking
+        assert sent_text(click.edit_original_response.await_args) == module._PICK_FIRST_NOTICE
+        assert await active(real_dm) is None
+        await _answer_the_held_pick(real_dm, first, task)
+
+
+async def test_a_server_that_holds_the_person_out_is_neither_offered_nor_counted(real_dm):
+    """With `audience_hold` on, someone with no internal role gets no DM answer there."""
+    await _second_server(real_dm)
+    async with real_dm.factory.begin() as session:
+        policy = TenantAccessPolicy(internal_role_ids=("999000",))
+        await set_access_policy(session, tenant_id=real_dm.tenants[1].id, policy=policy)
+        await set_feature_value(
+            session,
+            tenant_id=real_dm.tenants[1].id,
+            target=FeatureTarget("workspace"),
+            key="audience_hold",
+            value="on",
+            set_by=None,
+            surface="chat",
+        )
+    msg = await _talking(real_dm)
+    assert labels(shown(await press_change(real_dm.cog, msg.channel))) == ["daimon", "maya"]
+    assert not await real_dm.cog._has_several_servers(999)
+
+
+@pytest.mark.parametrize("membership", [Membership(is_member=False), Membership(is_member=None)])
+async def test_dm_settings_names_nobody_once_the_server_cannot_be_asked(real_dm, membership):
+    msg = await _talking(real_dm)
+    before = (await active(real_dm)).card_shown_at
+    real_dm.fetch.side_effect = lambda *_args: membership
+    asked = interaction(channel=msg.channel)
+    await real_dm.cog.dm_settings.callback(real_dm.cog, asked)
+    notice = sent_text(asked.edit_original_response.await_args)
+    assert "daimon" not in notice and FIRST not in notice
+    assert "Press Change" in notice, "it ends with a next step"
+    assert any(isinstance(i, ChangeButton) for i in shown(asked).walk_children())
+    assert (await active(real_dm)).card_shown_at == before
+
+
+async def test_dm_settings_names_who_answers_where_no_new_chat_could_start(real_dm):
+    """As in a chat moved by /dm-me in a server with no default agent."""
+    msg = await _talking(real_dm)
+    async with real_dm.factory.begin() as session:
+        await set_dm_agent_name(session, tenant_id=real_dm.tenants[0].id, agent_name=None)
+    asked = interaction(channel=msg.channel)
+    await real_dm.cog.dm_settings.callback(real_dm.cog, asked)
+    assert is_card(asked.edit_original_response.await_args, "daimon")
+
+
+async def test_someone_who_left_the_server_that_answers_them_can_change_to_another(real_dm):
+    msg = await _talking(real_dm)
+    await _second_server(real_dm)
+    left = real_dm.tenants[0].external_id
+    real_dm.fetch.side_effect = lambda _tenant, workspace, _user: Membership(
+        is_member=workspace != left, role_ids=("123",)
+    )
+    panel = shown(await press_change(real_dm.cog, msg.channel))
+    await pick(panel, labels(panel)[0], msg.channel)
+    assert (await active(real_dm)).tenant_id == real_dm.tenants[1].id
+
+
+@pytest.mark.parametrize("servers", [1, 2])
+async def test_the_first_pick_names_who_answers_only_with_several_servers(real_dm, servers):
+    await _route_everyone(real_dm, None)
+    async with (
+        real_dm.factory.begin() as session
+    ):  # no default: the first server offers both agents
+        await set_dm_agent_name(session, tenant_id=real_dm.tenants[0].id, agent_name=None)
+    if servers == 2:
+        await _second_server(real_dm)
+    first = _typed("a question", 101)
+    task = await until_offered(real_dm.cog, first)
+    await selector(first).choose(interaction(), f"{real_dm.tenants[0].id}/maya")
+    await task
+    assert is_card_named(first, "maya") is (servers == 2)
+    assert answers(first) == ["private answer"]
+
+
+async def test_a_slow_count_of_servers_does_not_hold_the_reply_or_count_as_shown(
+    real_dm, monkeypatch
+):
+    monkeypatch.setattr(module, "_REMIND_SECONDS", 0.05)
+    await _talking(real_dm)
+    await _second_server(real_dm)
+    before = (await active(real_dm)).card_shown_at
+    answer_late = asyncio.Event()
+
+    async def membership(_tenant, workspace, _user):
+        if workspace == real_dm.tenants[1].external_id:
+            await answer_late.wait()
+        return Membership(is_member=True, role_ids=("123",))
+
+    real_dm.fetch.side_effect = membership
+    back = datetime.now(UTC) + timedelta(hours=25)
+    returning = _typed("back again", discord.utils.time_snowflake(back))
+    async with hang_limit("the reply"):
+        await real_dm.cog.on_message(returning)
+    assert not _cards(returning) and answers(returning) == ["private answer"]
+    assert (await active(real_dm)).card_shown_at == before, "a count that ran out is not a check"
+
+    answer_late.set()
+    monkeypatch.setattr(module, "_REMIND_SECONDS", 5.0)  # a slow database is not the point
+    later = _typed("and again", discord.utils.time_snowflake(back + timedelta(hours=5)))
+    await real_dm.cog.on_message(later)
+    assert len(_cards(later)) == 1, "so the next message counts again"
+    assert (await active(real_dm)).card_shown_at == discord.utils.snowflake_time(later.id)
+
+
+async def test_a_card_that_fails_does_not_fail_the_switch(real_dm):
+    msg = await _talking(real_dm)
+    before = await active(real_dm)
+    panel = shown(await press_change(real_dm.cog, msg.channel))
+    msg.channel.send.side_effect = SQLAlchemyError("the card")
+    click = await pick(panel, "maya", msg.channel)
+    click.delete_original_response.assert_awaited_once()  # no "Couldn't switch"
+    assert (await active(real_dm)).scope_id != before.scope_id
+    assert await answering(real_dm.factory) == "maya"
+
+
+async def test_a_failed_first_pick_reports_the_drop_outside_the_route_lock(real_dm):
+    cog, first = real_dm.cog, _typed("a question", 101)
+    sending, finish = asyncio.Event(), asyncio.Event()
+    send = first.channel.send.side_effect
+
+    async def hold_the_notice(*args, **kwargs):
+        if "wasn't sent" in (sent_text(SimpleNamespace(args=args, kwargs=kwargs)) or ""):
+            sending.set()
+            await finish.wait()
+        return SimpleNamespace(id=888, edit=AsyncMock())
+
+    first.channel.send.side_effect = hold_the_notice
+    assert send is None
+    async with hang_limit("the DM turn"), asyncio.TaskGroup() as tasks:
+        await _second_server(real_dm)
+        task = await until_offered(cog, first)
+        real_dm.fetch.return_value = Membership(is_member=False)  # the pick is refused
+        await selector(first).choose(interaction(), str(real_dm.tenants[1].id))
+        await sending.wait()
+        held_by_notice = cog._lock(KEY).locked()
+        finish.set()
+        await task
+    del tasks
+    assert not held_by_notice, "the notice does not own the route lock"
+    first.remove_reaction.assert_awaited_once()
+    assert not answers(first)
+
+
+async def test_a_followup_joins_a_burst_that_a_finished_pick_left_open(real_dm, monkeypatch):
+    """A message that read the selector as open reaches its burst after the pick is done.
+
+    Another message has opened the conversation's burst by then: it stays, and follow-ups join it."""
+    cog, claim = real_dm.cog, module.claim_message
+    await _second_server(real_dm)
+    await _wait_for_more(real_dm, "1")
+    one, late = _typed("a question", 101), _typed("a late one", 102)
+    third, detail = _typed("a third", 103), _typed("a detail", 104)
+    looking, release = asyncio.Event(), asyncio.Event()
+
+    async def lookup(runtime, msg, tenants):
+        if msg is late:
+            looking.set()
+            await release.wait()
+        return await claim(runtime, msg, tenants)
+
+    monkeypatch.setattr(module, "claim_message", lookup)
+    posted, finish = _pause_after_the_answer(one.channel)
+    async with hang_limit("the DM turn"), asyncio.TaskGroup() as tasks:
+        asked = await until_offered(cog, one)
+        tasks.create_task(cog.on_message(late))
+        await looking.wait()
+        await selector(one).choose(interaction(), str(real_dm.tenants[1].id))
+        await posted.wait()
+        release.set()
+        while cog._bursts._open.get(KEY) is None:  # the first reply is under way
+            await asyncio.sleep(0)
+        first = cog._bursts._open[KEY]
+        tasks.create_task(cog.on_message(third))
+        while cog._bursts._open.get(KEY) is first:  # the first burst took no more: a new one
+            await asyncio.sleep(0)
+        finish.set()
+        await asked
+        while not any(  # the late message, which waited first, now holds for more
+            b.unanswered == [late] and b.seconds for b in cog._bursts._open.values()
+        ):
+            await asyncio.sleep(0)
+        await cog.on_message(detail)
+    prompts = model_prompts(real_dm.provider)
+    for text in ("a late one", "a third", "a detail"):
+        assert sum(text in prompt for prompt in prompts) == 1, f"{text!r} is asked once"
+    assert any("a third" in p and "a detail" in p for p in prompts), (
+        "the follow-up joined the burst that was open, not the late message's"
+    )
+
+
+async def test_a_pick_after_a_recovered_reply_does_not_ask_again(db_session_factory, monkeypatch):
+    """A recovery replaced the card, so the answer went out as plain text: that was the answer."""
+    cog, tenants, _fetch, reply = await setup(db_session_factory, monkeypatch)
+    await cog.on_message(message())
+    cog.agents[tenants[0].id].append(DmAgent("other", "ag_other", AgentRef.of("other")))
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def answer(deps, **kwargs):
+        row = await conversation(db_session_factory)
+        kwargs["card_for"](row)(
+            SimpleNamespace(
+                grant=None,
+                backend_revision=None,
+                agent=SimpleNamespace(name="private-0", model=SimpleNamespace(id="m")),
+                shown=lambda *_args, **_kwargs: False,
+                display_name=lambda fallback: fallback,
+                answer_message_cap=5,
+                is_admin=False,
+                budget_channel_id=None,
+            ),
+            asyncio.Event(),
+        )
+        started.set()
+        await release.wait()
+        return private_reply(row, text="the answer")
+
+    reply.side_effect = answer
+    monkeypatch.setattr(
+        module, "DiscordTurnLifecycle", lambda **_: _AnsweredCard(answered=False, ended=False)
+    )
+    msg = message(102)
+    async with hang_limit("the DM turn"), asyncio.TaskGroup() as tasks:
+        tasks.create_task(cog.on_message(msg))
+        await started.wait()
+        panel = shown(await press_change(cog, msg.channel))
+        picking = tasks.create_task(pick(panel, "other", msg.channel))
+        while KEY not in cog._moves:
+            await asyncio.sleep(0)
+        release.set()
+        await picking
+    assert reply.await_count == 2, "the first message and this one; nothing is asked again"
+    assert "the answer" in [call.args[0] for call in msg.channel.send.await_args_list if call.args]
+    assert await answering(db_session_factory) == "other"
+
+
+@pytest.mark.parametrize("how", ["switch", "stop"])
+async def test_a_reply_stopped_to_switch_says_so_and_a_stop_keeps_its_words(real_dm, how):
+    cog = real_dm.cog
+    await _talking(real_dm)
+    msg, running = _typed("a question", 101), _Running(real_dm)
+    async with hang_limit("the DM turn"), asyncio.TaskGroup() as tasks:
+        tasks.create_task(cog.on_message(msg))
+        await running.started.wait()
+        if how == "stop":
+            cog._stops[KEY].set()  # what the Stop button does
+        else:
+            await pick(shown(await press_change(cog, msg.channel)), "maya", msg.channel)
+    writes = [
+        *msg.channel.send.await_args_list,
+        *msg.channel.send.return_value.edit.await_args_list,
+    ]
+    shown_text = "\n".join(text for call in writes if (text := sent_text(call)))
+    if how == "switch":
+        assert "Stopped to switch agents." in shown_text
+        assert "Send a message to start again." not in shown_text
+    else:
+        assert "Stopped." in shown_text and "Send a message to start again." in shown_text
