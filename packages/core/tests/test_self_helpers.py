@@ -30,6 +30,7 @@ from daimon.core.stores.domain import (
     TurnOriginRow,
     helper_thread_key,
 )
+from daimon.core.stores.thread_models import get_thread_choices, set_thread_model
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.turn.admission import Admission, AdmitRequest
 from daimon.core.turn.runtime_manifest import (
@@ -43,6 +44,7 @@ from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ModelRef, Provider
 from mux.errors import UnsupportedCapability
 from pydantic import JsonValue
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .turn.source_projection_support import captured_source
@@ -299,6 +301,38 @@ async def test_the_spend_ceiling_stops_further_copies(db_committing_engine: Asyn
     assert calls == ["first"], "an over-limit copy stops the next one"
     assert first.status == "done"
     assert (second.status, second.reply) == ("failed", BUDGET_SPENT), "the refusal says why"
+
+
+async def test_one_model_that_cannot_be_forgotten_keeps_no_other_and_ends_nothing(
+    db_committing_engine: AsyncEngine,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    origin = await _desk_origin(sm)
+    desk = _desk(sm, origin, None)
+    cast(Any, desk.request).tenant_id = origin.tenant_id
+    lanes = ["1.2~helper~new~1", "1.2~helper~new~2"]
+    where: dict[str, Any] = {"tenant_id": origin.tenant_id, "platform": "slack"}
+    async with sm.begin() as db:
+        for lane in lanes:
+            await set_thread_model(db, **where, thread_id=lane, model="m", provider="openai")
+    desk.picked.update(lanes)
+    tried: list[str] = []
+
+    def fail_first(_c: Any, _cur: Any, statement: str, *_: Any) -> None:
+        if statement.startswith("DELETE FROM thread_model_settings"):
+            tried.append(statement)
+            if len(tried) == 1:
+                raise OSError("the connection was lost")
+
+    event.listen(db_committing_engine.sync_engine, "before_cursor_execute", fail_first)
+    try:
+        await desk.stop()
+    finally:
+        event.remove(db_committing_engine.sync_engine, "before_cursor_execute", fail_first)
+
+    async with sm() as db:
+        left = await get_thread_choices(db, **where, thread_ids=lanes)
+    assert len(tried) == 2 and len(left) == 1
 
 
 @pytest.mark.usefixtures("fast_poll")

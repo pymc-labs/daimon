@@ -509,7 +509,13 @@ class _Desk:
                 )
         finally:
             for key in self.picked:
-                await self._forget_model(key)
+                # One left behind must not keep the others, nor end the asking turn.
+                try:
+                    await self._forget_model(key)
+                except Exception as error:
+                    log.warning(
+                        "helpers.forget_model_failed", err_type=type(error).__name__, exc_info=error
+                    )
 
     async def _answer(self, ask: HelperAskRow, cancel: asyncio.Event) -> None:
         structlog.contextvars.bind_contextvars(
