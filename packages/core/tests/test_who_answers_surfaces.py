@@ -190,6 +190,9 @@ def _admission_calls() -> dict[tuple[str, str, str], ast.Call]:
 def test_every_turn_admission_caller_is_a_person_or_a_named_stored_turn() -> None:
     calls = _admission_calls()
     assert set(calls) == PERSON | set(STORED) | WRAPPERS
+    for family, call in calls.items():
+        if family[2] in {"admit", "admit_cold_dm"}:
+            assert "event_role_ids" in {arg.arg for arg in call.keywords}, family
     for family in PERSON:
         call = calls[family]
         if family[2] == "admit":
@@ -198,6 +201,15 @@ def test_every_turn_admission_caller_is_a_person_or_a_named_stored_turn() -> Non
             assert not {"own_agent_name", "own_agent_id", "personless_account_id"} & keywords, (
                 family
             )
+    wizard = calls[
+        (
+            "adapters/discord/daimon/adapters/discord/wizard_submit.py",
+            "run_wizard_submit_turn_observed",
+            "admit",
+        )
+    ]
+    roles = next(arg.value for arg in wizard.keywords if arg.arg == "event_role_ids")
+    assert "member_role_ids(author)" in ast.unparse(roles)
     for family, reason in STORED.items():
         assert reason and family in calls
     assert {
@@ -314,6 +326,7 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
     )
     result = await admit(
         deps,
+        event_role_ids=None,
         tenant_id=tenant.id,
         platform="discord",
         external_user_id="outside-user",
@@ -328,6 +341,7 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
     assert result.config.agent_name == "space-agent"
     unmirrored = await admit(
         deps,
+        event_role_ids=(role,),
         tenant_id=tenant.id,
         platform="discord",
         external_user_id="new-outside-user",
@@ -368,6 +382,7 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
     assert roster.answering is not None and roster.answering.name == "space-agent"
     stored = await admit(
         deps,
+        event_role_ids=None,
         tenant_id=tenant.id,
         platform="discord",
         external_user_id="outside-user",

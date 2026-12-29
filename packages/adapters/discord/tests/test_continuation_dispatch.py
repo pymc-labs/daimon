@@ -23,7 +23,7 @@ from daimon.adapters.discord.continuation_dispatch import (
     _latest_human_message_at,
     dispatch_pending_continuations,
 )
-from daimon.core.continuity.continuation import ContinuationDecision
+from daimon.core.continuity.continuation import ContinuationDecision, HumanMessage, RecentMessages
 from daimon.core.continuity.dispatch import ContinuationContextUnavailable
 from daimon.core.continuity.wakes import (
     WAKE_CLAIM_LEASE,
@@ -74,7 +74,9 @@ async def test_superseding_human_message_found_behind_six_bot_posts() -> None:
     thread = _make_thread()
     thread.history.side_effect = lambda *, limit, before=None: _AsyncIter(posts[:limit])
 
-    assert await _latest_human_message_at(thread, after=created, requester_id="555") == human_at
+    assert await _latest_human_message_at(thread, after=created) == RecentMessages(
+        (HumanMessage("555", human_at),)
+    )
 
 
 async def test_superseding_human_message_found_on_second_history_page() -> None:
@@ -94,9 +96,8 @@ async def test_superseding_human_message_found_on_second_history_page() -> None:
         return _AsyncIter(posts[start : start + limit])
 
     thread.history.side_effect = history
-    assert (
-        await _latest_human_message_at(thread, after=created, requester_id="555")
-        == posts[-1].created_at
+    assert await _latest_human_message_at(thread, after=created) == RecentMessages(
+        (HumanMessage("555", posts[-1].created_at),)
     )
     assert thread.history.call_count == 2
 
@@ -112,7 +113,7 @@ async def test_history_scan_stops_at_continuation_timestamp() -> None:
     thread = _make_thread()
     thread.history.side_effect = lambda *, limit, before=None: _AsyncIter(posts)
 
-    assert await _latest_human_message_at(thread, after=created, requester_id="555") is None
+    assert await _latest_human_message_at(thread, after=created) == RecentMessages()
     assert thread.history.call_count == 1
 
 
@@ -131,7 +132,9 @@ async def test_another_persons_newer_message_keeps_the_requesters_follow_up() ->
     thread = _make_thread()
     thread.history.side_effect = lambda *, limit, before=None: _AsyncIter(posts)
 
-    assert await _latest_human_message_at(thread, after=created, requester_id="555") is None
+    assert await _latest_human_message_at(thread, after=created) == RecentMessages(
+        (HumanMessage("999", posts[0].created_at),)
+    )
 
 
 async def test_history_scan_cap_counts_as_superseded() -> None:
@@ -153,9 +156,9 @@ async def test_history_scan_cap_counts_as_superseded() -> None:
 
     thread.history.side_effect = history
     # Retrying would rescan the same pages, so the cap resolves the row instead:
-    # a time after the continuation, which decide_continuation reads as superseded.
-    latest = await _latest_human_message_at(thread, after=created, requester_id="555")
-    assert latest is not None and latest > created
+    # an incomplete scan, which the shared decision treats as superseded.
+    recent = await _latest_human_message_at(thread, after=created)
+    assert not recent.complete
     assert calls == _HISTORY_MAX_PAGES
     assert thread.history.call_args.kwargs["limit"] == _HISTORY_PAGE_SIZE
 
@@ -166,9 +169,7 @@ async def test_failed_history_read_is_unknown() -> None:
         SimpleNamespace(status=503, reason="Unavailable"), "history unavailable"
     )
     with pytest.raises(ContinuationContextUnavailable):
-        await _latest_human_message_at(
-            thread, after=datetime.now(UTC) - timedelta(minutes=1), requester_id="555"
-        )
+        await _latest_human_message_at(thread, after=datetime.now(UTC) - timedelta(minutes=1))
 
 
 async def _seed_pending_row(

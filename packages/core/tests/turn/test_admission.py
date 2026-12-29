@@ -168,6 +168,7 @@ async def test_admission_names_a_pinned_channels_backend_before_it_refuses(
         with pytest.raises(AdmissionDenied) as refused:
             await admit(
                 deps,
+                event_role_ids=None,
                 origin="chat",
                 tenant_id=tenant.id,
                 requester_org=RequesterOrg.HOST,
@@ -200,6 +201,7 @@ async def test_a_turn_no_person_pays_for_skips_only_the_spend_gate(
     deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
     admission = await admit(
         deps,
+        event_role_ids=None,
         origin="agent_chat",
         attended=False,
         tenant_id=tenant.id,
@@ -241,6 +243,7 @@ async def test_a_claude_turn_keeps_its_anthropic_environment_after_selfhosted_in
     deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
     admission = await admit(
         deps,
+        event_role_ids=None,
         origin="chat",
         tenant_id=tenant.id,
         requester_org=RequesterOrg.HOST,
@@ -268,6 +271,7 @@ async def test_a_caller_with_no_person_runs_under_its_own_account_and_records_no
     deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
     admission = await admit(
         deps,
+        event_role_ids=None,
         origin="agent_chat",
         attended=False,
         tenant_id=tenant.id,
@@ -309,6 +313,7 @@ async def test_an_agent_chat_outside_a_channel_counts_toward_no_channel_budget(
     deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
     admission = await admit(
         deps,
+        event_role_ids=None,
         origin="agent_chat",
         attended=False,
         tenant_id=tenant.id,
@@ -841,6 +846,7 @@ async def test_admission_limits_follow_their_settings(
     async def admitted() -> Admission:
         admission = await admit(
             deps,
+            event_role_ids=None,
             origin="chat",
             tenant_id=tenant.id,
             requester_org=RequesterOrg.HOST,
@@ -908,6 +914,7 @@ async def test_unattended_turns_read_their_own_time_limit(
     async def ceiling(origin: str, attended: bool | None = None) -> float:
         admission = await admit(
             deps,
+            event_role_ids=None,
             origin=origin,
             attended=attended,
             tenant_id=tenant.id,
@@ -1565,6 +1572,7 @@ async def test_a_channel_deployment_is_refused_where_a_channel_switched_a_tool_o
     )
     admission = await admit(
         deps,
+        event_role_ids=None,
         origin="chat",
         tenant_id=tenant.id,
         requester_org=RequesterOrg.HOST,
@@ -2771,6 +2779,7 @@ async def test_admit_exempts_an_admin_from_a_pin_in_a_dm_only(
 
     admission = await admit(
         deps,
+        event_role_ids=None,
         origin="chat",
         tenant_id=tenant.id,
         requester_org=RequesterOrg.HOST,
@@ -2809,6 +2818,7 @@ async def test_an_admins_dm_never_runs_an_isolated_channels_own_agent(
     with pytest.raises(AdmissionDenied):
         await admit(
             deps,
+            event_role_ids=None,
             origin="chat",
             tenant_id=tenant.id,
             platform="discord",
@@ -3234,6 +3244,7 @@ async def _admit_with_servers(
     CACHE.clear()
     return await admit(
         deps,
+        event_role_ids=None,
         origin="chat",
         tenant_id=tenant.id,
         requester_org=RequesterOrg.HOST,
@@ -3350,6 +3361,7 @@ async def test_a_relay_agents_helper_inherits_its_hold_seal_and_no_memory(
     CACHE.clear()
     parent = await admit(
         deps,
+        event_role_ids=None,
         origin="chat",
         tenant_id=tenant.id,
         requester_org=RequesterOrg.HOST,

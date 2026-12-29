@@ -18,7 +18,11 @@ from daimon.core.agent_identity import (
     resolve_agent_identity,
 )
 from daimon.core.bot_access import BotAccessUnavailable
-from daimon.core.continuity.continuation import ContinuationDecision
+from daimon.core.continuity.continuation import (
+    ContinuationDecision,
+    HumanMessage,
+    RecentMessages,
+)
 from daimon.core.continuity.dispatch import ContinuationContextUnavailable
 from daimon.core.continuity.dispatch import dispatch_pending_continuations as dispatch_core
 from daimon.core.stores.domain import TaskContinuationRow
@@ -37,16 +41,15 @@ _HISTORY_PAGE_SIZE = 100
 _HISTORY_MAX_PAGES = 20
 
 
-async def _latest_human_message_at(
-    thread: discord.Thread, *, after: datetime, requester_id: str
-) -> datetime | None:
-    """Newest post by the requester after `after`; defer if the history read fails.
+async def _latest_human_message_at(thread: discord.Thread, *, after: datetime) -> RecentMessages:
+    """Human posts after `after`; core matches them to the requester.
 
     Reaching the page cap is not retried: the same scan would hit it again on
     every retry. The work is treated as superseded instead, so a stale handoff
     never runs and the row doesn't wait forever.
     """
     before: discord.Message | None = None
+    recent: list[HumanMessage] = []
     try:
         for _ in range(_HISTORY_MAX_PAGES):
             page = [
@@ -54,17 +57,17 @@ async def _latest_human_message_at(
             ]
             for message in page:
                 if message.created_at <= after:
-                    return None
-                if not message.author.bot and str(message.author.id) == requester_id:
-                    return message.created_at
+                    return RecentMessages(tuple(recent))
+                if not message.author.bot:
+                    recent.append(HumanMessage(str(message.author.id), message.created_at))
             if len(page) < _HISTORY_PAGE_SIZE:
-                return None
+                return RecentMessages(tuple(recent))
             before = page[-1]
     except Exception as exc:
         raise ContinuationContextUnavailable("Discord history read failed") from exc
     assert before is not None
     log.warning("continuation.history_cap_assumed_superseded", thread_id=thread.id)
-    return before.created_at
+    return RecentMessages(tuple(recent), complete=False)
 
 
 async def dispatch_pending_continuations(
@@ -83,14 +86,12 @@ async def dispatch_pending_continuations(
 ) -> None:
     """Dispatch under the caller's existing thread guard."""
 
-    async def context(row: TaskContinuationRow) -> tuple[datetime | None, bool]:
+    async def context(row: TaskContinuationRow) -> tuple[RecentMessages, bool]:
         # A timer or a pressed card is never superseded by newer messages: no history.
-        latest = (
-            None
+        recent = (
+            RecentMessages()
             if row.reason in ("timer", "watch_fired", "job_finished", "confirmed_call")
-            else await _latest_human_message_at(
-                thread, after=row.created_at, requester_id=row.requester_external_user_id
-            )
+            else await _latest_human_message_at(thread, after=row.created_at)
         )
         async with sessionmaker() as session:
             live = await get_live_thread_session(
@@ -100,7 +101,7 @@ async def dispatch_pending_continuations(
                 thread_id=row.thread_id,
                 account_id=row.requester_account_id,
             )
-        return latest, live is not None and live.active_turn_message_id is not None
+        return recent, live is not None and live.active_turn_message_id is not None
 
     async def post(row: TaskContinuationRow, text: str, reason: str) -> None:
         authorization: OutputAuthorization | None = None

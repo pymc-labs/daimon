@@ -424,6 +424,7 @@ async def _admitted(chat: Chat) -> str:
     )
     admission = await admit(
         deps,
+        event_role_ids=None,
         tenant_id=chat.auth.tenant_id,
         requester_org=RequesterOrg.HOST,
         platform="discord",
@@ -639,6 +640,7 @@ async def _message(chat: Chat, key: str):
     )
     admission = await admit(
         deps,
+        event_role_ids=None,
         tenant_id=chat.auth.tenant_id,
         requester_org=RequesterOrg.HOST,
         platform="discord",
@@ -899,6 +901,7 @@ async def test_m03_a_switch_mid_message_keeps_its_move_when_the_follow_fails(
     with pytest.raises(AdmissionDenied):
         await admit(
             deps,
+            event_role_ids=None,
             tenant_id=chat.auth.tenant_id,
             requester_org=RequesterOrg.HOST,
             platform="discord",

@@ -242,6 +242,31 @@ async def offer(
         return False
 
 
+async def offer_for_answer(
+    reply: Reply | None,
+    *,
+    current: Callable[[], bool],
+    answer: Callable[[], Awaitable[str | None]],
+    matches: Callable[[str | None], bool],
+    person: str,
+    text: str,
+    key: str,
+    load: Load | None = None,
+) -> bool:
+    """Offer only to the reply captured before looking up the current answer.
+
+    The lookup may let the queued message start its own next turn. The current
+    check and task creation have no await between them, so that turn cannot
+    receive the same message as both initial and steered input.
+    """
+    if reply is None:
+        return False
+    name = await answer()
+    if not current() or not matches(name):
+        return False
+    return await offer(reply, person, text, key, load)
+
+
 async def settle(reply: Reply | None) -> None:
     """Settle a turn's reply, bounded; `took` decides an offer it left undecided."""
     if reply is None:

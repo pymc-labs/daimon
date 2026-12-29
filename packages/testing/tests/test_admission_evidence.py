@@ -451,6 +451,7 @@ async def test_non_decision_errors_do_not_create_an_admission_receipt(
     with pytest.raises(type(error)) as raised:
         await admit(
             deps,
+            event_role_ids=None,
             origin="chat",
             tenant_id=uuid.UUID(scope.tenant_id),
             requester_org=RequesterOrg.HOST,

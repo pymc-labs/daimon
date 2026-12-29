@@ -183,7 +183,7 @@ async def test_selfhosted_timer_dispatch_never_resolves_at_anthropic(
         dispatch_pending_continuations as slack_dispatch,
     )
     from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic_allowed
-    from daimon.core.continuity.continuation import ContinuationRequest
+    from daimon.core.continuity.continuation import ContinuationRequest, RecentMessages
     from daimon.core.continuity.dispatch import dispatch_pending_continuations as core_dispatch
     from daimon.core.continuity.wakes import enqueue_wake
     from daimon.core.stores.selfhosted_resources import SelfHostedAgents
@@ -272,7 +272,7 @@ async def test_selfhosted_timer_dispatch_never_resolves_at_anthropic(
             thread_id="4242",
             run_follow_up=run,
             post_notice=post,
-            latest_user_message_at=AsyncMock(return_value=None),
+            latest_user_message_at=AsyncMock(return_value=RecentMessages()),
         )
     async with db_session_factory() as session:
         after = await get_continuation(session, idempotency_key=request.idempotency_key)

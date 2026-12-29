@@ -250,6 +250,7 @@ class E2E:
         person did."""
         admitted = await admit(
             self.deps,
+            event_role_ids=None,
             origin=wake or "chat",
             attended=False if wake else None,
             tenant_id=self.tenant_id,

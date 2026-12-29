@@ -19,7 +19,7 @@ import pytest
 from anthropic import AsyncAnthropic
 from daimon.core.anthropic_guard import anthropic_disabled
 from daimon.core.channel_backend import channel_ref, set_channel_backend
-from daimon.core.continuity.continuation import ContinuationRequest
+from daimon.core.continuity.continuation import ContinuationRequest, RecentMessages
 from daimon.core.continuity.dispatch import dispatch_pending_continuations
 from daimon.core.continuity.wakes import enqueue_wake
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
@@ -270,7 +270,7 @@ async def test_a_follow_up_wake_reaches_a_selfhosted_conversation(
         thread_id="thread",
         run_follow_up=run,
         post_notice=AsyncMock(),
-        latest_user_message_at=AsyncMock(return_value=None),
+        latest_user_message_at=AsyncMock(return_value=RecentMessages()),
         now=lambda: now,
     )
     async with db_session_factory() as session:

@@ -114,6 +114,8 @@ from daimon.core.channel_budget_notice import run_budget_alert_poller
 from daimon.core.channel_listing import run_channel_listing
 from daimon.core.continuity.continuation import (
     WATCH_REASONS,
+    HumanMessage,
+    RecentMessages,
     check_wake_responder,
     continuation_attended,
     load_asking_agent_id,
@@ -561,9 +563,9 @@ class TeamsApp:
         self._wake_poller: asyncio.Task[None] | None = None
         self._delivery_poller: asyncio.Task[None] | None = None
         self._budget_alert_poller: asyncio.Task[None] | None = None
-        # When each busy conversation last got a message: a newer one supersedes
-        # queued continuation work (Bot Framework cannot list a chat's history).
-        self._last_message_at: dict[str, datetime] = {}
+        # Bot Framework cannot list a chat's history. Keep each person's last
+        # message so only the requester's newer message can replace their work.
+        self._last_message_at: dict[str, dict[str, datetime]] = {}
         # Dispatches that found their chat busy, by thread key: the service URL to
         # use and whether the cap holds them back (only wakes; a saved input wins).
         self._deferred_dispatch: dict[str, tuple[uuid.UUID, str | None, bool]] = {}
@@ -1321,7 +1323,7 @@ class TeamsApp:
                 reason="unprompted_at_cap",
             )
             return
-        self._last_message_at[key] = datetime.now(UTC)
+        self._remember_message(trigger)
         async with self._holding(key, ticket):
             # Written on admission, not on answer: a turn that ends silent still spent.
             if self._participation is not None:
@@ -1513,9 +1515,10 @@ class TeamsApp:
         if personal and (burst := self._dm_bursts.join(key, inbound)) is not None:
             # The turn waiting or running here answers this message too; a running one
             # may take it at once.
-            self._last_message_at[key] = datetime.now(UTC)
-            answer_name = (
-                await current_answer_name(
+            self._remember_message(inbound)
+
+            async def answer_name() -> str | None:
+                return await current_answer_name(
                     self.runtime.sessionmaker,
                     tenant_id=tenant_id,
                     platform="teams",
@@ -1524,25 +1527,29 @@ class TeamsApp:
                     user_id=inbound.user_id,
                     default=self.runtime.deployment_default,
                 )
-                if self._processing.has_responder(key)
-                else None
-            )
-            if _steerable(inbound) and self._processing.same_responder(key, answer_name):
-                await self._processing.offer(
-                    key, inbound.user_id, inbound.text, inbound.activity_id, self._load(inbound)
+
+            if _steerable(inbound):
+                await self._processing.offer_for_answer(
+                    key,
+                    inbound.user_id,
+                    inbound.text,
+                    inbound.activity_id,
+                    answer=answer_name,
+                    load=self._load(inbound),
                 )
             await burst.mark(inbound, self._burst_mark(tenant_id))
             return
         if key in self._processing:
-            self._last_message_at[key] = datetime.now(UTC)
+            self._remember_message(inbound)
             self._thread_queue.enqueue(key, inbound)
             allowed = functools.partial(self._may_start_turn, inbound, tenant_id)
             self._reactions.mark_queued(inbound, allowed=allowed)
             generation = self._processing.generation(key)
             notify = self._processing.should_notify(key)
             self._supersede_batch(inbound)
-            answer_name = (
-                await current_answer_name(
+
+            async def answer_name() -> str | None:
+                return await current_answer_name(
                     self.runtime.sessionmaker,
                     tenant_id=tenant_id,
                     platform="teams",
@@ -1551,15 +1558,14 @@ class TeamsApp:
                     user_id=inbound.user_id,
                     default=self.runtime.deployment_default,
                 )
-                if self._processing.has_responder(key)
-                else None
-            )
-            if (
-                _steerable(inbound)
-                and self._processing.same_responder(key, answer_name)
-                and await self._processing.offer(
-                    key, inbound.user_id, inbound.text, inbound.activity_id, self._load(inbound)
-                )
+
+            if _steerable(inbound) and await self._processing.offer_for_answer(
+                key,
+                inbound.user_id,
+                inbound.text,
+                inbound.activity_id,
+                answer=answer_name,
+                load=self._load(inbound),
             ):
                 # 👀 for ⌛ says the running reply took it.
                 self._reactions.clear_queued([inbound])
@@ -1592,7 +1598,7 @@ class TeamsApp:
             if await self._finish([inbound]):
                 await self._say(inbound, _SHED)
             return
-        self._last_message_at[key] = datetime.now(UTC)
+        self._remember_message(inbound)
         self._supersede_batch(inbound)
         async with self._holding(key, ticket):
             if personal:
@@ -1689,6 +1695,11 @@ class TeamsApp:
         """
         if inbound.kind == "channel" and self._participation is not None:
             self._participation.cancel(inbound.conversation_id)
+
+    def _remember_message(self, inbound: TeamsInbound) -> None:
+        self._last_message_at.setdefault(inbound.conversation_id, {})[inbound.user_id] = (
+            datetime.now(UTC)
+        )
 
     @contextlib.asynccontextmanager
     async def _holding(self, key: str, ticket: TurnTicket) -> AsyncIterator[None]:
@@ -1851,6 +1862,7 @@ class TeamsApp:
         try:
             admission = await admit(
                 deps,
+                event_role_ids=None,
                 tenant_id=tenant_id,
                 platform="teams",
                 external_user_id=inbound.user_id,
@@ -2491,8 +2503,13 @@ class TeamsApp:
             with contextlib.suppress(*TEAMS_SEND_ERRORS):
                 await self._sender.send(key, notice_card(text), service_url=service_url)
 
-        async def latest_message_at(_row: TaskContinuationRow) -> datetime | None:
-            return self._last_message_at.get(key)
+        async def latest_message_at(_row: TaskContinuationRow) -> RecentMessages:
+            return RecentMessages(
+                tuple(
+                    HumanMessage(user_id, sent_at)
+                    for user_id, sent_at in self._last_message_at.get(key, {}).items()
+                )
+            )
 
         async def run(row: TaskContinuationRow, seed: str) -> None:
             await self._run_continuation(row, seed, tenant_id, service_url)

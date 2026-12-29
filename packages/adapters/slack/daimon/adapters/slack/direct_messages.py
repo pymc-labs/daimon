@@ -223,6 +223,7 @@ async def handle_dm_command(runtime: SlackRuntime, payload: dict[str, Any]) -> N
                 )
             admission = await admit(
                 runtime.turn_deps,
+                event_role_ids=None,
                 origin="chat",
                 tenant_id=tenant_id,
                 requester_org=RequesterOrg.HOST,
@@ -882,6 +883,7 @@ async def _start_cold(
         channel_id=channel_id,
         role=role,
         role_ids=(),
+        event_role_ids=(),
         verified_membership=None,
         agent_name=agent,
         platform="slack",

@@ -15,6 +15,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 
 from anthropic import AsyncAnthropic
+from daimon.core.continuity.continuation import HumanMessage, RecentMessages
 from daimon.core.continuity.dispatch import dispatch_pending_continuations
 from daimon.core.dm_access import private_chat_over
 from daimon.core.stores.direct_messages import DirectMessageRow, get_conversation_by_scope
@@ -56,11 +57,13 @@ async def dispatch_private_continuations(
                 return None
             return await get_conversation_by_scope(session, **place, scope_id=scope_id)
 
-    async def context(row: TaskContinuationRow) -> tuple[datetime | None, bool]:
+    async def context(row: TaskContinuationRow) -> tuple[RecentMessages, bool]:
         chat = await still_open(row)
         times = [] if chat is None else [sent_at(i) for i in chat.recent_message_ids]
         # A turn that runs in the chat now is waited for under its person's fence.
-        return max((t for t in times if t is not None), default=None), False
+        return RecentMessages(
+            tuple(HumanMessage(row.requester_external_user_id, t) for t in times if t is not None)
+        ), False
 
     async def run(row: TaskContinuationRow, seed: str) -> None:
         chat = await still_open(row)

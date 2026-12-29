@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Literal, get_args
 
@@ -65,6 +66,8 @@ __all__ = [
     "ContinuationDecision",
     "ContinuationRequest",
     "ContinuationReasonUnavailable",
+    "HumanMessage",
+    "RecentMessages",
     "ResponderChanged",
     "build_input_continuation",
     "can_start_turn",
@@ -91,6 +94,20 @@ MAX_REQUESTED_WORK: Final[int] = 500
 #: The first turn's work when a person asked for a hand-off but named none. The
 #: turn's `HandoffNotice` already says who handed over and what came across.
 HANDOFF_PICKUP_SEED: Final[str] = "Pick up where the conversation left off."
+
+
+@dataclass(frozen=True)
+class HumanMessage:
+    author_id: str
+    sent_at: datetime
+
+
+@dataclass(frozen=True)
+class RecentMessages:
+    """People who spoke after the request; an incomplete scan stays conservative."""
+
+    items: tuple[HumanMessage, ...] = ()
+    complete: bool = True
 
 
 def _selfhosted_runtime_ready() -> bool:
@@ -463,7 +480,7 @@ async def decide_continuation(
     *,
     request: ContinuationRequest,
     now: datetime,
-    latest_user_message_at: datetime | None,
+    recent_messages: RecentMessages,
     active_turn: bool,
 ) -> ContinuationDecision:
     """Decide whether this claimed continuation should still run a turn.
@@ -557,11 +574,19 @@ async def decide_continuation(
     # A timer is the agent's own appointment: the person talking in the
     # meantime is expected, not a newer request that replaces it. A confirmed call
     # was pressed after the person's last message, and its card must still run.
-    if (
-        request.reason
-        not in ("timer", "watch_fired", "watch_report", "job_finished", "confirmed_call")
-        and latest_user_message_at is not None
-        and latest_user_message_at > row.created_at
+    if request.reason not in (
+        "timer",
+        "watch_fired",
+        "watch_report",
+        "job_finished",
+        "confirmed_call",
+    ) and (
+        not recent_messages.complete
+        or any(
+            message.author_id == request.requester_external_user_id
+            and message.sent_at > row.created_at
+            for message in recent_messages.items
+        )
     ):
         return ContinuationDecision(action="skip_superseded")
 

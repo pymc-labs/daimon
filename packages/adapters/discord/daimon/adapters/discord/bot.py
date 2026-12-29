@@ -4240,12 +4240,10 @@ class DaimonBot(commands.Bot):
             if message.guild is not None
             else None
         )
-        responder = None
-        if (
-            tenant_id is not None
-            and not isinstance(message, ButtonMessage)
-            and self._processing.has_responder(thread_id)
-        ):
+
+        async def answer_name() -> str | None:
+            if tenant_id is None or isinstance(message, ButtonMessage):
+                return None
             from daimon.core.stores.answering import current_answer_name
 
             channel = message.channel
@@ -4254,7 +4252,7 @@ class DaimonBot(commands.Bot):
                 if isinstance(message.author, discord.Member)
                 else None
             )
-            responder = await current_answer_name(
+            return await current_answer_name(
                 self.runtime.sessionmaker,
                 tenant_id=tenant_id,
                 platform="discord",
@@ -4266,14 +4264,14 @@ class DaimonBot(commands.Bot):
                 default=self.runtime.deployment_default,
                 event_role_ids=roles,
             )
-        steered = self._processing.same_responder(
-            thread_id, responder
-        ) and await self._processing.offer(
+
+        steered = await self._processing.offer_for_answer(
             thread_id,
             str(message.author.id),
             message.content,
             str(message.id),
-            functools.partial(attached, message) if message.attachments else None,
+            answer=answer_name,
+            load=functools.partial(attached, message) if message.attachments else None,
         )
         # 📨 says it joins the next turn, whose ⏳ replaces it; no notice is posted.
         mail = message.guild is not None and await self._message_feature_on(
@@ -5483,6 +5481,7 @@ class DaimonBot(commands.Bot):
             category_id, category_unresolved = await _resolve_category(thread, fetch=False)
         admission = await admit(
             self.runtime.turn_deps,
+            event_role_ids=tuple(_role_ids) or None,
             tenant_id=tenant_id,
             requester_org=RequesterOrg.HOST,
             # A failed lookup reads as no roles (`requester_role`): leave it to the member
@@ -6540,6 +6539,9 @@ class DaimonBot(commands.Bot):
         try:
             admission = await admit(
                 self.runtime.turn_deps,
+                event_role_ids=(
+                    tuple(member_role_ids(author)) if isinstance(author, discord.Member) else None
+                ),
                 origin="chat",
                 tenant_id=tenant_id,
                 requester_org=RequesterOrg.HOST,

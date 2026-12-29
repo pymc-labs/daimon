@@ -634,7 +634,11 @@ async def awaits_its_switch(
             parent_channel_id=parent_channel_id,
             thread_id=thread_id,
         )
-        if handed is not None and handed.responder_ma_agent_id == copy_ma_agent_id:
+        if (
+            thread_agent_bindings.answers_here(handed, thread_id)
+            and handed is not None
+            and handed.responder_ma_agent_id == copy_ma_agent_id
+        ):
             return False
     copy, responder = (
         (revision.backend if revision is not None else None) or DEFAULT_BACKEND

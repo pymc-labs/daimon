@@ -726,6 +726,8 @@ async def _start_fresh_task_impl(
     way, which is exactly what they asked for.
     """
     origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
+    if not origin.attended or not origin.human_invocation:
+        raise ToolError("A person must ask in this conversation to start its work over.")
     async with runtime.session_factory.begin() as session:
         live_session = await get_live_thread_session(
             session,

@@ -110,7 +110,8 @@ async def unattended(e2e: E2E, *, builtins: bool) -> None:
     """A routine's fire on the team's agent with nobody in the conversation; `builtins` is
     what its sandbox opt-in decided (`with_routine_sandbox`)."""
     admission = await admit(
-        e2e.deps, origin="routine", attended=False, surface=Surface.ROUTINE,
+        e2e.deps, event_role_ids=None,
+                  origin="routine", attended=False, surface=Surface.ROUTINE,
         tenant_id=e2e.tenant_id, requester_org=RequesterOrg.HOST, platform=PLATFORM,
         external_user_id=PERSON, channel_id=CHANNEL, now=datetime.now(UTC),
     )  # fmt: skip

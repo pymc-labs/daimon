@@ -14,6 +14,8 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.anthropic_guard import AnthropicDisabled, anthropic_disabled
 from daimon.core.continuity.continuation import (
     ContinuationRequest,
+    HumanMessage,
+    RecentMessages,
     ResponderChanged,
     record_continuation,
 )
@@ -115,8 +117,8 @@ async def _dispatch(
     async def post_notice(text: str) -> None:
         notices.append(text)
 
-    async def latest_user_message_at(_row: TaskContinuationRow) -> datetime | None:
-        return latest
+    async def latest_user_message_at(_row: TaskContinuationRow) -> RecentMessages:
+        return RecentMessages(() if latest is None else (HumanMessage("entra-oid", latest),))
 
     await dispatch_pending_continuations(
         factory,
@@ -149,8 +151,8 @@ async def test_a_dispatched_wake_names_the_turn_it_starts(
     async def post_notice(_text: str) -> None:
         raise AssertionError("no notice")
 
-    async def latest_user_message_at(_row: TaskContinuationRow) -> datetime | None:
-        return None
+    async def latest_user_message_at(_row: TaskContinuationRow) -> RecentMessages:
+        return RecentMessages()
 
     await dispatch_pending_continuations(
         db_session_factory,
@@ -431,7 +433,7 @@ async def test_a_claude_agent_on_a_self_hosted_model_gets_its_follow_up(
         thread_id=_THREAD,
         run_follow_up=run_follow_up,
         post_notice=AsyncMock(),
-        latest_user_message_at=AsyncMock(return_value=None),
+        latest_user_message_at=AsyncMock(return_value=RecentMessages()),
     )
     assert await _status(db_session_factory, key) == ("delivered", None)
     assert guarded == [True], "no side call of a self-hosted reply reaches Anthropic"

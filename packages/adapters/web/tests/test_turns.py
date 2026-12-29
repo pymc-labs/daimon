@@ -675,6 +675,7 @@ async def test_a_web_turns_page_card_knows_its_person_and_the_people_they_name(
     turns = build_turns(db_session_factory, build_turn_router(str(ws.tenant_id)), tmp_path)
     admission = await admit(
         turns.deps,
+        event_role_ids=None,
         tenant_id=ws.tenant_id,
         platform="web",
         external_user_id=principal.external_id,

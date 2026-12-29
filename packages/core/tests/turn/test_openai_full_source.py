@@ -884,3 +884,221 @@ async def test_host_web_fetch_when_listed_then_never_a_declared_drop(full_openai
     assert "memory" not in target.declared_drops, "host memory carries it"
     allowed = target.mcp_servers[0].tool_policy["allowed_tools"]
     assert set(PINNED_HOST_TOOLS) <= set(allowed), "the host tools are listed by name"
+
+
+@pytest.mark.parametrize("switched_request", [dict(PARAMS, platform="discord")], indirect=True)
+async def test_native_creation_grant_human_reuse_and_unattended_fresh_start(full_openai):
+    """Capture the real creation bearer, then use it through registered MCP in the driver."""
+    from contextlib import nullcontext
+    from typing import cast
+
+    import jwt
+    from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
+    from daimon.adapters.mcp.server import create_mcp_app
+    from daimon.core._models import Account, Tenant
+    from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
+    from daimon.core.features.resolver import ResolvedFeature
+    from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
+    from daimon.core.stores.domain import AccountRow, Role, TenantRow
+    from daimon.core.stores.turn_origins import get_active_origin
+    from daimon.core.turn.prepare import ProviderPreparationRequest
+    from daimon.core.turn_origin import execution_origin, turn_origin
+    from daimon.testing.asgi import call_mcp_tool
+    from daimon.testing.factories import make_platform_principal
+    from mux.testing.drivers.anthropic.ma import list_response
+    from pydantic import SecretStr
+
+    request, _, _, wire, source_token, *rest = full_openai
+    request = cast(ProviderPreparationRequest, request)
+    router = rest[4]
+    sessions = request.deps.sessionmaker
+    account_id = request.session_account_id
+    async with sessions.begin() as db:
+        tenant = await db.get(Tenant, request.tenant_id)
+        account = await db.get(Account, account_id)
+        assert tenant is not None and account is not None
+        tenant.platform = request.platform
+        await make_platform_principal(
+            db,
+            tenant=TenantRow.model_validate(tenant),
+            account=AccountRow.model_validate(account),
+            platform=request.platform,
+            external_id="caller",
+        )
+    router.add(
+        "GET",
+        r"/v1/agents",
+        lambda *_: list_response([request.admission.agent.model_dump(mode="json")]),
+    )
+    router.routes.insert(0, router.routes.pop())
+    secret = request.deps.mcp.jwt_secret
+    assert secret is not None
+    app = create_mcp_app(
+        settings=Settings(
+            database=DatabaseSettings(url="postgresql+asyncpg://offline/db"),
+            anthropic=AnthropicSettings(api_key=SecretStr("offline")),
+            mcp=request.deps.mcp,
+        ),
+        sessionmaker=sessions,
+        anthropic=request.deps.anthropic,
+        auth=DaimonJWTVerifier(secret=secret.get_secret_value().encode(), sessionmaker=sessions),
+    )
+    from .test_run_prepared_turn import with_invocation
+
+    previous_grant = None
+    for index, kind in enumerate(("human", "human", "timer")):
+        thread_id = request.thread_id
+        admitted = with_invocation(
+            request.admission,
+            request.tenant_id,
+            human=kind == "human",
+            external_user_id="caller",
+            channel_id="channel",
+            thread_id=thread_id,
+        )
+        if index:
+            place = FeaturePlace(request.tenant_id, request.platform, backend="openai")
+            features = {
+                key: ResolvedFeature(key, "off", "workspace", locked=True)
+                for key in ("memory_shared", "memory_personal", "memory_channel")
+            }
+            admitted = replace(admitted, features=FeatureSnapshot(place, 1, features))
+        async with turn_origin(
+            sessions,
+            tenant_id=request.tenant_id,
+            account_id=account_id,
+            platform=request.platform,
+            parent_channel_id="channel",
+            thread_id=thread_id,
+            responder_ma_agent_id=request.admission.agent.id,
+            responder_name="test-agent",
+            role=Role.USER,
+            attended=True,
+            sender_foreign=False,
+            shared_channel=False,
+            platform_message_id=f"M{index}" if kind == "human" else None,
+            direct_mention_message_id=f"M{index}" if kind == "human" else None,
+            direct_mention_user_id="caller" if kind == "human" else None,
+            public_thread=True,
+            mention_check=lambda: True,
+        ) as origin:
+            with execution_origin(None):
+                prepared = await bind_session_impl(
+                    request.deps,
+                    admitted,
+                    tenant_id=request.tenant_id,
+                    platform=request.platform,
+                    external_user_id="caller",
+                    thread_id=thread_id,
+                    session_account_id=account_id,
+                    reuse_existing=index in (1, 2),
+                )
+            mcp = wire.posts[-1]["agent"]["tools"][0]
+            assert "authorization" not in mcp["transport"]
+            installed = wire.vault_credential["auth"]["token"]
+            assert installed not in json.dumps(wire.posts[-1])
+            grant = jwt.decode(installed, options={"verify_signature": False})["chat_session_id"]
+            assert grant == prepared.native_chat_session_id and grant != str(origin.id)
+            if index in (1, 2):
+                assert grant == previous_grant and prepared.reused
+            previous_grant = grant
+
+            async def live_origin():
+                async with sessions() as db:
+                    return await get_active_origin(
+                        db,
+                        origin_id=origin.id,
+                        tenant_id=request.tenant_id,
+                        account_id=account_id,
+                        platform=request.platform,
+                        now=datetime.now(UTC),
+                    )
+
+            assert (await live_origin()).chat_session_id is None, (
+                "preparation alone grants no origin authority"
+            )
+
+            async def fresh_start(installed=installed):
+                return await call_mcp_tool(
+                    app,
+                    token=installed,
+                    name="start_fresh_task",
+                    arguments={"origin_context_id": str(origin.id)},
+                )
+
+            async def before_send(grant=grant, thread_id=thread_id, index=index, kind=kind):
+                bound = await live_origin()
+                assert bound.chat_session_id == grant
+                assert bound.lease_holder is None and bound.lease_fence is None
+                if index > 0:
+                    result = await fresh_start()
+                    assert result.get("result", result).get("isError", False) is (
+                        kind != "human"
+                    ), result
+
+            async def no_recovery():
+                pytest.fail("native session must not recover into another backend")
+
+            # The signed grant is bound only while a provider reply is running.
+            refused = kind != "human"
+            if refused:
+                # Exercise the same signed-grant assertions independently:
+                # a denied profile never opens its stream or reaches before_send.
+                from daimon.core.stores.turn_origins import bind_origin_session
+
+                async with sessions.begin() as db:
+                    await bind_origin_session(
+                        db,
+                        origin_id=origin.id,
+                        chat_session_id=grant,
+                        attended=False,
+                        human_invocation=False,
+                    )
+                await before_send()
+                async with sessions.begin() as db:
+                    await bind_origin_session(db, origin_id=origin.id, chat_session_id=None)
+            sent_before = [
+                call
+                for call in wire.requests
+                if call.method == "POST" and call.url.path.endswith("/events")
+            ]
+            with (
+                pytest.raises(AdmissionDenied, match="backend_unsupported")
+                if refused
+                else nullcontext()
+            ):
+                outcome = await run_prepared_turn(
+                    request.deps,
+                    prepared,
+                    tenant_id=request.tenant_id,
+                    platform=request.platform,
+                    thread_id=thread_id,
+                    external_user_id="caller",
+                    user_message="do requested work",
+                    lifecycle=RecordingLifecycle(),
+                    cancel=asyncio.Event(),
+                    reseed_user_message=no_recovery,
+                    recovery_lifecycle=lambda _: RecordingLifecycle(),
+                    before_send=before_send,
+                    attended=kind == "human",
+                    origin="chat",
+                    operation_key=f"origin-lifecycle:{index}",
+                    direct_mention_message_id=f"M{index}" if kind == "human" else None,
+                    mention_check=lambda: True,
+                )
+                assert outcome.state.error is None, (index, kind, outcome.state.error)
+            if refused:
+                assert [
+                    call
+                    for call in wire.requests
+                    if call.method == "POST" and call.url.path.endswith("/events")
+                ] == sent_before
+            assert (await live_origin()).chat_session_id is None
+            assert "isError" in str(await fresh_start()), (
+                "an ended execution cannot reuse its installed bearer"
+            )
+
+    assert len(wire.posts) == 1, "every turn reuses one provider session"
+    assert (
+        jwt.decode(source_token, options={"verify_signature": False}).get("chat_session_id") is None
+    )

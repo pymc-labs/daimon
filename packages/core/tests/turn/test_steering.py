@@ -239,6 +239,61 @@ def test_a_thread_steers_only_to_the_running_agents_reply() -> None:
     assert not held.same_responder("thread", "agent-a")
 
 
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+async def test_a_thread_lookup_cannot_offer_to_the_next_turn(platform: str) -> None:
+    held: HeldThreads[str] = HeldThreads()
+    held.add(platform)
+    held.set_responder(platform, "agent-a")
+    first = Harness("processed")
+    steering.current.set(held._replies[platform])  # pyright: ignore[reportPrivateUsage]
+    first_reply = steering.bind("ann", "s")
+    assert first_reply is not None
+    first_reply.open("s", first, first.end)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def answer() -> str:
+        entered.set()
+        await release.wait()
+        return "agent-a"
+
+    offered = asyncio.create_task(
+        held.offer_for_answer(platform, "ann", "next", "m2", answer=answer)
+    )
+    await entered.wait()
+    held.discard(platform)
+    held.add(platform)
+    held.set_responder(platform, "agent-a")
+    second = Harness("processed")
+    steering.current.set(held._replies[platform])  # pyright: ignore[reportPrivateUsage]
+    second_reply = steering.bind("ann", "s")
+    assert second_reply is not None
+    second_reply.open("s", second, second.end)
+    release.set()
+    assert not await offered
+    assert first.posts == second.posts == []
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_a_dm_lookup_cannot_offer_to_the_next_turn(platform: str) -> None:
+    burst = DmBurst("m0", str, str)
+    burst.answer_identity = (uuid.UUID(int=1), platform, "agent-a")
+    burst.reply = running(Harness("processed"))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def answer() -> str:
+        entered.set()
+        await release.wait()
+        return "agent-a"
+
+    offered = asyncio.create_task(burst.offer_for_answer("ann", "m1", answer))
+    await entered.wait()
+    next_reply = Harness("processed")
+    burst.reply = running(next_reply)
+    release.set()
+    assert not await offered
+    assert next_reply.posts == []
+
+
 async def test_a_dm_burst_drops_what_its_reply_took():
     burst: DmBurst[str] = DmBurst("m0", lambda m: "text " + m, lambda m: m)
     harness = Harness("queued", "processed", ENDED)

@@ -172,6 +172,24 @@ async def test_non_admin_call_admin_tool_blocked(
     )
 
 
+async def test_retired_handoff_tool_is_not_registered(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    _, user_token = await _seed_admin_and_user(sessionmaker)
+    result = await mcp_session(
+        _make_app(sessionmaker),
+        token=user_token,
+        method="tools/call",
+        params={
+            "name": "call_tool",
+            "arguments": {"name": "hand_off_task", "arguments": {}},
+        },
+    )
+    reply = result.get("result", result)
+    assert reply.get("isError") is True
+    assert "Unknown tool" in str(reply.get("content"))
+
+
 RELAXED_TOOL_NAMES = (
     "create_agent",
     "update_agent",

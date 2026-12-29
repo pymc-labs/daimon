@@ -1545,6 +1545,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     assert hosted_backend(PROFILE) is not None
     admitted = await admit(
         request.deps,
+        event_role_ids=None,
         origin="chat",
         tenant_id=TENANT,
         requester_org=RequesterOrg.HOST,

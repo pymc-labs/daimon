@@ -229,6 +229,7 @@ async def _open(world: World, *, sourced=False):
         channel_id=ROUTE,
         role=Role.USER,
         role_ids=(TEAM,),
+        event_role_ids=(TEAM,),
         verified_membership=True,
         agent_name="reader",
     )

@@ -76,6 +76,32 @@ class HeldThreads[Key: Hashable](set[Key]):
         """
         return await steering.offer(self._replies.get(key), person, text, message_key, load)
 
+    async def offer_for_answer(
+        self,
+        key: Key,
+        person: str,
+        text: str,
+        message_key: str,
+        *,
+        answer: Callable[[], Awaitable[str | None]],
+        load: steering.Load | None = None,
+    ) -> bool:
+        """Fence an awaited answer lookup to the reply that was running at queue time."""
+        generation = self.generation(key)
+        reply = self._replies.get(key)
+        if reply is None or not self.has_responder(key):
+            return False
+        return await steering.offer_for_answer(
+            reply,
+            current=lambda: self.is_current(key, generation) and self._replies.get(key) is reply,
+            answer=answer,
+            matches=lambda name: self.same_responder(key, name),
+            person=person,
+            text=text,
+            key=message_key,
+            load=load,
+        )
+
     def generation(self, key: Key) -> object | None:
         return self._generations.get(key)
 

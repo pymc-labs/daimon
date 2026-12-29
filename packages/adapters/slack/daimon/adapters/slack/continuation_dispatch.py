@@ -11,6 +11,7 @@ import structlog
 from anthropic import AsyncAnthropic
 from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.context import DEFAULT_PAGE_LIMIT
+from daimon.core.continuity.continuation import HumanMessage, RecentMessages
 from daimon.core.continuity.dispatch import dispatch_pending_continuations as dispatch_core
 from daimon.core.stores.domain import TaskContinuationRow
 from daimon.core.turn.protection import protection_state
@@ -32,8 +33,8 @@ async def _latest_human_message_at(
     thread_ts: str,
     after: datetime,
     page_limit: int = DEFAULT_PAGE_LIMIT,
-) -> datetime | None:
-    """The newest human (non-bot) message timestamp after `after`, one page.
+) -> RecentMessages:
+    """Human (non-bot) posts after `after`, one page; core matches the requester.
 
     Mirrors `context.build_delta_xml`'s `conversations.replies` call exactly
     (`oldest`, `inclusive=False`, `limit=page_limit`): the dispatch
@@ -48,17 +49,17 @@ async def _latest_human_message_at(
         limit=page_limit,
     )
     messages = cast(list[dict[str, Any]], response["messages"])  # pyright: ignore[reportUnknownVariableType]
-    latest: datetime | None = None
+    recent: list[HumanMessage] = []
     for msg in messages:
         if "bot_id" in msg or not msg.get("user"):
             continue
         ts_value = cast(str | None, msg.get("ts"))
         if not ts_value:
             continue
-        candidate = datetime.fromtimestamp(float(ts_value), tz=UTC)
-        if latest is None or candidate > latest:
-            latest = candidate
-    return latest
+        recent.append(
+            HumanMessage(str(msg["user"]), datetime.fromtimestamp(float(ts_value), tz=UTC))
+        )
+    return RecentMessages(tuple(recent), complete=not bool(response.get("has_more")))
 
 
 async def dispatch_pending_continuations(
@@ -76,7 +77,7 @@ async def dispatch_pending_continuations(
 ) -> None:
     """Dispatch under the caller's guard, preserving its active-turn check."""
 
-    async def latest(row: TaskContinuationRow) -> datetime | None:
+    async def latest(row: TaskContinuationRow) -> RecentMessages:
         return await _latest_human_message_at(
             web_client,
             channel=channel,
@@ -85,10 +86,10 @@ async def dispatch_pending_continuations(
             page_limit=page_limit,
         )
 
-    async def context(row: TaskContinuationRow) -> tuple[datetime | None, bool]:
+    async def context(row: TaskContinuationRow) -> tuple[RecentMessages, bool]:
         # A wake Daimon scheduled answers no human message, so a later one supersedes nothing.
         if row.reason in _NO_HISTORY:
-            return None, active_turn
+            return RecentMessages(), active_turn
         return await latest(row), active_turn
 
     async def post(row: TaskContinuationRow, text: str, reason: str) -> None:

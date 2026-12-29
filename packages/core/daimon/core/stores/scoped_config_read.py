@@ -29,7 +29,7 @@ from daimon.core.scope import (
     is_agent_reachable,
     merge,
 )
-from daimon.core.stores.thread_agent_bindings import get_binding
+from daimon.core.stores.thread_agent_bindings import answers_here, get_binding
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -106,10 +106,8 @@ async def resolve(
         ):
             # A web chat answers only the person who started it.
             raise UserFacingError("This chat belongs to someone else. Start a new chat.")
-        if binding is not None and (
-            binding.kind in {"setup", "web"}
-            or (binding.kind == "handoff" and is_private_conversation(context.thread_id))
-        ):
+        if answers_here(binding, context.thread_id):
+            assert binding is not None
             if binding.deleted:
                 raise UserFacingError(
                     "This setup conversation was deleted. Open a new setup conversation."

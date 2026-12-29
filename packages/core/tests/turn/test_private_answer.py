@@ -335,6 +335,7 @@ async def _admit_private(deps: TurnDeps, tenant: TenantRow, *, private: bool) ->
         channel_id=DM_ROUTE,
         role=Role.USER,
         role_ids=(INTERNAL,),
+        event_role_ids=(INTERNAL,),
         verified_membership=True,
         agent_name="daimon",
         requester_org=RequesterOrg.HOST,

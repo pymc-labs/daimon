@@ -615,7 +615,8 @@ class EvalTurns:
                           channel_id=item.name, thread_id=item.name) as observation:  # fmt: skip
             request.meter.live = partial(_usage, request, observation.billed_cost)
             admission = await admit(
-                deps, tenant_id=item.tenant_id, platform=platform, external_user_id=requester,
+                deps, event_role_ids=None,
+                      tenant_id=item.tenant_id, platform=platform, external_user_id=requester,
                 channel_id=item.name, thread_id=item.name, role=role, now=datetime.now(UTC),
                 origin="chat", requester_org=RequesterOrg.HOST,
             )  # fmt: skip

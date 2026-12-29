@@ -202,6 +202,7 @@ async def test_cold_agent_restrictions_apply_to_admins(db_session_factory, restr
             channel_id="555",
             role=Role.ADMIN,
             role_ids=(),
+            event_role_ids=(),
             verified_membership=True,
         )
     await client.close()
@@ -225,6 +226,7 @@ async def test_read_only_change_is_rechecked_before_session_use(db_session_facto
         channel_id="555",
         role=Role.USER,
         role_ids=(),
+        event_role_ids=(),
         verified_membership=True,
     )
     assert admission.config.agent_name == "private"
@@ -300,6 +302,7 @@ async def test_missing_configured_agent_is_not_provisioned_or_replaced(db_sessio
             channel_id="555",
             role=Role.USER,
             role_ids=(),
+            event_role_ids=(),
             verified_membership=True,
         )
     async with db_session_factory() as session:
@@ -372,6 +375,7 @@ async def test_disabling_dms_after_admission_prevents_session_use(db_session_fac
         channel_id="555",
         role=Role.USER,
         role_ids=(),
+        event_role_ids=(),
         verified_membership=True,
     )
     async with db_session_factory.begin() as session:
@@ -413,6 +417,7 @@ async def test_dm_admission_does_not_trust_a_previously_resolved_admin(db_sessio
                 channel_id="555",
                 role=Role.ADMIN,
                 role_ids=(),
+                event_role_ids=(),
                 verified_membership=True,
             )
     finally:

@@ -874,6 +874,7 @@ async def _relay_agent_admit(
     CACHE.clear()
     admission = await admit(
         deps,
+        event_role_ids=None,
         origin="chat",
         tenant_id=tenant.id,
         requester_org=RequesterOrg.HOST,

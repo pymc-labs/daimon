@@ -420,6 +420,7 @@ class DirectMessageCog(commands.Cog):
                 channel_id=str(message.channel.id),
                 role=Role.ADMIN if subject.is_admin else Role.USER,
                 role_ids=subject.role_ids,
+                event_role_ids=subject.role_ids,
                 verified_membership=subject.verified_membership,
                 agent_name=name,
             )
@@ -906,6 +907,7 @@ class DirectMessageCog(commands.Cog):
                         channel_id=str(channel.id),
                         role=Role.ADMIN if subject.is_admin else Role.USER,
                         role_ids=subject.role_ids,
+                        event_role_ids=subject.role_ids,
                         verified_membership=subject.verified_membership,
                         agent_name=agent,
                         dm_no_source=True,
@@ -1209,6 +1211,7 @@ class DirectMessageCog(commands.Cog):
                 )
             admission = await admit(
                 runtime.turn_deps,
+                event_role_ids=tuple(member_role_ids(member)),
                 origin="chat",
                 tenant_id=tenant_id,
                 requester_org=standing,
@@ -1309,20 +1312,23 @@ class DirectMessageCog(commands.Cog):
                 from daimon.core.stores.answering import current_answer_name
 
                 tenant_id, scope_id, _ = burst.answer_identity
-                answer_name = await current_answer_name(
-                    self.bot.runtime.sessionmaker,
-                    tenant_id=tenant_id,
-                    platform="discord",
-                    channel_id=str(message.channel.id),
-                    thread_id=scope_id,
-                    user_id=str(message.author.id),
-                    default=self.bot.runtime.deployment_default,
-                )
-                await burst.offer(
+
+                async def answer_name() -> str | None:
+                    return await current_answer_name(
+                        self.bot.runtime.sessionmaker,
+                        tenant_id=tenant_id,
+                        platform="discord",
+                        channel_id=str(message.channel.id),
+                        thread_id=scope_id,
+                        user_id=str(message.author.id),
+                        default=self.bot.runtime.deployment_default,
+                    )
+
+                await burst.offer_for_answer(
                     str(message.author.id),
                     message,
+                    answer_name,
                     partial(attached, message) if message.attachments else None,
-                    answer_name=answer_name,
                 )
             await burst.mark(message, self._react)
             return

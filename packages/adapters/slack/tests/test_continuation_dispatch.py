@@ -20,7 +20,11 @@ import pytest
 import yarl
 from daimon.adapters.slack import continuation_dispatch
 from daimon.adapters.slack.continuation_dispatch import dispatch_pending_continuations
-from daimon.core.continuity.continuation import ContinuationRequest, record_continuation
+from daimon.core.continuity.continuation import (
+    ContinuationRequest,
+    RecentMessages,
+    record_continuation,
+)
 from daimon.core.continuity.wakes import (
     WAKE_CLAIM_LEASE,
     WAKE_RUN_LEASE,
@@ -272,8 +276,8 @@ async def test_a_handoff_survives_any_number_of_busy_binds_as_on_main(
     anthropic = build_fake_anthropic(_fake_target_agent_handler(str(request.tenant_id)))
     now = datetime.now(UTC)
 
-    async def _no_newer_message(*_args: object, **_kwargs: object) -> None:
-        return None
+    async def _no_newer_message(*_args: object, **_kwargs: object) -> RecentMessages:
+        return RecentMessages()
 
     monkeypatch.setattr(continuation_dispatch, "_latest_human_message_at", _no_newer_message)
     tails = 0
@@ -325,8 +329,8 @@ async def test_process_death_before_the_fence_is_retried_after_lease_expiry(
     anthropic = build_fake_anthropic(_fake_target_agent_handler(str(request.tenant_id)))
     now = datetime.now(UTC)
 
-    async def _no_newer_message(*_args: object, **_kwargs: object) -> None:
-        return None
+    async def _no_newer_message(*_args: object, **_kwargs: object) -> RecentMessages:
+        return RecentMessages()
 
     async def _die_reading_history(*_args: object, **_kwargs: object) -> None:
         raise _SimulatedProcessDeath
@@ -383,8 +387,8 @@ async def test_process_death_after_the_fence_settles_interrupted_and_never_rerun
     visible_effects: list[str] = []
     now = datetime.now(UTC)
 
-    async def _no_newer_message(*_args: object, **_kwargs: object) -> None:
-        return None
+    async def _no_newer_message(*_args: object, **_kwargs: object) -> RecentMessages:
+        return RecentMessages()
 
     monkeypatch.setattr(continuation_dispatch, "_latest_human_message_at", _no_newer_message)
 
@@ -436,8 +440,8 @@ async def test_a_timer_refused_for_a_changed_responder_posts_why_and_settles_ski
     )
     anthropic = build_fake_anthropic(_fake_target_agent_handler(str(request.tenant_id)))
 
-    async def _no_newer_message(*_args: object, **_kwargs: object) -> None:
-        return None
+    async def _no_newer_message(*_args: object, **_kwargs: object) -> RecentMessages:
+        return RecentMessages()
 
     monkeypatch.setattr(continuation_dispatch, "_latest_human_message_at", _no_newer_message)
 
@@ -500,8 +504,8 @@ async def test_skip_copy_reaches_only_a_thread_the_agent_may_post_in(
         monkeypatch.setattr("daimon.core.turn.protection.load_access_policy", _policy_read_fails)
     anthropic = build_fake_anthropic(_fake_target_agent_handler(str(request.tenant_id)))
 
-    async def _no_newer_message(*_args: object, **_kwargs: object) -> None:
-        return None
+    async def _no_newer_message(*_args: object, **_kwargs: object) -> RecentMessages:
+        return RecentMessages()
 
     monkeypatch.setattr(continuation_dispatch, "_latest_human_message_at", _no_newer_message)
 

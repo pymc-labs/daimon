@@ -2255,9 +2255,10 @@ class SlackApp:
             self._pending.setdefault(thread_key, []).append(event)
             generation = self._processing.generation(thread_key)
             notify = self._processing.should_notify(thread_key)
+
             # 👀 says the running reply took it (`daimon.core.turn.steering`), files and all.
-            answer_name = (
-                await current_answer_name(
+            async def answer_name() -> str | None:
+                return await current_answer_name(
                     self.runtime.sessionmaker,
                     tenant_id=tenant_id,
                     platform="slack",
@@ -2266,21 +2267,16 @@ class SlackApp:
                     user_id=_author_id(event),
                     default=self.runtime.deployment_default,
                 )
-                if self._processing.has_responder(thread_key)
-                else None
-            )
-            if (
-                not event.get("_handover_agent_id")
-                and self._processing.same_responder(thread_key, answer_name)
-                and await self._processing.offer(
-                    thread_key,
-                    _author_id(event),
-                    str(event.get("text") or ""),
-                    _steer_key(event),
-                    functools.partial(self._attached, event, team_id, web_client)
-                    if event.get("files")
-                    else None,
-                )
+
+            if not event.get("_handover_agent_id") and await self._processing.offer_for_answer(
+                thread_key,
+                _author_id(event),
+                str(event.get("text") or ""),
+                _steer_key(event),
+                answer=answer_name,
+                load=functools.partial(self._attached, event, team_id, web_client)
+                if event.get("files")
+                else None,
             ):
                 event["_steered"] = True
             with contextlib.suppress(SlackApiError, aiohttp.ClientError, asyncio.TimeoutError):
@@ -2712,6 +2708,7 @@ class SlackApp:
         try:
             admission = await admit(
                 self.runtime.turn_deps,
+                event_role_ids=None,
                 origin="chat",
                 tenant_id=tenant_id,
                 requester_org=standing.org,
@@ -3736,6 +3733,7 @@ class SlackApp:
         in_dm = thread_id.startswith(DM_SCOPE_PREFIX)
         follow_admission = await admit(
             self.runtime.turn_deps,
+            event_role_ids=None,
             tenant_id=tenant_id,
             requester_org=standing.org,
             requester_home_id=standing.home_id,

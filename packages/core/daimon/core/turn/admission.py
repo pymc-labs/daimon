@@ -381,6 +381,7 @@ class AdmitRequest:
     thread_id: str | None
     role: Role | None
     role_ids: tuple[str, ...]
+    event_role_ids: tuple[str, ...] | None
     verified_membership: bool | None
     is_dm: bool
     dm_source_channel_id: str | None
@@ -858,6 +859,7 @@ async def admit(
     category_unresolved: bool = False,
     observer: AdmissionObserver | None = None,
     requester_org: RequesterOrg,
+    event_role_ids: tuple[str, ...] | None,
     standing: StandingRequest | None = None,
     requester_home_id: str | None = None,
     channel_shared: bool | None = None,
@@ -926,6 +928,7 @@ async def admit(
                 category_id=category_id,
                 category_unresolved=category_unresolved,
                 requester_org=requester_org,
+                event_role_ids=event_role_ids,
                 standing=standing,
                 requester_home_id=requester_home_id,
                 channel_shared=channel_shared,
@@ -980,6 +983,7 @@ async def admit(
         thread_id=thread_id,
         role=role,
         role_ids=role_ids,
+        event_role_ids=event_role_ids,
         verified_membership=verified_membership,
         is_dm=is_dm,
         dm_source_channel_id=dm_source_channel_id,
@@ -1026,6 +1030,7 @@ async def admit_helper(
         thread_id=request.thread_id,
         role=request.role,
         role_ids=request.role_ids,
+        event_role_ids=request.event_role_ids,
         verified_membership=request.verified_membership,
         is_dm=request.is_dm,
         dm_source_channel_id=request.dm_source_channel_id,
@@ -1085,6 +1090,7 @@ async def admit_impl(
     category_id: str | None = None,
     category_unresolved: bool = False,
     requester_org: RequesterOrg,
+    event_role_ids: tuple[str, ...] | None,
     standing: StandingRequest | None = None,
     requester_home_id: str | None = None,
     channel_shared: bool | None = None,
@@ -1132,6 +1138,7 @@ async def admit_impl(
         category_id=category_id,
         category_unresolved=category_unresolved,
         requester_org=requester_org,
+        event_role_ids=event_role_ids,
         standing=standing,
         requester_home_id=requester_home_id,
         channel_shared=channel_shared,
@@ -1181,6 +1188,7 @@ async def _admit_gates(
     category_id: str | None = None,
     category_unresolved: bool = False,
     requester_org: RequesterOrg,
+    event_role_ids: tuple[str, ...] | None,
     standing: StandingRequest | None = None,
     requester_home_id: str | None = None,
     channel_shared: bool | None = None,
@@ -1242,7 +1250,7 @@ async def _admit_gates(
             requester_org=requester_org,
             foreign=foreign,
             mode=mode,
-            event_role_ids=None if standing is None else standing.event_role_ids,
+            event_role_ids=event_role_ids,
             helper_person=None if helper is None else helper.person,
         )
         if standing is not None and platform == "discord":
@@ -1252,7 +1260,7 @@ async def _admit_gates(
                 user_id=external_user_id,
                 channel_id=channel_id,
                 is_dm=is_dm,
-                event_role_ids=standing.event_role_ids,
+                event_role_ids=event_role_ids,
                 resolver=deps.membership_resolver,
                 mode=mode,
                 # The same sources, already read; a helper's standing is its asker's.
@@ -1410,7 +1418,13 @@ async def _admit_gates(
             platform=platform,
             channel_id=channel_id,
             user_id=external_user_id,
-            event_role_ids=standing.event_role_ids if standing is not None else None,
+            event_role_ids=(
+                event_role_ids
+                if event_role_ids is not None
+                else subject.role_ids
+                if subject.verified_membership is True
+                else None
+            ),
             known_standing=person if platform == "discord" and mode == "on" else None,
             mode=mode,
         )

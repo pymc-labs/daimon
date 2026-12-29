@@ -194,15 +194,37 @@ class DmBurst[T]:
     ) -> bool:
         """Steer a joined message, and the files `load` reads, into the running reply; call
         right after `join`, with no await between. True shows it was taken."""
+
+        async def known_answer() -> str | None:
+            return answer_name
+
+        return await self.offer_for_answer(person, item, known_answer, load)
+
+    async def offer_for_answer(
+        self,
+        person: str,
+        item: T,
+        answer: Callable[[], Awaitable[str | None]],
+        load: steering.Load | None = None,
+    ) -> bool:
+        """Keep a joined message with the reply captured before the answer lookup."""
         if self._key_of is None:
             return False
-        if self.answer_identity is not None:
-            from daimon.core.who_answers import starts_over
+        reply = self.reply
+        identity = self.answer_identity
+        from daimon.core.who_answers import starts_over
 
-            if answer_name is None or starts_over(self.answer_identity[2], answer_name):
-                return False
-        return await steering.offer(
-            self.reply, person, self._text_of(item), self._key_of(item), load
+        return await steering.offer_for_answer(
+            reply,
+            current=lambda: self.reply is reply,
+            answer=answer,
+            matches=lambda name: (
+                identity is None or (name is not None and not starts_over(identity[2], name))
+            ),
+            person=person,
+            text=self._text_of(item),
+            key=self._key_of(item),
+            load=load,
         )
 
     def discard_started(self, group: list[T]) -> None:

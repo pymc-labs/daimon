@@ -17,6 +17,23 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
+def answers_here(binding: ThreadAgentBindingRow | None, thread_id: str) -> bool:
+    """Whether a stored thread binding still chooses its answering agent.
+
+    Room hand-offs and owner records are historical. A private hand-off still
+    owns its private conversation; setup and web bindings retain their purpose.
+    """
+    if binding is None:
+        return False
+    if binding.kind in ("setup", "web"):
+        return True
+    if binding.kind == "handoff":
+        from daimon.core.session_seal import is_private_conversation
+
+        return is_private_conversation(thread_id)
+    return False
+
+
 async def create_binding(
     session: AsyncSession,
     *,
