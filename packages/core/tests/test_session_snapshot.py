@@ -263,15 +263,15 @@ def test_env_hash_matches_the_bytes_the_credential_assembler_produces() -> None:
     snapshot = _desired_snapshot(
         _agent(),
         hidden_mcp_server_names=frozenset(),
-        env_sha256=hash_env_bytes(assemble_env_bytes(rows)),
+        env_sha256=hash_env_bytes(assemble_env_bytes(rows, github="keep")),
         memory_store_id=None,
         vault_id=None,
     )
 
-    assert snapshot.env_sha256 == hash_env_bytes(assemble_env_bytes(rows)), (
+    assert snapshot.env_sha256 == hash_env_bytes(assemble_env_bytes(rows, github="keep")), (
         "the env hash must be over exactly the bytes that get mounted, not a derived form"
     )
-    assert snapshot.env_sha256 != hash_env_bytes(assemble_env_bytes(rows[:1])), (
+    assert snapshot.env_sha256 != hash_env_bytes(assemble_env_bytes(rows[:1], github="keep")), (
         "removing a key must change the env hash, or a key removal never reaches the session"
     )
 
