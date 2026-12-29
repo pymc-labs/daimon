@@ -67,6 +67,7 @@ async def hosted_template_mint_case(template, prepared, connection, case: str) -
     from daimon.core.discord_membership import open_discord_dm
     from daimon.core.lead_intake_execution import current_intake_execution
     from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.provider_routine import routine_scope_thread
     from daimon.core.turn.template_mcp import TemplateMCPCredential, consented_catalogue
     from daimon.testing.settings_mock import bare_settings
 
@@ -78,14 +79,14 @@ async def hosted_template_mint_case(template, prepared, connection, case: str) -
         requests.append(call)
         return httpx.Response(200, json={"id": "456"})
 
-    opened = await open_discord_dm(
-        "offline",
-        owner,
-        transport=httpx.MockTransport(discord),
+    opened = (
+        None
+        if case == "room_job"
+        else await open_discord_dm("offline", owner, transport=httpx.MockTransport(discord))
     )
-    assert [(call.method, call.url.path) for call in requests] == [
-        ("POST", "/api/v10/users/@me/channels")
-    ]
+    assert [(call.method, call.url.path) for call in requests] == (
+        [] if case == "room_job" else [("POST", "/api/v10/users/@me/channels")]
+    )
     async with request.deps.sessionmaker.begin() as db:
         routine = await new_routine(
             db,
@@ -93,12 +94,17 @@ async def hosted_template_mint_case(template, prepared, connection, case: str) -
             created_by_user_id=owner,
             agent_id=request.admission.agent.id,
             agent_name=request.admission.agent.name,
-            destination_kind="dm",
-            destination_id=owner,
+            destination_kind="channel" if case == "room_job" else "dm",
+            destination_id="room" if case == "room_job" else owner,
         )
     fire = (routine.id, uuid.uuid4())
-    relay = DmRoutineRelay(routine.id, owner, fire[1], routine.updated_at.isoformat(), opened)
+    relay = (
+        None
+        if case == "room_job"
+        else DmRoutineRelay(routine.id, owner, fire[1], routine.updated_at.isoformat(), opened)
+    )
     if case == "mismatch":
+        assert relay is not None
         relay = replace(relay, execution=uuid.uuid4())
     provider = request.admission.backend_revision.backend
     admitted = with_invocation(
@@ -106,23 +112,23 @@ async def hosted_template_mint_case(template, prepared, connection, case: str) -
         request.tenant_id,
         human=False,
         external_user_id=owner,
-        channel_id=thread,
-        thread_id=thread,
+        channel_id="room" if case == "room_job" else thread,
+        thread_id=routine_scope_thread(routine.id) if case == "room_job" else thread,
     )
     assert admitted.grant is not None
     admitted = replace(
         admitted,
         grant=replace(
             admitted.grant,
-            surface=Surface.DM,
-            is_dm=True,
-            public_thread=False,
+            surface=Surface.CHANNEL if case == "room_job" else Surface.DM,
+            is_dm=case != "room_job",
+            public_thread=case == "room_job",
             act_for_creator=True,
         ),
         config=admitted.config.model_copy(update={"responder_ma_agent_id": admitted.agent.id}),
-        origin_channel_id=thread,
-        origin_thread_id=thread,
-        private_dm_id=thread,
+        origin_channel_id="room" if case == "room_job" else thread,
+        origin_thread_id=routine_scope_thread(routine.id) if case == "room_job" else thread,
+        private_dm_id=None if case == "room_job" else thread,
         dm_routine_relay=relay,
         routine_sandbox_tools=provider == "openai",
     )
@@ -144,7 +150,7 @@ async def hosted_template_mint_case(template, prepared, connection, case: str) -
         admission=admitted,
         platform="discord",
         external_user_id=owner,
-        thread_id=thread,
+        thread_id=routine_scope_thread(routine.id) if case == "room_job" else thread,
         deps=replace(
             request.deps,
             settings=configured,
@@ -212,7 +218,10 @@ async def hosted_template_mint_case(template, prepared, connection, case: str) -
     finally:
         current_intake_execution.reset(held)
     claims = jwt.decode(token, options={"verify_signature": False})
-    if case in ("off", "pinned"):
+    if case == "room_job":
+        assert claims["routine_id"] == str(routine.id)
+        assert claims["execution_id"] == str(fire[1])
+    if case in ("off", "pinned", "room_job"):
         assert "dm_routine" not in claims and "session_kind" not in claims
     else:
         assert claims["dm_routine"] == {

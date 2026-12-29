@@ -1,0 +1,1 @@
+- **An owner's DM job can use its signed connector.** A hosted provider's job credential carrying the owner's DM facts signs calls to that connector while the fire is active and unchanged. Unsigned connectors, the company-data door and the connection route keep their existing behavior.
