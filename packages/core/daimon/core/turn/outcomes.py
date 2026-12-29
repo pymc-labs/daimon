@@ -29,6 +29,7 @@ from daimon.core.pricing import (
 )
 from daimon.core.release import current_release
 from daimon.core.runtime_health import track_turn
+from daimon.core.stores.domain import HelperAskStatus
 from daimon.core.stores.turn_outcomes import OutcomeRecord, record
 from daimon.core.turn.state import TurnState, tool_errors_by_server
 from daimon.core.turn.termination import (
@@ -100,6 +101,15 @@ class UsageSample:
     provider_price: ProviderPrice | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class HelperLine:
+    """One helper of a running turn, as its card shows it (`daimon.core.helpers` keeps them)."""
+
+    name: str
+    title: str | None
+    status: HelperAskStatus
+
+
 def backend_label(revision: ConfigRevision | None) -> str:
     """The `provider/profile` a turn runs on; no revision is Claude's Managed Agents."""
     if revision is None:
@@ -133,6 +143,8 @@ class TurnObservation:
     )
     """Reviewed tool titles by tool name, under the server's name, or the name a call may give
     the connection."""
+    helpers: tuple[HelperLine, ...] = field(default=(), kw_only=True)
+    """The helpers this turn's agent asked, first asked first, as they stand now."""
     alertable: bool = field(default=True, kw_only=True)
     """False for a turn nobody asked for (an unprompted reply): its failure is
     recorded in the outcome row but never logged as `turn.user_failure`."""

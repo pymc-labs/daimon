@@ -1393,13 +1393,14 @@ class ThreadAgentBindingRow(BaseModel):
     updated_at: datetime
 
 
-def helper_thread_key(thread_id: str, helper_agent_id: str) -> str:
+def helper_thread_key(thread_id: str, conversation: str) -> str:
     """The key of a helper's own conversation in a thread: its session and provider slot.
 
-    One per helper and thread (and, as for any thread, per person), so asking the
-    same helper again in the same thread continues where it left off. Pure.
+    One per helper (`HelperAskRow.conversation`) and thread (and, as for any thread, per
+    person), so asking the same agent again in the same thread continues where it left
+    off. Pure.
     """
-    return f"{thread_id}~helper~{helper_agent_id}"
+    return f"{thread_id}~helper~{conversation}"
 
 
 @dataclass(frozen=True)
@@ -1446,6 +1447,7 @@ class TurnOriginRow(BaseModel):
     serves_helpers: bool = False
     self_helpers: bool = False
     helper_key: str | None = None
+    helper_folder_token: str | None = Field(default=None, repr=False)
     own_dm_reach: bool = False
     reach_read: bool = False
     public_thread: bool = False
@@ -1477,6 +1479,18 @@ class UploadedFile(BaseModel):
     size: int
 
 
+class HelperSetup(BaseModel):
+    """How the asking agent set up a temporary helper (`ask_helper(helper="new")`)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    model: str | None = None
+    """The model asked for, as a thread's model pick names it; None for the asking agent's own."""
+    tools: tuple[str, ...] = ()
+    """What it gets of the asking agent's tools: `web_search`, `web_fetch` or the names of its
+    connected servers. None by default: a sandbox and the shared folder only."""
+
+
 class HelperAskRow(BaseModel):
     model_config = ConfigDict(from_attributes=True, frozen=True)
 
@@ -1485,6 +1499,9 @@ class HelperAskRow(BaseModel):
     origin_id: uuid.UUID
     helper_agent_id: str
     helper_name: str
+    lane: str | None = None
+    title: str | None = None
+    setup: HelperSetup | None = None
     message: str
     status: HelperAskStatus
     reply: str | None
@@ -1493,6 +1510,23 @@ class HelperAskRow(BaseModel):
     files: list[UploadedFile] = []
     reply_files: list[UploadedFile] = []
     files_token: str | None = None
+
+    @property
+    def conversation(self) -> str:
+        """Whose conversation this ask belongs to: a helper runs one of its asks at a time."""
+        return self.lane or self.helper_agent_id
+
+
+class HelperFolderFileRow(BaseModel):
+    """A file in the folder a turn shares with its helpers, without its bytes."""
+
+    model_config = ConfigDict(from_attributes=True, frozen=True)
+
+    path: str
+    size: int
+    sha256: str
+    ask_id: uuid.UUID | None
+    updated_at: datetime
 
 
 class _Facts(BaseModel):
