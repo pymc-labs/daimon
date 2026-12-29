@@ -976,9 +976,8 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment",),
         binds="turn",
         doc=(
-            "On an OpenAI or Gemini agent, a tool needing approval posts an Approve card; "
-            "Off refuses it. Self-hosted agents always ask; Off refuses only relayed connector "
-            "asks."
+            "On OpenAI or Gemini, approval tools post a card; Off refuses them. "
+            "Self-hosted agents always ask; Off refuses only relayed connector asks."
         ),
         platforms=_CHAT_AND_WEB,
         authority=_ADMIN,
@@ -999,6 +998,20 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
             "their answers. Off: none."
         ),
         platforms=_CHAT_AND_WEB,
+        authority=_ADMIN,
+        page="providers.md#what-daimon-adds-on-other-providers",
+    ),
+    FeatureSpec(
+        key="provider_dm_signing",
+        name="DM credentials",
+        category="guardrails",
+        effect="guardrail",
+        values=_OFF_ON,
+        default="off",
+        tiers=("deployment",),
+        binds="turn",
+        doc="Admit signed DM facts.",
+        platforms=EVERY_PLATFORM,
         authority=_ADMIN,
         page="providers.md#what-daimon-adds-on-other-providers",
     ),

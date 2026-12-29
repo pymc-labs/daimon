@@ -460,15 +460,38 @@ def _dm_routine_shape(claim: Mapping[str, object]) -> bool:
     """Whether a relay claim is whole as a DM routine's: session, grant, routine, owner,
     the unopened-DM destination, execution, a timezone-aware revision and a channel id."""
     values = [claim.get(k) for k in ("session", "grant", "routine", "owner", "execution")]
-    revision, channel = claim.get("revision"), claim.get("dm_channel")
     if not all(isinstance(v, str) and v for v in values) or "watch" in claim:
         return False
     if claim.get("destination") != DM_ROUTINE_DESTINATION or "agent_chat" in claim:
         return False
-    if not (isinstance(channel, str) and channel.isascii() and channel.isdecimal()):
+    if not dm_routine_facts_shape(
+        {
+            "owner": claim.get("owner"),
+            "channel": claim.get("dm_channel"),
+            "revision": claim.get("revision"),
+        }
+    ):
         return False
     try:
         uuid.UUID(cast("str", claim["execution"]))
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def dm_routine_facts_shape(raw: object) -> bool:
+    """The owner, decimal DM channel and aware ISO revision shared by DM relays and credentials."""
+    if not isinstance(raw, Mapping):
+        return False
+    claim = cast("Mapping[str, object]", raw)
+    if set(claim) != {"owner", "channel", "revision"}:
+        return False
+    owner, channel, revision = claim["owner"], claim["channel"], claim["revision"]
+    if not (isinstance(owner, str) and owner):
+        return False
+    if not (isinstance(channel, str) and channel.isascii() and channel.isdecimal()):
+        return False
+    try:
         at = datetime.fromisoformat(cast("str", revision))
     except (TypeError, ValueError):
         return False

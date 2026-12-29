@@ -57,6 +57,50 @@ SECRET = b"a" * 32
 LEGACY_CUTOFF = dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)
 
 
+async def test_provider_dm_credential_is_refused_off_and_accepted_on(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.config import Settings
+
+    now = dt.datetime.now(dt.UTC)
+    agent_id = uuid.uuid4()
+    async with sessionmaker.begin() as s:
+        tenant_id, account_id = await seed_tenant_and_account(s)
+        token = await mint_agent_mcp_token(
+            s,
+            account_id=account_id,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            label="turn",
+            secret=SECRET,
+            now=now,
+            ttl_days=60 / 86400,
+            chat_execution=True,
+            surface="provider_turn",
+            routine_fire=(uuid.uuid4(), uuid.uuid4()),
+        )
+    claims = pyjwt.decode(token, SECRET, algorithms=["HS256"], options={"verify_exp": False})
+    facts = {"owner": "person", "channel": "123", "revision": now.isoformat()}
+    dm_token = pyjwt.encode(
+        {**claims, "dm_routine": facts, "session_kind": "private"}, SECRET, algorithm="HS256"
+    )
+    off = Settings.model_validate(
+        {"database": {"url": "postgresql+asyncpg://example.invalid/example"}}
+    )
+    on = Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://example.invalid/example"},
+            "features": {"provider_dm_signing": "on"},
+        }
+    )
+    off_verifier = DaimonJWTVerifier(secret=SECRET, sessionmaker=sessionmaker, settings=off)
+    on_verifier = DaimonJWTVerifier(secret=SECRET, sessionmaker=sessionmaker, settings=on)
+    assert await off_verifier.verify_token(token) is not None
+    assert await on_verifier.verify_token(token) is not None
+    assert await off_verifier.verify_token(dm_token) is None
+    assert await on_verifier.verify_token(dm_token) is not None
+
+
 async def test_verifier_accepts_known_account(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
