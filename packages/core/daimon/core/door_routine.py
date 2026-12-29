@@ -39,23 +39,11 @@ from daimon.core.config import Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_arguments import edit_words, prepare_arguments, prepare_edit_arguments
-from daimon.core.door_comparison import (
-    called_door_registration,
-    installed_read_present,
-    installed_write_present,
-    ordinary_connections_clear,
-    private_memory_access_permitted,
-    private_session_matches,
-    relay_scope_clear,
-)
 from daimon.core.door_decision import ReadRefused, read_readiness
 from daimon.core.door_execution import (
     LEASE_MARGIN,
     ExecutionRefused,
     Sessions,
-    identify_private_read,
-    lock_private_read,
-    read_private_stamp,
 )
 from daimon.core.door_operation import private_read_operation
 from daimon.core.door_private import (
@@ -71,6 +59,7 @@ from daimon.core.door_private import (
     require_live_private_reader,
     require_private_reader,
 )
+from daimon.core.door_private_execution import CLAUDE_PRIVATE_EXECUTION
 from daimon.core.door_registration import DoorRegistration
 from daimon.core.door_room import (
     RoomReadScope,
@@ -82,8 +71,6 @@ from daimon.core.door_room import (
 from daimon.core.door_selection import (
     PERSONAL_GOOGLE_READS,
     PRIVATE_DRAFT,
-    declared_door_choice,
-    door_connections,
     door_declaration,
     operator_permits_door_read,
     private_write_permitted,
@@ -99,9 +86,7 @@ from daimon.core.fire.subject import RoutineFacts, routine_subject
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     SessionCredential,
-    confirm_door_token_in,
     live_session_token_row,
-    session_door_facts,
 )
 from daimon.core.membership_subject import live_member_subject
 from daimon.core.mux_backend import resource_scope
@@ -386,7 +371,9 @@ async def decide_private_read(
                 shared = await get_routine(db, claim[0], tenant_id=credential.tenant_id)
                 if shared is not None and shared_dm_read_hint(shared, tool_name, held=False):
                     try:
-                        _, shared_origin, _ = await identify_private_read(db, credential=credential)
+                        _, shared_origin, _ = await CLAUDE_PRIVATE_EXECUTION.identify(
+                            db, credential=credential
+                        )
                         await _private_proof(
                             db,
                             settings=settings,
@@ -405,7 +392,9 @@ async def decide_private_read(
             raise ReadRefused("access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)
         routine = await _dm_routine(db, credential, claim) if claim is not None else None
         try:
-            pin, origin, mapping = await identify_private_read(db, credential=credential)
+            pin, origin, mapping = await CLAUDE_PRIVATE_EXECUTION.identify(
+                db, credential=credential
+            )
         except ExecutionRefused as refusal:
             if refusal.reason not in ("changed", "expired", "invocation"):
                 raise
@@ -445,98 +434,33 @@ async def decide_private_read(
                 tool_name=tool_name,
                 now=now,
             )
-        snapshot = mapping.effective_config
-        agent_id = mapping.ma_agent_id
-        if (
-            snapshot is None
-            or not agent_id
-            or snapshot.agent_name != origin.responder_name
-            or agent_id != origin.responder_ma_agent_id
-            or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id) != credential.agent_id
-            or mapping.seal_ids is None
-            or not (credential.connection or snapshot.uses_receiver_session_credentials)
-            or (edits and (snapshot.mcp_hold is not None or snapshot.memory_scope is not None))
-            or (installed := called_door_registration(settings, snapshot, registration, credential))
-            is None
-        ):
-            raise ReadRefused("access")
-        facts = await session_door_facts(
+        execution = await CLAUDE_PRIVATE_EXECUTION.prepare(
             db,
+            pin=pin,
+            origin=origin,
+            mapping=mapping,
             settings=settings,
-            registration=registration,
             credential=credential,
-            agent_name=origin.responder_name,
-            session_key=mapping.id,
-            seal_ids=frozenset(mapping.seal_ids),
-        )
-        if facts is None:
-            raise ReadRefused("access")
-        connections = await door_connections(
-            db,
-            tenant_id=tenant_id,
-            agent_id=credential.agent_id,
-            account_id=credential.account_id,
+            registration=registration,
+            edits=edits,
         )
 
-    try:
-        require_anthropic(client)
-        provider = client.with_options(max_retries=0)
-        provider_scope = resource_scope(
-            tenant_id=str(tenant_id),
-            account_id=str(credential.account_id),
-            authorization_id="admitted-turn",
-        )
-        # The provider's agent record and connector conflicts are checked at the start only.
-        saved = await retrieve_agent(provider, agent_id, scope=provider_scope, records=None)
-        if not saved_agent_matches(
-            saved, tenant_id=tenant_id, ma_agent_id=agent_id, agent_name=origin.responder_name
-        ):
-            raise ReadRefused("changed")
-        provider_session = await retrieve_session_record(
-            provider, mapping.ma_session_id, scope=provider_scope
-        )
-    except ScopeViolation:
-        raise ReadRefused("access") from None
-    except APIStatusError as failure:
-        raise ReadRefused(
-            "changed" if failure.status_code in (400, 404) else "unavailable"
-        ) from None
-    except (AnthropicDisabled, AnthropicError, ProviderError, TimeoutError):
-        raise ReadRefused("unavailable") from None
-    except ValueError:
-        raise ReadRefused("invalid") from None
-    if not private_session_matches(provider_session, pin, mapping):
-        raise ReadRefused("access")
-    installed_tool_present = installed_write_present if draft or edits else installed_read_present
-    if not (
-        credential.connection
-        or installed_tool_present(provider_session, declaration, installed, tool_name)
-    ):
-        raise ReadRefused("access")
-    choice = replace(
-        declared_door_choice(
-            registration,
-            declaration,
-            private=claim is None,
-            own_run=proof.call_place.private_run,
-        ),
-        registration=installed,
+    records = await CLAUDE_PRIVATE_EXECUTION.records(
+        client,
+        settings=settings,
+        credential=credential,
+        registration=registration,
+        declaration=declaration,
+        tool_name=tool_name,
+        draft=draft,
+        edits=edits,
+        private=claim is None,
+        own_run=proof.call_place.private_run,
+        execution=execution,
     )
-    if not ordinary_connections_clear(
-        provider_session,
-        saved,
-        choice,
-        tool_name,
-        connections,
-        installed=not credential.connection,
-    ):
-        raise ReadRefused("access")
-
-    if not relay_scope_clear(settings, snapshot, saved, provider_session):
-        raise ReadRefused("access")
 
     write_operation = (
-        Operation(agent_id, registration.name, registration.local_url, tool_name)
+        Operation(execution.agent_id, registration.name, registration.local_url, tool_name)
         if draft or edits
         else None
     )
@@ -599,12 +523,14 @@ async def decide_private_read(
 
     async def confirm_in(db: AsyncSession, by: float) -> float | ReadRefused:
         try:
-            lease = await lock_private_read(db, pin=pin, mapping=mapping)
+            lease = await CLAUDE_PRIVATE_EXECUTION.lock(db, execution=execution)
         except ExecutionRefused as refusal:
             if claim is None and refusal.reason in ("changed", "expired", "invocation"):
                 raise ReadRefused(refusal.reason, unverified) from None
             raise
-        token_deadline = await confirm_door_token_in(db, settings=settings, facts=facts)
+        token_deadline = await CLAUDE_PRIVATE_EXECUTION.token_deadline(
+            db, settings=settings, execution=execution
+        )
         if token_deadline is None:
             raise ReadRefused("access")
         deadline = min(by, scope.live.ready_by, token_deadline)
@@ -616,7 +542,9 @@ async def decide_private_read(
         sampled_at = loop.time()
         now = await database_clock(db)
         try:
-            current = await read_private_stamp(db, pin=pin, locked_lease=lease)
+            current = await CLAUDE_PRIVATE_EXECUTION.stamp(
+                db, execution=execution, locked_lease=lease
+            )
         except ExecutionRefused as refusal:
             if claim is None and refusal.reason in ("changed", "expired", "invocation"):
                 raise ReadRefused(refusal.reason, unverified) from None
@@ -678,7 +606,7 @@ async def decide_private_read(
         deadline = min(deadline, sampled_at + (expires_at - now).total_seconds())
         if loop.time() >= deadline:
             raise ReadRefused("expired", unverified)
-        agent = build_agent_ref(saved.name, saved.metadata, agent_name)
+        agent = build_agent_ref(records.agent.name, records.agent.metadata, agent_name)
         try:
             if conversation is not None:
                 await require_live_private_reader(
@@ -702,7 +630,9 @@ async def decide_private_read(
             if edit is not None:
                 return refusal
             raise
-        if not private_memory_access_permitted(provider_session, pin, mapping, current):
+        if not CLAUDE_PRIVATE_EXECUTION.memory_permitted(
+            execution=execution, records=records, current=current
+        ):
             raise ReadRefused("access", REFUSE_NO_ELIGIBLE_SPACE)
         if write_operation is not None:
             assert scope.calculation is not None
