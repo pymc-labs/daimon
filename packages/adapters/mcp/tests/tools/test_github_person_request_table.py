@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -32,8 +33,9 @@ from daimon.testing.factories import (
     make_tenant,
     make_tenant_github_repo,
 )
+from daimon.testing.hang_limit import hang_limit
 from pydantic import HttpUrl, PostgresDsn
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..harness import auth_identity, discord_turn_origin
@@ -377,3 +379,250 @@ async def test_switch_change_replaces_the_wait_kind_on_the_next_request(
     assert old is not None and old.status == "cancelled"
     assert new is not None and new.status == "open"
     assert new.waits_for == ("person" if after == "on" else None)
+
+
+async def test_switch_turns_off_during_reach_then_uses_main_path(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        account = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, tenant=tenant, account=account, platform="discord", external_id="person"
+        )
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent")
+        await upsert(
+            session,
+            installation_id=71,
+            account_login="sample",
+            repo_full_names=["sample/repo"],
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=101,
+            full_name="sample/repo",
+            installation_id=71,
+        )
+        await make_agent_github_grant(session, tenant_id=tenant.id, agent_id=agent_id, repo_id=101)
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+    auth = auth_identity(
+        account.id,
+        tenant.id,
+        role=Role.USER,
+        platform="discord",
+        platform_user_id="person",
+        external_id=tenant.external_id,
+        chat_session_id="test-session",
+    )
+    runtime = SimpleNamespace(
+        session_factory=committing_sessionmaker, settings=_settings(), fernet=None
+    )
+    engine = committing_sessionmaker.kw["bind"]
+    waiting = asyncio.Event()
+    epoch_key = f"github-person:{tenant.id}:{agent_id}"
+
+    def saw_epoch_lock(
+        connection: object,
+        cursor: object,
+        statement: str,
+        parameters: object,
+        *args: object,
+    ) -> None:
+        if "pg_advisory_xact_lock" in statement and epoch_key in str(parameters):
+            waiting.set()
+
+    async with discord_turn_origin(
+        committing_sessionmaker, tenant, account, responder_ma_agent_id="agent"
+    ) as origin:
+        async with committing_sessionmaker.begin() as holder:
+            await holder.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": epoch_key},
+            )
+            event.listen(engine.sync_engine, "before_cursor_execute", saw_epoch_lock)
+            try:
+                running = asyncio.create_task(
+                    request_github_access_impl(
+                        runtime,  # type: ignore[arg-type]
+                        auth,
+                        origin_context_id=str(origin.id),
+                        repo_name="sample/repo",
+                        required_ability="write",
+                        remaining_work="Continue the task",
+                    )
+                )
+                async with hang_limit("request to reach the epoch lock"):
+                    await waiting.wait()
+                await set_feature_value(
+                    holder,
+                    tenant_id=tenant.id,
+                    target=FeatureTarget("workspace"),
+                    key="github_user_access",
+                    value="off",
+                    set_by=None,
+                    surface="cli",
+                )
+            finally:
+                event.remove(engine.sync_engine, "before_cursor_execute", saw_epoch_lock)
+        result = await running
+    assert result.status == "waiting" and result.message == "I've asked an admin."
+    async with committing_sessionmaker() as session:
+        rows = await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
+    assert len(rows) == 1 and rows[0].waits_for is None
+
+
+@pytest.mark.parametrize(
+    ("changed", "expected_status", "expected_wait"),
+    [
+        ("workspace_limit", "unavailable", None),
+        ("grant_ceiling", "waiting", "admin"),
+        ("own_level", "unavailable", None),
+    ],
+)
+async def test_current_limit_and_own_answer_win_after_reach_was_started(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    changed: str,
+    expected_status: str,
+    expected_wait: str | None,
+) -> None:
+    now = datetime.now(UTC)
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        account = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, tenant=tenant, account=account, platform="discord", external_id="person"
+        )
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent")
+        await upsert(
+            session,
+            installation_id=71,
+            account_login="sample",
+            repo_full_names=["sample/repo"],
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=101,
+            full_name="sample/repo",
+            installation_id=71,
+        )
+        await make_agent_github_grant(session, tenant_id=tenant.id, agent_id=agent_id, repo_id=101)
+        await pair(
+            session,
+            tenant_id=tenant.id,
+            account_id=account.id,
+            platform=None,
+            platform_user_id=None,
+            github_user_id=42,
+            login="person",
+            made_by=account.id,
+        )
+        await make_github_repo_facts(session, tenant_id=tenant.id, repo_id=101, checked_at=now)
+        await make_github_account_access(
+            session,
+            tenant_id=tenant.id,
+            account_id=account.id,
+            repo_id=101,
+            checked_at=now,
+            level="write",
+        )
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+    auth = auth_identity(
+        account.id,
+        tenant.id,
+        role=Role.USER,
+        platform="discord",
+        platform_user_id="person",
+        external_id=tenant.external_id,
+        chat_session_id="test-session",
+    )
+    runtime = SimpleNamespace(
+        session_factory=committing_sessionmaker, settings=_settings(), fernet=None
+    )
+    engine = committing_sessionmaker.kw["bind"]
+    waiting = asyncio.Event()
+    epoch_key = f"github-person:{tenant.id}:{agent_id}"
+
+    def saw_epoch_lock(
+        connection: object,
+        cursor: object,
+        statement: str,
+        parameters: object,
+        *args: object,
+    ) -> None:
+        if "pg_advisory_xact_lock" in statement and epoch_key in str(parameters):
+            waiting.set()
+
+    async with discord_turn_origin(
+        committing_sessionmaker, tenant, account, responder_ma_agent_id="agent"
+    ) as origin:
+        async with committing_sessionmaker.begin() as holder:
+            await holder.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": epoch_key},
+            )
+            event.listen(engine.sync_engine, "before_cursor_execute", saw_epoch_lock)
+            try:
+                running = asyncio.create_task(
+                    request_github_access_impl(
+                        runtime,  # type: ignore[arg-type]
+                        auth,
+                        origin_context_id=str(origin.id),
+                        repo_name="sample/repo",
+                        required_ability="write",
+                        remaining_work="Continue the task",
+                    )
+                )
+                async with hang_limit("request to reach the epoch lock"):
+                    await waiting.wait()
+                if changed == "workspace_limit":
+                    await holder.execute(
+                        text(
+                            "UPDATE tenant_github_repos SET max_access = 'read' "
+                            "WHERE tenant_id = :tenant_id AND repo_id = 101"
+                        ),
+                        {"tenant_id": tenant.id},
+                    )
+                elif changed == "grant_ceiling":
+                    await holder.execute(
+                        text(
+                            "UPDATE agent_github_grants SET ceiling_access = 'read' "
+                            "WHERE tenant_id = :tenant_id AND agent_id = :agent_id AND repo_id = 101"
+                        ),
+                        {"tenant_id": tenant.id, "agent_id": agent_id},
+                    )
+                else:
+                    await holder.execute(
+                        text(
+                            "UPDATE github_account_access SET level = 'read' "
+                            "WHERE tenant_id = :tenant_id AND account_id = :account_id AND repo_id = 101"
+                        ),
+                        {"tenant_id": tenant.id, "account_id": account.id},
+                    )
+            finally:
+                event.remove(engine.sync_engine, "before_cursor_execute", saw_epoch_lock)
+        result = await running
+    assert result.status == expected_status
+    async with committing_sessionmaker() as session:
+        rows = await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
+    if expected_wait is None:
+        assert rows == []
+    else:
+        assert len(rows) == 1 and rows[0].waits_for is None

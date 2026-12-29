@@ -25,14 +25,32 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.github_credentials import build_multifernet
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.external_ids import GITHUB, GITHUB_PAIRING, ExternalId
 from daimon.core.stores.external_ids import get as get_external_id
 from daimon.core.stores.external_ids import link as link_external_id
-from daimon.core.stores.github_access_requests import request_access
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.github_access_requests import (
+    get_request,
+    list_asker_requests,
+    request_access,
+    resume_settled,
+)
+from daimon.core.stores.github_app_installations import upsert
 from daimon.core.stores.github_links import account_link_status, unlink_verified_identity
 from daimon.core.stores.github_person_identity import resolve as resolve_github_identity
 from daimon.core.stores.github_personal_links import digest, get_intent, mint_link
-from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.core.stores.task_continuations import get_continuation
+from daimon.testing.factories import (
+    make_account,
+    make_agent_github_grant,
+    make_github_account_access,
+    make_github_repo_facts,
+    make_platform_principal,
+    make_tenant,
+    make_tenant_github_repo,
+)
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
@@ -114,6 +132,7 @@ async def test_personal_link_verifies_browser_and_discord_user(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     same_workspace_conflict: bool,
 ) -> None:
+    saved_ids: dict[str, uuid.UUID] = {}
     key = Fernet.generate_key().decode()
     settings = Settings(
         database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
@@ -159,6 +178,80 @@ async def test_personal_link_verifies_browser_and_discord_user(
             tenant=second_tenant,
             account=second_account,
         )
+        if not same_workspace_conflict:
+            await set_feature_value(
+                session,
+                tenant_id=tenant.id,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value="on",
+                set_by=None,
+                surface="cli",
+            )
+            await set_feature_value(
+                session,
+                tenant_id=tenant.id,
+                target=FeatureTarget("agent", agent_id="legacy-agent"),
+                key="github_user_access",
+                value="off",
+                set_by=None,
+                surface="cli",
+            )
+            await upsert(
+                session,
+                installation_id=71,
+                account_login="sample",
+                repo_full_names=["sample/repo"],
+            )
+            await make_tenant_github_repo(
+                session,
+                tenant_id=tenant.id,
+                repo_id=101,
+                full_name="sample/repo",
+                installation_id=71,
+            )
+            checked_at = datetime.now(UTC)
+            await make_github_repo_facts(
+                session, tenant_id=tenant.id, repo_id=101, checked_at=checked_at
+            )
+            await make_github_account_access(
+                session,
+                tenant_id=tenant.id,
+                account_id=account.id,
+                repo_id=101,
+                github_user_id=17,
+                checked_at=checked_at,
+                level="write",
+            )
+            for name in ("legacy-agent", "current-agent"):
+                await make_agent_github_grant(
+                    session,
+                    tenant_id=tenant.id,
+                    agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=name),
+                    repo_id=101,
+                )
+            for name, kind, repo_name in (
+                ("person-agent", "person", "sample/missing"),
+                ("legacy-agent", None, "sample/repo"),
+                ("current-agent", None, "sample/repo"),
+            ):
+                saved = await request_access(
+                    session,
+                    tenant_id=tenant.id,
+                    requester_account_id=account.id,
+                    requester_platform_user_id="456",
+                    platform="discord",
+                    parent_channel_id="room",
+                    thread_id=f"{name}-thread",
+                    agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=name),
+                    ma_agent_id=name,
+                    agent_name="Helper",
+                    repo_name=repo_name,
+                    requested_work="Continue the task",
+                    is_admin=False,
+                    waits_for=kind,  # type: ignore[arg-type]
+                )
+                saved_ids[name] = saved.id
         link = await mint_link(
             session,
             tenant_id=tenant.id,
@@ -243,7 +336,37 @@ async def test_personal_link_verifies_browser_and_discord_user(
                 assert await account_link_status(session, account_id=account.id) is None
             return
         assert linked.status_code == 200
-        assert "Linked as @carlos." in linked.text
+        assert "your request is continuing" in linked.text
+        async with committing_sessionmaker() as session:
+            states = {
+                name: await get_request(session, tenant_id=tenant.id, request_id=request_id)
+                for name, request_id in saved_ids.items()
+            }
+            assert states["person-agent"] is not None
+            assert states["person-agent"].status == "ready"
+            assert states["legacy-agent"] is not None
+            assert states["legacy-agent"].status == "ready"
+            assert states["current-agent"] is not None
+            assert states["current-agent"].status == "open"
+            assert (
+                await get_continuation(session, idempotency_key=saved_ids["person-agent"])
+                is not None
+            )
+            assert (
+                await get_continuation(session, idempotency_key=saved_ids["legacy-agent"])
+                is not None
+            )
+            assert (
+                await get_continuation(session, idempotency_key=saved_ids["current-agent"]) is None
+            )
+            remaining = await list_asker_requests(
+                session, tenant_id=tenant.id, account_id=account.id
+            )
+            assert [row.id for row in remaining] == [saved_ids["current-agent"]]
+        pending_again, continued_again = await resume_settled(
+            committing_sessionmaker, settings, build_multifernet((key,)), tenant.id, account.id
+        )
+        assert pending_again == [] and continued_again == set()
         repeated = await browser.get(
             "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
         )
