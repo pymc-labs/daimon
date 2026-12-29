@@ -23,6 +23,7 @@ from daimon.core._models import (
     WriteProof,
 )
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores.long_jobs import scope as long_job_scope
 from daimon.core.stores.mux_state import current_lease
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.spec import AgentNode, ForEachNode, parse_spec, slug
@@ -43,13 +44,16 @@ async def list_claimed_agent_work(
     *,
     tenant_id: uuid.UUID,
     agent_id: str,
+    agent_uuid: uuid.UUID | None = None,
     agent_name: str,
     agent_names: Sequence[str] = (),
     default_agent: str | None = None,
 ) -> tuple[list[ClaimedWork], bool]:
     """List claims and running work, without treating queued wakes as a drain block."""
-    agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
+    agent_uuid = agent_uuid or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
     spellings = (agent_id, str(agent_uuid))
+    names = tuple(dict.fromkeys((agent_name, *agent_names)))
+    await long_job_scope(session, tenant_id)
     queries = (
         (
             "write_proof",
@@ -90,7 +94,7 @@ async def list_claimed_agent_work(
             "long_job",
             select(LongJobRecord.id).where(
                 LongJobRecord.tenant_id == tenant_id,
-                or_(LongJobRecord.agent_id.in_(spellings), LongJobRecord.agent_name == agent_name),
+                or_(LongJobRecord.agent_id.in_(spellings), LongJobRecord.agent_name.in_(names)),
                 LongJobRecord.state.in_(("queued", "launching", "running")),
             ),
         ),
@@ -98,7 +102,7 @@ async def list_claimed_agent_work(
             "routine_fire",
             select(Routine.id).where(
                 Routine.tenant_id == tenant_id,
-                or_(Routine.agent_id.in_(spellings), Routine.agent_name == agent_name),
+                or_(Routine.agent_id.in_(spellings), Routine.agent_name.in_(names)),
                 or_(
                     Routine.delivery_status.in_(("pending", "claimed")),
                     and_(
@@ -190,8 +194,11 @@ async def list_claimed_agent_work(
                 ),
                 account_id=account_id,
             )
-            if isinstance(await current_lease(session, slot, lock=False), tuple):
+            lease = await current_lease(session, slot, lock=False)
+            if isinstance(lease, tuple):
                 held_ids.add(str(lease_id))
+            elif lease == "invalid":
+                result.append(ClaimedWork("thread_lease_unknown", str(lease_id)))
         truncated |= len(rows) > 500
     result.extend(ClaimedWork("thread_lease", lease_id) for lease_id in sorted(held_ids))
 

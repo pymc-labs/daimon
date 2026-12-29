@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import json
 import re
 import threading
 import uuid
@@ -11,98 +13,76 @@ from typing import cast
 
 import httpx
 import pytest
-from daimon.adapters.cli.commands.agents import preview_check_items, unreadable_signed_mounts
+from daimon.adapters.cli.commands.agents import agents_backend_check_command
 from daimon.adapters.cli.main import app
-from daimon.core.config import DoorServer
+from daimon.core.backend_check import target_rows
+from daimon.core.db import read_only_session_factory
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.signed_server_access import mounted_signed_servers
-from daimon.core.stores.domain import BackendAgent, CompatibilityItem, CompatibilityPreview
-from daimon.core.stores.identity import get_or_create_cli_principal
+from daimon.core.stores.domain import BackendAgent, CompatibilityPreview
 from daimon.testing.db import DatabasePreflight
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.selfhosted_offer import offer_hosted_agent, offer_hosted_models
 from mux.contracts.ids import ModelRef
-from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
+from mux.contracts.resources import AgentSpec
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 from typer.testing import CliRunner
 
 
-def test_backend_check_command_uses_skill_display_name_once_and_keeps_shared_note_informational() -> (
-    None
-):
-    tenant_id = uuid.uuid4()
-    agent_id = uuid.uuid4()
+def test_target_preview_refuses_disallowed_provider() -> None:
     agent = BackendAgent(
-        tenant_id=tenant_id,
-        agent_id=agent_id,
+        tenant_id=uuid.uuid4(),
+        agent_id=uuid.uuid4(),
         name="example",
         configuration_digest="source",
-        skills=(CompatibilityItem(name="skill_01ABC", requires=("skills_bundle",)),),
     )
     preview = CompatibilityPreview(
-        tenant_id=tenant_id,
-        agent_id=agent_id,
+        tenant_id=agent.tenant_id,
+        agent_id=agent.agent_id,
         target_backend="openai",
-        setting_revision=1,
+        setting_revision=0,
         policy_revision="one",
-        unsupported_skills=("big-pack",),
+        unsupported_skills=(),
         unsupported_mcps=(),
         unsupported_capabilities=(),
-        shared_thread_limits=("Shared threads stay per caller wherever a channel pins them.",),
+        shared_thread_limits=(),
         cost_line="",
-        allowed=True,
+        allowed=False,
         digest="preview",
-        skill_names={"skill_01ABC": "big-pack"},
     )
-    items = preview_check_items(agent, preview, "openai")
-    assert [(item.kind, item.ref, item.verdict) for item in items] == [
-        ("skill", "big-pack", "unknown")
+    assert [(item.kind, item.verdict) for item in target_rows(preview, None, "openai")] == [
+        ("target", "breaks")
     ]
 
 
-def test_backend_check_command_reads_only_mounted_signed_servers() -> None:
-    public_url = "https://example.test/mcp"
-    spec = AgentSpec(
-        name="example",
-        model=ModelRef(provider="anthropic", id="claude-sonnet-4-5"),
-        mcp_servers=(
-            MCPConnection(name="mounted", url="https://example.test/mcp-identity/mounted"),
-        ),
-        tools=(ToolSpec(name="mounted", kind="mcp_toolset", permission="auto"),),
-    )
-    servers = tuple(
-        DoorServer.model_validate(
-            {
-                "name": name,
-                "url": f"https://{name}.example/mcp",
-                "issuer": "issuer",
-                "audience": name,
-                "agents": ["example"] if name == "mounted" else ["someone-else"],
-                "workspaces": ["discord:example"],
-                "channel_scoped": False,
-                "door": {"tools": [["read_record", "read"]]},
-            }
-        )
-        for name in ("mounted", "unmounted")
-    )
-    assert [server.name for server in mounted_signed_servers(spec, public_url, servers)] == [
-        "mounted"
-    ]
-    missing = unreadable_signed_mounts(
-        spec, public_url=public_url, servers=servers[1:], agent_name="example"
-    )
-    assert [(item.kind, item.ref, item.verdict) for item in missing] == [
-        ("pack", "mounted", "unknown")
-    ]
-    unreadable = unreadable_signed_mounts(
-        spec, public_url=None, servers=servers, agent_name="example"
-    )
-    assert {item.ref for item in unreadable} == {"mounted", "unmounted", "example"}
-    assert all("rehearse on staging" in item.reason for item in unreadable)
+async def test_read_only_factory_rejects_writes(db_preflight: DatabasePreflight) -> None:
+    engine = create_async_engine(db_preflight.url, poolclass=NullPool)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with read_only_session_factory(sessions)() as session:
+            with pytest.raises(DBAPIError):
+                await session.execute(
+                    text("UPDATE tenants SET external_id = external_id WHERE false")
+                )
+    finally:
+        await engine.dispose()
+
+
+def test_check_command_uses_only_read_only_sessions() -> None:
+    source = inspect.getsource(agents_backend_check_command)
+    assert source.count("rt.sessionmaker") == 1
+    assert "readonly = read_only_session_factory(rt.sessionmaker)" in source
+    assert "load_backend_agent(\n                rt.anthropic, readonly," in source
+    assert "capture_source=channel_backend.NO_CAPTURE" in source
+    assert "async with readonly() as session" in source
+    assert "_cli_backend_service(" not in source
+    assert "preview_with_source" not in source
+    assert "get_or_create_cli_principal" not in source
 
 
 @pytest.mark.no_cli_local_seed
@@ -118,7 +98,6 @@ async def test_real_backend_check_cli_accepts_each_target_and_canonical_name(
             {"id": derive_tenant_uuid(platform="cli", workspace_id="local")},
         )
         tenant = await make_tenant(db, platform="cli", workspace_id="local")
-        await get_or_create_cli_principal(db, tenant_id=tenant.id, os_user="operator")
         await offer_hosted_models(
             db,
             tenant.id,
@@ -168,9 +147,11 @@ async def test_real_backend_check_cli_accepts_each_target_and_canonical_name(
     router.add("GET", rf"/v1/environments/{environment.id}", environment_reply)
     router.add("GET", r"/v1/agents", agents_reply)
     router.add("GET", r"/v1/environments", environments_reply)
+    remote_calls: list[tuple[str, str]] = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
+            remote_calls.append(("GET", self.path))
             port = cast(ThreadingHTTPServer, self.server).server_port
             request = httpx.Request("GET", f"http://127.0.0.1:{port}{self.path}")
             response = router.dispatch(request)
@@ -179,12 +160,20 @@ async def test_real_backend_check_cli_accepts_each_target_and_canonical_name(
             self.end_headers()
             self.wfile.write(response.content)
 
+        def do_POST(self) -> None:
+            remote_calls.append(("POST", self.path))
+            self.send_error(500, "read-only check attempted a provider write")
+
         def log_message(self, format: str, *args: object) -> None:
             return None
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
+    reader_role = "neon_check_" + uuid.uuid4().hex[:12]
+    reader_role_created = False
+    database_name = make_url(db_preflight.url).database
+    assert database_name is not None and database_name.replace("_", "").isalnum()
     try:
         monkeypatch.setenv("DAIMON_DATABASE__URL", db_preflight.url)
         monkeypatch.setenv("DAIMON_ANTHROPIC__BASE_URL", f"http://127.0.0.1:{server.server_port}")
@@ -208,8 +197,42 @@ async def test_real_backend_check_cli_accepts_each_target_and_canonical_name(
             if target == "selfhosted":
                 args.extend(("--model", "gateway/a"))
             result = await asyncio.to_thread(CliRunner().invoke, app, args)
-            assert result.exit_code in (0, 1), (target, result.output, result.exception)
-            assert "provider_storage" in result.output, (target, result.output)
+            assert result.exit_code == (0 if target == "anthropic" else 1), (
+                target,
+                result.output,
+                result.exception,
+            )
+            payload = json.loads(result.output[result.output.index('{\n  "sections"') :])
+            assert payload["sections"]["target"][0]["verdict"] == (
+                "listed" if target in ("anthropic", "selfhosted") else "breaks"
+            ), payload["sections"]["target"]
+            assert set(payload["sections"]) == {
+                "target",
+                "backend",
+                "storage",
+                "jobs",
+                "private_job_creation",
+                "opt_ins",
+                "pins_and_picks",
+                "pending_wakes",
+                "watches",
+                "workflow_steps",
+                "signed_servers",
+                "shared_conversations",
+                "conversations",
+                "claimed_work",
+            }
+            assert bool(payload["sections"]["storage"]) == (target != "anthropic")
+        async with sessions() as db:
+            assert (
+                await db.scalar(
+                    text(
+                        "SELECT count(*) FROM cli_principals "
+                        "WHERE tenant_id = :tenant AND os_user = 'operator'"
+                    ),
+                    {"tenant": tenant.id},
+                )
+            ) == 0
         alias = await asyncio.to_thread(
             CliRunner().invoke,
             app,
@@ -225,8 +248,105 @@ async def test_real_backend_check_cli_accepts_each_target_and_canonical_name(
                 "--json",
             ],
         )
-        assert alias.exit_code in (0, 1), (alias.output, alias.exception)
-        assert "provider_storage" in alias.output, alias.output
+        assert alias.exit_code == 0, (alias.output, alias.exception)
+        assert json.loads(alias.output[alias.output.index('{\n  "sections"') :])["sections"]
+        monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "offline-owned")
+        accepted = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            [
+                "agents",
+                "--tenant",
+                str(tenant.id),
+                "backend",
+                "check",
+                "Research",
+                "--to",
+                "openai",
+                "--accept",
+                "private-job-create",
+                "--json",
+            ],
+        )
+        assert accepted.exit_code == 0, (accepted.output, accepted.exception)
+        accepted_rows = json.loads(accepted.output[accepted.output.index('{\n  "sections"') :])[
+            "sections"
+        ]
+        assert accepted_rows["private_job_creation"][0]["verdict"] == "breaks"
+        assert accepted_rows["private_job_creation"][0]["accepted"] is True
+        async with sessions.begin() as db:
+            await db.execute(
+                text(
+                    "INSERT INTO thread_sessions "
+                    "(tenant_id, platform, thread_id, ma_session_id, ma_agent_id) "
+                    "SELECT :tenant, 'cli', 'neon-unknown-' || n, 'neon-session-' || n, :agent "
+                    "FROM generate_series(1, 501) AS n"
+                ),
+                {"tenant": tenant.id, "agent": agent.id},
+            )
+        unknown = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            [
+                "agents",
+                "--tenant",
+                str(tenant.id),
+                "backend",
+                "check",
+                "Research",
+                "--to",
+                "anthropic",
+                "--json",
+            ],
+        )
+        assert unknown.exit_code == 1, (unknown.output, unknown.exception)
+        assert '{\n  "sections"' in unknown.output, (unknown.output, unknown.exception)
+        unknown_rows = json.loads(unknown.output[unknown.output.index('{\n  "sections"') :])[
+            "sections"
+        ]
+        assert unknown_rows["conversations"][0]["verdict"] == "unknown"
+        async with sessions.begin() as db:
+            await db.execute(
+                text(
+                    "DELETE FROM thread_sessions WHERE tenant_id = :tenant AND "
+                    "thread_id LIKE 'neon-unknown-%'"
+                ),
+                {"tenant": tenant.id},
+            )
+        async with sessions.begin() as db:
+            await db.execute(
+                text(f"CREATE ROLE {reader_role} LOGIN PASSWORD 'reader-test' BYPASSRLS")
+            )
+            await db.execute(text(f"GRANT CONNECT ON DATABASE {database_name} TO {reader_role}"))
+            await db.execute(text(f"GRANT USAGE ON SCHEMA public TO {reader_role}"))
+            await db.execute(text(f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {reader_role}"))
+            await db.execute(
+                text(f"ALTER ROLE {reader_role} SET default_transaction_read_only = on")
+            )
+        reader_role_created = True
+        monkeypatch.setenv(
+            "DAIMON_DATABASE__URL",
+            make_url(db_preflight.url)
+            .set(username=reader_role, password="reader-test")
+            .render_as_string(hide_password=False),
+        )
+        read_only_role = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            [
+                "agents",
+                "--tenant",
+                str(tenant.id),
+                "backend",
+                "check",
+                "Research",
+                "--to",
+                "anthropic",
+                "--json",
+            ],
+        )
+        assert read_only_role.exit_code == 0, (read_only_role.output, read_only_role.exception)
+        monkeypatch.setenv("DAIMON_DATABASE__URL", db_preflight.url)
         async with sessions.begin() as db:
             await offer_hosted_agent(
                 db,
@@ -251,12 +371,17 @@ async def test_real_backend_check_cli_accepts_each_target_and_canonical_name(
                 "--json",
             ],
         )
-        assert no_key.exit_code in (0, 1), (no_key.output, no_key.exception)
-        assert "provider_storage" in no_key.output, no_key.output
+        assert no_key.exit_code == 1, (no_key.output, no_key.exception)
+        assert json.loads(no_key.output[no_key.output.index('{\n  "sections"') :])["sections"]
+        assert remote_calls and all(method == "GET" for method, _ in remote_calls)
+        assert all(path.startswith(("/v1/agents", "/v1/environments")) for _, path in remote_calls)
     finally:
         server.shutdown()
         server.server_close()
         worker.join(timeout=2)
         async with sessions.begin() as db:
             await db.execute(text("DELETE FROM tenants WHERE id = :id"), {"id": tenant.id})
+            if reader_role_created:
+                await db.execute(text(f"DROP OWNED BY {reader_role}"))
+                await db.execute(text(f"DROP ROLE {reader_role}"))
         await engine.dispose()

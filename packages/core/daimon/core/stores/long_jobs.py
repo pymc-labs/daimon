@@ -177,7 +177,7 @@ async def get(
 
 
 async def list_agent_switch_jobs(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_ids: set[str], agent_name: str
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_ids: set[str], agent_names: set[str]
 ) -> list[LongJob]:
     """Active long jobs for an agent, bounded so preflight can flag an incomplete read."""
     await scope(session, tenant_id)
@@ -186,28 +186,12 @@ async def list_agent_switch_jobs(
         .where(
             LongJobRecord.tenant_id == tenant_id,
             LongJobRecord.state.in_(ACTIVE_STATES),
-            or_(LongJobRecord.agent_id.in_(agent_ids), LongJobRecord.agent_name == agent_name),
+            or_(LongJobRecord.agent_id.in_(agent_ids), LongJobRecord.agent_name.in_(agent_names)),
         )
         .order_by(LongJobRecord.created_at, LongJobRecord.id)
         .limit(501)
     )
     return [LongJob.model_validate(row) for row in rows]
-
-
-async def count_agent_jobs_ever(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_ids: set[str], agent_name: str
-) -> int:
-    """Count this agent's saved long jobs, including completed ones."""
-    await scope(session, tenant_id)
-    return int(
-        await session.scalar(
-            select(func.count(LongJobRecord.id)).where(
-                LongJobRecord.tenant_id == tenant_id,
-                or_(LongJobRecord.agent_id.in_(agent_ids), LongJobRecord.agent_name == agent_name),
-            )
-        )
-        or 0
-    )
 
 
 async def list_jobs(

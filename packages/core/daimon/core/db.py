@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Final, Literal, TypedDict
+from typing import Final, Literal, TypedDict, cast
 
 import structlog
 from daimon.core.config import load_crypto_settings
@@ -213,6 +213,23 @@ async def read_only_snapshot(
     async with sessions() as session:
         await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
         yield session
+
+
+def read_only_session_factory(
+    sessions: async_sessionmaker[AsyncSession],
+) -> async_sessionmaker[AsyncSession]:
+    """A session source that begins every transaction read-only before its first read.
+
+    Backend previews and agent lookups open their own sessions. Giving all of them
+    this factory makes the connection refuse writes even inside a nested reader.
+    """
+
+    @asynccontextmanager
+    async def open_snapshot() -> AsyncIterator[AsyncSession]:
+        async with read_only_snapshot(sessions) as session:
+            yield session
+
+    return cast("async_sessionmaker[AsyncSession]", open_snapshot)
 
 
 MIGRATE_HINT: Final = (

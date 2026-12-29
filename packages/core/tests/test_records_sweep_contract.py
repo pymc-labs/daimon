@@ -50,8 +50,6 @@ WRAPPER_ALLOWED = {
     "environment is what it is made from",
     "adapters/scheduler/daimon/adapters/scheduler/workflows/lane_turn.py": "a code step's worker "
     "opens only on an Anthropic agent",
-    "adapters/cli/daimon/adapters/cli/commands/agents.py": "backend switch check counts only "
-    "Anthropic code workers, matching the scheduler's code-step lookup",
     "adapters/web/": "web adapter sweep is separate",
     "core/daimon/core/tenant_retirement.py": RETIRED,
 }

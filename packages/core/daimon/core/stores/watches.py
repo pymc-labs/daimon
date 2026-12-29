@@ -1173,6 +1173,7 @@ async def list_tenant_watches(
     tenant_id: uuid.UUID,
     now: datetime,
     owner_account_id: uuid.UUID | None = None,
+    limit: int = 500,
 ) -> list[WatchActivity]:
     """Every watch in one tenant, or one owner's, with firing counts; never another tenant's.
 
@@ -1193,7 +1194,7 @@ async def list_tenant_watches(
         .outerjoin(fired, fired.c.watch_id == Watch.id)
         .where(Watch.tenant_id == tenant_id)
         .order_by(Watch.created_at, Watch.id)
-        .limit(500)
+        .limit(limit)
     )
     if owner_account_id is not None:
         query = query.where(Watch.owner_account_id == owner_account_id)

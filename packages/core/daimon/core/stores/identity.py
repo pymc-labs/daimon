@@ -37,20 +37,6 @@ from sqlalchemy.sql import ColumnElement
 log = structlog.get_logger(__name__)
 
 
-async def find_cli_principal(
-    session: AsyncSession, *, tenant_id: uuid.UUID, os_user: str
-) -> CliPrincipalRow | None:
-    """Read an operator's existing CLI identity without creating an account."""
-    orm = (
-        await session.execute(
-            select(CliPrincipal).where(
-                CliPrincipal.tenant_id == tenant_id, CliPrincipal.os_user == os_user
-            )
-        )
-    ).scalar_one_or_none()
-    return None if orm is None else CliPrincipalRow.model_validate(orm)
-
-
 async def get_or_create_cli_principal(
     session: AsyncSession, *, tenant_id: uuid.UUID, os_user: str
 ) -> CliPrincipalRow:

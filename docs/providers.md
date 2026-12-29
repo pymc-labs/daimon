@@ -62,11 +62,10 @@ With nothing configured, every channel runs on Anthropic using the agent's own
 model. Selecting another backend uses its default model unless you pass
 `--model`.
 
-Check an agent before changing its backend. The check lists its revision,
-settings and open work. Future work without a tested admission is `unknown` and
-needs staging rehearsal. Pending timers and wakes show their places and due times.
-Breaks and unknowns exit non-zero. Use `--accept KIND` to acknowledge a listed
-break for this check only; repeat it for more than one kind.
+Check before switching. `listed` means stored work exists; staging proves whether
+it runs. `breaks` names a live refusal, `unknown` an unread fact. Zero means no
+unaccepted break, unread fact or claimed work. `--accept KIND` acknowledges
+eligible breaks once. `backend set --dry-run` shows preparation losses.
 
 ```bash
 daimon agents backend check AGENT --to gemini --model gemini-4-neon

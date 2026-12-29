@@ -76,7 +76,7 @@ async def list_agent_thread_model_choices(
                         ThreadSession.tenant_id == ThreadModelSetting.tenant_id,
                         ThreadSession.platform == ThreadModelSetting.platform,
                         ThreadSession.thread_id == ThreadModelSetting.thread_id,
-                        ThreadSession.ma_agent_id == ma_agent_id,
+                        ThreadSession.ma_agent_id.in_((ma_agent_id, str(agent_id))),
                     )
                 ),
             ),

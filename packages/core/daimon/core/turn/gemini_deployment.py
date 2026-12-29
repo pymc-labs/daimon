@@ -424,39 +424,6 @@ def load_gemini_deployment(request: ProviderPreparationRequest) -> GeminiPlan:
     return plan
 
 
-def installed_gemini_mode(tenant_id: str) -> str | None:
-    """Read the same validated deployment plans as preparation; None when not established.
-
-    A plan can be scoped to a channel or account. Mixed modes must be reported as
-    unknown because one agent-level preview cannot name a single mode then.
-    """
-    from daimon.core.turn.runtime_defaults import template_rows
-    from daimon.core.turn.runtime_manifest import (
-        ManifestUnreadable,
-        manifest_rows,
-        tenant_deployments,
-    )
-
-    try:
-        configured = manifest_rows()
-    except ManifestUnreadable:
-        return None
-    plans = tenant_deployments(GeminiPlan, PROFILE, tenant_id)
-    if not plans and not any(
-        row.get("profile") == PROFILE and row.get("tenant_id") == tenant_id for row in configured
-    ):
-        plans = tuple(
-            GeminiPlan.model_validate(row)
-            for row in template_rows(tenant_id)
-            if row.get("profile") == PROFILE and row.get("root_materialization") is True
-        )
-    modes = {
-        "named agent" if plan.agent_id is not None or plan.root_materialization else "inline agent"
-        for plan in plans
-    }
-    return next(iter(modes)) if len(modes) == 1 else None
-
-
 def build_gemini_runtime(request: ProviderPreparationRequest) -> TurnRuntime:
     revision = request.admission.backend_revision
     shared = request.admission.shared_owner

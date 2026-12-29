@@ -55,15 +55,16 @@ from daimon.core.agent_rename import AgentRenamePlan, rename_user_agent
 from daimon.core.agent_servers import server_url
 from daimon.core.authz import Subject
 from daimon.core.backend_check import (
+    SECTIONS,
     CheckContext,
-    CheckItem,
+    CheckIdentity,
     accepted_items,
     check_backend,
     check_blocks,
     signed_pack_facts,
 )
 from daimon.core.channel_settings import connection_urls, rule_counts
-from daimon.core.config import SignedIdentityServer, load_settings, load_turn_settings
+from daimon.core.config import load_settings, load_turn_settings
 from daimon.core.defaults.ma_index import (
     find_agent_by_daimon_tag,
     find_agents_by_daimon_tag,
@@ -90,13 +91,12 @@ from daimon.core.specs import (
 )
 from daimon.core.stores import agent_tool_rules as tool_rules_store
 from daimon.core.stores.agent_google_binding import upsert_agent_google_binding
-from daimon.core.stores.domain import BackendAgent, CompatibilityPreview, HostRule
-from daimon.core.stores.identity import find_cli_principal, get_or_create_cli_principal
+from daimon.core.stores.domain import HostRule
+from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.notices import conversations_follow_line
 from mux.contracts.config import DEFAULT_BACKEND
-from mux.contracts.ids import ModelRef, Provider
-from mux.contracts.resources import AgentSpec as NativeAgentSpec
+from mux.contracts.ids import ModelRef
 from mux.profiles import DAIMON_RECORD_PROVIDERS, offered_models, open_models
 from mux.profiles.selfhosted import LOOP
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -1093,105 +1093,6 @@ def agents_backend_set_command(
     run_cli(work(), console=console)
 
 
-def preview_check_items(
-    agent: BackendAgent, preview: CompatibilityPreview, target: Provider
-) -> list[CheckItem]:
-    """Show preview losses without predicting a live turn's outcome."""
-    names = {**channel_backend.loss_names(agent), **preview.skill_names}
-    missing = set(preview.unsupported_skills)
-    items: list[CheckItem] = []
-    listed: set[str] = set()
-    for skill in agent.skills:
-        display = names.get(skill.name, skill.name)
-        listed.add(display)
-        dropped = display in missing
-        items.append(
-            CheckItem(
-                "skill",
-                display,
-                "unknown",
-                f"1 skill on agent {agent.name}; preview {'drops' if dropped else 'keeps'} it; "
-                "rehearse on staging.",
-            )
-        )
-    items.extend(
-        CheckItem(
-            "skill",
-            name,
-            "unknown",
-            f"1 skill on agent {agent.name}; preview drops it; rehearse on staging.",
-        )
-        for name in sorted(missing - listed)
-    )
-    for kind, values in (
-        ("pack", preview.unsupported_mcps),
-        ("capability", preview.unsupported_capabilities),
-    ):
-        items.extend(
-            CheckItem(
-                kind,
-                value,
-                "unknown",
-                f"1 {kind} on agent {agent.name}; preview drops it; rehearse on staging.",
-            )
-            for value in values
-        )
-    return items
-
-
-def unreadable_signed_mounts(
-    spec: NativeAgentSpec | None,
-    *,
-    public_url: str | None,
-    servers: Sequence[SignedIdentityServer],
-    agent_name: str,
-) -> list[CheckItem]:
-    """Keep unreadable and unconfigured mounts visible for rehearsal."""
-    from daimon.core.connector_relay import connectors_of
-    from daimon.core.signed_server_access import mounted_signed_server_names
-
-    if spec is None:
-        return [
-            CheckItem(
-                "signed_server_inventory",
-                agent_name,
-                "unknown",
-                "1 agent; signed mounts cannot be read; rehearse on staging.",
-            )
-        ]
-    if public_url is None:
-        items = [
-            CheckItem(
-                "pack",
-                server.name,
-                "unknown",
-                "1 signed server on this agent; relay address unreadable; rehearse on staging.",
-            )
-            for server in servers
-        ]
-        if connectors := connectors_of(spec):
-            items.append(
-                CheckItem(
-                    "signed_server_inventory",
-                    agent_name,
-                    "unknown",
-                    f"{len(connectors)} connectors; signed mounts cannot be identified; "
-                    "rehearse on staging.",
-                )
-            )
-        return items
-    configured = {server.name for server in servers}
-    return [
-        CheckItem(
-            "pack",
-            missing,
-            "unknown",
-            "1 signed server on this agent; server is not configured; rehearse on staging.",
-        )
-        for missing in sorted(mounted_signed_server_names(spec, public_url) - configured)
-    ]
-
-
 @backend_app.command("check")
 def agents_backend_check_command(
     ctx: typer.Context,
@@ -1201,9 +1102,14 @@ def agents_backend_check_command(
     as_json: Annotated[bool, JSON_OPTION] = False,
     accept: Annotated[list[str] | None, typer.Option("--accept")] = None,
 ) -> None:
-    """Check what carries, changes, breaks or remains unknown on a proposed backend."""
-    from daimon.core.signed_server_access import mounted_signed_servers
-    from daimon.core.turn.gemini_deployment import installed_gemini_mode
+    """List saved work and known refusals.
+
+    Zero means nothing known blocks and every read completed; staging proves what works.
+    """
+    from daimon.core.agent_identity import is_builtin_agent
+    from daimon.core.db import read_only_session_factory
+    from daimon.core.signed_server_access import mounted_signed_server_names, mounted_signed_servers
+    from daimon.core.stores.agent_backends import current as current_backend_revision
     from mux.contracts.config import BackendConfig
 
     try:
@@ -1217,149 +1123,110 @@ def agents_backend_check_command(
     async def work() -> None:
         settings = load_settings()
         async with build_runtime(settings) as rt:
-            async with rt.sessionmaker() as session:
+            readonly = read_only_session_factory(rt.sessionmaker)
+            async with readonly() as session:
                 override = await resolve_tenant_override(session, ctx.obj)
                 tenant_id = await discover_tenant(session, override=override)
                 tenant = await get_tenant(session, tenant_id)
                 if tenant is None:
                     raise StoreError("Workspace not found.")
             agent = await channel_backend.load_backend_agent(
-                rt.anthropic, rt.sessionmaker, tenant_id=tenant_id, agent_name=name
+                rt.anthropic, readonly, tenant_id=tenant_id, agent_name=name
             )
-            canonical_name = agent.source.spec.name if agent.source is not None else agent.name
-            canonical_agent = agent.model_copy(update={"name": canonical_name})
-            canonical_names = tuple(
-                dict.fromkeys(
-                    (
-                        canonical_name,
-                        (agent.source.spec.metadata or {}).get(MA_METADATA_KEY_NAME, canonical_name)
-                        if agent.source is not None
-                        else canonical_name,
-                    )
-                )
-            )
-            # The operator's own source read gives the same preview as `backend set --dry-run`.
-            async with rt.sessionmaker() as session:
-                principal = await find_cli_principal(
-                    session, tenant_id=tenant_id, os_user=rt.settings.cli.local_user
-                )
-            service = _cli_backend_service(
-                rt,
-                tenant_id=tenant_id,
-                account_id=principal.account_id if principal is not None else uuid.UUID(int=0),
-                os_user=rt.settings.cli.local_user,
-                name=canonical_name,
-            )
-            current = await service.current(canonical_agent)
-            current_settings = (
-                {
-                    key: value
-                    for key, value in current.model_dump(mode="json").items()
-                    if key in {"profile", "requires", "thread_mode", "effort", "hosts"}
-                }
-                if current is not None
-                else {}
-            )
-            from mux.profiles import INLINE_REUSE
-
-            if principal is not None:
-                preview, _, _ = await service.preview_with_source(canonical_agent, target, model)
+            if agent.source is None:
+                routing_name = agent.name
+                source_id = str(agent.agent_id)
+                names = (agent.name,)
             else:
-                preview = None
-            agent_id = agent.source.ref.id if agent.source is not None else None
-            from daimon.core.agent_identity import is_builtin_agent
-
+                metadata = agent.source.spec.metadata or {}
+                routing_name = metadata.get(MA_METADATA_KEY_NAME) or agent.name
+                source_id = agent.source.ref.id
+                names = (agent.name, agent.source.spec.name, routing_name)
+            identity = CheckIdentity.of(
+                tenant_id,
+                routing_name=routing_name,
+                agent_id=source_id,
+                names=names,
+                agent_uuid=agent.agent_id,
+            )
+            service = channel_backend.make_backend_service(
+                readonly,
+                settings.turn,
+                capture_source=channel_backend.NO_CAPTURE,
+                deployment=settings,
+            )
+            preview = await service.preview(agent, target, model)
             public_url = str(settings.mcp.public_url) if settings.mcp.public_url else None
-            mounted_servers = (
-                mounted_signed_servers(agent.source.spec, public_url, settings.mcp_identity.servers)
-                if agent.source is not None and public_url is not None
-                else ()
-            )
-            packs = await signed_pack_facts(
-                mounted_servers,
-                workspace=f"{tenant.platform}:{tenant.external_id}",
-                agent=canonical_name,
-                agent_names=canonical_names,
-                agent_id=agent.agent_id,
-                relay_url=public_url,
-                seeded=is_builtin_agent(
-                    name=name,
-                    metadata=agent.source.spec.metadata if agent.source is not None else None,
-                    default_agent_name=rt.deployment_default.agent_name,
-                ),
-            )
-
-            context = CheckContext(
-                platform=tenant.platform,
-                agent_names=frozenset(canonical_names),
-                agent_id=agent_id,
-                shared_mode=current.thread_mode == "shared" if current is not None else False,
-                packs=packs,
-                settings=settings,
-            )
-            async with rt.sessionmaker() as session:
-                items = await check_backend(
-                    session, context, tenant_id=tenant_id, agent=canonical_name, target=target
-                )
-                items.extend(
-                    unreadable_signed_mounts(
-                        agent.source.spec if agent.source is not None else None,
-                        public_url=public_url,
-                        servers=settings.mcp_identity.servers,
-                        agent_name=canonical_name,
-                    )
-                )
-                provider_mode = (
-                    installed_gemini_mode(str(tenant_id))
-                    if target == INLINE_REUSE.provider
-                    else None
-                )
-                if target == INLINE_REUSE.provider and provider_mode is None:
-                    items.append(
-                        CheckItem(
-                            "provider_mode",
-                            canonical_name,
-                            "unknown",
-                            "1 provider mode on this install; setup could not be read; "
-                            "rehearse on staging.",
-                        )
-                    )
-            if preview is None:
-                items.append(
-                    CheckItem(
-                        "preview",
-                        name,
-                        "unknown",
-                        "1 provider preview for this agent; CLI identity unreadable; "
-                        "rehearse on staging.",
-                    )
-                )
+            packs: tuple[tuple[str, bool | None, str | None], ...]
+            if agent.source is None:
+                packs = (("agent source", None, "signed mounts unreadable"),)
+            elif not settings.mcp_identity.servers:
+                packs = ()
+            elif public_url is None:
+                packs = (("signed mounts", None, "relay address unreadable"),)
             else:
-                items.extend(preview_check_items(canonical_agent, preview, target))
+                mounted = mounted_signed_servers(
+                    agent.source.spec, public_url, settings.mcp_identity.servers
+                )
+                packs = await signed_pack_facts(
+                    mounted,
+                    workspace=f"{tenant.platform}:{tenant.external_id}",
+                    identity=identity,
+                    seeded=is_builtin_agent(
+                        name=routing_name,
+                        metadata=agent.source.spec.metadata,
+                        default_agent_name=rt.deployment_default.agent_name,
+                    ),
+                )
+                configured = {server.name for server in settings.mcp_identity.servers}
+                packs += tuple(
+                    (server_name, None, "mounted server is unconfigured")
+                    for server_name in sorted(
+                        mounted_signed_server_names(agent.source.spec, public_url) - configured
+                    )
+                )
+            async with readonly() as session:
+                current = await current_backend_revision(session, tenant_id, agent.agent_id)
+                items = await check_backend(
+                    session,
+                    CheckContext(
+                        platform=tenant.platform,
+                        identity=identity,
+                        current=current,
+                        preview=preview,
+                        packs=packs,
+                        settings=settings,
+                    ),
+                    tenant_id=tenant_id,
+                    target=target,
+                )
             chosen = set(accept or ())
-            kinds = {item.kind for item in items if item.verdict == "breaks"}
-            if unknown := chosen - kinds:
+            allowed = {"watch", "private-job-create", "long-job-wake"}
+            broken = {item.kind for item in items if item.verdict == "breaks"}
+            if invalid := chosen - (allowed & broken):
                 raise typer.BadParameter(
-                    "--accept must name a broken kind in this check: " + ", ".join(sorted(unknown))
+                    "--accept must name an acceptable broken kind in this check: "
+                    + ", ".join(sorted(invalid))
                 )
             items = accepted_items(items, chosen)
-            claimed_items = [item for item in items if item.kind == "claimed_work"]
-            pending_items = [
-                item for item in items if item.kind in {"timer", "thread-timer", "pending_wake"}
-            ]
+            sections = {
+                section.name: [item.__dict__ for item in items if item.section == section.name]
+                for section in SECTIONS
+            }
+            notes = (
+                "Run backend set --dry-run to see capture losses; rehearse listed work on staging.",
+                "Skill uploads are checked with --upload-skills in the later change.",
+            )
             if as_json:
                 console.print(
                     json.dumps(
                         {
+                            "sections": sections,
                             "current_revision": current.model_dump(mode="json")
                             if current
                             else None,
-                            "current_settings": current_settings,
-                            "provider_mode": provider_mode,
-                            "items": [item.__dict__ for item in items],
-                            "claimed_work": [item.__dict__ for item in claimed_items],
-                            "pending_timers_and_wakes": [item.__dict__ for item in pending_items],
-                            "preview": preview.model_dump(mode="json") if preview else None,
+                            "preview": preview.model_dump(mode="json"),
+                            "notes": notes,
                         },
                         indent=2,
                     ),
@@ -1368,41 +1235,17 @@ def agents_backend_check_command(
                     soft_wrap=True,
                 )
             else:
-                console.print(
-                    "Current backend revision: "
-                    + (
-                        json.dumps(current.model_dump(mode="json"), sort_keys=True)
-                        if current
-                        else "none"
-                    ),
-                    markup=False,
-                )
-                console.print(
-                    "Current settings: " + json.dumps(current_settings, sort_keys=True),
-                    markup=False,
-                )
-                if provider_mode is not None:
-                    console.print(f"Provider mode: {provider_mode}", markup=False)
-                for item in items:
-                    if item.kind in {"claimed_work", "timer", "thread-timer", "pending_wake"}:
-                        continue
-                    console.print(
-                        f"{item.verdict}: {item.kind} {item.ref}: {item.reason}", markup=False
-                    )
-                console.print("Claimed work (blocks):", markup=False)
-                for item in claimed_items:
-                    console.print(
-                        f"{item.verdict}: {item.kind} {item.ref}: {item.reason}", markup=False
-                    )
-                console.print("Pending timers and wakes (unknown blocks):", markup=False)
-                for item in pending_items:
-                    console.print(
-                        f"{item.verdict}: {item.kind} {item.ref}: {item.reason}", markup=False
-                    )
-                console.print(
-                    f"Backend preview: {preview.model_dump_json() if preview else 'unknown'}",
-                    markup=False,
-                )
+                for section in SECTIONS:
+                    console.print(f"{section.name.replace('_', ' ').title()}:", markup=False)
+                    for item in items:
+                        if item.section == section.name:
+                            console.print(
+                                f"{item.verdict}: {item.kind} {item.ref}: {item.reason}"
+                                + (" Accepted for this check." if item.accepted else ""),
+                                markup=False,
+                            )
+                for note in notes:
+                    console.print(note, markup=False)
             if check_blocks(items):
                 raise typer.Exit(1)
 

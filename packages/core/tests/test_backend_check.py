@@ -10,15 +10,18 @@ import pytest
 from daimon.core._models import LongJobRecord, WorkflowRun, WorkflowStep
 from daimon.core.backend_check import (
     CheckContext,
+    CheckIdentity,
     accepted_items,
     check_backend,
     check_blocks,
+    complete_rows,
     signed_pack_facts,
 )
 from daimon.core.config import DoorServer, Settings
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_backends, mux_state, watches, workflows
+from daimon.core.stores.agent_rekey import open_agent_work
 from daimon.core.stores.domain import ContinuationReason
 from daimon.core.stores.routines import claim_due_fireable
 from daimon.core.stores.task_continuations import record_continuation
@@ -35,31 +38,61 @@ from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.profiles import PERSISTENT_WORKSPACE, backend_selection
 from mux.state.lease import Slot
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
-async def test_saved_routine_is_unknown_with_its_place_and_provider(
+def _context(
+    tenant_id: uuid.UUID,
+    *,
+    platform: str,
+    agent_id: str,
+    agent_name: str = "Agent One",
+    shared_mode: bool = False,
+    settings: Settings | None = None,
+    packs: tuple[tuple[str, bool | None, str | None], ...] = (),
+    now: datetime | None = None,
+) -> CheckContext:
+    del shared_mode
+    return CheckContext(
+        platform=platform,
+        identity=CheckIdentity.of(
+            tenant_id, routing_name=agent_name, agent_id=agent_id, names=(agent_name,)
+        ),
+        settings=settings,
+        packs=packs,
+        now=now,
+    )
+
+
+async def test_saved_routine_lists_its_place_and_provider(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session)
     row = await make_routine(db_session, tenant=tenant, agent_id="agent-1", agent_name="Agent One")
     items = await check_backend(
         db_session,
-        CheckContext(platform="discord", agent_id="agent-1", shared_mode=False),
+        _context(tenant.id, platform="discord", agent_id="agent-1", shared_mode=False),
         tenant_id=tenant.id,
-        agent="Agent One",
         target="gemini",
     )
     routine = next(item for item in items if item.kind == "routine" and item.ref == str(row.id))
-    assert routine.verdict == "unknown"
-    assert "1 routine in" in routine.reason
-    assert "Resolves to gemini" in routine.reason
-    assert "rehearse on staging" in routine.reason
-    assert check_blocks(items)
+    assert routine.verdict == "listed"
+    assert "None:None" in routine.reason
+    assert "after gemini" in routine.reason
+    assert "provider now" in routine.reason
     assert any(item.kind == "provider_storage" and item.verdict == "changes" for item in items)
 
 
-async def test_pending_timer_and_wake_are_unknown_with_due_time_and_place(
+def test_incomplete_claimed_read_cannot_say_none_or_be_accepted() -> None:
+    rows = complete_rows("claimed_work", [], complete=False)
+    assert [(item.verdict, item.reason) for item in rows] == [
+        ("unknown", "Read was incomplete; run again.")
+    ]
+    assert check_blocks(accepted_items(rows, {"claimed_work"}))
+
+
+async def test_pending_timer_and_wake_list_due_time_and_place(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session)
@@ -86,20 +119,18 @@ async def test_pending_timer_and_wake_are_unknown_with_due_time_and_place(
         )
     items = await check_backend(
         db_session,
-        CheckContext(platform="discord", agent_id="agent-1", shared_mode=False),
+        _context(tenant.id, platform="discord", agent_id="agent-1", shared_mode=False),
         tenant_id=tenant.id,
-        agent="Agent One",
         target="openai",
     )
-    pending = [item for item in items if item.kind in {"timer", "pending_wake"}]
+    pending = [item for item in items if item.section == "pending_wakes" and item.kind != "read"]
     assert len(pending) == 2
-    assert all(item.verdict == "unknown" for item in pending)
-    assert all("1 " in item.reason and "due " in item.reason for item in pending)
-    assert all("rehearse on staging" in item.reason for item in pending)
+    assert {item.verdict for item in pending} == {"listed", "breaks"}
+    assert all("provider at fire" in item.reason for item in pending)
     assert check_blocks(pending)
 
 
-async def test_watch_and_conversation_remain_unknown(
+async def test_watch_and_old_conversation_are_listed(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session)
@@ -115,6 +146,13 @@ async def test_watch_and_conversation_remain_unknown(
         account_id=principal.account_id,
         ma_session_id="session-bound",
         ma_agent_id="agent-1",
+    )
+    from daimon.core._models import ThreadSession
+
+    await db_session.execute(
+        update(ThreadSession)
+        .where(ThreadSession.id == thread.id)
+        .values(updated_at=datetime.now(UTC) - timedelta(days=30))
     )
     now = datetime.now(UTC)
     binding = ContinuationRequest(
@@ -139,22 +177,23 @@ async def test_watch_and_conversation_remain_unknown(
     )
     items = await check_backend(
         db_session,
-        CheckContext(
-            platform="discord", agent_id="agent-1", shared_mode=False, now=now + timedelta(days=2)
+        _context(
+            tenant.id,
+            platform="discord",
+            agent_id="agent-1",
+            shared_mode=False,
+            now=now + timedelta(days=2),
         ),
         tenant_id=tenant.id,
-        agent="Agent One",
         target="selfhosted",
     )
     watched = next(item for item in items if item.kind == "watch" and item.ref == str(watch.id))
-    assert watched.verdict == "unknown"
-    assert "Fired 0" in watched.reason and "past its end date" in watched.reason
-    assert "rehearse on staging" in watched.reason
-    conversation = next(
-        item for item in items if item.kind == "conversation" and item.ref == str(thread.id)
-    )
-    assert conversation.verdict == "unknown"
-    assert "rehearse on staging" in conversation.reason
+    assert watched.verdict == "listed"
+    assert "fired 0" in watched.reason and "past end date True" in watched.reason
+
+    conversation = next(item for item in items if item.kind == "conversation_count")
+    assert conversation.verdict == "listed"
+    assert "1 live conversations" in conversation.reason
 
 
 async def test_held_lease_and_claimed_routine_block(
@@ -192,18 +231,18 @@ async def test_held_lease_and_claimed_routine_block(
     await db_session.flush()
     items = await check_backend(
         db_session,
-        CheckContext(platform="discord", agent_id="agent-1", shared_mode=False),
+        _context(tenant.id, platform="discord", agent_id="agent-1", shared_mode=False),
         tenant_id=tenant.id,
-        agent="Agent One",
         target="gemini",
     )
     claimed = [item for item in items if item.kind == "claimed_work" and item.verdict == "breaks"]
     assert any(item.ref == str(routine.id) for item in claimed)
     assert any("thread_lease" in item.reason for item in claimed)
-    assert not check_blocks(accepted_items(claimed, {"claimed_work"}))
+    assert check_blocks(accepted_items(claimed, {"claimed_work"}))
+    assert await open_agent_work(db_session, tenant_id=tenant.id, agent_id="agent-1") >= 1
 
 
-async def test_hosted_binding_lease_blocks_while_thread_outcome_is_unknown(
+async def test_hosted_binding_lease_blocks_while_thread_is_listed(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session)
@@ -228,6 +267,15 @@ async def test_hosted_binding_lease_blocks_while_thread_outcome_is_unknown(
         ConfigRevision.create(channel, 1, backend_selection("openai")),
         origin="agent",
         agent_revision=revision,
+    )
+    await mux_state.put_config_revision(
+        db_session,
+        ConfigRevision.create(
+            ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id="unused"),
+            1,
+            backend_selection("openai"),
+        ),
+        origin="channel",
     )
     await mux_state.put_binding(
         db_session,
@@ -257,19 +305,19 @@ async def test_hosted_binding_lease_blocks_while_thread_outcome_is_unknown(
     await db_session.flush()
     items = await check_backend(
         db_session,
-        CheckContext(platform="discord", agent_id="agent-1", shared_mode=False),
+        _context(tenant.id, platform="discord", agent_id="agent-1", shared_mode=False),
         tenant_id=tenant.id,
-        agent="Agent One",
         target="gemini",
     )
-    assert any(item.kind == "thread_binding" and item.verdict == "unknown" for item in items)
+    assert any(item.kind == "thread_binding" and item.verdict == "listed" for item in items)
+    assert any(item.kind == "room_pin" and item.ref == "unused" for item in items)
     assert any(
         item.kind == "claimed_work" and item.verdict == "breaks" and "thread_lease" in item.reason
         for item in items
     )
 
 
-async def test_active_long_job_wake_is_unknown_on_every_provider(
+async def test_active_long_job_is_listed_on_every_provider(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session)
@@ -300,24 +348,21 @@ async def test_active_long_job_wake_is_unknown_on_every_provider(
     for target in ("anthropic", "openai", "gemini", "selfhosted"):
         items = await check_backend(
             db_session,
-            CheckContext(platform="discord", agent_id="agent-1", shared_mode=False),
+            _context(tenant.id, platform="discord", agent_id="agent-1", shared_mode=False),
             tenant_id=tenant.id,
-            agent="Agent One",
             target=target,
         )
-        found = next(
-            item for item in items if item.kind == "long-job-wake" and item.ref == str(job.id)
-        )
-        assert found.verdict == "unknown"
-        assert "room/thread" in found.reason and "rehearse on staging" in found.reason
+        found = next(item for item in items if item.kind == "long_job" and item.ref == str(job.id))
+        assert found.verdict == "listed"
+        assert "room/thread" in found.reason
 
 
 @pytest.mark.parametrize(
-    ("agent_choice", "spec_default", "checked_name"),
+    ("agent_choice", "spec_default", "checked_name", "step_word"),
     [
-        ("agent-one", "Agent One", "Agent One"),
-        (None, "Agent One", "Agent One"),
-        (None, None, "default"),
+        ("agent-one", "Agent One", "Agent One", "listed"),
+        (None, "Agent One", "Agent One", "breaks"),
+        (None, None, "default", "breaks"),
     ],
 )
 async def test_running_workflow_step_blocks_by_slug_or_default(
@@ -325,6 +370,7 @@ async def test_running_workflow_step_blocks_by_slug_or_default(
     agent_choice: str | None,
     spec_default: str | None,
     checked_name: str,
+    step_word: str,
 ) -> None:
     tenant = await make_tenant(db_session)
     owner = await make_account(db_session, tenant=tenant)
@@ -372,19 +418,26 @@ async def test_running_workflow_step_blocks_by_slug_or_default(
     )
     items = await check_backend(
         db_session,
-        CheckContext(platform="discord", agent_id="agent-1", shared_mode=False, settings=settings),
+        _context(
+            tenant.id,
+            platform="discord",
+            agent_id="agent-1",
+            agent_name=checked_name,
+            shared_mode=False,
+            settings=settings,
+        ),
         tenant_id=tenant.id,
-        agent=checked_name,
         target="gemini",
     )
     assert any(
         item.kind == "claimed_work" and item.ref == str(step.id) and item.verdict == "breaks"
         for item in items
     )
-    assert any(item.kind == "workflow_step" and item.verdict == "unknown" for item in items)
+    steps = [item for item in items if item.kind == "step"]
+    assert any(item.verdict == step_word for item in steps), steps
 
 
-async def test_signed_server_workspace_refusal_is_listed_as_unknown(
+async def test_signed_server_workspace_refusal_breaks(
     db_session: AsyncSession,
 ) -> None:
     door = DoorServer.model_validate(
@@ -402,19 +455,18 @@ async def test_signed_server_workspace_refusal_is_listed_as_unknown(
     facts = await signed_pack_facts(
         (door,),
         workspace="discord:here",
-        agent="Agent One",
-        agent_id=uuid.uuid4(),
-        relay_url="https://example.test/mcp",
+        identity=CheckIdentity.of(
+            uuid.uuid4(), routing_name="Agent One", agent_id="agent-1", names=("Agent One",)
+        ),
     )
     assert facts == (("records", False, "workspace_not_allowed"),)
     tenant = await make_tenant(db_session)
     items = await check_backend(
         db_session,
-        CheckContext(platform="discord", agent_id="agent-1", shared_mode=False, packs=facts),
+        _context(tenant.id, platform="discord", agent_id="agent-1", shared_mode=False, packs=facts),
         tenant_id=tenant.id,
-        agent="Agent One",
         target="gemini",
     )
-    pack = next(item for item in items if item.kind == "pack")
-    assert pack.verdict == "unknown"
-    assert "workspace_not_allowed" in pack.reason and "rehearse on staging" in pack.reason
+    pack = next(item for item in items if item.kind == "signed_server")
+    assert pack.verdict == "breaks"
+    assert "workspace_not_allowed" in pack.reason
