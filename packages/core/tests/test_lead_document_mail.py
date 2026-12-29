@@ -183,8 +183,8 @@ def _main_text(raw: str) -> str:
         ("missing_image", True),
         ("generic_image", False),
         ("unnamed_generic", True),
-        ("truncated", True),
-        ("corrupt", True),
+        ("truncated", False),
+        ("corrupt", False),
     ],
 )
 def test_pruned_part_rule_preserves_original_text(shape: str, counts: bool) -> None:
@@ -263,7 +263,7 @@ def test_pruned_part_rule_preserves_original_text(shape: str, counts: bool) -> N
         pytest.param(
             "Content-Type: multipart/report; report-type=delivery-status; boundary=report\n"
             "Content-Type: application/pdf",
-            True,
+            False,
             0,
             id="walked_report_with_conflicting_types",
         ),
@@ -563,10 +563,187 @@ def test_generated_plain_mime_exemption_invariant(
         assert not _part_counts_for_hold(facts, pruned=True)
 
 
+def _ordinary_mail(shape: str) -> str:
+    mail = EmailMessage()
+    mail["From"] = "Person <person@example.test>"
+    mail["To"] = "sales@example.test"
+    mail.set_content("Readable message")
+    if shape in {"python_alternative", "python_inline_signature"}:
+        mail.add_alternative("<p>Readable message</p>", subtype="html")
+        if shape == "python_inline_signature":
+            html = mail.get_payload()[1]
+            html.add_related(
+                b"PNG",
+                maintype="image",
+                subtype="png",
+                filename="company_signature_logo_high_resolution_2026.png",
+                disposition="inline",
+            )
+        return base64.urlsafe_b64encode(mail.as_bytes()).decode()
+    if shape == "python_document":
+        mail.add_attachment(b"PDF", maintype="application", subtype="pdf", filename="terms.pdf")
+        return base64.urlsafe_b64encode(mail.as_bytes()).decode()
+    if shape == "non_ascii_document":
+        mail.add_attachment(
+            b"PDF", maintype="application", subtype="pdf", filename="Vertrag_Müller.pdf"
+        )
+        return base64.urlsafe_b64encode(mail.as_bytes()).decode()
+
+    boundary = "ordinary_boundary_12345678901234567890"
+    fold = "\r\n\t" if shape.startswith("outlook_") else "\r\n "
+    child = ""
+    container = "multipart/mixed"
+    params = f';{fold}boundary="{boundary}"'
+    if shape in {"gmail_alternative", "outlook_alternative", "calendar_invitation"}:
+        container = "multipart/alternative"
+        second = (
+            "Content-Type: text/calendar\r\nContent-Disposition: inline\r\n\r\nBEGIN:VCALENDAR"
+            if shape == "calendar_invitation"
+            else "Content-Type: text/html\r\n\r\n<p>Readable copy</p>"
+        )
+        child = (
+            f"--{boundary}\r\nContent-Type: text/plain\r\n\r\nReadable copy\r\n"
+            f"--{boundary}\r\n{second}\r\n"
+        )
+    elif shape in {"gmail_related", "outlook_related"}:
+        container = "multipart/related"
+        child = (
+            f"--{boundary}\r\nContent-Type: text/html\r\n\r\n<p>Readable copy</p>\r\n"
+            f"--{boundary}\r\nContent-Type: image/png\r\n"
+            'Content-Disposition: inline; filename="image001.png"\r\n\r\nPNG\r\n'
+        )
+    elif shape == "delivery_report":
+        container = "multipart/report"
+        params = f'; report-type=delivery-status;{fold}boundary="{boundary}"'
+        child = (
+            f"--{boundary}\r\nContent-Type: text/plain\r\n\r\nDelivery details\r\n"
+            f"--{boundary}\r\nContent-Type: message/rfc822\r\n\r\n"
+            "From: Other <other@example.test>\r\n\r\nReturned message\r\n"
+        )
+    elif shape == "signed_mail":
+        container = "multipart/signed"
+        params = f';{fold}protocol="application/pkcs7-signature";{fold}boundary="{boundary}"'
+        child = (
+            f"--{boundary}\r\nContent-Type: text/plain\r\n\r\nReadable copy\r\n"
+            f"--{boundary}\r\nContent-Type: application/pkcs7-signature\r\n"
+            'Content-Disposition: attachment; filename="signature.p7s"\r\n\r\nSIGNATURE\r\n'
+        )
+    elif shape in {"trailing_semicolon", "outlook_image_details", "outlook_document_details"}:
+        content_type = "application/pdf" if shape == "outlook_document_details" else "image/png"
+        if shape == "trailing_semicolon":
+            content_type += ";"
+        name = "Mutual_NDA_2026.pdf" if shape == "outlook_document_details" else "logo.png"
+        disposition = f'inline; filename="{name}";'
+        if shape != "trailing_semicolon":
+            disposition += f' size=2048;{fold}creation-date="Mon, 29 Dec 2026 10:00:00 +0000"'
+        child = (
+            f"--{boundary}\r\nContent-Type: text/plain\r\n\r\nReadable copy\r\n"
+            f"--{boundary}\r\nContent-Type: {content_type}\r\n"
+            f"Content-Disposition: {disposition}\r\n\r\nUNREAD PART\r\n"
+        )
+    else:
+        raise AssertionError(shape)
+    raw = (
+        "From: Person <person@example.test>\r\nTo: sales@example.test\r\n"
+        f"MIME-Version: 1.0\r\nContent-Type: {container}{params}\r\n\r\n"
+        f"{child}--{boundary}--\r\n"
+    )
+    return base64.urlsafe_b64encode(raw.encode()).decode()
+
+
+@pytest.mark.parametrize(
+    ("shape", "held"),
+    [
+        ("python_alternative", False),
+        ("python_inline_signature", False),
+        ("gmail_alternative", False),
+        ("outlook_alternative", False),
+        ("gmail_related", False),
+        ("outlook_related", False),
+        ("delivery_report", False),
+        ("calendar_invitation", False),
+        ("signed_mail", False),
+        ("trailing_semicolon", False),
+        ("outlook_image_details", False),
+        ("outlook_document_details", True),
+        ("python_document", True),
+        ("non_ascii_document", True),
+    ],
+)
+def test_ordinary_mail_hold_corpus(shape: str, held: bool) -> None:
+    raw = _ordinary_mail(shape)
+    raw_bytes = base64.urlsafe_b64decode(raw)
+    if shape in {"python_alternative", "python_inline_signature"}:
+        assert b"Content-Type: multipart/alternative;\n " in raw_bytes
+    if shape == "python_inline_signature":
+        assert b"Content-Disposition: inline;\n " in raw_bytes
+    if shape.startswith("outlook_"):
+        assert b"\r\n\t" in raw_bytes
+    decoded = decode_email(raw)
+    assert decoded.text == _main_text(raw)
+    assert decoded.has_unread_part_to_hold is held
+    if shape == "non_ascii_document":
+        assert [(part.name, part.kind) for part in decoded.attachments] == [
+            ("Vertrag_Müller.pdf", "application/pdf")
+        ]
+    if shape == "outlook_document_details":
+        assert [(part.name, part.kind) for part in decoded.attachments] == [
+            ("Mutual_NDA_2026.pdf", "application/pdf")
+        ]
+
+
+@pytest.mark.parametrize(
+    ("value", "content_type", "expected"),
+    [
+        (
+            ' multipart/alternative;\r\n boundary="x" ',
+            True,
+            ("multipart/alternative", {"boundary": "x"}),
+        ),
+        (
+            'multipart/related;\r\n\tboundary="x"',
+            True,
+            ("multipart/related", {"boundary": "x"}),
+        ),
+        (
+            'multipart/report; report-type=delivery-status;\r\n boundary="x"',
+            True,
+            ("multipart/report", {"report-type": "delivery-status", "boundary": "x"}),
+        ),
+        (
+            'multipart/signed;\r\n protocol="application/pkcs7-signature";\r\n boundary="x"',
+            True,
+            ("multipart/signed", {"protocol": "application/pkcs7-signature", "boundary": "x"}),
+        ),
+        (
+            'inline; filename="logo.png"; size=2048;\r\n\tcreation-date="Mon, 29 Dec";',
+            False,
+            (
+                "inline",
+                {"filename": "logo.png", "size": "2048", "creation-date": "Mon, 29 Dec"},
+            ),
+        ),
+        ("image/\r\n png", True, None),
+        ('inline; filename="lo\r\n go.png"', False, None),
+        ('inline; (c) filename="logo.png"', False, None),
+    ],
+)
+def test_plain_mime_header_fold_and_limits(
+    value: str, content_type: bool, expected: tuple[str, dict[str, str]] | None
+) -> None:
+    assert _plain_mime_header(value, content_type=content_type) == expected
+
+
 _MESSAGE_NAMES = {"part", "child", "message_child", "message", "single", "mail"}
 _ALLOWED_MESSAGE_READS = {
     ("decode_email",): {"items", "get_all", "get"},
-    ("decode_email", "collect"): {"is_multipart", "get_payload", "get_content_charset"},
+    ("decode_email", "collect"): {
+        "is_multipart",
+        "get_payload",
+        "get_content_charset",
+        "get_content_type",
+    },
+    ("_part_display",): {"get_filename", "get_content_type"},
 }
 
 

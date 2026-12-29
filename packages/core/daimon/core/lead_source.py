@@ -42,25 +42,37 @@ _IGNORED_PART_TYPES: dict[str, tuple[str, ...]] = {
     "text/directory": (".vcf", ".vcard"),
 }
 
-# Only this small ASCII grammar can support an exemption. RFC comments, encoded
-# words, parameter continuations and folded values require interpretation by a
-# second parser, so they leave the part in doubt instead.
+# Only this small ASCII grammar can support an exemption. Ordinary folding is
+# whitespace around separators; comments, encoded words and parameter
+# continuations still require interpretation and leave the part in doubt.
 _MIME_TOKEN = r"[!#$%&'+.^_`|~0-9A-Za-z-]+"
 _MIME_PARAMETER_NAME = r"[!#$%&'+.^_`|~0-9A-Za-z-]+"
 _MIME_VALUE = rf'(?:{_MIME_TOKEN}|"[\x20-\x21\x23-\x5b\x5d-\x7e]*")'
-_MIME_PARAMETER = re.compile(rf"; ?(?P<name>{_MIME_PARAMETER_NAME})=(?P<value>{_MIME_VALUE})")
+_MIME_PARAMETER = re.compile(
+    rf"[ \t]*;[ \t]*(?P<name>{_MIME_PARAMETER_NAME})=(?P<value>{_MIME_VALUE})"
+)
 _PLAIN_CONTENT_TYPE = re.compile(
-    rf"(?P<base>{_MIME_TOKEN}/{_MIME_TOKEN})(?P<params>(?:{_MIME_PARAMETER.pattern})*)"
+    rf"[ \t]*(?P<base>{_MIME_TOKEN}/{_MIME_TOKEN})"
+    rf"(?P<params>(?:{_MIME_PARAMETER.pattern})*)[ \t]*;?[ \t]*"
 )
 _PLAIN_DISPOSITION = re.compile(
-    rf"(?P<base>{_MIME_TOKEN})(?P<params>(?:{_MIME_PARAMETER.pattern})*)"
+    rf"[ \t]*(?P<base>{_MIME_TOKEN})"
+    rf"(?P<params>(?:{_MIME_PARAMETER.pattern})*)[ \t]*;?[ \t]*"
 )
 
 
 def _plain_mime_header(value: str, *, content_type: bool) -> tuple[str, dict[str, str]] | None:
     """Return the complete plain header facts, or no exemption for its syntax."""
+    for fold in re.finditer(r"\r?\n[ \t]+", value):
+        before = value[: fold.start()].rstrip(" \t")
+        after = value[fold.end() :].lstrip(" \t")
+        if value[: fold.start()].count('"') % 2:
+            return None  # a quoted value cannot be folded into another value
+        if before and after and before[-1] != ";" and after[0] != ";":
+            return None  # folding within a token or value is not a separator
+    unfolded = re.sub(r"\r?\n[ \t]+", " ", value)
     pattern = _PLAIN_CONTENT_TYPE if content_type else _PLAIN_DISPOSITION
-    match = pattern.fullmatch(value)
+    match = pattern.fullmatch(unfolded)
     if match is None or "=?" in value:
         return None
     params: dict[str, str] = {}
@@ -99,13 +111,11 @@ class _PartHoldFacts:
     declared_type: str
     disposition: str
     report_type: str
-    effective_type: str
-    effective_disposition: str
     doubtful: bool
 
 
 def _part_hold_facts(part: Message) -> _PartHoldFacts:
-    """Read every arrived MIME header once for the hold and display metadata."""
+    """Read arrived MIME headers only when an unread part may be excused."""
     raw_headers = tuple((name.casefold(), value) for name, value in part.raw_items())
     content_types = tuple(value for name, value in raw_headers if name == "content-type")
     content_dispositions = tuple(
@@ -165,9 +175,16 @@ def _part_hold_facts(part: Message) -> _PartHoldFacts:
         declared_type=declared_type,
         disposition=disposition,
         report_type=report_type,
-        effective_type=effective_type,
-        effective_disposition=effective_disposition,
         doubtful=doubtful,
+    )
+
+
+def _part_display(part: Message) -> EmailAttachment:
+    """Use the library's decoded name for the step, regardless of excuse syntax."""
+    name = part.get_filename()
+    return EmailAttachment(
+        name=" ".join(str(name).split())[:255] if name else None,
+        kind=part.get_content_type(),
     )
 
 
@@ -232,70 +249,62 @@ def decode_email(raw: str) -> EmailEvidence:
     parts: list[str] = []
     attachments: list[EmailAttachment] = []
 
-    doubtful = False
+    unwalkable = False
 
-    def attachment(facts: _PartHoldFacts) -> bool:
+    def attachment(part: Message, facts: _PartHoldFacts) -> bool:
         counts = _part_counts_for_hold(facts, pruned=True)
-        name = facts.names[0] if facts.names else None
-        item = EmailAttachment(
-            name=" ".join(str(name).split())[:255] if name else None,
-            kind=facts.effective_type,
-        )
-        attachments.append(item)
+        attachments.append(_part_display(part))
         return counts
 
-    def collect(part: Message) -> tuple[bool, bool, _PartHoldFacts]:
-        nonlocal doubtful
+    def collect(part: Message) -> tuple[bool, bool, _PartHoldFacts | None]:
+        nonlocal unwalkable
         # Attachment containers prune their whole subtree, including forwarded
         # bodies whose descendants have no disposition or filename themselves.
         if _pruned_from_text(part):
             facts = _part_hold_facts(part)
-            doubtful |= facts.doubtful
-            return False, attachment(facts), facts
+            return False, attachment(part, facts), facts
         if part.is_multipart():
-            facts = _part_hold_facts(part)
-            doubtful |= facts.doubtful
             # Message.is_multipart() means its payload is a list. Visit each child
             # once, even when its report or alternative context excludes a hold.
             children = cast("list[object]", part.get_payload())
-            results: list[tuple[_PartHoldFacts, bool, bool]] = []
+            results: list[tuple[_PartHoldFacts | None, bool, bool]] = []
             for child in children:
                 if isinstance(child, Message):
                     message_child = cast("Message[Any, Any]", child)
                     read, counts, child_facts = collect(message_child)
                     results.append((child_facts, read, counts))
                 else:
-                    doubtful = True
+                    unwalkable = True
             read_any = any(read for _, read, _ in results)
-            if facts.declared_type == "multipart/alternative" and read_any:
-                child_counts = any(
-                    counts
-                    and not (
-                        not child_facts.doubtful
-                        and child_facts.declared_type.startswith("text/")
-                        and not child_facts.names
-                        and child_facts.disposition in {"", "inline"}
+            child_counts = any(counts for _, _, counts in results)
+            if child_counts and read_any and part.get_content_type() == "multipart/alternative":
+                facts = _part_hold_facts(part)  # only this container can excuse an alternative
+                if not facts.doubtful and facts.declared_type == "multipart/alternative":
+                    child_counts = any(
+                        counts
+                        and not (
+                            child_facts is not None
+                            and not child_facts.doubtful
+                            and child_facts.declared_type.startswith("text/")
+                            and not child_facts.names
+                            and child_facts.disposition in {"", "inline"}
+                        )
+                        for child_facts, _, counts in results
                     )
-                    for child_facts, _, counts in results
-                )
-            else:
-                child_counts = any(counts for _, _, counts in results)
-            return (
-                read_any,
-                _part_counts_for_hold(facts, pruned=False, child_counts=child_counts),
-                facts,
-            )
+            if child_counts and part.get_content_type() == "multipart/report":
+                facts = _part_hold_facts(part)  # only a walked report can excuse its children
+                child_counts = _part_counts_for_hold(facts, pruned=False, child_counts=True)
+            return read_any, child_counts, None
         payload = part.get_payload(decode=True)
-        facts = _part_hold_facts(part)  # decoding can reveal corrupt transfer encoding
-        doubtful |= facts.doubtful
         if not isinstance(payload, bytes):
-            return False, attachment(facts), facts
+            facts = _part_hold_facts(part)  # this payload was absent from the text
+            return False, attachment(part, facts), facts
         try:
             text = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
         except LookupError:  # a charset Python does not know: read it as UTF-8
             text = payload.decode("utf-8", errors="replace")
         parts.append(text)
-        return bool(text.strip()), facts.doubtful, facts
+        return bool(text.strip()), False, None
 
     _, countable, _ = collect(message)
     recipients = frozenset(
@@ -313,7 +322,7 @@ def decode_email(raw: str) -> EmailEvidence:
         text=headers + "\n\n" + "\n\n".join(parts),
         recipients=recipients,
         attachments=tuple(attachments),
-        has_unread_part_to_hold=countable or doubtful,
+        has_unread_part_to_hold=countable or unwalkable,
         sender_name=" ".join(sender_name.split()),
         sender_address=sender_address.casefold(),
         subject=" ".join(str(message.get("Subject", "")).split()),
