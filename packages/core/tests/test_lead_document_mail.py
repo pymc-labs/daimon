@@ -12,7 +12,7 @@ import httpx
 import pytest
 from daimon.core.lead_intake import IntakeConfig, LeadSource, LeadSourceKind
 from daimon.core.lead_intake_ports import HttpIntakePorts
-from daimon.core.lead_source import EmailAttachment, decode_email
+from daimon.core.lead_source import _part_counts_for_hold, decode_email
 
 
 def _mail(shape: str) -> str:
@@ -159,7 +159,7 @@ def _main_text(raw: str) -> str:
         ("name_disagrees", True),
         ("unwalkable", True),
         ("report_delivery_status", False),
-        ("report_named_delivery_status", False),
+        ("report_named_delivery_status", True),
         ("report_disposition_notification", False),
         ("report_feedback_report", True),
         ("alternative_amp", False),
@@ -196,21 +196,109 @@ def test_pruned_part_rule_preserves_original_text(shape: str, counts: bool) -> N
         assert "%%%bad%%%" not in decoded.text
 
 
+@pytest.mark.parametrize(
+    ("part_headers", "counts", "attachment_count"),
+    [
+        pytest.param(
+            "Content-Type: multipart/report; report-type=delivery-status; boundary=report\n"
+            'Content-Disposition: attachment; filename="bounce.eml"',
+            True,
+            1,
+            id="attached_delivery_report",
+        ),
+        pytest.param(
+            "Content-Type: multipart/report; report-type=disposition-notification; "
+            'boundary=report; name="contract.pdf"',
+            True,
+            1,
+            id="named_read_receipt",
+        ),
+        pytest.param(
+            "Content-Type: application/octet-stream\nContent-Disposition: attachment; "
+            f'filename="{"a" * 251}.png.pdf"',
+            True,
+            1,
+            id="long_document_name",
+        ),
+        pytest.param(
+            "Content-Type: application/octet-stream\nContent-Disposition: attachment; "
+            f'filename="{"a" * 252}.png"',
+            False,
+            1,
+            id="long_image_name",
+        ),
+        pytest.param(
+            'Content-Type: application/octet-stream; name="contract.pdf"\n'
+            'Content-Disposition: attachment; filename="photo.png"',
+            True,
+            1,
+            id="two_conflicting_names",
+        ),
+        pytest.param(
+            "Content-Type: application/octet-stream\n"
+            'Content-Disposition: attachment; filename="photo.png"\n'
+            'Content-Disposition: attachment; filename="contract.pdf"',
+            True,
+            1,
+            id="repeated_name_headers",
+        ),
+        pytest.param(
+            "Content-Type: image/png\nContent-Type: application/pdf\n"
+            'Content-Disposition: attachment; filename="photo.png"',
+            True,
+            1,
+            id="conflicting_declared_types",
+        ),
+        pytest.param(
+            "Content-Type: multipart/report; report-type=delivery-status; boundary=report\n"
+            "Content-Type: application/pdf",
+            True,
+            0,
+            id="walked_report_with_conflicting_types",
+        ),
+    ],
+)
+def test_hold_uses_complete_arrived_part_facts(
+    part_headers: str, counts: bool, attachment_count: int
+) -> None:
+    raw = (
+        "From: Person <person@example.test>\nTo: sales@example.test\n"
+        "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=outer\n\n"
+        "--outer\nContent-Type: text/plain\n\nReadable message\n"
+        f"--outer\n{part_headers}\n\n"
+        "--report\nContent-Type: text/plain\n\nReturned message\n--report--\n"
+        "--outer--\n"
+    )
+    encoded = base64.urlsafe_b64encode(raw.encode()).decode()
+    decoded = decode_email(encoded)
+    assert decoded.text == _main_text(encoded)
+    assert decoded.has_unread_part_to_hold is counts
+    assert len(decoded.attachments) == attachment_count
+    if decoded.attachments:
+        assert len(decoded.attachments[0].name or "") <= 255
+
+
 def test_every_ignored_type_and_suffix_pair_is_consistent() -> None:
     from daimon.core.lead_source import _IGNORED_PART_TYPES
 
-    assert not EmailAttachment(name="invite.ical", kind="text/calendar").counts_for_hold
+    def counts(kind: str, name: str | None) -> bool:
+        part = EmailMessage()
+        if kind:
+            part["Content-Type"] = kind
+        if name is not None:
+            part["Content-Disposition"] = f'attachment; filename="{name}"'
+        return _part_counts_for_hold(part, pruned=True)
+
+    assert not counts("text/calendar", "invite.ical")
     for kind, suffixes in _IGNORED_PART_TYPES.items():
-        assert not EmailAttachment(name=None, kind=kind).counts_for_hold
-        assert EmailAttachment(name="file.pdf", kind=kind).counts_for_hold
+        assert not counts(kind, None)
+        assert counts(kind, "file.pdf")
         for suffix in suffixes:
-            assert not EmailAttachment(name=f"file{suffix}", kind=kind).counts_for_hold
-            assert not EmailAttachment(
-                name=f"file{suffix}", kind="application/octet-stream"
-            ).counts_for_hold
-            assert not EmailAttachment(name=f"file{suffix}", kind="").counts_for_hold
-            assert EmailAttachment(name=f"file{suffix}", kind="application/pdf").counts_for_hold
-    assert EmailAttachment(name=None, kind="application/octet-stream").counts_for_hold
+            assert not counts(kind, f"file{suffix}")
+            assert not counts("application/octet-stream", f"file{suffix}")
+            assert not counts("", f"file{suffix}")
+            assert counts("application/pdf", f"file{suffix}")
+    assert counts("application/octet-stream", None)
 
 
 @pytest.mark.parametrize("shape", ["long_pdf", "forwarded_pdf", "unwalkable"])

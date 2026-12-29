@@ -7,6 +7,7 @@ import contextlib
 import json
 from collections.abc import AsyncIterator, Sized
 from datetime import UTC, datetime, timedelta
+from email.message import EmailMessage
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -62,7 +63,7 @@ from daimon.core.lead_intake_service import (
     SubmitRefused,
     VerifiedSource,
 )
-from daimon.core.lead_source import EmailAttachment
+from daimon.core.lead_source import EmailAttachment, _part_counts_for_hold
 from daimon.core.membership import Membership
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.lead_intake import IntakeStore, erase_actor, routine_execution
@@ -1953,10 +1954,16 @@ async def test_other_mail_with_an_unread_part_uses_existing_hold_only_if_archive
         ) -> VerifiedSource:
             verified = await super().source(config, source, actor_id)
             items = (EmailAttachment(name=name, kind=kind),) if kind else ()
+            part = EmailMessage()
+            if kind:
+                part["Content-Type"] = kind
+            if name:
+                part["Content-Disposition"] = f'attachment; filename="{name}"'
             return verified.model_copy(
                 update={
                     "attachments": items,
-                    "has_unread_part_to_hold": any(item.counts_for_hold for item in items),
+                    "has_unread_part_to_hold": bool(kind)
+                    and _part_counts_for_hold(part, pruned=True),
                 }
             )
 

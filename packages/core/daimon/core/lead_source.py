@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from email import policy
 from email.message import Message
 from email.parser import BytesParser
-from email.utils import getaddresses, parseaddr
+from email.utils import collapse_rfc2231_value, getaddresses, parseaddr
 from typing import Any, cast
 
 #: Senders of the mail provider's own notices about the mailbox's account: security alerts,
@@ -48,20 +48,6 @@ class EmailAttachment:
     name: str | None
     kind: str
 
-    @property
-    def counts_for_hold(self) -> bool:
-        """Ignore a listed type with a matching suffix, or a generic type with one."""
-        kind = self.kind.casefold()
-        name = (self.name or "").casefold()
-        if kind in {"", "application/octet-stream"}:
-            return not name or not any(
-                name.endswith(suffix)
-                for suffixes in _IGNORED_PART_TYPES.values()
-                for suffix in suffixes
-            )
-        suffixes = _IGNORED_PART_TYPES.get(kind)
-        return suffixes is None or bool(name and not name.endswith(suffixes))
-
 
 def _pruned_from_text(part: Message) -> bool:
     """The decoder and hold rule share this boundary; pruned content is never read."""
@@ -79,6 +65,44 @@ def _ignored_report(part: Message) -> bool:
     return part.get_content_type() == "multipart/report" and str(
         part.get_param("report-type") or ""
     ).casefold() in {"delivery-status", "disposition-notification"}
+
+
+def _part_counts_for_hold(part: Message, *, pruned: bool, child_counts: bool = False) -> bool:
+    """Decide from the complete MIME facts, before shortening names for display."""
+    declared = part.get_all("Content-Type", [])
+    if len(declared) > 1:
+        return True  # conflicting declarations cannot establish an ignored type
+    if not pruned:
+        return child_counts and not _ignored_report(part)
+
+    kind = str(declared[0]).partition(";")[0].strip().casefold() if declared else ""
+    names = tuple(
+        collapse_rfc2231_value(value).casefold()
+        for header, parameter in (
+            ("content-disposition", "filename"),
+            ("content-type", "name"),
+        )
+        for header_value in part.get_all(header, [])
+        for key, value in _single_header_params(header, str(header_value))
+        if key.casefold() == parameter and value
+    )
+    if kind in {"", "application/octet-stream"}:
+        return not names or any(
+            not any(
+                name.endswith(suffix)
+                for suffixes in _IGNORED_PART_TYPES.values()
+                for suffix in suffixes
+            )
+            for name in names
+        )
+    suffixes = _IGNORED_PART_TYPES.get(kind)
+    return suffixes is None or any(not name.endswith(suffixes) for name in names)
+
+
+def _single_header_params(header: str, value: str) -> list[tuple[str, Any]]:
+    single = Message()
+    single[header] = value
+    return single.get_params(header=header) or []
 
 
 @dataclass(frozen=True)
@@ -117,13 +141,14 @@ def decode_email(raw: str) -> EmailEvidence:
     doubtful = False
 
     def attachment(part: Message) -> bool:
+        counts = _part_counts_for_hold(part, pruned=True)
         name = part.get_filename() or part.get_param("name")
         item = EmailAttachment(
             name=" ".join(str(name).split())[:255] if name else None,
             kind=part.get_content_type() if part.get("Content-Type") is not None else "",
         )
         attachments.append(item)
-        return item.counts_for_hold
+        return counts
 
     def collect(part: Message) -> tuple[bool, bool]:
         nonlocal doubtful
@@ -132,8 +157,7 @@ def decode_email(raw: str) -> EmailEvidence:
         # Attachment containers prune their whole subtree, including forwarded
         # bodies whose descendants have no disposition or filename themselves.
         if _pruned_from_text(part):
-            counts = attachment(part)
-            return False, counts and not _ignored_report(part)
+            return False, attachment(part)
         if part.is_multipart():
             # Message.is_multipart() means its payload is a list. Visit each child
             # once, even when its report or alternative context excludes a hold.
@@ -147,10 +171,8 @@ def decode_email(raw: str) -> EmailEvidence:
                 else:
                     doubtful = True
             read_any = any(read for _, read, _ in results)
-            if _ignored_report(part):
-                return read_any, False
             if part.get_content_type() == "multipart/alternative" and read_any:
-                return read_any, any(
+                child_counts = any(
                     counts
                     and not (
                         child.get_content_maintype() == "text"
@@ -159,7 +181,9 @@ def decode_email(raw: str) -> EmailEvidence:
                     )
                     for child, _, counts in results
                 )
-            return read_any, any(counts for _, _, counts in results)
+            else:
+                child_counts = any(counts for _, _, counts in results)
+            return read_any, _part_counts_for_hold(part, pruned=False, child_counts=child_counts)
         payload = part.get_payload(decode=True)
         if part.defects:
             doubtful = True  # decoding can reveal corrupt transfer encoding
