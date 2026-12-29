@@ -180,7 +180,7 @@ async def run_private_change(
             if not apply:
                 await session.rollback()
         if json_output:
-            console.print(json.dumps(result))
+            console.print(json.dumps(result), soft_wrap=True, highlight=False, markup=False)
         else:
             action = "Applied" if apply else "Would apply"
             console.print(
@@ -250,9 +250,7 @@ async def run_enabled_change(
             before = await get_routine(session, routine_id, tenant_id=tenant_id)
             if before is None:
                 raise UserFacingError(f"{routine_id}: routine does not exist in the selected team.")
-            if before.enabled == enabled:
-                after = before
-            elif enabled:
+            if enabled:
                 after = await resume_routine(
                     session,
                     routine_id,
@@ -268,7 +266,9 @@ async def run_enabled_change(
                     expected_updated_at=before.updated_at,
                 )
             assert after is not None
-            changed = before.enabled != after.enabled
+            changed = before.enabled != after.enabled or (
+                before.handback_paused_at != after.handback_paused_at
+            )
             if not apply:
                 await session.rollback()
         console.print(

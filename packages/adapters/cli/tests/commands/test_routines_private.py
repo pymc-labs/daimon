@@ -5,17 +5,19 @@ from __future__ import annotations
 import ast
 import json
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 
 import pytest
 from daimon.adapters.cli.commands.routines import run_enabled_change, run_private_change
 from daimon.adapters.cli.main import app
-from daimon.core.errors import UserFacingError
+from daimon.core.errors import StoreError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.private_job_words import PRIVATE_PROVIDER_REFUSAL, private_destination_refusal
+from daimon.core.routine_move import routine_rollback_document
 from daimon.core.stores import agent_backends
+from daimon.core.stores.routine_move import pause_for_handback
 from daimon.core.stores.routines import PrivateRequester, get_routine, record_result, update_routine
 from daimon.core.stores.security_audit import list_events
 from daimon.testing.builders import new_routine
@@ -28,7 +30,7 @@ from ..harness import build_cli_runtime
 OWNER = "123456789012345678"
 
 
-async def _row(db_session_factory, *, destination_kind="dm", tenant=None):
+async def _row(db_session_factory, *, destination_kind="dm", tenant=None, source_routine_id=None):
     async with db_session_factory.begin() as session:
         if tenant is None:
             tenant = await make_tenant(session, platform="discord")
@@ -37,18 +39,19 @@ async def _row(db_session_factory, *, destination_kind="dm", tenant=None):
             tenant,
             created_by_user_id=OWNER,
             destination_kind=destination_kind,
+            source_routine_id=source_routine_id,
             **({"destination_id": "456789012345678901"} if destination_kind == "channel" else {}),
         )
     return tenant, row
 
 
 async def _switch(
-    db_session_factory, row, *, private, apply=True, json_output=False, tenant_id=None
+    db_session_factory, row, *, private, apply=True, json_output=False, tenant_id=None, width=200
 ):
     output = StringIO()
     await run_private_change(
         rt=build_cli_runtime(db_session_factory),
-        console=Console(file=output, width=200),
+        console=Console(file=output, width=width),
         tenant_id=tenant_id or row.tenant_id,
         routine_id=row.id,
         private=private,
@@ -111,6 +114,70 @@ async def test_private_dry_run_writes_nothing_and_json_reports_preview(db_sessio
         ]
     assert after is not None and after.model_dump() == row.model_dump()
     assert audits == []
+
+
+async def test_private_json_is_one_line_at_phone_width(db_session_factory):
+    tenant, row = await _row(db_session_factory)
+    output = await _switch(
+        db_session_factory, row, private=True, apply=False, json_output=True, width=24
+    )
+    assert len(output.splitlines()) == 1
+    assert json.loads(output)["tenant"] == str(tenant.id)
+
+
+@pytest.mark.parametrize(
+    "other_edit",
+    [
+        {"trigger_message": "different"},
+        {"cron_expr": "0 1 * * *"},
+        {"agent_id": "other"},
+        {"destination_kind": "channel"},
+        {"enabled": False},
+        {"clear_destination": True},
+        {"next_fire_at": datetime(2030, 1, 1, tzinfo=UTC)},
+        {"edited_by": "987654321098765432"},
+    ],
+)
+async def test_operator_store_request_changes_only_private(db_session_factory, other_edit):
+    tenant, row = await _row(db_session_factory)
+    with pytest.raises(StoreError, match="operator can change only private delivery"):
+        async with db_session_factory.begin() as session:
+            await update_routine(
+                session,
+                row.id,
+                tenant_id=tenant.id,
+                private=True,
+                private_asking=PrivateRequester("operator", "testuser"),
+                **other_edit,
+            )
+    async with db_session_factory() as session:
+        saved = await get_routine(session, row.id, tenant_id=tenant.id)
+        events = await list_events(session, tenant_id=tenant.id, tool_name="routines")
+    assert saved is not None and saved.model_dump() == row.model_dump()
+    assert not [event for event in events if event.operation == "operator_private"]
+
+
+async def test_operator_cannot_audit_on_after_a_mixed_edit_demotes_private(db_session_factory):
+    tenant, row = await _row(db_session_factory)
+    await _switch(db_session_factory, row, private=True)
+    with pytest.raises(StoreError, match="operator can change only private delivery"):
+        async with db_session_factory.begin() as session:
+            await update_routine(
+                session,
+                row.id,
+                tenant_id=tenant.id,
+                private=True,
+                trigger_message="different",
+                edited_by="987654321098765432",
+                private_asking=PrivateRequester("operator", "testuser"),
+            )
+    async with db_session_factory() as session:
+        saved = await get_routine(session, row.id, tenant_id=tenant.id)
+        events = await list_events(session, tenant_id=tenant.id, tool_name="routines")
+    assert saved is not None and saved.private
+    assert [
+        (event.operation, event.reason) for event in events if event.operation == "operator_private"
+    ] == [("operator_private", "on")]
 
 
 @pytest.mark.parametrize("kind", ["channel", "missing", "foreign"])
@@ -221,6 +288,77 @@ async def test_enable_disable_use_the_web_store_switch_and_preview(db_session_fa
         else:
             assert current.next_fire_at is not None
     assert "Dry run: nothing written." in output.getvalue()
+
+
+async def test_disable_clears_an_existing_handback_before_rollback(db_session_factory):
+    source_id = uuid.uuid4()
+    tenant, row = await _row(db_session_factory, source_routine_id=source_id)
+    now = datetime.now(UTC)
+    async with db_session_factory.begin() as session:
+        await pause_for_handback(
+            session, tenant_id=tenant.id, source_routine_ids=[source_id], now=now, apply=True
+        )
+    async with db_session_factory() as session:
+        paused = await get_routine(session, row.id, tenant_id=tenant.id)
+    assert paused is not None and not paused.enabled and paused.handback_enabled
+    assert routine_rollback_document([paused], exported_at=now)["routines"][0]["enabled"]
+    await run_enabled_change(
+        rt=build_cli_runtime(db_session_factory),
+        console=Console(file=StringIO()),
+        tenant_id=tenant.id,
+        routine_id=row.id,
+        enabled=False,
+        apply=True,
+    )
+    async with db_session_factory() as session:
+        disabled = await get_routine(session, row.id, tenant_id=tenant.id)
+    assert disabled is not None and disabled.handback_paused_at is None
+    assert (
+        routine_rollback_document([disabled], exported_at=now + timedelta(seconds=1))["routines"][
+            0
+        ]["enabled"]
+        is False
+    )
+
+
+async def test_enable_clears_an_existing_handback_before_rollback(db_session_factory):
+    source_id = uuid.uuid4()
+    tenant, row = await _row(db_session_factory, source_routine_id=source_id)
+    now = datetime.now(UTC)
+    async with db_session_factory.begin() as session:
+        await pause_for_handback(
+            session, tenant_id=tenant.id, source_routine_ids=[source_id], now=now, apply=True
+        )
+    await run_enabled_change(
+        rt=build_cli_runtime(db_session_factory),
+        console=Console(file=StringIO()),
+        tenant_id=tenant.id,
+        routine_id=row.id,
+        enabled=True,
+        apply=True,
+    )
+    async with db_session_factory() as session:
+        enabled = await get_routine(session, row.id, tenant_id=tenant.id)
+    assert enabled is not None and enabled.enabled and enabled.handback_paused_at is None
+    assert (
+        routine_rollback_document([enabled], exported_at=now + timedelta(seconds=1))["routines"][0][
+            "enabled"
+        ]
+        is True
+    )
+
+
+async def test_enable_an_already_enabled_job_uses_the_web_refusal(db_session_factory):
+    tenant, row = await _row(db_session_factory)
+    with pytest.raises(UserFacingError, match="already on"):
+        await run_enabled_change(
+            rt=build_cli_runtime(db_session_factory),
+            console=Console(file=StringIO()),
+            tenant_id=tenant.id,
+            routine_id=row.id,
+            enabled=True,
+            apply=True,
+        )
 
 
 def test_private_cli_requires_one_direction_and_exposes_job_switches():

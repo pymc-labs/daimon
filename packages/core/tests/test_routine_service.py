@@ -15,6 +15,7 @@ from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.private_job import tools_digest
+from daimon.core.private_job_words import PRIVATE_OWNER_REFUSAL
 from daimon.core.routine_approval import private_run, revision_now
 from daimon.core.routine_service import (
     NOT_FOUND,
@@ -42,7 +43,7 @@ from daimon.core.stores.domain import RoutineDestinationKind
 from daimon.core.stores.lead_intake import record_tools_digest
 from daimon.core.stores.routines import claim_due_fireable
 from daimon.core.turn_hold import TurnHold
-from daimon.testing.builders import new_routine_execution
+from daimon.testing.builders import new_routine, new_routine_execution
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.contracts.config import BackendConfig
@@ -215,6 +216,57 @@ async def test_owner_switches_private_job_and_bad_changes_are_refused(
     )
     assert not shared_again.private
     assert shared_again.destination_kind == "channel"
+
+
+@pytest.mark.parametrize("private", [True, False])
+async def test_chat_admin_private_switch_refuses_before_destination_or_agent_lookup(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    private: bool,
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    row = await new_routine(
+        db_session,
+        tenant,
+        created_by_user_id="42",
+        agent_id="ag_daimon",
+        destination_kind="dm",
+    )
+    await db_session.commit()
+    lookups: list[str] = []
+
+    async def destination(*_args: object) -> Placement:
+        lookups.append("destination")
+        return Placement(channel_id="123")
+
+    router = MARouter()
+
+    def agents(_req: object, _match: object) -> object:
+        lookups.append("agent")
+        return list_response([])
+
+    router.add("GET", r"/v1/agents", agents)
+    env = _env(
+        committing_sessionmaker,
+        tenant.id,
+        resolve_destination=destination,
+        anthropic=build_fake_anthropic(router.dispatch),
+    )
+    admin = replace(_caller(tenant.id, "43", admin=True), platform="discord")
+    with pytest.raises(RoutineRefused) as refused:
+        await update_routine(
+            env,
+            admin,
+            row.id,
+            RoutineChange(
+                private=private,
+                destination_kind="channel",
+                destination_id="123",
+                agent_name="other",
+            ),
+        )
+    assert str(refused.value) == PRIVATE_OWNER_REFUSAL
+    assert lookups == []
 
 
 async def test_private_job_refuses_an_agent_on_another_provider(

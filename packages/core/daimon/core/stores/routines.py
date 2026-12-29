@@ -75,6 +75,15 @@ class PrivateRequester:
     attended_owner: bool = False
 
 
+def require_private_requester(requester: PrivateRequester, *, owner: str | None) -> None:
+    """Authorize a private switch by its owner in chat or the deployment operator."""
+    if requester.kind == "owner":
+        if not requester.attended_owner or owner is None or requester.identity != owner:
+            raise StoreError(PRIVATE_OWNER_REFUSAL)
+    elif requester.kind != "operator" or not requester.identity.strip():
+        raise StoreError("Set cli.local_user, the operator's name. Nothing was changed.")
+
+
 def _captured_routine(row: RoutineRow) -> ColumnElement[bool]:
     """The same owner, destination and configuration revision as the fire.
 
@@ -385,15 +394,31 @@ async def update_routine(
     if private is not None:
         if private_asking is None:
             raise StoreError("A private change needs an authenticated requester.")
-        if private_asking.kind == "owner":
-            if (
-                not private_asking.attended_owner
-                or current.created_by_user_id is None
-                or private_asking.identity != current.created_by_user_id
-            ):
-                raise StoreError(PRIVATE_OWNER_REFUSAL)
-        elif private_asking.kind != "operator" or not private_asking.identity.strip():
-            raise StoreError("Set cli.local_user, the operator's name. Nothing was changed.")
+        require_private_requester(private_asking, owner=current.created_by_user_id)
+    operator_asked = private_asking is not None and private_asking.kind == "operator"
+    if operator_asked and (
+        private is None
+        or clear_destination
+        or edited_by != "unknown"
+        or any(
+            value is not None
+            for value in (
+                cron_expr,
+                timezone_,
+                trigger_message,
+                enabled,
+                catch_up_policy,
+                agent_id,
+                agent_name,
+                name,
+                next_fire_at,
+                destination_kind,
+                destination_id,
+                channel_id,
+            )
+        )
+    ):
+        raise StoreError("An operator can change only private delivery in this call.")
     values: dict[str, str | bool | datetime | None] = {}
     if clear_destination:
         if destination_kind is not None or destination_id is not None:
@@ -437,7 +462,11 @@ async def update_routine(
         return current
 
     changed = await _save_routine_edit(session, current, values, edited_by=edited_by)
-    if "private" in values and private_asking is not None and private_asking.kind == "operator":
+    if (
+        current.private != changed.private
+        and private_asking is not None
+        and private_asking.kind == "operator"
+    ):
         tenant = await session.get(Tenant, tenant_id)
         if tenant is None:
             raise StoreError("Routine tenant no longer exists.")
@@ -453,7 +482,7 @@ async def update_routine(
             tool_name="routines",
             operation="operator_private",
             outcome="allowed",
-            reason="on" if private else "off",
+            reason="on" if changed.private else "off",
             turn_ref=f"routine:{routine_id}",
         )
     return changed

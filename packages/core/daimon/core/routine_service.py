@@ -31,7 +31,7 @@ from daimon.core.errors import RoutineMoved, StoreError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.permissions import any_agent_rules, any_own_readers, home_of, limiting_ids_at
 from daimon.core.private_job import private_destination_refusal
-from daimon.core.private_job_words import PRIVATE_OWNER_REFUSAL, private_platform_refusal
+from daimon.core.private_job_words import private_platform_refusal
 from daimon.core.routine_delivery import destination_shape_error
 from daimon.core.routines import routine_for_reader
 from daimon.core.rule_views import RuleViewer, routine_destination_channel
@@ -554,11 +554,6 @@ def _store_refusal(err: StoreError) -> RoutineRefused:
     return RoutineRefused(str(err))
 
 
-def _private_owner(caller: RoutineCaller, owner: str | None) -> None:
-    if not caller.attended_owner or owner is None or caller.user_id != owner:
-        raise RoutineRefused(PRIVATE_OWNER_REFUSAL)
-
-
 def _private_save(
     *,
     owner: str | None,
@@ -575,7 +570,13 @@ async def create_routine(env: RoutineEnv, caller: RoutineCaller, new: NewRoutine
     if caller.user_id is None:
         raise RoutineRefused("creating a routine requires a platform user identity")
     if new.private:
-        _private_owner(caller, caller.user_id)
+        try:
+            routines_store.require_private_requester(
+                routines_store.PrivateRequester("owner", caller.user_id, caller.attended_owner),
+                owner=caller.user_id,
+            )
+        except StoreError as err:
+            raise _store_refusal(err) from err
         if refusal := private_platform_refusal(caller.platform):
             raise RoutineRefused(refusal)
         _private_save(
@@ -715,6 +716,25 @@ async def update_routine(
     if change.private is True and (refusal := private_platform_refusal(caller.platform)):
         raise RoutineRefused(refusal)
     tenant_id = caller.tenant_id
+    private_requester = (
+        routines_store.PrivateRequester("owner", caller.user_id or "", caller.attended_owner)
+        if change.private is not None
+        else None
+    )
+    if private_requester is not None:
+        # Refuse before a destination or agent lookup. The edit below loads the row
+        # again and repeats this check on its current revision before saving.
+        async with env.sessionmaker() as session:
+            current = await routines_store.get_routine(session, routine_id, tenant_id=tenant_id)
+            if current is None:
+                raise await _missing(session, routine_id, tenant_id)
+            _require_owner(caller, current)
+            try:
+                routines_store.require_private_requester(
+                    private_requester, owner=current.created_by_user_id
+                )
+            except StoreError as err:
+                raise _store_refusal(err) from err
     if change.clear_destination and (
         change.destination_kind is not None or change.destination_id is not None
     ):
@@ -862,11 +882,7 @@ async def update_routine(
                 channel_id=new_destination_channel_id,
                 edited_by=caller.user_id or "unknown",
                 private=change.private,
-                private_asking=routines_store.PrivateRequester(
-                    "owner", caller.user_id or "", caller.attended_owner
-                )
-                if change.private is not None
-                else None,
+                private_asking=private_requester,
             )
         except StoreError as err:
             raise _store_refusal(err) from err
