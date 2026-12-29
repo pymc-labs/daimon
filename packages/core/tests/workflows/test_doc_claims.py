@@ -30,6 +30,11 @@ _GAPS = "tests/parity/test_workflow_chat_gaps.py::test_the_recorded_gaps_still_h
 _FORMAT = "tests/parity/test_workflow_post_formatting.py::"
 _P = _W + "test_post_step.py::"
 _MENTION = _W + "test_mentions.py::"
+_MSG = "tests/integration/test_message_triggers.py::"
+_AWAY_TEST = "test_a_message_tagging_someone_away_gets_one_reaction_and_costs_nothing"
+_REACT = f"{_V}[a message trigger with a reaction]"
+_REACT_ALONE = f"{_V}[a reaction goes to origin and carries nothing else]"
+_NEEDS_TRIGGER = f"{_V}[a reaction needs a message or mention trigger]"
 _STATE = _W + "test_state.py::"
 _POLLS = _W + "test_polls.py::"
 _BOARD = _W + "test_board.py::"
@@ -197,9 +202,10 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         "tests/parity/test_workflow_step_model.py::"
         "test_publish_and_the_run_take_any_offered_model_and_refuse_the_rest",
     ),
-    "needs an owner, its schedules and mentions are skipped": (
+    "needs an owner, its schedules, mentions and messages are skipped": (
         _W + "test_triggers.py::test_a_schedule_is_skipped_while_its_workflow_needs_an_owner",
         _MENTION + "test_a_mention_is_left_to_chat_while_its_workflow_needs_an_owner",
+        _MSG + "test_a_message_is_left_alone_while_its_workflow_needs_an_owner",
     ),
     "never fires a day twice or skips it": _W + "test_triggers.py::"
     "test_a_schedule_adopting_the_workflows_zone_never_fires_a_day_twice_or_skips_it",
@@ -594,7 +600,10 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     + "test_a_post_step_waits_for_its_post_and_outputs_where_it_landed",
     "A Finish step posts the same way": _P + "test_every_workflow_post_goes_through_queue_post",
     "`to` is `home`, `owner`": _P + "test_addresses_land_in_reach_or_are_refused",
-    "`origin` is the thread a mention": _P + "test_addresses_land_in_reach_or_are_refused",
+    "`origin` is the thread a mention": (
+        _P + "test_addresses_land_in_reach_or_are_refused",
+        _MSG + "test_a_message_tagging_someone_away_gets_one_reaction_and_costs_nothing",
+    ),
     "A templated target must be one of": _P + "test_addresses_land_in_reach_or_are_refused",
     "A templated person in `to` or": (
         _P + "test_a_templated_post_dms_a_person_the_run_asked_and_refuses_anyone_else",
@@ -660,6 +669,63 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     ),
     "Use it in waits and approvals": f"{_V}[business days time waits and approvals only]",
     "Triggers also include `mention`": _TRIGGERS,
+    "`react` replaces `message` with an emoji": (_REACT, _REACT_ALONE, _NEEDS_TRIGGER),
+    "A `message` trigger is Discord only, fires": (
+        _MSG + _AWAY_TEST,
+        "tests/parity/test_message_triggers_discord_only.py::"
+        "test_publishing_either_elsewhere_is_refused",
+        f"{_V}[a message trigger needs channels or a match]",
+    ),
+    "Its `message` has `text`": _MSG + "test_a_message_trigger_reads_the_message_it_was_given",
+    "A workflow with no agent, code or tool step costs nothing.": (
+        _MSG + _AWAY_TEST,
+        _W + "test_spec.py::test_a_spec_spends_only_through_a_step_that_costs",
+    ),
+    "`react` goes on a Post or Finish step": (
+        _REACT,
+        _W + "test_validate_rules.py::test_each_rule_raises_exactly_its_problems",
+    ),
+    "It puts an emoji, or a template": _MSG + _AWAY_TEST,
+    "It takes `to: origin` alone": (
+        _REACT_ALONE,
+        _NEEDS_TRIGGER,
+        "tests/parity/test_message_triggers_discord_only.py::test_publishing_either_elsewhere_is_refused",
+    ),
+    "The reaction carries no files": _REACT_ALONE,
+    "starts a run on each new message a person writes": _MSG + _AWAY_TEST,
+    "It is Discord only": (
+        "tests/parity/test_message_triggers_discord_only.py::"
+        "test_the_feature_and_its_listener_are_discords_alone",
+        "tests/parity/test_message_triggers_discord_only.py::"
+        "test_publishing_either_elsewhere_is_refused",
+        _MSG + "test_chat_gets_the_message_whatever_the_trigger_does",
+    ),
+    "A trigger takes `channels`, threads included": (
+        _MSG + "test_a_trigger_with_channels_hears_them_and_their_threads_and_no_others",
+        f"{_V}[a message trigger needs channels or a match]",
+    ),
+    "Without `channels` it listens in every channel": _MSG + _AWAY_TEST,
+    "The run is for the person who published": (
+        _MSG + _AWAY_TEST,
+        _MSG + "test_a_message_the_publisher_cannot_read_starts_nothing",
+        _MSG + "test_a_publisher_the_cache_does_not_hold_is_fetched",
+    ),
+    "A message that does not match is not recorded": _MSG + _AWAY_TEST,
+    "A channel kept to its own agents gives no": _MSG
+    + "test_a_channel_kept_to_its_own_agents_gives_the_trigger_no_words",
+    "`message` holds `text`": _MSG + "test_a_message_trigger_reads_the_message_it_was_given",
+    "Each mention has an `id` and `away`": _MSG
+    + "test_a_message_trigger_reads_the_message_it_was_given",
+    "Daimon gives `away` only in rooms": _MSG + _AWAY_TEST,
+    "A trigger takes 60 messages a minute": _MSG
+    + "test_a_burst_reacts_to_sixty_a_minute_and_counts_the_rest",
+    "Daimon drops the rest and counts them": _MSG
+    + "test_a_burst_reacts_to_sixty_a_minute_and_counts_the_rest",
+    "costs nothing, so an empty balance": (
+        _MSG + _AWAY_TEST,
+        _MSG + "test_a_burst_reacts_to_sixty_a_minute_and_counts_the_rest",
+        _W + "test_spec.py::test_a_spec_spends_only_through_a_step_that_costs",
+    ),
     "A live run's Finish step can save": _STATE
     + "test_a_finish_merges_its_state_and_a_null_deletes_a_key",
     "The keys merge into": _STATE + "test_a_finish_merges_its_state_and_a_null_deletes_a_key",
@@ -898,7 +964,7 @@ GUIDANCE = (
     "[Workflows](workflows.md) covers the rest.",
     "Post to chat, start runs from mentions",
     "Each is a field of the workflow spec",
-    "covers mentions, polls and schedules",
+    "covers mentions, messages, polls and schedules",
     "`writes: policy` writes only as the server allows every",
     "link the workflow page for the full canvas",
     "An agent step may work `at`",
