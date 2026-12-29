@@ -444,7 +444,8 @@ class _Chat:
     async def run_card(self, card: PostedCard, *presses: Press) -> Pressed:
         dm, scene = AsyncMock(), self.scene
         open_dm = AsyncMock(return_value=dm)
-        assert await card_sender(scene.runtime.sessionmaker, open_dm)(
+        client = MagicMock(guilds=[SimpleNamespace(id=_GUILD_ID, name="Acme")])
+        assert await card_sender(scene.runtime.sessionmaker, open_dm, client=client)(
             scene.tenant_id, str(MEMBER), card
         )
         open_dm.assert_awaited_once_with(_GUILD_ID, MEMBER)
@@ -456,12 +457,15 @@ class _Chat:
                 continue
             who, label = press
             click = scene.interaction(ADMIN if who == "admin" else MEMBER, private=901)
+            click.client.guilds = client.guilds
             click.edit_original_response = AsyncMock()
             pressed = ConnectionCardControl(_button(view, label))
             await pressed.callback(click)
             told.append(_private(click))
             if edited := click.edit_original_response.await_args:
                 after = edited.kwargs["view"]
+        for drawn in (view, after):
+            assert "Server: Acme" in _drawn(drawn).words, "it names its server, also once answered"
         return Pressed(_drawn(view), tuple(told), _drawn(after))
 
 
