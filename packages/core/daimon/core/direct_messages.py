@@ -138,7 +138,7 @@ DM_AGENT_REFUSED = (
 
 
 class DirectMessageAccessRevoked(UserFacingError):
-    """Private access failed closed; Discord suppresses the reply and logs the reason."""
+    """Private access failed closed: the answer stays unsent, and the log has the reason."""
 
     def __init__(self, reason: str, *, message: str) -> None:
         super().__init__(message)
