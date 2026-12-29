@@ -1049,7 +1049,13 @@ class ConnectorRelay:
             if now_running is None or now_running.id != origin.id:
                 raise SignedRefused("turn_over")
             return await provider_caller(
-                self._sessionmaker, turn, now_running, claims, now=self._clock(), pressed=pressed()
+                self._sessionmaker,
+                turn,
+                now_running,
+                claims,
+                now=self._clock(),
+                dm_facts=deployment_on(self._settings, "provider_dm_signing", turn.platform),
+                pressed=pressed(),
             )
 
         progress.failure_kind = "transport"

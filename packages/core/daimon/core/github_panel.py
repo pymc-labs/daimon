@@ -20,6 +20,7 @@ from daimon.core.stores.github_access import (
     SessionVaultBudgetError,
     request_repositories,
 )
+from daimon.core.stores.github_access_requests import PERSON_WAIT_ERROR
 from daimon.core.stores.github_connect import (
     PINNED_AGENT_MESSAGE,
     expire_pending_invitation,
@@ -206,6 +207,7 @@ _PUBLIC_ERRORS = frozenset(
         "Only an admin can connect GitHub.",
         PINNED_AGENT_MESSAGE,
         SERVER_WIDE_GRANT_MESSAGE,
+        PERSON_WAIT_ERROR,
     }
 )
 

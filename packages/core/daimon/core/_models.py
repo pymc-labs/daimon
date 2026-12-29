@@ -4086,6 +4086,7 @@ class GitHubAccessRequest(Base):
     agent_name: Mapped[str]
     repo_names: Mapped[list[str]] = mapped_column(JSONB)
     required_ability: Mapped[str] = mapped_column(server_default="read")
+    waits_for: Mapped[str | None]
     approved_by_account_id: Mapped[AccountSetNull]
     requested_work: Mapped[str | None]
     status: Mapped[str] = mapped_column(server_default="open")

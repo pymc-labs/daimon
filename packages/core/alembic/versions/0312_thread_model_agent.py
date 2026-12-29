@@ -8,8 +8,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import UUID
 
-revision = "0311_thread_model_agent"
-down_revision = "0310_dm_card_shown"
+revision = "0312_thread_model_agent"
+down_revision = "0311_github_person_request"
 branch_labels = None
 depends_on = None
 

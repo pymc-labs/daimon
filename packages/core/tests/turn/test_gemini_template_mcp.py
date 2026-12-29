@@ -297,6 +297,7 @@ async def _prepared(request):
         "pinned",
         "mismatch",
         "room_turn",
+        "room_job",
         "other_platform",
         "wrong_provider",
     ],

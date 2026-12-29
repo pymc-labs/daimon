@@ -613,6 +613,7 @@ async def verify(
     post: bool,
     listing: bool,
     unreadable: bool,
+    on_provider: bool = False,
 ) -> Check:
     binding = source.binding
 
@@ -664,6 +665,32 @@ async def verify(
     place: TurnPlace | None = None
     room: SignedRoom | None = None
     matched: Origin = WatchPoll(watch) if watch is not None else Unknown()
+    if on_provider and binding.routine_id is not None and binding.dm_channel is not None:
+        # This binding has one possible meaning. Decide it before any routine, chat or
+        # wake path can interpret the same origin as another caller.
+        fire = (
+            await dm_routine_run(
+                reads.sessions,
+                binding,
+                origin,
+                tenant_id=source.tenant_id,
+                agent_id=source.agent_id,
+                person=source.person,
+                now=now,
+            )
+            if origin is not None and granted and bool(source.person)
+            else None
+        )
+        if fire is None:
+            return LegacyOnly(source, LegacyAttribution(None, None), None, now, held, Unknown())
+        return Verified(
+            source,
+            LegacyAttribution(TurnPlace(binding.dm_channel, None), "dm"),
+            origin if entry.requester_meta and post else None,
+            now,
+            held,
+            RoutineFire(fire, origin),
+        )
     if entry.auth == "signed":
         place = origin_turn_place(origin) if origin is not None else None
         decision = (
