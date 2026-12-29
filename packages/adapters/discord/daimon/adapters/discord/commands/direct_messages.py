@@ -34,7 +34,13 @@ from daimon.adapters.discord.checks import (
     require_registered_guild,
     require_registered_guild_or_dm,
 )
-from daimon.adapters.discord.commands.cold_dm_views import ServerSelector, ServerSwitch
+from daimon.adapters.discord.commands.cold_dm_views import (
+    EXPIRED_TEXT,
+    AgentPanel,
+    AgentRow,
+    ServerSelector,
+    identity_card,
+)
 from daimon.adapters.discord.context import (
     compose_queued_content,
     forwarded_lines,
@@ -50,6 +56,7 @@ from daimon.adapters.discord.tool_confirmation import discord_confirmation_hook
 from daimon.adapters.discord.views import CancelView
 from daimon.adapters.discord.workflow_asks import claim_message
 from daimon.core.admin_actions import DelegatedAction
+from daimon.core.agent_identity import agent_display_name
 from daimon.core.authz import Action, Subject, authorize
 from daimon.core.channel_audience import (
     audience_mode,
@@ -80,14 +87,15 @@ from daimon.core.direct_messages import (
     tenant_ready,
 )
 from daimon.core.dm_access import (
+    DmAgent,
     decide_dm,
-    dm_agent_display_name,
     list_dm_agents,
     list_routable_dm_agents,
 )
-from daimon.core.dm_debounce import DmBursts, debounce_seconds
+from daimon.core.dm_debounce import DmBurst, DmBursts, debounce_seconds
 from daimon.core.dm_failures import DmStage, report_dm_issue
-from daimon.core.dm_routing import DmChoose, DmRefused, DmUnchecked
+from daimon.core.dm_reminder import reminder_due
+from daimon.core.dm_routing import DmDecision, DmRefused, DmStart, DmUnchecked
 from daimon.core.dm_settings import DmActor, set_default
 from daimon.core.errors import DaimonError
 from daimon.core.features.snapshot import FeaturePlace, place_feature
@@ -104,10 +112,12 @@ from daimon.core.stores.direct_messages import (
     dm_enabled,
     get_conversation,
     get_dm_agent_name,
+    mark_card_shown,
 )
 from daimon.core.stores.domain import Role, TaskContinuationRow, TenantRow
 from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
 from daimon.core.stores.tenants import get_tenant, list_tenants_by_platform
+from daimon.core.stores.thread_agent_bindings import get_binding
 from daimon.core.stores.thread_session_lineage import request_fresh_start
 from daimon.core.stores.thread_sessions import get_live_thread_session, record_model_marks
 from daimon.core.turn.admission import Admission, admit
@@ -152,10 +162,12 @@ _DM_FAILURES = (
 _DISCOVERY_FAILURE_NOTICE = "Couldn't open a private conversation. Please retry or ask an admin."
 _BUSY_NOTICE = "I'm still answering your last message.\nTry again once it's done, or press Stop."
 _DROPPED_NOTICE = "Your message wasn't sent. Please send it again."
-_DROPPED_SWITCH_NOTICE = (
-    "Your message wasn't sent. Open the private conversation you want in `/dm-settings`, "
-    "then send it again."
-)
+_CHANGE_AGAIN = "Press Change to choose again."
+_MOVED_NOTICE = f"This conversation changed before the switch.\n\n{_CHANGE_AGAIN}"
+_PICK_FIRST_NOTICE = "Choose who to talk to in the message above first."
+_TOO_FAST_NOTICE = "That was a lot of changes at once.\n\nTry again in a minute."
+_RESTARTING_NOTICE = "Daimon is restarting.\n\nTry again in a minute."
+_NOBODY_NOTICE = "No agent can answer your DMs right now.\n\nAsk an admin to check your access."
 _EMPTY_NOTICE = "Send a text message to continue this conversation."
 _SEEN_REACTION = "👀"
 
@@ -188,7 +200,6 @@ def _attachments(message: discord.Message | _DmRequest) -> list[discord.Attachme
 @dataclass(eq=False)
 class _PendingSelection:
     message: discord.Message | _DmRequest
-    expected_scope_id: str | None
     expires_at: float
     selector_id: int | None = None
     view: ServerSelector | None = None
@@ -199,8 +210,7 @@ class _PendingSelection:
 
     @property
     def drop_notice(self) -> str:
-        notice = _DROPPED_SWITCH_NOTICE if self.expected_scope_id is not None else _DROPPED_NOTICE
-        return f"{self.refusal}\n\n{notice}" if self.refusal else notice
+        return f"{self.refusal}\n\n{_DROPPED_NOTICE}" if self.refusal else _DROPPED_NOTICE
 
 
 def _error_text(exc: Exception, fallback: str, *, settings: Settings) -> str:
@@ -220,13 +230,45 @@ class _Eligibility:
 
     `agents` is set when several agents fit and the person must pick; `admission`
     when exactly one route was settled; `unknown` when membership could not be
-    checked; `failed` when discovery broke and the person was told.
+    checked; `failed` when discovery broke and the person was told. `remember` when the
+    admitted agent is a choice of the person's that routing would not make by itself.
     """
 
     admission: Admission | None = None
+    remember: bool = False
     unknown: bool = False
     failed: bool = False
     agents: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _Access:
+    """One server's answer to who may answer a person's DMs there, before any admission.
+
+    `refused` is why nobody may. `denied` when the server knows the person and refuses
+    them for lack of access; `unknown` when their membership or groups could not be checked.
+    """
+
+    refused: str | None = None
+    denied: bool = False
+    unknown: bool = False
+    subject: Subject | None = None
+    decision: DmDecision | None = None
+    agents: tuple[DmAgent, ...] = ()
+    """The agents they may use, a lock included."""
+
+
+@dataclass(eq=False)
+class _Move:
+    """An admitted switch to another agent, waiting for whoever holds the conversation."""
+
+    tenant: TenantRow
+    admission: Admission
+    remember: bool
+    close: Callable[[str | None], Awaitable[None]]
+    """Take the panel away, or put why the switch failed in its place."""
+    ask_again: bool = True
+    """Whether the reply it stops is asked again; not one the person had stopped already."""
 
 
 @dataclass(frozen=True)
@@ -250,7 +292,9 @@ class DirectMessageCog(commands.Cog):
         self._locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
         self._pending: dict[tuple[int, int], _PendingSelection] = {}
         self._bursts = DmBursts[object, discord.Message](lambda m: m.content, lambda m: str(m.id))
-        self._switch_views: dict[tuple[int, int], ServerSwitch] = {}
+        self._moves: dict[tuple[int, int], _Move] = {}
+        #: Stops the reply under way in each conversation, as its Stop button does.
+        self._stops: dict[tuple[int, int], asyncio.Event] = {}
         self._buckets: TTLCache[int, tuple[float, float]] = TTLCache[int, tuple[float, float]](
             10_000, 300
         )
@@ -260,9 +304,7 @@ class DirectMessageCog(commands.Cog):
     async def cog_unload(self) -> None:
         self._unloaded = True
         self._bursts.stop()
-        for view in self._switch_views.values():
-            view.stop()
-        self._switch_views.clear()
+        self._moves.clear()
         for pending in self._pending.values():
             if pending.view is not None:
                 pending.view.complete()
@@ -316,6 +358,60 @@ class DirectMessageCog(commands.Cog):
             require_fresh=True,
         )
 
+    async def _access(self, tenant: TenantRow, user_id: int) -> _Access:
+        """Which agents of `tenant` this person may DM. Reads only, and tells nobody."""
+        runtime = self.bot.runtime
+        if not tenant_ready(tenant):
+            return _Access(refused="tenant_unavailable")
+        if not self.bot.allows_tenant(tenant):
+            return _Access(refused="guild_not_allowed")
+        async with runtime.sessionmaker() as session:
+            enabled = await dm_enabled(session, tenant_id=tenant.id)
+            try:
+                policy = await load_access_policy(session, tenant_id=tenant.id)
+            except AccessPolicyUnreadable:
+                return _Access(refused="policy_unreadable")
+        recipient_policy = env_dm_policy(runtime.settings.direct_message_policies, tenant.id)
+        if not enabled or not recipient_policy.allows(str(user_id)):
+            return _Access(refused="dm_policy")
+        subject = await self._subject(tenant.id, user_id)
+        if subject.verified_membership is not True:
+            refusal = membership_refusal(subject)
+            if refusal == "membership_unavailable":
+                return _Access(unknown=True)
+            return _Access(refused=refusal)
+        if not authorize(policy, subject=subject, action=Action.START_TURN):
+            return _Access(refused="invoker_not_allowed", denied=True)
+        async with runtime.sessionmaker() as session:
+            agents = await list_routable_dm_agents(
+                session,
+                tenant_id=tenant.id,
+                anthropic=runtime.turn_deps.anthropic,
+                records=runtime.turn_deps.sessionmaker,
+            )
+            principal = await find_platform_principal(
+                session, tenant_id=tenant.id, platform="discord", external_id=str(user_id)
+            )
+            decision = await decide_dm(
+                session,
+                runtime.settings,
+                policy,
+                tenant_id=tenant.id,
+                platform="discord",
+                agents=agents,
+                subject=subject,
+                account_id=None if principal is None else principal.account_id,
+            )
+        route = decision.route
+        if isinstance(route, DmUnchecked):
+            return _Access(unknown=True)
+        if isinstance(route, DmRefused):
+            # An agent named for them refuses them.
+            named = route.reason in {"locked_unavailable", "default_unavailable"}
+            return _Access(refused=route.reason, denied=named)
+        usable = tuple(agent for agent in agents if decision.may_use(agent.name))
+        return _Access(subject=subject, decision=decision, agents=usable)
+
     async def _eligible(
         self,
         tenant: TenantRow,
@@ -323,6 +419,7 @@ class DirectMessageCog(commands.Cog):
         *,
         denied: set[uuid.UUID] | None = None,
         agent: str | None = None,
+        keep: str | None = None,
         tell_failure: Callable[[str], Awaitable[None]] | None = None,
     ) -> _Eligibility:
         """Admit `message` through `tenant`, or say why not.
@@ -330,79 +427,28 @@ class DirectMessageCog(commands.Cog):
         A verified member refused for lack of access is added to `denied`, so
         discovery can tell them they lack permission rather than give the generic
         guidance. `agent` is the one the person picked; it must still be offered.
+        `keep` is the Managed Agents id of the agent to stay with while they may use it.
         """
         runtime = self.bot.runtime
-        if not tenant_ready(tenant):
-            self._suppress(message, "tenant_unavailable")
-            return _Eligibility()
-        if not self.bot.allows_tenant(tenant):
-            self._suppress(message, "guild_not_allowed")
-            return _Eligibility()
-        async with runtime.sessionmaker() as session:
-            enabled = await dm_enabled(session, tenant_id=tenant.id)
-            try:
-                policy = await load_access_policy(session, tenant_id=tenant.id)
-            except AccessPolicyUnreadable:
-                self._suppress(message, "policy_unreadable")
-                return _Eligibility()
-        recipient_policy = env_dm_policy(runtime.settings.direct_message_policies, tenant.id)
-        if not enabled or not recipient_policy.allows(str(message.author.id)):
-            self._suppress(message, "dm_policy")
-            return _Eligibility()
-        subject = await self._subject(tenant.id, message.author.id)
-        if subject.verified_membership is not True:
-            refusal = membership_refusal(subject)
-            if refusal == "membership_unavailable":
-                return _Eligibility(unknown=True)
-            self._suppress(message, refusal)
-            return _Eligibility()
-        if not authorize(policy, subject=subject, action=Action.START_TURN):
-            self._suppress(message, "invoker_not_allowed")
-            if denied is not None:
-                denied.add(tenant.id)
-            return _Eligibility()
         try:
-            async with runtime.sessionmaker() as session:
-                agents = await list_routable_dm_agents(
-                    session,
-                    tenant_id=tenant.id,
-                    anthropic=runtime.turn_deps.anthropic,
-                    records=runtime.turn_deps.sessionmaker,
-                )
-                principal = await find_platform_principal(
-                    session,
-                    tenant_id=tenant.id,
-                    platform="discord",
-                    external_id=str(message.author.id),
-                )
-                decision = await decide_dm(
-                    session,
-                    runtime.settings,
-                    policy,
-                    tenant_id=tenant.id,
-                    platform="discord",
-                    agents=agents,
-                    subject=subject,
-                    account_id=None if principal is None else principal.account_id,
-                )
-            route = decision.route
-            if isinstance(route, DmUnchecked):
+            access = await self._access(tenant, message.author.id)
+            if access.unknown:
                 return _Eligibility(unknown=True)
-            if isinstance(route, DmRefused):
-                self._suppress(message, route.reason)
-                named = route.reason in {"locked_unavailable", "default_unavailable"}
-                if named and denied is not None:  # an agent named for them refuses them
+            subject, decision = access.subject, access.decision
+            if subject is None or decision is None:
+                self._suppress(message, access.refused or "no_agent")
+                if access.denied and denied is not None:
                     denied.add(tenant.id)
                 return _Eligibility()
-            if agent is not None:
-                if not decision.may_use(agent):
-                    self._suppress(message, "agent_unavailable")
-                    return _Eligibility()
-                name = agent
-            elif isinstance(route, DmChoose):
-                return _Eligibility(agents=route.agents)
-            else:
-                name = route.agent
+            route = decision.route
+            routed_to = route.agent if isinstance(route, DmStart) else None
+            kept = next((a.name for a in access.agents if a.ma_agent_id == keep), None)
+            if agent is not None and agent not in {a.name for a in access.agents}:
+                self._suppress(message, "agent_unavailable")
+                return _Eligibility()
+            name = agent or kept or routed_to
+            if name is None:
+                return _Eligibility(agents=tuple(sorted(a.name for a in access.agents)))
             async with runtime.sessionmaker() as session:
                 standing = await requester_standing(
                     session,
@@ -464,13 +510,12 @@ class DirectMessageCog(commands.Cog):
                 # After the notice: a failing database must not delay it.
                 await self._report(tenant.id, "discovery", message)
             return _Eligibility(failed=True)
-        return _Eligibility(admission=admission)
+        return _Eligibility(admission=admission, remember=agent is not None and agent != routed_to)
 
     async def _discover(
         self,
         message: discord.Message | _DmRequest,
         *,
-        expected_scope_id: str | None = None,
         tried: list[uuid.UUID] | None = None,
     ) -> DirectMessageRow | _PendingSelection | None:
         """`tried` collects each server looked at, so a failure can name the last one."""
@@ -502,29 +547,27 @@ class DirectMessageCog(commands.Cog):
             self._suppress(message, "no_eligible_tenant")
             await self._explain_no_private_chat(message, dms_on=None, permission=bool(denied))
             return None
-        if len(candidates) == 1 and expected_scope_id is None:
+        if len(candidates) == 1:
             only = candidates[0]
             if only.admission is not None:
                 if tried is not None:
                     tried.append(only.tenant.id)
+                # Their only server: nothing to tell apart, so the answer comes alone.
                 return await self._start(
-                    message, only.tenant, only.admission, expected_scope_id=None
+                    message, only.tenant, only.admission, expected_scope_id=None, show=False
                 )
-        return await self._offer(message, candidates, expected_scope_id=expected_scope_id)
+        return await self._offer(message, candidates)
 
     async def _offer(
         self,
         message: discord.Message | _DmRequest,
         candidates: list[_Choice],
-        *,
-        expected_scope_id: str | None,
     ) -> _PendingSelection:
         """Post a selector of servers or agents; a click starts the chosen conversation."""
         key = (message.author.id, message.channel.id)
-        pending = _PendingSelection(message, expected_scope_id, monotonic() + SELECTION_SECONDS)
+        pending = _PendingSelection(message, monotonic() + SELECTION_SECONDS)
         self._pending[key] = pending
-        if expected_scope_id is None:
-            self._bursts.rekey(key, pending)
+        self._bursts.rekey(key, pending)
 
         async def tell_failure(text: str) -> None:
             if pending.waiting:
@@ -542,13 +585,7 @@ class DirectMessageCog(commands.Cog):
             agent = agent_part or None
             async with self.bot.runtime.sessionmaker() as session:
                 tenant = await get_tenant(session, uuid.UUID(tenant_part))
-                current = await get_conversation(
-                    session,
-                    platform="discord",
-                    route_key=str(key[1]),
-                    external_user_id=str(key[0]),
-                )
-            if (current.scope_id if current else None) != expected_scope_id:
+            if await self._conversation(message) is not None:
                 self._suppress(message, "selection_superseded")
                 return
             if tenant is None:
@@ -568,8 +605,8 @@ class DirectMessageCog(commands.Cog):
                 message,
                 tenant,
                 found.admission,
-                expected_scope_id=expected_scope_id,
-                remember_pick=agent is not None,
+                expected_scope_id=None,
+                remember_pick=found.remember,
             )
             if started is not None:
                 pending.started_scope_id = started.scope_id
@@ -585,7 +622,7 @@ class DirectMessageCog(commands.Cog):
                     or interaction.user.id != key[0]
                     or interaction.channel_id != key[1]
                 ):
-                    await interaction.response.send_message(view.expired_text, ephemeral=True)
+                    await interaction.response.send_message(EXPIRED_TEXT, ephemeral=True)
                     return
                 if selected not in {choice.value for choice in candidates}:
                     await interaction.response.defer()
@@ -605,8 +642,7 @@ class DirectMessageCog(commands.Cog):
         picking_agent = any(choice.agent is not None for choice in candidates)
         servers: list[tuple[str, str]] = []
         for choice in candidates:
-            guild = self.bot.get_guild(int(choice.tenant.external_id))
-            server_name = guild.name if guild else choice.tenant.external_id
+            server_name = self._server_name(choice.tenant.external_id)
             if choice.agent is None:
                 label = server_name
             else:
@@ -626,11 +662,6 @@ class DirectMessageCog(commands.Cog):
             choose=choose,
             expire=expire,
             placeholder="Choose an agent" if picking_agent else "Choose a server",
-            expired_text=(
-                "This selector expired. Open `/dm-settings` to choose again."
-                if expected_scope_id is not None
-                else None
-            ),
         )
         pending.view = view
         try:
@@ -644,8 +675,7 @@ class DirectMessageCog(commands.Cog):
         except BaseException:
             expire()
             view.complete()
-            if expected_scope_id is None:
-                self._bursts.rekey(pending, key)
+            self._bursts.rekey(pending, key)
             raise
         pending.selector_id = sent.id
         view.message = sent
@@ -659,7 +689,9 @@ class DirectMessageCog(commands.Cog):
         *,
         expected_scope_id: str | None,
         remember_pick: bool = False,
+        show: bool = True,
     ) -> DirectMessageRow | None:
+        """Start the conversation in place of `expected_scope_id`, and `show` who answers it."""
         conversation = await start_cold_dm(
             self.bot.runtime.turn_deps,
             admission,
@@ -670,164 +702,353 @@ class DirectMessageCog(commands.Cog):
             expected_scope_id=expected_scope_id,
             remember_pick=remember_pick,
         )
-        if conversation is None:
-            return None
-        guild = self.bot.get_guild(int(tenant.external_id))
-        server_name = guild.name if guild else tenant.external_id
-        name = admission.display_name(admission.config.agent_name or admission.agent.name)
-
-        # The only message that carries the controls; /dm-settings shows them again.
-        await message.channel.send(
-            f"Private conversation with {name} in {server_name}.\n"
-            "Run `/dm-settings` to switch server or start a new conversation.",
-            view=self._switch_control(
-                user_id=message.author.id,
-                route_id=message.channel.id,
-                scope_id=conversation.scope_id,
-            ),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        if conversation is not None and show:
+            try:
+                await message.channel.send(
+                    view=await self._identity_card(conversation),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException as exc:
+                # The conversation has started: its answer still comes.
+                log.warning("discord.dm.card_failed", error_type=type(exc).__name__)
         return conversation
 
-    def _switch_control(self, *, user_id: int, route_id: int, scope_id: str) -> ServerSwitch:
-        async def switch(interaction: discord.Interaction) -> None:
-            key = (user_id, route_id)
-            if await self._busy(interaction, key):
-                return
-            async with self._lock(key):
-                async with self.bot.runtime.sessionmaker() as session:
-                    current = await get_conversation(
-                        session,
-                        platform="discord",
-                        route_key=str(key[1]),
-                        external_user_id=str(key[0]),
-                    )
-                if current is None or current.scope_id != scope_id:
-                    view.stop()
-                    expire()
-                    await interaction.response.send_message(
-                        "This conversation changed. Use its latest switch control.", ephemeral=True
-                    )
-                    return
-                if self._open_pick(key) is not None:
-                    log.info(
-                        "discord.dm.suppressed",
-                        user_id=str(user_id),
-                        route_key=str(route_id),
-                        reason="selection_pending",
-                    )
-                    await interaction.response.defer()
-                    return
-                await interaction.response.defer()
-                if isinstance(interaction.channel, discord.DMChannel):
-                    request = _DmRequest(
-                        id=interaction.id, author=interaction.user, channel=interaction.channel
-                    )
-                    await self._discover(request, expected_scope_id=scope_id)
+    def _server_name(self, workspace_id: str) -> str:
+        guild = self.bot.get_guild(int(workspace_id))
+        return guild.name if guild else workspace_id
 
-        async def restart(interaction: discord.Interaction) -> None:
-            await self._new_conversation(interaction, scope_id=scope_id)
-
-        key = (user_id, route_id)
-        previous = self._switch_views.pop(key, None)
-        if previous is not None:
-            previous.stop()
-
-        def expire() -> None:
-            if self._switch_views.get(key) is view:
-                del self._switch_views[key]
-
-        view = ServerSwitch(
-            user_id=user_id, route_id=route_id, switch=switch, restart=restart, expire=expire
+    async def _identity_card(
+        self, conversation: DirectMessageRow, *, source_url: str | None = None
+    ) -> discord.ui.LayoutView:
+        """Who answers `conversation`: the agent bound to it, not the server's default."""
+        sessions = self.bot.runtime.sessionmaker
+        async with sessions() as session:
+            binding = await get_binding(
+                session,
+                tenant_id=conversation.tenant_id,
+                platform="discord",
+                parent_channel_id=conversation.channel_id,
+                thread_id=conversation.scope_id,
+            )
+        name = await agent_display_name(
+            sessions,
+            tenant_id=conversation.tenant_id,
+            agent_id=binding.responder_ma_agent_id if binding is not None else None,
+            fallback=binding.responder_name if binding is not None else "Daimon",
         )
-        if self._unloaded:
-            view.stop()
+        return identity_card(
+            name, self._server_name(conversation.workspace_id), source_url=source_url
+        )
+
+    async def _reachable(
+        self, user_id: int, *, enough: int | None = None
+    ) -> list[tuple[TenantRow, tuple[DmAgent, ...]]]:
+        """The servers whose agents this person may DM, and those agents, up to `enough`.
+
+        A server that refuses them, or cannot be asked, is left out without a word."""
+        found: list[tuple[TenantRow, tuple[DmAgent, ...]]] = []
+        for tenant in await list_tenants_by_platform(
+            self.bot.runtime.sessionmaker, platform="discord"
+        ):
+            if enough is not None and len(found) >= enough:
+                break
+            try:
+                access = await self._access(tenant, user_id)
+            except _DM_FAILURES as exc:
+                log.warning(
+                    "discord.dm.server_unchecked",
+                    tenant_id=str(tenant.id),
+                    causes=backend_refusal_causes(exc),
+                    error_type=type(exc).__name__,
+                )
+                continue
+            if access.agents:
+                found.append((tenant, access.agents))
+        return found
+
+    async def _has_several_servers(self, user_id: int) -> bool:
+        """Whether naming the server tells this person anything; False when unsure."""
+        try:
+            return len(await self._reachable(user_id, enough=2)) > 1
+        except Exception as exc:
+            log.warning("discord.dm.servers_uncounted", error_type=type(exc).__name__)
+            return False
+
+    async def _remind(self, message: discord.Message, conversation: DirectMessageRow) -> None:
+        """Show who answers above the reply, when the person is back after a while.
+
+        The check is recorded before the servers are asked, so that happens once a window
+        even for someone with one server. Nothing here stops the reply."""
+        now = discord.utils.snowflake_time(message.id)
+        previous = [
+            discord.utils.snowflake_time(int(seen))
+            for seen in conversation.recent_message_ids
+            if seen.isdigit()  # queued work that went on by itself has a UUID
+        ]
+        if not reminder_due(previous, shown_at=conversation.card_shown_at, now=now):
+            return
+        try:
+            async with self.bot.runtime.sessionmaker.begin() as session:
+                await mark_card_shown(session, conversation=conversation, at=now)
+            if await self._has_several_servers(message.author.id):
+                await message.channel.send(
+                    view=await self._identity_card(conversation),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+        except Exception as exc:
+            log.warning("discord.dm.reminder_failed", error_type=type(exc).__name__)
+
+    async def open_panel(self, interaction: discord.Interaction) -> None:
+        """Answer a Change press, already deferred: the agents to switch to."""
+        channel = interaction.channel
+        if self._unloaded or self.bot.draining:
+            text = _RESTARTING_NOTICE
+        elif not isinstance(channel, discord.DMChannel):
+            text = "This only works in your DMs with me."
+        elif self._open_pick((interaction.user.id, channel.id)) is not None:
+            text = _PICK_FIRST_NOTICE
+        elif not self._claim_discovery(interaction.user.id):
+            text = _TOO_FAST_NOTICE
+        elif not (rows := await self._agent_rows(interaction, channel)):
+            text = _NOBODY_NOTICE
         else:
-            self._switch_views[key] = view
-        return view
+            await interaction.edit_original_response(view=self._panel(interaction, rows))
+            return
+        await interaction.edit_original_response(view=notice_card(text))
+
+    def _panel(self, opened: discord.Interaction, rows: list[AgentRow]) -> AgentPanel:
+        return AgentPanel(
+            rows,
+            opened=opened,
+            pick=self._pick,
+            restart=partial(self._new_conversation, from_panel=True),
+        )
+
+    async def _agent_rows(
+        self, interaction: discord.Interaction, channel: discord.DMChannel
+    ) -> list[AgentRow]:
+        """Every agent the person may switch to: this server first, then its default first."""
+        sessions = self.bot.runtime.sessionmaker
+        current = await self._conversation(
+            _DmRequest(id=interaction.id, author=interaction.user, channel=channel)
+        )
+        binding = None
+        if current is not None:
+            async with sessions() as session:
+                binding = await get_binding(
+                    session,
+                    tenant_id=current.tenant_id,
+                    platform="discord",
+                    parent_channel_id=current.channel_id,
+                    thread_id=current.scope_id,
+                )
+        reachable = await self._reachable(interaction.user.id)
+        rows: list[tuple[tuple[bool, str, str, bool, str], AgentRow]] = []
+        for tenant, agents in reachable:
+            here = current is not None and current.tenant_id == tenant.id
+            server = self._server_name(tenant.external_id)
+            async with sessions() as session:
+                default = await get_dm_agent_name(session, tenant_id=tenant.id)
+            for agent in agents:
+                name = await agent_display_name(
+                    sessions, tenant_id=tenant.id, agent_id=agent.ma_agent_id, fallback=agent.name
+                )
+                row = AgentRow(
+                    tenant_id=tenant.id,
+                    agent=agent.name,
+                    label=f"{name} in {server}" if len(reachable) > 1 else name,
+                    is_default=agent.name == default,
+                    is_current=here
+                    and binding is not None
+                    and binding.responder_ma_agent_id == agent.ma_agent_id,
+                )
+                order = (
+                    not here,
+                    server.casefold(),
+                    str(tenant.id),
+                    not row.is_default,
+                    name.casefold(),
+                )
+                rows.append((order, row))
+        return [row for _, row in sorted(rows, key=lambda ranked: ranked[0])]
+
+    async def _pick(self, interaction: discord.Interaction, row: AgentRow) -> None:
+        """Switch to `row`, stopping the reply under way once the new agent is admitted.
+
+        That reply's owner holds the conversation, so it makes the switch and asks the new
+        agent (`_turns`); with no reply under way, or once it let go, the switch is made here.
+        """
+        await interaction.response.defer()
+
+        async def close(text: str | None) -> None:
+            with contextlib.suppress(discord.HTTPException):
+                if text is None:
+                    await interaction.delete_original_response()
+                else:
+                    await interaction.edit_original_response(view=notice_card(text))
+
+        channel = interaction.channel
+        if self._unloaded or self.bot.draining or not isinstance(channel, discord.DMChannel):
+            await close(_RESTARTING_NOTICE)
+            return
+        request = _DmRequest(id=interaction.id, author=interaction.user, channel=channel)
+        async with self.bot.runtime.sessionmaker() as session:
+            tenant = await get_tenant(session, row.tenant_id)
+        found = (
+            _Eligibility()
+            if tenant is None
+            else await self._eligible(tenant, request, agent=row.agent, tell_failure=close)
+        )
+        if found.failed:
+            return
+        if found.unknown:
+            await close(
+                admission_refusal_message("membership_unavailable", self.bot.runtime.settings)
+            )
+            return
+        if tenant is None or found.admission is None:
+            await close(f"{row.label} can't answer your DMs right now.\n\n{_CHANGE_AGAIN}")
+            return
+        key = (interaction.user.id, channel.id)
+        replaced, stop = self._moves.get(key), self._stops.get(key)
+        self._moves[key] = move = _Move(
+            tenant,
+            found.admission,
+            found.remember,
+            close,
+            ask_again=replaced.ask_again
+            if replaced is not None
+            else stop is None or not stop.is_set(),
+        )
+        if stop is not None:
+            stop.set()
+        if replaced is not None:
+            await replaced.close(None)  # picked again before the first switch was made
+        try:
+            async with self._lock(key):
+                if self._moves.get(key) is move:
+                    await self._make_move(request, self._moves.pop(key))
+        finally:
+            if self._moves.get(key) is move:
+                del self._moves[key]
+
+    async def _make_move(
+        self, message: discord.Message | _DmRequest, move: _Move
+    ) -> DirectMessageRow | None:
+        """Start the conversation a pick asked for; None when it failed, as the panel says."""
+        moved, text = None, None
+        try:
+            current = await self._conversation(message)
+            moved = await self._start(
+                message,
+                move.tenant,
+                move.admission,
+                expected_scope_id=current.scope_id if current is not None else None,
+                remember_pick=move.remember,
+            )
+            if moved is None:
+                text = _MOVED_NOTICE
+        except _DM_FAILURES as exc:
+            log.warning(
+                "discord.dm.switch_failed",
+                causes=backend_refusal_causes(exc),
+                error_type=type(exc).__name__,
+            )
+            text = _error_text(
+                exc, f"Couldn't switch.\n\n{_CHANGE_AGAIN}", settings=self.bot.runtime.settings
+            )
+        await move.close(text)
+        return moved
 
     async def _new_conversation(
-        self, interaction: discord.Interaction, *, scope_id: str | None
-    ) -> None:
+        self, interaction: discord.Interaction, *, from_panel: bool = False
+    ) -> bool:
         """Replace the current private conversation with an empty one in the same server.
 
-        Access is checked as for a first DM, so the new scope gets a fresh session
-        with the server's current DM agent. `scope_id` names the conversation a
-        control was attached to; `/new` names none and replaces whichever is current.
+        Access is checked as for a first DM, so the new scope gets a fresh session. The
+        agent now answering stays while the person may use it; else routing decides.
+        Returns whether the answer took the place of the panel it was pressed in.
         """
         channel = interaction.channel
         if not isinstance(channel, discord.DMChannel):
             await interaction.response.send_message("Run /new in your DMs with me.", ephemeral=True)
-            return
+            return False
         key = (interaction.user.id, channel.id)
         if await self._busy(interaction, key):
-            return
-        async with self._lock(key):
-            async with self.bot.runtime.sessionmaker() as session:
-                current = await get_conversation(
-                    session,
-                    platform="discord",
-                    route_key=str(key[1]),
-                    external_user_id=str(key[0]),
-                )
-            if current is None:
-                await interaction.response.send_message(
-                    "There is no conversation to replace. Send a message to start one.",
-                    ephemeral=True,
-                )
-                return
-            if scope_id is not None and current.scope_id != scope_id:
-                await interaction.response.send_message(
-                    "This conversation changed. Use its latest controls.", ephemeral=True
-                )
-                return
-            if self._open_pick(key) is not None:
-                await interaction.response.send_message(
-                    "Choose a server first, or wait for the selector to expire.", ephemeral=True
-                )
-                return
+            return False
+        if from_panel:
+            await interaction.response.defer()
+        else:
             await interaction.response.defer(ephemeral=True, thinking=True)
-            request = _DmRequest(id=interaction.id, author=interaction.user, channel=channel)
-            if self._unloaded or not self._claim_discovery(key[0]):
-                await interaction.followup.send("Please wait a moment and retry.", ephemeral=True)
-                return
-            try:
-                async with self.bot.runtime.sessionmaker() as session:
-                    tenant = await get_tenant(session, current.tenant_id)
-                if tenant is None:
-                    self._suppress(request, "tenant_unavailable")
-                    found = _Eligibility()
-                else:
-                    found = await self._eligible(tenant, request)
-                admission = found.admission
-                if found.unknown:
-                    text = admission_refusal_message(
-                        "membership_unavailable", self.bot.runtime.settings
-                    )
-                elif tenant is not None and found.agents:
-                    choices = [_Choice(tenant, None, name) for name in found.agents]
-                    await self._offer(request, choices, expected_scope_id=current.scope_id)
-                    text = "Choose who to talk to below."
-                elif tenant is None or admission is None:
-                    text = "Couldn't start a new conversation."
-                elif await self._start(
-                    request, tenant, admission, expected_scope_id=current.scope_id
+        async with self._lock(key):
+            view = await self._restart(interaction, channel, paid=from_panel)
+        if view is None and from_panel:
+            await interaction.delete_original_response()
+        else:
+            await interaction.edit_original_response(
+                view=view or notice_card("Started a new conversation.")
+            )
+        return True
+
+    async def _restart(
+        self, interaction: discord.Interaction, channel: discord.DMChannel, *, paid: bool
+    ) -> discord.ui.LayoutView | None:
+        """Start the person's conversation over; what to show instead when it can't be.
+
+        `paid` when opening the panel already counted as this attempt."""
+        user_id = interaction.user.id
+        request = _DmRequest(id=interaction.id, author=interaction.user, channel=channel)
+        if self._open_pick((user_id, channel.id)) is not None:
+            return notice_card(_PICK_FIRST_NOTICE)
+        if self._unloaded or not (paid or self._claim_discovery(user_id)):
+            return notice_card(_TOO_FAST_NOTICE)
+        text = "Couldn't start a new conversation."
+        try:
+            current = await self._conversation(request)
+            if current is None:
+                return notice_card(
+                    "There is no conversation to replace.\n\nSend a message to start one."
+                )
+            async with self.bot.runtime.sessionmaker() as session:
+                tenant = await get_tenant(session, current.tenant_id)
+                binding = await get_binding(
+                    session,
+                    tenant_id=current.tenant_id,
+                    platform="discord",
+                    parent_channel_id=current.channel_id,
+                    thread_id=current.scope_id,
+                )
+            if tenant is None:
+                self._suppress(request, "tenant_unavailable")
+                return notice_card(text)
+            found = await self._eligible(
+                tenant, request, keep=binding.responder_ma_agent_id if binding else None
+            )
+            if found.unknown:
+                text = admission_refusal_message(
+                    "membership_unavailable", self.bot.runtime.settings
+                )
+            elif found.agents:
+                # The agent they had is gone and nothing chooses another: they do.
+                return self._panel(interaction, await self._agent_rows(interaction, channel))
+            elif found.admission is not None:
+                if await self._start(
+                    request, tenant, found.admission, expected_scope_id=current.scope_id
                 ):
-                    text = "Started a new conversation."
-                else:
-                    text = "This conversation changed. Use its latest controls."
-            except _DM_FAILURES as exc:
-                log.warning(
-                    "discord.dm.restart_failed",
-                    causes=backend_refusal_causes(exc),
-                    error_type=type(exc).__name__,
-                )
-                text = _error_text(
-                    exc,
-                    "Couldn't start a new conversation. Please retry.",
-                    settings=self.bot.runtime.settings,
-                )
-            await interaction.followup.send(text, ephemeral=True)
+                    return None
+                text = "This conversation changed. Use its latest controls."
+        except _DM_FAILURES as exc:
+            log.warning(
+                "discord.dm.restart_failed",
+                causes=backend_refusal_causes(exc),
+                error_type=type(exc).__name__,
+            )
+            text = _error_text(
+                exc,
+                "Couldn't start a new conversation. Please retry.",
+                settings=self.bot.runtime.settings,
+            )
+        return notice_card(text)
 
     async def start_private_answer(
         self,
@@ -957,7 +1178,7 @@ class DirectMessageCog(commands.Cog):
                 if conversation is None:
                     return "busy"  # another start replaced the conversation first
                 await started()
-                await self._turn(request, conversation, ())
+                await self._turns(request, conversation, [])
         return "started"
 
     async def go_on(
@@ -985,7 +1206,7 @@ class DirectMessageCog(commands.Cog):
         channel = interaction.channel
         if isinstance(channel, discord.Thread) and await self._fresh_thread(interaction, channel):
             return
-        await self._new_conversation(interaction, scope_id=None)
+        await self._new_conversation(interaction)
 
     async def _fresh_thread(
         self, interaction: discord.Interaction[commands.Bot], thread: discord.Thread
@@ -1030,48 +1251,28 @@ class DirectMessageCog(commands.Cog):
     @app_commands.command(name="dm-settings", description=DESCRIPTIONS["dm_settings"])
     @app_commands.allowed_contexts(guilds=False, dms=True, private_channels=False)
     async def dm_settings(self, interaction: discord.Interaction[commands.Bot]) -> None:
-        """Show who answers this DM, with the switch-server and new-conversation controls."""
+        """Show who answers this DM, and Change."""
         channel = interaction.channel
         if not isinstance(channel, discord.DMChannel):
             await interaction.response.send_message(
                 "Run /dm-settings in your DMs with me.", ephemeral=True
             )
             return
-        async with self.bot.runtime.sessionmaker() as session:
-            current = await get_conversation(
-                session,
-                platform="discord",
-                route_key=str(channel.id),
-                external_user_id=str(interaction.user.id),
-            )
-            agent = (
-                await get_dm_agent_name(session, tenant_id=current.tenant_id)
-                if current is not None
-                else None
-            )
-            if agent and current is not None:
-                agent = await dm_agent_display_name(
-                    session,
-                    tenant_id=current.tenant_id,
-                    anthropic=self.bot.runtime.turn_deps.anthropic,
-                    records=self.bot.runtime.sessionmaker,
-                    name=agent,
-                )
+        await interaction.response.defer()
+        current = await self._conversation(
+            _DmRequest(id=interaction.id, author=interaction.user, channel=channel)
+        )
         if current is None:
-            await interaction.response.send_message(
-                "There is no conversation yet. Send a message to start one.", ephemeral=True
+            await interaction.edit_original_response(
+                view=notice_card("There is no conversation yet.\n\nSend a message to start one.")
             )
             return
-        guild = self.bot.get_guild(int(current.workspace_id))
-        server_name = guild.name if guild else "this server"
-        who = f"{agent} in {server_name}" if agent else server_name
-        await interaction.response.send_message(
-            f"Private conversation with {who}.",
-            view=self._switch_control(
-                user_id=interaction.user.id, route_id=channel.id, scope_id=current.scope_id
-            ),
+        await interaction.edit_original_response(
+            view=await self._identity_card(current),
             allowed_mentions=discord.AllowedMentions.none(),
         )
+        async with self.bot.runtime.sessionmaker.begin() as session:
+            await mark_card_shown(session, conversation=current, at=datetime.now(UTC))
 
     @app_commands.command(name="dm-me", description=DESCRIPTIONS["dm_me"])
     @app_commands.guild_only()
@@ -1237,7 +1438,7 @@ class DirectMessageCog(commands.Cog):
             ]
             dm_channel = await member.create_dm()
             source_url = f"https://discord.com/channels/{guild.id}/{channel.id}"
-            await start_dm(
+            moved = await start_dm(
                 runtime.turn_deps,
                 admission,
                 tenant_id=tenant_id,
@@ -1251,8 +1452,11 @@ class DirectMessageCog(commands.Cog):
                 source_thread_id=str(channel.id) if isinstance(channel, discord.Thread) else None,
                 context=context,
             )
+            named = await self._has_several_servers(member.id)
             await dm_channel.send(
-                view=notice_card(
+                view=await self._identity_card(moved, source_url=source_url)
+                if named
+                else notice_card(
                     f"Continuing from {source_url}.\n\nSend your next message here. "
                     "To start a new private conversation, run /dm-me in a channel.",
                 ),
@@ -1360,14 +1564,14 @@ class DirectMessageCog(commands.Cog):
 
                             async def answer(group: list[discord.Message]) -> None:
                                 nonlocal scope_id
-                                answered_scope = await self._answer(
+                                scope_id = await self._answer(
                                     group,
                                     scope_id,
                                     tenant_id,
-                                    on_interrupted=partial(burst.discard_started, group),
+                                    burst=burst,
+                                    # A pick's messages go nowhere a move did not take them.
+                                    follow=pending is None,
                                 )
-                                if pending is None:
-                                    scope_id = answered_scope
 
                             if pending is not None and self._bursts.rekey(
                                 burst_key, key, replace_existing=False
@@ -1376,10 +1580,10 @@ class DirectMessageCog(commands.Cog):
                             await burst.answer(seconds, self._react, answer)
                             return
                 await self._bursts.end(burst_key, burst)
-                if pending is not None and (pending.consumed or pending.expected_scope_id):
+                if pending is not None and pending.consumed:
                     await self._tell_dropped(
                         message,
-                        reason="switch_failed" if pending.expected_scope_id else "pick_failed",
+                        reason="pick_failed",
                         tenant_id=None,
                         notice=pending.drop_notice,
                     )
@@ -1452,14 +1656,13 @@ class DirectMessageCog(commands.Cog):
         scope_id: str | None,
         tenant_id: uuid.UUID,
         *,
-        on_interrupted: Callable[[], None],
+        burst: DmBurst[discord.Message],
+        follow: bool,
     ) -> str | None:
         """One turn for `group`, sent into `scope_id`; the conversation the next one goes to."""
         first = group[0]
         try:
-            return await self._reply(
-                first, expected_scope_id=scope_id, batch=tuple(group), on_interrupted=on_interrupted
-            )
+            return await self._reply(group, expected_scope_id=scope_id, burst=burst, follow=follow)
         except _DM_FAILURES as exc:
             log.warning(
                 "discord.dm.reply_failed",
@@ -1563,10 +1766,14 @@ class DirectMessageCog(commands.Cog):
         runtime = self.bot.runtime
         channel = message.channel
         person = str(message.author.id)
+        key = (message.author.id, channel.id)
 
         def build(admission: Admission, cancel: asyncio.Event) -> DiscordTurnLifecycle:
             grant = admission.grant
             verified = True
+            if (waiting := self._stops.get(key)) is not None and waiting.is_set():
+                cancel.set()  # a pick came before there was a turn to stop
+            self._stops[key] = cancel
 
             async def still_allowed() -> None:
                 nonlocal verified
@@ -1698,16 +1905,18 @@ class DirectMessageCog(commands.Cog):
 
     async def _reply(
         self,
-        message: discord.Message,
+        group: list[discord.Message],
         *,
         expected_scope_id: str | None,
-        batch: tuple[discord.Message, ...],
-        on_interrupted: Callable[[], None],
+        burst: DmBurst[discord.Message],
+        follow: bool,
     ) -> str | None:
-        """Answer the held `batch` `message` opens, in one turn, in `expected_scope_id`.
+        """Answer the held `group` in one turn, in `expected_scope_id`.
 
-        The conversation it answered in, or that replaced `expected_scope_id`.
+        The conversation the next group goes to: the one that answered or, to `follow`, one
+        that replaced `expected_scope_id` meanwhile.
         """
+        message = group[0]
         conversation = await self._conversation(message)
         if conversation is None or conversation.scope_id != expected_scope_id:
             # Messages sent before /dm-me moved the conversation.
@@ -1717,9 +1926,48 @@ class DirectMessageCog(commands.Cog):
                 reason="conversation_moved",
                 tenant_id=conversation.tenant_id if conversation is not None else None,
             )
+            if not follow:
+                return expected_scope_id
             return None if conversation is None else conversation.scope_id
-        await self._turn(message, conversation, batch, on_interrupted=on_interrupted)
-        return conversation.scope_id
+        return (await self._turns(message, conversation, group, burst=burst)).scope_id
+
+    async def _turns(
+        self,
+        message: discord.Message | _DmRequest,
+        conversation: DirectMessageRow,
+        group: list[discord.Message],
+        *,
+        burst: DmBurst[discord.Message] | None = None,
+    ) -> DirectMessageRow:
+        """Answer `message`, the first of `group`: with the agent picked meanwhile, if any.
+
+        A pick stops the reply under way (`_pick`), so this makes the switch and asks the new
+        agent the same messages; a reply that finished first stands. The conversation that
+        answered. Call with the conversation's lock held.
+        """
+        key = (message.author.id, message.channel.id)
+        stopped = False
+        while True:
+            if (move := self._moves.pop(key, None)) is not None:
+                moved = await self._make_move(message, move)
+                if moved is None and stopped:
+                    await self._tell_dropped(
+                        message, reason="switch_failed", tenant_id=conversation.tenant_id
+                    )
+                    return conversation
+                conversation = moved or conversation
+            answered = await self._turn(
+                message,
+                conversation,
+                tuple(group),
+                on_interrupted=None if burst is None else partial(burst.discard_started, group),
+            )
+            move = self._moves.get(key)
+            if answered or move is None or not move.ask_again:
+                return conversation
+            if burst is not None:
+                await burst.ask_again(group)
+            stopped = True
 
     async def _turn(
         self,
@@ -1728,11 +1976,16 @@ class DirectMessageCog(commands.Cog):
         batch: tuple[discord.Message, ...],
         *,
         on_interrupted: Callable[[], None] | None = None,
-    ) -> None:
+    ) -> bool:
+        """Run one turn; False when it ended without an answer."""
         assert isinstance(message.channel, discord.DMChannel), "a DM turn runs in a DM"
         runtime = self.bot.runtime
         cards: list[DiscordTurnLifecycle] = []
         feedback: list[DiscordTurnLifecycle] = []
+        key = (message.author.id, message.channel.id)
+        self._stops[key] = stop = asyncio.Event()  # the wait's; the card has the turn's own
+        if key in self._moves:
+            stop.set()
         try:
             subject = await self._subject(conversation.tenant_id, message.author.id)
             async with runtime.sessionmaker() as session:
@@ -1749,7 +2002,7 @@ class DirectMessageCog(commands.Cog):
                 or not recipient_policy.allows(str(message.author.id))
             ):
                 self._suppress(message, "active_access_revoked")
-                return
+                return False
             refusal = membership_refusal(subject)
             if refusal == "membership_unavailable":
                 raise AdmissionDenied(reason=refusal)
@@ -1757,7 +2010,7 @@ class DirectMessageCog(commands.Cog):
                 policy, subject=subject, action=Action.START_TURN
             ):
                 self._suppress(message, "active_access_revoked")
-                return
+                return False
             role = Role.ADMIN if subject.is_admin else Role.USER
             # The stand-in after a server pick has no content, files or snapshots; a
             # Private answer's stand-in carries the question it asks again.
@@ -1767,7 +2020,9 @@ class DirectMessageCog(commands.Cog):
             forwards = forwarded_names(messages)
             if not (text.strip() or files or forwarded_lines(messages)):
                 await message.channel.send(view=notice_card(_EMPTY_NOTICE))
-                return
+                return True
+            if isinstance(message, discord.Message):
+                await self._remind(message, conversation)
             # A DM has no card: over the cap it waits under the typing
             # indicator. Only the process-wide cap applies, as before; a
             # tenant's DMs share their own round-robin lane, apart from the
@@ -1793,7 +2048,7 @@ class DirectMessageCog(commands.Cog):
                     )
                 finally:
                     await self._report(conversation.tenant_id, "queue_full", message)
-                return
+                return False
             working: str | None = None
             if isinstance(message, discord.Message):
                 working = await self.bot.working_mark(message, conversation.tenant_id)
@@ -1805,12 +2060,15 @@ class DirectMessageCog(commands.Cog):
                         await message.add_reaction(working)
             try:
                 async with message.channel.typing():
-                    if await ticket.wait(asyncio.Event()) != "started":
+                    waited = await ticket.wait(stop)
+                    if waited == "cancelled":
+                        return False
+                    if waited != "started":
                         await message.channel.send(
                             view=notice_card(QUEUE_TIMED_OUT_TEXT),
                             allowed_mentions=discord.AllowedMentions.none(),
                         )
-                        return
+                        return False
                     discord_settings = runtime.settings.discord
                     prefix, image_blocks = await prepare_attachments(files)
                     context = await input_context(
@@ -1916,13 +2174,16 @@ class DirectMessageCog(commands.Cog):
                         str(message.author.id),
                     ):
                         self._suppress(message, "delivery_recipient_revoked")
-                        return
+                        return False
                     await message.channel.send(
                         answer[start : start + 1900],
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
-            if reply is not None:
-                self._deliver_files(message, reply, cards[-1] if cards else None)
+            if reply is None:
+                return True  # already answered
+            self._deliver_files(message, reply, cards[-1] if cards else None)
+            # Stopped, unless the answer came before the stop took effect.
+            return not self._stops[key].is_set() or bool(cards and cards[-1].was_answered)
         except asyncio.CancelledError:
             if runtime.turn_deps.running_turns.is_drain_cancel():
                 card = cards[-1] if cards else None
@@ -1939,7 +2200,7 @@ class DirectMessageCog(commands.Cog):
             if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
                 current = cards[-1] if cards else None
                 if current is not None and current.ended:
-                    return
+                    return False
                 text = admission_refusal_message(exc.reason, runtime.settings, in_dm=True)
                 with contextlib.suppress(discord.HTTPException):
                     if current is not None and current.message_ref is not None:
@@ -1949,7 +2210,7 @@ class DirectMessageCog(commands.Cog):
                             view=notice_card(text),
                             allowed_mentions=discord.AllowedMentions.none(),
                         )
-                return
+                return False
             log_anthropic_overload(
                 exc,
                 tenant_id=conversation.tenant_id,
@@ -1964,12 +2225,12 @@ class DirectMessageCog(commands.Cog):
             )
             if isinstance(exc, DirectMessageAccessRevoked):
                 await self._suppress_revoked(message, exc)
-                return
+                return False
             if isinstance(exc, AdmissionDenied) and exc.reason in _ACCESS_DENIALS:
                 self._suppress(message, exc.reason)
-                return
+                return False
             if cards and cards[-1].ended:
-                return  # the card already shows how the turn ended
+                return False  # the card already shows how the turn ended
             error = _error_text(
                 exc,
                 "Couldn't verify or complete this private conversation. Please retry.",
@@ -1981,3 +2242,6 @@ class DirectMessageCog(commands.Cog):
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             await self._report(conversation.tenant_id, "reply", message)
+            return False
+        finally:
+            del self._stops[key]

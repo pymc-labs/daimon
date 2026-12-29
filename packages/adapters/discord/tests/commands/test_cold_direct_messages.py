@@ -13,6 +13,7 @@ import discord
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.discord.commands import direct_messages as module
+from daimon.adapters.discord.commands.cold_dm_views import AgentPanel, ChangeButton
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
 from daimon.adapters.discord.document_versions import SweepOwner
 from daimon.core import dm_access
@@ -31,6 +32,7 @@ from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import get_conversation, set_dm_agent_name, set_dm_enabled
 from daimon.core.stores.dm_carry_overs import put_carry_over
 from daimon.core.stores.tenants import set_provision_status
+from daimon.core.stores.thread_agent_bindings import get_binding
 from daimon.core.turn.admission import Admission, AdmissionGrant
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn_queue import TurnQueue
@@ -178,6 +180,20 @@ async def conversation(factory):
         )
 
 
+async def answering(factory):
+    """The agent bound to the conversation."""
+    row = await conversation(factory)
+    async with factory() as session:
+        bound = await get_binding(
+            session,
+            tenant_id=row.tenant_id,
+            platform="discord",
+            parent_channel_id=row.channel_id,
+            thread_id=row.scope_id,
+        )
+    return bound.responder_name
+
+
 def selector(msg):
     return next(
         call.kwargs["view"]
@@ -215,9 +231,55 @@ def interaction(selector_id=888, user=999, route=555, channel=None, guild_id=Non
     it.response.defer = AsyncMock()
     it.response.send_message = AsyncMock()
     it.edit_original_response = AsyncMock()
+    it.delete_original_response = AsyncMock()
     it.followup = MagicMock()
     it.followup.send = AsyncMock()
     return it
+
+
+async def press_change(cog, channel):
+    """Press Change on any card; the answer only the presser sees is `shown(press)`."""
+    cog.bot.get_cog = lambda _name: cog
+    press = interaction(channel=channel, client=cog.bot)
+    await ChangeButton().callback(press)
+    return press
+
+
+def shown(press):
+    return press.edit_original_response.await_args.kwargs["view"]
+
+
+def dropdown(panel):
+    return next(i for i in panel.walk_children() if isinstance(i, discord.ui.Select))
+
+
+def labels(panel):
+    return [option.label for option in dropdown(panel).options]
+
+
+async def pick(panel, label, channel):
+    select, click = dropdown(panel), interaction(channel=channel)
+    select._values = [select.options[labels(panel).index(label)].value]
+    await select.callback(click)
+    return click
+
+
+async def press_new(panel, channel):
+    click = interaction(channel=channel)
+    button = next(
+        i for i in panel.walk_children() if getattr(i, "label", None) == "New conversation"
+    )
+    await button.callback(click)
+    return click
+
+
+def is_card(call, agent):
+    """Whether one send is the card naming who answers, with Change on it."""
+    view = call.kwargs.get("view")
+    if not isinstance(view, discord.ui.LayoutView) or not sent_text(call).startswith("You're"):
+        return False
+    assert any(isinstance(i, ChangeButton) for i in view.walk_children())
+    return f"**{agent}**" in sent_text(call)
 
 
 async def test_one_tenant_answers_original_without_public_history(db_session_factory, monkeypatch):
@@ -231,12 +293,10 @@ async def test_one_tenant_answers_original_without_public_history(db_session_fac
     assert reply.await_args.kwargs["text"] == msg.content
     assert reply.await_args.kwargs["verified_membership"] is True
     assert fetch.await_count >= 2
-    assert "private-0" in msg.channel.send.await_args_list[0].args[0]
-    assert "/dm-settings" in msg.channel.send.await_args_list[0].args[0]
-    assert isinstance(msg.channel.send.await_args_list[0].kwargs["view"], module.ServerSwitch)
-    assert "view" not in msg.channel.send.await_args_list[-1].kwargs, (
-        "only the opening message carries the controls, never a reply"
+    assert [sent_text(c) for c in msg.channel.send.await_args_list] == ["private answer"], (
+        "with one server the answer comes alone"
     )
+    assert "view" not in msg.channel.send.await_args.kwargs, "a reply carries no controls"
 
 
 async def test_first_start_continues_an_imported_earlier_conversation(
@@ -257,9 +317,8 @@ async def test_first_start_continues_an_imported_earlier_conversation(
         )
     msg = message()
     await cog.on_message(msg)
-    first = msg.channel.send.await_args_list[0].args[0]
-    assert "Continuing" not in first and "earlier" not in first  # An import is silent.
-    assert first.endswith("Run `/dm-settings` to switch server or start a new conversation.")
+    # An import is silent.
+    assert [sent_text(c) for c in msg.channel.send.await_args_list] == ["private answer"]
     assert (await conversation(db_session_factory)).history == [
         {"role": "user", "text": "earlier question"}
     ]
@@ -499,21 +558,15 @@ async def test_switch_creates_empty_scope_without_replaying_text(db_session_fact
     msg = message()
     await cog.on_message(msg)
     old = await conversation(db_session_factory)
-    switch = msg.channel.send.await_args_list[0].kwargs["view"]
     monkeypatch.setattr(module, "list_tenants_by_platform", AsyncMock(return_value=tenants))
-    await switch.children[0].callback(interaction(channel=msg.channel))
-    view = selector(msg)
-    await view.choose(interaction(), str(tenants[1].id))
+    press = await press_change(cog, msg.channel)
+    click = await pick(shown(press), "private-1 in Server 700000102", msg.channel)
     new = await conversation(db_session_factory)
     assert new.scope_id != old.scope_id and new.tenant_id == tenants[1].id
     assert new.context == "" and new.history == []
     assert reply.await_count == 1
-    view._expiry.cancel()
-    view.stop()
-
-
-def switch_view(msg):
-    return msg.channel.send.await_args_list[0].kwargs["view"]
+    click.delete_original_response.assert_awaited_once()  # the panel goes away
+    assert is_card(msg.channel.send.await_args, "private-1")
 
 
 async def test_new_conversation_button_replaces_scope_in_same_server(
@@ -524,40 +577,16 @@ async def test_new_conversation_button_replaces_scope_in_same_server(
     msg = message()
     await cog.on_message(msg)
     old = await conversation(db_session_factory)
-    view = switch_view(msg)
-    assert [child.label for child in view.children] == ["Switch server", "New conversation"]
-    assert not await view.interaction_check(interaction(user=111))
-    assert not await view.interaction_check(interaction(route=666))
-    # No server picker: the restart never looks at the person's other servers.
-    monkeypatch.setattr(module, "list_tenants_by_platform", AsyncMock(return_value=tenants))
-    click = interaction(channel=msg.channel)
-    await view.children[1].callback(click)
+    panel = shown(await press_change(cog, msg.channel))
+    # No picker: the restart never looks at the person's other servers.
+    monkeypatch.setattr(module, "list_tenants_by_platform", AsyncMock(side_effect=AssertionError))
+    click = await press_new(panel, msg.channel)
     new = await conversation(db_session_factory)
     assert new.scope_id != old.scope_id and new.tenant_id == tenants[1].id
     assert new.context == "" and new.history == []
-    assert click.followup.send.await_args.args[0] == "Started a new conversation."
-    assert click.followup.send.await_args.kwargs["ephemeral"] is True
-    assert "private-1" in msg.channel.send.await_args.args[0]
-    assert not any(
-        isinstance(call.kwargs.get("view"), module.ServerSelector)
-        for call in msg.channel.send.await_args_list
-    )
+    click.delete_original_response.assert_awaited_once()
+    assert is_card(msg.channel.send.await_args, "private-1")
     assert reply.await_count == 1
-    await cog.cog_unload()
-
-
-async def test_stale_new_conversation_button_refuses(db_session_factory, monkeypatch):
-    cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch)
-    msg = message()
-    await cog.on_message(msg)
-    stale = switch_view(msg)
-    await stale.children[1].callback(interaction(channel=msg.channel))
-    current = await conversation(db_session_factory)
-    click = interaction(channel=msg.channel)
-    await stale.children[1].callback(click)
-    assert "conversation changed" in click.response.send_message.await_args.args[0]
-    click.response.defer.assert_not_awaited()
-    assert (await conversation(db_session_factory)).scope_id == current.scope_id
     await cog.cog_unload()
 
 
@@ -579,14 +608,16 @@ async def test_new_conversation_rechecks_access(db_session_factory, monkeypatch,
                 await set_dm_enabled(session, tenant_id=tenants[0].id, enabled=False)
             else:
                 cog.agents[tenants[0].id] = []
-    click = interaction(channel=msg.channel)
-    await switch_view(msg).children[1].callback(click)
-    assert click.followup.send.await_args.args[0] == "Couldn't start a new conversation."
+    command = interaction(channel=msg.channel)
+    await cog.new.callback(cog, command)
+    assert sent_text(command.edit_original_response.await_args) == (
+        "Couldn't start a new conversation."
+    )
     assert (await conversation(db_session_factory)).scope_id == old.scope_id
     await cog.cog_unload()
 
 
-@pytest.mark.parametrize("control", ["switch", "new-button", "new-command"])
+@pytest.mark.parametrize("control", ["new-button", "new-command"])
 async def test_controls_answer_at_once_while_a_reply_is_running(
     db_session_factory, monkeypatch, control
 ):
@@ -594,14 +625,14 @@ async def test_controls_answer_at_once_while_a_reply_is_running(
     msg = message()
     await cog.on_message(msg)
     old = await conversation(db_session_factory)
-    click = interaction(channel=msg.channel)
-    running = cog._lock((999, 555))
-    async with running:
+    async with cog._lock((999, 555)):
         if control == "new-command":
-            pressed = cog.new.callback(cog, click)
+            click = interaction(channel=msg.channel)
+            await asyncio.wait_for(cog.new.callback(cog, click), timeout=1)
         else:
-            pressed = switch_view(msg).children[0 if control == "switch" else 1].callback(click)
-        await asyncio.wait_for(pressed, timeout=1)
+            # Change itself opens while a reply runs.
+            press = await asyncio.wait_for(press_change(cog, msg.channel), timeout=1)
+            click = await asyncio.wait_for(press_new(shown(press), msg.channel), timeout=1)
     busy = click.response.send_message.await_args.kwargs["view"]
     assert isinstance(busy, discord.ui.LayoutView), "a busy notice is a card"
     assert click.response.send_message.await_args.kwargs["ephemeral"] is True
@@ -618,7 +649,9 @@ async def test_new_command_replaces_current_conversation(db_session_factory, mon
     await cog.new.callback(cog, command)
     new = await conversation(db_session_factory)
     assert new.scope_id != old.scope_id and new.tenant_id == old.tenant_id
-    assert command.followup.send.await_args.args[0] == "Started a new conversation."
+    assert sent_text(command.edit_original_response.await_args) == "Started a new conversation."
+    command.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+    assert is_card(msg.channel.send.await_args, "private-0")
     await cog.cog_unload()
 
 
@@ -635,7 +668,7 @@ async def test_new_command_outside_dms_or_without_conversation_changes_nothing(
     assert "DMs" in in_guild.response.send_message.await_args.args[0]
     first = interaction()
     await cog.new.callback(cog, first)
-    assert "Send a message" in first.response.send_message.await_args.args[0]
+    assert "Send a message" in sent_text(first.edit_original_response.await_args)
     assert await conversation(db_session_factory) is None
     fetch.assert_not_awaited()
 
@@ -898,7 +931,7 @@ async def test_dm_turn_posts_approval_cards_in_the_dm(db_session_factory, monkey
     assert kwargs["admission"] is admitted
 
 
-async def test_dm_settings_shows_the_controls_for_the_current_conversation(
+async def test_dm_settings_shows_the_card_and_change_acts_on_the_current_conversation(
     db_session_factory, monkeypatch
 ):
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch)
@@ -907,16 +940,10 @@ async def test_dm_settings_shows_the_controls_for_the_current_conversation(
     row = await conversation(db_session_factory)
     asked = interaction(channel=msg.channel)
     await cog.dm_settings.callback(cog, asked)
-    text = asked.response.send_message.await_args.args[0]
-    view = asked.response.send_message.await_args.kwargs["view"]
-    assert "private-0" in text
-    assert isinstance(view, module.ServerSwitch)
-    assert [child.label for child in view.children] == ["Switch server", "New conversation"]
-    click = interaction(channel=msg.channel)
-    await view.children[1].callback(click)
-    assert (await conversation(db_session_factory)).scope_id != row.scope_id, (
-        "the controls shown by /dm-settings act on the current conversation"
-    )
+    assert is_card(asked.edit_original_response.await_args, "private-0")
+    panel = shown(await press_change(cog, msg.channel))
+    await press_new(panel, msg.channel)
+    assert (await conversation(db_session_factory)).scope_id != row.scope_id
     await cog.cog_unload()
 
 
@@ -927,11 +954,11 @@ async def test_dm_settings_outside_dms_or_without_conversation_shows_no_controls
     in_guild = interaction(channel=MagicMock(spec=discord.TextChannel))
     await cog.dm_settings.callback(cog, in_guild)
     assert "in your DMs" in in_guild.response.send_message.await_args.args[0]
+    assert "view" not in in_guild.response.send_message.await_args.kwargs
     first = interaction()
     await cog.dm_settings.callback(cog, first)
-    assert "Send a message to start one" in first.response.send_message.await_args.args[0]
-    for asked in (in_guild, first):
-        assert "view" not in asked.response.send_message.await_args.kwargs
+    assert "Send a message to start one" in sent_text(first.edit_original_response.await_args)
+    assert not any(isinstance(i, discord.ui.Button) for i in shown(first).walk_children())
     await cog.cog_unload()
 
 
@@ -1808,7 +1835,7 @@ async def test_cold_dm_when_unrouted_then_only_the_default_answers(
         assert_generic_guidance(msg, tenants)
         assert await conversation(db_session_factory) is None, "nothing starts"
     else:
-        assert "private-0" in sent_text(msg.channel.send.await_args_list[0]), "the default"
+        assert (await answering(db_session_factory)) == "private-0", "the default"
         assert reply.await_count == 1, "it answers at once"
     await cog.cog_unload()
 
@@ -1843,22 +1870,24 @@ async def test_several_agents_offer_a_dropdown_and_remember_the_pick(
 async def test_new_command_offers_the_agents_when_the_person_must_choose(
     db_session_factory, monkeypatch
 ):
-    """With no default left, /new asks who to talk to rather than failing."""
+    """With the agent they had gone and no default, /new asks rather than failing."""
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch)
-    two_agents(cog, tenants[0])
     await route_dms(db_session_factory, tenants[0])
     msg = message()
     await cog.on_message(msg)
     old = await conversation(db_session_factory)
+    cog.agents[tenants[0].id] = [
+        DmAgent(name, f"ag_{name}", AgentRef.of(name)) for name in ("private-1", "private-2")
+    ]
     async with db_session_factory.begin() as session:
         await set_dm_agent_name(session, tenant_id=tenants[0].id, agent_name=None)
     command = interaction(channel=msg.channel)
     await cog.new.callback(cog, command)
-    assert command.followup.send.await_args.args[0] == "Choose who to talk to below."
+    panel = shown(command)
+    assert isinstance(panel, AgentPanel)
     assert (await conversation(db_session_factory)).scope_id == old.scope_id, "nothing yet"
-    view = selector(msg)
-    assert [label for _, label in view.servers] == ["private-0", "private-1"]
-    await view.choose(interaction(), f"{tenants[0].id}/private-1")
+    assert labels(panel) == ["private-1", "private-2"]
+    await pick(panel, "private-1", msg.channel)
     new = await conversation(db_session_factory)
     assert new.scope_id != old.scope_id and new.tenant_id == old.tenant_id
     assert new.history == [] and reply.await_count == 1, "the new conversation starts empty"
@@ -1876,7 +1905,7 @@ async def test_a_lock_names_the_agent_and_skips_the_dropdown(db_session_factory,
     msg = message()
     await cog.on_message(msg)
     assert await conversation(db_session_factory) is not None, "the locked agent starts at once"
-    assert "private-1" in sent_text(msg.channel.send.await_args_list[0]), "the lock picks private-1"
+    assert (await answering(db_session_factory)) == "private-1", "the lock picks private-1"
     await cog.cog_unload()
 
 
