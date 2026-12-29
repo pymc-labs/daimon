@@ -103,6 +103,7 @@ def help_view_v2() -> Any:
 @entry("privacy_panel_v2", "discord", "message")
 def privacy_panel_v2() -> Any:
     from daimon.adapters.discord.privacy_panel.panel import PrivacyPanelView
+    from daimon.adapters.discord.privacy_panel.state import HeldAccount, PrivacyPanel
 
     runtime = MagicMock()
     runtime.settings.privacy_policy_url = "https://example.com/privacy"
@@ -111,14 +112,12 @@ def privacy_panel_v2() -> Any:
     runtime.settings.discord.bot_display_name = "research-bot"
 
     def build() -> dict[str, Any]:
-        view = PrivacyPanelView(
-            runtime=runtime,
-            tenant_id=uuid.UUID(int=101),
-            account_id=uuid.uuid4(),
-            allowed_user_id=1,
-            user_name="example",
+        held = HeldAccount(uuid.uuid4(), uuid.UUID(int=101))
+        return _layout_body(
+            PrivacyPanelView(
+                PrivacyPanel(runtime, user_id=1, user_name="example", guild_id=101, chosen=held)
+            )
         )
-        return _layout_body(view)
 
     return call_in_event_loop(build)
 

@@ -48,15 +48,17 @@ async def tell_presser(
     title: str | None = None,
     fresh: bool = False,
     done: bool = False,
+    theirs: bool = False,
 ) -> None:
     """Say `text` to the presser: under the pressed message in a direct message, which keeps
-    its buttons, and in a server as a notice only they see. `done` is for the last word of a
-    form that worked: the message then loses its buttons.
+    its buttons, and in a server as a notice only they see. `theirs` says that nobody else
+    sees the pressed message, so a server's takes the line too. `done` is for the last word
+    of a form that worked: the message then loses its buttons.
 
     `fresh` is for a press that already changed its message (a card redrawn): the line then
     goes under the message as it is now, not as the press found it, which would bring the
     old words back."""
-    message = pressed_in_dm(interaction)
+    message = interaction.message if theirs else pressed_in_dm(interaction)
     if message is not None:
         try:
             if fresh and interaction.response.is_done():

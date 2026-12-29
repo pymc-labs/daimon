@@ -23,7 +23,9 @@ scope and erases those rows.
 
 from __future__ import annotations
 
+import unicodedata
 import uuid
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import fields
@@ -508,6 +510,46 @@ async def deletion_scope(
             raise
         raise StoreError(RECEIVER_PREVIEW_FAILED) from error
     return (*scope, RECEIVER_DELETE_SCOPE) if preserved or any(routes.values()) else scope
+
+
+def _place_name_key(name: str) -> str:
+    """Compare place names without changing the displayed spelling."""
+    visible = "".join(
+        c
+        for c in name
+        if c.isspace()
+        or (
+            unicodedata.category(c) not in {"Cc", "Cf"}
+            and c not in "\u034f\u180b\u180c\u180d\u180f"
+            and not "\ufe00" <= c <= "\ufe0f"
+            and not "\U000e0100" <= c <= "\U000e01ef"
+        )
+    )
+    return " ".join(unicodedata.normalize("NFKC", visible).split()).casefold()
+
+
+def place_names(names: Mapping[uuid.UUID, str], *, unnamed: str = "") -> dict[uuid.UUID, str]:
+    """Each workspace's name for a deletion screen, one that no other place there has.
+
+    Names that look alike get a short reference, and so does a place with no name, after
+    `unnamed`.
+    """
+    keys = {tenant_id: _place_name_key(name) for tenant_id, name in names.items()}
+    seen = Counter(keys.values())
+    shown: dict[uuid.UUID, str] = {}
+    for tenant_id, key in keys.items():
+        name = names[tenant_id].strip() if key else unnamed
+        reference = f"#{tenant_id.hex[:8]}" if not key or seen[key] > 1 else ""
+        shown[tenant_id] = f"{name} {reference}".strip()
+    return shown
+
+
+async def account_tenants(session: AsyncSession, account_id: uuid.UUID) -> frozenset[uuid.UUID]:
+    """Every workspace `purge_account` erases this account from; none when it is gone."""
+    account = await accounts_store.get_account(session, account_id)
+    if account is None:
+        return frozenset()
+    return frozenset((await subject_of(session, account_id)).tenant_ids | {account.tenant_id})
 
 
 def _format_platform_principal(p: PlatformPrincipalRow) -> str:
