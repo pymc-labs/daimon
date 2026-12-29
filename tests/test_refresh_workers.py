@@ -155,14 +155,14 @@ class Machine:
     def containers(self) -> list[tuple[str, int, str]]:
         return [(c["service"], c["number"], c["image"]) for c in self.state()["containers"]]
 
-    def refresh(self, image: str) -> subprocess.Popen[str]:
+    def refresh(self, image: str, patience: int = 300) -> subprocess.Popen[str]:
         """Start the script as deploy.yml does, with this machine's directories."""
         script = SCRIPT.read_text()
         for real, ours in (("/etc/daimon", self.etc), ("/usr/local/bin/", f"{self.bin}/")):
             assert real in script, f"the script no longer uses {real}"
             script = script.replace(real, str(ours))
         return subprocess.Popen(
-            ["bash", "-c", script.replace("-t 300", "-t 1")],
+            ["bash", "-c", script.replace("-t 300", f"-t {patience}")],
             env={
                 "PATH": f"{self.bin}:{os.environ['PATH']}",
                 "FAKE_VM": str(self.root),
@@ -315,7 +315,7 @@ async def test_the_new_release_waits_beside_the_old_one_until_go(running: Machin
 @pytest.mark.parametrize("closed", [True, False], ids=["closed input", "silence"])
 def test_without_go_the_old_release_stays(running: Machine, closed: bool) -> None:
     before = (running.etc / ".env").read_text()
-    process = running.refresh("new")
+    process = running.refresh("new", patience=1)
     assert process.stdin and process.stderr
     if closed:
         process.stdin.close()
