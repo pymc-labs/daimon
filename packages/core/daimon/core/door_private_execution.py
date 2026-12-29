@@ -417,6 +417,8 @@ class HostedRecords:
 class HostedPrivateExecution:
     """The stamped lease and Daimon's saved record for a hosted owner-DM fire."""
 
+    __slots__ = ()
+
     async def identify(
         self, db: AsyncSession, *, credential: SessionCredential
     ) -> HostedIdentifiedExecution:

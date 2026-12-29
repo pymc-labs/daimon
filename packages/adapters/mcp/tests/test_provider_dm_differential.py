@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import datetime as dt
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final, Literal, cast
@@ -44,6 +46,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools.agent_memory import register_agent_memory_tools
 from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
+from daimon.core._models import SecurityAuditEvent
 from daimon.core.caller_proof import (
     REFUSE_NO_ELIGIBLE_SPACE,
     REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
@@ -77,7 +80,6 @@ from daimon.core.mcp_identity import (
     generate_signing_key,
     relay_url,
 )
-from daimon.core.ops_events import drain_ops_events
 from daimon.core.provider_routine import routine_scope_thread
 from daimon.core.routine_approval import revision_now
 from daimon.core.scope import DeploymentDefault
@@ -92,6 +94,7 @@ from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.turn_origin import execution_origin
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.crypto import make_fernet
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent
 from fastmcp import FastMCP
 from mux.contracts.config import BackendConfig
@@ -145,6 +148,40 @@ from .tools.test_connection_use import scene as scene
 Sessions = async_sessionmaker[AsyncSession]
 type WireCall = tuple[dict[str, object], Any, Any]
 
+
+@asynccontextmanager
+async def _audited_tool_app(
+    name: str,
+    runtime: McpRuntime,
+    settings: Settings,
+    sessions: Sessions,
+    secret: bytes,
+    register: Callable[[FastMCP, McpRuntime], None],
+) -> AsyncIterator[Starlette]:
+    """Give every bare MCP app the audit shutdown that the production lifespan gives it."""
+    mcp = FastMCP(
+        name,
+        auth=DaimonJWTVerifier(secret=secret, sessionmaker=sessions, settings=settings),
+    )
+    edge = IdentityMiddleware(
+        subject_resolver=production_subject_resolver,
+        tenant_resolver=production_tenant_resolver,
+        role_resolver=production_role_resolver,
+        agent_id_resolver=production_agent_id_resolver,
+        is_admin_resolver=production_is_admin_resolver,
+        internal_resolver=production_internal_resolver,
+        sessionmaker=sessions,
+        settings=settings,
+    )
+    edge.attach_host_call_gate(HostCallGate(runtime, public_url="https://mcp.example.com/mcp"))
+    mcp.add_middleware(edge)
+    register(mcp, runtime)
+    try:
+        yield mcp.http_app(path="/mcp", stateless_http=True)
+    finally:
+        await edge.drain_audit()
+
+
 # Door-dispatch differences observed with (no DM facts, DM facts). Connection
 # discovery follows its separate place rule when the feature is On.
 DOOR_ADMISSION_DIFFERENCES: Final[dict[tuple[str, str], tuple[bool, bool]]] = {
@@ -158,27 +195,15 @@ DOOR_ADMISSION_DIFFERENCES: Final[dict[tuple[str, str], tuple[bool, bool]]] = {
 async def _authenticated_connection_call(scene: Scene, settings: Settings, token: str) -> str:
     """Use the MCP bearer edge, identity middleware, and connection handler."""
     runtime = scene.turns.runtime
-    verifier = DaimonJWTVerifier(secret=b"s" * 32, sessionmaker=scene.sessions, settings=settings)
-    mcp = FastMCP("connection proof", auth=verifier)
-    edge = IdentityMiddleware(
-        subject_resolver=production_subject_resolver,
-        tenant_resolver=production_tenant_resolver,
-        role_resolver=production_role_resolver,
-        agent_id_resolver=production_agent_id_resolver,
-        is_admin_resolver=production_is_admin_resolver,
-        internal_resolver=production_internal_resolver,
-        sessionmaker=scene.sessions,
-        settings=settings,
-    )
-    edge.attach_host_call_gate(HostCallGate(runtime, public_url="https://mcp.example.com/mcp"))
-    mcp.add_middleware(edge)
-    register_connection_use_tools(mcp, runtime)
-    answer = await call_mcp_tool(
-        mcp.http_app(path="/mcp", stateless_http=True),
-        token=token,
-        name="use_tool",
-        arguments=READ,
-    )
+    async with _audited_tool_app(
+        "connection proof",
+        runtime,
+        settings,
+        scene.sessions,
+        b"s" * 32,
+        register_connection_use_tools,
+    ) as app:
+        answer = await call_mcp_tool(app, token=token, name="use_tool", arguments=READ)
     result = answer["result"]
     assert isinstance(result, dict)
     content = cast("list[dict[str, object]]", result["content"])
@@ -863,44 +888,48 @@ async def test_real_door_compares_minted_facts(
             settings=settings,
             deployment_default=DeploymentDefault(),
         )
-        memory_mcp = FastMCP(
+        audit_started = asyncio.Event()
+        release_audit = asyncio.Event()
+
+        class PausedAuditSession(AsyncSession):
+            async def flush(self, objects: Any = None) -> None:
+                if any(isinstance(row, SecurityAuditEvent) for row in self.new):
+                    await self.connection()
+                    audit_started.set()
+                    await release_audit.wait()
+                await super().flush(objects)
+
+        audited_sessions = async_sessionmaker(
+            setup.engine, class_=PausedAuditSession, expire_on_commit=False
+        )
+        async with _audited_tool_app(
             "memory proof",
-            auth=DaimonJWTVerifier(
-                secret=DOOR_SECRET.encode(), sessionmaker=setup.sessions, settings=settings
-            ),
-        )
-        memory_edge = IdentityMiddleware(
-            subject_resolver=production_subject_resolver,
-            tenant_resolver=production_tenant_resolver,
-            role_resolver=production_role_resolver,
-            agent_id_resolver=production_agent_id_resolver,
-            is_admin_resolver=production_is_admin_resolver,
-            internal_resolver=production_internal_resolver,
-            sessionmaker=setup.sessions,
-            settings=settings,
-        )
-        memory_edge.attach_host_call_gate(
-            HostCallGate(memory_runtime, public_url="https://mcp.example.com/mcp")
-        )
-        memory_mcp.add_middleware(memory_edge)
-        register_agent_memory_tools(memory_mcp, memory_runtime)
-        memory_app = memory_mcp.http_app(path="/mcp", stateless_http=True)
-        for memory_credential, expected in (
-            (memory_token, "read-only"),
-            (tokens[1], "Memory is off when nobody is in the conversation"),
-        ):
-            answer = await call_mcp_tool(
-                memory_app,
-                token=memory_credential,
-                name="memory_create",
-                arguments={
-                    "origin_context_id": str(origin.id),
-                    "path": "/not_written.md",
-                    "content": "do not store",
-                },
-            )
-            result = cast("dict[str, object]", answer["result"])
-            assert expected.lower() in wording(result).lower()
+            memory_runtime,
+            settings,
+            audited_sessions,
+            DOOR_SECRET.encode(),
+            register_agent_memory_tools,
+        ) as memory_app:
+            for memory_credential, expected in (
+                (memory_token, "read-only"),
+                (tokens[1], "Memory is off when nobody is in the conversation"),
+            ):
+                answer = await call_mcp_tool(
+                    memory_app,
+                    token=memory_credential,
+                    name="memory_create",
+                    arguments={
+                        "origin_context_id": str(origin.id),
+                        "path": "/not_written.md",
+                        "content": "do not store",
+                    },
+                )
+                result = cast("dict[str, object]", answer["result"])
+                assert expected.lower() in wording(result).lower()
+            async with hang_limit("audit write to hold a decision connection"):
+                await audit_started.wait()
+            asyncio.get_running_loop().call_soon(release_audit.set)
+        assert not setup.checkouts, "the bare app waits for its own audit writes"
         assert memory_requests == [], "a refused write never reaches the memory store"
     for paired in (address_calls, connection_calls):
         for column in paired:
@@ -924,7 +953,6 @@ async def test_real_door_compares_minted_facts(
             else [(None, "routine")] * 2 + [("private", "routine")] * 2
         )
         assert placed == expected_places, placed
-    await drain_ops_events()
     assert not setup.checkouts, "the comparison returns every decision connection"
 
 

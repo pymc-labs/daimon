@@ -26,6 +26,7 @@ daimon.core.door_private_execution.HostedPrivateExecution.identify
 daimon.core.door_private_execution.HostedPrivateExecution.prepare
 daimon.core.door_private_execution.HostedPrivateExecution.records
 daimon.core.door_private_execution.HostedPrivateExecution.lock
+daimon.core.door_private_execution.HOSTED_PRIVATE_EXECUTION
 daimon.core.door_routine.prove_dm_routine
 daimon.core.mcp_auth.check_door_authority_fields
 daimon.core.door_selection.hosted_receiver_conflicts
