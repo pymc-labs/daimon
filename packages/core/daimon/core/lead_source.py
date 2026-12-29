@@ -17,11 +17,12 @@ _PROVIDER_ACCOUNT_SENDERS = frozenset(
 )
 
 
-# A declared type and file suffix agree only within one row. The same suffixes
-# admit generic octet-stream; a missing type cannot establish a pair.
+# A declared type and file suffix agree only within one row. A missing type
+# cannot establish a pair, and generic octet-stream has its own narrower list.
 _IGNORED_PART_TYPES: dict[str, tuple[str, ...]] = {
     "image/png": (".png",),
     "image/jpeg": (".jpg", ".jpeg"),
+    "image/jpg": (".jpg", ".jpeg"),
     "image/gif": (".gif",),
     "image/webp": (".webp",),
     "image/svg+xml": (".svg",),
@@ -30,6 +31,7 @@ _IGNORED_PART_TYPES: dict[str, tuple[str, ...]] = {
     "image/heic": (".heic",),
     "image/avif": (".avif",),
     "image/x-icon": (".ico",),
+    "image/vnd.microsoft.icon": (".ico",),
     "text/calendar": (".ics", ".ical"),
     "text/x-vcalendar": (".vcs",),
     "application/ics": (".ics",),
@@ -41,6 +43,29 @@ _IGNORED_PART_TYPES: dict[str, tuple[str, ...]] = {
     "text/x-vcard": (".vcf", ".vcard"),
     "text/directory": (".vcf", ".vcard"),
 }
+
+# These names identify the same ordinary media or detached signature container
+# even when the sender declared only application/octet-stream.
+_GENERIC_IGNORED_SUFFIXES = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".svg",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".heic",
+    ".avif",
+    ".ico",
+    ".ics",
+    ".ical",
+    ".vcs",
+    ".vcf",
+    ".vcard",
+    ".p7s",
+)
 
 # Only this small ASCII grammar can support an exemption. Ordinary folding is
 # whitespace around separators; comments, encoded words and parameter
@@ -204,14 +229,7 @@ def _part_counts_for_hold(
     kind = facts.declared_type
     names = tuple(name.casefold() for name in facts.names)
     if kind == "application/octet-stream":
-        return not names or any(
-            not any(
-                name.endswith(suffix)
-                for suffixes in _IGNORED_PART_TYPES.values()
-                for suffix in suffixes
-            )
-            for name in names
-        )
+        return not names or any(not name.endswith(_GENERIC_IGNORED_SUFFIXES) for name in names)
     suffixes = _IGNORED_PART_TYPES.get(kind)
     return suffixes is None or any(not name.endswith(suffixes) for name in names)
 

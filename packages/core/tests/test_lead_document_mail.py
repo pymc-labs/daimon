@@ -628,11 +628,25 @@ def _ordinary_mail(shape: str) -> str:
             f"--{boundary}\r\nContent-Type: application/pkcs7-signature\r\n"
             'Content-Disposition: attachment; filename="signature.p7s"\r\n\r\nSIGNATURE\r\n'
         )
-    elif shape in {"trailing_semicolon", "outlook_image_details", "outlook_document_details"}:
-        content_type = "application/pdf" if shape == "outlook_document_details" else "image/png"
+    elif shape in {
+        "trailing_semicolon",
+        "outlook_image_details",
+        "outlook_document_details",
+        "icon_image",
+        "jpg_alias_image",
+    }:
+        content_type = {
+            "outlook_document_details": "application/pdf",
+            "icon_image": "image/vnd.microsoft.icon",
+            "jpg_alias_image": "image/jpg",
+        }.get(shape, "image/png")
         if shape == "trailing_semicolon":
             content_type += ";"
-        name = "Mutual_NDA_2026.pdf" if shape == "outlook_document_details" else "logo.png"
+        name = {
+            "outlook_document_details": "Mutual_NDA_2026.pdf",
+            "icon_image": "favicon.ico",
+            "jpg_alias_image": "photo.jpg",
+        }.get(shape, "logo.png")
         disposition = f'inline; filename="{name}";'
         if shape != "trailing_semicolon":
             disposition += f' size=2048;{fold}creation-date="Mon, 29 Dec 2026 10:00:00 +0000"'
@@ -665,6 +679,8 @@ def _ordinary_mail(shape: str) -> str:
         ("signed_mail", False),
         ("trailing_semicolon", False),
         ("outlook_image_details", False),
+        ("icon_image", False),
+        ("jpg_alias_image", False),
         ("outlook_document_details", True),
         ("python_document", True),
         ("non_ascii_document", True),
@@ -690,6 +706,21 @@ def test_ordinary_mail_hold_corpus(shape: str, held: bool) -> None:
         assert [(part.name, part.kind) for part in decoded.attachments] == [
             ("Mutual_NDA_2026.pdf", "application/pdf")
         ]
+
+
+@pytest.mark.parametrize("name", ["Proposal_2026.key", "contract.pdf.asc"])
+def test_generic_document_suffixes_are_held(name: str) -> None:
+    mail = EmailMessage()
+    mail["From"] = "Person <person@example.test>"
+    mail.set_content("See attached")
+    mail.add_attachment(b"document", maintype="application", subtype="octet-stream", filename=name)
+    raw = base64.urlsafe_b64encode(mail.as_bytes()).decode()
+    decoded = decode_email(raw)
+    assert decoded.text == _main_text(raw)
+    assert decoded.has_unread_part_to_hold
+    assert [(part.name, part.kind) for part in decoded.attachments] == [
+        (name, "application/octet-stream")
+    ]
 
 
 @pytest.mark.parametrize(
@@ -808,7 +839,7 @@ def test_part_hold_accessor_contract_detects_an_added_reader(
 
 
 def test_every_ignored_type_and_suffix_pair_is_consistent() -> None:
-    from daimon.core.lead_source import _IGNORED_PART_TYPES
+    from daimon.core.lead_source import _GENERIC_IGNORED_SUFFIXES, _IGNORED_PART_TYPES
 
     def counts(kind: str, name: str | None) -> bool:
         part = EmailMessage()
@@ -819,12 +850,16 @@ def test_every_ignored_type_and_suffix_pair_is_consistent() -> None:
         return _part_counts_for_hold(_part_hold_facts(part), pruned=True)
 
     assert not counts("text/calendar", "invite.ical")
+    typed_suffixes = {suffix for suffixes in _IGNORED_PART_TYPES.values() for suffix in suffixes}
+    assert set(_GENERIC_IGNORED_SUFFIXES) <= typed_suffixes
     for kind, suffixes in _IGNORED_PART_TYPES.items():
         assert not counts(kind, None)
         assert counts(kind, "file.pdf")
         for suffix in suffixes:
             assert not counts(kind, f"file{suffix}")
-            assert not counts("application/octet-stream", f"file{suffix}")
+            assert counts("application/octet-stream", f"file{suffix}") is (
+                suffix not in _GENERIC_IGNORED_SUFFIXES
+            )
             assert counts("", f"file{suffix}")
             assert counts("application/pdf", f"file{suffix}")
     assert counts("application/octet-stream", None)
@@ -873,3 +908,8 @@ async def test_mail_port_passes_only_pruned_part_metadata(shape: str) -> None:
         (part.name, part.kind) for part in decode_email(raw).attachments
     ]
     assert verified.has_unread_part_to_hold == decode_email(raw).has_unread_part_to_hold
+    serialized = verified.model_dump(mode="json")
+    assert serialized["attachments"] == [
+        {"name": part.name, "kind": part.kind} for part in verified.attachments
+    ]
+    assert "has_unread_part_to_hold" not in serialized
