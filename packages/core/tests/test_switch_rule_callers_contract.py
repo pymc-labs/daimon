@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
@@ -182,44 +183,150 @@ def test_live_readers_have_no_proposal_override_arguments(path: str, function: s
     assert names.isdisjoint({"agent_provider", "agent_model", "agent_providers"})
 
 
-def test_revision_view_key_is_set_only_by_its_context_manager() -> None:
-    tree = ast.parse((ROOT / CORE / "stores/agent_backends.py").read_text())
-    users = {
-        node.name
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and any(
-            isinstance(child, ast.Assign)
-            and any(
-                isinstance(target, ast.Subscript)
-                and isinstance(target.value, ast.Attribute)
-                and target.value.attr == "info"
-                for target in child.targets
+def _production_python() -> list[Path]:
+    """All runtime Python in packages and apps, excluding tests and migration sources."""
+    paths: list[Path] = []
+    for base in (ROOT / "packages", ROOT / "apps"):
+        if not base.exists():
+            continue
+        paths.extend(
+            path
+            for path in base.rglob("*.py")
+            if not {"tests", "testing", "alembic", "migrations", "__pycache__"}.intersection(
+                path.relative_to(ROOT).parts
             )
-            for child in ast.walk(node)
         )
+    return paths
+
+
+def test_revision_view_key_is_set_only_by_its_context_manager() -> None:
+    store = CORE + "stores/agent_backends.py"
+    mentions = {
+        path.relative_to(ROOT).as_posix()
+        for path in _production_python()
+        if "agent_backend_revision_view" in path.read_text() or "_REVISION_VIEW" in path.read_text()
     }
-    assert users == {"revision_view"}
+    assert mentions == {store}
+    tree = ast.parse((ROOT / store).read_text())
+    # Every use of the key is accounted for. A subscript write, update, setdefault,
+    # or session/factory info argument needs another use and fails this inventory.
+    assert (
+        sum(
+            isinstance(node, ast.Constant) and node.value == "agent_backend_revision_view"
+            for node in ast.walk(tree)
+        )
+        == 1
+    )
+    uses = {
+        function.name: sum(
+            isinstance(node, ast.Name) and node.id == "_REVISION_VIEW"
+            for node in ast.walk(function)
+        )
+        for function in tree.body
+        if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    assert {name: count for name, count in uses.items() if count} == {
+        "revision_view": 3,
+        "_view_row": 1,
+        "put_revision": 1,
+    }
+    assert (
+        sum(isinstance(node, ast.Name) and node.id == "_REVISION_VIEW" for node in ast.walk(tree))
+        == 6
+    )  # One definition and the five uses above; no class or module-level write.
+    view = next(
+        function
+        for function in tree.body
+        if isinstance(function, ast.AsyncFunctionDef) and function.name == "revision_view"
+    )
+    assert any(
+        isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Subscript)
+            and isinstance(target.value, ast.Attribute)
+            and target.value.attr == "info"
+            for target in node.targets
+        )
+        for node in ast.walk(view)
+    )
 
 
 def test_revision_table_has_two_direct_users_outside_its_store() -> None:
     # The catalog asks about pin history; the rename counts and updates references.
     mentions = {
-        path.relative_to(ROOT / CORE).as_posix()
-        for path in (ROOT / CORE).rglob("*.py")
-        if "AgentBackendRevisionRecord" in path.read_text()
-        or '"agent_backend_revision"' in path.read_text()
+        path.relative_to(ROOT).as_posix()
+        for path in _production_python()
+        if re.search(r"\b(?:AgentBackendRevisionRecord|agent_backend_revision)\b", path.read_text())
     }
     assert mentions == {
-        "_models.py",
-        "stores/agent_backends.py",
-        "stores/selfhosted_catalog.py",
-        "stores/agent_rename.py",
+        CORE + "_models.py",
+        CORE + "stores/agent_backends.py",
+        CORE + "stores/selfhosted_catalog.py",
+        CORE + "stores/agent_rename.py",
         # A re-key allow-list names the table but neither reads nor writes its rows.
-        "stores/agent_rekey.py",
+        CORE + "stores/agent_rekey.py",
     }
-    direct = mentions - {"_models.py", "stores/agent_backends.py", "stores/agent_rekey.py"}
-    assert direct == {"stores/selfhosted_catalog.py", "stores/agent_rename.py"}
+    direct = mentions - {
+        CORE + "_models.py",
+        CORE + "stores/agent_backends.py",
+        CORE + "stores/agent_rekey.py",
+    }
+    assert direct == {CORE + "stores/selfhosted_catalog.py", CORE + "stores/agent_rename.py"}
+
+
+def _isolated_production_tree(root: Path) -> Path:
+    """Copy only the expected production files for negative scanner cases."""
+    for relative in (
+        CORE + "_models.py",
+        CORE + "stores/agent_backends.py",
+        CORE + "stores/selfhosted_catalog.py",
+        CORE + "stores/agent_rename.py",
+        CORE + "stores/agent_rekey.py",
+    ):
+        destination = root / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text((ROOT / relative).read_text())
+    return root
+
+
+def test_view_guard_rejects_a_factory_info_argument_outside_the_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _isolated_production_tree(tmp_path)
+    injected = root / "packages/adapters/cli/daimon/adapters/cli/foreign.py"
+    injected.parent.mkdir(parents=True)
+    injected.write_text(
+        'sessions = async_sessionmaker(info={"agent_backend_revision_view": row})\n'
+    )
+    monkeypatch.setitem(globals(), "ROOT", root)
+    with pytest.raises(AssertionError):
+        test_revision_view_key_is_set_only_by_its_context_manager()
+
+
+def test_view_guard_rejects_an_info_update_in_the_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _isolated_production_tree(tmp_path)
+    store = root / CORE / "stores/agent_backends.py"
+    store.write_text(
+        store.read_text()
+        + "\ndef injected(session, row):\n    session.info.update({_REVISION_VIEW: row})\n"
+    )
+    monkeypatch.setitem(globals(), "ROOT", root)
+    with pytest.raises(AssertionError):
+        test_revision_view_key_is_set_only_by_its_context_manager()
+
+
+def test_table_guard_rejects_raw_sql_in_an_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _isolated_production_tree(tmp_path)
+    injected = root / "packages/adapters/cli/daimon/adapters/cli/foreign.py"
+    injected.parent.mkdir(parents=True)
+    injected.write_text("query = text('SELECT * FROM agent_backend_revision')\n")
+    monkeypatch.setitem(globals(), "ROOT", root)
+    with pytest.raises(AssertionError):
+        test_revision_table_has_two_direct_users_outside_its_store()
 
 
 def test_wake_rule_caller_uses_the_refusing_branches() -> None:
