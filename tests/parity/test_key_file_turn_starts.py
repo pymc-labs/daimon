@@ -8,8 +8,7 @@ listed context name, or a raw provider call that has no listed name.
 from __future__ import annotations
 
 import ast
-import io
-import tokenize
+import re
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -72,89 +71,42 @@ IO = {
 }
 KEYWORDS = {"kw:keys_file", "kw:key_file", "kw:provider_keys_file", "kw:env_file"}
 
-
-_WORDS = {name.removeprefix("kw:") for name in NAMES} | {
-    "send",
-    "offer",
-    "download",
-}
-_STRING_TARGETS = _WORDS | NAMES | {"resources.add", "resources.delete"}
-_SCOPES = IO | {"mux", "steering", "_steer", "credential_env", "resources", "add", "delete"}
-_TOKEN_TARGETS = _WORDS | _SCOPES
-_STRING_OR_SCOPE = _STRING_TARGETS | _SCOPES
-_FSTRING_MIDDLE = getattr(tokenize, "FSTRING_MIDDLE", -1)
-_PRESERVE_ADJACENT = {
-    tokenize.NL,
-    tokenize.COMMENT,
-    tokenize.ENCODING,
-    getattr(tokenize, "FSTRING_START", -1),
-    getattr(tokenize, "FSTRING_END", -1),
-}
+_RAW_TARGETS = {name.removeprefix("kw:") for name in NAMES}
+_ESCAPED_CHARACTER = re.compile(r"\\(?:x|u|U|N|[0-7]|\r?\n)")
+_JOINED_PREFIXES = sorted(
+    {
+        name[:index]
+        for name in NAMES | {"send", "offer", "download", "resources.add", "resources.delete"}
+        for index in range(1, len(name))
+    },
+    key=len,
+    reverse=True,
+)
+_JOINED_STRING = re.compile(
+    r"""(?i:[rubf]{0,2})(['"]{1,3})(?:"""
+    + "|".join(re.escape(prefix) for prefix in _JOINED_PREFIXES)
+    + r""")\1(?:\s|#[^\n]*\n)*(?i:[rubf]{0,2})['"]"""
+)
 
 
-def _could_mention(source: str, path: str) -> bool:
-    """Keep every AST mention using lexical names and decoded string literals."""
-    adjacent = ""
-    seen: set[str] = set()
-    try:
-        for token in tokenize.generate_tokens(io.StringIO(source).readline):
-            if token.type == tokenize.NAME:
-                if token.string in _TOKEN_TARGETS:
-                    seen.add(token.string)
-            elif token.type == tokenize.STRING:
-                try:
-                    literal = token.string
-                    if "\\" in literal:
-                        value = ast.literal_eval(literal)
-                    else:
-                        quote_at = next(
-                            (
-                                index
-                                for index, character in enumerate(literal)
-                                if character in "\"'"
-                            ),
-                            -1,
-                        )
-                        if quote_at < 0 or "b" in literal[:quote_at].lower():
-                            value = None
-                        else:
-                            quote = literal[quote_at]
-                            width = 3 if literal[quote_at : quote_at + 3] == quote * 3 else 1
-                            value = literal[quote_at + width : -width]
-                except (SyntaxError, ValueError):
-                    # F-strings and unfamiliar literals may contain AST constants.
-                    return True
-                if isinstance(value, str):
-                    adjacent += value
-                    if adjacent in _STRING_OR_SCOPE:
-                        seen.add(adjacent)
-                else:
-                    adjacent = ""
-            elif token.type == _FSTRING_MIDDLE:
-                if "\\" in token.string:
-                    return True
-                adjacent += token.string
-                if adjacent in _STRING_OR_SCOPE:
-                    seen.add(adjacent)
-            elif token.type not in _PRESERVE_ADJACENT:
-                adjacent = ""
-    except (tokenize.TokenError, IndentationError):
-        return True
-    return bool(
-        seen & (NAMES | (_WORDS - {"send", "offer", "download"}))
-        or seen & {"resources.add", "resources.delete"}
-        or "resources" in seen
-        and bool(seen & {"add", "delete"})
-        or "send" in seen
-        and (path.startswith("mux/mux/drivers/") or "mux" in seen or bool(IO & seen))
-        or "offer" in seen
-        and bool({"steering", "_steer"} & seen)
-        or "download" in seen
-        and "credential_env" in seen
+def _has_raw_candidate(source: str, path: str) -> bool:
+    """Keep any raw name, escaped string, or joined string for the AST scan."""
+    return (
+        any(name in source for name in _RAW_TARGETS)
+        or "resources" in source
+        and ("add" in source or "delete" in source)
+        or "send" in source
+        and (path.startswith("mux/mux/drivers/") or "mux" in source or any(n in source for n in IO))
+        or "offer" in source
+        and ("steering" in source or "_steer" in source)
+        or "download" in source
+        and "credential_env" in source
+        or _ESCAPED_CHARACTER.search(source) is not None
+        or _JOINED_STRING.search(source) is not None
     )
 
 
-def files(root: Path = PACKAGES) -> Iterator[tuple[str, ast.Module]]:
+def sources(root: Path = PACKAGES) -> Iterator[tuple[str, str]]:
     for base in (root / "core/daimon", root / "adapters", root / "mux"):
         for path in sorted(base.rglob("*.py")):
             rel = path.relative_to(root).as_posix()
@@ -164,16 +116,20 @@ def files(root: Path = PACKAGES) -> Iterator[tuple[str, ast.Module]]:
                 or path.name.startswith("test_")
             ):
                 continue
-            source = path.read_text()
-            if rel == "core/daimon/core/github_reviews/workers.py" or _could_mention(source, rel):
-                yield rel, ast.parse(source)
+            yield rel, path.read_text()
+
+
+def files(root: Path = PACKAGES) -> Iterator[tuple[str, ast.Module]]:
+    for rel, source in sources(root):
+        if rel == "core/daimon/core/github_reviews/workers.py" or _has_raw_candidate(source, rel):
+            yield rel, ast.parse(source)
 
 
 def scan_one(path: str, tree: ast.Module) -> Counter[tuple[str, str, str]]:
     aliases: dict[str, str] = {}
     mentions: set[str] = set()
     imports_mux = False
-    events: list[tuple[str, str]] = []
+    events: list[tuple[str, str, bool]] = []
     result: Counter[tuple[str, str, str]] = Counter()
 
     def normalize(name: str) -> str:
@@ -202,20 +158,17 @@ def scan_one(path: str, tree: ast.Module) -> Counter[tuple[str, str, str]]:
         def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
             self._visit_function(node)
 
-        def emit(self, name: str) -> None:
-            events.append((self.owner, name))
+        def emit(self, name: str, *, is_attr: bool = False) -> None:
+            events.append((self.owner, name, is_attr))
 
         def visit_Name(self, node: ast.Name) -> None:
             name = node.id
             mentions.add(name)
-            if name not in {"send", "offer", "download"} or (
-                name == "send" and path.startswith("mux/mux/drivers/")
-            ):
-                self.emit(name)
+            self.emit(name)
 
         def visit_Attribute(self, node: ast.Attribute) -> None:
             mentions.add(node.attr)
-            self.emit(node.attr)
+            self.emit(node.attr, is_attr=True)
             if (
                 node.attr in {"add", "delete"}
                 and isinstance(node.value, (ast.Name, ast.Attribute))
@@ -244,10 +197,7 @@ def scan_one(path: str, tree: ast.Module) -> Counter[tuple[str, str, str]]:
         def visit_Constant(self, node: ast.Constant) -> None:
             if isinstance(node.value, str):
                 mentions.add(node.value)
-            if isinstance(node.value, str) and (
-                node.value not in {"send", "offer", "download"}
-                or path.startswith("mux/mux/drivers/")
-            ):
+            if isinstance(node.value, str):
                 self.emit(node.value)
 
         def visit_Import(self, node: ast.Import) -> None:
@@ -256,13 +206,14 @@ def scan_one(path: str, tree: ast.Module) -> Counter[tuple[str, str, str]]:
                 components = entry.name.split(".")
                 mentions.update(components)
                 imports_mux |= "mux" in components
-                if entry.asname and components[-1] in NAMES:
+                if entry.asname and (
+                    components[-1] in NAMES
+                    or components[-1] == "send"
+                    and path.startswith("mux/mux/drivers/")
+                ):
                     aliases[entry.asname] = components[-1]
                 for component in components:
-                    if component not in {"send", "offer", "download"} or path.startswith(
-                        "mux/mux/drivers/"
-                    ):
-                        self.emit(component)
+                    self.emit(component)
 
         def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
             nonlocal imports_mux
@@ -270,29 +221,33 @@ def scan_one(path: str, tree: ast.Module) -> Counter[tuple[str, str, str]]:
             mentions.update(components)
             imports_mux |= "mux" in components
             for component in components:
-                if component not in {"send", "offer", "download"} or path.startswith(
-                    "mux/mux/drivers/"
-                ):
-                    self.emit(component)
+                self.emit(component)
             for entry in node.names:
                 imported = entry.name.split(".")
                 mentions.update(imported)
                 imports_mux |= "mux" in imported
-                if entry.asname and imported[-1] in NAMES:
+                if entry.asname and (
+                    imported[-1] in NAMES
+                    or imported[-1] == "send"
+                    and path.startswith("mux/mux/drivers/")
+                ):
                     aliases[entry.asname] = imported[-1]
                 for component in imported:
-                    if component not in {"send", "offer", "download"} or path.startswith(
-                        "mux/mux/drivers/"
-                    ):
-                        self.emit(component)
+                    self.emit(component)
 
     Walker().visit(tree)
     mentions = {normalize(name) for name in mentions}
     send_scope = path.startswith("mux/mux/drivers/") or imports_mux or bool(IO & mentions)
     offer_scope = bool({"steering", "_steer"} & mentions)
-    for owner, raw_name in events:
+    for owner, raw_name, is_attr in events:
         name = normalize(raw_name)
         if name not in NAMES | {"send", "offer", "download", "resources.add", "resources.delete"}:
+            continue
+        if (
+            name in {"send", "offer", "download"}
+            and not is_attr
+            and not (name == "send" and path.startswith("mux/mux/drivers/"))
+        ):
             continue
         # Config fields reuse key-file keyword names for settings.
         if path == "core/daimon/core/config.py" and name in KEYWORDS:
@@ -1564,6 +1519,14 @@ def test_every_key_file_turn_boundary_is_classified() -> None:
     check_table(found, TABLE)
 
 
+def test_file_selection_is_a_superset_of_the_full_tree_scan() -> None:
+    for path, source in sources():
+        if path != "core/daimon/core/github_reviews/workers.py" and not _has_raw_candidate(
+            source, path
+        ):
+            assert not scan_one(path, ast.parse(source)), path
+
+
 def _synthetic_table(found: Counter[tuple[str, str, str]]) -> dict[tuple[str, str, str], Row]:
     return {
         key: Row(count, frozenset({"same name, not this"}), "A pinned synthetic mention.")
@@ -1660,6 +1623,8 @@ def test_download_scope_uses_a_credential_env_mention() -> None:
         ('def f():\n    value = "\\x72un_turn"\n', "run_turn"),
         ('def f():\n    value = f"ru" "n_turn"\n', "run_turn"),
         ('def f():\n    value = "kw:env_file"\n', "kw:env_file"),
+        ('def f(flag):\n    return "other" if flag else "run_turn"\n', "run_turn"),
+        ('def f():\n    value = "ru\\\nn_turn"\n', "run_turn"),
     ],
 )
 def test_file_selection_keeps_every_ast_mention(tmp_path: Path, source: str, name: str) -> None:
@@ -1794,6 +1759,33 @@ def test_provider_owned_bare_send_is_pinned() -> None:
     found = scan_one(path, ast.parse(baseline_source + "def f():\n    send(x)\n"))
     row = Row(1, frozenset({"forwarding"}), "Provider wire send.")
     check_family(path, "f", row, found, {**table, (path, "f", "send"): row})
+    assert found[path, "f", "send"] == 1
+    with pytest.raises(AssertionError, match="added"):
+        check_table(found, table)
+
+
+@pytest.mark.parametrize("alias", ["send", "offer", "download"])
+def test_listed_name_alias_is_pinned_before_scope_filter(alias: str) -> None:
+    path = "core/daimon/core/synthetic.py"
+    imported = f"from daimon.core.turn import run_turn as {alias}\n"
+    baseline = scan_one(path, ast.parse(imported))
+    table = _synthetic_table(baseline)
+    check_table(baseline, table)
+    found = scan_one(path, ast.parse(imported + f"def f():\n    {alias}()\n"))
+    assert found[path, "f", "run_turn"] == 1
+    with pytest.raises(AssertionError, match="added"):
+        check_table(found, table)
+
+
+@pytest.mark.parametrize(
+    "imported", ["from .wire import send as dispatch", "import mux.wire.send as dispatch"]
+)
+def test_provider_send_alias_is_pinned(imported: str) -> None:
+    path = "mux/mux/drivers/synthetic.py"
+    baseline = scan_one(path, ast.parse(imported + "\n"))
+    table = _synthetic_table(baseline)
+    check_table(baseline, table)
+    found = scan_one(path, ast.parse(imported + "\ndef f():\n    dispatch()\n"))
     assert found[path, "f", "send"] == 1
     with pytest.raises(AssertionError, match="added"):
         check_table(found, table)
