@@ -23,6 +23,7 @@ from daimon.adapters.mcp.tools.github_request_delivery import (
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
 from daimon.adapters.mcp.tools.slack._client import slack_web_client
 from daimon.core.access_policy import DM_SCOPE_PREFIX
+from daimon.core.features.staged import github_person_mode
 from daimon.core.github_app_session import effective_repo_state
 from daimon.core.github_request_cards import (
     RequestCard,
@@ -190,15 +191,11 @@ async def request_github_access_impl(
             )
         linked_login = await account_link_status(session, account_id=origin.account_id)
         broken_link = await account_link_is_broken(session, account_id=origin.account_id)
+        own_access = await github_person_mode(session, origin.tenant_id, agent_id) == "on"
+    asker_is_admin = auth.admin_for()
     grant_covers = grant is not None and grant.ceiling_access == "write"
     personal_case = grant_covers and not linked_login
-    if (
-        auth.admin_for()
-        and connected is not None
-        and grant_covers
-        and linked_login
-        and runtime.fernet is not None
-    ):
+    if connected is not None and grant_covers and linked_login and runtime.fernet is not None:
         try:
             state = await effective_repo_state(
                 runtime.session_factory,
@@ -215,11 +212,11 @@ async def request_github_access_impl(
                     status="ready", message="GitHub access is ready. Continue the request."
                 )
         except (ValueError, httpx.HTTPError):
-            return GitHubRequestResult(
-                status="unavailable", message="GitHub didn't answer. Try again in a minute."
-            )
+            if asker_is_admin:
+                return GitHubRequestResult(
+                    status="unavailable", message="GitHub didn't answer. Try again in a minute."
+                )
         # The answer for an unusable connected repo must not reveal whether it exists.
-    asker_is_admin = auth.admin_for()
     in_dm = origin.thread_id.startswith(DM_SCOPE_PREFIX)
     try:
         async with runtime.session_factory.begin() as session:
@@ -347,7 +344,7 @@ async def request_github_access_impl(
         )
     if in_dm:
         # Nobody else reads this chat, and Daimon does not message an admin on its own.
-        shown = await show(dm_admin_step_card(request))
+        shown = await show(dm_admin_step_card(request, own_access=own_access))
         step = "The card here says what to ask one for." if shown else admin_step(request)
         return GitHubRequestResult(
             status="no_admin",

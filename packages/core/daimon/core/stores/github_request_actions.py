@@ -20,6 +20,7 @@ from daimon.core.stores.github_access import (
     SessionVaultBudgetError,
 )
 from daimon.core.stores.github_access_requests import (
+    grant_wake_key,
     is_person_wait,
     ready_and_continue,
     require_admin_wait,
@@ -101,7 +102,7 @@ async def _go_on_with_grant(session: AsyncSession, request: GitHubAccessRequest)
             target_name=request.agent_name,
             reason="github_access_ready",
             attended=True,
-            idempotency_key=uuid.uuid5(request.id, "agent-grant"),
+            idempotency_key=grant_wake_key(request.id),
             requested_work=request.requested_work,
             available_at=datetime.now(UTC),
         )

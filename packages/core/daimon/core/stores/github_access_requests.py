@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -21,7 +22,7 @@ from daimon.core._models import (
 )
 from daimon.core.config import Settings
 from daimon.core.db import allow_provider_lock_wait
-from daimon.core.stores.task_continuations import record_continuation
+from daimon.core.stores.task_continuations import cancel_wake_row, record_continuation
 from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import and_, func, or_, select, text
@@ -386,9 +387,16 @@ async def list_waiting(
     return [AccessRequest.model_validate(row) for row in rows]
 
 
+def grant_wake_key(request_id: uuid.UUID) -> uuid.UUID:
+    """The work queued while a request stays open: its agent has the repo, and the asker still
+    has to link GitHub."""
+    return uuid.uuid5(request_id, "agent-grant")
+
+
 async def cancel_request(
     session: AsyncSession, *, tenant_id: uuid.UUID, request_id: uuid.UUID, account_id: uuid.UUID
 ) -> bool:
+    """End the asker's own request, with any work queued for it that has not started."""
     row = await session.get(GitHubAccessRequest, request_id, with_for_update=True)
     if (
         row is None
@@ -399,6 +407,7 @@ async def cancel_request(
         return False
     row.status = "cancelled"
     row.updated_at = datetime.now(UTC)
+    await cancel_wake_row(session, tenant_id=tenant_id, idempotency_key=grant_wake_key(request_id))
     return True
 
 
@@ -525,8 +534,10 @@ async def claim_due_expiry_group(
     *,
     platform: Literal["discord", "slack"],
     now: datetime,
+    skip: Collection[uuid.UUID] = (),
 ) -> list[AccessRequest]:
-    """Lock expired requests in one thread for one final status line."""
+    """Lock expired requests in one thread for one final status line; `skip` names requests
+    this poll could not tell."""
     due = await session.execute(
         select(
             GitHubAccessRequest.tenant_id,
@@ -537,6 +548,7 @@ async def claim_due_expiry_group(
             GitHubAccessRequest.expires_at <= now,
             GitHubAccessRequest.expiry_notice_sent_at.is_(None),
             GitHubAccessRequest.status.in_((*_ACTIVE, "expired")),
+            GitHubAccessRequest.id.not_in(skip),
             # An archived workspace is told nothing; its rows wait for it to come back.
             GitHubAccessRequest.tenant_id.in_(live_tenant_ids()),
         )

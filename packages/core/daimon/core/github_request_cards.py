@@ -35,14 +35,16 @@ def admin_step(request: AccessRequest) -> str:
     )
     return (
         f"Ask an admin {where} and add {', '.join(request.repo_names)} to {request.agent_name}. "
-        f"{request.agent_name} then goes on here by itself."
+        f"{request.agent_name} goes on here by itself once it is added."
     )
 
 
-def dm_admin_step_card(request: AccessRequest) -> RequestCard:
+def dm_admin_step_card(request: AccessRequest, *, own_access: bool) -> RequestCard:
+    """The same words whether or not the server has the repo, which its asker may not learn."""
+    own = "\nYour own GitHub account needs access to the repo too." if own_access else ""
     return RequestCard(
-        f"{request.agent_name} needs an admin's OK for this repo.\n"
-        f"No admin was asked. {admin_step(request)}",
+        f"{request.agent_name} can't use this repo for you yet.\n"
+        f"No admin was asked. {admin_step(request)}{own}",
         None,
         ("Cancel request",),
     )

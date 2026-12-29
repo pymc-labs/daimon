@@ -27,6 +27,7 @@ from daimon.adapters.mcp.tools.discord._client import (
     rest_client,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.github_app_auth import build_app_install_url
+from daimon.core.notice_facts import fact_lines
 from daimon.core.outbound.opt_out import untag_opted_out
 
 
@@ -55,6 +56,7 @@ async def _post_app_install_button_impl(  # pyright: ignore[reportUnusedFunction
     url = build_app_install_url(slug)
     button: discord.ui.Button[discord.ui.View] = discord.ui.Button(
         style=discord.ButtonStyle.link,
+        label="Install GitHub App",
         url=url,
     )
     view: discord.ui.View = discord.ui.View(timeout=None)
@@ -62,9 +64,10 @@ async def _post_app_install_button_impl(  # pyright: ignore[reportUnusedFunction
 
     async with rest_client(bot_token) as c:
         place = await card_place(c, runtime, auth, channel_id=channel_id)
-        if place.own_dm:
-            content = _build_message_body(who="You want", purpose=purpose)
-            return str((await place.send(content=content, view=view)).id)
+        if place.dm_server is not None:
+            said = _build_message_body(who="You want", purpose=purpose)
+            server = fact_lines(("Server", discord.utils.escape_markdown(place.dm_server)))
+            return str((await place.send(content=f"{said}\n-# {server}", view=view)).id)
         # Someone who asked never to be tagged is named, not pinged.
         content = await untag_opted_out(
             runtime.session_factory,

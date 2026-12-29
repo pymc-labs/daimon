@@ -11,7 +11,11 @@ from daimon.core.stores import github_access, github_app_installations
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
-from daimon.core.stores.github_access_requests import get_request, request_access
+from daimon.core.stores.github_access_requests import (
+    get_request,
+    grant_wake_key,
+    request_access,
+)
 from daimon.core.stores.github_person_identity import pair
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.tenants import set_provision_status
@@ -106,7 +110,7 @@ async def test_a_repo_an_admin_added_lets_a_direct_message_go_on(
     async def goes_on_now() -> bool:
         await resume_github_requests(committing_sessionmaker, _SETTINGS, None)
         # The asker has not linked GitHub: the agent goes on to show them the link.
-        key = uuid.uuid5(request.id, "agent-grant")
+        key = grant_wake_key(request.id)
         async with committing_sessionmaker() as session:
             return await get_continuation(session, idempotency_key=key) is not None
 

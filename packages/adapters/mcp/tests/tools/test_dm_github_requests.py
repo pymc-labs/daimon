@@ -32,9 +32,10 @@ from daimon.core.github_credentials import encrypt_token
 from daimon.core.github_request_cards import RequestCard
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import github_access, github_app_installations
-from daimon.core.stores.accounts import set_role
-from daimon.core.stores.domain import Role, TurnOriginRow
+from daimon.core.stores.domain import FeatureTarget, TurnOriginRow
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access_requests import lookup_request
+from daimon.core.stores.github_links import save_verified_link
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.testing.factories import make_platform_principal, make_tenant, make_tenant_github_repo
 from sqlalchemy import text
@@ -46,7 +47,7 @@ from .test_own_dm_cards import chat as chat
 SITE = "acme/site"
 STEP = (
     "Ask an admin of this server to run /github connect there and add acme/site to Researcher. "
-    "Researcher then goes on here by itself."
+    "Researcher goes on here by itself once it is added."
 )
 
 
@@ -114,15 +115,24 @@ async def connect(dm: Dm, *, granted: bool = False) -> None:
             session, tenant_id=dm.auth.tenant_id, repo_id=701, full_name=SITE, installation_id=701
         )
         if granted:
-            await set_role(session, dm.auth.account_id, Role.ADMIN)
             await github_access.stage_grant(
                 session, tenant_id=dm.auth.tenant_id, repo_id=701,
                 agent_id=derive_agent_uuid(
                     tenant_id=dm.auth.tenant_id, ma_agent_id=dm.origin.responder_ma_agent_id
                 ),
-                baseline_access="none", ceiling_access="write",
-                granted_by_account_id=dm.auth.account_id,
+                baseline_access="none", ceiling_access="write", granted_by_account_id=None,
             )  # fmt: skip
+
+
+async def link(dm: Dm) -> None:
+    """Maya has signed in to GitHub."""
+    assert dm.runtime.fernet is not None
+    async with dm.runtime.session_factory.begin() as session:
+        await save_verified_link(
+            session, intent_account_id=dm.auth.account_id, platform="discord",
+            platform_user_id="42", github_user_id=42, login="maya", access_token="a",
+            refresh_token="r", expires_in=3600, refresh_expires_in=7200, fernet=dm.runtime.fernet,
+        )  # fmt: skip
 
 
 async def test_an_admin_gets_one_card_that_names_the_server_and_the_repo(dm: Dm) -> None:
@@ -160,6 +170,29 @@ async def test_a_member_reads_which_admin_step_is_needed_and_no_admin_is_asked(d
         platform="discord", workspace_id="111", admin_user_ids=["7"],
     )  # fmt: skip
     assert list(dm.cards) == ["9101"], "whoever asks for one"
+
+
+async def test_a_member_whose_agent_has_the_repo_goes_on_at_once(dm: Dm) -> None:
+    await connect(dm, granted=True)
+    await link(dm)
+    result = await dm.ask()
+    assert (result.status, dm.cards) == ("ready", {}), "there is nothing to ask an admin for"
+
+
+async def test_a_member_without_own_access_does_not_learn_that_the_server_has_the_repo(
+    dm: Dm,
+) -> None:
+    await link(dm)
+    async with dm.runtime.session_factory.begin() as session:
+        await set_feature_value(
+            session, tenant_id=dm.auth.tenant_id, target=FeatureTarget("workspace"),
+            key="github_user_access", value="on", set_by=None, surface="cli",
+        )  # fmt: skip
+    await dm.ask()
+    unknown = dm.words()
+    assert "Your own GitHub account needs access to the repo too." in unknown, unknown
+    await connect(dm, granted=True)
+    assert (await dm.ask()).status == "no_admin" and dm.words() == unknown
 
 
 async def test_a_card_that_could_not_be_posted_is_not_promised(dm: Dm, chat: Any) -> None:

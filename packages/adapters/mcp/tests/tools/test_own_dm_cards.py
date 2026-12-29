@@ -279,8 +279,7 @@ async def test_a_card_in_the_requesters_own_dm_mentions_nobody(
     assert not message["allowed_mentions"].get("parse") and not message["allowed_mentions"].get(
         "users"
     ), "nobody is pinged"
-    if post is not _install_link:
-        assert "-# Server: Acme" in words, "a card names the server it is from"
+    assert "-# Server: Acme" in words, "a card names the server it is from"
     if post in (_approval, _key_form):
         assert f"-# Expires <t:{int(_EXPIRES.timestamp())}:t>." in words, "and when it ends"
 
