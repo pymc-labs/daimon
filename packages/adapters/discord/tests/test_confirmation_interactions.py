@@ -40,7 +40,7 @@ async def test_gated_press_defers_before_the_audience_read(
     monkeypatch: pytest.MonkeyPatch, answer: str, queued: bool
 ) -> None:
     channel = MagicMock()
-    message = SimpleNamespace(id=501, edit=AsyncMock())
+    message = SimpleNamespace(id=501, edit=AsyncMock(), channel=MagicMock())
     posted = asyncio.Event()
     editing, release = asyncio.Event(), asyncio.Event()
     outside = False
@@ -71,7 +71,12 @@ async def test_gated_press_defers_before_the_audience_read(
             order.clear()
             view = channel.send.await_args.kwargs["view"]
             click = _interaction(111)
-            click.response.defer.side_effect = lambda: order.append("defer")
+
+            def deferred() -> None:
+                order.append("defer")
+                click.response.is_done.return_value = True
+
+            click.response.defer.side_effect = deferred
             button = _buttons(view)[0 if answer == "approved" else 1]
             if queued:
                 queue_card_edit(
@@ -120,7 +125,7 @@ async def test_always_rechecks_the_room_before_each_public_edit(
     monkeypatch: pytest.MonkeyPatch, visibility: str
 ) -> None:
     channel = MagicMock()
-    message = SimpleNamespace(id=502, edit=AsyncMock())
+    message = SimpleNamespace(id=502, edit=AsyncMock(), channel=MagicMock())
     posted = asyncio.Event()
     checking = asyncio.Event()
     editing = asyncio.Event()
@@ -267,7 +272,7 @@ async def test_accepted_turn_keeps_its_card_during_a_delayed_rule_save(
         ]
     ]
     channel = MagicMock()
-    message = SimpleNamespace(id=503, edit=AsyncMock())
+    message = SimpleNamespace(id=503, edit=AsyncMock(), channel=MagicMock())
     posted = asyncio.Event()
     entered = asyncio.Event()
     release = asyncio.Event()

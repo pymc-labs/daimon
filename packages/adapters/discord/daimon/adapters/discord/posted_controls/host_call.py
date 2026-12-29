@@ -14,8 +14,8 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import structlog
-from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.posted_controls.view import build_card_view
+from daimon.adapters.discord.press import tell_presser
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.host_calls import (
     CUSTOM_ID_PATTERN,
@@ -73,7 +73,7 @@ class HostCallControl(
         bot = cast("DaimonBot", interaction.client)
         guild = interaction.guild
         if guild is None or interaction.message is None:
-            await interaction.response.send_message(view=notice_card(UNAVAILABLE), ephemeral=True)
+            await tell_presser(interaction, UNAVAILABLE)
             return
         await interaction.response.defer()
 
@@ -98,13 +98,13 @@ class HostCallControl(
         except Exception:
             # Boundary: a failed press must answer the presser, not leave the click hanging.
             log.exception("host_call.press_failed", card_id=str(self.card_id))
-            await interaction.followup.send(view=notice_card(UNAVAILABLE), ephemeral=True)
+            await tell_presser(interaction, UNAVAILABLE)
             return
         if press is None:
-            await interaction.followup.send(view=notice_card(NOT_YOURS), ephemeral=True)
+            await tell_presser(interaction, NOT_YOURS)
             return
         if not press.closed:
-            await interaction.followup.send(view=notice_card(press.text), ephemeral=True)
+            await tell_presser(interaction, press.text)
             return
         await interaction.message.edit(
             view=build_card_view(answered_call_card(press.text, approved=press.approved)),

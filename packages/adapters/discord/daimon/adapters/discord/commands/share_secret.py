@@ -1,7 +1,8 @@
 """/share-secret, and the Reveal and Send buttons on the DM cards (`daimon.core.secret_shares`).
 
 The MCP tool `share_secret_with` posts the same cards; this process handles every click.
-The value is only in the modal, the encrypted row and the recipient's one ephemeral reply.
+The value is only in the modal, the encrypted row and the recipient's one ephemeral reply
+(shown once, so it never stays in the history).
 """
 
 import re
@@ -14,6 +15,7 @@ from daimon.adapters.discord.card import card_edit, card_rows, card_view, notice
 from daimon.adapters.discord.channel_agent import channel_agent_id
 from daimon.adapters.discord.checks import require_registered_guild, resolve_tenant_for_interaction
 from daimon.adapters.discord.names import server_name
+from daimon.adapters.discord.press import acknowledge, pressed_in_dm, tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import secret_share_flow as flow
 from daimon.core import secret_shares as words
@@ -33,10 +35,6 @@ _FAILED = "That didn't work. Try again."
 
 def _runtime(interaction: discord.Interaction[Any]) -> DiscordRuntime:
     return cast(DiscordRuntime, interaction.client.runtime)
-
-
-def _reply(text: str) -> dict[str, Any]:
-    return {"view": notice_card(text), "ephemeral": True}
 
 
 def _reveal_card(text: str, tenant_id: uuid.UUID, share_id: uuid.UUID) -> discord.ui.LayoutView:
@@ -77,14 +75,14 @@ class _ShareButton(
         self, interaction: discord.Interaction[commands.Bot]
     ) -> None:
         # Deferred first: the reply is a followup, so a slow read never loses a reveal.
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await acknowledge(interaction)
         step = confirm if self.confirm else reveal
         try:
             await step(interaction, uuid.UUID(self.tenant_id), uuid.UUID(self.share_id))
         except Exception as err:
             # dynamic-item dispatch swallows anything raised here
             _log.exception("secret_share.click_failed", err_type=type(err).__name__)
-            await interaction.followup.send(**_reply(_FAILED))
+            await tell_presser(interaction, _FAILED)
 
 
 class SecretShareRevealButton(_ShareButton, template=words.CUSTOM_ID_TEMPLATE):
@@ -132,10 +130,10 @@ async def reveal(
             reply = words.reveal_reply(
                 sender=got.share.sender, label=got.share.label, value=got.value
             )
-            await interaction.followup.send(**_reply(reply))
+            await interaction.followup.send(view=notice_card(reply), ephemeral=True)
     if got is None or got.value is None or got.share is None:
         text = refusal or words.REVEAL_REFUSALS[(got and got.refusal) or "gone"]
-        await interaction.followup.send(**_reply(text))
+        await tell_presser(interaction, text)
         if got is not None and got.refusal == "expired" and got.share is not None:
             expired = words.expired_text(sender=got.share.sender, label=got.share.label)
             await _retire(interaction, expired)
@@ -176,8 +174,8 @@ async def confirm(
             )
         )
     if got is None or got.refusal is not None or got.share is None:
-        await interaction.followup.send(
-            **_reply(refusal or words.REVEAL_REFUSALS[(got and got.refusal) or "gone"])
+        await tell_presser(
+            interaction, refusal or words.REVEAL_REFUSALS[(got and got.refusal) or "gone"]
         )
         return
     share = got.share
@@ -198,10 +196,11 @@ async def confirm(
     try:
         await flow.post_card(runtime.sessionmaker, share, send)
     except discord.HTTPException:
-        await interaction.followup.send(**_reply(words.dm_closed_text(share.recipient)))
+        await tell_presser(interaction, words.dm_closed_text(share.recipient))
         return
     done = words.shared_text(recipient=share.recipient, label=share.label)
-    await interaction.followup.send(**_reply(done))
+    if pressed_in_dm(interaction) is None:
+        await tell_presser(interaction, done)
     await _retire(interaction, done)
 
 
@@ -291,7 +290,7 @@ class ShareSecretModal(discord.ui.Modal, title="Share a secret"):
         self.add_item(self.secret)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await acknowledge(interaction)
         text, _ok = await share(
             self._runtime,
             self._tenant_id,
@@ -301,14 +300,11 @@ class ShareSecretModal(discord.ui.Modal, title="Share a secret"):
             value=str(self.secret.value or ""),
             agent_id=self._agent_id,
         )
-        await interaction.followup.send(view=notice_card(text), ephemeral=True)
+        await tell_presser(interaction, text)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, /) -> None:
         _log.exception("secret_share.submit_failed", err_type=type(error).__name__)
-        if interaction.response.is_done():
-            await interaction.followup.send(view=notice_card(_FAILED), ephemeral=True)
-        else:
-            await interaction.response.send_message(view=notice_card(_FAILED), ephemeral=True)
+        await tell_presser(interaction, _FAILED)
 
 
 @app_commands.guild_only()

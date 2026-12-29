@@ -5,7 +5,7 @@ from __future__ import annotations
 import anthropic
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.adapters.discord.card import notice_card
+from daimon.adapters.discord.press import tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.agent_pins import request_pin_refusal
 from daimon.core.channel_backend import backend_refusal_causes
@@ -90,20 +90,18 @@ async def resolve_credential_target(
             tenant_id=str(row.tenant_id),
             causes=backend_refusal_causes(error),
         )
-        await interaction.followup.send(
-            view=notice_card(
-                "I couldn't verify this agent. Nothing was saved; please try submitting again."
-            ),
-            ephemeral=True,
+        await tell_presser(
+            interaction,
+            "I couldn't verify this agent. Nothing was saved; please try submitting again.",
+            fresh=True,
         )
         return None
     if agent is None:
-        await interaction.followup.send(
-            view=notice_card(
-                "This request's agent no longer exists. Nothing was saved. "
-                "Ask Daimon for a new request for the intended agent."
-            ),
-            ephemeral=True,
+        await tell_presser(
+            interaction,
+            "This request's agent no longer exists. Nothing was saved. "
+            "Ask Daimon for a new request for the intended agent.",
+            fresh=True,
         )
         return None
     if await refuse_if_pinned_elsewhere(interaction, runtime=runtime, row=row, agent=agent):
@@ -128,5 +126,5 @@ async def refuse_if_pinned_elsewhere(
         )
     if refusal is None:
         return False
-    await interaction.followup.send(view=notice_card(refusal), ephemeral=True)
+    await tell_presser(interaction, refusal, fresh=True)
     return True

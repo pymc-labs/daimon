@@ -51,6 +51,15 @@ NOT_READY_MESSAGE: Final[str] = "This card was not ready yet. Press the button a
 ENDED_UNANSWERED_FOOTER: Final[str] = (
     "This request ended before anyone clicked. Ask again to redo it."
 )
+#: What a card nobody answered says in a direct message, with what to do next.
+NOT_ANSWERED_HEADLINE: Final[str] = "Not answered in time."
+NOT_ANSWERED_FOOTER: Final[str] = "Ask again if it still matters."
+#: The footer of an answered card in a direct message.
+DIRECT_APPROVED: Final[dict[ConfirmationHow, str]] = {
+    "once": "Approved once.",
+    "always": "Always allowed.",
+    "channel": "Always allowed.",
+}
 
 
 class ConfirmationCard(BaseModel):
@@ -102,11 +111,13 @@ def build_confirmation_card(
     answered_by_platform_user_id: str | None = None,
     allow_always: bool = False,
     how: ConfirmationHow | None = None,
+    direct: bool = False,
 ) -> ConfirmationCard:
     """Build the card for ``prompt`` in ``state``.
 
     ``token`` is required only while pending, when its buttons can be used.
-    Answered and retired cards cannot carry live buttons.
+    Answered and retired cards cannot carry live buttons. ``direct`` is a direct
+    message, where one person is the whole audience: no card names them.
     """
     if (token is not None) != (state == "pending"):
         raise ValueError("token belongs to state='pending' only")
@@ -120,31 +131,15 @@ def build_confirmation_card(
         headline = prompt.title
         body = None
         may = "answer" if prompt.buttons else "approve or deny"
-        footer = f"Only {{requester}} can {may}\nExpires {{expires}}"
-    else:
-        declined = state == "denied" and prompt.buttons is not None
-        headline = prompt.answers[1] if declined else state.capitalize()
-        body = (
-            prompt.action or prompt.title.removesuffix("?")
-            if state == "approved"
-            else prompt.denied_action or f"{prompt.title.removesuffix('?')} not completed"
+        footer = (
+            "Expires {expires}" if direct else f"Only {{requester}} can {may}\nExpires {{expires}}"
         )
-        if how is None:
-            footer = (
-                "by {requester}"
-                if state in {"approved", "denied"}
-                else ENDED_UNANSWERED_FOOTER
-                if state == "expired"
-                else None
-            )
-        elif state == "denied":
-            footer = "by {actor}" if declined else "Denied by {actor}"
-        elif how == "always":
-            footer = "Always allowed by {actor}"
-        elif how == "channel":
-            footer = "Always allowed in this channel by {actor}"
-        else:
-            footer = "Approved once by {actor}"
+    else:
+        headline = (
+            NOT_ANSWERED_HEADLINE if direct and state == "expired" else _headline(prompt, state)
+        )
+        body = _body(prompt, state)
+        footer = _settled_footer(prompt, state, how, direct)
     return ConfirmationCard(
         state=state,
         headline=headline,
@@ -155,6 +150,49 @@ def build_confirmation_card(
         token=token,
         allow_always=allow_always,
         answered_by_platform_user_id=answered_by_platform_user_id if how is not None else None,
+    )
+
+
+def _settled_footer(
+    prompt: ConfirmationPrompt,
+    state: ConfirmationCardState,
+    how: ConfirmationHow | None,
+    direct: bool,
+) -> str | None:
+    declined = state == "denied" and prompt.buttons is not None
+    if direct:
+        if state == "expired":
+            return NOT_ANSWERED_FOOTER
+        if how is None or declined:
+            return None
+        return "Denied." if state == "denied" else DIRECT_APPROVED[how]
+    if how is None:
+        return (
+            "by {requester}"
+            if state in {"approved", "denied"}
+            else ENDED_UNANSWERED_FOOTER
+            if state == "expired"
+            else None
+        )
+    if state == "denied":
+        return "by {actor}" if declined else "Denied by {actor}"
+    if how == "always":
+        return "Always allowed by {actor}"
+    if how == "channel":
+        return "Always allowed in this channel by {actor}"
+    return "Approved once by {actor}"
+
+
+def _headline(prompt: ConfirmationPrompt, state: ConfirmationCardState) -> str:
+    declined = state == "denied" and prompt.buttons is not None
+    return prompt.answers[1] if declined else state.capitalize()
+
+
+def _body(prompt: ConfirmationPrompt, state: ConfirmationCardState) -> str:
+    return (
+        prompt.action or prompt.title.removesuffix("?")
+        if state == "approved"
+        else prompt.denied_action or f"{prompt.title.removesuffix('?')} not completed"
     )
 
 

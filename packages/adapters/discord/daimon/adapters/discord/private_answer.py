@@ -30,8 +30,9 @@ from typing import Any, Final, Self, cast
 import structlog
 from cachetools import TTLCache
 from daimon.adapters.discord.bot import DaimonBot, admission_refusal_message
-from daimon.adapters.discord.card import card_rows, card_view, notice_card
+from daimon.adapters.discord.card import card_rows, card_view
 from daimon.adapters.discord.checks import member_role_ids
+from daimon.adapters.discord.press import acknowledge, tell_presser
 from daimon.core.authz import AgentRef
 from daimon.core.private_answer import (
     PrivateAnswerRefusal,
@@ -217,12 +218,8 @@ class PrivateAnswerButton(
 
 async def _tell(interaction: discord.Interaction[commands.Bot], text: str) -> None:
     """Answer the presser alone; never in the room."""
-    card = notice_card(text)
     with contextlib.suppress(discord.HTTPException):
-        if interaction.response.is_done():
-            await interaction.followup.send(view=card, ephemeral=True)
-        else:
-            await interaction.response.send_message(view=card, ephemeral=True)
+        await tell_presser(interaction, text)
 
 
 async def press_private_answer(interaction: discord.Interaction[commands.Bot], token: str) -> None:
@@ -237,7 +234,7 @@ async def press_private_answer(interaction: discord.Interaction[commands.Bot], t
     if user.id != offer.asker_id:
         await _tell(interaction, NOT_ASKER)
         return
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    await acknowledge(interaction)
     runtime = bot.runtime
     async with runtime.sessionmaker() as session:
         mode = await read_mode(session, tenant_id=offer.tenant_id, channel_id=offer.channel_id)

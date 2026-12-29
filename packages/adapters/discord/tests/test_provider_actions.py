@@ -101,6 +101,9 @@ class Response:
         assert mentions.to_dict() == {"parse": []}
         self.messages.append("\n".join(component_text(view.to_components())))
 
+    def is_done(self) -> bool:
+        return bool(self.deferred or self.messages)
+
     async def defer(self) -> None:
         self.deferred += 1
 
@@ -109,6 +112,8 @@ class Interaction:
     def __init__(self, user: int = 111, channel: int = 42) -> None:
         self.user = SimpleNamespace(id=user)
         self.channel_id = channel
+        self.guild_id = 11
+        self.message = None
         self.response = Response()
 
 
@@ -287,6 +292,32 @@ async def test_outer_expiry_cancellation_is_expired_instead_of_stopped() -> None
         await waiting
     assert labels(channel.message.views[-1]) == []
     assert "Expired" in str(channel.message.views[-1].to_components())
+
+
+class DirectChannel(Channel, discord.DMChannel):
+    """A private chat as the gateway builds it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.id = 42
+
+
+async def test_a_card_in_a_dm_names_nobody_and_says_when_nobody_answered() -> None:
+    value = prompt()
+    value = replace(
+        value, context=replace(value.context, expires_at=NOW + timedelta(milliseconds=100))
+    )
+    channel = DirectChannel()
+    waiting = asyncio.ensure_future(
+        _discord_provider_action_hook(cast(discord.abc.Messageable, channel))(value)
+    )
+    pending = str((await channel.pending_view()).to_components())
+    assert "Only" not in pending and "Expires" in pending
+
+    assert await asyncio.wait_for(waiting, timeout=5) is None
+    ended = str(channel.message.views[-1].to_components())
+    assert "Not answered in time." in ended and "Ask again if it still matters." in ended
+    assert "Expired" not in ended
 
 
 @pytest.mark.parametrize("invalid", ["platform", "thread", "expired"])
