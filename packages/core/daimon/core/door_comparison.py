@@ -127,8 +127,16 @@ def called_door_registration(
     nothing needs to be installed for it."""
     root = settings.mcp.public_url
     if credential.connection and root is not None:
-        return registration.for_session(str(root))
+        return connection_door_registration(settings, registration)
     return installed_door_registration(settings, snapshot, registration)
+
+
+def connection_door_registration(
+    settings: Settings, registration: DoorRegistration
+) -> DoorRegistration | None:
+    """The registration reached through the server's own connection."""
+    root = settings.mcp.public_url
+    return registration.for_session(str(root)) if root is not None else None
 
 
 def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> bool:

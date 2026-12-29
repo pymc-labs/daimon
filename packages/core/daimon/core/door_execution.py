@@ -460,7 +460,7 @@ async def identify_hosted_run(
 
 async def lock_hosted_run(
     session: AsyncSession, *, credential: SessionCredential, pin: HostedReadPin
-) -> float:
+) -> tuple[float, Lease]:
     """Lock and recheck the DM fire, its generation, and its live token."""
     with _execution_errors():
         slot = pin.lease.slot
@@ -503,7 +503,7 @@ async def lock_hosted_run(
         expires_at = min(credential.expires_at, origin.expires_at, lease.expires_at - LEASE_MARGIN)
         if expires_at <= now:
             raise ExecutionRefused("expired")
-        return sampled_at + (expires_at - now).total_seconds()
+        return sampled_at + (expires_at - now).total_seconds(), lease
 
 
 async def identify_hosted_read(
