@@ -11,7 +11,7 @@ from __future__ import annotations
 import gzip
 import tarfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from typing import IO, NamedTuple, Protocol, cast
 from urllib.parse import quote
@@ -190,3 +190,8 @@ def folder_commands(base_url: str) -> FolderCommands:
 def file_url(base_url: str, path: str) -> str:
     """The link to one file of the folder."""
     return f"{base_url}/{quote(path, safe='/')}"
+
+
+async def one_file(path: str, content: bytes) -> AsyncIterator[tuple[str, bytes]]:
+    """A single file as the stream the folder store takes."""
+    yield path, content

@@ -25,6 +25,7 @@ from daimon.core.helper_folder import (
     BadArchiveError,
     LeftOut,
     clean_path,
+    one_file,
     read_archive,
 )
 from daimon.core.media.filenames import attachment_disposition
@@ -97,10 +98,6 @@ async def _entries(source: IO[bytes], left_out: list[LeftOut]) -> AsyncIterator[
             left_out.append(entry)
         else:
             yield entry.path, entry.content
-
-
-async def _one(path: str, body: bytes) -> AsyncIterator[tuple[str, bytes]]:
-    yield path, body
 
 
 def _chunks(file: IO[bytes]) -> Iterator[bytes]:
@@ -194,7 +191,7 @@ def build_helper_folder_route(
                 report = await helper_folder.write_files(
                     session,
                     access=access,
-                    files=_one(path, body),
+                    files=one_file(path, body),
                     keep_newer=False,
                     now=datetime.now(UTC),
                 )

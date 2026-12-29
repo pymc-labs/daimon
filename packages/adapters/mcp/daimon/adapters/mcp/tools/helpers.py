@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Annotated
@@ -32,7 +31,7 @@ from daimon.core.authz import Action, AgentReach, Place, authorize, build_agent_
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
-from daimon.core.helper_folder import clean_path, file_url, folder_commands
+from daimon.core.helper_folder import clean_path, file_url, folder_commands, one_file
 from daimon.core.helpers import MAX_REPLY_CHARS
 from daimon.core.scope import ScopeContext
 from daimon.core.self_helpers import SELF
@@ -326,10 +325,6 @@ async def _list_helpers_impl(
     )
 
 
-async def _one(path: str, content: bytes) -> AsyncIterator[tuple[str, bytes]]:
-    yield path, content
-
-
 async def _shown_files(
     session: AsyncSession,
     runtime: McpRuntime,
@@ -363,7 +358,7 @@ async def _shown_files(
             report = await helper_folder.write_files(
                 session,
                 access=helper_folder.FolderAccess(origin.id, auth.tenant_id),
-                files=_one(path, upload.content),
+                files=one_file(path, upload.content),
                 keep_newer=False,
                 now=datetime.now(UTC),
             )

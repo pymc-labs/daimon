@@ -59,7 +59,7 @@ from daimon.core.config import load_turn_settings
 from daimon.core.confirmation import ConfirmationHook
 from daimon.core.context_prompt import TurnContext
 from daimon.core.errors import UserFacingError
-from daimon.core.helper_folder import clean_path, folder_commands
+from daimon.core.helper_folder import clean_path, folder_commands, one_file
 from daimon.core.helper_spend import UNPRICED, HelperBudget, HelperPrice, helper_price
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.media.filenames import sanitize_title
@@ -360,10 +360,6 @@ def _is_copy(lane: str | None, helper_agent_id: str, self_id: str | None) -> boo
 
 def _is_temporary(conversation: str) -> bool:
     return conversation.startswith("new~")
-
-
-async def _one(path: str, content: bytes) -> AsyncIterator[tuple[str, bytes]]:
-    yield path, content
 
 
 @dataclass
@@ -671,7 +667,7 @@ class _Desk:
                 report = await folder_store.write_files(
                     session,
                     access=self._access(ask),
-                    files=_one(path, reply.encode()),
+                    files=one_file(path, reply.encode()),
                     keep_newer=False,
                     now=datetime.now(UTC),
                 )
@@ -718,7 +714,7 @@ class _Desk:
                     report = await folder_store.write_files(
                         session,
                         access=self._access(ask),
-                        files=_one(path, file.content),
+                        files=one_file(path, file.content),
                         keep_newer=False,
                         now=datetime.now(UTC),
                     )
