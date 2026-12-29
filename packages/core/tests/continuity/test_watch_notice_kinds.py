@@ -11,7 +11,7 @@ from daimon.core.stores.watches import notice_kind
 
 CASES: list[tuple[str, dict[str, object], str, str]] = [
     ("expired", {"reason": "source_unmapped"}, "expired", " expired."),
-    ("paused", {"reason": "Watch paused: source moved"}, "paused", ": Watch paused: source moved"),
+    ("paused", {"reason": "Watch paused: source moved"}, "paused", " paused: source moved"),
     ("paused", {"reason": "tool_unlisted"}, "tool_unlisted", "can no longer check that tool"),
     ("paused", {"reason": "source_changed"}, "source_changed", "changed on its server"),
     ("paused", {"reason": "credential_missing"}, "credential_missing", "read-only key"),
@@ -49,8 +49,9 @@ def test_notice_kind_picks_the_wording_sent(
     assert notice_kind(status, state) == kind
     text = notice_text(watch, kind)
     assert wording in text
-    # Every owner notice names its watch, so a resumed send matches only its own DM.
-    assert text.startswith(f"Watch {watch_id} (Report changes)")
+    # Every owner notice names its watch as the owner knows it, never by id.
+    assert text.startswith('Your watch "Report changes"') and str(watch_id) not in text
+    assert notice_text(watch, kind, "Acme").startswith('Your watch "Report changes" in Acme')
 
 
 def test_every_kind_has_its_own_wording() -> None:

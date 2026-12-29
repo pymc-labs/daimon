@@ -13,12 +13,14 @@ import structlog
 from daimon.adapters.discord.card import card_edit, card_rows, card_view, notice_card
 from daimon.adapters.discord.channel_agent import channel_agent_id
 from daimon.adapters.discord.checks import require_registered_guild, resolve_tenant_for_interaction
+from daimon.adapters.discord.names import server_name
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import secret_share_flow as flow
 from daimon.core import secret_shares as words
 from daimon.core.platform_words import DESCRIPTIONS
 from daimon.core.stores import secret_shares as store
 from daimon.core.stores.secret_shares import ShareView
+from daimon.core.stores.tenants import get_tenant_liveness
 
 import discord
 from discord import Interaction, app_commands
@@ -139,9 +141,7 @@ async def reveal(
             await _retire(interaction, expired)
         return
     share = got.share
-    text = words.revealed_text(
-        sender=share.sender, recipient=share.recipient, label=share.label, at=datetime.now(UTC)
-    )
+    text = words.revealed_text(sender=share.sender, label=share.label, at=datetime.now(UTC))
     await _retire(interaction, text)
 
 
@@ -184,11 +184,13 @@ async def confirm(
 
     async def send(view_of: ShareView) -> tuple[str, str]:
         user = await interaction.client.fetch_user(int(view_of.recipient))
+        # Pressed in the sender's DM, so the server comes from the share, not the press.
+        tenant = await get_tenant_liveness(runtime.sessionmaker, tenant_id)
         text = words.card_text(
             sender=view_of.sender,
-            recipient=view_of.recipient,
             label=view_of.label,
             expires_at=view_of.expires_at,
+            server=server_name(interaction.client, tenant.external_id) if tenant else None,
         )
         sent = await user.send(view=_reveal_card(text, tenant_id, view_of.id))
         return str(sent.channel.id), str(sent.id)
@@ -240,7 +242,10 @@ async def share(
 
     async def send(view_of: ShareView) -> tuple[str, str]:
         text = words.card_text(
-            sender=sender, recipient=view_of.recipient, label=label, expires_at=view_of.expires_at
+            sender=sender,
+            label=label,
+            expires_at=view_of.expires_at,
+            server=recipient.guild.name,
         )
         sent = await recipient.send(view=_reveal_card(text, tenant_id, view_of.id))
         return str(sent.channel.id), str(sent.id)

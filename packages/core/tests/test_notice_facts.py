@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-from daimon.core.notice_facts import fact_lines, moment
+from daimon.core.notice_facts import brief, fact_lines, moment, small_line, thing_in
 
 
 def test_each_known_fact_is_one_line() -> None:
@@ -22,3 +22,17 @@ def test_each_known_fact_is_one_line() -> None:
 )
 def test_the_moment_is_exact_in_each_app(platform, said) -> None:
     assert moment(datetime(2026, 12, 29, 15, 4, tzinfo=UTC), platform) == said
+
+
+def test_a_thing_is_named_with_its_server_or_alone() -> None:
+    assert thing_in('Watch "Prices"', "Acme") == 'Watch "Prices" in Acme'
+    assert thing_in('Watch "Prices"', None) == 'Watch "Prices"', "an unreadable name is left out"
+    assert small_line("Morning report", "Acme") == "-# Morning report in Acme"
+    assert small_line("Morning report", None) == "-# Morning report"
+
+
+def test_a_brief_keeps_whole_words_and_marks_the_cut() -> None:
+    assert brief("  check   the\nprices ") == "check the prices"
+    cut = brief("watch the price of every plan on the pricing page for changes today", 30)
+    assert cut.endswith("…") and len(cut) <= 30 and " " not in cut[-2:], "cut at a word"
+    assert brief("") == ""

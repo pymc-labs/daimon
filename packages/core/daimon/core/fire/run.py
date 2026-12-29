@@ -101,6 +101,8 @@ from daimon.core.turn.state import TurnState
 from daimon.core.turn.termination import TerminationReason, termination_reason
 from daimon.core.turn_hold import TurnHold
 from daimon.core.usage_recording import record_turn_usage
+from daimon.core.workspace_leave import server_name
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -282,6 +284,8 @@ class FireDeps:
     bot_access_blocked: Callable[..., Awaitable[bool]] = bot_access_blocked
     retrieve_agent_cached: Callable[..., Awaitable[BetaManagedAgentsAgent]] = retrieve_agent_cached
     open_discord_dm: Callable[..., Awaitable[str]] = open_discord_dm
+    #: A Discord server's name (bot token, server id); None when Discord does not give it.
+    server_name: Callable[[SecretStr, str], Awaitable[str | None]] = server_name
     admit_provider_routine: Callable[..., Awaitable[Admission]] = admit_provider_routine
     run_provider_routine: Callable[..., Awaitable[ProviderRoutineRun]] = run_provider_routine
 
@@ -401,6 +405,8 @@ async def _tell_lapsed_owner(
     deps: FireDeps, subject: Subject, store: FireStore, platform: str
 ) -> None:
     """DM the owner once, after the lapsed-role pause committed; a failure is logged."""
+    from daimon.core.stores.tenants import get_tenant
+
     owner = subject.created_by_user_id
     async with deps.sm() as s:
         if (
@@ -409,8 +415,15 @@ async def _tell_lapsed_owner(
             or not await owner_dm_open(deps.reads, s, subject, platform)
         ):
             return
+        tenant = await get_tenant(s, subject.tenant_id)
+    discord = deps.settings.discord
+    server = (
+        await deps.server_name(discord.bot_token, tenant.external_id)
+        if platform == "discord" and discord is not None and tenant is not None
+        else None
+    )
     try:
-        await deps.send_dm(owner, *await store.lapsed_role_card())
+        await deps.send_dm(owner, *await store.lapsed_role_card(server))
     except (httpx.HTTPError, ValueError) as exc:
         # The routine stays paused; the panel shows why.
         log.warning(

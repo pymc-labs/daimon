@@ -839,14 +839,17 @@ async def test_reaction_when_no_limit_then_dms_the_note_button_with_requests_lef
     user = MagicMock()
     user.send = AsyncMock()
     bot.get_user = MagicMock(return_value=user)
+    bot.get_guild = MagicMock(return_value=MagicMock(spec=discord.Guild))
+    bot.get_guild.return_value.name = "Acme"
     payload = MagicMock(guild_id=int(_GUILD), channel_id=int(_THREAD), message_id=int(_ANSWER))
     payload.user_id = 7
     await FeedbackReactionCog(bot)._offer_support(payload)  # pyright: ignore[reportPrivateUsage]
     kwargs = user.send.await_args.kwargs
     expected = feedback_reactions.support_prompt_card(
-        f"https://discord.com/channels/{_GUILD}/{_THREAD}/{_ANSWER}", remaining=20
+        f"https://discord.com/channels/{_GUILD}/{_THREAD}/{_ANSWER}", remaining=20, server="Acme"
     )
-    assert _blocks(kwargs["view"]) == _blocks(expected), "today's prompt, unchanged"
+    assert _blocks(kwargs["view"]) == _blocks(expected), "today's prompt, naming the server"
+    assert "in Acme" in "\n".join(_blocks(kwargs["view"]))
     assert isinstance(_controls(kwargs["view"])[0], SupportEscalateButton)
 
 
@@ -859,9 +862,11 @@ async def test_reaction_when_nothing_is_affordable_then_dms_the_refusal_without_
     user = MagicMock()
     user.send = AsyncMock()
     bot.get_user = MagicMock(return_value=user)
+    bot.get_guild = MagicMock(return_value=MagicMock(spec=discord.Guild))
+    bot.get_guild.return_value.name = "Acme"
     payload = MagicMock(guild_id=int(_GUILD), channel_id=int(_THREAD), message_id=int(_ANSWER))
     payload.user_id = 7
     await FeedbackReactionCog(bot)._offer_support(payload)  # pyright: ignore[reportPrivateUsage]
     kwargs = user.send.await_args.kwargs
     assert not _controls(kwargs["view"]), "no picker when nothing can be picked"
-    assert _said(user.send) == f"{ALREADY_REQUESTED}\n0 of 0.5 credits left."
+    assert _said(user.send) == f"{ALREADY_REQUESTED}\n0 of 0.5 credits left.\n\nServer: Acme"

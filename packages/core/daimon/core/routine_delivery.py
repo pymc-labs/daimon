@@ -58,7 +58,7 @@ from daimon.core.authz import (
 )
 from daimon.core.channel_audience import requester_standing
 from daimon.core.config import Settings
-from daimon.core.cron_words import routine_phrase, schedule_words
+from daimon.core.cron_words import routine_phrase
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.delivery import (
     DELIVERY_LEASE,
@@ -75,6 +75,7 @@ from daimon.core.features.tool_gate import CONNECTION_KEYS, connections_told
 from daimon.core.fire.subject import RoutineFacts
 from daimon.core.membership import MembershipResolver
 from daimon.core.membership_subject import resolve_subject
+from daimon.core.notice_facts import thing_in
 from daimon.core.outbound.mentions import attribution_line, render_post
 from daimon.core.outbound.opt_out import opt_out_names
 from daimon.core.permissions import any_writers_none, limiting_ids_at
@@ -121,6 +122,7 @@ __all__ = [
     "record_failure",
     "record_routine_failure",
     "render_fallback_dm",
+    "routine_label",
     "DirectPost",
     "clear_creator",
     "discord_creator_may_post",
@@ -632,14 +634,18 @@ def lapsed_role(
     )
 
 
-def lapsed_role_card(row: RoutineRow, agent_name: str | None = None) -> tuple[str, str]:
+def lapsed_role_card(
+    row: RoutineRow, agent_name: str | None = None, server: str | None = None
+) -> tuple[str, str]:
     """The error card DMed to a routine's owner when it was paused for a lapsed role.
 
-    `agent_name` is the agent as people see it (`routine_agent_name`).
+    `agent_name` is the agent as people see it (`routine_agent_name`); `server` is the Discord
+    server it belongs to, when known.
     """
     label = row.name or routine_phrase(row.cron_expr, row.timezone)
+    routine = thing_in(f'Your routine "{label}"', server)
     return (
-        f'Your routine "{label}" ({agent_name or row.agent_name}) is paused: '
+        f"{routine} ({agent_name or row.agent_name}) is paused: "
         "you no longer have a role its agent needs.",
         "Ask an admin for the role, then resume it from /routines.",
     )
@@ -761,11 +767,12 @@ def render_fallback_post(
     payload = _fallback_text(row)
     phrase = routine_phrase(row.cron_expr, row.timezone)
     name = agent_name or row.agent_name
+    thing = f'routine "{row.name}"' if row.name else phrase
     if row.delivery_note == FAILURE_NOTICE:
         owner = "The" if as_agent else f"{name}'s"
-        return f"{owner} {phrase} failed, so there's no result this time.\n\n{payload}"
+        return f"{owner} {thing} failed, so there's no result this time.\n\n{payload}"
     owner = "the" if as_agent else f"{name}'s"
-    text = f"Result from {owner} {phrase}:\n\n{payload}" if header else payload
+    text = f"Result from {owner} {thing}:\n\n{payload}" if header else payload
     return _attributed(text, row, platform, requester_name, name)
 
 
@@ -917,19 +924,24 @@ _DM_REASONS: Final[dict[str, tuple[str, ...]]] = {
 }
 
 
-def render_fallback_dm(row: DeliveryFacts, reason: str, agent_name: str | None = None) -> str:
+def routine_label(row: RoutineFacts) -> str:
+    """The routine as people know it: its name, else its schedule in words."""
+    phrase = routine_phrase(row.cron_expr, row.timezone)
+    return row.name or phrase[:1].upper() + phrase[1:]
+
+
+def render_fallback_dm(row: DeliveryFacts, reason: str, server: str | None = None) -> str:
     """The direct message sent to the creator when the destination is unusable.
 
-    The agent (as people see it, `routine_agent_name`) and schedule first, then why the
+    The routine and its server (a Discord fact, left out elsewhere) first, then why the
     result is here, then the result.
     """
-    schedule = schedule_words(row.cron_expr, row.timezone)
     payload = _fallback_text(row)
     if row.delivery_note == FAILURE_NOTICE:
         why: tuple[str, ...] = ("Your routine failed, so there's no result this time.",)
     else:
         why = _DM_REASONS.get(reason, _DM_REASONS["destination_unavailable"])
-    return "\n\n".join((f"{agent_name or row.agent_name}, {schedule}", *why, payload))
+    return "\n\n".join((thing_in(routine_label(row), server), *why, payload))
 
 
 def delivery_refusal(
