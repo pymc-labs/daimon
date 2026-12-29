@@ -171,7 +171,7 @@ _UNCHECKED_NOTICE = (
     "I can't check who answers you here right now.\n\nPress Change to see who you can talk to."
 )
 _REMIND_SECONDS = 2.0
-"""The most a reminder may delay a reply while it counts the person's servers."""
+"""The most a card may delay a reply while the person's other servers are asked."""
 _TOO_FAST_NOTICE = "That was a lot of changes at once.\n\nTry again in a minute."
 _RESTARTING_NOTICE = "Daimon is restarting.\n\nTry again in a minute."
 _NOBODY_NOTICE = "No agent can answer your DMs right now.\n\nAsk an admin to check your access."
@@ -239,12 +239,14 @@ class _Eligibility:
     when exactly one route was settled; `unknown` when membership could not be
     checked; `failed` when discovery broke and the person was told. `remember` when the
     admitted agent is a choice of the person's that routing would not make by itself.
+    `by_choice` when nothing there starts a DM by itself, but a person may pick an agent.
     """
 
     admission: Admission | None = None
     remember: bool = False
     unknown: bool = False
     failed: bool = False
+    by_choice: bool = False
     agents: tuple[str, ...] = ()
 
 
@@ -303,6 +305,8 @@ class DirectMessageCog(commands.Cog):
         self._moves: dict[tuple[int, int], _Move] = {}
         #: Stops the reply under way in each conversation, as its Stop button does.
         self._stops: dict[tuple[int, int], asyncio.Event] = {}
+        #: Cards still waiting for the person's other servers, by conversation scope.
+        self._cards_due: dict[str, asyncio.Task[None]] = {}
         self._buckets: TTLCache[int, tuple[float, float]] = TTLCache[int, tuple[float, float]](
             10_000, 300
         )
@@ -312,6 +316,8 @@ class DirectMessageCog(commands.Cog):
     async def cog_unload(self) -> None:
         self._unloaded = True
         self._bursts.stop()
+        for card in self._cards_due.values():
+            card.cancel()
         for pending in self._pending.values():
             if pending.view is not None:
                 pending.view.complete()
@@ -365,8 +371,12 @@ class DirectMessageCog(commands.Cog):
             require_fresh=True,
         )
 
-    async def _access(self, tenant: TenantRow, user_id: int) -> _Access:
-        """Which agents of `tenant` this person may DM. Reads only, and tells nobody."""
+    async def _access(self, tenant: TenantRow, user_id: int, *, choosing: bool = False) -> _Access:
+        """Which agents of `tenant` this person may DM. Reads only, and tells nobody.
+
+        `choosing` when the person names the agent: a server where nothing starts a DM by
+        itself, such as one with no default agent, then answers with those they may use.
+        """
         runtime = self.bot.runtime
         if not tenant_ready(tenant):
             return _Access(refused="tenant_unavailable")
@@ -402,7 +412,7 @@ class DirectMessageCog(commands.Cog):
             # Admission refuses them a DM here: nothing to offer or count.
             return _Access(refused="client_requester")
         async with runtime.sessionmaker() as session:
-            agents = await list_routable_dm_agents(
+            agents = await (list_dm_agents if choosing else list_routable_dm_agents)(
                 session,
                 tenant_id=tenant.id,
                 anthropic=runtime.turn_deps.anthropic,
@@ -424,11 +434,11 @@ class DirectMessageCog(commands.Cog):
         route = decision.route
         if isinstance(route, DmUnchecked):
             return _Access(unknown=True)
-        if isinstance(route, DmRefused):
+        usable = tuple(agent for agent in agents if decision.may_use(agent.name))
+        if isinstance(route, DmRefused) and not (choosing and usable):
             # An agent named for them refuses them.
             named = route.reason in {"locked_unavailable", "default_unavailable"}
             return _Access(refused=route.reason, denied=named)
-        usable = tuple(agent for agent in agents if decision.may_use(agent.name))
         return _Access(subject=subject, decision=decision, standing=standing, agents=usable)
 
     async def _eligible(
@@ -450,7 +460,9 @@ class DirectMessageCog(commands.Cog):
         """
         runtime = self.bot.runtime
         try:
-            access = await self._access(tenant, message.author.id)
+            access = await self._access(
+                tenant, message.author.id, choosing=agent is not None or keep is not None
+            )
             if access.unknown:
                 return _Eligibility(unknown=True)
             subject, decision = access.subject, access.decision
@@ -458,7 +470,7 @@ class DirectMessageCog(commands.Cog):
                 self._suppress(message, access.refused or "no_agent")
                 if access.denied and denied is not None:
                     denied.add(tenant.id)
-                return _Eligibility()
+                return _Eligibility(by_choice=access.refused in {"unrouted", "default_unavailable"})
             route = decision.route
             routed_to = route.agent if isinstance(route, DmStart) else None
             kept = next((a.name for a in access.agents if a.ma_agent_id == keep), None)
@@ -534,6 +546,7 @@ class DirectMessageCog(commands.Cog):
             return None
         tenants = await list_tenants_by_platform(self.bot.runtime.sessionmaker, platform="discord")
         candidates: list[_Choice] = []
+        by_choice: list[TenantRow] = []
         denied: set[uuid.UUID] = set()
         unknown = False
         for tenant in tenants:
@@ -546,6 +559,8 @@ class DirectMessageCog(commands.Cog):
             if found.admission is not None:
                 candidates.append(_Choice(tenant, found.admission, None))
             candidates.extend(_Choice(tenant, None, name) for name in found.agents)
+            if found.by_choice:
+                by_choice.append(tenant)
         if self._unloaded:
             return None
         if unknown:
@@ -558,25 +573,30 @@ class DirectMessageCog(commands.Cog):
             self._suppress(message, "no_eligible_tenant")
             await self._explain_no_private_chat(message, dms_on=None, permission=bool(denied))
             return None
+        # With one server there is nothing to tell apart, so its answer comes alone.
+        several = len({choice.tenant.id for choice in candidates}) > 1
+        show = several or (None if by_choice else False)
         if len(candidates) == 1:
             only = candidates[0]
             if only.admission is not None:
                 if tried is not None:
                     tried.append(only.tenant.id)
-                # Their only server: nothing to tell apart, so the answer comes alone.
                 return await self._start(
-                    message, only.tenant, only.admission, expected_scope_id=None, show=False
+                    message, only.tenant, only.admission, expected_scope_id=None, show=show
                 )
-        return await self._offer(message, candidates)
+        return await self._offer(message, candidates, show=show)
 
     async def _offer(
         self,
         message: discord.Message | _DmRequest,
         candidates: list[_Choice],
+        *,
+        show: bool | None,
     ) -> _PendingSelection:
-        """Post a selector of servers or agents; a click starts the chosen conversation."""
+        """Post a selector of servers or agents; a click starts the chosen conversation.
+
+        `show` is `_start`'s. The rows name their server unless it is surely the only one."""
         key = (message.author.id, message.channel.id)
-        several = len({choice.tenant.id for choice in candidates}) > 1
         pending = _PendingSelection(message, monotonic() + SELECTION_SECONDS)
         self._pending[key] = pending
         self._bursts.rekey(key, pending)
@@ -619,7 +639,7 @@ class DirectMessageCog(commands.Cog):
                 found.admission,
                 expected_scope_id=None,
                 remember_pick=found.remember,
-                show=several,  # with one server there is nothing to tell apart
+                show=show,
             )
             if started is not None:
                 pending.started_scope_id = started.scope_id
@@ -658,7 +678,7 @@ class DirectMessageCog(commands.Cog):
             if choice.agent is None:
                 label = server_name
             else:
-                label = f"{choice.agent} in {server_name}" if several else choice.agent
+                label = choice.agent if show is False else f"{choice.agent} in {server_name}"
             servers.append((choice.value, label))
 
         def expire() -> None:
@@ -701,9 +721,11 @@ class DirectMessageCog(commands.Cog):
         *,
         expected_scope_id: str | None,
         remember_pick: bool = False,
-        show: bool = True,
+        show: bool | None = True,
     ) -> DirectMessageRow | None:
-        """Start the conversation in place of `expected_scope_id`, and `show` who answers it."""
+        """Start the conversation in place of `expected_scope_id`, and `show` who answers it.
+
+        `show` None when another server might answer them too: only if it does."""
         conversation = await start_cold_dm(
             self.bot.runtime.turn_deps,
             admission,
@@ -714,7 +736,9 @@ class DirectMessageCog(commands.Cog):
             expected_scope_id=expected_scope_id,
             remember_pick=remember_pick,
         )
-        if conversation is not None and show:
+        if conversation is not None and show is None:
+            await self._show_if_several(message, conversation, at=datetime.now(UTC))
+        elif conversation is not None and show:
             try:
                 await message.channel.send(
                     view=await self._identity_card(conversation),
@@ -752,46 +776,36 @@ class DirectMessageCog(commands.Cog):
             name, self._server_name(conversation.workspace_id), source_url=source_url
         )
 
-    async def _reachable(
-        self, user_id: int, *, enough: int | None = None
-    ) -> list[tuple[TenantRow, tuple[DmAgent, ...]]]:
-        """The servers whose agents this person may DM, and those agents, up to `enough`.
+    async def _usable_agents(self, tenant: TenantRow, user_id: int) -> tuple[DmAgent, ...]:
+        """The agents of `tenant` this person may switch to.
 
-        A server that refuses them, or cannot be asked, is left out without a word."""
-        found: list[tuple[TenantRow, tuple[DmAgent, ...]]] = []
-        for tenant in await list_tenants_by_platform(
-            self.bot.runtime.sessionmaker, platform="discord"
-        ):
-            if enough is not None and len(found) >= enough:
-                break
-            try:
-                access = await self._access(tenant, user_id)
-            except _DM_FAILURES as exc:
-                log.warning(
-                    "discord.dm.server_unchecked",
-                    tenant_id=str(tenant.id),
-                    causes=backend_refusal_causes(exc),
-                    error_type=type(exc).__name__,
-                )
-                continue
-            if access.agents:
-                found.append((tenant, access.agents))
-        return found
-
-    async def _has_several_servers(self, user_id: int) -> bool:
-        """Whether naming the server tells this person anything; False when unsure."""
+        Empty when it refuses them or cannot be asked, without a word to them."""
         try:
-            return len(await self._reachable(user_id, enough=2)) > 1
+            return (await self._access(tenant, user_id, choosing=True)).agents
+        except _DM_FAILURES as exc:
+            log.warning(
+                "discord.dm.server_unchecked",
+                tenant_id=str(tenant.id),
+                causes=backend_refusal_causes(exc),
+                error_type=type(exc).__name__,
+            )
+            return ()
+
+    async def _has_another_server(self, user_id: int, tenant_id: uuid.UUID) -> bool:
+        """Whether this person may DM agents of a server besides `tenant_id`, so that
+        naming the server tells them anything; False when unsure."""
+        try:
+            for tenant in await list_tenants_by_platform(
+                self.bot.runtime.sessionmaker, platform="discord"
+            ):
+                if tenant.id != tenant_id and await self._usable_agents(tenant, user_id):
+                    return True
         except Exception as exc:
             log.warning("discord.dm.servers_uncounted", error_type=type(exc).__name__)
-            return False
+        return False
 
     async def _remind(self, message: discord.Message, conversation: DirectMessageRow) -> None:
-        """Show who answers above the reply, when the person is back after a while.
-
-        The servers are counted within `_REMIND_SECONDS`, then the check is recorded: once a
-        window even for someone with one server, and not at all if the count ran out of time.
-        Nothing here stops the reply."""
+        """Show someone with several servers who answers, when they are back after a while."""
         now = discord.utils.snowflake_time(message.id)
         previous = [
             discord.utils.snowflake_time(int(seen))
@@ -800,13 +814,43 @@ class DirectMessageCog(commands.Cog):
         ]
         if not reminder_due(previous, shown_at=conversation.card_shown_at, now=now):
             return
+        await self._show_if_several(message, conversation, at=now)
+
+    async def _show_if_several(
+        self,
+        message: discord.Message | _DmRequest,
+        conversation: DirectMessageRow,
+        *,
+        at: datetime,
+    ) -> None:
+        """Show who answers if the person has another server too, above the reply.
+
+        When asking takes over `_REMIND_SECONDS` the reply goes on without waiting, and the
+        card follows once the servers have answered."""
+        scope = conversation.scope_id
+        if scope in self._cards_due:
+            return
+        self._cards_due[scope] = card = asyncio.create_task(
+            self._ask_then_show(message, conversation, at=at)
+        )
+        card.add_done_callback(lambda _: self._cards_due.pop(scope, None))
+        await asyncio.wait({card}, timeout=_REMIND_SECONDS)
+
+    async def _ask_then_show(
+        self,
+        message: discord.Message | _DmRequest,
+        conversation: DirectMessageRow,
+        *,
+        at: datetime,
+    ) -> None:
+        """Ask the other servers, then post the card unless the chat was replaced meanwhile.
+
+        The check is recorded for everyone, so the servers are asked once a window."""
         try:
-            several = await asyncio.wait_for(
-                self._has_several_servers(message.author.id), _REMIND_SECONDS
-            )
+            several = await self._has_another_server(message.author.id, conversation.tenant_id)
             async with self.bot.runtime.sessionmaker.begin() as session:
-                await mark_card_shown(session, conversation=conversation, at=now)
-            if several:
+                current = await mark_card_shown(session, conversation=conversation, at=at)
+            if several and current:
                 await message.channel.send(
                     view=await self._identity_card(conversation),
                     allowed_mentions=discord.AllowedMentions.none(),
@@ -858,7 +902,14 @@ class DirectMessageCog(commands.Cog):
                     parent_channel_id=current.channel_id,
                     thread_id=current.scope_id,
                 )
-        reachable = await self._reachable(interaction.user.id)
+        reachable = [
+            (tenant, agents)
+            for tenant in await list_tenants_by_platform(sessions, platform="discord")
+            if (agents := await self._usable_agents(tenant, interaction.user.id))
+        ]
+        servers = {tenant.id for tenant, _ in reachable}
+        if current is not None:
+            servers.add(current.tenant_id)  # a switch may leave it, so the rows name theirs
         rows: list[tuple[tuple[bool, str, str, bool, str], AgentRow]] = []
         for tenant, agents in reachable:
             here = current is not None and current.tenant_id == tenant.id
@@ -872,7 +923,7 @@ class DirectMessageCog(commands.Cog):
                 row = AgentRow(
                     tenant_id=tenant.id,
                     agent=agent.name,
-                    label=f"{name} in {server}" if len(reachable) > 1 else name,
+                    label=f"{name} in {server}" if len(servers) > 1 else name,
                     is_default=agent.name == default,
                     is_current=here
                     and binding is not None
@@ -1483,7 +1534,7 @@ class DirectMessageCog(commands.Cog):
                 source_thread_id=str(channel.id) if isinstance(channel, discord.Thread) else None,
                 context=context,
             )
-            named = await self._has_several_servers(member.id)
+            named = await self._has_another_server(member.id, tenant_id)
             await dm_channel.send(
                 view=await self._identity_card(moved, source_url=source_url)
                 if named

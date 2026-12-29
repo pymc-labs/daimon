@@ -863,6 +863,19 @@ _PROVIDER_PRICING: Mapping[str, tuple[ProviderPrice, ...]] = MappingProxyType(
                     web_search=_GEMINI_SEARCH,
                 )
             ),
+            # Helium: checked 2026-12-29 on the pricing page, from its 2026-12-18 release.
+            # Hydrogen's flat rates; Google lists it with the Gemini 4 models.
+            *_writes_billed_from_2027(
+                ProviderPrice(
+                    INLINE_REUSE.provider,
+                    "gemini-helium",
+                    date(2026, 12, 18),
+                    Decimal("1.50"),
+                    Decimal("7.50"),
+                    Decimal("0.075"),
+                    web_search=_GEMINI_SEARCH,
+                )
+            ),
             # Neon: checked 2026-11-24 on the pricing page. One flat tariff, no intro rate.
             *_writes_billed_from_2027(
                 ProviderPrice(
