@@ -60,7 +60,6 @@ from daimon.core.stores.audience_facts import (
     publish_facts,
     stored_rooms,
 )
-from daimon.core.stores.discord_gateway_lease import DISCORD_GATEWAY_LOCK_KEY
 from daimon.core.stores.discord_raw_facts import (
     MEMBER,
     Channel,
@@ -411,7 +410,7 @@ async def _install(sessions: Sessions, owner_key: int, raw: RawFacts) -> Certifi
 
 @pytest.fixture
 async def certified_room(
-    sessions: Sessions, room_admission_db_budget: None
+    sessions: Sessions, room_admission_db_budget: None, db_schema: str
 ) -> AsyncIterator[CertifiedRoom]:
     owner_key = randbits(62)
     async with sessions.begin() as writer:
@@ -424,9 +423,12 @@ async def certified_room(
         )
     room = await _install(sessions, owner_key, _publication())
     async with sessions.begin() as gateway:
+        # Test schemas share one database-wide advisory-lock namespace.
         await gateway.execute(
-            text("SELECT pg_advisory_xact_lock(:gateway), pg_advisory_xact_lock(:owner)"),
-            {"gateway": DISCORD_GATEWAY_LOCK_KEY, "owner": owner_key},
+            text(
+                "SELECT pg_advisory_xact_lock(hashtextextended(:gateway, 0)), pg_advisory_xact_lock(:owner)"
+            ),
+            {"gateway": f"certified-room-gateway:{db_schema}", "owner": owner_key},
         )
         yield replace(room, gateway=gateway)
 

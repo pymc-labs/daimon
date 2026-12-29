@@ -35,6 +35,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from daimon.adapters.mcp import identity_relay as relay_module
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.identity_relay import TurnWait, _relay_reads
+from daimon.core import place_decision
 from daimon.core.agent_chat_requester import EarlierTurn, record_driver
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.caller import (
@@ -467,7 +468,12 @@ async def _send(
     )
     bind = factory.kw["bind"]
     engine = bind.engine if isinstance(bind, AsyncConnection) else bind
-    with statements(engine) as seen, wake_patch:
+    # The SQL reference records the shipped statement limit without waiting it out.
+    with (
+        statements(engine) as seen,
+        wake_patch,
+        patch.object(place_decision, "SWITCH_STATEMENT_TIMEOUT_MS", 250),
+    ):
         async with _relay(
             factory, upstream, key, server, bearers=bearers, clock=clock,
             sessions=signed.sessions if signed else None,  # type: ignore[arg-type]

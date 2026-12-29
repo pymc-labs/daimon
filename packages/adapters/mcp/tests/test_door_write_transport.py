@@ -84,6 +84,15 @@ def transport():
     return importlib.import_module("daimon.adapters.mcp.door_write_transport")
 
 
+@pytest.fixture
+def shipped_io_default(transport, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Record the shipped request deadline without waiting for it."""
+    monkeypatch.setattr(transport, "_IO_SECONDS", 30.0)
+    defaults = dict(transport.exchange_guarded.__kwdefaults__ or {})
+    defaults["io_seconds"] = 30.0
+    monkeypatch.setattr(transport.exchange_guarded, "__kwdefaults__", defaults)
+
+
 def declaration(ca_pem: str | None, *, url: str = URL, name: str = "sample") -> DoorServer:
     return DoorServer.model_validate(
         {
@@ -1323,6 +1332,7 @@ async def test_a_guard_that_refuses_sends_nothing(world: World, transport) -> No
 
 
 @pytest.mark.parametrize(("seconds", "limit"), [(None, 30.0), (125.0, 125.0)])
+@pytest.mark.usefixtures("shipped_io_default")
 async def test_the_caller_can_wait_longer_for_the_answer(
     world: World, transport, monkeypatch: pytest.MonkeyPatch, seconds: float | None, limit: float
 ) -> None:
@@ -4551,6 +4561,7 @@ class TimeoutRecorder:
 
 
 @pytest.mark.parametrize("name", BUDGETS)
+@pytest.mark.usefixtures("shipped_io_default")
 async def test_exchange_keeps_the_original_io_budget(
     world: World, transport, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:

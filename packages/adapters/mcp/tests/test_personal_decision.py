@@ -733,6 +733,11 @@ async def test_live_discord_personal_requires_the_member_load_before_reading(
 async def test_live_discord_personal_late_scan_is_logged_once(
     certified_room, pinned_identity, monkeypatch
 ):
+    from daimon.core import discord_admission
+
+    # The fake clock crosses the shipped twenty-second admission window.
+    monkeypatch.setattr(_api(), "FACTS_WAIT_S", 20.0)
+    monkeypatch.setattr(discord_admission, "_SCAN_S", 8.0)
     room = certified_room
     request = private._request(pinned_identity)
     discord = DiscordAPI(monkeypatch, request.settings, room.raw, room.sessions)
@@ -748,7 +753,7 @@ async def test_live_discord_personal_late_scan_is_logged_once(
 
     async def hang(http_request):
         nonlocal now
-        now = 120.0
+        now = 200.0
         scans.append(asyncio.current_task())
         await asyncio.Event().wait()
 
@@ -837,6 +842,8 @@ async def test_personal_sync_restarts_cleanly(build, monkeypatch, result):
     monkeypatch.setattr(personal_access, "calculate_personal_evidence", synchronize)
     monkeypatch.setattr(api, "sleep", settle)
     if result == "budget":
+        # A thirty-second fake poll exceeds the shipped admission window.
+        monkeypatch.setattr(api, "FACTS_WAIT_S", 20.0)
         monkeypatch.setattr(api, "FACTS_WAIT_POLL_S", 30.0)
         await _refused(case, "unavailable")
         assert polls == []

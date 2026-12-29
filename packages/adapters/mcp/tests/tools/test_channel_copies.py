@@ -42,12 +42,13 @@ from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent
 from fastmcp.exceptions import ToolError
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 ROOM = "111111111111111111"
@@ -360,20 +361,32 @@ async def test_archiving_a_copy_waits_out_a_held_policy_fence(
     left the copy archived with its rule when the fence was busy.
     """
     world, runtime = await _own_copy(committing_sessionmaker)
-    async with committing_sessionmaker.begin() as holder:
-        await holder.execute(
-            text(
-                "SELECT pg_advisory_xact_lock_shared("
-                "hashtextextended(current_schema() || ':' || :key, 0))"
-            ),
-            {"key": access_policy._policy_write_key(world.tenant_id)},  # pyright: ignore[reportPrivateUsage]
-        )
-        archiver = asyncio.create_task(
-            _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
-        )
-        await asyncio.sleep(0.3)
-        assert not archiver.done(), "the archive must wait for the fence, not fail as busy"
-        assert not world.archived(COPY), "nothing is archived before the fence is held"
+    attempted = asyncio.Event()
+
+    def observe(_conn, _cursor, statement, params, *_args):
+        if "pg_try_advisory_xact_lock(" in statement and "policy_writes:" in repr(params):
+            attempted.set()
+
+    engine = committing_sessionmaker.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        async with committing_sessionmaker.begin() as holder:
+            await holder.execute(
+                text(
+                    "SELECT pg_advisory_xact_lock_shared("
+                    "hashtextextended(current_schema() || ':' || :key, 0))"
+                ),
+                {"key": access_policy._policy_write_key(world.tenant_id)},  # pyright: ignore[reportPrivateUsage]
+            )
+            archiver = asyncio.create_task(
+                _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
+            )
+            async with hang_limit("policy lock attempt"):
+                await attempted.wait()
+            assert not archiver.done(), "the archive must wait for the fence, not fail as busy"
+            assert not world.archived(COPY), "nothing is archived before the fence is held"
+    finally:
+        event.remove(engine, "before_cursor_execute", observe)
     done = await asyncio.wait_for(archiver, 10)
     assert done.name == COPY, done
     async with committing_sessionmaker() as session:

@@ -295,6 +295,9 @@ async def check_rule_shutdown(
     original = RuntimeError("earlier cleanup failed")
     secondary = RuntimeError("save drain failed")
     deps = deps_for()
+    # This check records the shipped budget through a parked, non-waiting drain.
+    monkeypatch.setattr(lifecycle, "CLEANUP_BUDGET_S", 3.0)
+    monkeypatch.setattr(runtime, "CLEANUP_BUDGET_S", 3.0)
 
     async def shutdown(budget: float) -> None:
         calls.append(("drain", budget))

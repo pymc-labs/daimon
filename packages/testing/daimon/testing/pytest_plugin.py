@@ -6,7 +6,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
@@ -20,10 +20,9 @@ from hypothesis import settings
 
 if TYPE_CHECKING:
     from aiohttp.abc import AbstractStreamWriter
-    from anthropic import AsyncAnthropic
-    from anthropic.types.beta import FileMetadata
     from daimon.testing.db import DatabasePreflight
 
+from daimon.testing.time_limits import TimeLimitPatcher
 
 # Every property test runs `ci` unless it says otherwise; `--hypothesis-profile=full` runs
 # twenty times the examples. No deadline: a shared runner's pauses are not the code's.
@@ -93,6 +92,27 @@ def pytest_configure(config: pytest.Config) -> None:
     os.environ.setdefault("DAIMON_ARTIFACT_PAGES__WORKSPACES", "*")
 
 
+_time_limit_patcher: TimeLimitPatcher | None = None
+_time_limit_configs: set[pytest.Config] = set()
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Apply one test time policy after test modules have been imported."""
+    global _time_limit_patcher
+    _time_limit_configs.add(session.config)
+    if _time_limit_patcher is None:
+        _time_limit_patcher = TimeLimitPatcher()
+        _time_limit_patcher.install()
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    global _time_limit_patcher
+    _time_limit_configs.discard(config)
+    if not _time_limit_configs and _time_limit_patcher is not None:
+        _time_limit_patcher.undo()
+        _time_limit_patcher = None
+
+
 @contextmanager
 def restoring_structlog_config() -> Iterator[None]:
     """Put structlog's global configuration back the way it was on exit.
@@ -132,16 +152,18 @@ def _restore_structlog_config() -> Iterator[None]:  # pyright: ignore[reportUnus
 
 
 @pytest.fixture
-def room_admission_db_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep the per-query budget out of tests of the relay and routine paths."""
-    monkeypatch.setattr("daimon.core.stores.discord_admission_kv._DB_STEP_S", 3.0)
-    monkeypatch.setattr("daimon.core.discord_admission._SEND_MARGIN_S", 3.0)
+def room_admission_db_budget() -> None:
+    """Legacy fixture name; the shared test time policy covers this budget."""
 
 
 @pytest.fixture
-def fire_error_write_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give the write of a failed run room on a slow machine; no test waits this limit out."""
-    monkeypatch.setattr("daimon.core.fire.failure.FIRE_ERROR_WRITE_TIMEOUT_S", 10.0)
+def fire_error_write_budget() -> None:
+    """Legacy fixture name; the shared test time policy covers this budget."""
+
+
+@pytest.fixture
+def instant_routine_file_settle() -> None:
+    """Legacy fixture name; the shared test time policy covers this interval."""
 
 
 @pytest.fixture(autouse=True)
@@ -181,33 +203,6 @@ async def _drain_ops_events() -> AsyncIterator[None]:  # pyright: ignore[reportU
     ops_events = sys.modules.get("daimon.core.ops_events")
     if ops_events is not None:
         await ops_events.drain_ops_events()
-
-
-@pytest.fixture
-def instant_routine_file_settle(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Run a routine fire's generated-file settle polls without waiting them out.
-
-    The scheduler calls `collect_routine_files` with its default real `asyncio.sleep`,
-    so every routine fire that reaches file collection waits the 6 s settle floor on
-    empty listings. Every listing poll and the settle rule still run; only the sleep
-    between polls is instant. Core's output-delivery tests prove the real schedule.
-    """
-    import asyncio
-
-    from daimon.core import output_delivery, routine_files
-
-    real_poll = output_delivery.poll_output_files
-
-    async def no_wait(_delay: float) -> None:
-        await asyncio.sleep(0)
-
-    async def poll(
-        client: AsyncAnthropic, *, session_id: str, sleep: Callable[[float], Awaitable[None]]
-    ) -> dict[str, FileMetadata]:
-        del sleep  # The real `asyncio.sleep` the scheduler passes by default.
-        return await real_poll(client, session_id=session_id, sleep=no_wait)
-
-    monkeypatch.setattr(routine_files, "poll_output_files", poll)
 
 
 def _schema_cache_key(request: pytest.FixtureRequest) -> object:

@@ -1981,6 +1981,9 @@ async def test_door_handler_bounds_the_entire_request(
     case,
     reason,
 ):
+    # This fake clock crosses the shipped twenty-second authority window.
+    monkeypatch.setattr(door_relay, "FACTS_WAIT_S", 20.0)
+    monkeypatch.setattr(door_decision, "FACTS_WAIT_S", 20.0)
     setup = read_setup
     loop = asyncio.get_running_loop()
     now = 49.0
@@ -2092,6 +2095,9 @@ async def test_door_handler_bounds_the_entire_request(
 async def test_signed_read_reply_after_signing_deadline(
     signed_call, read_setup, wire, monkeypatch, expected, released
 ):
+    # The receiver crosses the shipped twenty-second read window without waiting.
+    monkeypatch.setattr(door_relay, "FACTS_WAIT_S", 20.0)
+    monkeypatch.setattr(door_decision, "FACTS_WAIT_S", 20.0)
     now = 100.0
     monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
     monkeypatch.setattr(door_routine, "database_clock", read_setup.clock.read)

@@ -75,8 +75,14 @@ async def _show(conn: AsyncConnection) -> list[str | None]:
     ],
 )
 async def test_role_settings(
-    db_preflight: DatabasePreflight, role: db.DatabaseRole, timeouts: list[str | None]
+    db_preflight: DatabasePreflight,
+    role: db.DatabaseRole,
+    timeouts: list[str | None],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if role == "app":
+        # This checks the shipped startup setting without waiting for its deadline.
+        monkeypatch.setitem(db._ROLE_TIMEOUTS["app"], "statement_timeout", "60000")
     async with (
         _engine(db_preflight, role=None) as baseline,
         baseline.connect() as control,
