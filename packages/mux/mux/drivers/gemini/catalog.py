@@ -12,7 +12,14 @@ from mux.contracts.ids import Page, PageRequest, ResourceRef, Revision, Scope
 from mux.contracts.resources import Agent, AgentFilter, AgentSpec
 from mux.drivers.gemini.bundles import owned_skill, skill_sources, validate_bundle, validate_targets
 from mux.drivers.gemini.catalog_transport import AgentCatalogTransport
-from mux.drivers.gemini.core import GeminiAgents, compile_agent, now, page_values, refuse
+from mux.drivers.gemini.core import (
+    PRIOR_BASE_AGENTS,
+    GeminiAgents,
+    compile_agent,
+    now,
+    page_values,
+    refuse,
+)
 from mux.drivers.gemini.mcp_auth import MCPSecretResolver
 from mux.drivers.gemini.skill_deployment import GCSBundleDeployment
 from mux.drivers.gemini.storage import ACCOUNT, Keys, Records, Storage, owner, skill_keys
@@ -287,6 +294,9 @@ class GeminiCatalogAdapter(GeminiAgents):
                 ref.id,
                 authenticated_mcp=self._mcp_secrets is not None,
             )
+            # Made before the base agent moved: Google still holds it on the old one.
+            if expected.get("base_agent") in PRIOR_BASE_AGENTS:
+                compiled["base_agent"] = expected["base_agent"]
             if expected != compiled:
                 raise ProviderError(
                     "conflict", retryable=False, native_code="catalog_compiler_drift"
