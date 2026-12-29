@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import discord
 import pytest
 from daimon.adapters.discord.privacy_panel.panel import PrivacyPanelView
+from daimon.adapters.discord.privacy_panel.state import HeldAccount, PrivacyPanel
 from daimon.adapters.slack.privacy_panel.views import build_privacy_main_container
 from daimon.adapters.teams.privacy_card import panel_card
 from daimon.core.config import Settings
@@ -37,12 +38,9 @@ def _discord(settings: Settings) -> list[str]:
     runtime.settings = settings
 
     async def build() -> list[str]:
+        held = HeldAccount(uuid.uuid4(), uuid.UUID(int=101))
         view = PrivacyPanelView(
-            runtime=runtime,
-            tenant_id=uuid.UUID(int=101),
-            account_id=uuid.uuid4(),
-            allowed_user_id=1,
-            user_name="a",
+            PrivacyPanel(runtime, user_id=1, user_name="a", guild_id=101, chosen=held)
         )
         return [
             c.url

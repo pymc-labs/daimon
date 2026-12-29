@@ -277,7 +277,7 @@ _REFUSALS: dict[AdmissionDenialReason, _Copy] = {
         "Daimon can't accept your request here.", "Ask an admin to add you."
     ),
     "membership_unavailable": _Copy(
-        "Server membership is temporarily unavailable.", "Try again in a minute."
+        "I couldn't check your access just now.", "Try again in a minute."
     ),
     "runs_elsewhere": _COPY[TerminationReason.ADMISSION_AGENT_PINNED_ELSEWHERE],
     "own_agents_only": _COPY[TerminationReason.ADMISSION_CHANNEL_ISOLATED],

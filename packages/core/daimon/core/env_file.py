@@ -101,6 +101,7 @@ from collections.abc import Iterable, Sequence
 from typing import Final, Literal
 
 from daimon.core.errors import DaimonError
+from daimon.core.github_key_policy import legacy_reserved_github_name
 from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = [
@@ -253,12 +254,9 @@ _MEMBER_NAME_SHAPE: Final[re.Pattern[str]] = re.compile(r"[A-Z][A-Z0-9_]{1,63}")
 
 #: HARD DENY. Exact names whose mere presence hands control to some later tool.
 #: Compared case-insensitively (curl honours ``https_proxy``, tar ``TAR_OPTIONS``).
-#: GitHub keys are reserved for session-scoped App credentials.
 _HARD_DENY_EXACT: Final[frozenset[str]] = frozenset(
     {
         "PATH",
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
         "HOME",
         "USER",
         "LOGNAME",
@@ -554,7 +552,7 @@ def env_name_hard_denied(name: str) -> bool:
     upper = name.upper()
     if upper in _HARD_DENY_EXCEPTIONS or upper in _GIT_IDENTITY_NAMES:
         return False
-    if upper in _HARD_DENY_EXACT:
+    if legacy_reserved_github_name(upper) or upper in _HARD_DENY_EXACT:
         return True
     if _HARD_DENY_PATTERN.fullmatch(upper) is not None:
         return True

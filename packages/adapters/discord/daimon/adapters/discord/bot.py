@@ -131,7 +131,7 @@ from daimon.adapters.discord.watch_access import require_watch_thread_access
 from daimon.adapters.discord.workflow_asks import AskButton
 from daimon.adapters.discord.workflow_cards import card_editor, card_sender, web_at
 from daimon.adapters.discord.workflow_delivery import make_discord_workflow_poster
-from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, DM_SCOPE_PREFIX
+from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.agent_identity import (
     AgentIdentity,
     identity_enabled_for,
@@ -4980,10 +4980,13 @@ class DaimonBot(commands.Bot):
             # rows are pushed back, not offered every poll, and run if the server comes back
             # (as on Slack and Teams).
             return False
-        if wake.thread_id.startswith(DM_SCOPE_PREFIX):
+        from daimon.core.continuity.timers import timer_dispatch_scope
+
+        scope = timer_dispatch_scope(wake.platform, wake.thread_id)
+        if scope == "dm":
             self._spawn(self._go_on_in_private(wake))
             return await self._open_scope_timers(wake)
-        if wake.thread_id.startswith(CHANNEL_SCOPE_PREFIX):
+        if scope == "channel":
             return await self._open_scope_timers(wake, run_timer=self._run_channel_timer)
         try:
             thread_id = int(wake.thread_id)
@@ -5235,6 +5238,7 @@ class DaimonBot(commands.Bot):
             deliver_dm_report,
             open_report_thread,
         )
+        from daimon.core.continuity.watch_turn import watch_delivery_scope
         from daimon.core.direct_messages import (
             DirectMessageAccessRevoked,
             dm_watch_source,
@@ -5248,7 +5252,7 @@ class DaimonBot(commands.Bot):
             watch = None if firing is None else await get_watch(db, firing.watch_id)
         if watch is None:
             raise AdmissionDenied(reason="runs_elsewhere")
-        if watch.delivery == "dm":
+        if watch_delivery_scope(watch) == "dm":
 
             async def run_turn(current: WatchRow) -> str:
                 async with self.runtime.sessionmaker() as session:
@@ -5308,7 +5312,7 @@ class DaimonBot(commands.Bot):
                 server_of=lambda guild_id: server_name(self, guild_id),
             )
             return
-        if watch.delivery != "new_thread":
+        if watch_delivery_scope(watch) != "new_thread":
             raise AdmissionDenied(reason="runs_elsewhere")
         thread = await open_report_thread(self.runtime.sessionmaker, row, client=self)
         if thread.id in self._processing:

@@ -539,6 +539,11 @@ _SESSION_SHAPE = _object(
 )
 
 
+def session_skills_allowed(snapshot: BetaManagedAgentsSession, *, allow_skills: bool) -> bool:
+    """The watch and unattended gate's existing rule for skills on a session."""
+    return allow_skills or not snapshot.agent.skills
+
+
 def require_allowed_capabilities(
     snapshot: BetaManagedAgentsSession, *, allow_skills: bool = False
 ) -> None:
@@ -560,7 +565,7 @@ def require_allowed_capabilities(
         _refuse(COORDINATOR_DETAIL)
     if (failed := _SESSION_SHAPE(snapshot, "session")) is not None:
         _refuse(failed)
-    if snapshot.agent.skills and not allow_skills:
+    if not session_skills_allowed(snapshot, allow_skills=allow_skills):
         _refuse("skills")
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -26,7 +27,10 @@ from .test_tool_confirmation import _buttons, _interaction, _prompt, _texts
 
 def _dm() -> tuple[MagicMock, SimpleNamespace]:
     channel = MagicMock(spec=discord.DMChannel)
-    message = SimpleNamespace(id=700, edit=AsyncMock(), reply=AsyncMock(), channel=channel)
+    reminder = SimpleNamespace(delete=AsyncMock())
+    message = SimpleNamespace(
+        id=700, edit=AsyncMock(), reply=AsyncMock(return_value=reminder), channel=channel
+    )
     channel.send = AsyncMock(return_value=message)
     return channel, message
 
@@ -58,8 +62,9 @@ async def test_a_card_in_a_dm_names_nobody_and_says_what_was_decided() -> None:
     await _buttons(view)[0].callback(click)
     assert isinstance(await asyncio.wait_for(waiting, 1), ApprovedConfirmation)
     answered = click.response.edit_message.await_args.kwargs["view"]
-    assert _texts(answered)[-1] == "-# Approved once."
-    assert not [t for t in _texts(answered) if "<@" in t]
+    said = _texts(answered)
+    assert said[0] == "**Approved**" and not [t for t in said if t.startswith("-#")], said
+    assert not [t for t in said if "<@" in t]
 
 
 async def test_a_denied_card_in_a_dm_says_denied_without_a_name() -> None:
@@ -70,7 +75,7 @@ async def test_a_denied_card_in_a_dm_says_denied_without_a_name() -> None:
     await _buttons(view)[1].callback(click)
     assert await asyncio.wait_for(waiting, 1) == "denied"
     texts = _texts(click.response.edit_message.await_args.kwargs["view"])
-    assert texts[0] == "**Denied**" and not [t for t in texts if "<@" in t]
+    assert texts[0] == "**Denied**" and not [t for t in texts if "<@" in t or "-#" in t]
 
 
 async def test_the_details_open_in_the_card_with_a_way_back() -> None:
@@ -108,6 +113,27 @@ async def test_details_too_long_for_the_card_stay_in_pages() -> None:
     waiting.cancel()
 
 
+@pytest.mark.parametrize("lines", [60, 1], ids=["too long for the card", "the edit fails"])
+async def test_the_posted_buttons_still_answer_after_details_could_not_open(lines: int) -> None:
+    channel, _ = _dm()
+    prompt = _prompt().model_copy(
+        update={"detail_lines": tuple(f"Line {n}: " + "x" * 90 for n in range(lines))}
+    )
+    view, waiting = await _posted(prompt, channel)
+    on_screen = _buttons(view)
+    click = _press_in_dm(111, view)
+    gone = discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "no")
+    click.response.edit_message.side_effect = gone
+    with contextlib.suppress(discord.HTTPException):
+        await next(b for b in on_screen if b.label == "Details").callback(click)
+
+    # Discord sends the ids it was given, and discord.py drops a press whose button has no view.
+    assert [b.view for b in on_screen] == [view] * len(on_screen)
+    assert [b.custom_id for b in _buttons(view)] == [b.custom_id for b in on_screen]
+    await on_screen[0].callback(_press_in_dm(111, view))
+    assert isinstance(await asyncio.wait_for(waiting, 1), ApprovedConfirmation)
+
+
 async def test_a_dm_card_nobody_answers_says_so_when_it_expires(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -130,6 +156,8 @@ async def test_a_dm_card_nobody_answers_says_so_when_it_expires(
     said = "\n".join(_texts(reminder["view"]))
     assert said == STILL_WAITING_MESSAGE, "the reminder names nobody"
     assert reminder["mention_author"] is False and reminder["allowed_mentions"].users is False
+    await lifecycle.drain_card_edits(1)
+    message.reply.return_value.delete.assert_awaited_once_with()
 
     ended = message.edit.await_args.kwargs["view"]
     texts = _texts(ended)

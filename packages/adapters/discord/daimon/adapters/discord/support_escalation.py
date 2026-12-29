@@ -410,7 +410,8 @@ async def submit_answer_request(
     # A failed post tells the person the same as on Slack and Teams: sent, with no
     # used/left line, since staff have not seen it yet.
     text = received_text(row, view) if post is not None else RECORDED_UNDELIVERED
-    await tell_presser(interaction, text)
+    # The button that offers one note is used up; a menu still has its other options.
+    await tell_presser(interaction, text, done=view.menu is None)
 
 
 class SupportModal(discord.ui.Modal, title=ASK_THE_TEAM):

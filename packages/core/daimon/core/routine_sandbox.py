@@ -85,6 +85,7 @@ __all__ = [
     "own_opt_in",
     "pinned_opt_in",
     "provider_run_matches_pin",
+    "provider_pin_matches_provider",
     "routine_place",
     "routine_sandbox",
     "run_matches_pin",
@@ -293,7 +294,7 @@ async def provider_run_matches_pin(
     """`run_matches_pin` for an OpenAI or Gemini fire: the pin names the fire's provider,
     and its admitted agent and environment are the pinned ones."""
     revision = admission.backend_revision
-    if revision is None or pin.provider != revision.backend:
+    if revision is None or not provider_pin_matches_provider(pin, revision.backend):
         return False
     return await _matches(
         client,
@@ -304,6 +305,11 @@ async def provider_run_matches_pin(
         tenant_id=tenant_id,
         records=records,
     )
+
+
+def provider_pin_matches_provider(pin: AnySandboxPin, provider: str) -> bool:
+    """Whether an existing sandbox opt-in names the admitted provider."""
+    return pin.provider == provider
 
 
 async def _matches(

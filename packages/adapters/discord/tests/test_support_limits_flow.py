@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 from daimon.adapters.discord import feedback_reactions, support_escalation, support_settle
+from daimon.adapters.discord.card import card_rows, card_view
 from daimon.adapters.discord.feedback_reactions import FeedbackReactionCog
 from daimon.adapters.discord.support_escalation import (
     SupportEscalateButton,
@@ -605,6 +606,44 @@ async def test_default_note_when_no_limit_then_post_waits_for_accept(
     assert parts[3:] == ["help please"], "head, status, link, note"
     buttons = [b.item.label for b in send.kwargs["view"].children]
     assert buttons == ["Accept", "Decline"], "staff accept or decline it"
+
+
+async def _sent_in_a_dm(bot: Any, form: discord.ui.Modal, item: Any) -> discord.ui.LayoutView:
+    """`form`, opened from the DM card that holds `item`, is sent; the card afterwards."""
+    interaction = _interaction(bot)
+    interaction.guild_id = None
+    offer = card_view("Need help with this answer?", controls=card_rows([item]))
+    interaction.message = posted(view=offer)
+    await form.on_submit(interaction)
+    interaction.followup.send.assert_not_awaited()
+    return interaction.edit_original_response.await_args.kwargs["view"]
+
+
+async def test_a_sent_note_uses_up_the_button_that_offered_it_in_a_dm(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Another press could only answer that support was already asked."""
+    await _seed(db_session_factory, menu=False)
+    bot = _bot(db_session_factory)
+    answer = {"guild_id": _GUILD, "channel_id": _THREAD, "message_id": _ANSWER}
+    form = SupportModal(runtime=bot.runtime, **answer)
+    form.note_input._value = "help please"  # pyright: ignore[reportPrivateUsage]
+    card = await _sent_in_a_dm(bot, form, SupportEscalateButton(**answer))
+    assert "Request sent." in "\n".join(_blocks(card))
+    assert not _controls(card)
+
+
+async def test_a_sent_option_keeps_the_menu_in_a_dm(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The other options can still be asked for."""
+    await _seed(db_session_factory)
+    bot = _bot(db_session_factory)
+    opened = await _pick(bot, "review")
+    form = opened.response.send_modal.await_args.args[0]
+    card = await _sent_in_a_dm(bot, form, _menu_select())
+    assert "Request sent." in "\n".join(_blocks(card))
+    assert [item.custom_id for item in _controls(card)] == [f"spm:{_GUILD}:{_THREAD}:{_ANSWER}"]
 
 
 async def _pending(sessionmaker: async_sessionmaker[AsyncSession]) -> tuple[Any, str]:

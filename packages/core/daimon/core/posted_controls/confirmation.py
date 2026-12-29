@@ -54,12 +54,8 @@ ENDED_UNANSWERED_FOOTER: Final[str] = (
 #: What a card nobody answered says in a direct message, with what to do next.
 NOT_ANSWERED_HEADLINE: Final[str] = "Not answered in time."
 NOT_ANSWERED_FOOTER: Final[str] = "Ask again if it still matters."
-#: The footer of an answered card in a direct message.
-DIRECT_APPROVED: Final[dict[ConfirmationHow, str]] = {
-    "once": "Approved once.",
-    "always": "Always allowed.",
-    "channel": "Always allowed.",
-}
+#: The footer of a card whose tool was allowed for good, in a direct message.
+DIRECT_ALWAYS_FOOTER: Final[str] = "Always allowed."
 
 
 class ConfirmationCard(BaseModel):
@@ -163,9 +159,8 @@ def _settled_footer(
     if direct:
         if state == "expired":
             return NOT_ANSWERED_FOOTER
-        if how is None or declined:
-            return None
-        return "Denied." if state == "denied" else DIRECT_APPROVED[how]
+        # The headline already says Approved or Denied, and nobody else could have.
+        return DIRECT_ALWAYS_FOOTER if how in {"always", "channel"} else None
     if how is None:
         return (
             "by {requester}"

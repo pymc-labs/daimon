@@ -16,6 +16,7 @@ import html
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -49,6 +50,7 @@ from daimon.core.posted_controls.confirmation import (
 from daimon.core.posted_controls.lifecycle import (
     STILL_WAITING_MESSAGE,
     PostedConfirmations,
+    Unsend,
     check_confirmation_admin,
     edit_card_within,
     queue_card_edit,
@@ -268,10 +270,10 @@ class SlackConfirmationCards:
                 posted.retired.set()
                 await _edit(posted, state, answered_by=None)
 
-            async def remind() -> None:
+            async def remind() -> Unsend | None:
                 # Once, after a while: the requester is pinged in the card's thread.
                 card_ts = posted_cards[0].ts if posted_cards else None
-                await post_as_agent(
+                reminder = await post_as_agent(
                     client,
                     identity,
                     channel=channel,
@@ -285,6 +287,8 @@ class SlackConfirmationCards:
                     ),
                     attachments=notice_attachments(STILL_WAITING_MESSAGE, neutral=True),
                 )
+                ts = str(reminder.get("ts") or "")  # pyright: ignore[reportUnknownMemberType]
+                return partial(client.chat_delete, channel=channel, ts=ts) if ts else None  # pyright: ignore[reportUnknownMemberType]
 
             async def note_post(posted: _PostedCard) -> None:
                 # Our own record of the post: the card can already be pressed.

@@ -234,7 +234,7 @@ class RunFormModal(discord.ui.Modal):
             return
         bot = cast("DaimonBot", interaction.client)
         runtime = bot.runtime
-        await interaction.response.defer(ephemeral=True, thinking=False)
+        await interaction.response.defer()
         try:
             presser = _presser(interaction) or await _dm_presser(
                 interaction, runtime, self.form.submit_id, None
