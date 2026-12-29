@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -61,9 +62,14 @@ class Server:
         self.reactions: list[tuple[int, str]] = []
         self.hidden: set[int] = set()
         self.refuses: discord.HTTPException | None = None
+        #: Who the bot's cache holds, who is in the server, who is in the private thread.
+        self.cached, self.members, self.joined = {PUBLISHER}, {PUBLISHER}, set[int]()
+        #: What Discord answers a member lookup with instead (a 5xx).
+        self.lookup_fails: discord.HTTPException | None = None
         self.guild = MagicMock(spec=discord.Guild)
         self.guild.id = GUILD
-        self.guild.get_member = lambda who: SimpleNamespace(id=who) if who == PUBLISHER else None
+        self.guild.get_member = self._cached
+        self.guild.fetch_member = self._fetch_member
         text, voice = discord.TextChannel, discord.VoiceChannel
         kinds = {ROOM: text, OUTSIDE: text, UNKNOWN: text, VOICE: voice}
         self.channels: dict[int, Any] = {i: self._channel(i, kind) for i, kind in kinds.items()}
@@ -71,7 +77,24 @@ class Server:
         thread.parent, thread.parent_id = self.channels[ROOM], ROOM
         thread.type = discord.ChannelType.public_thread
         thread.is_private.return_value = False
+        thread.fetch_member = self._fetch_joined
         self.channels[THREAD] = thread
+
+    def _cached(self, who: int) -> Any:
+        return SimpleNamespace(id=who) if who in self.cached else None
+
+    async def _fetch_member(self, who: int) -> Any:
+        return await self._lookup(who, self.members)
+
+    async def _fetch_joined(self, who: int) -> Any:
+        return await self._lookup(who, self.joined)
+
+    async def _lookup(self, who: int, among: set[int]) -> Any:
+        if self.lookup_fails is not None:
+            raise self.lookup_fails
+        if who not in among:
+            raise discord.NotFound(MagicMock(status=404), {"code": 10007, "message": "Unknown"})
+        return SimpleNamespace(id=who)
 
     def _channel(self, channel_id: int, kind: type) -> Any:
         channel = MagicMock(spec=kind)
@@ -127,7 +150,7 @@ async def _world(db: AsyncSession, trigger: dict[str, Any] = TAGGED) -> World:
             s, platform="discord", external_id=str(PUBLISHER), tenant=tenant, account=owner
         )
         await tenants.set_funding_mode(s, tenant_id=tenant.id, funding_mode="prepaid")
-        await make_ledger_entry(s, tenant=tenant, delta_usd=-1, reason="usage")
+        await make_ledger_entry(s, tenant=tenant, delta_usd=Decimal(-1), reason="usage")
         internal = StoredRoom(RoomFacts(contained=False, narrow=False))
         outsiders = StoredRoom(RoomFacts(contained=True, narrow=False))
         await publish_facts(
@@ -277,6 +300,37 @@ async def test_a_message_the_publisher_cannot_read_starts_nothing(
     private.is_private.return_value, server.hidden = False, {ROOM}
     await _said(world, server, server.message(ALICE), server.message(ALICE, channel=THREAD))
     assert not server.reactions and not await _recorded(world)
+
+
+async def test_a_publisher_the_cache_does_not_hold_is_fetched(db_session: AsyncSession) -> None:
+    """The bot loads its members after it starts, so the cache is empty for a while."""
+    world, server = await _world(db_session), Server()
+    server.cached = set()
+    message = server.message(ALICE)
+    await _said(world, server, message)
+    assert server.reactions == [(message.id, BEACH)]
+
+
+@pytest.mark.parametrize("failure", [None, discord.HTTPException(MagicMock(status=500), "down")])
+async def test_a_publisher_who_left_or_cannot_be_looked_up_starts_nothing(
+    db_session: AsyncSession, failure: discord.HTTPException | None
+) -> None:
+    world, server = await _world(db_session), Server()
+    server.cached, server.members, server.lookup_fails = set(), set(), failure
+    await _said(world, server, server.message(ALICE))
+    assert not server.reactions and not await _recorded(world)
+
+
+async def test_a_private_thread_the_publisher_joined_reacts_though_the_cache_lacks_them(
+    db_session: AsyncSession,
+) -> None:
+    world, server = await _world(db_session), Server()
+    private = server.channels[THREAD]
+    private.is_private.return_value, private.members = True, []
+    server.joined = {PUBLISHER}
+    message = server.message(ALICE, channel=THREAD)
+    await _said(world, server, message)
+    assert server.reactions == [(message.id, BEACH)]
 
 
 async def test_a_channel_kept_to_its_own_agents_gives_the_trigger_no_words(

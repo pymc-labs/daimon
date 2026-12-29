@@ -8,7 +8,7 @@ and one that matches nothing leaves no trace. It fires only where the publisher 
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -35,13 +35,13 @@ log = structlog.get_logger(__name__)
 
 @dataclass(frozen=True)
 class SeenMessage:
-    """A new message and what the platform's cache says of its room."""
+    """A new message and what the platform says of its room."""
 
     message: Mention
     #: The people it tags, but not its author or a bot.
     tagged: Sequence[str]
     #: Whether a person (their platform user id) can read the channel now.
-    reads: Callable[[str], bool]
+    reads: Callable[[str], Awaitable[bool]]
     public_thread: bool = False
     category_id: str | None = None
 
@@ -141,7 +141,7 @@ async def _record(
             platform=said.platform,
             account_ids=[live.maker_account_id],
         )
-        if not (who := publisher.get(live.maker_account_id)) or not seen.reads(who):
+        if not (who := publisher.get(live.maker_account_id)) or not await seen.reads(who):
             log.info("workflow_message.unread", trigger_id=str(trigger.id))
             return
         try:

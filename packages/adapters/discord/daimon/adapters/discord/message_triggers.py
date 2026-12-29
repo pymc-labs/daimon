@@ -3,7 +3,7 @@
 A listener-only cog beside `away_reaction.py`: it adds to the bot's own `on_message`, never
 changes it, and wraps its whole body in one broad catch, the module's outermost boundary, as
 discord.py swallows what a listener raises. `core.workflows.messages` decides and records;
-this names the message and answers from the bot's cache who can read its channel.
+this names the message and answers who can read its channel, from the cache or Discord.
 """
 
 from __future__ import annotations
@@ -28,18 +28,26 @@ if TYPE_CHECKING:
 log = structlog.get_logger()
 
 
-def reads_channel(guild: discord.Guild, channel: discord.abc.MessageableChannel, who: str) -> bool:
+async def reads_channel(
+    guild: discord.Guild, channel: discord.abc.MessageableChannel, who: str
+) -> bool:
     """Whether a member can read the channel, by the rule `channel_member_check` asks Discord
-    for: its own permissions, a thread's channel's, and membership of a private thread. From
-    the cache, so someone it does not hold cannot."""
-    member = guild.get_member(int(who))
-    if member is None:
+    for: its own permissions, a thread's channel's, and membership of a private thread.
+    Someone the cache does not hold is fetched, as the bot loads its members only after
+    start; one who has left, or never joined a private thread, cannot. Any other Discord
+    error also means no, so it stops this trigger and no other."""
+    member_id = int(who)
+    try:
+        member = guild.get_member(member_id) or await guild.fetch_member(member_id)
+        room: object = channel
+        if isinstance(channel, discord.Thread):
+            if channel.is_private() and all(m.id != member_id for m in channel.members):
+                await channel.fetch_member(member_id)  # raises NotFound when not in it
+            room = channel.parent
+    except discord.HTTPException as err:
+        if err.status != 404:
+            log.warning("message_triggers.read_check_failed", status=err.status)
         return False
-    room: object = channel
-    if isinstance(channel, discord.Thread):
-        if channel.is_private() and all(m.id != member.id for m in channel.members):
-            return False
-        room = channel.parent
     return isinstance(room, discord.abc.GuildChannel) and room.permissions_for(member).view_channel
 
 
