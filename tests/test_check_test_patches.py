@@ -122,3 +122,50 @@ def test_a_listed_name_that_moved_away_is_seen() -> None:
     assert len(names) == len(set(names)) > 50
     assert not tree.defines("daimon.core.turn.admission.no_such_function")
     assert not [name for name in names if not tree.defines(name)]
+
+
+def test_private_execution_access_methods_are_registered() -> None:
+    names = check.listed((_ROOT / check.LIST).read_text())
+    tree = check.Tree(_ROOT, "HEAD")
+    for method in ("prepare", "records", "memory_permitted"):
+        name = f"daimon.core.door_private_execution.ClaudePrivateExecution.{method}"
+        assert name in names
+        assert tree.defines(name)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '    monkeypatch.setattr(ClaudePrivateExecution, "prepare", lambda *_: True)\n',
+        '    monkeypatch.setattr(CLAUDE_PRIVATE_EXECUTION, "prepare", lambda *_: True)\n',
+        "    local = ClaudePrivateExecution()\n"
+        '    monkeypatch.setattr(local, "prepare", lambda *_: True)\n',
+        "    local = CLAUDE_PRIVATE_EXECUTION\n"
+        '    monkeypatch.setattr(local, "prepare", lambda *_: True)\n',
+        '    with patch("daimon.core.door_private_execution.CLAUDE_PRIVATE_EXECUTION.prepare", '
+        "return_value=True): pass\n",
+    ],
+    ids=["class", "instance", "local-instance", "local-alias", "string-path"],
+)
+def test_guard_flags_a_private_execution_check_replaced_with_an_answer(
+    repo: Path, body: str
+) -> None:
+    module = "packages/core/daimon/core/door_private_execution.py"
+    name = "daimon.core.door_private_execution.ClaudePrivateExecution.prepare"
+    prefix = (
+        "from unittest.mock import patch\n"
+        "from daimon.core.door_private_execution import "
+        "ClaudePrivateExecution, CLAUDE_PRIVATE_EXECUTION\n"
+        "\ndef test_a(monkeypatch):\n"
+    )
+    base = _commit(
+        repo,
+        {
+            module: "class ClaudePrivateExecution:\n    def prepare(self): ...\n"
+            "CLAUDE_PRIVATE_EXECUTION = ClaudePrivateExecution()\n",
+            TEST: prefix + "    pass\n",
+        },
+    )
+    head = _commit(repo, {TEST: prefix + body})
+    found, _ = check.added(repo, base, head, {name})
+    assert [(patch.target, patch.kind) for patch in found] == [(name, "supplies")]

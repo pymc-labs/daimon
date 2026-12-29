@@ -59,7 +59,7 @@ from daimon.core.door_private import (
     require_live_private_reader,
     require_private_reader,
 )
-from daimon.core.door_private_execution import CLAUDE_PRIVATE_EXECUTION
+from daimon.core.door_private_execution import PrivateExecutionPort, private_execution_port
 from daimon.core.door_registration import DoorRegistration
 from daimon.core.door_room import (
     RoomReadScope,
@@ -306,6 +306,7 @@ async def decide_private_read(
     ready_by: float,
     utc_now: Callable[[], datetime],
     saved: BetaManagedAgentsAgent | None = None,
+    port: PrivateExecutionPort | None = None,
 ) -> PrivateReadDecision:
     """Check a live or routine read with the private session's committed execution."""
     tenant_id = credential.tenant_id
@@ -360,6 +361,7 @@ async def decide_private_read(
     platform, _, guild_id = workspace.partition(":")
     if platform != "discord":
         raise ReadRefused("access")
+    execution_port = port if port is not None else private_execution_port(credential)
 
     async with read_only_snapshot(sessions) as db:
         if (
@@ -371,9 +373,9 @@ async def decide_private_read(
                 shared = await get_routine(db, claim[0], tenant_id=credential.tenant_id)
                 if shared is not None and shared_dm_read_hint(shared, tool_name, held=False):
                     try:
-                        _, shared_origin, _ = await CLAUDE_PRIVATE_EXECUTION.identify(
-                            db, credential=credential
-                        )
+                        shared_origin = (
+                            await execution_port.identify(db, credential=credential)
+                        ).origin
                         await _private_proof(
                             db,
                             settings=settings,
@@ -392,9 +394,7 @@ async def decide_private_read(
             raise ReadRefused("access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)
         routine = await _dm_routine(db, credential, claim) if claim is not None else None
         try:
-            pin, origin, mapping = await CLAUDE_PRIVATE_EXECUTION.identify(
-                db, credential=credential
-            )
+            identified = await execution_port.identify(db, credential=credential)
         except ExecutionRefused as refusal:
             if refusal.reason not in ("changed", "expired", "invocation"):
                 raise
@@ -412,6 +412,7 @@ async def decide_private_read(
                     raise ReadRefused("access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE) from None
             raise ReadRefused(refusal.reason, unverified) from None
         now = await database_clock(db)
+        origin = identified.origin
         if claim is None:
             proof, _ = await live_private_proof(
                 db,
@@ -434,19 +435,18 @@ async def decide_private_read(
                 tool_name=tool_name,
                 now=now,
             )
-        execution = await CLAUDE_PRIVATE_EXECUTION.prepare(
+        execution = await execution_port.prepare(
             db,
-            pin=pin,
-            origin=origin,
-            mapping=mapping,
+            identified=identified,
             settings=settings,
             credential=credential,
             registration=registration,
             edits=edits,
         )
 
-    records = await CLAUDE_PRIVATE_EXECUTION.records(
+    records = await execution_port.records(
         client,
+        saved=saved,
         settings=settings,
         credential=credential,
         registration=registration,
@@ -523,12 +523,12 @@ async def decide_private_read(
 
     async def confirm_in(db: AsyncSession, by: float) -> float | ReadRefused:
         try:
-            lease = await CLAUDE_PRIVATE_EXECUTION.lock(db, execution=execution)
+            lease = await execution_port.lock(db, execution=execution)
         except ExecutionRefused as refusal:
             if claim is None and refusal.reason in ("changed", "expired", "invocation"):
                 raise ReadRefused(refusal.reason, unverified) from None
             raise
-        token_deadline = await CLAUDE_PRIVATE_EXECUTION.token_deadline(
+        token_deadline = await execution_port.token_deadline(
             db, settings=settings, execution=execution
         )
         if token_deadline is None:
@@ -542,9 +542,7 @@ async def decide_private_read(
         sampled_at = loop.time()
         now = await database_clock(db)
         try:
-            current = await CLAUDE_PRIVATE_EXECUTION.stamp(
-                db, execution=execution, locked_lease=lease
-            )
+            current = await execution_port.stamp(db, execution=execution, locked_lease=lease)
         except ExecutionRefused as refusal:
             if claim is None and refusal.reason in ("changed", "expired", "invocation"):
                 raise ReadRefused(refusal.reason, unverified) from None
@@ -630,7 +628,7 @@ async def decide_private_read(
             if edit is not None:
                 return refusal
             raise
-        if not CLAUDE_PRIVATE_EXECUTION.memory_permitted(
+        if not execution_port.memory_permitted(
             execution=execution, records=records, current=current
         ):
             raise ReadRefused("access", REFUSE_NO_ELIGIBLE_SPACE)

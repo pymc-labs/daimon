@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from typing import Protocol, cast
 
 from anthropic import AnthropicError, APIStatusError, AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSession
@@ -47,8 +49,92 @@ from mux.state.lease import Lease
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
+class IdentifiedPrivateExecution(Protocol):
+    @property
+    def origin(self) -> TurnOriginRow: ...
+
+
+class PreparedPrivateExecution(Protocol):
+    @property
+    def agent_id(self) -> str: ...
+
+
+class SavedAgent(Protocol):
+    @property
+    def name(self) -> str | None: ...
+
+    @property
+    def metadata(self) -> Mapping[str, str]: ...
+
+
+class PrivateExecutionRecords(Protocol):
+    @property
+    def agent(self) -> SavedAgent: ...
+
+
+class PrivateExecutionPort(Protocol):
+    """The provider's execution records; handles belong to the selected implementation."""
+
+    async def identify(
+        self, db: AsyncSession, *, credential: SessionCredential
+    ) -> IdentifiedPrivateExecution: ...
+
+    async def prepare(
+        self,
+        db: AsyncSession,
+        *,
+        identified: IdentifiedPrivateExecution,
+        settings: Settings,
+        credential: SessionCredential,
+        registration: DoorRegistration,
+        edits: bool,
+    ) -> PreparedPrivateExecution: ...
+
+    async def records(
+        self,
+        client: object,
+        *,
+        saved: object | None,
+        settings: Settings,
+        credential: SessionCredential,
+        registration: DoorRegistration,
+        declaration: DoorServer,
+        tool_name: str,
+        draft: bool,
+        edits: bool,
+        private: bool,
+        own_run: bool,
+        execution: PreparedPrivateExecution,
+    ) -> PrivateExecutionRecords: ...
+
+    async def lock(self, db: AsyncSession, *, execution: PreparedPrivateExecution) -> Lease: ...
+
+    async def token_deadline(
+        self, db: AsyncSession, *, settings: Settings, execution: PreparedPrivateExecution
+    ) -> float | None: ...
+
+    async def stamp(
+        self, db: AsyncSession, *, execution: PreparedPrivateExecution, locked_lease: Lease
+    ) -> TurnOriginRow: ...
+
+    def memory_permitted(
+        self,
+        *,
+        execution: PreparedPrivateExecution,
+        records: PrivateExecutionRecords,
+        current: TurnOriginRow,
+    ) -> bool: ...
+
+
 @dataclass(frozen=True, slots=True)
-class PrivateExecution:
+class ClaudeIdentifiedExecution:
+    pin: PrivateReadPin
+    origin: TurnOriginRow
+    mapping: ThreadSessionRow
+
+
+@dataclass(frozen=True, slots=True)
+class ClaudePreparedExecution:
     pin: PrivateReadPin
     origin: TurnOriginRow
     mapping: ThreadSessionRow
@@ -59,7 +145,7 @@ class PrivateExecution:
 
 
 @dataclass(frozen=True, slots=True)
-class PrivateRecords:
+class ClaudeRecords:
     agent: BetaManagedAgentsAgent
     session: BetaManagedAgentsSession
 
@@ -69,21 +155,25 @@ class ClaudePrivateExecution:
 
     async def identify(
         self, db: AsyncSession, *, credential: SessionCredential
-    ) -> tuple[PrivateReadPin, TurnOriginRow, ThreadSessionRow]:
-        return await identify_private_read(db, credential=credential)
+    ) -> ClaudeIdentifiedExecution:
+        return ClaudeIdentifiedExecution(*await identify_private_read(db, credential=credential))
 
     async def prepare(
         self,
         db: AsyncSession,
         *,
-        pin: PrivateReadPin,
-        origin: TurnOriginRow,
-        mapping: ThreadSessionRow,
+        identified: IdentifiedPrivateExecution,
         settings: Settings,
         credential: SessionCredential,
         registration: DoorRegistration,
         edits: bool,
-    ) -> PrivateExecution:
+    ) -> ClaudePreparedExecution:
+        claude_identified = cast(ClaudeIdentifiedExecution, identified)
+        pin, origin, mapping = (
+            claude_identified.pin,
+            claude_identified.origin,
+            claude_identified.mapping,
+        )
         snapshot = mapping.effective_config
         agent_id = mapping.ma_agent_id
         if (
@@ -117,12 +207,15 @@ class ClaudePrivateExecution:
             agent_id=credential.agent_id,
             account_id=credential.account_id,
         )
-        return PrivateExecution(pin, origin, mapping, agent_id, installed, facts, connections)
+        return ClaudePreparedExecution(
+            pin, origin, mapping, agent_id, installed, facts, connections
+        )
 
     async def records(
         self,
-        client: AsyncAnthropic,
+        client: object,
         *,
+        saved: object | None,
         settings: Settings,
         credential: SessionCredential,
         registration: DoorRegistration,
@@ -132,29 +225,31 @@ class ClaudePrivateExecution:
         edits: bool,
         private: bool,
         own_run: bool,
-        execution: PrivateExecution,
-    ) -> PrivateRecords:
+        execution: PreparedPrivateExecution,
+    ) -> ClaudeRecords:
+        claude_execution = cast(ClaudePreparedExecution, execution)
+        claude_client = cast(AsyncAnthropic, client)
         try:
-            require_anthropic(client)
-            provider = client.with_options(max_retries=0)
+            require_anthropic(claude_client)
+            provider = claude_client.with_options(max_retries=0)
             provider_scope = resource_scope(
                 tenant_id=str(credential.tenant_id),
                 account_id=str(credential.account_id),
                 authorization_id="admitted-turn",
             )
             # The provider's agent record and connector conflicts are checked at the start only.
-            saved = await retrieve_agent(
-                provider, execution.agent_id, scope=provider_scope, records=None
+            provider_saved = await retrieve_agent(
+                provider, claude_execution.agent_id, scope=provider_scope, records=None
             )
             if not saved_agent_matches(
-                saved,
+                provider_saved,
                 tenant_id=credential.tenant_id,
-                ma_agent_id=execution.agent_id,
-                agent_name=execution.origin.responder_name,
+                ma_agent_id=claude_execution.agent_id,
+                agent_name=claude_execution.origin.responder_name,
             ):
                 raise ReadRefused("changed")
             provider_session = await retrieve_session_record(
-                provider, execution.mapping.ma_session_id, scope=provider_scope
+                provider, claude_execution.mapping.ma_session_id, scope=provider_scope
             )
         except ScopeViolation:
             raise ReadRefused("access") from None
@@ -166,14 +261,18 @@ class ClaudePrivateExecution:
             raise ReadRefused("unavailable") from None
         except ValueError:
             raise ReadRefused("invalid") from None
-        if not private_session_matches(provider_session, execution.pin, execution.mapping):
+        if not private_session_matches(
+            provider_session, claude_execution.pin, claude_execution.mapping
+        ):
             raise ReadRefused("access")
         installed_tool_present = (
             installed_write_present if draft or edits else installed_read_present
         )
         if not (
             credential.connection
-            or installed_tool_present(provider_session, declaration, execution.installed, tool_name)
+            or installed_tool_present(
+                provider_session, declaration, claude_execution.installed, tool_name
+            )
         ):
             raise ReadRefused("access")
         choice = replace(
@@ -183,42 +282,58 @@ class ClaudePrivateExecution:
                 private=private,
                 own_run=own_run,
             ),
-            registration=execution.installed,
+            registration=claude_execution.installed,
         )
         if not ordinary_connections_clear(
             provider_session,
-            saved,
+            provider_saved,
             choice,
             tool_name,
-            execution.connections,
+            claude_execution.connections,
             installed=not credential.connection,
         ):
             raise ReadRefused("access")
-        snapshot = execution.mapping.effective_config
+        snapshot = claude_execution.mapping.effective_config
         assert snapshot is not None
-        if not relay_scope_clear(settings, snapshot, saved, provider_session):
+        if not relay_scope_clear(settings, snapshot, provider_saved, provider_session):
             raise ReadRefused("access")
-        return PrivateRecords(saved, provider_session)
+        return ClaudeRecords(provider_saved, provider_session)
 
-    async def lock(self, db: AsyncSession, *, execution: PrivateExecution) -> Lease:
-        return await lock_private_read(db, pin=execution.pin, mapping=execution.mapping)
+    async def lock(self, db: AsyncSession, *, execution: PreparedPrivateExecution) -> Lease:
+        identified = cast(ClaudePreparedExecution, execution)
+        return await lock_private_read(db, pin=identified.pin, mapping=identified.mapping)
 
     async def token_deadline(
-        self, db: AsyncSession, *, settings: Settings, execution: PrivateExecution
+        self, db: AsyncSession, *, settings: Settings, execution: PreparedPrivateExecution
     ) -> float | None:
-        return await confirm_door_token_in(db, settings=settings, facts=execution.facts)
+        return await confirm_door_token_in(
+            db, settings=settings, facts=cast(ClaudePreparedExecution, execution).facts
+        )
 
     async def stamp(
-        self, db: AsyncSession, *, execution: PrivateExecution, locked_lease: Lease
+        self, db: AsyncSession, *, execution: PreparedPrivateExecution, locked_lease: Lease
     ) -> TurnOriginRow:
-        return await read_private_stamp(db, pin=execution.pin, locked_lease=locked_lease)
+        return await read_private_stamp(
+            db, pin=cast(ClaudePreparedExecution, execution).pin, locked_lease=locked_lease
+        )
 
     def memory_permitted(
-        self, *, execution: PrivateExecution, records: PrivateRecords, current: TurnOriginRow
+        self,
+        *,
+        execution: PreparedPrivateExecution,
+        records: PrivateExecutionRecords,
+        current: TurnOriginRow,
     ) -> bool:
+        claude_execution = cast(ClaudePreparedExecution, execution)
+        claude_records = cast(ClaudeRecords, records)
         return private_memory_access_permitted(
-            records.session, execution.pin, execution.mapping, current
+            claude_records.session, claude_execution.pin, claude_execution.mapping, current
         )
 
 
 CLAUDE_PRIVATE_EXECUTION = ClaudePrivateExecution()
+
+
+def private_execution_port(credential: SessionCredential) -> PrivateExecutionPort:
+    """Select the implementation for this credential's execution."""
+    return CLAUDE_PRIVATE_EXECUTION
