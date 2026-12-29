@@ -53,6 +53,7 @@ daimon.core.door_execution.lock_hosted_run
 daimon.core.turn.prepare.private_receiver_listing
 daimon.core.turn.prepare.session_kind
 daimon.core.turn.prepare.owner_dm_binding_enabled
+daimon.core.provider_switch_rules.provider_dm_binding_enabled
 daimon.adapters.mcp.tools._session_access.source_metadata_readable
 daimon.adapters.mcp.tools._session_access.require_session_outside_seals
 daimon.adapters.mcp.watch_polling.authorize_poll

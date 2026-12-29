@@ -85,6 +85,7 @@ __all__ = [
     "own_opt_in",
     "pinned_opt_in",
     "provider_run_matches_pin",
+    "provider_pin_matches_provider",
     "routine_place",
     "routine_sandbox",
     "run_matches_pin",

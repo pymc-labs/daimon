@@ -293,6 +293,7 @@ class FireDeps:
             sm=self.sm,
             settings=self.settings,
             membership_resolver=self.membership_resolver,
+            routine_fire=True,
             get_or_create_platform_principal=self.get_or_create_platform_principal,
             bot_access_wait_on=self.bot_access_wait_on,
             bot_access_blocked=self.bot_access_blocked,

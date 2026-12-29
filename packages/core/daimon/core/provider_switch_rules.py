@@ -5,18 +5,29 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from mux.contracts.ids import Provider
-from mux.profiles import MANAGED_AGENTS
+from mux.profiles import MANAGED_AGENTS, backend_profile
 from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 
 if TYPE_CHECKING:
     from daimon.core.config import Settings
 
 
-def provider_dm_binding_enabled(provider: Provider, settings: Settings | None) -> bool:
-    """Whether a provider can open its owner's DM for a signed routine relay."""
+def provider_dm_binding_enabled(
+    provider: Provider | None, settings: Settings | None, *, profile: str | None = None
+) -> bool:
+    """The live owner-DM rule for a provider selection and its signing feature."""
     from daimon.core.features.snapshot import deployment_on
     from daimon.core.mcp_auth import TEMPLATE_TURN_PROVIDERS
 
+    selected_profile = (
+        profile
+        if profile is not None
+        else backend_profile(provider)
+        if provider is not None
+        else MANAGED_AGENTS.profile_id
+    )
+    if selected_profile == MANAGED_AGENTS.profile_id:
+        return True
     return provider in TEMPLATE_TURN_PROVIDERS.values() and deployment_on(
         settings, "provider_dm_signing", "discord"
     )

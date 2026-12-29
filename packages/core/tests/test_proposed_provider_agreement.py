@@ -43,7 +43,7 @@ async def _answer(call: Any) -> Any:
         return type(error), str(error)
 
 
-@pytest.mark.parametrize("provider", ["gemini", "openai", "selfhosted"])
+@pytest.mark.parametrize("provider", ["anthropic", "gemini", "openai", "selfhosted"])
 @pytest.mark.parametrize("signing", [False, True])
 async def test_proposed_owner_dm_binding_equals_live_rule_after_switch(
     db_session: AsyncSession, provider: Provider, signing: bool
@@ -76,6 +76,7 @@ async def test_proposed_owner_dm_binding_equals_live_rule_after_switch(
     proposed = provider_dm_binding_enabled(provider, settings)
 
     profile, model = {
+        "anthropic": (MANAGED_AGENTS.profile_id, None),
         "gemini": ("gemini.inline_reuse", "gemini-3.8-flash"),
         "openai": ("openai.conversation_only", "gpt-6-luna"),
         "selfhosted": ("selfhosted.loop", "local-model"),
@@ -294,7 +295,13 @@ async def test_proposed_reads_equal_switched_rows(
 
 
 @pytest.mark.parametrize(
-    "name,key", [("Data Analyst", "data-analyst"), ("data-analyst", "Data Analyst")]
+    "name,key",
+    [
+        ("Data Analyst", "data-analyst"),
+        ("data-analyst", "Data Analyst"),
+        ("Data Analyst", "Data Analyst"),
+        ("data-analyst", "data-analyst"),
+    ],
 )
 async def test_proposed_workflow_lane_equals_switched_lane(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, name: str, key: str
@@ -364,7 +371,7 @@ async def test_proposed_workflow_lane_equals_switched_lane(
         profile="gemini.inline_reuse",
         digest="new",
         previous_local=None,
-        agent_name=name,
+        agent_name=key,
         preview_digest="new",
     )
     assert proposed == await reads(None)

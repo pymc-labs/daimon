@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import pytest
+from daimon.core.channel_backend import set_channel_backend
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.routine_provider import place_provider
+from daimon.core.routine_provider import place_provider, routine_fire_provider
 from daimon.core.stores import agent_backends, mux_state
 from daimon.testing.factories import make_platform_principal, make_routine, make_tenant
-from mux.contracts.config import DEFAULT_BACKEND
-from mux.contracts.ids import ChannelRef, ThreadRef
+from mux.contracts.config import DEFAULT_BACKEND, BackendConfig
+from mux.contracts.ids import ChannelRef, Provider, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.profiles import MANAGED_AGENTS
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -72,3 +74,57 @@ async def test_proposed_agent_provider_replaces_only_the_agent_fallback(
         await place_provider(db_session, row, platform="discord", agent_provider="gemini")
         == "gemini"
     )
+
+
+@pytest.mark.parametrize("kind,private", [("dm", False), ("channel", True)])
+@pytest.mark.parametrize(
+    "provider,profile,model",
+    [
+        ("anthropic", MANAGED_AGENTS.profile_id, None),
+        ("gemini", "gemini.inline_reuse", "gemini-3.8-flash"),
+        ("openai", "openai.persistent_workspace", "gpt-6-luna"),
+        ("selfhosted", "selfhosted.loop", "local-model"),
+    ],
+)
+async def test_dm_fire_uses_the_agent_when_its_budget_room_is_pinned(
+    db_session: AsyncSession,
+    kind: str,
+    private: bool,
+    provider: Provider,
+    profile: str,
+    model: str | None,
+) -> None:
+    tenant = await make_tenant(db_session)
+    row = await make_routine(db_session, tenant=tenant)
+    row = row.model_copy(
+        update={
+            "destination_kind": kind,
+            "destination_id": "owner" if kind == "dm" else "budget",
+            "channel_id": "budget",
+            "private": private,
+        }
+    )
+    await set_channel_backend(
+        db_session,
+        ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id="budget"),
+        BackendConfig(backend="openai", profile="openai.persistent_workspace", model="gpt-6-luna"),
+    )
+    assert await place_provider(db_session, row, platform="discord") == "openai"
+    proposed = await routine_fire_provider(
+        db_session, row, platform="discord", agent_provider=provider
+    )
+    await agent_backends.put_revision(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=row.agent_id),
+        local=1,
+        backend=provider,
+        model=model,
+        profile=profile,
+        digest="switched",
+        previous_local=None,
+        agent_name=row.agent_name,
+        preview_digest="switched",
+    )
+    assert proposed == await routine_fire_provider(db_session, row, platform="discord") == provider
+    assert await place_provider(db_session, row, platform="discord") == "openai"

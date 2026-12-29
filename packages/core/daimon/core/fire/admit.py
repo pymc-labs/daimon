@@ -31,7 +31,7 @@ from daimon.core.routine_delivery import (
     placement_unknown_is_unsafe,
 )
 from daimon.core.routine_hold import routine_place
-from daimon.core.routine_provider import place_provider
+from daimon.core.routine_provider import place_provider, routine_fire_provider
 from daimon.core.rule_views import (
     RoutineOrigin,
     is_routine_parent_unknown,
@@ -63,6 +63,8 @@ class AdmitReads:
     sm: async_sessionmaker[AsyncSession]
     settings: Settings
     membership_resolver: MembershipResolver | None
+    #: A scheduled routine uses the fresh owner-DM scope; workflow steps use their place.
+    routine_fire: bool = False
     get_or_create_platform_principal: Callable[..., Awaitable[PlatformPrincipalRow]] = (
         get_or_create_platform_principal
     )
@@ -211,7 +213,11 @@ async def admit_place(facts: Subject, reads: AdmitReads) -> Verdict:
         # the chat path.
         if is_routine_parent_unknown(facts):
             return Refused("routine_destination_parent_unknown", fault=True)
-        provider = await place_provider(s, facts, platform=platform, home=facts.home_channel_id)
+        provider = (
+            await routine_fire_provider(s, facts, platform=platform, home=facts.home_channel_id)
+            if reads.routine_fire
+            else await place_provider(s, facts, platform=platform, home=facts.home_channel_id)
+        )
         native = provider if provider != DEFAULT_BACKEND else None
         principal = await reads.get_or_create_platform_principal(
             s, tenant_id=facts.tenant_id, platform=platform, external_id=owner
