@@ -504,10 +504,11 @@ async def test_omitted_handoff_summary_is_named_in_the_receivers_turn_controls(
     )
     from daimon.core.turn_origin import render_turn_origin, turn_origin
 
+    thread_id = "dm:thread-omitted-summary"
     tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
         db_session,
         db_committing_engine,
-        thread_id="thread-omitted-summary",
+        thread_id=thread_id,
         vault=True,
         dead=False,
         refused=refused,
@@ -518,7 +519,7 @@ async def test_omitted_handoff_summary_is_named_in_the_receivers_turn_controls(
             tenant_id=tenant.id,
             platform="discord",
             parent_channel_id="vault",
-            thread_id="thread-omitted-summary",
+            thread_id=thread_id,
             responder_ma_agent_id=prepared.admission.agent.id,
             responder_name="daimon",
             created_by_account_id=None,
@@ -529,21 +530,28 @@ async def test_omitted_handoff_summary_is_named_in_the_receivers_turn_controls(
             tenant_id=tenant.id,
             platform="discord",
             parent_channel_id="vault",
-            thread_id="thread-omitted-summary",
+            thread_id=thread_id,
             responder_ma_agent_id=prepared.admission.agent.id,
             account_id=prepared.admission.account_id,
             from_name="previous agent",
             summary="Private details from north Space.",
             space_binding=recorded,
         )
-    prepared = replace(prepared, space_binding="south")
+    prepared = replace(
+        prepared,
+        space_binding="south",
+        admission=replace(
+            prepared.admission,
+            config=prepared.admission.config.model_copy(update={"thread_binding_kind": "handoff"}),
+        ),
+    )
     async with turn_origin(
         factory,
         tenant_id=tenant.id,
         account_id=prepared.admission.account_id,
         platform="discord",
         parent_channel_id="vault",
-        thread_id="thread-omitted-summary",
+        thread_id=thread_id,
         responder_ma_agent_id=prepared.admission.agent.id,
         responder_name=prepared.admission.agent.name,
         role=Role.USER,
@@ -554,7 +562,7 @@ async def test_omitted_handoff_summary_is_named_in_the_receivers_turn_controls(
             deps,
             prepared,
             tenant_id=tenant.id,
-            thread_id="thread-omitted-summary",
+            thread_id=thread_id,
             user_message=render_turn_origin(origin, effective_is_admin=False) + "\nhello",
             request_text="hello",
         )
@@ -563,7 +571,7 @@ async def test_omitted_handoff_summary_is_named_in_the_receivers_turn_controls(
             db,
             tenant_id=tenant.id,
             platform="discord",
-            thread_id="thread-omitted-summary",
+            thread_id=thread_id,
             agent_id=prepared.admission.agent.id,
             since=datetime.now(UTC) - timedelta(hours=1),
         )
