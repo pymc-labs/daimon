@@ -3,7 +3,7 @@
 The status card says what Discord's and Slack's say, in the words of
 `daimon.core.turn.status_lines`: a Thinking or Working headline, then in
 `CARD_SECTIONS` order the last few draft lines, the agent's plan when progress
-plans are on and the turn's tool lines, and last the time and the model with a
+plans are on, its helpers and the turn's tool lines, and last the time and the model with a
 Stop button beside them.
 The answer replaces the card as Extended Markdown messages: a card TextBlock
 renders no code blocks or math, a message does. A card follows it with the
@@ -25,8 +25,8 @@ from dataclasses import dataclass
 
 from daimon.core.support_escalation import ASK_THE_TEAM, ESCALATE
 from daimon.core.teams_markdown import escape_dollars
+from daimon.core.turn.card_state import activity_lines
 from daimon.core.turn.notices import TerminationNotice, fit_notice
-from daimon.core.turn.progress_plans import progress_plans_shown
 from daimon.core.turn.state import TurnState
 from daimon.core.turn.status_lines import (
     SECTION_LABELS,
@@ -35,9 +35,7 @@ from daimon.core.turn.status_lines import (
     draft_log,
     format_draft,
     format_headline,
-    format_plan_lines,
     format_status,
-    format_tool_lines,
     has_running_tool,
     in_card_order,
     literal_text,
@@ -95,6 +93,8 @@ class CardState:
     tool_lines: tuple[str, ...] = ()
     plan_lines: tuple[str, ...] = ()
     """The agent's latest progress plan as a checklist; empty unless progress plans are on."""
+    helper_lines: tuple[str, ...] = ()
+    """The helpers the agent asked, a line each; empty when it asked none."""
     draft: str | None = None
     """The latest draft line."""
     earlier_drafts: tuple[str, ...] = ()
@@ -131,19 +131,15 @@ def on_draft(state: CardState, text: str) -> CardState:
 def on_activity(state: CardState, turn: TurnState) -> CardState:
     """Fold the turn's tool calls into the card: Working while one runs, else Thinking.
 
-    With progress plans on for the turn, the latest plan update becomes the
-    checklist and leaves the tool lines.
+    The plan and the helpers leave the tool lines (`activity_lines`).
     """
-    plan_shown = progress_plans_shown()
-    lines = format_tool_lines(
-        turn.content, finished_ids=turn.finished_tool_ids, plan_shown=plan_shown
-    )
-    plan = format_plan_lines(turn.content) if plan_shown else ()
+    lines = activity_lines(turn)
     return dataclasses.replace(
         state,
         is_working=has_running_tool(turn.content),
-        tool_lines=lines,
-        plan_lines=plan,
+        tool_lines=lines.tools,
+        plan_lines=lines.plan,
+        helper_lines=lines.helpers,
     )
 
 
@@ -176,12 +172,13 @@ def live_card(state: CardState, *, now: float, cancel_key: str) -> AdaptiveCard:
         )
     body: list[CardElement] = [TextBlock(text=headline, wrap=True)]
     # A TextBlock drops single line breaks: one paragraph per line in each section.
-    # The plan and the tool lines are drawn alike, monospace so their emoji look alike.
+    # The plan, the helpers and the tool lines are drawn alike, monospace so their emoji look alike.
     sections: dict[CardSection, list[CardElement]] = {}
     if draft_lines := draft_log(state.earlier_drafts, state.draft):
         sections["updates"] = [TextBlock(text="\n\n".join(draft_lines), is_subtle=True, wrap=True)]
     labelled: dict[LabelledSection, tuple[str, ...]] = {
         "plan": state.plan_lines,
+        "helpers": state.helper_lines,
         "tools": state.tool_lines,
     }
     for name, lines in labelled.items():

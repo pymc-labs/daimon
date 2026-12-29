@@ -5,8 +5,8 @@ headline, tool lines, draft, elapsed time and model are the same words and only 
 differs:
 Teams draws the tool lines as a monospace block and the draft as subtle text,
 since an Adaptive Card TextBlock renders no code fence or quote. Under the
-headline every card reads the latest draft lines, then the plan, then the tool
-lines (`CARD_SECTIONS`). Last comes the time, then the model, beside Stop. No card has a
+headline every card reads the latest draft lines, then the plan, then the helpers, then the
+tool lines (`CARD_SECTIONS`). Last comes the time, then the model, beside Stop. No card has a
 bar color.
 """
 
@@ -21,7 +21,7 @@ from daimon.adapters.slack import blockkit
 from daimon.adapters.teams import card as teams_card
 from daimon.adapters.web.stream_events import view_of
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
-from daimon.core.turn.outcomes import TurnObservation
+from daimon.core.turn.outcomes import HelperLine, TurnObservation
 from daimon.core.turn.state import ContentBlock, TextBlock, ToolUseBlock, TurnState
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -96,7 +96,7 @@ def _slack_lines(turn: TurnState = _TURN, model: str = "") -> list[str]:
             lines.extend(line.removeprefix("> ") for line in text.splitlines())
         elif block["type"] == "context":
             text = block["elements"][0]["text"]
-            if text.startswith(("*Plan*", "*Details*")):
+            if text.startswith(("*Plan*", "*Helpers*", "*Details*")):
                 lines.extend(text.replace("*", "").splitlines())
             else:
                 lines.append(text)
@@ -160,6 +160,37 @@ def test_every_card_reads_the_updates_then_the_plan_then_the_tool_lines() -> Non
         "1m 5s",
     ]
     assert cards == dict.fromkeys(cards, expected), "headline, updates, plan, then tool lines"
+
+
+def test_every_card_reads_the_helpers_between_the_plan_and_the_tool_lines() -> None:
+    asked = ToolUseBlock(
+        kind="tool_use",
+        id="tu_ask",
+        type="agent.mcp_tool_use",
+        name="ask_helper",
+        input={},
+        mcp_server_name=DAIMON_SERVER_NAME,
+        status="complete",
+    )
+    turn = TurnState(content=[*_CONTENT, _PLAN_CALL, asked], finished_tool_ids=("tu_1", "tu_ask"))
+    observation = TurnObservation(async_sessionmaker(), None, "discord", progress_plans=True)
+    observation.helpers = (HelperLine("Astra", "second opinion on pricing", "running"),)
+    with observation.activate():
+        cards = {"discord": _discord_lines(turn), "slack": _slack_lines(turn)}
+        cards["teams"] = _teams_lines(turn)
+    expected = [
+        "Working on it…",
+        _DRAFT,
+        "Plan",
+        "⏳ Read the issues",
+        "Helpers",
+        "⏳ Astra: second opinion on pricing",
+        "Details",
+        "☑️ Read a file",
+        "🔍 Search issues (tracker)",
+        "1m 5s",
+    ]
+    assert cards == dict.fromkeys(cards, expected), "the asking call leaves the tool lines"
 
 
 def test_every_card_names_a_tool_by_its_title_and_no_title_is_markup() -> None:
