@@ -8,6 +8,7 @@ the origin.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator
@@ -177,7 +178,7 @@ async def write_files(
     folders = {folder for path in sizes for folder in _folders_of(path)}
     report = WriteReport()
     async for path, content in files:
-        digest = hashlib.sha256(content).hexdigest()
+        digest = (await asyncio.to_thread(hashlib.sha256, content)).hexdigest()
         current = held.get(path)
         if current is not None and current.sha256 == digest:
             continue

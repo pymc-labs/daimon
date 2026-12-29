@@ -24,10 +24,14 @@ MAX_FOLDER_FILES = 1_000
 MAX_PATH_CHARS = 300
 #: What an archive may unpack to: the folder, and a few headers for each of its files.
 MAX_UNPACKED_BYTES = MAX_FOLDER_BYTES + MAX_FOLDER_FILES * 4096
+#: What may be read between two entries of an archive: the parser holds all of it at once.
+MAX_HEADER_BYTES = 1_000_000
+#: Files and folders in one archive, those left out too.
+MAX_ARCHIVE_ENTRIES = 10_000
 
 
 class BadArchiveError(Exception):
-    """The upload is not a tar.gz, or unpacks to more than a folder may hold."""
+    """The upload is not a tar.gz, or takes more to read than a folder is worth."""
 
 
 def clean_path(raw: str) -> str | None:
@@ -37,6 +41,8 @@ def clean_path(raw: str) -> str | None:
     and control characters are refused, and so is a name that is not valid text (a tar entry
     can hold any bytes).
     """
+    if len(raw) > MAX_PATH_CHARS:  # first: splitting a very long name takes seconds
+        return None
     try:
         raw.encode()
     except UnicodeEncodeError:
@@ -46,7 +52,6 @@ def clean_path(raw: str) -> str | None:
         parts.pop(0)
     if (
         not parts
-        or len(raw) > MAX_PATH_CHARS
         or any(part in ("", ".", "..") for part in parts)
         or any(ord(char) < 32 or ord(char) == 127 for char in raw)
     ):
@@ -73,21 +78,49 @@ class _Reads(Protocol):
 
 
 class _Capped:
-    """A file that fails once more than `limit` bytes were read from it, so what an archive
-    unpacks to is bounded, not only what was sent."""
+    """A file that refuses to be read past `stop` or past `limit`, so both the headers of one
+    entry and all that an archive unpacks to are bounded, not only what was sent."""
 
     def __init__(self, inner: _Reads, limit: int) -> None:
-        self._inner, self._left = inner, limit
+        self._inner, self._limit, self._seen = inner, limit, 0
+        self.stop = MAX_HEADER_BYTES
 
     def read(self, size: int = -1) -> bytes:
         # Ask for one byte past what is left, so a long header cannot fill memory first.
-        data = self._inner.read(self._left + 1 if size < 0 else min(size, self._left + 1))
-        self._left -= len(data)
-        if self._left < 0:
+        left = min(self.stop, self._limit) - self._seen
+        data = self._inner.read(left + 1 if size < 0 else min(size, left + 1))
+        self._seen += len(data)
+        if self._seen > self._limit:
             raise BadArchiveError(
                 f"The archive unpacks to more than {MAX_FOLDER_BYTES // 1_000_000} MB."
             )
+        if self._seen > self.stop:
+            raise BadArchiveError(
+                "A file in the archive has a name or other details over 1 MB. "
+                "Send the files one by one."
+            )
         return data
+
+
+def _entries(tar: tarfile.TarFile, reader: _Capped) -> Iterator[tarfile.TarInfo]:
+    """The archive's entries, none kept, with at most `MAX_HEADER_BYTES` read to reach each."""
+    count = 0
+    while True:
+        # From where the last entry ends: passing over a large file is not a header.
+        reader.stop = tar.offset + MAX_HEADER_BYTES
+        member = tar.next()
+        reader.stop = MAX_UNPACKED_BYTES
+        if member is None:
+            return
+        # tarfile keeps every header it read, in a list its type stubs leave out.
+        tar.members.clear()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        count += 1
+        if count > MAX_ARCHIVE_ENTRIES:
+            raise BadArchiveError(
+                f"The archive holds more than {MAX_ARCHIVE_ENTRIES:,} files and folders. "
+                "Send only the files that are needed."
+            )
+        yield member
 
 
 def read_archive(
@@ -99,12 +132,17 @@ def read_archive(
         reader = _Capped(gzip.GzipFile(fileobj=source), limit)
         # A stream reader calls read() and nothing else, which is all `_Capped` has.
         with tarfile.open(fileobj=cast(IO[bytes], reader), mode="r|") as tar:
-            for member in tar:
+            for member in _entries(tar, reader):
                 if member.isdir():
                     continue
                 path = clean_path(member.name)
                 # A name that is not text still has to read as words to its sender.
-                name = member.name.encode("utf-8", "replace").decode()
+                name = member.name[:MAX_PATH_CHARS].encode("utf-8", "replace").decode()
+                if member.sparse is not None:
+                    # A few bytes sent can stand for gaps of any size.
+                    raise BadArchiveError(
+                        f"{name!r} has gaps in it (a sparse file). Send that file on its own."
+                    )
                 if member.issym() or member.islnk():
                     yield LeftOut(name, "it is a link")
                 elif member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE):
@@ -116,8 +154,16 @@ def read_archive(
                 else:
                     file = tar.extractfile(member)
                     yield ArchiveFile(path, b"" if file is None else file.read())
-    # The one boundary for outside bytes: whatever the parsers raise is one answer.
-    except (tarfile.TarError, OSError, EOFError, zlib.error, ValueError) as error:
+    # The one boundary for outside bytes: whatever the parsers raise is one answer. Headers
+    # that follow one another without end are read by recursion.
+    except (
+        tarfile.TarError,
+        OSError,
+        EOFError,
+        zlib.error,
+        ValueError,
+        RecursionError,
+    ) as error:
         raise BadArchiveError("That is not a tar.gz archive.") from error
 
 

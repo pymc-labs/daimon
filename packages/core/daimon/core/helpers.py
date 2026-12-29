@@ -708,7 +708,7 @@ class _Desk:
         async def post(file: DeliverableFile) -> None:
             nonlocal why
             name = PurePosixPath(file.filename).name
-            if hashlib.sha256(file.content).hexdigest() in held:
+            if (await asyncio.to_thread(hashlib.sha256, file.content)).hexdigest() in held:
                 return
             # Some providers give whole paths, others only names: two files may share one.
             path, stem, number = f"{directory}/{name}", PurePosixPath(name).stem, 2
