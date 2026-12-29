@@ -140,6 +140,44 @@ def test_every_state_leads_with_its_mark(state: str, mark: str) -> None:
     assert card.detail_lines == (_prompt().detail_lines if state == "pending" else ())
 
 
+def test_a_direct_message_card_names_nobody_where_one_person_is_there() -> None:
+    prompt = _prompt()
+    pending = build_confirmation_card(prompt, state="pending", token="tok_abcdefgh", direct=True)
+    assert pending.footer == "Expires {expires}", "no 'Only U1 can approve or deny'"
+    said = {
+        (state, how): build_confirmation_card(
+            prompt, state=state, how=how, answered_by_platform_user_id="U1", direct=True
+        )
+        for state, how in [
+            ("approved", "once"),
+            ("approved", "always"),
+            ("approved", "channel"),
+            ("denied", "once"),
+        ]
+    }
+    assert [card.footer for card in said.values()] == [
+        "Approved once.",
+        "Always allowed.",
+        "Always allowed.",
+        "Denied.",
+    ], "no 'by U1' and no 'Approved once by U1'"
+    shared = build_confirmation_card(
+        prompt, state="approved", how="once", answered_by_platform_user_id="U1"
+    )
+    assert shared.footer == "Approved once by {actor}", "a shared room still names who answered"
+    assert build_confirmation_card(prompt, state="pending", token="tok_abcdefgh").footer == (
+        "Only {requester} can approve or deny\nExpires {expires}"
+    )
+
+
+def test_an_unanswered_direct_message_card_says_what_to_do() -> None:
+    card = build_confirmation_card(_prompt(), state="expired", direct=True)
+    assert (card.headline, card.footer) == (
+        "Not answered in time.",
+        "Ask again if it still matters.",
+    )
+
+
 def test_only_a_pending_card_carries_a_token() -> None:
     with pytest.raises(ValueError):
         build_confirmation_card(_prompt(), state="pending")

@@ -229,7 +229,11 @@ class SlackConfirmationCards:
 
             async def post(token: str) -> _PostedCard:
                 card = build_confirmation_card(
-                    prompt, state="pending", token=token, allow_always=prompt.tool_rule is not None
+                    prompt,
+                    state="pending",
+                    token=token,
+                    allow_always=prompt.tool_rule is not None,
+                    direct=channel.startswith("D"),
                 )
                 response = await post_as_agent(
                     client,
@@ -475,6 +479,7 @@ def _card_update(
         else "once"
         if answered_by and posted.prompt.tool_rules_enabled
         else None,
+        direct=posted.channel.startswith("D"),
     )
     return posted.client.chat_update(  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # slack_sdk **kwargs: Unknown
         channel=posted.channel,
