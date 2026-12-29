@@ -4,9 +4,10 @@ How to create and run a routine, and find its result and failures. Legacy: admin
 [move routines to workflows](workflows.md#routines-and-workflows), as
 agent steps.
 
-A routine is a recurring [unattended](unattended.md) turn: a cron expression,
-a timezone, an agent and one prompt. The scheduler fires it, the agent runs
-with no human present, and the last 1,000 characters of its final message are saved. An agent in GitHub App mode gets only its baseline repository grants.
+A routine is an [unattended](unattended.md) turn with a cron schedule, timezone,
+agent and prompt. The scheduler runs it without a person and saves the last
+1,000 characters of its final message. A GitHub App agent gets only baseline
+repository grants.
 
 A routine runs as the member who last changed its message, agent or target.
 Such an edit moves the routine to that person and erases its saved output and
@@ -43,10 +44,13 @@ numbers"), or use a panel:
   due at once.
 <!-- /knowledge -->
 
-The CLI creates routines for an owner (`daimon routines create`), sets
+`daimon routines list --tenant TENANT_UUID` shows destinations and schedules.
+`--provider` shows providers; `--to BACKEND` previews a switch.
+`--texts FILE` saves prompts privately.
+The CLI creates routines (`daimon routines create`), sets
 [sandbox tools](unattended.md#opt-a-routine-into-sandbox-tools), checks
 [owners' roles](admins.md#limit-an-agent-to-roles) and
-[moves routines in from another system](imports.md#routines).
+[imports routines](imports.md#routines).
 
 `--destination dm|channel|thread` (with `--destination-id`) runs the checks
 below; `--dry-run` saves nothing. The operator may name any agent, counted as the

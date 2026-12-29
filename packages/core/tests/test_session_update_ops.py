@@ -58,6 +58,8 @@ from daimon.core.session_update_ops import (
 from daimon.core.stores import credential_requests as requests_store
 from daimon.core.stores import mcp_oauth_flows as flows_store
 from daimon.core.stores.agent_files import list_agent_files
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.mcp_tokens import list_mcp_tokens
 from daimon.core.stores.pending_file_deletes import list_due_pending_file_deletes
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
@@ -75,7 +77,8 @@ from mux.testing.drivers.anthropic.ma import (
 )
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from pydantic import SecretStr
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 _NOW = datetime(2026, 9, 13, 12, 0, tzinfo=UTC)
 _AGENT_ID = "ag_update_ops"
@@ -250,6 +253,9 @@ async def test_env_replacement_deletes_the_old_resource_before_adding_the_new_on
     calls: list[tuple[str, str]] = []
 
     def _record(request: httpx.Request) -> httpx.Response:
+        assert not ("/files/" in request.url.path and request.method == "GET"), (
+            "mounted files are never downloaded"
+        )
         if "/resources" in request.url.path:
             calls.append((request.method, request.url.path))
         raise NotHandled
@@ -277,7 +283,7 @@ async def test_env_replacement_deletes_the_old_resource_before_adding_the_new_on
 
     async with db_session_factory() as session:
         rows = await list_agent_files(session, tenant_id=tenant.id, agent_id=agent_uuid)
-    assert result.snapshot.env_sha256 == hash_env_bytes(assemble_env_bytes(rows)), (
+    assert result.snapshot.env_sha256 == hash_env_bytes(assemble_env_bytes(rows, github="keep")), (
         "the snapshot must record the hash of the bytes now mounted"
     )
     assert result.snapshot.env_resource_id is not None, (
@@ -296,6 +302,36 @@ async def test_env_replacement_deletes_the_old_resource_before_adding_the_new_on
     assert state.sandbox[session_id]["/mnt/session/uploads/.env"] == b"TOGGL_TOKEN=tok\n", (
         "the session must be able to read the new secrets at the same path"
     )
+    await new_agent_file(
+        db_session, tenant, agent_id=agent_uuid, key="CUSTOM_KEY", content="ghs_" + "a" * 20
+    )
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="on",
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    personal = await _apply(
+        client,
+        db_session_factory,
+        ops=(
+            ReplaceEnvFile(
+                old_resource_id=result.snapshot.env_resource_id,
+                old_file_id=result.snapshot.env_file_id,
+            ),
+        ),
+        session_id=session_id,
+        recorded=result.snapshot,
+        tenant_id=tenant.id,
+        agent_uuid=agent_uuid,
+    )
+    assert isinstance(personal, AppliedOps)
+    assert state.sandbox[session_id]["/mnt/session/uploads/.env"] == b"TOGGL_TOKEN=tok\n"
+    assert personal.snapshot.env_sha256 == hash_env_bytes(b"TOGGL_TOKEN=tok\n")
 
 
 async def test_env_replacement_enqueues_the_new_file_for_ttl_deletion(
@@ -381,23 +417,37 @@ async def test_env_replacement_that_keeps_nothing_only_removes_the_mount(
     client = _build_client(state)
     session_id, recorded = await _session_with_env(client, content=b"OLD=1\n")
 
-    result = await _apply(
-        client,
-        db_session_factory,
-        ops=(
-            ReplaceEnvFile(old_resource_id=recorded.env_resource_id, old_file_id=None, keep=False),
-        ),
-        session_id=session_id,
-        recorded=recorded,
-        tenant_id=tenant.id,
-        agent_uuid=agent_uuid,
-    )
+    connection = db_session.bind
+    assert isinstance(connection, AsyncConnection)
+    statements: list[str] = []
+
+    def observe(_conn, _cursor, statement, _params, _context, _many):
+        statements.append(statement)
+
+    event.listen(connection.sync_connection, "before_cursor_execute", observe)
+    try:
+        result = await _apply(
+            client,
+            db_session_factory,
+            ops=(
+                ReplaceEnvFile(
+                    old_resource_id=recorded.env_resource_id, old_file_id=None, keep=False
+                ),
+            ),
+            session_id=session_id,
+            recorded=recorded,
+            tenant_id=tenant.id,
+            agent_uuid=agent_uuid,
+        )
+    finally:
+        event.remove(connection.sync_connection, "before_cursor_execute", observe)
 
     assert isinstance(result, AppliedOps)
     assert not [
         r for r in state.resources[session_id] if isinstance(r, BetaManagedAgentsFileResource)
     ], "no .env is mounted"
     assert result.snapshot.env_sha256 is None
+    assert not any("feature_values" in statement for statement in statements)
 
 
 async def test_env_replacement_clears_the_recorded_env_when_the_add_fails_after_the_delete(

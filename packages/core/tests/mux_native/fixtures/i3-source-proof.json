@@ -18,7 +18,7 @@
   },
   "gemini": {
     "path": "i3-gemini-authored.json",
-    "sha256": "101c8d069c2ff67424c65479c329eb0ee0bb2bc534b32dfe8cb039247508a927",
+    "sha256": "59d0e837a692365c5fe7d43b22d2487b6a06d54768924513b256dfd9b91c70ac",
     "mode": "owned-authored-explicit-code-execution"
   }
 }
