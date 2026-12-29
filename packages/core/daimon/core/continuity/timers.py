@@ -18,9 +18,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Final
+from typing import Final, Literal
 
-from daimon.core.access_policy import DM_SCOPE_PREFIX
+from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, DM_SCOPE_PREFIX
 from daimon.core.continuity.wakes import cancel_wake
 from daimon.core.errors import DaimonError
 from daimon.core.stores.domain import ChatPlatform, TaskContinuationRow
@@ -50,6 +50,7 @@ __all__ = [
     "provider_at_fire",
     "schedule_timer",
     "set_by_person",
+    "timer_dispatch_scope",
 ]
 
 #: Nearer than this is not a timer, it is the current turn.
@@ -137,11 +138,20 @@ def in_own_scope(platform: str, thread_id: str) -> bool:
     return platform == "discord" and thread_id.startswith(DM_SCOPE_PREFIX)
 
 
+def timer_dispatch_scope(platform: str, thread_id: str) -> Literal["dm", "channel", "thread"]:
+    """The same path the Discord dispatcher takes for a due timer."""
+    if in_own_scope(platform, thread_id):
+        return "dm"
+    if platform == "discord" and thread_id.startswith(CHANNEL_SCOPE_PREFIX):
+        return "channel"
+    return "thread"
+
+
 def can_fire_on(provider: Provider) -> bool:
     """Whether `provider` runs a turn nobody waits on (`runs_scope_timers`)."""
-    from daimon.core.turn.unattended import runs_scope_timers
+    from daimon.core.provider_switch_rules import wake_profile_supported
 
-    return runs_scope_timers(backend_profile(provider))
+    return wake_profile_supported(backend_profile(provider), "timer")
 
 
 async def _require_can_fire(

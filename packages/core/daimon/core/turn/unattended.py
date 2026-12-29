@@ -177,6 +177,22 @@ def require_explicit_execution(profile_id: str, *, sandbox: bool) -> None:
         raise AdmissionDenied(reason="backend_unsupported", detail=SHELL_UNATTENDED)
 
 
+def automatic_native_tools_refused(
+    spec: AgentSpec, *, profile_id: str, gated: bool = False, sandbox: bool = False
+) -> bool:
+    """The automatic-tool clause of the native unattended send gate."""
+    profile = get_profile(profile_id)
+    return any(
+        tool.permission == "auto"
+        and (
+            tool.kind == "custom"
+            or (tool.kind == "builtin" and tool.name in profile.execution_tools and not sandbox)
+            or (tool.kind == "builtin" and not gated)
+        )
+        for tool in spec.tools or ()
+    )
+
+
 def require_native_unattended_capabilities(
     spec: AgentSpec | None, *, profile_id: str, gated: bool = False, sandbox: bool = False
 ) -> None:
@@ -197,15 +213,7 @@ def require_native_unattended_capabilities(
             reason="backend_unsupported",
             detail="The tool configuration cannot be checked for a reply nobody is watching.",
         )
-    if any(
-        tool.permission == "auto"
-        and (
-            tool.kind == "custom"
-            or (tool.kind == "builtin" and tool.name in profile.execution_tools and not sandbox)
-            or (tool.kind == "builtin" and not gated)
-        )
-        for tool in spec.tools or ()
-    ):
+    if automatic_native_tools_refused(spec, profile_id=profile_id, gated=gated, sandbox=sandbox):
         raise AdmissionDenied(
             reason="backend_unsupported",
             detail="Automatic sandbox or custom tools cannot run without someone watching.",
@@ -228,6 +236,40 @@ def require_native_unattended_capabilities(
                 "without someone watching."
             ),
         )
+
+
+def require_unattended_send(
+    spec: AgentSpec | None, *, profile_id: str, gated: bool, sandbox: bool
+) -> None:
+    """The send gate for a provider turn; managed sessions and the harness gate elsewhere."""
+    if unattended_spec_required(profile_id):
+        require_native_unattended_capabilities(
+            spec, profile_id=profile_id, gated=gated, sandbox=sandbox
+        )
+
+
+def unattended_spec_required(profile_id: str) -> bool:
+    """Whether unattended admission inspects the prepared native agent."""
+    from mux.profiles import MANAGED_AGENTS
+    from mux.profiles.selfhosted import LOOP
+
+    return profile_id not in (MANAGED_AGENTS.profile_id, LOOP.profile_id)
+
+
+def require_unattended_work(
+    spec: AgentSpec | None,
+    *,
+    profile_id: str,
+    reason: str,
+    gated: bool,
+    sandbox: bool,
+) -> None:
+    """The profile and prepared-tool admission used by unattended sends."""
+    from daimon.core.provider_switch_rules import wake_profile_supported
+
+    if not wake_profile_supported(profile_id, reason):
+        raise AdmissionDenied(reason="backend_unsupported")
+    require_unattended_send(spec, profile_id=profile_id, gated=gated, sandbox=sandbox)
 
 
 async def refuse_ungated_confirmation(call: ToolCall) -> ToolConfirmationResult:
