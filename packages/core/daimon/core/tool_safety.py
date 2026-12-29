@@ -248,7 +248,8 @@ CONNECTION_CARD_TOOLS: Final[frozenset[str]] = CONNECTION_MANAGE_TOOLS | {
 }
 
 #: The carded tools an agent needs to use a connection. `call_tool` reaches `use_tool` but
-#: refuses these, so a toolset that turns `call_tool` on by name gets them too (`listed_asks`).
+#: refuses these, so with tool safety on a toolset that turns `call_tool` on by name gets
+#: them too (`listed_asks`).
 LISTED_WITH_PROXY: Final[frozenset[str]] = frozenset({"use_my_connections", "make_change"})
 
 #: Daimon's own server's writes that wait for a press and that a routine may run under an
