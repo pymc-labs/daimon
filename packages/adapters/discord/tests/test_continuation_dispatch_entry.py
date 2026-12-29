@@ -982,6 +982,84 @@ async def test_continuation_empty_roles_change_standing_without_changing_authori
         assert (admitted[0].hold is not None) is (mode == "on")
 
 
+async def test_failed_continuation_lookup_fetches_standing_when_no_member_record_exists(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A failed first lookup leaves the unchanged mirror-then-fetch standing path in place."""
+    from daimon.adapters.discord import bot as bot_module
+    from daimon.core.turn import admission as admission_module
+
+    member = _make_member(admin=False)
+    role = MagicMock(spec=discord.Role)
+    role.id = 9001
+    role.is_default.return_value = False
+    member.roles = [role]
+    guild = _make_guild(member=member)
+    fetches: list[tuple[str, int]] = []
+
+    async def fetch(user_id: int) -> MagicMock:
+        if not fetches:
+            fetches.append(("failed", user_id))
+            raise discord.HTTPException(MagicMock(status=503), "unavailable")
+        fetches.append(("member", user_id))
+        return member
+
+    guild.fetch_member = AsyncMock(side_effect=fetch)
+    seen_roles: list[tuple[str, ...] | None] = []
+    seen_people: list[str] = []
+    seen_orgs: list[RequesterOrg] = []
+    standing_fetches: list[tuple[int, int]] = []
+    admitted: list[Any] = []
+    real_admit = bot_module.admit
+    real_person_standing = admission_module.person_standing
+    real_requester_standing = admission_module.requester_standing
+
+    async def observe_person(*args: Any, **kwargs: Any) -> Any:
+        before = guild.fetch_member.await_count
+        person = await real_person_standing(*args, **kwargs)
+        standing_fetches.append((before, guild.fetch_member.await_count))
+        seen_people.append(person)
+        return person
+
+    async def observe_requester(*args: Any, **kwargs: Any) -> Any:
+        org = await real_requester_standing(*args, **kwargs)
+        seen_orgs.append(org)
+        return org
+
+    async def observe_admit(*args: Any, **kwargs: Any) -> Any:
+        seen_roles.append(kwargs["standing"].event_role_ids)
+        result = await real_admit(*args, **kwargs)
+        admitted.append(result)
+        return result
+
+    with (
+        patch.object(bot_module, "admit", side_effect=observe_admit),
+        patch.object(admission_module, "person_standing", side_effect=observe_person),
+        patch.object(admission_module, "requester_standing", side_effect=observe_requester),
+    ):
+        await _run_continuation(
+            db_session_factory,
+            workspace_id="710000099",
+            reason="private_input_applied",
+            guild=guild,
+            audience_setup=True,
+            stored_roles=None,
+        )
+
+    assert fetches == [("failed", 555), ("member", 555)]
+    assert guild.fetch_member.await_count == 2
+    assert standing_fetches == [(1, 2)]
+    assert seen_roles == [None]
+    assert seen_people == ["internal"]
+    assert seen_orgs == [RequesterOrg.HOST]
+    assert len(admitted) == 1
+    assert (admitted[0].person, admitted[0].hold, admitted[0].github.answer) == (
+        "internal",
+        None,
+        "keep",
+    )
+
+
 async def test_dispatch_skipped_while_processing_runs_when_the_thread_is_released(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
