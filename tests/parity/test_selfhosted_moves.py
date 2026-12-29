@@ -91,6 +91,7 @@ class ClaudeWire:
     prompts: list[str] = field(default_factory=list)
     uploaded: list[bytes] = field(default_factory=list)
     mounted: list[bytes] = field(default_factory=list)
+    calls: list[httpx.Request] = field(default_factory=list)
 
     def client(self, tenant_id: uuid.UUID, mcp_url: str) -> Any:
         self.agent = ma_agent(
@@ -106,7 +107,7 @@ class ClaudeWire:
         self.agent.model.id = CLAUDE[1]
         self.environment = ma_environment(tenant_id=tenant_id)
         self.environment.metadata["daimon_name"] = "e2e"
-        router = MARouter()
+        router = self.router = MARouter()
         router.add_agent_list(self.agent)
         router.add_agent(self.agent)
         router.add_environment(self.environment)
@@ -121,13 +122,22 @@ class ClaudeWire:
             ("POST", r"/v1/sessions", self._create),
             ("GET", session, lambda _, m: httpx.Response(200, json=self.sessions[m[1]])),
             ("POST", session, lambda c, m: self._configured(m[1], json.loads(c.content)["agent"])),
+            ("POST", rf"{session}/archive", self._archive),
             ("GET", rf"{session}/events", lambda _, m: list_response(self.events[m[1]])),
             ("GET", rf"{session}/events/stream", lambda _, m: sse_response(self.events[m[1]][-3:])),
             ("POST", rf"{session}/events", self._send),
             ("POST", rf"{session}/resources", self._mount),
         ):
             router.add(method, path, handler)
-        return build_fake_anthropic(router.dispatch)
+        return build_fake_anthropic(self._called)
+
+    def _called(self, call: httpx.Request) -> httpx.Response:
+        self.calls.append(call)
+        return self.router.dispatch(call)
+
+    def _archive(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        self.sessions[match[1]]["archived_at"] = NOW
+        return httpx.Response(200, json=self.sessions[match[1]])
 
     def _vault(self, call: httpx.Request, match: re.Match[str]) -> httpx.Response:
         kind = "vault_credential" if match[1] else "vault"

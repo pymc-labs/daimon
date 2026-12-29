@@ -17,6 +17,7 @@ from anthropic import AsyncAnthropic
 from daimon.core.mux_backend import owner_turn_scope
 from daimon.core.pricing import ProviderPrice
 from daimon.core.shared_threads import shared_owner
+from daimon.core.temporary_helpers import HelperLimits
 from daimon.core.turn import selfhosted_host
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.host_spend_cap import SpendGuard
@@ -2933,6 +2934,10 @@ async def test_the_working_repo_is_checked_out_with_a_token_for_this_reply_only(
     watch = replace(prepared.runtime, read_only=True, repositories=())
     assert await selfhosted_host._with_checkout(request, watch) is watch
     assert len(opened) == 1, "a watch report's read-only turn mints nothing"
+    held = replace(request.admission, limits=HelperLimits(frozenset(), frozenset()))
+    whole = replace(prepared.runtime, repositories=())
+    assert await selfhosted_host._with_checkout(replace(request, admission=held), whole) is whole
+    assert len(opened) == 1, "a limited helper's turn mints nothing"
 
 
 def agent_chat_request(kind: str):
