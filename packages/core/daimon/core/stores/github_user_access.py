@@ -13,7 +13,8 @@ from datetime import datetime
 from typing import Any, Final, Literal, cast
 
 from daimon.core._models import GitHubAccessQueue, GitHubAccountAccess, GitHubRepoFacts
-from sqlalchemy import CursorResult, delete, func, or_, select, update
+from daimon.core.stores import github_person_identity
+from sqlalchemy import CursorResult, delete, exists, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -172,8 +173,14 @@ async def put_answer(
         "checked_at": now,
         "fresh_until": fresh_until,
     }
-    new = insert(GitHubAccountAccess).values(
-        tenant_id=tenant_id, account_id=due.account_id, repo_id=due.repo_id, **values
+    new = insert(GitHubAccountAccess).from_select(
+        ["tenant_id", "account_id", "repo_id", *values],
+        select(
+            literal(tenant_id),
+            literal(due.account_id),
+            literal(due.repo_id),
+            *(literal(value) for value in values.values()),
+        ).where(_is_current_account(tenant_id, due)),
     )
     await session.execute(
         new.on_conflict_do_update(
@@ -183,7 +190,23 @@ async def put_answer(
                 GitHubAccountAccess.repo_id,
             ],
             set_=values,
-            where=GitHubAccountAccess.checked_at <= new.excluded.checked_at,
+            where=or_(
+                GitHubAccountAccess.github_user_id != new.excluded.github_user_id,
+                GitHubAccountAccess.checked_at <= new.excluded.checked_at,
+            ),
+        )
+    )
+
+
+def _is_current_account(tenant_id: uuid.UUID, due: DueAnswer):  # type: ignore[no-untyped-def]
+    identity = github_person_identity.rows(tenant_id).subquery()
+    return exists(
+        select(1)
+        .select_from(identity)
+        .where(
+            identity.c.account_id == due.account_id,
+            identity.c.number == str(due.github_user_id),
+            identity.c.status == "active",
         )
     )
 
@@ -206,6 +229,7 @@ async def keep_answer(
             GitHubAccountAccess.github_user_id == due.github_user_id,
             GitHubAccountAccess.etag == due.etag,
             GitHubAccountAccess.checked_at <= now,
+            _is_current_account(tenant_id, due),
         )
         .values(checked_at=now, fresh_until=fresh_until)
     )

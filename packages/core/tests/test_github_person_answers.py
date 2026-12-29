@@ -348,6 +348,134 @@ async def test_an_earlier_identity_check_cannot_replace_the_new_accounts_answer(
         )
     assert answers[(person, 6101)].level == "write"
     assert answers[(person, 6101)].checked_at == instant + timedelta(seconds=1)
+    assert not any("/collaborators/account-one/permission" in path for _, path, _ in api.seen)
+    seen = list(api.seen)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=instant + timedelta(seconds=3),
+        )
+    assert api.seen == seen, "the new account's pair pause survives the older check"
+
+
+async def test_a_check_started_before_the_identity_read_keeps_the_new_accounts_answer(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker, repos=1)
+    api = GitHubUsers(
+        logins={9001: "account-one", 9002: "account-two"},
+        installations={INSTALLATION: {6101: "private"}},
+        permissions={(6101, 9001): "read", (6101, 9002): "write"},
+    )
+    first_started = asyncio.Event()
+    resume_first = asyncio.Event()
+    old_permission_started = asyncio.Event()
+    resume_old_permission = asyncio.Event()
+    first_session = True
+
+    @asynccontextmanager
+    async def session_before_identity() -> AsyncIterator[AsyncSession]:
+        nonlocal first_session
+        pause = first_session
+        first_session = False
+        if pause:
+            first_started.set()
+            await resume_first.wait()
+        async with committing_sessionmaker() as session:
+            yield session
+
+    class PausingSessions:
+        def __call__(self) -> object:
+            return session_before_identity()
+
+        def begin(self) -> object:
+            return committing_sessionmaker.begin()
+
+    async def edge(request: httpx.Request) -> httpx.Response:
+        if "/collaborators/account-one/permission" in request.url.path:
+            old_permission_started.set()
+            await resume_old_permission.wait()
+        return await api(request)
+
+    sessions = cast(async_sessionmaker[AsyncSession], PausingSessions())
+    instant = datetime.now(UTC)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(edge)) as http:
+        first = asyncio.create_task(
+            ensure(
+                sessions,
+                _settings(),
+                None,
+                tenant,
+                agent,
+                person,
+                mode="on",
+                wait=None,
+                http=http,
+                now=instant,
+            )
+        )
+        second: asyncio.Task[None] | None = None
+        try:
+            async with hang_limit("first check to pause before reading identity"):
+                await first_started.wait()
+            second = asyncio.create_task(
+                ensure(
+                    sessions,
+                    _settings(),
+                    None,
+                    tenant,
+                    agent,
+                    person,
+                    mode="on",
+                    wait=None,
+                    http=http,
+                    now=instant + timedelta(seconds=1),
+                )
+            )
+            async with hang_limit("old account's permission request"):
+                await old_permission_started.wait()
+            async with committing_sessionmaker.begin() as session:
+                await external_ids.link(
+                    session,
+                    tenant_id=tenant,
+                    account_id=person,
+                    tie=ExternalId("github", "9002", "imported", label="account-two"),
+                )
+            resume_first.set()
+            await first
+        finally:
+            resume_first.set()
+            resume_old_permission.set()
+            await first
+            if second is not None:
+                await second
+        async with committing_sessionmaker() as session:
+            answers, _ = await github_user_access.load(
+                session, tenant_id=tenant, accounts={person: 9002}, repo_ids={6101}
+            )
+        assert answers[(person, 6101)].level == "write"
+        seen = list(api.seen)
+        await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=instant + timedelta(seconds=3),
+        )
+        assert api.seen == seen, "the current account is not fetched again during its pause"
 
 
 async def test_switching_back_to_a_recent_account_fetches_again(

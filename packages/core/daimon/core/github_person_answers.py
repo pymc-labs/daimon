@@ -385,7 +385,6 @@ async def ensure(
     if config.github_app.app_id is None or config.github_app.private_key is None:
         return
     account = asker if isinstance(asker, uuid.UUID) else None
-    instant = now or datetime.now(UTC)
     async with sessions() as session:
         identity = await resolve(session, account_id=account) if account is not None else None
     active_user_id = (
@@ -393,6 +392,13 @@ async def ensure(
     )
     pair = (asyncio.get_running_loop(), tenant_id, agent_id, account)
     current = _active.get(pair)
+    if current is not None and current[0] != active_user_id and account is not None:
+        # A check may have read this identity before another check observed a switch.
+        async with sessions() as session:
+            latest = await resolve(session, account_id=account)
+        latest_user_id = latest.github_user_id if latest and latest.status == "active" else None
+        if latest_user_id != active_user_id:
+            return
     if current is None or current[0] != active_user_id:
         # A change in either direction invalidates the pause and the fill to join.
         current = (active_user_id, object())
@@ -401,6 +407,7 @@ async def ensure(
     token = current[1]
     key = (pair, token)
     task = _fills.get(key)
+    instant = now or datetime.now(UTC)
     ended = _finished.get(pair)
     if (
         task is None
