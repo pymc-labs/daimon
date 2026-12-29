@@ -34,8 +34,13 @@ def clean_path(raw: str) -> str | None:
     """A path in the folder in its one spelling, or None when it is not a plain relative path.
 
     A leading `./` goes (`tar -cz -C shared .` writes it); `..`, an empty part, a leading `/`
-    and control characters are refused.
+    and control characters are refused, and so is a name that is not valid text (a tar entry
+    can hold any bytes).
     """
+    try:
+        raw.encode()
+    except UnicodeEncodeError:
+        return None
     parts = raw.split("/")
     while parts[:1] == ["."]:
         parts.pop(0)
@@ -98,14 +103,16 @@ def read_archive(
                 if member.isdir():
                     continue
                 path = clean_path(member.name)
+                # A name that is not text still has to read as words to its sender.
+                name = member.name.encode("utf-8", "replace").decode()
                 if member.issym() or member.islnk():
-                    yield LeftOut(member.name, "it is a link")
+                    yield LeftOut(name, "it is a link")
                 elif member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE):
-                    yield LeftOut(member.name, "it is not a plain file")
+                    yield LeftOut(name, "it is not a plain file")
                 elif path is None:
-                    yield LeftOut(member.name, "its path is not allowed")
+                    yield LeftOut(name, "its path is not allowed")
                 elif member.size > MAX_UPLOAD_BYTES:
-                    yield LeftOut(member.name, f"it is over {MAX_UPLOAD_BYTES // 1_000_000} MB")
+                    yield LeftOut(name, f"it is over {MAX_UPLOAD_BYTES // 1_000_000} MB")
                 else:
                     file = tar.extractfile(member)
                     yield ArchiveFile(path, b"" if file is None else file.read())

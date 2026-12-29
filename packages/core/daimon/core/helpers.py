@@ -97,7 +97,7 @@ from daimon.core.turn.provider_actions import (
     ProviderActionHook,
     ProviderActionPrompt,
 )
-from daimon.core.turn.state import TurnState, extract_final_response
+from daimon.core.turn.state import TurnState, extract_final_response, last_tool_index
 from daimon.core.turn_origin import current_origin_id
 from daimon.core.usage_totals import ProviderUsageTotals
 from mux.profiles import get_profile
@@ -411,14 +411,15 @@ class _Desk:
                 async with self.deps.sessionmaker.begin() as session:
                     states = await helper_asks.list_states(session, origin_id=self.origin.id)
                     claimed = await self._claim(session, states)
-            # One failed poll is retried on the next; it must not end serving.
+            # One failed poll is retried on the next; it must not end serving, and the card
+            # keeps the lines it has.
             except Exception as error:
                 log.warning("helpers.poll_failed", err_type=type(error).__name__, exc_info=error)
-                states, claimed = [], []
-            self._show(states)
-            await self._follow(states)
-            for ask in claimed:
-                await self._start(ask, states)
+            else:
+                self._show(states)
+                await self._follow(states)
+                for ask in claimed:
+                    await self._start(ask, states)
             await asyncio.sleep(POLL_S if self.running else IDLE_POLL_S)
 
     async def _claim(
@@ -472,7 +473,9 @@ class _Desk:
                 return
             if ask.lane is None:
                 # The previous release's tool: the copy's lane is its place among the asks.
-                number = next(n for n, state in enumerate(states, 1) if state.id == ask.id)
+                number = next(
+                    (n for n, state in enumerate(states, 1) if state.id == ask.id), len(states) + 1
+                )
                 ask = ask.model_copy(update={"lane": f"self~{number}"})
             self.lanes.add(ask.conversation)
         key = ask.conversation
@@ -592,15 +595,17 @@ class _Desk:
         path = f"{self._dir(ask)}/reply.md"
         try:
             async with self.deps.sessionmaker.begin() as session:
-                await folder_store.write_files(
+                report = await folder_store.write_files(
                     session,
                     access=self._access(ask),
                     files=_one(path, reply.encode()),
                     keep_newer=False,
                     now=datetime.now(UTC),
                 )
-        # The reply is still handed back, cut.
-        except (FolderFullError, LinkEndedError) as error:
+            if report.blocked:
+                log.warning("helpers.reply_not_kept", reason="blocked")
+        # The finished reply is handed back, cut, whatever stopped its long copy being kept.
+        except Exception as error:
             log.warning("helpers.reply_not_kept", err_type=type(error).__name__)
 
     async def _collect(self, ask: HelperAskRow, outputs: OutputRuntime | None) -> str:
@@ -610,6 +615,9 @@ class _Desk:
             return ""
         directory = self._dir(ask)
         left: list[str] = []
+        too_many = False
+        why: str | None = None
+        used: set[str] = set()
         async with self.deps.sessionmaker() as session:
             # Content the helper already put in the folder itself is not added again.
             held = {
@@ -619,15 +627,22 @@ class _Desk:
             }
 
         async def post(file: DeliverableFile) -> None:
-            path = f"{directory}/{PurePosixPath(file.filename).name}"
+            nonlocal why
+            name = PurePosixPath(file.filename).name
             if hashlib.sha256(file.content).hexdigest() in held:
                 return
+            # Some providers give whole paths, others only names: two files may share one.
+            path, stem, number = f"{directory}/{name}", PurePosixPath(name).stem, 2
+            while path in used:
+                path = f"{directory}/{stem}-{number}{PurePosixPath(name).suffix}"
+                number += 1
             if clean_path(path) is None:
-                left.append(file.filename)
+                left.append(name)
                 return
+            used.add(path)
             try:
                 async with self.deps.sessionmaker.begin() as session:
-                    await folder_store.write_files(
+                    report = await folder_store.write_files(
                         session,
                         access=self._access(ask),
                         files=_one(path, file.content),
@@ -635,12 +650,23 @@ class _Desk:
                         now=datetime.now(UTC),
                     )
             except (FolderFullError, LinkEndedError) as error:
+                why = "it is full" if isinstance(error, FolderFullError) else ""
                 raise OutputPostingUnavailable from error
+            # The sweep would drop a file whose save failed without a word.
+            except Exception as error:
+                log.warning("helpers.file_not_added", err_type=type(error).__name__)
+                left.append(name)
+                return
+            if report.blocked:
+                left.append(name)
 
         async def skip(file: SkippedFile) -> None:
-            left.append(file.filename)
+            nonlocal too_many
+            if file.reason == "oversize":
+                left.append(file.filename)
+            elif file.reason != "link":
+                too_many = True
 
-        full = False
         try:
             await sweep_outputs(
                 outputs,
@@ -651,17 +677,19 @@ class _Desk:
                 platform=self.request.platform,
             )
         except OutputPostingUnavailable:
-            full = True
+            pass
         # Never lose the reply over its files.
         except Exception as error:
             log.warning("helpers.collect_failed", err_type=type(error).__name__)
-            full = True
+            why = ""
         words = ""
         if left:
             shown = ", ".join(left[:5]) + (f" and {len(left) - 5} more" if len(left) > 5 else "")
             words += f"\n\nNot added to the folder: {shown}."
-        if full:
-            words += "\n\nThe folder could not take all its files: it is full."
+        if too_many:
+            words += "\n\nSome files were not added to the folder: there were too many at once."
+        if why is not None:
+            words += "\n\nThe folder could not take all its files" + (f": {why}." if why else ".")
         return words
 
     async def _run(self, ask: HelperAskRow, cancel: asyncio.Event, lane: str | None) -> Answered:
@@ -788,7 +816,9 @@ class _Desk:
             )
         reply = extract_final_response(outcome.state.content).strip()
         reply = reply or f"{ask.helper_name} finished without a reply."
-        return "done", reply + await self._collect(ask, outcome.outputs), spent
+        # A turn that used no tool made no files; on Claude, looking would wait seconds.
+        outputs = outcome.outputs if last_tool_index(outcome.state.content) >= 0 else None
+        return "done", reply + await self._collect(ask, outputs), spent
 
 
 def _in_thread(hook: ProviderActionHook | None, thread_id: str) -> ProviderActionHook | None:

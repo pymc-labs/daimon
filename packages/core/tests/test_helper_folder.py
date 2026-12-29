@@ -47,6 +47,7 @@ def _archive(*members: tuple[str, bytes | tarfile.TarInfo]) -> io.BytesIO:
         ("a\nb", None),
         ("a\x00b", None),
         ("x" * 301, None),
+        ("caf\udce9.txt", None),
     ],
 )
 def test_a_path_is_one_plain_relative_spelling_or_refused(raw: str, clean: str | None) -> None:
@@ -83,6 +84,12 @@ def test_an_archive_gives_its_plain_files_and_names_what_it_leaves_out() -> None
         ("big.bin", "it is over 24 MB"),
     }
     assert len(got) == 7, "nothing else comes out"
+
+
+def test_an_entry_that_is_not_text_is_left_out_by_name_not_an_error() -> None:
+    got = list(read_archive(_archive(("ok.txt", b"hi"), ("caf\udce9.txt", b"x"))))
+
+    assert got == [ArchiveFile("ok.txt", b"hi"), LeftOut("caf?.txt", "its path is not allowed")]
 
 
 def test_an_empty_folder_is_a_valid_empty_archive() -> None:

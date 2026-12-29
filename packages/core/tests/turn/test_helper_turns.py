@@ -146,6 +146,7 @@ async def run_asking_turn(
     public_url: str | None = None,
     on_helper_stream: Callable[[Scene], Awaitable[None]] | None = None,
     helper_owned: bool = True,
+    helper_tool: bool = False,
 ) -> Run:
     """Run one chat turn of agent `daimon` whose stream calls `on_stream` before it answers.
 
@@ -182,6 +183,7 @@ async def run_asking_turn(
             usage_event_id=None,
             fresh_event_ids=True,
             router=resolution if agent_id == PARENT_ID else MARouter(),
+            tool_use="bash" if helper_tool and agent_id == HELPER_ID else None,
         )
         for agent_id, text in ((PARENT_ID, PARENT_TEXT), (HELPER_ID, HELPER_TEXT))
     }
@@ -522,6 +524,7 @@ async def test_the_helper_gets_the_folder_and_what_it_saves_as_outputs_lands_in_
         ask_with_a_file,
         public_url="https://daimon.example/mcp",
         on_helper_stream=helper_saves,
+        helper_tool=True,
     )
 
     ask = run.final_ask
@@ -541,6 +544,39 @@ async def test_the_helper_gets_the_folder_and_what_it_saves_as_outputs_lands_in_
     }, "the helper's output is in the folder under its name, kept apart from the asker's file"
     shown = [str(state.content) for state in run.lifecycle.renders]
     assert all("chart.png" not in text for text in shown), "the helper's file is posted nowhere"
+
+
+async def test_a_helper_that_used_no_tool_is_not_asked_for_files(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    db_clean: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reply alone made no file; on Claude, looking would wait seconds for nothing."""
+    saved: list[str] = []
+
+    async def ask_it(scene: Scene) -> None:
+        await scene.ask()
+        await scene.wait_finished()
+
+    async def helper_saves(scene: Scene) -> None:
+        if saved or scene.sessions is None:
+            return
+        session = next(s for s, a in scene.session_agents.items() if a == HELPER_ID)
+        scene.sessions.write_output(session, "chart.png", b"PNG")
+        saved.append(session)
+
+    run = await run_asking_turn(
+        db_session_factory,
+        tmp_path,
+        monkeypatch,
+        ask_it,
+        public_url="https://daimon.example/mcp",
+        on_helper_stream=helper_saves,
+    )
+
+    assert run.final_ask.status == "done"
+    assert saved and run.final_files == [], "what it left lying about is not collected"
 
 
 async def _entries(files: dict[str, bytes]) -> AsyncIterator[tuple[str, bytes]]:

@@ -11,7 +11,7 @@ from daimon.core.stores.domain import HelperAskRow, Role, TurnOriginRow
 from daimon.core.stores.helper_folder import FolderAccess, FolderFullError, LinkEndedError
 from daimon.core.stores.turn_origins import create_origin, delete_origin, mark_serving_helpers
 from daimon.testing.factories import make_account, make_tenant
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 NOW = datetime.now(UTC)
@@ -189,3 +189,24 @@ async def test_the_folder_goes_with_its_turn(db_session: AsyncSession) -> None:
 
     left = await db_session.scalar(select(func.count()).select_from(HelperFolderFile))
     assert left == 0
+
+
+async def test_listing_the_folder_never_reads_the_bytes_of_its_files(
+    db_session: AsyncSession,
+) -> None:
+    origin = await _origin(db_session)
+    await _write(db_session, FolderAccess(origin.id, origin.tenant_id), ("a.txt", b"abc"))
+    sent: list[str] = []
+    bind = db_session.sync_session.get_bind()
+
+    def record(_conn: object, _cur: object, statement: str, *_rest: object) -> None:
+        sent.append(statement)
+
+    event.listen(bind, "before_cursor_execute", record)
+    try:
+        [file] = await helper_folder.list_files(db_session, origin_id=origin.id)
+    finally:
+        event.remove(bind, "before_cursor_execute", record)
+
+    assert (file.path, file.size) == ("a.txt", 3)
+    assert sent and all("helper_folder_files.content" not in sql for sql in sent)

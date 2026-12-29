@@ -93,13 +93,19 @@ async def _still_allowed(session: AsyncSession, access: FolderAccess, now: datet
 
 
 async def list_files(session: AsyncSession, *, origin_id: uuid.UUID) -> list[HelperFolderFileRow]:
-    """The folder's files by path, without their bytes."""
-    rows = await session.scalars(
-        select(HelperFolderFile)
+    """The folder's files by path, without their bytes (the query never reads them)."""
+    rows = await session.execute(
+        select(
+            HelperFolderFile.path,
+            HelperFolderFile.size,
+            HelperFolderFile.sha256,
+            HelperFolderFile.ask_id,
+            HelperFolderFile.updated_at,
+        )
         .where(HelperFolderFile.origin_id == origin_id)
         .order_by(HelperFolderFile.path)
     )
-    return [HelperFolderFileRow.model_validate(row) for row in rows]
+    return [HelperFolderFileRow.model_validate(row, from_attributes=True) for row in rows]
 
 
 async def read_file(session: AsyncSession, *, origin_id: uuid.UUID, path: str) -> bytes | None:
