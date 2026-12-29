@@ -81,6 +81,7 @@ from daimon.core.door_selection import (
 )
 from daimon.core.door_selection import personal_google as is_personal_google
 from daimon.core.door_teams import CONNECTED_TEAMS
+from daimon.core.features.snapshot import deployment_on
 from daimon.core.fire.admit import routine_agent_decision
 from daimon.core.fire.subject import RoutineFacts, routine_subject
 from daimon.core.ma_identity import derive_agent_uuid
@@ -262,7 +263,7 @@ async def gather_routine_evidence(
     )
 
 
-async def _dm_routine(
+async def dm_routine(
     db: AsyncSession, credential: SessionCredential, claim: tuple[UUID, UUID]
 ) -> RoutineRow:
     routine = await get_routine(db, claim[0], tenant_id=credential.tenant_id)
@@ -271,7 +272,7 @@ async def _dm_routine(
     return routine
 
 
-async def _private_proof(
+async def prove_dm_routine(
     db: AsyncSession,
     *,
     settings: Settings,
@@ -282,6 +283,12 @@ async def _private_proof(
     tool_name: str,
     now: datetime,
 ) -> tuple[CallerProof, datetime]:
+    if (
+        credential.provider != MANAGED_AGENTS.provider
+        and derive_agent_uuid(tenant_id=credential.tenant_id, ma_agent_id=routine.agent_id)
+        != credential.agent_id
+    ):
+        raise ReadRefused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
     execution = await read_routine_execution(db, credential.tenant_id, *claim)
     evidence = await gather_routine_evidence(
         db,
@@ -355,6 +362,14 @@ async def decide_private_read(
     edits = may_run_under_sitting(kind)
     file_tool = edits or declaration.door.from_apps.get(tool_name) in ("file", "facts")
     personal_google = edits or is_personal_google(declaration.door, tool_name)
+    if (
+        credential.provider != MANAGED_AGENTS.provider
+        and claim is not None
+        and credential.session_kind == "private"
+        and personal_google
+        and deployment_on(settings, "provider_dm_signing", "discord")
+    ):
+        raise ReadRefused("access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)
     unverified = (
         REFUSE_UNVERIFIED_PRIVATE_CHAT if claim is None else REFUSE_UNVERIFIED_ROUTINE_DESTINATION
     )
@@ -397,7 +412,7 @@ async def decide_private_read(
     platform, _, guild_id = workspace.partition(":")
     if platform != "discord":
         raise ReadRefused("access")
-    execution_port = port if port is not None else private_execution_port(credential)
+    execution_port = port if port is not None else private_execution_port(credential, settings)
 
     async with read_only_snapshot(sessions) as db:
         if (
@@ -412,7 +427,7 @@ async def decide_private_read(
                         shared_origin = (
                             await execution_port.identify(db, credential=credential)
                         ).origin
-                        await _private_proof(
+                        await prove_dm_routine(
                             db,
                             settings=settings,
                             credential=credential,
@@ -428,7 +443,7 @@ async def decide_private_read(
                     except ExecutionRefused:
                         pass
             raise ReadRefused("access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)
-        routine = await _dm_routine(db, credential, claim) if claim is not None else None
+        routine = await dm_routine(db, credential, claim) if claim is not None else None
         try:
             identified = await execution_port.identify(db, credential=credential)
         except ExecutionRefused as refusal:
@@ -461,7 +476,7 @@ async def decide_private_read(
             )
         else:
             assert routine is not None
-            proof, _ = await _private_proof(
+            proof, _ = await prove_dm_routine(
                 db,
                 settings=settings,
                 credential=credential,
@@ -607,8 +622,8 @@ async def decide_private_read(
             agent_name = current.responder_name
         else:
             conversation = None
-            current_routine = await _dm_routine(db, credential, claim)
-            current_proof, routine_expires_at = await _private_proof(
+            current_routine = await dm_routine(db, credential, claim)
+            current_proof, routine_expires_at = await prove_dm_routine(
                 db,
                 settings=settings,
                 credential=credential,

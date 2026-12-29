@@ -45,8 +45,10 @@ from daimon.adapters.mcp.identity_relay import (
 )
 from daimon.adapters.mcp.middleware.host_call_gate import schema_problem
 from daimon.adapters.mcp.provider_signing import (
+    ProviderDMJob,
     SignedReach,
     SignedRefused,
+    classify_provider_dm_job,
     provider_caller,
     signed_server,
 )
@@ -106,7 +108,7 @@ from daimon.core.ops_catalog import OpsCode
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.pressed_call import ASKED, PressedCall, asked_by
 from daimon.core.provider_routine import routine_scope_thread
-from daimon.core.session_seal import SEAL_CLAIM
+from daimon.core.session_seal import SEAL_CLAIM, parse_seal_claim
 from daimon.core.stores import host_call_cards as cards
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.audience_facts import FACTS_WAIT_S
@@ -346,12 +348,21 @@ def session_credential(claims: Mapping[str, object]) -> SessionCredential | None
 
 
 def _run_credential(
-    claims: Mapping[str, object], turn: RelayTurn | None, scope: str | None
-) -> SessionCredential | None:
+    claims: Mapping[str, object],
+    turn: RelayTurn | None,
+    scope: str | None,
+    *,
+    dm_facts: bool = False,
+) -> SessionCredential | SignedRefused | None:
     """What a routine's or workflow step's turn on OpenAI or Gemini calls a data server with, as
     a Claude one's session does. Its label, which only an agent template's own turn gets, names
     the provider. None for any other turn, and for a routine outside its own `scope`, as one
     that posts to a DM is; the signed handler proves the run itself."""
+    dm_job = classify_provider_dm_job(claims, turn, enabled=dm_facts)
+    if isinstance(dm_job, SignedRefused):
+        return dm_job
+    if dm_job is not None and parse_session_kind(claims.get(SESSION_KIND_CLAIM)) != "private":
+        return SignedRefused("caller_not_proven")
     provider = TEMPLATE_TURN_PROVIDERS.get(str(claims.get(TOKEN_LABEL_CLAIM)))
     if (
         turn is None
@@ -360,11 +371,14 @@ def _run_credential(
         or turn.token_jti is None
         or turn.expires_at is None
     ):
-        return None
+        return SignedRefused("caller_not_proven") if dm_job is not None else None
     routine, run_id = _uuid(claims.get("routine_id")), turn.workflow_run_id
     if (routine is None) == (run_id is None):
-        return None
-    if routine is not None and scope != routine_scope_thread(routine):
+        return SignedRefused("caller_not_proven") if dm_job is not None else None
+    hosted_dm = isinstance(dm_job, ProviderDMJob)
+    if hosted_dm and (routine != dm_job.routine_id or turn.execution_id != dm_job.execution_id):
+        return SignedRefused("caller_not_proven")
+    if routine is not None and scope != routine_scope_thread(routine) and not hosted_dm:
         return None
     asker = claims.get("platform_user_id")
     return SessionCredential(
@@ -376,10 +390,11 @@ def _run_credential(
         turn.token_jti,
         turn.expires_at,
         asker if isinstance(asker, str) else None,
-        session_kind="room",
+        session_kind="private" if hosted_dm else "room",
         routine_execution=None if routine is None else (routine, turn.execution_id),
         workflow_execution=None if run_id is None else WorkflowExecution(run_id, turn.execution_id),
         provider=provider,
+        seal_ids=parse_seal_claim(claims.get(SEAL_CLAIM)) or frozenset(),
     )
 
 
@@ -861,7 +876,22 @@ class ConnectorRelay:
             write_call = (
                 method == "tools/call" and params.get("name") == PRIVATE_DRAFT
             ) or self._calls_declared_write(key, message, claims)
-            run = _run_credential(claims, turn, origin.thread_id if origin is not None else None)
+            run = _run_credential(
+                claims,
+                turn,
+                origin.thread_id if origin is not None else None,
+                dm_facts=deployment_on(self._settings, "provider_dm_signing", turn.platform)
+                if turn is not None
+                else False,
+            )
+            if isinstance(run, SignedRefused):
+                return _hosted_refusal(
+                    key,
+                    request_id,
+                    method,
+                    run.reason,
+                    text=REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
+                )
             run = None if run is None else replace(run, connection=connection)
             # Keep the admission checks in order so the log names the first refusal.
             if turn is None:

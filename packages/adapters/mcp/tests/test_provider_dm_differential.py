@@ -40,6 +40,11 @@ from daimon.adapters.mcp.middleware.mcp_identity import (
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
+from daimon.core.caller_proof import (
+    REFUSE_NO_ELIGIBLE_SPACE,
+    REFUSE_UNVERIFIED_PRIVATE_CHAT,
+    REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
+)
 from daimon.core.channel_backend import set_channel_backend
 from daimon.core.company_data_calls import CallLog
 from daimon.core.config import (
@@ -48,6 +53,7 @@ from daimon.core.config import (
     Settings,
     SignedIdentityServer,
 )
+from daimon.core.connections.agent_use import NOT_IN_A_RUN, UNKNOWN
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.mcp_auth import (
     NO_CONFIRMATION_LABEL,
@@ -118,6 +124,15 @@ from .tools.test_connection_use import scene as scene
 
 Sessions = async_sessionmaker[AsyncSession]
 type WireCall = tuple[dict[str, object], Any, Any]
+
+# Door-dispatch differences observed with (no DM facts, DM facts). Connection
+# discovery follows its separate place rule when the feature is On.
+DOOR_ADMISSION_DIFFERENCES: Final[dict[tuple[str, str], tuple[bool, bool]]] = {
+    ("owner_fire", "connection"): (False, True),
+    ("person_dm", "address"): (True, False),
+    ("person_team_room", "address"): (True, False),
+    ("room_job_thread", "connection"): (True, False),
+}
 
 
 async def _authenticated_connection_call(scene: Scene, settings: Settings, token: str) -> str:
@@ -352,7 +367,15 @@ async def test_real_door_compares_minted_facts(
     origin = setup.origin
     room_fire: tuple[uuid.UUID, uuid.UUID] | None = None
     if shape == "owner_fire":
-        await setup.change_origin(human_invocation=False, attended=False, platform_message_id=None)
+        await setup.change_origin(
+            human_invocation=False,
+            attended=False,
+            platform_message_id=None,
+            platform_channel_id=None,
+            parent_channel_id=origin.thread_id,
+            lease_holder=setup.lease.holder,
+            lease_fence=setup.lease.fence,
+        )
     elif shape == "room_job_thread":
         room_routine = await _make_routine(
             setup.sessions,
@@ -547,33 +570,63 @@ async def test_real_door_compares_minted_facts(
         responses.append(
             (address, address_calls, connection, cast("list[WireCall]", receiver.calls[before:]))
         )
-    assert responses[0][0] == responses[1][0]
-    assert [call[0]["method"] for call in responses[0][1]] == [
-        call[0]["method"] for call in responses[1][1]
-    ]
     address_calls = [
         [call for call in column[1] if call[0]["method"] == "tools/call"] for column in responses
-    ]
-    assert len(address_calls[0]) == len(address_calls[1])
-    assert responses[0][2] == responses[1][2]
-    assert [call[0]["method"] for call in responses[0][3]] == [
-        call[0]["method"] for call in responses[1][3]
     ]
     connection_calls = [
         [call for call in column[3] if call[0]["method"] == "tools/call"] for column in responses
     ]
-    assert len(connection_calls[0]) == len(connection_calls[1])
+    # The door's address keeps main's no-facts dispatch. The connection's place
+    # rule can narrow listing with the feature On, even without DM facts.
+    main_address = shape in {"person_dm", "person_team_room"}
+    main_connection = shape == "room_job_thread"
+    assert (len(address_calls[0]), len(connection_calls[0])) == (
+        int(main_address),
+        int(main_connection),
+    ), (shape, responses)
+    assert (len(address_calls[1]), len(connection_calls[1])) == (0, int(shape == "owner_fire")), (
+        shape,
+        responses,
+    )
+    for route, paired in (("address", address_calls), ("connection", connection_calls)):
+        sent = (bool(paired[0]), bool(paired[1]))
+        if sent[0] != sent[1]:
+            assert DOOR_ADMISSION_DIFFERENCES[(shape, route)] == sent
+        else:
+            assert (shape, route) not in DOOR_ADMISSION_DIFFERENCES
+
+    def wording(response: dict[str, object]) -> str:
+        parts = cast("list[dict[str, object]]", response["content"])
+        return str(parts[0]["text"])
+
+    connection_unavailable = UNKNOWN + " " + NOT_IN_A_RUN.format(names="tools")
+    no_facts_address = {
+        "owner_fire": REFUSE_NO_ELIGIBLE_SPACE,
+        "person_dm": "28",
+        "person_team_room": "28",
+        "room_job_thread": REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
+        "thread_wake": REFUSE_NO_ELIGIBLE_SPACE,
+        "foreign_sender": REFUSE_UNVERIFIED_PRIVATE_CHAT,
+        "gone": REFUSE_NO_ELIGIBLE_SPACE,
+    }
+    assert wording(responses[0][0]) == no_facts_address[shape]
+    assert wording(responses[1][0]) == (
+        REFUSE_NO_ELIGIBLE_SPACE if shape == "owner_fire" else REFUSE_UNVERIFIED_ROUTINE_DESTINATION
+    )
+    assert wording(responses[0][2]) == (
+        "28" if shape == "room_job_thread" else connection_unavailable
+    )
+    assert wording(responses[1][2]) == (
+        "28"
+        if shape == "owner_fire"
+        else REFUSE_UNVERIFIED_ROUTINE_DESTINATION
+        if shape == "room_job_thread"
+        else connection_unavailable
+    )
     for paired in (address_calls, connection_calls):
-        if paired[0]:
-            assert paired[0][0][2].document == paired[1][0][2].document
-            assert cast("dict[str, object]", paired[0][0][0]["params"])["name"] == "read"
-            assert cast("dict[str, object]", paired[1][0][0]["params"])["name"] == "read"
-    main_sent = shape in {"person_dm", "person_team_room"}
-    if shape == "room_job_thread":
-        assert len(address_calls[0]) == 0
-        assert len(connection_calls[0]) == 1, responses
-    else:
-        assert len(address_calls[0]) == len(connection_calls[0]) == int(main_sent)
+        for column in paired:
+            if column:
+                assert cast("dict[str, object]", column[0][0]["params"])["name"] == "read"
     if logged is not None:
         await logged.close()
         async with async_sessionmaker(db_nullpool_engine)() as db:
@@ -587,9 +640,9 @@ async def test_real_door_compares_minted_facts(
                 )
             ).all()
         expected_places = (
-            [("private", "routine")] * 6
+            [("private", "routine")] * 3
             if shape == "person_dm"
-            else [(None, "routine")] * 4 + [("private", "routine")] * 2
+            else [(None, "routine")] * 2 + [("private", "routine")] * 2
         )
         assert placed == expected_places, placed
 

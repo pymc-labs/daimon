@@ -12,6 +12,7 @@ from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
 from daimon.core.config import DoorServer, Settings
 from daimon.core.door_comparison import (
     called_door_registration,
+    connection_door_registration,
     installed_read_present,
     installed_write_present,
     ordinary_connections_clear,
@@ -21,8 +22,11 @@ from daimon.core.door_comparison import (
 )
 from daimon.core.door_decision import ReadRefused
 from daimon.core.door_execution import (
+    HostedReadPin,
     PrivateReadPin,
+    identify_hosted_run,
     identify_private_read,
+    lock_hosted_run,
     lock_private_read,
     read_private_stamp,
 )
@@ -31,12 +35,16 @@ from daimon.core.door_selection import (
     DoorConnections,
     declared_door_choice,
     door_connections,
+    hosted_receiver_conflicts,
+    relays_allow_receivers,
     saved_agent_matches,
 )
+from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     DoorTokenFacts,
     SessionCredential,
+    check_door_authority_fields,
     confirm_door_token_in,
     session_door_facts,
 )
@@ -44,7 +52,10 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
+from daimon.core.stores.turn_origins import read_execution_origin
 from mux.errors import ProviderError, ScopeViolation
+from mux.profiles import DAIMON_RECORD_PROVIDERS
+from mux.profiles.anthropic import MANAGED_AGENTS
 from mux.state.lease import Lease
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -380,6 +391,179 @@ class ClaudePrivateExecution:
 CLAUDE_PRIVATE_EXECUTION = ClaudePrivateExecution()
 
 
-def private_execution_port(credential: SessionCredential) -> PrivateExecutionPort:
+@dataclass(frozen=True, slots=True)
+class HostedIdentifiedExecution:
+    pin: HostedReadPin
+
+    @property
+    def origin(self) -> TurnOriginRow:
+        return self.pin.origin
+
+
+@dataclass(slots=True)
+class HostedPreparedExecution:
+    pin: HostedReadPin
+    credential: SessionCredential
+    agent_id: str
+    installed: DoorRegistration
+    connections: DoorConnections
+    deadline: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HostedRecords:
+    agent: BetaManagedAgentsAgent
+
+
+class HostedPrivateExecution:
+    """The stamped lease and Daimon's saved record for a hosted owner-DM fire."""
+
+    async def identify(
+        self, db: AsyncSession, *, credential: SessionCredential
+    ) -> HostedIdentifiedExecution:
+        return HostedIdentifiedExecution(await identify_hosted_run(db, credential=credential))
+
+    async def prepare(
+        self,
+        db: AsyncSession,
+        *,
+        identified: IdentifiedPrivateExecution,
+        settings: Settings,
+        credential: SessionCredential,
+        registration: DoorRegistration,
+        edits: bool,
+    ) -> HostedPreparedExecution:
+        pin = cast(HostedIdentifiedExecution, identified).pin
+        origin = pin.origin
+        installed = connection_door_registration(settings, registration)
+        if (
+            credential.provider not in DAIMON_RECORD_PROVIDERS
+            or not credential.connection
+            or edits
+            or installed is None
+            or credential.seal_ids
+            and origin.memory_read_only is not True
+        ):
+            raise ReadRefused("access")
+        try:
+            await check_door_authority_fields(
+                db,
+                settings=settings,
+                registration=registration,
+                tenant_id=credential.tenant_id,
+                account_id=credential.account_id,
+                hold=credential.hold,
+                seal_ids=credential.seal_ids,
+            )
+        except ValueError:
+            raise ReadRefused("access") from None
+        connections = await door_connections(
+            db,
+            tenant_id=credential.tenant_id,
+            agent_id=credential.agent_id,
+            account_id=credential.account_id,
+        )
+        return HostedPreparedExecution(
+            pin, credential, origin.responder_ma_agent_id, installed, connections
+        )
+
+    async def records(
+        self,
+        client: object,
+        *,
+        saved: object | None,
+        settings: Settings,
+        credential: SessionCredential,
+        registration: DoorRegistration,
+        declaration: DoorServer,
+        tool_name: str,
+        draft: bool,
+        edits: bool,
+        private: bool,
+        own_run: bool,
+        execution: PreparedPrivateExecution,
+    ) -> HostedRecords:
+        del client, declaration, tool_name, private, own_run
+        prepared = cast(HostedPreparedExecution, execution)
+        origin = prepared.pin.origin
+        agent = saved if isinstance(saved, BetaManagedAgentsAgent) else None
+        if (
+            agent is None
+            or draft
+            or edits
+            or agent.id != origin.responder_ma_agent_id
+            or not saved_agent_matches(
+                agent,
+                tenant_id=credential.tenant_id,
+                ma_agent_id=origin.responder_ma_agent_id,
+                agent_name=origin.responder_name,
+                provider=credential.provider,
+            )
+            or hosted_receiver_conflicts(
+                settings,
+                registration,
+                saved=agent,
+                provider=credential.provider,
+                connections=prepared.connections,
+            )
+            or not relays_allow_receivers(settings, (server.url for server in agent.mcp_servers))
+        ):
+            raise ReadRefused("access")
+        return HostedRecords(agent)
+
+    async def lock(self, db: AsyncSession, *, execution: PreparedPrivateExecution) -> Lease:
+        prepared = cast(HostedPreparedExecution, execution)
+        prepared.deadline = await lock_hosted_run(
+            db, credential=prepared.credential, pin=prepared.pin
+        )
+        return prepared.pin.lease
+
+    async def token_deadline(
+        self, db: AsyncSession, *, settings: Settings, execution: PreparedPrivateExecution
+    ) -> float | None:
+        del db, settings
+        return cast(HostedPreparedExecution, execution).deadline
+
+    async def stamp(
+        self, db: AsyncSession, *, execution: PreparedPrivateExecution, locked_lease: Lease
+    ) -> TurnOriginRow:
+        del locked_lease
+        prepared = cast(HostedPreparedExecution, execution)
+        credential = prepared.credential
+        origin = await read_execution_origin(
+            db,
+            tenant_id=credential.tenant_id,
+            account_id=credential.account_id,
+            grant=credential.grant,
+            lock="none",
+        )
+        if isinstance(origin, str):
+            raise ReadRefused("changed")
+        return origin
+
+    def memory_permitted(
+        self,
+        *,
+        execution: PreparedPrivateExecution,
+        records: PrivateExecutionRecords,
+        current: TurnOriginRow,
+    ) -> bool:
+        del execution, records, current
+        return True
+
+
+HOSTED_PRIVATE_EXECUTION = HostedPrivateExecution()
+
+
+def private_execution_port(
+    credential: SessionCredential, settings: Settings
+) -> PrivateExecutionPort:
     """Select the implementation for this credential's execution."""
+    if (
+        credential.provider != MANAGED_AGENTS.provider
+        and credential.session_kind == "private"
+        and credential.routine_execution is not None
+        and deployment_on(settings, "provider_dm_signing", "discord")
+    ):
+        return HOSTED_PRIVATE_EXECUTION
     return CLAUDE_PRIVATE_EXECUTION
