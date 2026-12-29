@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 
 import discord
 import pytest
+from daimon.adapters.discord import room_write_approval
 from daimon.adapters.discord.room_write_approval import (
     RoomWriteApprovals,
     _pages,
@@ -200,7 +201,9 @@ class PrivateTransport(DiscordTransport, discord.DMChannel):
 
 
 @pytest.fixture
-async def card_case(db_committing_engine, db_clean, request):
+async def card_case(db_committing_engine, db_clean, request, monkeypatch):
+    # These card tests exercise the database outcome, not the live edit deadline.
+    monkeypatch.setattr(room_write_approval, "_EDIT_BUDGET_S", 60.0)
     mode = getattr(request, "param", None)
     private = mode == "private"
     thread = "dm:chat" if private else "22"
