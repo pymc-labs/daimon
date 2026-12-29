@@ -55,7 +55,7 @@ from mux.testing.fake_model_server import say
 from packages.adapters.mcp.tests.harness import auth_identity
 
 from .selfhosted_e2e import CHANNEL, OTHER_MODEL, PERSON, PLATFORM, THREAD, replying
-from .test_selfhosted_moves import CLAUDE, A, Choice, ClaudeWire, _asks
+from .test_selfhosted_moves import CLAUDE, OPENAI, A, Choice, ClaudeWire, _asks
 from .test_selfhosted_moves import moves as moves
 from .test_temporary_helpers import BACKENDS, DAIMON, Team
 from .test_temporary_helpers import team as team
@@ -227,7 +227,7 @@ async def _asking(
             parent_channel_id=CHANNEL,
             thread_id=THREAD,
             responder_ma_agent_id=admission.agent.id,
-            responder_name="Helper",
+            responder_name=admission.config.agent_name or admission.agent.name,
             role=Role.USER,
             sender_foreign=False,
             shared_channel=False,
@@ -590,19 +590,43 @@ async def test_a_helper_with_daimons_tools_can_ask_the_person_to_approve_a_write
     assert "origin_context_id" not in without
 
 
+@pytest.mark.parametrize(
+    ("asker", "models"),
+    [
+        (CLAUDE, ("Astra", "Opus")),
+        (OPENAI, ("Opus", "Astra")),
+        (A, ("Astra", OTHER_MODEL)),
+        (None, ("Astra", OTHER_MODEL)),
+    ],
+    ids=["claude", "openai", "claude-moved-to-selfhosted", "selfhosted"],
+)
 async def test_the_model_is_picked_for_the_agent_that_asks_not_the_one_routed_here(
-    team: Team,
+    team: Team, asker: Choice | None, models: tuple[str, str]
 ) -> None:
+    """Another provider's model, and another of its own. `None` asks as the team's own
+    self-hosted agent, which no record of Claude's stands for."""
     e2e = team.moves.e2e
+    scope = TenantScopeRef(tenant_id=e2e.tenant_id)
+    if asker is None:
+        async with e2e.sessionmaker.begin() as db:
+            await scoped_config_write.set_fields(
+                db, scope=scope, tenant_id=e2e.tenant_id, agent_name="e2e"
+            )
+    elif asker != CLAUDE:
+        await team.moves.choose("setting", asker)
     async with _asking(team) as turn:
+        assert (turn.origin.responder_name == "e2e") == (asker is None)
         await _hire(team, "agent_other", "Other", made=LONG_AGO)
         async with e2e.sessionmaker.begin() as db:
-            scope = TenantScopeRef(tenant_id=e2e.tenant_id)
             await scoped_config_write.set_fields(
                 db, scope=scope, tenant_id=e2e.tenant_id, agent_name="Other"
             )
             here = ScopeContext(tenant_id=e2e.tenant_id, channel_id=CHANNEL, platform=PLATFORM)
             routed = await resolve(db, context=here, default=e2e.deps.deployment_default)
         assert routed.agent_name == "Other"
-        answer = await turn.ask("new", model="Astra")
-        assert (answer.status, answer.reply) == ("done", "answer turn-1")
+        for model in models:
+            e2e.pi.script(replying("Done"))
+            e2e.gateway.script([say("Working")])
+            answer = await turn.ask("new", model=model)
+            assert answer.status == "done", answer.reply
+            assert answer.reply in ("answer turn-1", "From Claude", "Done")
