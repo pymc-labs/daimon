@@ -14,7 +14,6 @@ from uuid import UUID, uuid4
 
 import discord
 import pytest
-from daimon.adapters.discord import room_write_approval as approval_module
 from daimon.adapters.discord.room_write_approval import (
     RoomWriteApprovals,
     _pages,
@@ -1179,9 +1178,7 @@ async def test_second_send_failure_keeps_first_page(card_case):
     indirect=["card_case"],
 )
 @pytest.mark.parametrize("refusal", ["returned", "raised"])
-async def test_refused_page_removes_posted_details(
-    card_case, position, cleanup, refusal, monkeypatch
-):
+async def test_refused_page_removes_posted_details(card_case, position, cleanup, refusal):
     card = RunningCard(card_case)
     card.transport.reject_delete = cleanup != "delete"
     live = card.apply_live
@@ -1203,8 +1200,6 @@ async def test_refused_page_removes_posted_details(
         assert len(card.transport.sent) < posted, "a page was shown after authority was lost"
 
     if cleanup == "retry and isolate":
-        # This test records the shipped retry schedule through an injected sleep.
-        monkeypatch.setattr(approval_module, "_EDIT_RETRY_DELAYS_S", (0.25, 0.5, 1.0))
 
         async def fail_one_delete(message_id):
             if message_id == 44:

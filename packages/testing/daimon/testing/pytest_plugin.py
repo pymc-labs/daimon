@@ -10,13 +10,12 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mappin
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import pytest
 import pytest_asyncio
 import structlog
-from daimon.testing.time_limits import shorten_time_limit
 from hypothesis import settings
 
 if TYPE_CHECKING:
@@ -146,11 +145,9 @@ def approval_card_work_budget(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def short_time_limit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> Callable[[ModuleType, str, float], None]:
-    """Shorten a registered production limit for one test, then restore it."""
-    return lambda owner, name, seconds: shorten_time_limit(monkeypatch, owner, name, seconds)
+def fast_dm_fence_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check a lost direct-message fence promptly in tests of lock loss."""
+    monkeypatch.setattr("daimon.core.direct_messages._FENCE_CHECK_S", 0.05)
 
 
 @pytest.fixture

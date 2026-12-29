@@ -448,11 +448,10 @@ async def test_concurrent_dm_claims_serialize_and_wrong_owner_has_no_route(
 
 
 async def test_a_dm_turn_whose_owner_fence_drops_stops_instead_of_running_on(
-    db_session, db_session_factory, monkeypatch, short_time_limit
+    db_session, db_session_factory, fast_dm_fence_check
 ):
     """A dropped fence connection cancels the turn's body and fails it as interrupted."""
     _tenant, deps, *_ = await _setup(db_session, db_session_factory)
-    short_time_limit(core_direct_messages, "_FENCE_CHECK_S", 0.05)
     ran_on = False
     with pytest.raises(core_direct_messages.DirectMessageClaimLost):
         async with core_direct_messages.owner_dm_turn(
@@ -469,12 +468,11 @@ async def test_a_dm_turn_whose_owner_fence_drops_stops_instead_of_running_on(
 
 
 async def test_a_waiting_dm_turn_takes_over_once_the_holder_loses_its_fence(
-    db_session, db_session_factory, monkeypatch, short_time_limit
+    db_session, db_session_factory, fast_dm_fence_check
 ):
     """The waiter claims over the stopped holder, whose finish and delivery are refused."""
     tenant, deps, admission, *_ = await _setup(db_session, db_session_factory)
     route = await _start(tenant, deps, admission)
-    short_time_limit(core_direct_messages, "_FENCE_CHECK_S", 0.05)
     turn = functools.partial(
         core_direct_messages.owner_dm_turn, deps, platform="discord", owner="42"
     )
