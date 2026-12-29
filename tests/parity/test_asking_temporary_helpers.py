@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -24,8 +24,11 @@ from anthropic.types.beta import BetaManagedAgentsAgentReference, BetaManagedAge
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import helpers as tool
 from daimon.adapters.mcp.tools._session_gate import session_card_gap
+from daimon.adapters.mcp.tools.agents import _fork_agent_impl  # pyright: ignore[reportPrivateUsage]
 from daimon.core import helpers, output_delivery
+from daimon.core.channel_backend import record_born_backend
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.helper_spend import BUDGET_SPENT
 from daimon.core.ma_identity import derive_agent_uuid
@@ -41,6 +44,7 @@ from daimon.core.stores import (
 )
 from daimon.core.stores.domain import Role, TurnOriginRow, helper_thread_key
 from daimon.core.stores.scoped_config_read import resolve
+from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.temporary_helpers import SANDBOX_TOOLS
 from daimon.core.turn.admission import admit
 from daimon.core.turn.outcomes import HelperLine, TurnObservation, drain_outcomes
@@ -50,6 +54,8 @@ from daimon.testing.eventually import eventually
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent
 from fastmcp.exceptions import ToolError
+from mux.contracts.ids import ModelRef, Provider
+from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
 from mux.testing.drivers.anthropic.ma import MARouter, NotHandled
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
 from mux.testing.fake_model_server import say
@@ -60,7 +66,7 @@ from packages.adapters.mcp.tests.harness import auth_identity
 from .selfhosted_e2e import CHANNEL, OTHER_MODEL, PERSON, PLATFORM, THREAD, replying
 from .test_selfhosted_moves import CLAUDE, OPENAI, A, Choice, ClaudeWire, _asks
 from .test_selfhosted_moves import moves as moves
-from .test_temporary_helpers import BACKENDS, DAIMON, GEMINI, Team, _sent
+from .test_temporary_helpers import BACKENDS, DAIMON, GEMINI, SANDBOX, Team, _sent
 from .test_temporary_helpers import team as team
 
 pytestmark = pytest.mark.usefixtures("provider_keys")
@@ -323,6 +329,21 @@ async def _hire(team: Team, agent_id: str, name: str, *, made: datetime) -> None
         )
 
 
+async def _switch_off(team: Team, key: str) -> None:
+    e2e = team.moves.e2e
+    async with e2e.sessionmaker.begin() as db:
+        await set_workspace_feature(
+            db,
+            None,
+            tenant_id=e2e.tenant_id,
+            platform=PLATFORM,
+            key=key,
+            value="off",
+            account_id=None,
+            surface="cli",
+        )
+
+
 async def _credit(team: Team, usd: int) -> None:
     e2e = team.moves.e2e
     async with e2e.sessionmaker.begin() as db:
@@ -472,18 +493,7 @@ async def test_a_helper_asked_again_goes_on_even_after_it_was_stopped(team: Team
 async def test_a_model_a_helper_cannot_have_is_refused_before_anything_is_asked(
     team: Team, role: Role, model: str, why: str
 ) -> None:
-    e2e = team.moves.e2e
-    async with e2e.sessionmaker.begin() as db:
-        await set_workspace_feature(
-            db,
-            None,
-            tenant_id=e2e.tenant_id,
-            platform=PLATFORM,
-            key="thread_providers",
-            value="off",
-            account_id=None,
-            surface="cli",
-        )
+    await _switch_off(team, "thread_providers")
     async with _asking(team, role=role) as turn:
         with pytest.raises(ToolError, match=why):
             await turn.ask("new", model=model)
@@ -630,6 +640,17 @@ async def test_a_cost_known_only_once_the_turn_ended_stops_the_others(team: Team
         assert (stopped.status, stopped.reply) == ("stopped", BUDGET_SPENT)
 
 
+def _off(session: dict[str, Any]) -> set[str]:
+    """The built-in tools a Claude session was started without."""
+    return {
+        tool["name"]
+        for toolset in session["agent"]["tools"]
+        if toolset["type"].startswith("agent_toolset")
+        for tool in toolset["configs"]
+        if not tool["enabled"]
+    }
+
+
 @pytest.mark.parametrize(
     ("maker", "cut"),
     [(CLAUDE, {"grep"}), (GEMINI, SANDBOX_TOOLS)],
@@ -657,17 +678,86 @@ async def test_an_agent_made_in_this_turn_is_held_to_its_makers_tools(
         for session in team.moves.claude.sessions.values()
     ]
     assert servers == [["daimon-mcp"], ["daimon-mcp", "extra"]]
-    made, older = (
-        {
-            tool["name"]
-            for toolset in session["agent"]["tools"]
-            if toolset["type"].startswith("agent_toolset")
-            for tool in toolset["configs"]
-            if not tool["enabled"]
-        }
-        for session in team.moves.claude.sessions.values()
-    )
+    made, older = map(_off, team.moves.claude.sessions.values())
     assert (made, older) == (cut, set())
+
+
+async def _saved_at(team: Team, at: Choice, tools: tuple[str, ...] | None) -> None:
+    """The team's agent is one saved at `at`, listing its provider's own `tools`."""
+    e2e, model = team.moves.e2e, at[1]
+    provider = cast(Provider, at[0])
+    record = await SelfHostedAgents(e2e.sessionmaker).create(
+        owned_scope(e2e.tenant_id, None),
+        AgentSpec(
+            name="Saved",
+            model=ModelRef(provider=provider, id=model),
+            mcp_servers=(MCPConnection(name="daimon-mcp", url=DAIMON),),
+            tools=None if tools is None else tuple(ToolSpec(name=t, kind="builtin") for t in tools),
+        ),
+        key="saved",
+    )
+    async with e2e.sessionmaker.begin() as db:
+        await record_born_backend(
+            db,
+            tenant_id=e2e.tenant_id,
+            record_id=record.ref.id,
+            agent_name="Saved",
+            provider=provider,
+            model=model,
+        )
+        await scoped_config_write.set_fields(
+            db,
+            scope=TenantScopeRef(tenant_id=e2e.tenant_id),
+            tenant_id=e2e.tenant_id,
+            agent_name="Saved",
+        )
+
+
+@pytest.mark.parametrize(
+    ("at", "tools", "off_here", "runs"),
+    [
+        (OPENAI, ("bash",), None, True),
+        (OPENAI, None, None, True),
+        (GEMINI, ("code_execution",), None, True),
+        (GEMINI, None, None, True),
+        (GEMINI, ("web_search",), None, False),
+        (OPENAI, ("bash",), "tool.grep", False),
+        (GEMINI, None, "tool.grep", False),
+    ],
+)
+async def test_a_maker_saved_at_its_provider_passes_on_the_sandbox_its_own_reply_runs(
+    team: Team, at: Choice, tools: tuple[str, ...] | None, off_here: str | None, runs: bool
+) -> None:
+    """Such an agent lists its provider's one tool, or none, never Claude's six."""
+    await _saved_at(team, at, tools)
+    if off_here is not None:
+        await _switch_off(team, off_here)
+    async with _asking(team) as turn:
+        assert turn.origin.responder_name == "Saved"
+        await _hire(team, "agent_made", "Made", made=datetime.now(UTC))
+        assert (await turn.ask("Made")).status == "done"
+    [made] = team.moves.claude.sessions.values()
+    assert _off(made) & SANDBOX_TOOLS == (set() if runs else SANDBOX_TOOLS)
+
+
+@pytest.mark.parametrize(("at", "listed"), [(OPENAI, "bash"), (GEMINI, "code_execution")])
+async def test_a_helper_copy_of_an_agent_saved_at_its_provider_runs_with_its_sandbox(
+    team: Team, at: Choice, listed: str
+) -> None:
+    await _saved_at(team, at, (listed,))
+    async with _asking(team) as turn:
+        await _fork_agent_impl(
+            turn.runtime,
+            turn.auth,
+            "Saved",
+            "Copy",
+            expected_ma_agent_id=turn.origin.responder_ma_agent_id,
+            origin_context_id=str(turn.origin.id),
+            as_helper=True,
+        )
+        answer = await turn.ask("Copy")
+    assert answer.status == "done", answer.reply
+    assert SANDBOX[at] in "".join(_sent(call) for wire in team.wires() for call in wire)
 
 
 async def test_a_helper_with_daimons_tools_can_ask_the_person_to_approve_a_write(

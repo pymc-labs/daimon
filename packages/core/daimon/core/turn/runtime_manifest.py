@@ -116,6 +116,7 @@ if TYPE_CHECKING:
         SourceRepresentation,  # pyright: ignore[reportPrivateUsage]
     )
     from daimon.core.stores.neutral_catalog import AgentRevision
+    from daimon.core.turn.deps import TurnDeps
     from daimon.core.turn.prepare import ProviderPreparationRequest
     from mux.contracts.ids import Scope
     from mux.contracts.ports import ManagedAgents
@@ -815,18 +816,12 @@ async def _capture_source_capabilities(
         spec, scope = source.effective_spec, source.resource_scope
         if spec is None or scope is None or scope != request.scope:
             raise ValueError("missing captured source")
-        loop_record = _loop_record(source)
-        if (loop_record or _host_supplies_tools(source)) and (
-            request.deps.mcp.public_url is not None
-        ):
-            from daimon.core.defaults.owned import host_tools_spec
-
-            spec = host_tools_spec(
+        if source.source is not None:
+            spec = hosted_spec(
+                request.deps,
+                source.source.ref.id,
                 spec,
-                str(request.deps.mcp.public_url),
-                tool_safety=request.deps.tool_safety,
                 asks_before_publishing=bool(source.asks_before_publishing),
-                daimon_mounted=loop_record,
             )
         isolated = not request.admission.toolset.daimon_tools
         if isolated:
@@ -1970,6 +1965,25 @@ def classify_source_obligations(
     if spec.model.options:
         missing.add("source_definition")
     return frozenset(missing)
+
+
+def hosted_spec(
+    deps: TurnDeps, agent_id: str, spec: AgentSpec, *, asks_before_publishing: bool = False
+) -> AgentSpec:
+    """`spec` of the agent `agent_id` with the toolsets its reply runs: a Daimon record's are
+    its host's to supply (`host_tools_spec`), any other agent's are its own."""
+    from daimon.core.defaults.owned import host_tools_spec
+
+    loop_record = keeps_daimon_memory(agent_id)
+    if deps.mcp.public_url is None or not (loop_record or agent_id.startswith("dm_agent_")):
+        return spec
+    return host_tools_spec(
+        spec,
+        str(deps.mcp.public_url),
+        tool_safety=deps.tool_safety,
+        asks_before_publishing=asks_before_publishing,
+        daimon_mounted=loop_record,
+    )
 
 
 def _host_supplies_tools(source: BackendAgent) -> bool:

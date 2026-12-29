@@ -25,6 +25,7 @@ from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, same_mcp_url
 from daimon.core.stores.domain import BackendAgent, HelperSetup
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from mux.contracts.config import DEFAULT_BACKEND
+from mux.contracts.ids import Provider
 from mux.profiles import backend_profile, get_profile
 from mux.profiles.selfhosted import LOOP
 from pydantic import JsonValue
@@ -306,6 +307,55 @@ def _tools_here(admission: Admission) -> list[dict[str, Any]]:
     )
 
 
+def _reply_tools(deps: TurnDeps, admission: Admission) -> list[Tool]:
+    """The toolsets `admission`'s own reply runs; a record its provider keeps may list none, and
+    then runs its host's. None at all when that can't be told."""
+    from daimon.core.mux_backend import resource_scope
+    from daimon.core.mux_compat import source_agent_record
+    from daimon.core.turn.runtime_manifest import hosted_spec
+    from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE
+
+    agent = admission.agent
+    if not agent.id.startswith("dm_agent_"):
+        return cast(list[Tool], _tools_here(admission))
+    record = source_agent_record(agent, resource_scope(tenant_id=str(_tenant_of(admission))))
+    if record is None:
+        return []
+    tools = [
+        tool
+        for extension in hosted_spec(deps, agent.id, record.spec).extensions or ()
+        if extension.namespace == AGENT_TOOLS_NAMESPACE
+        for tool in cast("list[dict[str, Any]]", extension.value.get("tools") or [])
+    ]
+    return cast(list[Tool], admission.toolset.apply_builtins(tools))
+
+
+async def _lists_the_sandbox(deps: TurnDeps, admission: Admission, tools: list[Tool]) -> bool:
+    """Whether an agent saved at its provider lists that provider's one tool for the sandbox,
+    with none of the six it stands for turned off, by the agent or by its place."""
+    from daimon.core.features.snapshot import resolve_features
+
+    profile, features = (
+        get_profile(backend_profile(cast(Provider, _provider(admission)))),
+        admission.features,
+    )
+    if not admission.agent.id.startswith("dm_agent_") or features is None:
+        return False
+    if not builtin_enabled(tools, profile.execution_tool):
+        return False
+    # Read without the agent's own list: what it leaves out would hide its place's switch.
+    keys = tuple(f"tool.{name}" for name in SANDBOX_TOOLS)
+    here = await resolve_features(deps.sessionmaker, deps.settings, features.place, keys=keys)
+    off = {
+        config.get("name")
+        for tool in cast("list[dict[str, Any]]", tools)
+        if str(tool.get("type")).startswith("agent_toolset")
+        for config in tool.get("configs") or ()
+        if config.get("enabled") is False
+    }
+    return all(map(here.on, keys)) and not off & SANDBOX_TOOLS
+
+
 async def helper_maker(deps: TurnDeps, admission: Admission, *, since: datetime) -> HelperMaker:
     """What the agent of the asking turn `admission`, begun at `since`, has to share."""
     offered = frozenset(await offered_tools(deps, admission))
@@ -313,12 +363,11 @@ async def helper_maker(deps: TurnDeps, admission: Admission, *, since: datetime)
     daimon = DAIMON_SERVER_NAME in offered and admission.toolset.daimon_tools
     if daimon and deps.mcp.public_url is not None:
         urls.add(str(deps.mcp.public_url))
-    tools = cast(list[Tool], _tools_here(admission))
+    tools = _reply_tools(deps, admission)
     builtins = frozenset(name for name in BUILTIN_TOOLS if builtin_enabled(tools, name))
-    if _provider(admission) not in (DEFAULT_BACKEND, LOOP.provider) and not (
-        builtins >= SANDBOX_TOOLS
-    ):
-        builtins -= SANDBOX_TOOLS
+    if _provider(admission) not in (DEFAULT_BACKEND, LOOP.provider):
+        whole = builtins >= SANDBOX_TOOLS or await _lists_the_sandbox(deps, admission, tools)
+        builtins = builtins | SANDBOX_TOOLS if whole else builtins - SANDBOX_TOOLS
     return HelperMaker(
         since=since,
         server_urls=frozenset(urls),
