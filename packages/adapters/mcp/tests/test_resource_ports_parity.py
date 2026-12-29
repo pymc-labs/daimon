@@ -358,6 +358,9 @@ class SessionFactory:
     async def scalars(self, *args: object) -> Any:
         return _Rows()
 
+    async def execute(self, *args: object) -> Any:
+        return _Rows()
+
 
 class _Rows(list[Any]):
     def all(self) -> list[Any]:
