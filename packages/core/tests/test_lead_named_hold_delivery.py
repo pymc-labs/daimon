@@ -445,11 +445,11 @@ async def test_private_channel_transport_timeout_retries(
         row = await session.scalar(select(LeadNamedHold))
         assert row is not None
         assert row.deliveries["8"]["state"] == "retry"
-        assert row.deliveries["8"]["attempts"] == 0
+        assert row.deliveries["8"]["attempts"] == 1
     assert await issues(sessions, tenant.id) == []
 
 
-async def test_channel_open_failures_keep_the_first_nonce_without_send_entries(
+async def test_five_channel_open_failures_refuse_and_list_the_notice(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
     sessions, tenant, fernet, _store, _source = await _held(db_nullpool_engine, "hold-open-five")
@@ -460,7 +460,7 @@ async def test_channel_open_failures_keep_the_first_nonce_without_send_entries(
 
     notifier = discord_named_hold_notifier(open_dm, lambda: False, {})
     nonces: list[str] = []
-    for _attempt in range(5):
+    for attempt in range(5):
         assert (
             await poll_named_holds_once(
                 sessions,
@@ -471,15 +471,54 @@ async def test_channel_open_failures_keep_the_first_nonce_without_send_entries(
             )
             == 0
         )
-        assert await issues(sessions, tenant.id) == []
         async with sessions() as session:
             row = await session.scalar(select(LeadNamedHold))
             assert row is not None
-            assert row.deliveries["8"]["state"] == "retry"
-            assert row.deliveries["8"]["attempts"] == 0
-            nonces.append(row.deliveries["8"]["nonce"])
+            if attempt < 4:
+                assert await issues(sessions, tenant.id) == []
+                assert row.deliveries["8"]["state"] == "retry"
+                assert row.deliveries["8"]["attempts"] == attempt + 1
+                nonces.append(row.deliveries["8"]["nonce"])
+            else:
+                assert row.deliveries["8"]["state"] == "refused"
         now[0] += timedelta(seconds=2)
     assert len(set(nonces)) == 1
+    assert [
+        (kind, person, reason) for kind, _, person, reason in await issues(sessions, tenant.id)
+    ] == [("legal", "8", "Private message did not arrive after five tries")]
+
+
+async def test_mixed_failures_count_once_and_pre_entry_giveback_counts_none(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions, tenant, _fernet, store, source = await _held(db_nullpool_engine, "hold-mixed")
+    digest = store.digest_of(source)
+    now = datetime.now(UTC)
+    nonce: str | None = None
+    for index, entered in enumerate((False, True, None, False, True, False)):
+        at = now + timedelta(minutes=index)
+        item = await claim(sessions, tenant.id, digest, "8", at)
+        assert item is not None
+        if nonce is None:
+            nonce = item.nonce
+        assert item.nonce == nonce
+        if entered:
+            assert await mark_send_prepared(sessions, item, at)
+            assert await enter_send(sessions, item, at)
+        await settle(
+            sessions, item, Outcome.GIVE_BACK if entered is None else Outcome.RETRY, None, at
+        )
+        if index < 5:
+            async with sessions() as session:
+                row = await session.scalar(select(LeadNamedHold))
+                assert row is not None
+                assert row.deliveries["8"]["state"] == "retry"
+                assert row.deliveries["8"]["attempts"] == (1, 2, 2, 3, 4)[index]
+                assert row.deliveries["8"]["nonce"] == nonce
+            assert await issues(sessions, tenant.id) == []
+    assert [
+        (kind, person, reason) for kind, _, person, reason in await issues(sessions, tenant.id)
+    ] == [("legal", "8", "Private message did not arrive after five tries")]
 
 
 @pytest.mark.parametrize(("prior_spent", "stopping"), [(0, True), (4, True), (4, False)])

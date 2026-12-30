@@ -325,8 +325,11 @@ def settle_locked(
             }
         row.deliveries = deliveries
         return
-    # Only enter_send spends an attempt. Settlement never advances the count.
+    # A failed try spends one attempt: entry counted it if the send started;
+    # settlement counts it otherwise. Give-back above spends nothing.
     attempts = int(previous["attempts"])
+    if state == Outcome.RETRY and not call_entered(previous):
+        attempts += 1
     if state == Outcome.RETRY and attempts >= MAX_ATTEMPTS:
         state = OUTCOME_BY_CONDITION[Condition.ATTEMPTS_EXHAUSTED]
         reason = reason or "Private message did not arrive after five tries"

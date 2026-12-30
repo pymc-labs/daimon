@@ -22,14 +22,14 @@ The credentials file holds the Gmail and CRM credentials. Keep them out of chat 
 
 Gmail needs profiles, messages, lists and modify permission to archive messages. It does not need permission to send email. The CRM needs company, contact and deal access. Create the required unique identity properties before enabling processing. Runtime refuses to write when it cannot verify uniqueness or the configured portal.
 
-The policy command can keep selected senders' mail in the inbox, indicate that another tool creates deals, or route a type of enquiry to a different private channel:
+The policy command can keep a sender's mail unread, mark deals from posts, or route enquiries to another private channel:
 
 ```bash
 daimon leads policy TENANT_UUID --inbox-sender example.org --deals-from-posts --owner USER_ID
 daimon leads policy TENANT_UUID --route course=CHANNEL_ID:USER_ID
 ```
 
-A routed enquiry is recorded with its route name and posted in that route's channel. Its email is archived; no CRM record is created. The owner and destination must be able to access the private thread.
+A routed enquiry appears in its route's channel. Its email is archived; no CRM record is created. The owner and destination must be able to access the private thread.
 
 For a sender who causes repeated held notices, add `--inbox-sender`; their mail stays unread without a notice.
 
@@ -93,7 +93,7 @@ daimon workflows publish WORKFLOW_UUID --tenant TENANT_UUID --as OWNER_UUID
 daimon workflows to-routine WORKFLOW_UUID --tenant TENANT_UUID
 ```
 
-A routine can be restored only from its own published workflow shape. Resume delivers work the workflow already decided.
+A routine can be restored only from its own published workflow shape.
 
 ## Review and delivery
 
@@ -126,7 +126,7 @@ Intake sends notices by DM to configured owners. A notice contains no email text
 | A routed enquiry needs review. | Review it in the route's private channel. Make sure Daimon can post there. |
 | Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. The message remains in the inbox while it waits. |
 
-Send entry spends an attempt permanently. In-flight shutdown sends retry with the same identifier; fifth entries are refused and shown to operators. Held notices are never lost: mail stays unread in the inbox; a person sees notice or failure. List failures:
+A failed try spends one attempt, before or after the send starts. A send that has started stays counted whatever happens; stopping before the send starts spends none. After shutdown, an in-flight send retries with the same identifier, or its fifth attempt is refused and shown to operators. Held mail stays unread; a person sees the notice or its failure. List failures:
 
 ```bash
 daimon leads held-issues TENANT_UUID

@@ -4510,9 +4510,10 @@ class Settings(BaseSettings):
         default=60,
         ge=1,
         description=(
-            "Seconds between held-mail delivery attempts. Send entry spends an attempt "
-            "permanently; stopping before entry spends none. An in-flight send at shutdown "
-            "retries after staleness with the same nonce, or on its fifth entry is refused "
+            "Seconds between held-mail delivery attempts. A failed try spends one attempt, "
+            "before or after the send starts; a send that has started stays counted whatever "
+            "happens; stopping before the send starts spends none. An in-flight send at shutdown "
+            "retries after staleness with the same nonce, or on its fifth attempt is refused "
             "and listed for the operator. Held mail stays unread; the person sees a notice "
             "or its failure. "
             "Configure DAIMON_NAMED_HOLD_RETRY_SECONDS."
