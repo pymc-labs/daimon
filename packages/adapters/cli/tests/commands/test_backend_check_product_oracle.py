@@ -892,9 +892,7 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
     if [(item.verdict, item.reason) for item in shown_target] != [
         ("breaks", writer_refused.value.reason)
     ]:
-        mismatches.append(
-            f"host rule: check {shown_target}, writer {writer_refused.value.reason}"
-        )
+        mismatches.append(f"host rule: check {shown_target}, writer {writer_refused.value.reason}")
 
     # A claim is work still held by the scheduler. Finished executions are not claims.
     tenant = await make_tenant(db_session)
