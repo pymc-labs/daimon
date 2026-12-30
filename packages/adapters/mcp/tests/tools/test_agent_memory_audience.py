@@ -13,6 +13,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import agent_memory as tools
 from daimon.core import host_memory
 from daimon.core.agent_chat_turns import agent_chat_scope
+from daimon.core.features.deployment import env_features
 from daimon.core.host_memory import HostMemoryPlace, choose_store
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.provider_routine import routine_scope_thread
@@ -20,8 +21,10 @@ from daimon.core.stores.domain import FeatureTarget, Role, TurnOriginRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.settings_mock import bare_settings
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from mcp.types import TextContent
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..harness import auth_identity
@@ -141,7 +144,7 @@ async def _open(
     if chat_personal is not None:
         # An agent chat turn: unattended, its conversation opened with or without it.
         chat = SimpleNamespace(account_id=account, personal_memory=chat_personal)
-        monkeypatch.setattr(tools.conversations, "get", AsyncMock(return_value=chat))
+        monkeypatch.setattr(tools.conversations, "get", AsyncMock(return_value=chat))  # pyright: ignore[reportPrivateImportUsage]
     if step:
         found = AsyncMock(return_value=SimpleNamespace(personal=False, subject=None))
         monkeypatch.setattr(tools, "bound_step", found)
@@ -498,7 +501,7 @@ async def test_workspace_memory_off_refuses_every_hosted_memory_tool(
     if agent_chat:
         thread = agent_chat_scope(uuid.uuid4())
         chat = SimpleNamespace(account_id=account.id, personal_memory=case == "personal-agent-chat")
-        monkeypatch.setattr(tools.conversations, "get", AsyncMock(return_value=chat))
+        monkeypatch.setattr(tools.conversations, "get", AsyncMock(return_value=chat))  # pyright: ignore[reportPrivateImportUsage]
     if case == "routine":
         thread = routine_scope_thread(uuid.uuid4())
         routine = SimpleNamespace(
@@ -534,7 +537,11 @@ async def test_workspace_memory_off_refuses_every_hosted_memory_tool(
         ),
     )
     monkeypatch.setattr(tools, "_auth", AsyncMock(return_value=auth))
-    monkeypatch.setattr(tools, "anthropic_configured", lambda _: True)
+
+    def configured(_client: object) -> bool:
+        return True
+
+    monkeypatch.setattr(tools, "anthropic_configured", configured)
     origin = _origin(
         tenant.id,
         account.id,
@@ -577,3 +584,103 @@ async def test_workspace_memory_off_refuses_every_hosted_memory_tool(
                     )
                 assert str(error.value) == refusal
     store.assert_not_awaited()
+
+
+async def test_selfhosted_memory_tool_settings_lock_returns_clean_error_without_a_row(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    from daimon.core.memory_store import selfhosted_store
+    from daimon.core.stores.selfhosted_memory import SHARED_SCOPE
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="sh_agent_test")
+    auth = auth_identity(account.id, tenant.id, role=Role.USER, platform="discord",
+                         chat_agent_id=agent_id, anthropic_disabled=True)  # fmt: skip
+    monkeypatch.setattr(tools, "_auth", AsyncMock(return_value=auth))
+    monkeypatch.setattr(
+        tools,
+        "require_turn_origin",
+        AsyncMock(
+            return_value=_origin(
+                tenant.id, account.id, ROOM, read_only=False, record="sh_agent_test"
+            )
+        ),
+    )
+    settings = bare_settings()
+    settings.features["memory_shared"] = "off:locked"
+    env_features.cache_clear()
+    request.addfinalizer(env_features.cache_clear)
+    runtime = cast(
+        "McpRuntime",
+        SimpleNamespace(client=object(), settings=settings, session_factory=db_session_factory),
+    )
+    mcp = FastMCP()
+    tools.register_agent_memory_tools(mcp, runtime)
+    async with Client(mcp) as client:
+        with pytest.raises(ToolError, match="Memory is off here"):
+            await client.call_tool(
+                "memory_create",
+                {"origin_context_id": "origin", "path": "/note.md", "content": "note"},
+            )
+    assert (
+        await selfhosted_store(
+            db_session_factory, tenant_id=tenant.id, agent_id=agent_id, scope=SHARED_SCOPE
+        )
+        is None
+    )
+
+
+async def test_selfhosted_memory_tool_uses_runtime_settings_over_environment_lock(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    from daimon.core.memory_store import selfhosted_store
+    from daimon.core.stores.selfhosted_memory import SHARED_SCOPE
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="sh_agent_test")
+    auth = auth_identity(account.id, tenant.id, role=Role.USER, platform="discord",
+                         chat_agent_id=agent_id, anthropic_disabled=True)  # fmt: skip
+    monkeypatch.setattr(tools, "_auth", AsyncMock(return_value=auth))
+    monkeypatch.setattr(
+        tools,
+        "require_turn_origin",
+        AsyncMock(
+            return_value=_origin(
+                tenant.id, account.id, ROOM, read_only=False, record="sh_agent_test"
+            )
+        ),
+    )
+    settings = bare_settings()
+    settings.features["memory_shared"] = "on"
+    monkeypatch.setenv("DAIMON_FEATURES__MEMORY_SHARED", "off:locked")
+    env_features.cache_clear()
+    request.addfinalizer(env_features.cache_clear)
+    runtime = cast(
+        "McpRuntime",
+        SimpleNamespace(client=object(), settings=settings, session_factory=db_session_factory),
+    )
+    mcp = FastMCP()
+    tools.register_agent_memory_tools(mcp, runtime)
+    async with Client(mcp) as client:
+        result = await client.call_tool(
+            "memory_create",
+            {"origin_context_id": "origin", "path": "/note.md", "content": "note"},
+        )
+    assert isinstance(result.content[0], TextContent)
+    assert result.content[0].text == "Saved /note.md."
+    assert (
+        await selfhosted_store(
+            db_session_factory, tenant_id=tenant.id, agent_id=agent_id, scope=SHARED_SCOPE
+        )
+        is not None
+    )

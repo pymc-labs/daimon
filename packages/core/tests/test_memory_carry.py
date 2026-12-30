@@ -6,6 +6,7 @@ import hashlib
 from collections import deque
 
 import httpx
+import pytest
 from daimon.core import memory_carry
 from daimon.core.memory_carry import CarriedMemory
 from daimon.core.memory_store import AnthropicMemoryStore, MemoryRecord
@@ -13,6 +14,25 @@ from daimon.core.mux_backend import resource_scope
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 
 _copy_store = memory_carry._copy_store  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    ("carried", "sentence"),
+    [
+        (CarriedMemory(shared=1), "Memory copied: shared memory (1 file)."),
+        (
+            CarriedMemory(shared=1, creation_blocked=True),
+            "Memory copied: shared memory (1 file). Memory is off here, so the rest of the old memory was left in place.",
+        ),
+        (
+            CarriedMemory(creation_blocked=True),
+            "Memory is off here, so the old memory was left in place.",
+        ),
+        (CarriedMemory(), "No memory to copy."),
+    ],
+)
+def test_memory_receipt_says_exactly_what_was_copied(carried: CarriedMemory, sentence: str) -> None:
+    assert memory_carry.memory_receipt(carried) == sentence
 
 
 class Store:
