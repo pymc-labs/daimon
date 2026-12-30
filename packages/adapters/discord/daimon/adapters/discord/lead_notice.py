@@ -120,10 +120,6 @@ def discord_named_hold_notifier(
         async def attempt(
             url: str, nonce: str, may_send: Callable[[], bool]
         ) -> tuple[HoldOutcome, str | None]:
-            if is_closed():
-                return OUTCOME_BY_CONDITION[Condition.WORKER_STOPPING], None
-            if not may_send():
-                return OUTCOME_BY_CONDITION[Condition.NO_LONGER_ELIGIBLE], None
             if not env_admits(policies, tenant_id, recipient):
                 return (
                     OUTCOME_BY_CONDITION[Condition.POLICY_BLOCKED],

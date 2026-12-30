@@ -4510,8 +4510,11 @@ class Settings(BaseSettings):
         default=60,
         ge=1,
         description=(
-            "Seconds between held-mail delivery attempts. A delivery is refused "
-            "after five failed attempts. Configure DAIMON_NAMED_HOLD_RETRY_SECONDS."
+            "Seconds between held-mail delivery attempts. A failed channel open or send "
+            "spends one attempt; stopping before the call spends none. Five failed "
+            "attempts refuse delivery. A send pending when shutdown's notice budget ends "
+            "is cut and retried after restart with the same nonce to limit duplicates. "
+            "Configure DAIMON_NAMED_HOLD_RETRY_SECONDS."
         ),
     )
     table_rendering: dict[uuid.UUID, bool] = Field(

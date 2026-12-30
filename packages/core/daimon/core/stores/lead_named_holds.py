@@ -81,6 +81,24 @@ def may_send(row: LeadNamedHold, person: str, now: datetime, attempts: int) -> b
     return person in row.recipient_ids and row.expires_at > now and 0 < attempts <= MAX_ATTEMPTS
 
 
+def claim_clock(delivery: dict[str, str | int]) -> datetime:
+    """The latest claim or send-entry time; a new send restarts stale recovery."""
+    return datetime.fromisoformat(str(delivery["at"]))
+
+
+def call_entered(delivery: dict[str, str | int]) -> bool:
+    """Older in-flight rows used `started`; unknown old rows may have sent."""
+    return bool(delivery.get("entered", delivery.get("started", True)))
+
+
+def spent_attempts(delivery: dict[str, str | int], outcome: Outcome) -> int:
+    """One retry spends one attempt; give-back spends none, including after a mark."""
+    attempts = int(delivery.get("attempts", 0))
+    if outcome == Outcome.RETRY and not call_entered(delivery):
+        return attempts + 1
+    return attempts
+
+
 @dataclass(frozen=True)
 class Claim:
     tenant_id: UUID
@@ -119,7 +137,7 @@ async def due(
         if deliveries.get(person, {}).get("state") not in ("sent", "refused")
         and (
             deliveries.get(person, {}).get("state") != "sending"
-            or datetime.fromisoformat(deliveries[person]["at"]) <= now - STALE
+            or claim_clock(deliveries[person]) <= now - STALE
         )
     ]
 
@@ -148,21 +166,18 @@ async def claim(
         state = row.deliveries.get(person, {})
         if state.get("state") in ("sent", "refused"):
             return None
-        if state.get("state") == "sending" and datetime.fromisoformat(state["at"]) > now - STALE:
+        if state.get("state") == "sending" and claim_clock(state) > now - STALE:
             return None
-        if state.get("state") == "sending" and state.get("started") is False:
+        if state.get("state") == "sending" and not call_entered(state):
             # A process lost this claim before its outbound call. It did not
             # consume an attempt; the old nonce remains available to retry.
             state = {
                 "state": "retry",
                 "at": (now - retry_after).isoformat(),
                 "attempts": int(state.get("attempts", 0)),
-                "nonce": state["nonce"],
+                "nonce": str(state["nonce"]),
             }
-        if (
-            state.get("state") == "retry"
-            and datetime.fromisoformat(str(state["at"])) > now - retry_after
-        ):
+        if state.get("state") == "retry" and claim_clock(state) > now - retry_after:
             return None
         attempts = int(state.get("attempts", 0))
         if state.get("state") == "sending" and attempts >= MAX_ATTEMPTS:
@@ -180,7 +195,8 @@ async def claim(
                 "token": token,
                 "nonce": nonce,
                 "attempts": attempts,
-                "started": False,
+                "marked": False,
+                "entered": False,
             },
         }
         return Claim(
@@ -195,10 +211,10 @@ async def claim(
         )
 
 
-async def mark_send_started(
+async def mark_send_prepared(
     sessions: async_sessionmaker[AsyncSession], item: Claim, now: datetime
 ) -> bool:
-    """Record one attempted send before calling the platform; never restore an erased row."""
+    """Mark preparation without spending an attempt; never restore an erased row."""
     async with sessions() as session, session.begin():
         row = await session.scalar(
             select(LeadNamedHold)
@@ -218,9 +234,44 @@ async def mark_send_started(
             row, item.recipient, now, attempts + 1
         ):
             return False
+        row.deliveries = {**row.deliveries, item.recipient: {**delivery, "marked": True}}
+        return True
+
+
+async def enter_send(
+    sessions: async_sessionmaker[AsyncSession], item: Claim, now: datetime
+) -> bool:
+    """Commit call entry and restart its clock immediately before the outbound call."""
+    async with sessions() as session, session.begin():
+        row = await session.scalar(
+            select(LeadNamedHold)
+            .where(
+                LeadNamedHold.tenant_id == item.tenant_id,
+                LeadNamedHold.source_digest == item.digest,
+                live_hold(now),
+                LeadNamedHold.tenant_id.in_(live_tenant_ids()),
+            )
+            .with_for_update(skip_locked=True)
+        )
+        if row is None:
+            return False
+        delivery = row.deliveries.get(item.recipient, {})
+        attempts = int(delivery.get("attempts", 0))
+        if (
+            delivery.get("token") != item.token
+            or delivery.get("marked") is not True
+            or call_entered(delivery)
+            or not may_send(row, item.recipient, now, attempts + 1)
+        ):
+            return False
         row.deliveries = {
             **row.deliveries,
-            item.recipient: {**delivery, "attempts": attempts + 1, "started": True},
+            item.recipient: {
+                **delivery,
+                "entered": True,
+                "attempts": attempts + 1,
+                "at": now.isoformat(),
+            },
         }
         return True
 
@@ -274,7 +325,7 @@ def settle_locked(
             deliveries.pop(item.recipient, None)
         row.deliveries = deliveries
         return
-    attempts = int(previous["attempts"])
+    attempts = spent_attempts(previous, state)
     if state == Outcome.RETRY and attempts >= MAX_ATTEMPTS:
         state = OUTCOME_BY_CONDITION[Condition.ATTEMPTS_EXHAUSTED]
         reason = reason or "Private message did not arrive after five tries"

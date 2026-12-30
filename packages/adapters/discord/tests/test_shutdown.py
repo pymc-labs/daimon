@@ -768,3 +768,162 @@ async def test_idle_named_hold_poller_wakes_without_spending_notice_drain_budget
             await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]
     assert bot._named_hold_poller_task.done()  # pyright: ignore[reportPrivateUsage]
     assert not any(entry["event"] == "discord.drain_named_holds_pending" for entry in logs)
+
+
+async def test_rate_limited_hold_cut_at_shutdown_recovers_with_the_same_nonce(
+    db_nullpool_engine: AsyncEngine, db_clean: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from datetime import timedelta
+    from uuid import uuid4
+
+    from cryptography.fernet import Fernet
+    from daimon.adapters.discord.lead_notice import discord_named_hold_notifier
+    from daimon.core.github_credentials import build_multifernet
+    from daimon.core.lead_intake import IntakeConfig, LeadSource, LeadSourceKind
+    from daimon.core.lead_named_hold_notices import poll_named_holds_once, run_named_hold_poller
+    from daimon.core.stores.direct_messages import set_dm_enabled
+    from daimon.core.stores.lead_intake import IntakeStore
+    from daimon.testing.factories import make_tenant
+    from discord.http import HTTPClient, Route
+
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    async with sessions() as session, session.begin():
+        tenant = await make_tenant(session)
+        await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
+    fernet = build_multifernet((Fernet.generate_key().decode(),))
+    store = IntakeStore(sessions, fernet, tenant.id)
+    config = IntakeConfig(
+        agent_id=uuid4(),
+        mode="active",
+        guild_id="1",
+        channel_id="2",
+        gmail_mailbox="owner@example.test",
+        source_connection_id="gmail-1",
+        crm_connection_id="crm-1",
+        portal_id="3",
+        recipients=("sales@example.test",),
+        notifier_user_ids=("7",),
+        reconciliation_start=datetime.now(UTC) - timedelta(days=1),
+    )
+    await store.configure(config, {"hubspot_access_token": "synthetic"})
+    await store.capture_named_hold(
+        config,
+        LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="cut-1"),
+        "legal",
+        ("8",),
+    )
+    now = datetime.now(UTC)
+    gate_cleared = asyncio.Event()
+
+    class ObservedGate(asyncio.Event):
+        def clear(self) -> None:
+            super().clear()
+            gate_cleared.set()
+
+    class Response:
+        def __init__(self, status: int) -> None:
+            self.status = status
+            self.reason = "rate limited" if status == 429 else "OK"
+            self.headers = {"content-type": "application/json", "Via": "fake-discord"}
+
+        async def __aenter__(self) -> Response:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            pass
+
+        async def text(self, **kwargs: Any) -> str:
+            return json.dumps({"global": True, "retry_after": 3600}) if self.status == 429 else "{}"
+
+    class Session:
+        def __init__(self, status: int) -> None:
+            self.status = status
+            self.nonces: list[str] = []
+            self.closed = False
+
+        def request(self, *args: Any, **kwargs: Any) -> Response:
+            self.nonces.append(json.loads(kwargs["data"])["nonce"])
+            return Response(self.status)
+
+        async def close(self) -> None:
+            self.closed = True
+
+    bot = make_bot(_make_runtime())
+    waiting_session = Session(429)
+    bot.http._HTTPClient__session = waiting_session  # pyright: ignore[reportPrivateUsage]
+    observed_gate = ObservedGate()
+    observed_gate.set()
+    bot.http._global_over = observed_gate  # pyright: ignore[reportPrivateUsage]
+    route = Route("POST", "/channels/{channel_id}/messages", channel_id=108)
+
+    def notifier(client: HTTPClient, is_closed):
+        class Channel:
+            async def send(self, **kwargs: Any) -> None:
+                await client.request(
+                    route, json={"content": "A mail needs you", "nonce": kwargs["nonce"]}
+                )
+
+        async def open_dm(_guild: int, _user: int) -> Any:
+            return Channel()
+
+        return discord_named_hold_notifier(open_dm, is_closed, {})
+
+    monkeypatch.setattr(bot_module, "_DRAIN_NOTICES_S", 0.0)
+    bot._named_hold_poller_task = asyncio.create_task(  # pyright: ignore[reportPrivateUsage]
+        run_named_hold_poller(
+            sessions,
+            fernet,
+            notifier(bot.http, lambda: bot.draining),
+            should_stop=lambda: bot.draining,
+            stop_event=bot._named_hold_stop,  # pyright: ignore[reportPrivateUsage]
+            interval_s=3600,
+        )
+    )
+    async with hang_limit("Discord HTTP request reaches global rate limit"):
+        await gate_cleared.wait()
+        await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]
+    assert waiting_session.closed
+    assert not bot._named_hold_poller_task.done()  # pyright: ignore[reportPrivateUsage]
+    # Process teardown ends this task after close; no delivery settlement ran.
+    bot._named_hold_poller_task.cancel()  # pyright: ignore[reportPrivateUsage]
+    await asyncio.gather(bot._named_hold_poller_task, return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
+    async with sessions() as session:
+        state = await session.execute(
+            text(
+                "SELECT deliveries->'8'->>'state', deliveries->'8'->>'attempts' "
+                "FROM lead_named_holds"
+            )
+        )
+        assert state.one() == ("sending", "1")
+    recovered_client = HTTPClient(asyncio.get_running_loop())
+    recovered_client._global_over = asyncio.Event()  # pyright: ignore[reportPrivateUsage]
+    recovered_client._global_over.set()  # pyright: ignore[reportPrivateUsage]
+    recovered_session = Session(200)
+    recovered_client._HTTPClient__session = recovered_session  # pyright: ignore[reportPrivateUsage]
+    try:
+        assert (
+            await poll_named_holds_once(
+                sessions,
+                fernet,
+                notifier(recovered_client, lambda: False),
+                clock=lambda: now + timedelta(minutes=1),
+            )
+            == 0
+        )
+        assert recovered_session.nonces == []
+        assert (
+            await poll_named_holds_once(
+                sessions,
+                fernet,
+                notifier(recovered_client, lambda: False),
+                clock=lambda: now + timedelta(minutes=3),
+            )
+            == 1
+        )
+    finally:
+        await recovered_client.close()
+    assert waiting_session.nonces == recovered_session.nonces
+    async with sessions() as session:
+        state = await session.scalar(text("SELECT deliveries->'8'->>'state' FROM lead_named_holds"))
+        assert state == "sent"
