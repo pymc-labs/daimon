@@ -27,10 +27,10 @@ from daimon.core.stores.workflow_triggers import EventRow, TriggerRow
 from daimon.core.workflows import gate, runs
 from daimon.core.workflows.access import may_run
 from daimon.core.workflows.clock import add_duration
-from daimon.core.workflows.expressions import ExpressionError, evaluate, render
+from daimon.core.workflows.expressions import MAX_STEPS, ExpressionError, evaluate, render
 from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.runs import Sessions
-from daimon.core.workflows.spec import CallTrigger, Spec, parse_spec
+from daimon.core.workflows.spec import CallTrigger, Spec, can_spend, parse_spec
 from daimon.core.workflows.taint import UNTRUSTED_TRIGGERS
 from pydantic import JsonValue, ValidationError
 from sqlalchemy import func, select
@@ -50,14 +50,18 @@ class MappingError(ValueError):
 
 
 def map_inputs(
-    template: JsonValue, context: Mapping[str, JsonValue], *, now: datetime
+    template: JsonValue,
+    context: Mapping[str, JsonValue],
+    *,
+    now: datetime,
+    steps: int = MAX_STEPS,
 ) -> dict[str, JsonValue]:
     """The run's inputs from a trigger's mapping; without one the payload is the inputs."""
     if template is None:
         value = context.get("payload", context.get("event"))
     else:
         try:
-            value = render(template, context, now=now)
+            value = render(template, context, now=now, steps=steps)
         except ExpressionError as err:
             raise MappingError(str(err)) from err
     if not isinstance(value, dict):
@@ -65,14 +69,20 @@ def map_inputs(
     return value
 
 
-def passes(source: str | None, context: Mapping[str, JsonValue], *, now: datetime) -> bool:
+def passes(
+    source: str | None,
+    context: Mapping[str, JsonValue],
+    *,
+    now: datetime,
+    steps: int = MAX_STEPS,
+) -> bool:
     """A trigger's `start_when` or `match` filter; none passes everything."""
     if not source:
         return True
     try:
         if "${{" in source:
-            return render(source, context, now=now) is True
-        return evaluate(source, context, now=now) is True
+            return render(source, context, now=now, steps=steps) is True
+        return evaluate(source, context, now=now, steps=steps) is True
     except ExpressionError as err:
         raise MappingError(str(err)) from err
 
@@ -200,7 +210,7 @@ async def _over_cap(
 
 
 #: Trigger kinds behind their own feature flag (`WorkflowFeatures` field).
-_FEATURE_OF: Final = {"poll": "polls", "mention": "mentions"}
+_FEATURE_OF: Final = {"poll": "polls", "mention": "mentions", "message": "messages"}
 
 
 async def _start_one(
@@ -266,6 +276,7 @@ async def _start_one(
     if (
         not event.test
         and trigger.kind in UNTRUSTED_TRIGGERS
+        and can_spend(spec)
         and await _over_cap(session, trigger, config, spec, now)
     ):
         return "spend_cap"
@@ -291,7 +302,7 @@ async def _start_one(
             inputs=inputs,
             mode="test" if event.test else "live",
             untrusted_inputs=trigger.kind in UNTRUSTED_TRIGGERS,
-            origin=_origin(payload) if trigger.kind == "mention" else None,
+            origin=_origin(payload) if trigger.kind in ("mention", "message") else None,
         ),
         now=now,
     )

@@ -111,6 +111,7 @@ _TRIGGER_WORDS: Final[dict[str, str]] = {
     "event": "when another workflow finishes",
     "call": "from another workflow",
     "mention": "when someone tags Daimon",
+    "message": "when someone posts a message",
     "poll": "when something changes in a tool",
 }
 _GRANT_WORDS: Final[dict[str, str]] = {

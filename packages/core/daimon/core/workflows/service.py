@@ -67,18 +67,17 @@ from daimon.core.workflows.preflight import (
 )
 from daimon.core.workflows.runs import MAX_CHAIN_DEPTH, Sessions
 from daimon.core.workflows.spec import (
+    MACHINE_TRIGGERS,
     ActionNode,
     AgentNode,
     ApprovalNode,
     CallTrigger,
     CodeNode,
-    EventTrigger,
     ForEachNode,
-    PollTrigger,
-    ScheduleTrigger,
     Spec,
     WebhookTrigger,
     WorkflowNode,
+    can_spend,
     dump_spec,
     parse_spec,
     same_steps,
@@ -246,15 +245,15 @@ _STRICTNESS = {"allow": 0, "ask": 1, "deny": 2}
 
 
 def _rule_channels(spec: object) -> list[str | None]:
-    """Where a run reads its agents' tool rules: agent-wide, home, and each mention channel
-    (a mention run's origin, `action_step._origin_channel`)."""
+    """Where a run reads its agents' tool rules: agent-wide, home, and each channel a mention
+    or message trigger names (the run's origin, `action_step._origin_channel`)."""
     raw = obj(spec)
     home = obj(raw.get("home")).get("channel")
     found: list[str | None] = [None, home if isinstance(home, str) else None]
     triggers = raw.get("triggers")
     for trigger in cast("list[object]", triggers) if isinstance(triggers, list) else []:
         channels = obj(trigger).get("channels")
-        if obj(trigger).get("kind") == "mention" and isinstance(channels, list):
+        if obj(trigger).get("kind") in ("mention", "message") and isinstance(channels, list):
             found += [c for c in cast("list[object]", channels) if isinstance(c, str)]
     return list(dict.fromkeys(found))
 
@@ -322,8 +321,6 @@ def _calls_workflow(spec: dict[str, Any]) -> bool:
     )
 
 
-#: The triggers that start a run with nobody there.
-_AUTOMATIC: Final = (ScheduleTrigger, WebhookTrigger, EventTrigger, PollTrigger)
 #: What publish only warns about: what it can't know (the scheduler's keys, a platform read
 #: that didn't answer), which the run refuses.
 _UNKNOWABLE: Final = frozenset(
@@ -460,10 +457,14 @@ async def publish_checks(
         warnings += await _access_warnings(session, homed, spec, catalog, maker)
         home = place.workflow.home_channel_id
         if (
-            block := await spend_block(
-                session, env.settings, tenant.id, tenant.platform, home, by, now=env.now
+            can_spend(spec)
+            and (
+                block := await spend_block(
+                    session, env.settings, tenant.id, tenant.platform, home, by, now=env.now
+                )
             )
-        ) is not None:
+            is not None
+        ):
             warnings.append(Refusal(block.reason, f"Runs wait for now: {block.message}"))
         if probe:
             errors += await _environment_refusals(env, spec)
@@ -693,7 +694,7 @@ async def _publisher_refusals(
     account = await accounts.get_account(session, publisher)
     if account is None or await who_of(session, account.tenant_id, publisher) is None:
         return [Refusal("run_as_not_allowed", "The person who publishes this is not on the team.")]
-    automatic = any(isinstance(t, _AUTOMATIC) for t in spec.triggers or [])
+    automatic = any(t.kind in MACHINE_TRIGGERS for t in spec.triggers or [])
     if not automatic or platform not in ("discord", "slack", "teams"):
         return []
     linked = await identity.list_platform_principals_for_account(session, account_id=publisher)

@@ -46,12 +46,13 @@ async def test_workflows_migration_down_up_matches_the_models(db_session: AsyncS
             usage = {c["name"] for c in inspector.get_columns("usage_events", schema=here)}
             assert not {"workflow_run_id", "workflow_step_id"} & usage, "usage columns dropped"
             module.create_tables()
-            # Later migrations add columns on top; the models declare them last.
+            # Later migrations build on these tables; the models declare their columns last.
             load_migration("trigger_event_message").upgrade()
             load_migration("step_files_before").upgrade()
             load_migration("publish_request_cards").upgrade()
             load_migration("workflow_version_maker").upgrade()
             load_migration("workflow_step_calls").upgrade()
+            load_migration("workflow_message_trigger").upgrade()
             # `usage_settled_cost` adds estimates to the recreated tables; its other columns
             # sit in tables this test keeps.
             for table in ("workflow_runs", "workflow_attempts"):
