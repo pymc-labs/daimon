@@ -24,6 +24,7 @@ from daimon.core.stores.direct_messages import get_conversation, set_dm_agent_na
 from daimon.core.turn_queue import TurnQueue
 from daimon.testing.builders import admit_chat
 from daimon.testing.factories import make_ledger_entry, make_tenant, make_tenant_config
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma import MARouter
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
@@ -65,6 +66,7 @@ class _Provider:
         self.state = FakeSessionsState(FakeMAState())
         self.state.ma.agents.update({agent.id: agent.model_dump(mode="json") for agent in agents})
         self.listings = 0
+        self.on_listing = None
         roster = MARouter()
         roster.add_environment_list(*environments)
         for env in environments:
@@ -76,6 +78,8 @@ class _Provider:
             path = request.url.path
             if (request.method, path) == ("GET", "/v1/agents"):
                 self.listings += 1
+                if self.on_listing is not None:
+                    await self.on_listing()
                 return list_response([a.model_dump(mode="json") for a in self.agents.values()])
             if request.method == "GET" and path.startswith("/v1/agents/"):
                 agent_id = path.rsplit("/", 1)[-1]
@@ -236,7 +240,24 @@ def model_prompts(provider):
 async def test_different_simultaneous_first_messages_each_answer_once_in_one_scope(real_dm):
     first, second = message(101), message(102)
     first.content, second.content = "first message", "second message"
-    await asyncio.gather(real_dm.cog.on_message(first), real_dm.cog.on_message(second))
+    assert first.reference is None and second.reference is None
+    listing, release, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def hold_listing():
+        listing.set()
+        await release.wait()
+
+    real_dm.provider.on_listing = hold_listing
+    second.add_reaction.side_effect = lambda _: joined.set()
+    async with (
+        hang_limit("both first direct messages to join and finish"),
+        asyncio.TaskGroup() as tasks,
+    ):
+        tasks.create_task(real_dm.cog.on_message(first))
+        await listing.wait()
+        tasks.create_task(real_dm.cog.on_message(second))
+        await joined.wait()
+        release.set()
     row = await active(real_dm)
     assert len(real_dm.provider.submissions) == 2
     prompts = model_prompts(real_dm.provider)
