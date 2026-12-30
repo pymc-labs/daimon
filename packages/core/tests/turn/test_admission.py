@@ -3221,6 +3221,114 @@ async def test_delegated_admission_never_caches_admin_authority(
     assert account is not None and account.role is Role.USER
 
 
+async def test_stale_answer_roles_cannot_pass_an_agent_invoker_gate(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    from daimon.core.stores.workspace_members import upsert_member
+
+    tenant = await _seed_admittable_tenant(
+        db_session,
+        policy=TenantAccessPolicy(agent_rules={"daimon": AgentRule(invoker_role_ids=("123",))}),
+    )
+    await upsert_member(
+        db_session,
+        tenant_id=tenant.id,
+        platform_user_id="user-1",
+        is_admin=False,
+        role_ids=("123",),
+        now=_NOW,
+    )
+    await db_session.commit()
+    with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
+        await admit_chat(
+            _deps(
+                sessionmaker=db_session_factory,
+                defaults_root=tmp_path,
+                router=_admittable_router(tenant),
+            ),
+            tenant,
+            role_ids=(),
+            verified_membership=None,
+            event_role_ids=None,
+            now=_NOW,
+        )
+
+
+@pytest.mark.parametrize("native_admin", [False, True])
+async def test_live_discord_authority_is_independent_of_answer_roles(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    native_admin: bool,
+) -> None:
+    from daimon.core.stores.accounts import get_account
+    from daimon.core.stores.daimon_admins import change_grant
+
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    if not native_admin:
+        await change_grant(
+            db_session,
+            tenant_id=tenant.id,
+            platform="discord",
+            subject_kind="role",
+            subject_id="delegated",
+            actor_user_id="owner",
+            is_platform_admin=True,
+        )
+    await db_session.commit()
+
+    async def lookup(*_args, **_kwargs) -> Membership:
+        return Membership(is_member=True, is_admin=native_admin, role_ids=("delegated",))
+
+    deps = replace(
+        _deps(
+            sessionmaker=db_session_factory,
+            defaults_root=tmp_path,
+            router=_admittable_router(tenant),
+        ),
+        membership_resolver=CachedMembershipResolver(lookup),
+    )
+    admission = await admit_chat(
+        deps,
+        tenant,
+        role=Role.USER,
+        role_ids=(),
+        verified_membership=None,
+        event_role_ids=("delegated",) if not native_admin else None,
+        now=_NOW,
+    )
+    assert admission.is_admin
+    account = await get_account(db_session, admission.account_id)
+    assert account is not None and account.role is (Role.ADMIN if native_admin else Role.USER)
+
+
+async def test_raising_membership_resolver_keeps_mains_admission_failure(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+
+    class RaisingResolver:
+        async def resolve(
+            self, tenant_id: uuid.UUID, guild_id: str, user_id: str, *, require_fresh: bool = False
+        ) -> Membership:
+            raise RuntimeError("membership service unavailable")
+
+    deps = replace(
+        _deps(
+            sessionmaker=db_session_factory,
+            defaults_root=tmp_path,
+            router=_admittable_router(tenant),
+        ),
+        membership_resolver=RaisingResolver(),
+    )
+    with pytest.raises(RuntimeError, match="membership service unavailable"):
+        await admit_chat(deps, tenant, event_role_ids=None, now=_NOW)
+
+
 _RELAY_APP = "https://daimon.example.com"
 
 

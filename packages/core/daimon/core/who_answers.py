@@ -42,16 +42,19 @@ class Answers:
     row: int
 
 
+NoAnswerReason = Literal[
+    "not_their_space",
+    "no_private_agent",
+    "several_agents",
+    "outside_private_place",
+    "not_known",
+    "no_agent",
+]
+
+
 @dataclass(frozen=True)
 class NoAnswer:
-    reason: Literal[
-        "not_their_space",
-        "no_private_agent",
-        "several_agents",
-        "outside_private_place",
-        "not_known",
-        "no_agent",
-    ]
+    reason: NoAnswerReason
 
 
 def describe_no_answer(answer: NoAnswer) -> str:

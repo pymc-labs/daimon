@@ -1166,7 +1166,7 @@ async def reply_to_dm_result(
                     asking_ma_agent_id=asking,
                 )
             if on_agent is not None:
-                await on_agent(admission.agent.name)
+                await on_agent(admission.config.agent_name or admission.agent.name)
             execution_id = uuid.uuid4() if platform == "slack" else None
             admission = replace(
                 admission,

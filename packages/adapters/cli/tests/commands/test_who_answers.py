@@ -20,19 +20,27 @@ from daimon.core.config import Settings
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.scope import DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
+from daimon.core.stores import dm_access as dm_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import publish_facts
+from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.discord_raw_facts import Channel, RawFacts, replace_raw_facts
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_platform_principal, mark_principal_foreign
+from daimon.core.stores.thread_agent_bindings import create_binding
 from daimon.core.stores.web_workspace_settings import save_settings
 from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.turn.admission import StandingRequest, admit
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.builders import plain_turn_deps
-from daimon.testing.factories import make_ledger_entry, make_tenant, make_tenant_config
+from daimon.testing.factories import (
+    make_dm_conversation,
+    make_ledger_entry,
+    make_tenant,
+    make_tenant_config,
+)
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 
@@ -164,7 +172,7 @@ def test_user_and_role_cannot_be_combined() -> None:
             True,
             None,
             False,
-            'Row 1: agent "space-agent" answers.',
+            'Row 3: agent "agent-a" answers.',
         ),
         (
             "room",
@@ -222,9 +230,7 @@ async def test_preview_agrees_with_admission_turn_start_table(
             "invoker_role_ids": ("123",)
             if kind == "room" and user != "unknown-person" and not space_agent
             else (),
-            "internal_role_ids": ("999",)
-            if kind != "room" or (user is not None and user.startswith("foreign"))
-            else (),
+            "internal_role_ids": ("999",) if kind != "room" or space_agent else (),
             "protected_channel_ids": ("2004",) if protection == "room" else (),
             "protected_category_ids": ("cat-1",)
             if protection in {"category", "unresolved"}
@@ -457,6 +463,11 @@ async def test_role_preview_checks_the_same_agent_role_gate_as_a_person(
             "anthropic": {"api_key": "offline-owned"},
         }
     )
+
+    async def membership(*_args, **_kwargs) -> Membership:
+        return Membership(is_member=True, role_ids=roles)
+
+    resolver = CachedMembershipResolver(membership)
     async with build_fake_anthropic(router.dispatch) as anthropic:
         answer = await inspect_answer(
             tenant_id=tenant.id,
@@ -479,6 +490,7 @@ async def test_role_preview_checks_the_same_agent_role_gate_as_a_person(
             room="2002",
             user="actual-person",
             roles=(),
+            membership_resolver=resolver,
         )
     assert answer.startswith("For a member with these roles. ")
     assert actual.startswith("From the stored member record. ")
@@ -525,3 +537,144 @@ async def test_missing_configured_web_agent_does_not_fall_through_to_the_workspa
             roles=(),
         )
     assert answer == "The configured web agent is not available."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locked", [True, False])
+async def test_dm_preview_uses_the_new_chooser_and_preserves_an_existing_binding(
+    schema_sessionmaker, db_nullpool_engine, db_preflight, locked: bool
+) -> None:
+    sessions = schema_sessionmaker
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id="dm-preview")
+        principal = await get_or_create_platform_principal(
+            session, tenant_id=tenant.id, platform="discord", external_id="member"
+        )
+        await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
+        await dm_store.add_rule(
+            session,
+            tenant_id=tenant.id,
+            subject="user" if locked else "everyone",
+            subject_id="member" if locked else None,
+            agent_name="beta" if locked else None,
+            locked=locked,
+            set_by=None,
+            now=datetime.now(UTC),
+        )
+        if not locked:
+            await dm_store.set_pick(
+                session,
+                tenant_id=tenant.id,
+                account_id=principal.account_id,
+                agent_name="beta",
+                now=datetime.now(UTC),
+            )
+        await make_dm_conversation(
+            session,
+            tenant=tenant,
+            account_id=principal.account_id,
+            external_user_id="member",
+            route_key="dm-channel",
+            scope_id="dm:existing",
+        )
+        await create_binding(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id="dm-channel",
+            thread_id="dm:existing",
+            responder_ma_agent_id="ag_alpha",
+            responder_name="alpha",
+            kind="handoff",
+        )
+    agents = [
+        ma_agent(id=f"ag_{name}", tenant_id=tenant.id, name=name) for name in ("alpha", "beta")
+    ]
+    router = MARouter()
+    router.add_agent_list(*agents)
+    settings = Settings.model_validate(
+        {
+            "database": {"url": str(db_nullpool_engine.url)},
+            "anthropic": {"api_key": "offline-owned"},
+        }
+    )
+
+    async def membership(*_args, **_kwargs) -> Membership:
+        return Membership(is_member=True, role_ids=())
+
+    async with build_fake_anthropic(router.dispatch) as anthropic:
+        result = await inspect_answer(
+            tenant_id=tenant.id,
+            sessions=sessions,
+            anthropic=anthropic,
+            settings=settings,
+            deployment_agent="alpha",
+            kind="dm",
+            room=None,
+            user="member",
+            roles=(),
+            membership_resolver=CachedMembershipResolver(membership),
+        )
+    assert 'New DM: agent "beta" answers.' in result
+    assert 'Existing DM: agent "alpha" answers.' in result
+
+
+@pytest.mark.asyncio
+async def test_dm_preview_when_unrouted_ignores_saved_pick(
+    schema_sessionmaker, db_nullpool_engine, db_preflight
+) -> None:
+    sessions = schema_sessionmaker
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id="dm-unrouted-preview")
+        principal = await get_or_create_platform_principal(
+            session, tenant_id=tenant.id, platform="discord", external_id="member"
+        )
+        await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
+        await dm_store.set_pick(
+            session,
+            tenant_id=tenant.id,
+            account_id=principal.account_id,
+            agent_name="beta",
+            now=datetime.now(UTC),
+        )
+    agents = [
+        ma_agent(id=f"ag_{name}", tenant_id=tenant.id, name=name) for name in ("alpha", "beta")
+    ]
+    router = MARouter()
+    router.add_agent_list(*agents)
+    settings = Settings.model_validate(
+        {
+            "database": {"url": str(db_nullpool_engine.url)},
+            "anthropic": {"api_key": "offline-owned"},
+        }
+    )
+
+    async def membership(*_args, **_kwargs) -> Membership:
+        return Membership(is_member=True, role_ids=())
+
+    async with build_fake_anthropic(router.dispatch) as anthropic:
+        user_preview = await inspect_answer(
+            tenant_id=tenant.id,
+            sessions=sessions,
+            anthropic=anthropic,
+            settings=settings,
+            deployment_agent="alpha",
+            kind="dm",
+            room=None,
+            user="member",
+            roles=(),
+            membership_resolver=CachedMembershipResolver(membership),
+        )
+        role_preview = await inspect_answer(
+            tenant_id=tenant.id,
+            sessions=sessions,
+            anthropic=anthropic,
+            settings=settings,
+            deployment_agent="alpha",
+            kind="dm",
+            room=None,
+            user=None,
+            roles=("123",),
+        )
+    assert "New DM refused: unrouted." in user_preview
+    assert "New DM refused: unrouted. No saved choice was used." in role_preview

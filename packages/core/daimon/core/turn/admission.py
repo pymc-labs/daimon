@@ -27,7 +27,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import cache, partial
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import Any, Final, Literal, cast
 
 import structlog
 from anthropic import APIError, APIStatusError
@@ -68,6 +68,7 @@ from daimon.core.channel_audience import (
     channel_has_outsiders,
     log_shadow,
     mode_of,
+    person_standing,
     requester_standing,
 )
 from daimon.core.channel_backend import (
@@ -261,9 +262,6 @@ __all__ = [
     "reauthorize",
 ]
 
-
-if TYPE_CHECKING:
-    from daimon.core.stores.answering import AskingPerson
 
 _log = structlog.get_logger(__name__)
 type Gathered = tuple[
@@ -1240,7 +1238,7 @@ async def _admit_gates(
             if platform == "discord"
             else "off"
         )
-        github_mode, person, asking_evidence = await _turn_person(
+        github_mode, person, standing_roles = await _turn_person(
             session,
             deps,
             tenant_id=tenant_id,
@@ -1250,17 +1248,11 @@ async def _admit_gates(
             requester_org=requester_org,
             foreign=foreign,
             mode=mode,
-            event_role_ids=(
-                event_role_ids
-                if event_role_ids is not None
-                else standing.event_role_ids
-                if standing is not None
-                else None
-            ),
-            verified_membership=verified_membership,
+            event_role_ids=None if standing is None else standing.event_role_ids,
             helper_person=None if helper is None else helper.person,
         )
         if standing is not None and platform == "discord":
+            requester_roles: list[tuple[str, ...]] = []
             requester_org = await requester_standing(
                 session,
                 tenant_id=tenant_id,
@@ -1270,10 +1262,13 @@ async def _admit_gates(
                 event_role_ids=standing.event_role_ids,
                 resolver=deps.membership_resolver,
                 mode=mode,
-                # The ordered answer evidence already settled this person's standing.
+                # The same sources, already read; a helper's standing is its asker's.
                 known=person,
+                roles_read=requester_roles,
             )
-        client = requester_is_client(requester_org, foreign=foreign)
+            if standing_roles is None and requester_roles:
+                standing_roles = requester_roles[0]
+        client = requester_org is not RequesterOrg.HOST or foreign
         # Web combines the account role with workspace grants and chat membership.
         # Writing that result back would make a grant survive revocation.
         # A foreign principal still needs the forced demotion to USER.
@@ -1364,16 +1359,12 @@ async def _admit_gates(
             is_admin=admin and hold is None,
             client=client,
             platform_user_id=external_user_id,
-            role_ids=(asking_evidence.role_ids or ()) if platform == "discord" else role_ids,
-            verified_membership=(
-                asking_evidence.verified_membership
-                if platform == "discord"
-                else verified_membership
-            ),
+            role_ids=role_ids,
+            verified_membership=verified_membership,
         )
         if (
             platform == "discord"
-            and (is_dm or asking_evidence.verified_membership is None)
+            and (is_dm or verified_membership is None)
             and (is_dm or policy.invoker_role_ids or deps.membership_resolver is not None)
         ):
             subject, platform_admin = await resolve_subject_authority(
@@ -1398,6 +1389,18 @@ async def _admit_gates(
         ):
             await set_role(session, account_id, Role.ADMIN if platform_admin else Role.USER)
         await session.commit()
+        if (
+            platform == "discord"
+            and (
+                (
+                    verified_membership is None
+                    and (policy.invoker_role_ids or deps.membership_resolver is not None)
+                )
+                or is_dm
+            )
+            and subject.verified_membership is not True
+        ):
+            raise AdmissionDenied(reason=membership_refusal(subject))
         if hold is not None:
             subject = replace(subject, is_admin=False, client=client)
         turn_place = build_turn_place(
@@ -1406,21 +1409,24 @@ async def _admit_gates(
             category_id=category_id,
             category_unresolved=category_unresolved,
         )
-        require_turn_start(
-            policy,
-            subject,
-            turn_place,
-            hold,
-            platform=platform,
-            is_dm=is_dm,
-            verified_membership=asking_evidence.verified_membership,
-            resolver_available=deps.membership_resolver is not None,
-        )
+        require_turn_start(policy, subject, turn_place, hold)
         mark("start_policy")
 
         if (observation := current_outcome.get()) is not None:
             observation.account_id = account_id
 
+        from daimon.core.stores.answering import resolve_asking_person
+
+        asking_evidence = await resolve_asking_person(
+            session,
+            tenant_id=tenant_id,
+            platform=platform,
+            channel_id=channel_id,
+            user_id=external_user_id,
+            event_role_ids=event_role_ids if event_role_ids is not None else standing_roles,
+            mode=mode,
+            internal_role_ids=policy.internal_role_ids,
+        )
         asking = asking_evidence.person
         scope = ScopeContext(
             account_id=account_id,
@@ -2646,9 +2652,8 @@ async def _turn_person(
     foreign: bool,
     mode: AudienceMode,
     event_role_ids: tuple[str, ...] | None,
-    verified_membership: bool | None = None,
     helper_person: Standing | None = None,
-) -> tuple[AudienceMode, Standing | None, AskingPerson]:
+) -> tuple[AudienceMode, Standing | None, tuple[str, ...] | None]:
     """The mode the room rule reads a turn under, and the standing of the person it is for.
 
     A Discord turn reads its server's mode; a web chat of a Discord server reads that
@@ -2657,49 +2662,35 @@ async def _turn_person(
     Report only too, so its log sees what `on` would do (`daimon.core.outside_access`). A
     helper's turn takes the standing its asking turn read (`helper_person`).
     """
-    from daimon.core.stores.answering import resolve_asking_person
-
-    membership_platform = platform
     if platform == "web":
         from daimon.core.stores.tenants import get_tenant
 
         tenant = await get_tenant(session, tenant_id)
         if tenant is None or tenant.platform != "discord":
-            mode = "off"
-        else:
-            mode = await audience_mode(session, FeaturePlace(tenant_id, "discord"))
-            membership_platform = "discord"
+            return "off", None, None
+        mode = await audience_mode(session, FeaturePlace(tenant_id, "discord"))
     elif platform != "discord":
-        mode = "off"
-    unlinked_web = platform == "web" and (
+        return "off", None, None
+    if mode == "off":
+        return "off", None, None
+    if foreign:
+        return mode, "not_internal", None
+    if platform == "web" and (
         requester_org is RequesterOrg.OTHER or (principal_platform or platform) != "discord"
-    )
-    evidence = await resolve_asking_person(
+    ):
+        return mode, "not_internal", None
+    if helper_person is not None:
+        return mode, helper_person, None
+    roles_read: list[tuple[str, ...]] = []
+    person = await person_standing(
         session,
         tenant_id=tenant_id,
-        platform=membership_platform,
-        channel_id=None,
         user_id=external_user_id,
         event_role_ids=event_role_ids,
-        verified_membership=False if unlinked_web else verified_membership,
-        resolver=None if unlinked_web else deps.membership_resolver,
-        foreign=foreign or unlinked_web,
-        mode=mode,
+        resolver=deps.membership_resolver,
+        roles_read=roles_read,
     )
-    person = (
-        helper_person
-        if helper_person is not None
-        else None
-        if mode == "off"
-        else "not_internal"
-        if foreign or unlinked_web
-        else "unknown"
-        if evidence.person.internal is None
-        else "internal"
-        if evidence.person.internal
-        else "not_internal"
-    )
-    return mode, person, evidence
+    return mode, person, roles_read[0] if roles_read else None
 
 
 def _room_rule(
@@ -2775,9 +2766,17 @@ def requester_is_client(requester_org: RequesterOrg, *, foreign: bool = False) -
 
 
 def require_known_answer(reason: str | None) -> None:
-    """Refuse an unknown person's role-selected answer after the turn-start checks."""
-    if reason == "not_known":
-        raise AdmissionDenied(reason="membership_unavailable")
+    """Turn every non-configuration no-answer into its own refusal."""
+    refusals: dict[str, AdmissionDenialReason | None] = {
+        "not_known": "membership_unavailable",
+        "several_agents": "several_agents",
+        "not_their_space": "not_their_space",
+        "no_private_agent": "no_private_agent",
+        "outside_private_place": "outside_private_place",
+        "no_agent": None,
+    }
+    if reason is not None and (refusal := refusals[reason]) is not None:
+        raise AdmissionDenied(reason=refusal)
 
 
 def turn_start_hold(
@@ -2794,24 +2793,8 @@ def require_turn_start(
     subject: Subject,
     place: Place,
     hold: TurnHold | None,
-    *,
-    platform: str | None = None,
-    is_dm: bool = False,
-    verified_membership: bool | None = None,
-    resolver_available: bool = False,
 ) -> None:
     """Membership, protection, then invoker allowlist; any denial refuses the turn."""
-    if platform == "discord" and subject.verified_membership is False:
-        raise AdmissionDenied(reason=membership_refusal(subject))
-    if (
-        platform == "discord"
-        and (
-            (verified_membership is None and (policy.invoker_role_ids or resolver_available))
-            or is_dm
-        )
-        and subject.verified_membership is not True
-    ):
-        raise AdmissionDenied(reason=membership_refusal(subject))
     decision = authorize(policy, subject=subject, action=Action.START_TURN, place=place, hold=hold)
     if not decision:
         raise AdmissionDenied(

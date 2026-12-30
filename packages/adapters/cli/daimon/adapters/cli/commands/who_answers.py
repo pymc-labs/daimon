@@ -5,7 +5,6 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection
 from contextlib import nullcontext
-from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
@@ -23,14 +22,16 @@ from daimon.core.authz import (
     build_subject,
     build_turn_place,
 )
-from daimon.core.channel_audience import audience_mode, requester_standing
+from daimon.core.channel_audience import audience_mode, person_standing, requester_standing
 from daimon.core.config import Settings, load_settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
-from daimon.core.dm_access import dm_agent_of, permits_dm
+from daimon.core.dm_access import decide_dm, list_dm_agents, source_is_sealed
+from daimon.core.dm_routing import DmChoose, DmRefused, DmStart, DmUnchecked
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.membership import MembershipResolver
+from daimon.core.membership_subject import membership_refusal, resolve_subject_authority
 from daimon.core.permissions import any_writers_none
 from daimon.core.scope import (
     ChannelConfigRow,
@@ -40,10 +41,13 @@ from daimon.core.scope import (
 )
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.answering import answering, resolve_asking_person
-from daimon.core.stores.direct_messages import get_dm_agent_name
+from daimon.core.stores.direct_messages import latest_conversation_for_user
 from daimon.core.stores.discord_raw_facts import raw_facts_in, read_raw_facts
+from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.scoped_config_read import get_scope
+from daimon.core.stores.thread_agent_bindings import get_binding
 from daimon.core.stores.web_workspace_settings import get_settings
+from daimon.core.stores.workspace_members import member_role_ids
 from daimon.core.turn.admission import (
     requester_is_client,
     require_known_answer,
@@ -92,6 +96,26 @@ async def inspect_answer(
         channel = channel_row if isinstance(channel_row, ChannelConfigRow) else None
         tenant = tenant if isinstance(tenant, TenantConfigRow) else None
         mode = await audience_mode(session, FeaturePlace(tenant_id, "discord", room))
+        mirrored_roles = (
+            await member_role_ids(session, tenant_id=tenant_id, user_id=user)
+            if user is not None
+            else None
+        )
+        standing_roles: list[tuple[str, ...]] = []
+        standing_person = (
+            await person_standing(
+                session,
+                tenant_id=tenant_id,
+                user_id=user,
+                resolver=membership_resolver,
+                roles_read=standing_roles,
+            )
+            if user is not None and mode != "off"
+            else None
+        )
+        answer_roles = (
+            roles if user is None and roles else standing_roles[0] if standing_roles else None
+        )
         evidence_read = (
             await resolve_asking_person(
                 session,
@@ -99,8 +123,7 @@ async def inspect_answer(
                 platform="discord",
                 channel_id=room,
                 user_id=user or "role-preview",
-                event_role_ids=roles if user is None and roles else None,
-                resolver=membership_resolver if user is not None else None,
+                event_role_ids=answer_roles,
                 mode=mode,
             )
             if user is not None or roles
@@ -111,32 +134,24 @@ async def inspect_answer(
         if user is None and roles:
             evidence = "For a member with these roles. "
         elif user is not None and evidence_read is not None:
-            if evidence_read.source == "live":
-                evidence = "From a live membership check. "
-            elif evidence_read.source == "non_member":
-                evidence = "This person is not a member. "
-            elif kind == "dm":
+            if kind == "dm":
                 evidence = "A real DM asks Discord at that moment; this is the stored record. "
-            elif evidence_read.source == "mirror":
+            elif mirrored_roles is not None:
                 evidence = "From the stored member record. "
+            elif standing_roles:
+                evidence = "From a live membership check. "
             else:
                 evidence = "No stored record for this person: membership is not known. "
-        verified_membership = (
-            evidence_read.verified_membership if evidence_read is not None else None
-        )
+        verified_membership = True if user is None and roles else None
         requester_org = await requester_standing(
             session,
             tenant_id=tenant_id,
             user_id=user or "role-preview",
             channel_id=room,
             is_dm=kind == "dm",
-            known=(
-                "unknown"
-                if person is None or person.internal is None
-                else "internal"
-                if person.internal
-                else "not_internal"
-            ),
+            event_role_ids=roles if user is None and roles else None,
+            resolver=membership_resolver,
+            known=standing_person,
             mode=mode,
         )
         client = requester_is_client(requester_org)
@@ -145,11 +160,18 @@ async def inspect_answer(
             client=client,
             # A role preview is a hypothetical member, never a live identity.
             platform_user_id=user or ("role-preview" if roles else None),
-            role_ids=evidence_read.role_ids or () if evidence_read is not None else (),
+            role_ids=roles if user is None else (),
             verified_membership=verified_membership,
         )
-        if evidence_read is not None and evidence_read.lookup_failed:
-            subject = replace(subject, membership_lookup_failed=True)
+        if user is not None and (kind == "dm" or policy.invoker_role_ids or membership_resolver):
+            subject, _ = await resolve_subject_authority(
+                sessions,
+                membership_resolver,
+                tenant_id=tenant_id,
+                user_id=user,
+                require_fresh=kind == "dm",
+                session=session,
+            )
         category_id = None
         category_unresolved = kind == "room" and any_writers_none(policy, categories_only=True)
         if kind == "room" and room is not None:
@@ -177,16 +199,13 @@ async def inspect_answer(
                 shared=False,
                 is_dm=kind == "dm",
             )
-            require_turn_start(
-                policy,
-                subject,
-                turn_place,
-                hold,
-                platform="discord",
-                is_dm=kind == "dm",
-                verified_membership=verified_membership,
-                resolver_available=membership_resolver is not None,
-            )
+            if (
+                user is not None
+                and (kind == "dm" or policy.invoker_role_ids or membership_resolver is not None)
+                and subject.verified_membership is not True
+            ):
+                raise AdmissionDenied(reason=membership_refusal(subject))
+            require_turn_start(policy, subject, turn_place, hold)
         except AdmissionDenied as exc:
             live_check = " A live check decides." if kind == "dm" and user is not None else ""
             return f"{evidence}Turn refused: {exc.reason}.{live_check}"
@@ -197,6 +216,72 @@ async def inspect_answer(
             and web_settings.default_agent not in by_id
         ):
             return f"{evidence}The configured web agent is not available."
+        if kind == "dm":
+            principal = (
+                await find_platform_principal(
+                    session, tenant_id=tenant_id, platform="discord", external_id=user
+                )
+                if user is not None
+                else None
+            )
+            agents = await list_dm_agents(
+                session, tenant_id=tenant_id, anthropic=anthropic, records=sessions
+            )
+            decision = await decide_dm(
+                session,
+                settings,
+                policy,
+                tenant_id=tenant_id,
+                platform="discord",
+                agents=agents,
+                subject=subject,
+                account_id=None if principal is None else principal.account_id,
+            )
+            route = decision.route
+            if isinstance(route, DmStart):
+                new_dm = f'New DM: agent "{route.agent}" answers.'
+            elif isinstance(route, DmChoose):
+                new_dm = "New DM: choose an agent."
+            elif isinstance(route, DmUnchecked):
+                new_dm = "New DM: a live check decides."
+            else:
+                assert isinstance(route, DmRefused)
+                new_dm = f"New DM refused: {route.reason}."
+            if user is None:
+                return f"{evidence}{new_dm} No saved choice was used."
+            conversation = await latest_conversation_for_user(
+                session, tenant_id=tenant_id, platform="discord", external_user_id=user
+            )
+            if conversation is None:
+                return f"{evidence}{new_dm}"
+            binding = await get_binding(
+                session,
+                tenant_id=tenant_id,
+                platform="discord",
+                parent_channel_id=conversation.channel_id,
+                thread_id=conversation.scope_id,
+            )
+            if binding is None or binding.deleted:
+                existing_dm = "Existing DM: its bound agent is unavailable."
+            else:
+                bound = next(
+                    (agent for agent in agents if agent.name == binding.responder_name), None
+                )
+                sealed = source_is_sealed(policy, conversation)
+                allowed = bound is not None and bool(
+                    authorize(
+                        policy,
+                        subject=subject,
+                        action=Action.RUN_AGENT,
+                        surface=Surface.DM,
+                        agent=bound.ref,
+                    )
+                )
+                if sealed or not allowed:
+                    existing_dm = "Existing DM: access refused."
+                else:
+                    existing_dm = f'Existing DM: agent "{binding.responder_name}" answers.'
+            return f"{evidence}{new_dm} {existing_dm}"
         answer = await answering(
             session,
             tenant_id=tenant_id,
@@ -204,9 +289,7 @@ async def inspect_answer(
             person=person,
             channel=channel,
             workspace=tenant,
-            dm_agent=await get_dm_agent_name(session, tenant_id=tenant_id)
-            if kind == "dm"
-            else None,
+            dm_agent=None,
             web_agent=(
                 by_id.get(web_settings.default_agent)
                 if web_settings and web_settings.default_agent
@@ -218,15 +301,13 @@ async def inspect_answer(
             try:
                 require_known_answer(answer.reason)
             except AdmissionDenied as exc:
-                live_check = " A live check decides." if kind == "dm" and user is not None else ""
-                return f"{evidence}Turn refused: {exc.reason}.{live_check}"
+                return f"{evidence}Turn refused: {exc.reason}."
             return f"{evidence}{describe_no_answer(answer)}"
         chosen = by_name.get(answer.agent_name)
         if chosen is None:
             return f'{evidence}Row {answer.row}: agent "{answer.agent_name}" is not available.'
         surface = {
             "room": Surface.CHANNEL,
-            "dm": Surface.DM,
             "web": Surface.WEB,
             "mcp": Surface.HUB,
         }[kind]
@@ -244,20 +325,6 @@ async def inspect_answer(
             return (
                 f'{evidence}Row {answer.row}: agent "{answer.agent_name}" answers; '
                 f"refused: {decision.reason}."
-            )
-        if kind == "dm" and not await permits_dm(
-            session,
-            settings,
-            policy,
-            tenant_id=tenant_id,
-            platform="discord",
-            agent=dm_agent_of(chosen, answer.agent_name),
-            subject=subject,
-            groups=frozenset(person.role_ids or ()) if person else frozenset(),
-        ):
-            return (
-                f'{evidence}Row {answer.row}: agent "{answer.agent_name}" answers; '
-                "DM access refused."
             )
         return f'{evidence}Row {answer.row}: agent "{answer.agent_name}" answers.'
 

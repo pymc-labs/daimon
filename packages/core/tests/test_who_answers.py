@@ -3,23 +3,26 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import get_args
 
 import pytest
 from daimon.core._models import ChannelConfig, FeatureValue, TenantConfig
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.dm_debounce import DmAnswerIdentity, current_dm_answer_name
-from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.spaces import SpaceSpec, from_yaml_spaces
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.answering import current_answer_name, resolve_asking_person
-from daimon.core.stores.identity import get_or_create_platform_principal, mark_principal_foreign
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.thread_agent_bindings import create_binding
 from daimon.core.stores.workspace_members import upsert_member
+from daimon.core.turn.admission import require_known_answer
+from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.notices import _REFUSALS
 from daimon.core.who_answers import (
     Answers,
     NoAnswer,
+    NoAnswerReason,
     Origin,
     Person,
     Place,
@@ -29,6 +32,27 @@ from daimon.core.who_answers import (
 )
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession
+
+
+def test_every_no_answer_reason_has_a_turn_outcome() -> None:
+    for reason in get_args(NoAnswerReason):
+        if reason == "no_agent":
+            require_known_answer(reason)
+            continue
+        with pytest.raises(AdmissionDenied) as denied:
+            require_known_answer(reason)
+        assert denied.value.reason == (
+            "membership_unavailable" if reason == "not_known" else reason
+        )
+        assert denied.value.reason in _REFUSALS
+    assert _REFUSALS["several_agents"].title == (
+        "Daimon can't tell which agent should answer you here."
+    )
+    assert _REFUSALS["several_agents"].next_step == (
+        "Ask an admin of this server to check your roles."
+    )
+    for reason in ("not_their_space", "no_private_agent", "outside_private_place"):
+        assert _REFUSALS[reason].title == "Daimon isn't available to you here."
 
 
 @pytest.mark.parametrize(
@@ -281,46 +305,27 @@ async def test_dm_steering_reads_the_real_conversations_binding_not_the_discord_
 
 
 @pytest.mark.parametrize(
-    ("event", "live", "mirror", "foreign", "expected", "verified", "source", "fetches"),
+    ("event", "mirror", "expected", "source"),
     [
         (
             ("guest",),
             ("internal",),
-            ("internal",),
-            False,
             Person(False, frozenset({"guest"})),
-            True,
             "event",
-            0,
         ),
+        (None, ("guest",), Person(False, frozenset({"guest"})), "mirror"),
         (
-            None,
-            ("guest",),
-            ("internal",),
-            False,
-            Person(False, frozenset({"guest"})),
-            True,
-            "live",
-            1,
-        ),
-        (None, None, ("guest",), False, Person(False, frozenset({"guest"})), True, "mirror", 0),
-        (
-            None,
             ("internal", "guest"),
             None,
-            True,
-            Person(False, frozenset({"internal", "guest"})),
-            True,
-            "live",
-            1,
+            Person(True, frozenset({"internal", "guest"})),
+            "event",
         ),
-        (None, (), ("guest",), False, Person(False, frozenset()), True, "live", 1),
-        (None, False, ("guest",), False, Person(None, None), False, "non_member", 1),
-        (None, "failed", ("guest",), False, Person(None, None), None, "unknown", 1),
+        ((), ("guest",), Person(False, frozenset()), "event"),
+        (None, None, Person(None, None), "unknown"),
     ],
 )
-async def test_one_person_reader_orders_event_live_and_mirror_without_losing_unknown(
-    db_session: AsyncSession, event, live, mirror, foreign, expected, verified, source, fetches
+async def test_one_person_reader_uses_given_roles_then_mirror_without_resolving(
+    db_session: AsyncSession, event, mirror, expected, source
 ) -> None:
     tenant = await make_tenant(db_session, platform="discord", workspace_id="reader-workspace")
     if mirror is not None:
@@ -332,24 +337,6 @@ async def test_one_person_reader_orders_event_live_and_mirror_without_losing_unk
             role_ids=mirror,
             now=datetime.now(UTC),
         )
-    if foreign:
-        principal = await get_or_create_platform_principal(
-            db_session, tenant_id=tenant.id, platform="discord", external_id="person"
-        )
-        await mark_principal_foreign(db_session, principal_id=principal.id, home_id="other-org")
-    calls = 0
-
-    async def lookup(*_args, **_kwargs) -> Membership:
-        nonlocal calls
-        calls += 1
-        return (
-            Membership()
-            if live == "failed"
-            else Membership(is_member=False)
-            if live is False
-            else Membership(is_member=True, role_ids=live)
-        )
-
     evidence = await resolve_asking_person(
         db_session,
         tenant_id=tenant.id,
@@ -357,16 +344,10 @@ async def test_one_person_reader_orders_event_live_and_mirror_without_losing_unk
         channel_id="room",
         user_id="person",
         event_role_ids=event,
-        resolver=CachedMembershipResolver(lookup) if live is not None else None,
         mode="on",
         internal_role_ids=("internal",),
     )
-    assert (evidence.person, evidence.verified_membership, evidence.source) == (
-        expected,
-        verified,
-        source,
-    )
-    assert calls == fetches
+    assert (evidence.person, evidence.source) == (expected, source)
 
 
 async def test_unknown_requester_keeps_the_room_answer_unless_roles_can_choose_an_agent(

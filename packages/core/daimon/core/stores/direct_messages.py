@@ -151,6 +151,23 @@ async def get_conversation(
     return None if row is None else DirectMessageRow.model_validate(row)
 
 
+async def latest_conversation_for_user(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str, external_user_id: str
+) -> DirectMessageRow | None:
+    """The person's latest private conversation in this workspace, for an operator preview."""
+    row = await session.scalar(
+        select(DirectMessageConversation)
+        .where(
+            DirectMessageConversation.tenant_id == tenant_id,
+            DirectMessageConversation.platform == platform,
+            DirectMessageConversation.external_user_id == external_user_id,
+        )
+        .order_by(DirectMessageConversation.updated_at.desc())
+        .limit(1)
+    )
+    return None if row is None else DirectMessageRow.model_validate(row)
+
+
 async def get_conversation_in_scope(
     session: AsyncSession, *, tenant_id: uuid.UUID, scope_id: str
 ) -> DirectMessageRow | None:

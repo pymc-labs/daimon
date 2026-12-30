@@ -169,7 +169,6 @@ packages/core/daimon/core/skills/pipeline.py|fetched_skills|resolve|1|other||thi
 packages/core/daimon/core/skills/pipeline.py|fetched_skills|resolve|2|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/stores/answering.py|current_answer_name|ScopeContext|1|person|requester_present|the asking person determines the routed answer or access
 packages/core/daimon/core/stores/answering.py|current_answer_name|resolve|1|person|context|the asking person determines the routed answer or access
-packages/core/daimon/core/stores/answering.py|resolve_asking_person|resolve|1|other||the membership resolver checks a person rather than choosing an agent
 packages/core/daimon/core/stores/github_connect.py|requester_linked_github_user_id|resolve|1|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/stores/scoped_config_read.py|is_agent_reachable_in_tenant|is_agent_reachable|1|owed||Space agent reachability needs its own change before rollout
 packages/core/daimon/core/stores/scoped_config_read.py|is_agent_shared_for_key_changes|is_agent_reachable|1|owed||Shared key-change reachability needs its own change before rollout

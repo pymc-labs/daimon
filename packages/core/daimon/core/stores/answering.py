@@ -21,7 +21,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from daimon.core.channel_audience import AudienceMode
-    from daimon.core.membership import MembershipResolver
 
 
 @dataclass(frozen=True)
@@ -29,10 +28,8 @@ class AskingPerson:
     """One ordered observation of the person behind an answer read."""
 
     person: Person
-    verified_membership: bool | None
     role_ids: tuple[str, ...] | None
     source: str
-    lookup_failed: bool = False
 
 
 def setup_from_rows(
@@ -106,69 +103,25 @@ async def resolve_asking_person(
     channel_id: str | None,
     user_id: str,
     event_role_ids: tuple[str, ...] | None = None,
-    verified_membership: bool | None = None,
-    resolver: MembershipResolver | None = None,
-    foreign: bool | None = None,
     mode: AudienceMode | None = None,
     internal_role_ids: frozenset[str] | tuple[str, ...] | None = None,
 ) -> AskingPerson:
-    """Choose event, live, then mirrored roles once for every answer entry.
-
-    An attempted live check that cannot establish membership remains unknown;
-    stale mirrored roles cannot override a failed or negative live check.
-    """
+    """Choose the caller's roles, then its standing read's roles, then the mirror."""
     from daimon.core.channel_audience import audience_mode
     from daimon.core.features.snapshot import FeaturePlace
-    from daimon.core.stores.identity import find_platform_principal
-    from daimon.core.stores.tenants import get_tenant
     from daimon.core.stores.workspace_members import member_role_ids
 
-    if foreign is None and platform == "discord":
-        principal = await find_platform_principal(
-            session, tenant_id=tenant_id, platform=platform, external_id=user_id
-        )
-        foreign = principal is not None and principal.foreign_home_id is not None
-    roles: tuple[str, ...] | None = None
-    verified = verified_membership
-    source = "unknown"
-    lookup_failed = False
-    if verified_membership is False:
-        source = "non_member"
-    elif event_role_ids is not None:
+    if event_role_ids is not None:
         roles = tuple(event_role_ids)
-        verified = True
         source = "event"
-    elif verified_membership is True and platform != "discord":
-        # These platforms verify membership without a Discord-style role list.
-        roles = ()
-        source = "verified_membership"
-    elif resolver is not None and platform == "discord":
-        tenant = await get_tenant(session, tenant_id)
-        if tenant is not None and tenant.platform == "discord":
-            try:
-                found = await resolver.resolve(
-                    tenant_id, tenant.external_id, user_id, require_fresh=True
-                )
-            except Exception:
-                lookup_failed = True
-            else:
-                verified = found.is_member
-                if found.is_member is True and not found.is_bot:
-                    roles = tuple(found.role_ids)
-                    source = "live"
-                elif found.is_member is False or found.is_bot:
-                    verified = False
-                    source = "non_member"
-                else:
-                    lookup_failed = True
-        else:
-            lookup_failed = True
     else:
         stored = await member_role_ids(session, tenant_id=tenant_id, user_id=user_id)
         if stored is not None:
             roles = tuple(stored)
-            verified = True
             source = "mirror"
+        else:
+            roles = None
+            source = "unknown"
     effective_mode = (
         mode or await audience_mode(session, FeaturePlace(tenant_id, platform, channel_id))
         if platform == "discord"
@@ -182,35 +135,31 @@ async def resolve_asking_person(
         else ()
     )
     return AskingPerson(
-        person=_person_of(
+        person=person_of(
             roles,
             platform=platform,
             mode=effective_mode,
             internal_role_ids=internal_roles,
-            foreign=bool(foreign),
         ),
-        verified_membership=verified,
         role_ids=roles,
         source=source,
-        lookup_failed=lookup_failed,
     )
 
 
-def _person_of(
+def person_of(
     roles: tuple[str, ...] | list[str] | None,
     *,
     platform: str,
     mode: AudienceMode,
     internal_role_ids: frozenset[str] | tuple[str, ...] | list[str],
-    foreign: bool = False,
 ) -> Person:
     """Make the answer rule's person from one observation of their roles."""
+    if platform != "discord" or mode != "on":
+        return Person(True, frozenset(roles or ()))
     if roles is None:
         return Person(None, None)
     role_set = frozenset(roles)
-    if platform != "discord" or mode == "off":
-        return Person(True, role_set)
-    return Person(not foreign and bool(role_set & set(internal_role_ids)), role_set)
+    return Person(bool(role_set & set(internal_role_ids)), role_set)
 
 
 class RequesterFields(TypedDict):

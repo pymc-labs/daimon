@@ -856,21 +856,21 @@ async def test_continuation_uses_known_empty_roles_before_an_older_member_record
         )
 
     with patch.object(bot_module, "admit", side_effect=observe_admit):
-        if membership == "left":
-            with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
-                await run()
-        elif membership == "lookup_failed":
-            with pytest.raises(AdmissionDenied, match="membership_unavailable"):
+        if membership in ("lookup_failed", "left"):
+            denial = (
+                "membership_unavailable" if membership == "lookup_failed" else "invoker_not_allowed"
+            )
+            with pytest.raises(AdmissionDenied, match=denial):
                 await run()
         elif reason in ("watch_fired", "watch_report"):
             with pytest.raises(AdmissionDenied, match="runs_elsewhere"):
                 await run()
         else:
             await run()
-    assert seen_roles == ([()] if membership == "no_roles" else [None])
+    assert seen_roles == ([None] if membership == "lookup_failed" else [()])
     assert seen_answer_roles == seen_roles, "the answer reads the same live roles as standing"
     assert seen_authorization == [
-        ((), True if membership == "no_roles" else False if membership == "left" else None)
+        ((), True if reason in ("watch_fired", "watch_report", "job_finished") else None)
     ]
     assert seen_people == (["not_internal"] if membership == "no_roles" else [])
     if membership == "no_roles":
@@ -902,7 +902,7 @@ async def test_continuation_empty_roles_change_standing_without_changing_authori
     async def observe_admit(*args: Any, **kwargs: Any) -> Any:
         seen_roles.append(kwargs["standing"].event_role_ids)
         assert kwargs["role_ids"] == ()
-        assert kwargs["verified_membership"] is (membership == "no_roles")
+        assert kwargs["verified_membership"] is None
         result = await real_admit(*args, **kwargs)
         admitted.append(result)
         seen_people.append(result.person)
@@ -927,7 +927,7 @@ async def test_continuation_empty_roles_change_standing_without_changing_authori
         else:
             await run()
 
-    assert seen_roles == ([()] if membership == "no_roles" else [None])
+    assert seen_roles == [()]
     assert seen_people == (
         ["not_internal" if mode != "off" else None] if membership == "no_roles" else []
     )
@@ -952,12 +952,11 @@ async def test_continuation_empty_roles_change_standing_without_changing_authori
         assert (admitted[0].hold is not None) is (mode == "on")
 
 
-async def test_failed_continuation_lookup_stays_unknown_without_a_live_resolver(
+async def test_failed_continuation_lookup_uses_mains_second_live_check(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """A failed lookup cannot turn an absent mirror into verified empty roles."""
+    """A failed event lookup cannot replace main's authorization lookup."""
     from daimon.adapters.discord import bot as bot_module
-    from daimon.core.turn.errors import AdmissionDenied
 
     member = _make_member(admin=False)
     role = MagicMock(spec=discord.Role)
@@ -985,10 +984,7 @@ async def test_failed_continuation_lookup_stays_unknown_without_a_live_resolver(
         admitted.append(result)
         return result
 
-    with (
-        patch.object(bot_module, "admit", side_effect=observe_admit),
-        pytest.raises(AdmissionDenied, match="invoker_not_allowed"),
-    ):
+    with patch.object(bot_module, "admit", side_effect=observe_admit):
         await _run_continuation(
             db_session_factory,
             workspace_id="710000099",
@@ -1001,7 +997,8 @@ async def test_failed_continuation_lookup_stays_unknown_without_a_live_resolver(
     assert fetches == [("failed", 555), ("member", 555)]
     assert guild.fetch_member.await_count == 2
     assert seen_roles == [None]
-    assert admitted == []
+    assert len(admitted) == 1
+    assert admitted[0].person == "internal"
 
 
 async def test_dispatch_skipped_while_processing_runs_when_the_thread_is_released(
