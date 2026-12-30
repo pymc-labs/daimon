@@ -54,7 +54,7 @@ class OpenAIEnvironments:
             sources = []
             for file in objects(raw["files"]):
                 if file.get("type") != "file_id":
-                    raise self._c.unsupported("confidential_environment_sources")
+                    raise self._c.missing_capability_error("confidential_environment_sources")
                 sources.append(
                     WorkspaceSource(
                         kind="file",
@@ -91,18 +91,18 @@ class OpenAIEnvironments:
             or spec.metadata
             or spec.native_config is not None
         ):
-            raise self._c.unsupported("environment_configuration")
+            raise self._c.missing_capability_error("environment_configuration")
         body: Object = {"name": spec.name}
         if spec.sources is not None:
             body["files"] = [value for value in workspace_sources(scope, spec.sources, self._c)]
         if spec.packages is not None:
             if set(spec.packages) - set(PACKAGE_MANAGERS):
-                raise self._c.unsupported("environment_packages")
+                raise self._c.missing_capability_error("environment_packages")
             body["packages"] = {k: list(v) for k, v in spec.packages.items()}
         if spec.network is not None:
             hosts = len(spec.network.allowed_hosts)
             if spec.network.mode == "limited" and not 1 <= hosts <= MAX_ALLOWED_HOSTS:
-                raise self._c.unsupported("environment_network")
+                raise self._c.missing_capability_error("environment_network")
             body["network"] = {
                 "access": {"none": "disabled", "limited": "restricted", "unrestricted": "enabled"}[
                     spec.network.mode
@@ -116,7 +116,7 @@ class OpenAIEnvironments:
     def _self_hosted(self, scope: Scope, spec: EnvironmentSpec) -> Environment:
         bare = EnvironmentSpec(name=spec.name, execution="self_hosted", purpose=spec.purpose)
         if not self_hosted_allowed(spec) or spec != bare:
-            raise self._c.unsupported("self_hosted_environment")
+            raise self._c.missing_capability_error("self_hosted_environment")
         ref = self._c.ref(scope, "environment", SELF_HOSTED)
         return Environment(ref=ref, revision=Revision(local=1), spec=spec, created_at=_EPOCH)
 
@@ -138,9 +138,9 @@ class OpenAIEnvironments:
     ) -> Page[Environment]:
         self._c.authorize(scope, "environment")
         if not scope.is_platform:
-            raise self._c.unsupported("tenant_environment_listing")
+            raise self._c.missing_capability_error("tenant_environment_listing")
         if filters.name is not None or filters.include_archived:
-            raise self._c.unsupported("environment_filters")
+            raise self._c.missing_capability_error("environment_filters")
         return page_of(
             await self._c.call("GET", "/agents/environments/templates", params=query(page)),
             lambda item: self._decode(scope, item),
@@ -157,12 +157,12 @@ class OpenAIEnvironments:
         key: str,
     ) -> Environment:
         self._c.check(scope, ref, "environment")
-        raise self._c.unsupported("environment_conditional_update")
+        raise self._c.missing_capability_error("environment_conditional_update")
 
     @owned
     async def archive(self, scope: Scope, ref: ResourceRef, *, key: str) -> Operation:
         self._c.check(scope, ref, "environment")
-        raise self._c.unsupported("environment_archive")
+        raise self._c.missing_capability_error("environment_archive")
 
     @owned
     async def delete(self, scope: Scope, ref: ResourceRef, *, key: str) -> DeletionReceipt:

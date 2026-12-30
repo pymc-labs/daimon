@@ -118,11 +118,11 @@ async def prepare(
     if not connections:
         return None, None
     if resolver is None:
-        raise context.unsupported("host_mcp_secret_resolver")
+        raise context.missing_capability_error("host_mcp_secret_resolver")
     if vaults_attached:
-        raise context.unsupported("mixed_mcp_authentication")
+        raise context.missing_capability_error("mixed_mcp_authentication")
     if scope.is_platform or scope.is_legacy_host_authorized:
-        raise context.unsupported("caller_scoped_mcp_vault")
+        raise context.missing_capability_error("caller_scoped_mcp_vault")
     secrets = [await _secret(resolver, scope, c) for c in connections]
     # Validate every copied tool before allocating any provider-held credential.
     tools: list[JsonValue] = [
@@ -218,7 +218,7 @@ async def rotate(
     if not connections or len(ids) != len(connections):
         raise ValueError("session MCP vault credentials do not match the agent")
     if scope.is_platform or scope.is_legacy_host_authorized:
-        raise context.unsupported("caller_scoped_mcp_vault")
+        raise context.missing_capability_error("caller_scoped_mcp_vault")
     secrets = [await _secret(resolver, scope, c) for c in connections]
     # Wiped: the vault may still echo an earlier turn's bearer, which this turn can't know.
     with suppress_mcp_error_details(None):
