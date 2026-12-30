@@ -1121,8 +1121,8 @@ OPEN_TOOL_SAFETY: Final[ToolSafetyPolicy] = ToolSafetyPolicy()
 class DeclaredPolicy(ToolSafetyPolicy):
     """The operator's policy with each company data server's tools read as declared."""
 
-    #: What a workflow's agent step may do with each `server/tool`: read it, write it under a
-    #: `writes_to` scope, or not use it at all.
+    #: What a workflow's step may do with each `server/tool`: read it, write it (an agent step
+    #: only, as its publisher approved), or not use it at all.
     data_tools: dict[str, Literal["read", "write", "unusable"]] = Field(
         default_factory=dict[str, Literal["read", "write", "unusable"]], exclude=True
     )

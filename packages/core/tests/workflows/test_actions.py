@@ -1100,6 +1100,28 @@ async def test_an_action_failure_is_unknown_only_when_a_write_may_have_gone_out(
     assert (attempt.send_intent_at is not None) is (tool == WRITE), "a read marks no intent"
 
 
+@pytest.mark.parametrize(
+    ("failure", "kind"),
+    [
+        (ToolFailed("Only an admin can use this step."), "fatal"),
+        (ToolFailed("Could not check just now. Try again.", transient=True), "retryable"),
+    ],
+)
+async def test_a_refused_or_unchecked_leave_list_save_is_a_plain_failure_not_an_unknown_send(
+    db_session: AsyncSession, failure: Exception, kind: str
+) -> None:
+    """Replacing a whole feed is the same the second time, so a refusal is no "may have
+    gone out", and a check that could not be made may be retried."""
+    args = {"source": "cal", "statuses": []}
+    world = await make_world(
+        db_session, _one_action("daimon-mcp/replace_away_statuses", args=args), "a"
+    )
+    await world.grant_all()
+    outcome, _ = await _action_outcome(world, Failing(failure=failure))
+    assert isinstance(outcome, engine.Failed), f"{outcome}"
+    assert outcome.error_class == kind, f"{outcome}"
+
+
 @dataclass
 class Flaky(FakeTools):
     """Fails its first call with a transient failure, then answers."""
