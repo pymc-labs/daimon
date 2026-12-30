@@ -26,9 +26,10 @@ import logging
 import sys
 import threading
 from types import TracebackType
-from typing import TextIO
+from typing import TextIO, cast
 
 import structlog
+from daimon.core.content_free_logs import MARK, WITHHELD, diagnostic_value, is_marked
 from daimon.core.observability import (
     JsonLineFormatter,
     install_log_redaction,
@@ -101,11 +102,154 @@ def _line_stamps() -> list[structlog.typing.Processor]:
         add_severity,
         add_process,
         add_shutting_down,
-        structlog.processors.TimeStamper(fmt="iso", utc=True),
+        _stamp_unmarked_time,
     ]
 
 
+_TIME_STAMPER = structlog.processors.TimeStamper(fmt="iso", utc=True)
+
+
+def _stamp_unmarked_time(
+    logger: structlog.typing.WrappedLogger,
+    method_name: str,
+    event_dict: structlog.typing.EventDict,
+) -> structlog.typing.EventDict:
+    if not is_marked() and event_dict.get(MARK) is not True:
+        return _TIME_STAMPER(logger, method_name, event_dict)
+    return event_dict
+
+
+def _stamp_marked_time(
+    logger: structlog.typing.WrappedLogger,
+    method_name: str,
+    event_dict: structlog.typing.EventDict,
+) -> structlog.typing.EventDict:
+    if is_marked() or event_dict.get(MARK) is True:
+        return _TIME_STAMPER(logger, method_name, event_dict)
+    return event_dict
+
+
 ERROR_TEXT_LIMIT = 500
+
+_FOREIGN_MARK = "_content_free_foreign"
+_FOREIGN_LOGGER = "_content_free_foreign_logger"
+_EXCEPTION_CLASS = "_content_free_exception_class"
+_FOREIGN_SENTINEL = object()
+_DIAGNOSTIC_FIELDS = frozenset(
+    {
+        "level",
+        "severity",
+        "process",
+        "logger",
+        "timestamp",
+        "rid",
+        "tenant_id",
+        "run_id",
+        "workflow_run_id",
+        "step_id",
+        "attempt_id",
+        "session_id",
+        "turn_id",
+        "request_id",
+        "operation_id",
+        "error_class",
+        "turn_error_kind",
+        "kind",
+        "cause",
+        "causes",
+        "count",
+        "backend",
+        "profile",
+        "model",
+        "error",
+        "status",
+        "retry",
+        "attempt",
+        "duration",
+        "shutting_down",
+    }
+)
+
+
+def marked_exception_class(
+    logger: structlog.typing.WrappedLogger,
+    method_name: str,
+    event_dict: structlog.typing.EventDict,
+) -> structlog.typing.EventDict:
+    """Take the class from the exception before the renderer adds free text."""
+    del logger, method_name
+    if not is_marked() and event_dict.get(MARK) is not True:
+        return event_dict
+    event_dict.pop(_EXCEPTION_CLASS, None)
+    info = event_dict.get("exc_info")
+    exc: BaseException | None = None
+    if info is True:
+        exc = sys.exc_info()[1]
+    elif isinstance(info, BaseException):
+        exc = info
+    elif isinstance(info, tuple):
+        parts = cast("tuple[object, ...]", info)
+        if len(parts) > 1 and isinstance(parts[1], BaseException):
+            exc = parts[1]
+    if exc is not None:
+        event_dict[_EXCEPTION_CLASS] = type(exc).__name__
+    return event_dict
+
+
+def mark_foreign_log(
+    logger: structlog.typing.WrappedLogger,
+    method_name: str,
+    event_dict: structlog.typing.EventDict,
+) -> structlog.typing.EventDict:
+    """Pass only the content mark to stdlib logs; ordinary lines stay byte-equal."""
+    del logger, method_name
+    if is_marked():
+        event_dict[MARK] = True
+        event_dict[_FOREIGN_MARK] = _FOREIGN_SENTINEL
+        record = event_dict.get("_record")
+        if isinstance(record, logging.LogRecord):
+            event_dict[_FOREIGN_LOGGER] = record.name
+    return event_dict
+
+
+def cut_marked_content(
+    logger: structlog.typing.WrappedLogger,
+    method_name: str,
+    event_dict: structlog.typing.EventDict,
+) -> structlog.typing.EventDict:
+    """Keep structured diagnostics and cut all other text before JSON leaves the process."""
+    del logger, method_name
+    if not is_marked() and event_dict.get(MARK) is not True:
+        return event_dict
+    kept: structlog.typing.EventDict = {}
+    exception_class = event_dict.get(_EXCEPTION_CLASS)
+    for key, value in list(event_dict.items()):
+        if key == MARK:
+            kept[key] = True
+        elif key == "event":
+            kept[key] = (
+                WITHHELD
+                if event_dict.get(_FOREIGN_MARK) is _FOREIGN_SENTINEL
+                else diagnostic_value(value)
+            )
+        elif key == "exception":
+            kept[key] = (
+                [{"exc_type": exception_class, "exc_value": WITHHELD}]
+                if isinstance(exception_class, str)
+                else []
+            )
+        elif key == "logger" and event_dict.get(_FOREIGN_MARK) is _FOREIGN_SENTINEL:
+            kept[key] = event_dict.get(_FOREIGN_LOGGER, WITHHELD)
+        elif key not in (_FOREIGN_MARK, _FOREIGN_LOGGER, _EXCEPTION_CLASS):
+            # Unknown names can themselves contain mail text. Keep one fixed
+            # placeholder instead of rendering either their names or values.
+            if key in _DIAGNOSTIC_FIELDS:
+                kept[key] = diagnostic_value(value)
+            else:
+                kept["withheld"] = WITHHELD
+    event_dict.clear()
+    event_dict.update(kept)
+    return event_dict
 
 
 def cap_error_text(
@@ -131,9 +275,12 @@ def cap_error_text(
 def _render_json() -> list[structlog.typing.Processor]:
     """Exception to structured data, redact, render one line, redact that line."""
     return [
+        marked_exception_class,
         structlog.processors.ExceptionRenderer(
             structlog.tracebacks.ExceptionDictTransformer(show_locals=False)
         ),
+        cut_marked_content,
+        _stamp_marked_time,
         # Exception text and string fields can quote a credential.
         redact_log_event,
         cap_error_text,
@@ -162,7 +309,7 @@ def configure_log_level(level: str) -> None:
 def json_line_formatter() -> JsonLineFormatter:
     """Renders a stdlib record as the same one-line JSON a structlog event gets."""
     return JsonLineFormatter(
-        foreign_pre_chain=[structlog.stdlib.add_logger_name, *_line_stamps()],
+        foreign_pre_chain=[mark_foreign_log, structlog.stdlib.add_logger_name, *_line_stamps()],
         processors=[JsonLineFormatter.remove_processors_meta, *_render_json()],
     )
 
