@@ -18,6 +18,7 @@ from anthropic import AsyncAnthropic
 from cryptography.fernet import MultiFernet
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import AgentRef
+from daimon.core.company_emails import company_email_handlers
 from daimon.core.config import Settings
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
 from daimon.core.executing_agent import executing_agent_ref
@@ -99,16 +100,20 @@ class DaimonActionsClient:
 def daimon_action_handlers(
     sessions: async_sessionmaker[AsyncSession],
     settings: Settings,
-    fernet: MultiFernet,
+    fernet: MultiFernet | None,
     client: AsyncAnthropic,
     cache: ResolverCache,
 ) -> dict[str, Handler]:
     """Every Daimon action this scheduler runs, by name. An action the registry lists and
-    no handler runs fails its step before anything is sent."""
+    no handler runs fails its step before anything is sent. Lead intake's need the
+    deployment's keys (`fernet`); without them none of those runs."""
 
     async def agent_ref(policy: TenantAccessPolicy, tenant_id: UUID, agent_id: UUID) -> AgentRef:
         return await executing_agent_ref(
             client, cache, sessions, policy, tenant_id=tenant_id, agent_id=agent_id
         )
 
-    return {**lead_intake_handlers(sessions, settings, fernet, agent_ref)}
+    handlers = company_email_handlers(sessions, settings)
+    if fernet is None:
+        return handlers
+    return {**lead_intake_handlers(sessions, settings, fernet, agent_ref), **handlers}

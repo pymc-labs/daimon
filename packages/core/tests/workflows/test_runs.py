@@ -15,6 +15,7 @@ from daimon.core import usage_recording
 from daimon.core._models import (
     Account,
     SecurityAuditEvent,
+    Tenant,
     UsageEvent,
     Workflow,
     WorkflowRun,
@@ -409,6 +410,34 @@ async def test_a_gate_refusal_waits_blocked_then_resumes(
     await runs.recheck_blocked(world.sm, world.settings, wait, now=later)
     assert (await world.steps(run.id))["a"].status == "ready", "the cleared gate readies the step"
     assert (await world.get(run.id)).status == "running", "the run resumes"
+
+
+ACTION: dict[str, Any] = {
+    "a": {"kind": "action", "tool": "daimon-mcp/read_window", "next": "f"},
+    "f": {"kind": "finish"},
+}
+
+
+async def test_a_run_of_free_steps_finishes_on_an_empty_balance_and_an_agent_step_is_held(
+    db_session: AsyncSession,
+) -> None:
+    """The workspace is prepaid with nothing in it: only a run that can cost money is held."""
+    results: dict[str, str] = {}
+    for name, nodes in (("free", ACTION), ("agent", AGENT)):
+        world = await make_world(db_session, nodes, "a")
+        await db_session.execute(
+            update(Tenant).where(Tenant.id == world.tenant_id).values(funding_mode="prepaid")
+        )
+        await db_session.commit()
+        started = await runs.start_run(
+            world.sm, world.settings, tenant_id=world.tenant_id, start=world.start(), now=NOW
+        )
+        if isinstance(started, Refusal):
+            results[name] = started.reason
+            continue
+        await world.execute(await world.claim(started.id, "a"), engine.Succeeded())
+        results[name] = (await world.get(started.id)).status
+    assert results == {"free": "succeeded", "agent": "balance_depleted"}, results
 
 
 async def test_a_blocked_step_fails_with_the_gate_reason_after_a_day(
