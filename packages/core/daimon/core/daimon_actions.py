@@ -50,6 +50,10 @@ DAIMON_ACTIONS: Final = MappingProxyType[str, DaimonAction](
         "lead_intake_research_due": DaimonAction(
             "write", "List the leads to research", repeatable=True, trusted_output=True
         ),
+        # Emails and chat ids Daimon holds about the team, so only an admin's run reads them.
+        "company_emails": DaimonAction(
+            "read", "List the team's work emails", trusted_output=True, admin_only=True
+        ),
     }
 )
 
