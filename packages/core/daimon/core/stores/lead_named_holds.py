@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -28,7 +29,7 @@ from sqlalchemy.sql.elements import ColumnElement
 # process dies after an unconfirmed outbound request.
 STALE = timedelta(minutes=2)
 MAX_ATTEMPTS = 5
-SETTLE_LOCK_RETRY_S = 0.1
+LOCK_RETRY_S = 0.1
 log = structlog.get_logger()
 REFUSAL_REASONS = frozenset(
     {
@@ -195,32 +196,39 @@ async def claim(
 async def enter_send(
     sessions: async_sessionmaker[AsyncSession], item: Claim, now: datetime
 ) -> bool:
-    """Commit call entry and restart its clock immediately before the outbound call."""
-    async with sessions() as session, session.begin():
-        row = await session.scalar(
-            select(LeadNamedHold)
-            .where(
-                LeadNamedHold.tenant_id == item.tenant_id,
-                LeadNamedHold.source_digest == item.digest,
-                live_hold(now),
-                LeadNamedHold.tenant_id.in_(live_tenant_ids()),
+    """Wait for the row, then commit call entry and restart its claim clock."""
+
+    async def write_entry() -> bool:
+        async with sessions() as session, session.begin():
+            await set_purge_lock_timeout(session, timeout=PURGE_LOCK_TIMEOUT)
+            row = await session.scalar(
+                select(LeadNamedHold)
+                .where(
+                    LeadNamedHold.tenant_id == item.tenant_id,
+                    LeadNamedHold.source_digest == item.digest,
+                    live_hold(now),
+                    LeadNamedHold.tenant_id.in_(live_tenant_ids()),
+                )
+                .with_for_update()
             )
-            .with_for_update(skip_locked=True)
-        )
-        if row is None:
-            return False
-        delivery = row.deliveries.get(item.recipient, {})
-        attempts = int(delivery.get("attempts", 0))
-        if delivery.get("token") != item.token or not may_send(row, item.recipient, now, attempts):
-            return False
-        row.deliveries = {
-            **row.deliveries,
-            item.recipient: {
-                **delivery,
-                "at": max(claim_clock(delivery), now).isoformat(),
-            },
-        }
-        return True
+            if row is None:
+                return False
+            delivery = row.deliveries.get(item.recipient, {})
+            attempts = int(delivery.get("attempts", 0))
+            if delivery.get("token") != item.token or not may_send(
+                row, item.recipient, now, attempts
+            ):
+                return False
+            row.deliveries = {
+                **row.deliveries,
+                item.recipient: {
+                    **delivery,
+                    "at": max(claim_clock(delivery), now).isoformat(),
+                },
+            }
+            return True
+
+    return await _retry_locked(write_entry, event="lead_named_hold.enter_lock_retry")
 
 
 def _settled_entry(
@@ -309,27 +317,36 @@ async def settle(
     now: datetime,
 ) -> None:
     """Retry a lock wait with the same outcome, never starting another delivery."""
+
+    async def write_settlement() -> None:
+        async with sessions() as session, session.begin():
+            await set_purge_lock_timeout(session, timeout=PURGE_LOCK_TIMEOUT)
+            row = await session.scalar(
+                select(LeadNamedHold)
+                .where(
+                    LeadNamedHold.tenant_id == item.tenant_id,
+                    LeadNamedHold.source_digest == item.digest,
+                    live_hold(now),
+                )
+                .with_for_update()
+            )
+            if row is not None:
+                settle_locked(row, item, state, reason, now)
+
+    await _retry_locked(write_settlement, event="lead_named_hold.settle_lock_retry")
+
+
+async def _retry_locked[T](write: Callable[[], Awaitable[T]], *, event: str) -> T:
+    """A busy delivery row is a bounded lock wait, never an eligibility verdict."""
     for attempt in range(PURGE_ATTEMPTS):
         try:
-            async with sessions() as session, session.begin():
-                await set_purge_lock_timeout(session, timeout=PURGE_LOCK_TIMEOUT)
-                row = await session.scalar(
-                    select(LeadNamedHold)
-                    .where(
-                        LeadNamedHold.tenant_id == item.tenant_id,
-                        LeadNamedHold.source_digest == item.digest,
-                        live_hold(now),
-                    )
-                    .with_for_update()
-                )
-                if row is not None:
-                    settle_locked(row, item, state, reason, now)
-            return
+            return await write()
         except DBAPIError as error:
             if not retryable_purge_error(error) or attempt + 1 == PURGE_ATTEMPTS:
                 raise
-            log.info("lead_named_hold.settle_lock_retry", attempt=attempt + 1)
-            await asyncio.sleep(SETTLE_LOCK_RETRY_S)
+            log.info(event, attempt=attempt + 1)
+            await asyncio.sleep(LOCK_RETRY_S)
+    raise AssertionError("unreachable")
 
 
 async def issues(

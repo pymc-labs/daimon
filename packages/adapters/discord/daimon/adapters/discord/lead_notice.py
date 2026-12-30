@@ -99,7 +99,7 @@ def discord_named_hold_notifier(
     policies: Mapping[uuid.UUID, DirectMessagePolicy],
     server_of: Callable[[str], str | None] = lambda _guild_id: None,
 ) -> Prepare:
-    """Send a content-free card to a captured recipient, naming its server when known."""
+    """Send a content-free card naming its server; a client request is not recalled."""
 
     async def prepare(
         tenant_id: uuid.UUID,
@@ -123,7 +123,9 @@ def discord_named_hold_notifier(
         except (LookupError, ValueError):
             return OUTCOME_BY_CONDITION[Condition.PERMANENT_FAILURE], "Recipient is unavailable"
 
-        async def attempt(url: str, nonce: str) -> tuple[HoldOutcome, str | None]:
+        async def attempt(
+            url: str, nonce: str, should_stop: Callable[[], bool]
+        ) -> tuple[HoldOutcome, str | None]:
             if not env_admits(policies, tenant_id, recipient):
                 return (
                     OUTCOME_BY_CONDITION[Condition.POLICY_BLOCKED],
@@ -135,18 +137,24 @@ def discord_named_hold_notifier(
                     "Open it in Gmail and act on it; Daimon leaves it unread.",
                     server_of(guild_id),
                 )
-                await dm.send(
-                    view=card_view(
-                        text,
-                        controls=card_rows(
-                            [
-                                discord.ui.Button[discord.ui.LayoutView](
-                                    label="Open it in Gmail", url=url
-                                )
-                            ]
-                        ),
+                view = card_view(
+                    text,
+                    controls=card_rows(
+                        [
+                            discord.ui.Button[discord.ui.LayoutView](
+                                label="Open it in Gmail", url=url
+                            )
+                        ]
                     ),
-                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                allowed_mentions = discord.AllowedMentions.none()
+                # This is the last synchronous step before handing the request
+                # to the client. A request already handed off is not recalled.
+                if should_stop():
+                    return OUTCOME_BY_CONDITION[Condition.WORKER_STOPPING], None
+                await dm.send(
+                    view=view,
+                    allowed_mentions=allowed_mentions,
                     nonce=nonce,
                 )
                 return OUTCOME_BY_CONDITION[Condition.DELIVERED], None

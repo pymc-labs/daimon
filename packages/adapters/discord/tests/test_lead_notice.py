@@ -3,6 +3,9 @@ and only to people who may read the sales channel."""
 
 from __future__ import annotations
 
+import ast
+import inspect
+import textwrap
 import uuid
 from unittest.mock import AsyncMock, MagicMock
 
@@ -115,8 +118,26 @@ async def test_a_lead_notice_retries_an_unverified_404(
 async def _send_hold(prepare, tenant, guild, recipient, url, nonce):
     result = await prepare(tenant, guild, recipient)
     if callable(result):
-        return await result(url, nonce)
+        return await result(url, nonce, lambda: False)
     return result
+
+
+def test_named_hold_stop_check_is_adjacent_to_client_handoff() -> None:
+    tree = ast.parse(textwrap.dedent(inspect.getsource(discord_named_hold_notifier)))
+    attempt = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "attempt"
+    )
+    guarded = next(node for node in attempt.body if isinstance(node, ast.Try))
+    check, handoff = guarded.body[-3:-1]
+    assert isinstance(check, ast.If)
+    assert isinstance(check.test, ast.Call)
+    assert isinstance(check.test.func, ast.Name) and check.test.func.id == "should_stop"
+    assert isinstance(handoff, ast.Expr) and isinstance(handoff.value, ast.Await)
+    call = handoff.value.value
+    assert isinstance(call, ast.Call)
+    assert isinstance(call.func, ast.Attribute) and call.func.attr == "send"
 
 
 async def test_named_hold_card_has_only_fixed_words_and_a_link_with_stable_nonce() -> None:

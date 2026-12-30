@@ -49,7 +49,9 @@ def _prepare(send):
     """Adapt a test transport to the production prepare/attempt boundary."""
 
     async def prepare(tenant, guild, person):
-        async def attempt(url, nonce):
+        async def attempt(url, nonce, should_stop):
+            if should_stop():
+                return Outcome.GIVE_BACK, None
             return await send(tenant, guild, person, url, nonce)
 
         return attempt
@@ -244,6 +246,7 @@ async def test_crash_after_accepted_send_reuses_nonce_within_window_and_retries_
     assert await prepared(
         "https://mail.google.com/mail/u/owner@example.test/#all/hold-crash",
         first.nonce,
+        lambda: False,
     ) == (Outcome.SENT, None)
     # The process dies before settlement. Its durable claim is all recovery has.
     assert len(gateway.events) == 1
@@ -1023,7 +1026,7 @@ async def test_stopping_worker_releases_claim_without_retry_wait(
     async def prepare(_tenant: object, _guild: str, _person: str):
         stop[0] = True
 
-        async def attempt(_url: str, _nonce: str):
+        async def attempt(_url: str, _nonce: str, _should_stop):
             pytest.fail("a stopping worker must not start a send")
 
         return attempt
@@ -1054,6 +1057,154 @@ async def test_stopping_worker_releases_claim_without_retry_wait(
     assert [
         (kind, person, reason) for kind, _, person, reason in await issues(sessions, tenant.id)
     ] == [("legal", "8", "Private message did not arrive after five tries")]
+
+
+@pytest.mark.parametrize(("spent_before", "stopping"), [(0, True), (4, True), (0, False)])
+async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
+    db_nullpool_engine: AsyncEngine,
+    db_clean: None,
+    monkeypatch: pytest.MonkeyPatch,
+    spent_before: int,
+    stopping: bool,
+) -> None:
+    sessions, tenant, fernet, store, source = await _held(
+        db_nullpool_engine, "hold-sibling-lock", ("8", "9")
+    )
+    monkeypatch.setattr(hold_data, "PURGE_LOCK_TIMEOUT", "10ms")
+    monkeypatch.setattr(hold_data, "LOCK_RETRY_S", 0.0)
+    now = datetime.now(UTC)
+    async with sessions() as session, session.begin():
+        row = await session.scalar(select(LeadNamedHold).with_for_update())
+        assert row is not None
+        row.deliveries = {
+            "9": {"state": "sent", "at": now.isoformat(), "attempts": 1, "nonce": "sibling"},
+            **(
+                {
+                    "8": {
+                        "state": "retry",
+                        "at": (now - timedelta(minutes=5)).isoformat(),
+                        "attempts": spent_before,
+                        "nonce": "first-nonce",
+                    }
+                }
+                if spent_before
+                else {}
+            ),
+        }
+    stop = [False]
+    sends: list[str] = []
+    claimed: list[tuple[int, str]] = []
+    locker = sessions()
+
+    async def open_dm(_guild: int, _user: int) -> Any:
+        await locker.begin()
+        row = await locker.scalar(select(LeadNamedHold).with_for_update())
+        assert row is not None
+        delivery = row.deliveries["8"]
+        claimed.append((int(delivery["attempts"]), str(delivery["nonce"])))
+        # A short transaction for the sibling holds the shared row.
+        row.deliveries = {**row.deliveries, "9": {**row.deliveries["9"], "at": now.isoformat()}}
+
+        class Channel:
+            async def send(self, **kwargs: object) -> None:
+                sends.append(str(kwargs["nonce"]))
+
+        return Channel()
+
+    notifier = discord_named_hold_notifier(open_dm, lambda: False, {})
+    with structlog.testing.capture_logs() as logs:
+        worker = asyncio.create_task(
+            poll_named_holds_once(
+                sessions,
+                fernet,
+                notifier,
+                clock=lambda: now,
+                should_stop=lambda: stop[0],
+            )
+        )
+        try:
+
+            async def entry_waited() -> bool:
+                return any(entry["event"] == "lead_named_hold.enter_lock_retry" for entry in logs)
+
+            async with hang_limit("send entry waits for the sibling's row lock"):
+                assert await eventually(entry_waited)
+            stop[0] = stopping
+            await locker.commit()
+            async with hang_limit("send entry and settlement finish"):
+                assert await worker == (0 if stopping else 1)
+        finally:
+            await locker.rollback()
+            await locker.close()
+    assert len(claimed) == 1
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None
+        delivery = row.deliveries["8"]
+        assert delivery["attempts"] == claimed[0][0] == spent_before + 1
+        assert delivery["nonce"] == claimed[0][1]
+        assert delivery["state"] == (
+            "refused" if spent_before == 4 else "retry" if stopping else "sent"
+        )
+    assert sends == ([] if stopping else [claimed[0][1]])
+    if spent_before == 4:
+        assert [reason for _, _, _, reason in await issues(sessions, tenant.id)] == [
+            "Private message did not arrive after five tries"
+        ]
+    elif stopping:
+        reclaimed = await claim(
+            sessions, tenant.id, store.digest_of(source), "8", now, timedelta(hours=1)
+        )
+        assert reclaimed is not None and reclaimed.nonce == claimed[0][1]
+    else:
+        assert await issues(sessions, tenant.id) == []
+
+
+async def test_stop_during_an_attempts_pre_call_wait_prevents_the_send(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions, tenant, fernet, _store, _source = await _held(db_nullpool_engine, "hold-attempt-wait")
+    entered, release = asyncio.Event(), asyncio.Event()
+    stop = [False]
+    sends: list[str] = []
+
+    async def open_dm(_guild: int, _user: int) -> Any:
+        class Channel:
+            async def send(self, **kwargs: object) -> None:
+                sends.append(str(kwargs["nonce"]))
+
+        return Channel()
+
+    real_prepare = discord_named_hold_notifier(open_dm, lambda: False, {})
+
+    async def prepare(tenant_id, guild_id, person):
+        prepared = await real_prepare(tenant_id, guild_id, person)
+        assert callable(prepared)
+
+        async def attempt(url, nonce, should_stop):
+            entered.set()
+            await release.wait()
+            return await prepared(url, nonce, should_stop)
+
+        return attempt
+
+    worker = asyncio.create_task(
+        poll_named_holds_once(sessions, fernet, prepare, should_stop=lambda: stop[0])
+    )
+    try:
+        async with hang_limit("attempt reaches its pre-call wait"):
+            await entered.wait()
+        stop[0] = True
+    finally:
+        release.set()
+    assert await worker == 0
+    assert sends == []
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None
+        assert row.deliveries["8"]["state"] == "retry"
+        assert row.deliveries["8"]["attempts"] == 1
+    assert await issues(sessions, tenant.id) == []
 
 
 @pytest.mark.parametrize("release_after_first_retry", [True, False])
@@ -1088,7 +1239,7 @@ async def test_stopping_release_lock_wait_keeps_claim_spent(
             assert row is not None
             stop[0] = True
 
-        async def attempt(_url: str, _nonce: str):
+        async def attempt(_url: str, _nonce: str, _should_stop):
             assert not stop[0]
             return Outcome.SENT, None
 
@@ -1145,7 +1296,7 @@ async def test_failed_release_before_entry_recovers_with_spent_attempt(
 ) -> None:
     sessions, tenant, fernet, store, source = await _held(db_nullpool_engine, "hold-mark-giveback")
     monkeypatch.setattr(hold_data, "PURGE_LOCK_TIMEOUT", "10ms")
-    monkeypatch.setattr(hold_data, "SETTLE_LOCK_RETRY_S", 0.0)
+    monkeypatch.setattr(hold_data, "LOCK_RETRY_S", 0.0)
     now = datetime.now(UTC)
     previous = {
         "state": "retry",
@@ -1300,7 +1451,9 @@ def test_every_delivery_read_uses_the_live_hold_rule() -> None:
         "claim",
         "ready_for_send",
         "enter_send",
+        "write_entry",
         "settle",
+        "write_settlement",
         "issues",
     }
 

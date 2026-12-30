@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
 POLL_INTERVAL_S: Final = 60.0
-type Attempt = Callable[[str, str], Awaitable[tuple[data.Outcome, str | None]]]
+type Attempt = Callable[[str, str, Callable[[], bool]], Awaitable[tuple[data.Outcome, str | None]]]
 type Prepare = Callable[[UUID, str, str], Awaitable[Attempt | tuple[data.Outcome, str | None]]]
 type Clock = Callable[[], datetime]
 
@@ -76,7 +76,7 @@ async def poll_named_holds_once(
                         # The row and workspace were read without a lock just
                         # before this one call. A concurrent erasure may finish
                         # after the read; settlement will not restore its row.
-                        state, reason = await prepared(url, item.nonce)
+                        state, reason = await prepared(url, item.nonce, should_stop)
             except Exception as exc:
                 log.warning("lead_named_hold.delivery_error", err_type=type(exc).__name__)
             await data.settle(sessions, item, state, reason, clock())
