@@ -13,6 +13,7 @@ from daimon.core import agent_faces, agent_identity
 from daimon.core.agent_identity import resolve_agent_identity
 from daimon.core.stores.agent_avatars import AvatarLink, get_agent_avatar
 from daimon.testing.factories import make_tenant
+from daimon.testing.stopped_clock import stopped_clock
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 _resolve_agent_identity = partial(resolve_agent_identity, is_builtin=False, enabled=True)
@@ -38,22 +39,34 @@ async def test_slow_face_render_does_not_block_turn_past_the_wait(
     monkeypatch.setattr(agent_identity, "_FIRST_FACE_WAIT_S", 0.01)
     factory = MagicMock()
     factory.kw = {"bind": None}
-    identity = await asyncio.wait_for(
-        _resolve_agent_identity(
-            cast(AsyncSession, object()),
-            tenant_id=tenant_id,
-            agent_name="Analyst",
-            public_base_url="https://example.test",
-            background_sessionmaker=cast(async_sessionmaker[AsyncSession], factory),
-            wait_for_face=True,
-        ),
-        timeout=0.1,
-    )
-    assert identity.avatar_url is None
-    await asyncio.wait_for(started.wait(), timeout=1)
-    assert (tenant_id, "analyst") in agent_identity._face_tasks
-    release.set()
-    await asyncio.gather(*agent_identity._face_tasks.values())
+    with stopped_clock("time.monotonic") as clock:
+        resolving = asyncio.create_task(
+            _resolve_agent_identity(
+                cast(AsyncSession, object()),
+                tenant_id=tenant_id,
+                agent_name="Analyst",
+                public_base_url="https://example.test",
+                background_sessionmaker=cast(async_sessionmaker[AsyncSession], factory),
+                wait_for_face=True,
+            )
+        )
+        try:
+            await clock.settle()
+            assert started.is_set() and not resolving.done()
+            await clock.advance(0.01)
+            assert resolving.done()
+            identity = resolving.result()
+            assert identity.avatar_url is None
+            task = agent_identity._face_tasks[tenant_id, "analyst"]
+            assert not task.done() and not release.is_set()
+        finally:
+            release.set()
+            if not resolving.done():
+                resolving.cancel()
+            await asyncio.gather(resolving, return_exceptions=True)
+            task = agent_identity._face_tasks.get((tenant_id, "analyst"))
+            if task is not None:
+                await task
 
 
 @pytest.mark.asyncio
@@ -86,31 +99,47 @@ async def test_new_agent_first_answer_waits_for_its_face(
 
 @pytest.mark.asyncio
 async def test_panels_do_not_wait_for_a_new_face(monkeypatch: pytest.MonkeyPatch) -> None:
+    tenant_id = uuid.uuid4()
+    started = asyncio.Event()
     release = asyncio.Event()
 
     async def lookup(*_args: object, **_kwargs: object) -> None:
         return None
 
     async def generate(*_args: object, **_kwargs: object) -> None:
+        started.set()
         await release.wait()
 
     monkeypatch.setattr(agent_identity, "get_agent_avatar", lookup)
     monkeypatch.setattr(agent_identity, "get_or_create_avatar", generate)
     factory = MagicMock()
     factory.kw = {"bind": None}
-    identity = await asyncio.wait_for(
-        _resolve_agent_identity(
-            cast(AsyncSession, object()),
-            tenant_id=uuid.uuid4(),
-            agent_name="Panel",
-            public_base_url="https://example.test",
-            background_sessionmaker=cast(async_sessionmaker[AsyncSession], factory),
-        ),
-        timeout=0.1,
-    )
-    assert identity.avatar_url is None
-    release.set()
-    await asyncio.gather(*agent_identity._face_tasks.values())
+    with stopped_clock("time.monotonic") as clock:
+        resolving = asyncio.create_task(
+            _resolve_agent_identity(
+                cast(AsyncSession, object()),
+                tenant_id=tenant_id,
+                agent_name="Panel",
+                public_base_url="https://example.test",
+                background_sessionmaker=cast(async_sessionmaker[AsyncSession], factory),
+            )
+        )
+        try:
+            await clock.settle()
+            assert resolving.done()
+            identity = resolving.result()
+            assert identity.avatar_url is None
+            assert started.is_set()
+            task = agent_identity._face_tasks[tenant_id, "panel"]
+            assert not task.done() and not release.is_set()
+        finally:
+            release.set()
+            if not resolving.done():
+                resolving.cancel()
+            await asyncio.gather(resolving, return_exceptions=True)
+            task = agent_identity._face_tasks.get((tenant_id, "panel"))
+            if task is not None:
+                await task
 
 
 @pytest.mark.asyncio

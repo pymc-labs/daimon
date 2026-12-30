@@ -235,7 +235,7 @@ async def _put_key(
         )
     async with sessionmaker() as session:
         rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_uuid)
-    return hash_env_bytes(assemble_env_bytes(rows))
+    return hash_env_bytes(assemble_env_bytes(rows, github="keep"))
 
 
 @pytest.mark.parametrize("platform", ["discord", "teams"])

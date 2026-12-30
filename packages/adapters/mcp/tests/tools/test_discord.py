@@ -1190,7 +1190,7 @@ async def test_post_credential_button_rejects_cross_guild_channel(
 async def test_post_credential_button_rejects_dm_channel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A DM channel gets a ToolError and nothing is posted."""
+    """Another person's DM channel gets a ToolError and nothing is posted."""
 
     async def handler(route: discord.http.Route, _kwargs: dict[str, Any]) -> Any:
         if route.path == "/guilds/{guild_id}":
@@ -1201,13 +1201,13 @@ async def test_post_credential_button_rejects_dm_channel(
         if route.path == "/guilds/{guild_id}/members/{member_id}":
             return _member_payload()
         if route.path == "/channels/{channel_id}":
-            return {"id": "333", "type": 1, "recipients": [_author_payload()]}
+            return {"id": "333", "type": 1, "recipients": [_author_payload("43")]}
         if route.method == "POST" and route.path == "/channels/{channel_id}/messages":
             raise AssertionError("must not POST to a DM channel")
         raise AssertionError(f"unexpected route {route.method} {route.path}")
 
     patch_discord_http(monkeypatch, handler)
-    with pytest.raises(ToolError, match="dm channels are not supported"):
+    with pytest.raises(ToolError, match="not the requester's"):
         await _post_credential_button_impl(
             _runtime_with_discord_token(),
             _auth(),

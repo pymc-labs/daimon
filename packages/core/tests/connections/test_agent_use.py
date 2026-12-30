@@ -269,6 +269,14 @@ def test_what_a_run_nobody_attends_may_use_of_a_data_server(
     assert {tool for tool in kinds if tool_fit(door, tool, turn.where) == "runs"} == runs
 
 
+@pytest.mark.parametrize("agent", ["agent_01Helper", "dm_agent_helper"])
+def test_hosted_dm_fire_place_uses_the_proof_for_either_agent_id(agent: str) -> None:
+    place = replace(ROOM, entry="routine", kind="dm", attended=False, routine_id=uuid.uuid4())
+    assert AgentTurn(place, agent, dm_fire=True).where == "run"
+    assert AgentTurn(place, agent, dm_fire=False).where == "nowhere"
+    assert AgentTurn(place, agent).where == ("run" if agent.startswith("agent_") else "nowhere")
+
+
 def coding_tools_sign_in() -> Settings:
     """A Daimon that coding tools sign in to with Discord."""
     hub = HubSettings(

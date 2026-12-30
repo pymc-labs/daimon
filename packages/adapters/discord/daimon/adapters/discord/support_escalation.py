@@ -49,13 +49,16 @@ from typing import Any, Final, Self, cast
 
 import structlog
 from daimon.adapters.discord.bot import DaimonBot, requester_role
-from daimon.adapters.discord.card import card_rows, card_view, notice_card
+from daimon.adapters.discord.card import card_rows, card_view
 from daimon.adapters.discord.checks import is_member_guild_admin
+from daimon.adapters.discord.names import server_name
+from daimon.adapters.discord.press import acknowledge, pressed_in_dm, tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.support_post import post_to_support_channel, request_facts
 from daimon.adapters.discord.support_settle import settle_view
 from daimon.core.features.snapshot import FeaturePlace, place_feature
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.notice_facts import thing_in
 from daimon.core.permissions import readers_limited_at
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.domain import Role
@@ -261,23 +264,11 @@ def _sealed_hint() -> str:
     return "\n\n".join(f"-# {line}" for line in SEALED_NOTE_HINT.split("\n\n"))
 
 
-async def _notice(interaction: discord.Interaction[Any], text: str) -> None:
-    await interaction.followup.send(view=notice_card(text), ephemeral=True)
-
-
-async def _report_failure(interaction: discord.Interaction[Any], text: str) -> None:
-    card = notice_card(text)
-    if interaction.response.is_done():
-        await interaction.followup.send(view=card, ephemeral=True)
-    else:
-        await interaction.response.send_message(view=card, ephemeral=True)
-
-
 async def _refuse(interaction: discord.Interaction[Any], outcome: SubmitOutcome) -> None:
     if outcome.status == "out_of_credits" and outcome.view is not None:
         _log.info("support.out_of_credits", charged_to=outcome.view.charged_to)
     text = refusal_text(outcome, now=datetime.now(UTC))
-    await _notice(interaction, text)
+    await tell_presser(interaction, text)
 
 
 async def _offer_state(
@@ -359,7 +350,7 @@ async def submit_answer_request(
             )
     if destination is None:
         # Disabled between the offer and the submit. Nothing is spent.
-        await _notice(interaction, UNAVAILABLE)
+        await tell_presser(interaction, UNAVAILABLE)
         return
     bot = cast(commands.Bot, interaction.client)
     user_id = str(interaction.user.id)
@@ -385,7 +376,7 @@ async def submit_answer_request(
                 support_channel_id=destination.channel_id,
             )
     except SupportError as err:
-        await _notice(interaction, str(err))
+        await tell_presser(interaction, str(err))
         return
     row, view = outcome.row, outcome.view
     if outcome.status != "recorded" or row is None or view is None:
@@ -419,7 +410,8 @@ async def submit_answer_request(
     # A failed post tells the person the same as on Slack and Teams: sent, with no
     # used/left line, since staff have not seen it yet.
     text = received_text(row, view) if post is not None else RECORDED_UNDELIVERED
-    await _notice(interaction, text)
+    # The button that offers one note is used up; a menu still has its other options.
+    await tell_presser(interaction, text, done=view.menu is None)
 
 
 class SupportModal(discord.ui.Modal, title=ASK_THE_TEAM):
@@ -453,10 +445,10 @@ class SupportModal(discord.ui.Modal, title=ASK_THE_TEAM):
         self.add_item(self.note_input)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await acknowledge(interaction)
         note = str(self.note_input.value or "")
         if not note.strip():
-            await _notice(interaction, EMPTY_NOTE)
+            await tell_presser(interaction, EMPTY_NOTE)
             return
         # The button arrives by direct message, so `interaction.guild_id` is
         # None and the originating guild comes from the custom_id instead.
@@ -475,7 +467,7 @@ class SupportModal(discord.ui.Modal, title=ASK_THE_TEAM):
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         """Adapter boundary: discord.py routes on_submit failures here, not to a dispatcher."""
         _log.exception("support_modal.on_error", err_type=type(error).__name__)
-        await _report_failure(interaction, _SUBMIT_FAILED)
+        await tell_presser(interaction, _SUBMIT_FAILED)
 
 
 type _FieldInput = discord.ui.TextInput[SupportOptionModal] | discord.ui.Select[SupportOptionModal]
@@ -555,7 +547,7 @@ class SupportOptionModal(discord.ui.Modal, title=ASK_THE_TEAM):
             self.add_item(label)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await acknowledge(interaction)
         picked = self.step_input.values if self.step_input is not None else []
         choice = RequestChoice.of(
             self._option,
@@ -569,7 +561,7 @@ class SupportOptionModal(discord.ui.Modal, title=ASK_THE_TEAM):
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         """Adapter boundary: discord.py routes on_submit failures here, not to a dispatcher."""
         _log.exception("support_option_modal.on_error", err_type=type(error).__name__)
-        await _report_failure(interaction, _SUBMIT_FAILED)
+        await tell_presser(interaction, _SUBMIT_FAILED)
 
 
 def _menu_lines(option: SupportOption) -> str:
@@ -577,8 +569,12 @@ def _menu_lines(option: SupportOption) -> str:
     return f"{line}\n{option.description}" if option.description else line
 
 
-def menu_message(origin: AnswerOrigin, view: LimitView) -> discord.ui.LayoutView:
-    """A configured menu: each option and its price, the balance, and a picker inside."""
+def menu_message(
+    origin: AnswerOrigin, view: LimitView, server: str | None = None
+) -> discord.ui.LayoutView:
+    """A configured menu: each option and its price, the balance, and a picker inside.
+
+    `server` names the answer's server, for a menu sent by direct message."""
     options = view.spec.options
     # Persistent: the picker dispatches by its custom_id (`SupportMenuSelect`).
     picker = SupportMenuSelect(
@@ -596,7 +592,12 @@ def menu_message(origin: AnswerOrigin, view: LimitView) -> discord.ui.LayoutView
     )
     footer = EXEMPT_OFFER if view.exempt else balance_text(view.balance, view.period)
     return card_view(
-        "\n\n".join([f"Need help with [this answer]({origin.link})?", *map(_menu_lines, options)]),
+        "\n\n".join(
+            [
+                f"Need help with {thing_in(f'[this answer]({origin.link})', server)}?",
+                *map(_menu_lines, options),
+            ]
+        ),
         title=ASK_THE_TEAM,
         footer=footer or None,
         controls=card_rows([picker]),
@@ -654,7 +655,7 @@ class SupportMenuSelect(
             # dynamic-item dispatch is an adapter boundary; discord.py's dispatcher swallows
             # anything raised here
             _log.exception("support_menu.callback_failed", err_type=type(err).__name__)
-            await _report_failure(interaction, _CALLBACK_FAILED)
+            await tell_presser(interaction, _CALLBACK_FAILED)
 
     async def _pick(self, interaction: discord.Interaction[commands.Bot]) -> None:
         bot = cast(DaimonBot, interaction.client)
@@ -675,13 +676,13 @@ class SupportMenuSelect(
         values = self.item.values
         option = picked_option(view.spec, str(values[0])) if values else None
         if option is None:
-            await _report_failure(interaction, OPTIONS_CHANGED)
+            await tell_presser(interaction, OPTIONS_CHANGED)
             return
         if not view.active:
-            await _report_failure(interaction, ended_text(view, now=datetime.now(UTC)))
+            await tell_presser(interaction, ended_text(view, now=datetime.now(UTC)))
             return
         if (refused := pick_refusal(view, option, asked=asked)) is not None:
-            await _report_failure(interaction, refused)
+            await tell_presser(interaction, refused)
             return
         sealed = await answer_is_sealed(runtime, origin)
         await interaction.response.send_modal(
@@ -740,7 +741,7 @@ class SupportEscalateButton(
             # dynamic-item dispatch is an adapter boundary; discord.py's dispatcher swallows
             # anything raised here
             _log.exception("support_button.callback_failed", err_type=type(err).__name__)
-            await _report_failure(interaction, _CALLBACK_FAILED)
+            await tell_presser(interaction, _CALLBACK_FAILED)
 
     async def _open(self, interaction: discord.Interaction[commands.Bot]) -> None:
         bot = cast(DaimonBot, interaction.client)
@@ -759,7 +760,7 @@ class SupportEscalateButton(
             runtime.sessionmaker, runtime.settings, origin.feature_place, "support_escalation"
         )
         if not offered.on:
-            await _report_failure(interaction, UNAVAILABLE)
+            await tell_presser(interaction, UNAVAILABLE)
             return
         user_id = str(interaction.user.id)
         # A modal must open within the interaction's three seconds, so only a
@@ -767,7 +768,7 @@ class SupportEscalateButton(
         exempt = requester_is_admin_cached(interaction, bot, guild_id=origin.guild_id)
         view, asked = await _offer_state(runtime, origin, user_id, exempt=exempt)
         if not view.active:
-            await _report_failure(interaction, ended_text(view, now=datetime.now(UTC)))
+            await tell_presser(interaction, ended_text(view, now=datetime.now(UTC)))
             return
         # One check for every path, the default form included (`offer_refusal`).
         refused = offer_refusal(view, asked=asked)
@@ -779,9 +780,14 @@ class SupportEscalateButton(
             view, asked = await _offer_state(runtime, origin, user_id, exempt=True)
             refused = offer_refusal(view, asked=asked)
         if refused is not None:
-            await _report_failure(interaction, refused)
+            await tell_presser(interaction, refused)
             return
         if view.menu is not None:
+            if pressed_in_dm(interaction) is not None:
+                # The card that offered it becomes the menu.
+                server = server_name(bot, origin.guild_id)
+                await interaction.response.edit_message(view=menu_message(origin, view, server))
+                return
             await interaction.response.defer(ephemeral=True, thinking=True)
             await interaction.followup.send(view=menu_message(origin, view), ephemeral=True)
             return

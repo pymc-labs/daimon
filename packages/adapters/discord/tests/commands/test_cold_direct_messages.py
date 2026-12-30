@@ -13,7 +13,7 @@ import discord
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.discord.commands import direct_messages as module
-from daimon.adapters.discord.commands.cold_dm_views import AgentPanel, ChangeButton
+from daimon.adapters.discord.commands.cold_dm_views import AgentPicker, ChangeButton, change_card
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
 from daimon.adapters.discord.document_versions import SweepOwner
 from daimon.core import dm_access
@@ -36,7 +36,7 @@ from daimon.core.stores.thread_agent_bindings import get_binding
 from daimon.core.turn.admission import Admission, AdmissionGrant
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn_queue import TurnQueue
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.turn_fakes import deps_for
 from mux.contracts.ids import Scope
@@ -48,6 +48,41 @@ def sent_text(call):
     if isinstance(call.kwargs.get("view"), discord.ui.LayoutView):
         return "\n".join(component_text(call.kwargs["view"].to_components()))
     return call.args[0] if call.args else None
+
+
+class Screen:
+    """What the messages of one DM were edited to show, by message id, latest last."""
+
+    def __init__(self):
+        self.edits = []
+        self.refuse = None
+
+    async def put(self, message_id, view):
+        if self.refuse is not None:
+            raise self.refuse
+        self.edits.append((message_id, view))
+        return SimpleNamespace(id=message_id)
+
+    def view(self, message_id=888, before=None):
+        return [before, *(view for at, view in self.edits if at == message_id)][-1]
+
+    def said(self, message_id=888):
+        """Every text the message showed, in order."""
+        return [
+            "\n".join(component_text(view.to_components()))
+            for at, view in self.edits
+            if at == message_id
+        ]
+
+
+def dm_channel(route=555):
+    channel = MagicMock(spec=discord.DMChannel)
+    channel.id = route
+    channel.screen = screen = Screen()
+    channel.get_partial_message = lambda at: SimpleNamespace(
+        id=at, channel=channel, edit=lambda *, view, **_: screen.put(at, view)
+    )
+    return channel
 
 
 def assert_generic_guidance(msg, tenants):
@@ -93,9 +128,9 @@ def message(message_id=101):
     msg = MagicMock(spec=discord.Message)
     msg.id = message_id
     msg.author = SimpleNamespace(id=999, bot=False, mutual_guilds=[])
-    msg.channel = MagicMock(spec=discord.DMChannel)
-    msg.channel.id = 555
-    msg.channel.send = AsyncMock(return_value=SimpleNamespace(id=888, edit=AsyncMock()))
+    msg.channel = dm_channel()
+    sent = SimpleNamespace(id=888, edit=AsyncMock(), delete=AsyncMock())
+    msg.channel.send = AsyncMock(return_value=sent)
     msg.content = "original private question"
     return msg
 
@@ -107,6 +142,9 @@ async def setup(db_session_factory, monkeypatch, count=1):
         for index in range(count):
             tenant = await make_tenant(session, workspace_id=str(700000101 + index))
             account = await make_account(session, tenant=tenant)
+            await make_platform_principal(
+                session, platform="discord", external_id="999", tenant=tenant, account=account
+            )
             await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
             await set_dm_agent_name(session, tenant_id=tenant.id, agent_name=f"private-{index}")
             tenants.append(tenant)
@@ -160,7 +198,8 @@ async def setup(db_session_factory, monkeypatch, count=1):
     async def list_agents(session, *, tenant_id, **_):
         return offered[tenant_id]
 
-    monkeypatch.setattr(module, "list_routable_dm_agents", list_agents)
+    for listing in ("list_dm_agents", "list_routable_dm_agents"):
+        monkeypatch.setattr(module, listing, list_agents)
 
     async def answer(deps, **kwargs):
         row = await conversation(db_session_factory)
@@ -195,91 +234,157 @@ async def answering(factory):
 
 
 def selector(msg):
+    """The question `msg` was held for."""
     return next(
-        call.kwargs["view"]
+        view
         for call in msg.channel.send.await_args_list
-        if "view" in call.kwargs and isinstance(call.kwargs["view"], module.ServerSelector)
+        if isinstance(view := call.kwargs.get("view"), AgentPicker)
     )
 
 
+async def answer_question(view, tenant, agent=None, click=None):
+    """Pick an agent of `tenant` in the question `view`, as a press does."""
+    row = next(r for r in view.rows if r.tenant_id == tenant.id and agent in (None, r.agent))
+    click = click or interaction()
+    if await view.interaction_check(click):
+        await view._pick(click, row)
+    return click
+
+
 async def offered(cog, msg):
-    """Send `msg`, which waits for the pick, and return its task once the selector is up."""
+    """Send `msg`, which waits for the pick, and return its task once the question is up."""
     task = asyncio.create_task(cog.on_message(msg))
     for _ in range(200):
         if any(
-            isinstance(c.kwargs.get("view"), module.ServerSelector)
-            for c in msg.channel.send.await_args_list
+            isinstance(c.kwargs.get("view"), AgentPicker) for c in msg.channel.send.await_args_list
         ):
             return task
         if task.done():
             await task
             break
         await asyncio.sleep(0.01)
-    raise AssertionError("no selector was offered")
+    raise AssertionError("no question was asked")
 
 
-def interaction(selector_id=888, user=999, route=555, channel=None, guild_id=None, client=None):
+def card_message(message_id, view):
+    """A card of Daimon's as a press brings it back from Discord."""
+    return discord.Message(
+        state=MagicMock(),
+        channel=dm_channel(),
+        data={
+            "id": str(message_id), "type": 0, "content": "", "embeds": [], "attachments": [],
+            "mentions": [], "mention_roles": [], "mention_everyone": False, "pinned": False,
+            "tts": False, "edited_timestamp": None, "author": {"id": "1"}, "timestamp": None,
+            "flags": 1 << 15, "components": view.to_components(),
+        },
+    )  # fmt: skip
+
+
+COMMAND = 889
+"""The message a slash command's own answer becomes."""
+
+
+def interaction(message_id=888, user=999, route=555, channel=None, guild_id=None, client=None):
+    """A press on a card; `command` for a slash command, which has no message."""
     it = MagicMock(spec=discord.Interaction)
     it.guild_id = guild_id  # None: a direct message
     it.client = client
     it.id = 7777
     it.user = SimpleNamespace(id=user)
-    it.channel = channel if channel is not None else MagicMock(spec=discord.DMChannel)
+    it.channel = channel if channel is not None else dm_channel(route)
     it.channel.id = route
     it.channel_id = route
-    it.message = SimpleNamespace(id=selector_id)
-    it.response.defer = AsyncMock()
-    it.response.send_message = AsyncMock()
-    it.edit_original_response = AsyncMock()
-    it.delete_original_response = AsyncMock()
+    posted = change_card("A card")
+    it.message = None if message_id is None else card_message(message_id, posted)
+    answered = []
+    it.response.is_done = lambda: bool(answered)
+    screen = getattr(it.channel, "screen", None)
+
+    async def respond(*_args, view=None, **_kwargs):
+        assert not answered, "Discord takes one answer to a press"
+        answered.append(True)
+        if view is not None and screen is not None:
+            await screen.put(message_id, view)
+
+    async def quietly(*_args, **_kwargs):
+        await respond()
+
+    async def edit(*, view, **_):
+        return await screen.put(COMMAND if message_id is None else message_id, view)
+
+    async def now():
+        return card_message(message_id, screen.view(message_id, posted))
+
+    it.response.defer = AsyncMock(side_effect=quietly)
+    it.response.send_message = AsyncMock(side_effect=quietly)
+    it.response.send_modal = AsyncMock(side_effect=quietly)
+    it.response.edit_message = AsyncMock(side_effect=respond)
+    it.edit_original_response = AsyncMock(side_effect=edit)
+    it.original_response = AsyncMock(side_effect=now)
     it.followup = MagicMock()
     it.followup.send = AsyncMock()
     return it
 
 
-async def press_change(cog, channel):
-    """Press Change on any card; the answer only the presser sees is `shown(press)`."""
+def command(channel=None, **kwargs):
+    return interaction(None, channel=channel, **kwargs)
+
+
+async def press_change(cog, channel, message_id=888):
+    """Press Change on a card; the form it turned into is `shown(press)`."""
     cog.bot.get_cog = lambda _name: cog
-    press = interaction(channel=channel, client=cog.bot)
+    press = interaction(message_id, channel=channel, client=cog.bot)
     await ChangeButton().callback(press)
     return press
 
 
 def shown(press):
-    return press.edit_original_response.await_args.kwargs["view"]
+    """What the pressed message, or a command's answer, shows."""
+    return press.channel.screen.view(COMMAND if press.message is None else press.message.id)
 
 
-def dropdown(panel):
-    return next(i for i in panel.walk_children() if isinstance(i, discord.ui.Select))
+def dropdown(form, custom_id="dmp:agent"):
+    return next(i for i in form.walk_children() if getattr(i, "custom_id", None) == custom_id)
 
 
-def labels(panel):
-    return [option.label for option in dropdown(panel).options]
+def labels(form):
+    """The agents the form lists, each with its server when the form names it."""
+    return [_label(option) for option in dropdown(form).options]
 
 
-async def pick(panel, label, channel):
-    select, click = dropdown(panel), interaction(channel=channel)
-    select._values = [select.options[labels(panel).index(label)].value]
+def _label(option):
+    server = (option.description or "").partition("Server ")[2]
+    return f"{option.label} in Server {server}" if server else option.label
+
+
+async def pick(form, label, channel):
+    select, click = dropdown(form), interaction(form.message.id, channel=channel)
+    select._values = [select.options[labels(form).index(label)].value]
+    assert await form.interaction_check(click)
     await select.callback(click)
     return click
 
 
-async def press_new(panel, channel):
-    click = interaction(channel=channel)
-    button = next(
-        i for i in panel.walk_children() if getattr(i, "label", None) == "New conversation"
-    )
-    await button.callback(click)
+async def press_button(form, custom_id, channel):
+    click = interaction(form.message.id, channel=channel)
+    assert await form.interaction_check(click)
+    await dropdown(form, custom_id).callback(click)
     return click
 
 
-def is_card(call, agent):
-    """Whether one send is the card naming who answers, with Change on it."""
-    view = call.kwargs.get("view")
-    if not isinstance(view, discord.ui.LayoutView) or not sent_text(call).startswith("You're"):
+async def press_new(form, channel):
+    return await press_button(form, "dmp:new", channel)
+
+
+def is_card(view, agent, lead="You're talking to"):
+    """Whether `view` is the card naming who answers, with Change on it."""
+    if not isinstance(view, discord.ui.LayoutView) or isinstance(view, AgentPicker):
+        return False
+    text = "\n".join(component_text(view.to_components()))
+    if not text.startswith(f"{lead} **{agent}** in **"):
         return False
     assert any(isinstance(i, ChangeButton) for i in view.walk_children())
-    return f"**{agent}**" in sent_text(call)
+    return True
 
 
 async def test_one_tenant_answers_original_without_public_history(db_session_factory, monkeypatch):
@@ -344,19 +449,23 @@ async def test_multiple_tenants_hold_every_message_for_the_pick_and_answer_once(
     reply.assert_not_awaited()
     assert not await view.interaction_check(interaction(user=111))
     assert not await view.interaction_check(interaction(route=666))
-    await view.choose(interaction(selector_id=777), str(tenants[1].id))
     assert await conversation(db_session_factory) is None
-    await view.choose(interaction(), str(tenants[1].id))
+    click = await answer_question(view, tenants[1], click=interaction(channel=msg.channel))
     await asyncio.wait_for(task, 5)
     row = await conversation(db_session_factory)
     assert row.tenant_id == tenants[1].id
     assert reply.await_count == 1, "the held messages are one turn"
     assert reply.await_args.kwargs["message_id"] == "101"
     assert reply.await_args.kwargs["merged_message_ids"] == ("102",)
-    await view.choose(interaction(), str(tenants[1].id))
+    await answer_question(view, tenants[1])
     assert reply.await_count == 1
-    view._expiry.cancel()
-    view.stop()
+    assert msg.channel.screen.said() == [
+        "Asking **private-1** in **Server 700000102**…",
+        "You're talking to **private-1** in **Server 700000102**",
+    ], "the question becomes the card"
+    assert is_card(shown(click), "private-1")
+    assert not any(is_card(c.kwargs.get("view"), "private-1") for c in msg.channel.send.mock_calls)
+    assert view.is_finished()
 
 
 @pytest.mark.parametrize("facts", [Membership(is_member=False), Membership(is_member=True)])
@@ -406,6 +515,14 @@ async def test_generic_notice_does_not_skip_later_eligible_discovery(
     )
 
 
+def _unchecked(tenant):
+    """What a person is told when their conversation's server can't be asked about them."""
+    server = f"**Server {tenant.external_id}**"
+    return (
+        f"I couldn't check that you're still in {server}.\n\nSend your message again in a minute."
+    )
+
+
 @pytest.mark.parametrize("checkpoint", ["discovery", "admission"])
 async def test_unknown_prevents_assuming_only_verified_candidate(
     db_session_factory, monkeypatch, checkpoint
@@ -424,7 +541,8 @@ async def test_unknown_prevents_assuming_only_verified_candidate(
         monkeypatch.setattr(module, "admit_cold_dm", unverified)
     msg = message()
     await cog.on_message(msg)
-    assert "Try again in a minute." in msg.channel.send.await_args.args[0]
+    assert sent_text(msg.channel.send.await_args) == module._SERVERS_UNCHECKED_NOTICE
+    assert not any(msg.channel.send.await_args.kwargs["allowed_mentions"].to_dict().values())
     reply.assert_not_awaited()
     assert await conversation(db_session_factory) is None
 
@@ -469,8 +587,10 @@ async def test_selection_rechecks_membership_and_expiry(db_session_factory, monk
     task = await offered(cog, msg)
     view = selector(msg)
     fetch.return_value = Membership(is_member=False)
-    await view.choose(interaction(), str(tenants[0].id))
+    await answer_question(view, tenants[0])
     await asyncio.wait_for(task, 5)
+    assert msg.channel.screen.said()[-1] == module._DROPPED_NOTICE
+    msg.channel.send.assert_awaited_once()  # the question says it, not a second message
     assert await conversation(db_session_factory) is None
     reply.assert_not_awaited()
     fetch.return_value = Membership(is_member=True)
@@ -481,15 +601,14 @@ async def test_selection_rechecks_membership_and_expiry(db_session_factory, monk
     cog._bursts.wake(pending)
     await asyncio.wait_for(task, 5)
     reply.assert_not_awaited()  # an expired pick answers nothing
+    assert expired.channel.screen.said() == [module._UNANSWERED_NOTICE]
     last = message(104)
     task = await offered(cog, last)
     assert cog._pending[(999, 555)] is not pending
-    await selector(last).choose(interaction(), str(tenants[0].id))
+    await answer_question(selector(last), tenants[0])
     await asyncio.wait_for(task, 5)
     assert reply.await_args.kwargs["message_id"] == "104"
-    for shown in (view, selector(expired), selector(last)):
-        shown._expiry.cancel()
-        shown.stop()
+    assert all(q.is_finished() for q in (view, selector(expired), selector(last)))
 
 
 @pytest.mark.parametrize("membership", [False, None], ids=["revoked", "unavailable"])
@@ -507,11 +626,14 @@ async def test_unavailable_or_revoked_active_conversation_never_discovers_other_
     fetch.return_value = Membership(is_member=membership)
     msg = message(102)
     await cog.on_message(msg)
+    msg.channel.send.assert_awaited_once()
+    said = sent_text(msg.channel.send.await_args)
     if membership is None:
-        msg.channel.send.assert_awaited_once()
-        assert "Try again in a minute." in sent_text(msg.channel.send.await_args)
+        assert said == _unchecked(tenants[0])
     else:
-        msg.channel.send.assert_not_awaited()
+        assert said == module._REFUSED_NOTICE  # which names no server
+        view = msg.channel.send.await_args.kwargs["view"]
+        assert any(isinstance(i, ChangeButton) for i in view.walk_children())
     assert reply.await_count == 1
     assert (await conversation(db_session_factory)).scope_id == first.scope_id
 
@@ -519,7 +641,7 @@ async def test_unavailable_or_revoked_active_conversation_never_discovers_other_
 async def test_membership_refusal_ends_the_posted_dm_card_without_a_second_message(
     db_session_factory, monkeypatch
 ):
-    cog, _, _, reply = await setup(db_session_factory, monkeypatch)
+    cog, tenants, _, reply = await setup(db_session_factory, monkeypatch)
     monkeypatch.setattr(module, "debounce_seconds", AsyncMock(return_value=0.0))
     await cog.on_message(message())
     row = await conversation(db_session_factory)
@@ -536,7 +658,7 @@ async def test_membership_refusal_ends_the_posted_dm_card_without_a_second_messa
     cards = []
 
     async def refuse(*_args, card_for, **_kwargs):
-        card = card_for(row)(admission, asyncio.Event())
+        card = await card_for(row)(admission, asyncio.Event())
         cards.append(card)
         await card.post_initial()
         raise AdmissionDenied(reason="membership_unavailable")
@@ -549,7 +671,7 @@ async def test_membership_refusal_ends_the_posted_dm_card_without_a_second_messa
     assert cards[0].ended
     edited = asked.channel.send.return_value.edit
     edited.assert_awaited_once()
-    assert "Try again in a minute." in sent_text(edited.await_args)
+    assert sent_text(edited.await_args) == _unchecked(tenants[0])
 
 
 async def test_switch_creates_empty_scope_without_replaying_text(db_session_factory, monkeypatch):
@@ -560,13 +682,13 @@ async def test_switch_creates_empty_scope_without_replaying_text(db_session_fact
     old = await conversation(db_session_factory)
     monkeypatch.setattr(module, "list_tenants_by_platform", AsyncMock(return_value=tenants))
     press = await press_change(cog, msg.channel)
-    click = await pick(shown(press), "private-1 in Server 700000102", msg.channel)
+    await pick(shown(press), "private-1 in Server 700000102", msg.channel)
     new = await conversation(db_session_factory)
     assert new.scope_id != old.scope_id and new.tenant_id == tenants[1].id
     assert new.context == "" and new.history == []
     assert reply.await_count == 1
-    click.delete_original_response.assert_awaited_once()  # the panel goes away
-    assert is_card(msg.channel.send.await_args, "private-1")
+    assert is_card(shown(press), "private-1"), "the form becomes the card"
+    assert not any(is_card(c.kwargs.get("view"), "private-1") for c in msg.channel.send.mock_calls)
 
 
 async def test_new_conversation_button_replaces_scope_in_same_server(
@@ -584,8 +706,8 @@ async def test_new_conversation_button_replaces_scope_in_same_server(
     new = await conversation(db_session_factory)
     assert new.scope_id != old.scope_id and new.tenant_id == tenants[1].id
     assert new.context == "" and new.history == []
-    click.delete_original_response.assert_awaited_once()
-    assert is_card(msg.channel.send.await_args, "private-1")
+    assert is_card(shown(click), "private-1", "New conversation with")
+    assert msg.channel.send.await_count == 1, "the reply, and nothing since"
     assert reply.await_count == 1
     await cog.cog_unload()
 
@@ -608,11 +730,12 @@ async def test_new_conversation_rechecks_access(db_session_factory, monkeypatch,
                 await set_dm_enabled(session, tenant_id=tenants[0].id, enabled=False)
             else:
                 cog.agents[tenants[0].id] = []
-    command = interaction(channel=msg.channel)
-    await cog.new.callback(cog, command)
-    assert sent_text(command.edit_original_response.await_args) == (
-        "Couldn't start a new conversation."
-    )
+    asked = command(msg.channel)
+    await cog.new.callback(cog, asked)
+    assert msg.channel.screen.said(COMMAND) == [
+        f"I couldn't start a new conversation.\n\n{module._CHANGE_AGAIN}"
+    ]
+    assert any(isinstance(i, ChangeButton) for i in shown(asked).walk_children())
     assert (await conversation(db_session_factory)).scope_id == old.scope_id
     await cog.cog_unload()
 
@@ -627,15 +750,19 @@ async def test_controls_answer_at_once_while_a_reply_is_running(
     old = await conversation(db_session_factory)
     async with cog._lock((999, 555)):
         if control == "new-command":
-            click = interaction(channel=msg.channel)
+            click = command(msg.channel)
             await asyncio.wait_for(cog.new.callback(cog, click), timeout=1)
+            busy = click.response.send_message.await_args.kwargs["view"]
+            assert isinstance(busy, discord.ui.LayoutView), "a busy notice is a card"
+            assert click.response.send_message.await_args.kwargs["ephemeral"] is True
         else:
             # Change itself opens while a reply runs.
             press = await asyncio.wait_for(press_change(cog, msg.channel), timeout=1)
-            click = await asyncio.wait_for(press_new(shown(press), msg.channel), timeout=1)
-    busy = click.response.send_message.await_args.kwargs["view"]
-    assert isinstance(busy, discord.ui.LayoutView), "a busy notice is a card"
-    assert click.response.send_message.await_args.kwargs["ephemeral"] is True
+            form = shown(press)
+            click = await asyncio.wait_for(press_new(form, msg.channel), timeout=1)
+            assert msg.channel.screen.said()[-1].endswith(module._BUSY_NOTICE)
+            click.response.send_message.assert_not_awaited()
+            assert not form.settled, "the form stays open"
     assert (await conversation(db_session_factory)).scope_id == old.scope_id
     await cog.cog_unload()
 
@@ -645,13 +772,16 @@ async def test_new_command_replaces_current_conversation(db_session_factory, mon
     msg = message()
     await cog.on_message(msg)
     old = await conversation(db_session_factory)
-    command = interaction(channel=msg.channel)
-    await cog.new.callback(cog, command)
+    asked = command(msg.channel)
+    await cog.new.callback(cog, asked)
     new = await conversation(db_session_factory)
     assert new.scope_id != old.scope_id and new.tenant_id == old.tenant_id
-    assert sent_text(command.edit_original_response.await_args) == "Started a new conversation."
-    command.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
-    assert is_card(msg.channel.send.await_args, "private-0")
+    assert msg.channel.screen.said(COMMAND) == [
+        "New conversation with **private-0** in **Server 700000101**"
+    ]
+    assert is_card(shown(asked), "private-0", "New conversation with")
+    asked.response.defer.assert_awaited_once_with()
+    assert msg.channel.send.await_count == 1, "the reply, and nothing since"
     await cog.cog_unload()
 
 
@@ -666,9 +796,9 @@ async def test_new_command_outside_dms_or_without_conversation_changes_nothing(
     )
     await cog.new.callback(cog, in_guild)
     assert "DMs" in in_guild.response.send_message.await_args.args[0]
-    first = interaction()
+    first = command()
     await cog.new.callback(cog, first)
-    assert "Send a message" in sent_text(first.edit_original_response.await_args)
+    assert "Send a message" in first.channel.screen.said(COMMAND)[-1]
     assert await conversation(db_session_factory) is None
     fetch.assert_not_awaited()
 
@@ -692,16 +822,56 @@ async def test_expired_selector_requests_new_message_and_cleans_pending(
     task = await offered(cog, msg)
     view = selector(msg)
     cog._pending[(999, 555)].expires_at = 0
-    click = interaction()
-    await view.choose(click, str(tenants[0].id))
-    assert "expired" in click.response.send_message.await_args.args[0]
-    await view.on_timeout()
-    view.stop()
+    click = await answer_question(view, tenants[0])
+    click.response.defer.assert_awaited_once_with()  # the question says how it ended
+    cog._bursts.wake(cog._pending[(999, 555)])
     await asyncio.wait_for(task, 5)
     reply.assert_not_awaited()
-    msg.channel.send.assert_awaited_once()  # the expired selector speaks for the burst
+    msg.channel.send.assert_awaited_once()  # the unanswered question speaks for the burst
     assert (999, 555) not in cog._pending
-    assert "Send a new message" in view.message.edit.await_args.kwargs["content"]
+    assert msg.channel.screen.said() == [
+        "No agent chosen, so your message wasn't answered. Send it again to choose."
+    ]
+    assert not any(
+        isinstance(i, (discord.ui.Button, discord.ui.Select))
+        for i in msg.channel.screen.view().walk_children()
+    )
+
+
+@pytest.mark.parametrize("failure", ["late press", "both edits refused", "after its answer"])
+async def test_a_failed_press_on_the_question_leaves_it_open(
+    db_session_factory, monkeypatch, failure
+):
+    """A message waits for the answer, so the question must go on taking one."""
+    cog, tenants, _fetch, reply = await setup(db_session_factory, monkeypatch, count=2)
+    msg = message()
+    task = await offered(cog, msg)
+    form, screen = selector(msg), msg.channel.screen
+    servers = dropdown(form, "dmp:server")
+    servers._values = [str(tenants[1].id)]
+    click = interaction(form.message.id, channel=msg.channel)
+    refused = discord.HTTPException(SimpleNamespace(status=404, reason="Not Found"), "too late")
+    click.response.edit_message.side_effect = refused
+    if failure != "late press":
+        if failure == "after its answer":
+            click.response.edit_message.side_effect = discord.InteractionResponded(click)
+        else:
+            screen.refuse = refused
+            with pytest.raises(discord.HTTPException):
+                await servers.callback(click)
+            screen.refuse = None
+        await form.on_error(click, refused, servers)
+        assert "Something went wrong. Try that again." in screen.said()[-1]
+        assert len(labels(screen.view())) == 2, "as it was first asked"
+    chosen = "private-1 in Server 700000102"
+    if failure == "late press":
+        await servers.callback(click)
+        chosen = "private-1"
+        assert labels(screen.view()) == [chosen], "the server they chose is not repeated"
+    await pick(screen.view(), chosen, msg.channel)
+    await asyncio.wait_for(task, 5)
+    assert reply.await_args.kwargs["text"] == msg.content
+    assert is_card(screen.view(), "private-1")
 
 
 async def test_rate_limit_does_not_limit_active_replies(db_session_factory, monkeypatch):
@@ -725,26 +895,6 @@ async def test_discovery_rate_limit_is_silent(db_session_factory, monkeypatch):
     fetch.assert_not_awaited()
     msg.channel.send.assert_not_awaited()
     reply.assert_not_awaited()
-
-
-async def test_selector_pagination_does_not_extend_absolute_expiry():
-    view = module.ServerSelector(
-        user_id=999,
-        route_id=555,
-        servers=[(str(index), f"Server {index}") for index in range(26)],
-        choose=AsyncMock(),
-        expire=MagicMock(),
-    )
-    expiry = view._expiry.when()
-    assert len(view.children[0].options) == 25
-    click = interaction()
-    click.response.edit_message = AsyncMock()
-    await view.children[2].callback(click)
-    assert len(view.children[0].options) == 1
-    assert view.children[0].options[0].value == "25"
-    assert view._expiry.when() == expiry
-    view._expiry.cancel()
-    view.stop()
 
 
 async def test_failed_selector_send_does_not_leave_an_unanswerable_pending_choice(
@@ -775,7 +925,7 @@ async def test_failed_selector_send_does_not_leave_an_unanswerable_pending_choic
     ],
 )
 @pytest.mark.parametrize("active_route", [False, True])
-async def test_admission_denials_preserve_notices_and_silence_access_failures(
+async def test_admission_denials_preserve_notices_and_give_no_reason_for_access(
     db_session_factory, monkeypatch, reason, active_route
 ):
     from structlog.testing import capture_logs
@@ -799,7 +949,8 @@ async def test_admission_denials_preserve_notices_and_silence_access_failures(
             "own_agents_only",
         }:
             if active_route:
-                msg.channel.send.assert_not_awaited()
+                msg.channel.send.assert_awaited_once()
+                assert sent_text(msg.channel.send.await_args) == module._REFUSED_NOTICE
             elif reason == "invoker_not_allowed":
                 msg.channel.send.assert_awaited_once()
                 assert sent_text(msg.channel.send.await_args) == module.dm_permission_text(
@@ -810,14 +961,14 @@ async def test_admission_denials_preserve_notices_and_silence_access_failures(
             assert any(entry.get("reason") == reason for entry in logs)
         else:
             msg.channel.send.assert_awaited_once()
-            notice = sent_text(msg.channel.send.await_args)
-            if active_route:
-                assert notice == module.admission_refusal_message(
-                    reason, cog.bot.runtime.settings, in_dm=True
-                )
-            else:
-                assert notice == module._DISCOVERY_FAILURE_NOTICE
-                assert "private-0" not in notice and "Server" not in notice
+            why = module.admission_refusal_message(reason, cog.bot.runtime.settings, in_dm=True)
+            assert sent_text(msg.channel.send.await_args) == (
+                f"{why}\n\nServer: Server {tenants[0].external_id}"
+            ), "a first message is told as much as a later one"
+            card = msg.channel.send.await_args.kwargs["view"]
+            assert any(isinstance(i, ChangeButton) for i in card.walk_children()), (
+                "someone else may still answer"
+            )
         if not active_route:
             reply.assert_not_awaited()
             assert await conversation(db_session_factory) is None
@@ -837,7 +988,7 @@ async def test_discovery_operational_failure_stops_before_exposing_other_candida
         msg = message()
         await cog.on_message(msg)
         msg.channel.send.assert_awaited_once()
-        assert msg.channel.send.await_args.args == (module._DISCOVERY_FAILURE_NOTICE,)
+        assert sent_text(msg.channel.send.await_args) == module._DISCOVERY_FAILURE_NOTICE
         assert not any(msg.channel.send.await_args.kwargs["allowed_mentions"].to_dict().values())
         assert admit.await_count == 1
         reply.assert_not_awaited()
@@ -883,9 +1034,12 @@ async def test_discovery_resource_and_unreadable_policy_get_only_generic_guidanc
         await cog.cog_unload()
 
 
-async def test_selector_recheck_operational_failure_is_generic_and_consumes_selection(
-    db_session_factory, monkeypatch
+@pytest.mark.parametrize("refused", [True, False], ids=["refused", "our-own-error"])
+async def test_a_pick_that_cannot_start_says_so_once_and_consumes_the_selection(
+    db_session_factory, monkeypatch, refused
 ):
+    from daimon.core.errors import UserFacingError
+
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch, count=2)
     try:
         msg = message()
@@ -895,14 +1049,22 @@ async def test_selector_recheck_operational_failure_is_generic_and_consumes_sele
         monkeypatch.setattr(
             module,
             "admit_cold_dm",
-            AsyncMock(side_effect=AdmissionDenied(reason="backend_unsupported")),
+            AsyncMock(
+                side_effect=AdmissionDenied(reason="balance_depleted")
+                if refused
+                else UserFacingError("secret candidate or backend details")
+            ),
         )
-        await view.choose(interaction(), str(tenants[0].id))
+        await answer_question(view, tenants[0])
         await asyncio.wait_for(task, 5)
-        msg.channel.send.assert_awaited_once()
-        assert sent_text(msg.channel.send.await_args) == (
-            f"{module._DISCOVERY_FAILURE_NOTICE}\n\n{module._DROPPED_NOTICE}"
-        )
+        msg.channel.send.assert_not_awaited()
+        why = module._NOT_STARTED
+        if refused:
+            why = module.admission_refusal_message(
+                "balance_depleted", cog.bot.runtime.settings, in_dm=True
+            )
+            why += f"\n\nServer: Server {tenants[0].external_id}"
+        assert msg.channel.screen.said()[-1] == f"{why}\n\n{module._DROPPED_NOTICE}"
         assert (999, 555) not in cog._pending
         assert await conversation(db_session_factory) is None
         reply.assert_not_awaited()
@@ -931,34 +1093,75 @@ async def test_dm_turn_posts_approval_cards_in_the_dm(db_session_factory, monkey
     assert kwargs["admission"] is admitted
 
 
-async def test_dm_settings_shows_the_card_and_change_acts_on_the_current_conversation(
+async def test_dm_settings_opens_the_form_and_change_acts_on_the_current_conversation(
     db_session_factory, monkeypatch
 ):
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch)
     msg = message()
     await cog.on_message(msg)
     row = await conversation(db_session_factory)
-    asked = interaction(channel=msg.channel)
+    asked = command(msg.channel)
     await cog.dm_settings.callback(cog, asked)
-    assert is_card(asked.edit_original_response.await_args, "private-0")
+    asked.response.defer.assert_awaited_once_with()
+    assert msg.channel.screen.said(COMMAND)[-1].startswith("You're talking to **private-0**")
+    await press_button(shown(asked), "dmp:cancel", msg.channel)
+    assert is_card(shown(asked), "private-0"), "closed, it is the card"
     panel = shown(await press_change(cog, msg.channel))
     await press_new(panel, msg.channel)
     assert (await conversation(db_session_factory)).scope_id != row.scope_id
     await cog.cog_unload()
 
 
-async def test_dm_settings_outside_dms_or_without_conversation_shows_no_controls(
-    db_session_factory, monkeypatch
-):
+async def test_dm_settings_outside_dms_shows_no_controls(db_session_factory, monkeypatch):
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch)
-    in_guild = interaction(channel=MagicMock(spec=discord.TextChannel))
+    in_guild = command(MagicMock(spec=discord.TextChannel))
     await cog.dm_settings.callback(cog, in_guild)
     assert "in your DMs" in in_guild.response.send_message.await_args.args[0]
     assert "view" not in in_guild.response.send_message.await_args.kwargs
-    first = interaction()
-    await cog.dm_settings.callback(cog, first)
-    assert "Send a message to start one" in sent_text(first.edit_original_response.await_args)
-    assert not any(isinstance(i, discord.ui.Button) for i in shown(first).walk_children())
+    await cog.cog_unload()
+
+
+async def test_dm_settings_before_any_message_asks_who_should_answer(
+    db_session_factory, monkeypatch
+):
+    cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch, count=2)
+    asked = command()
+    await cog.dm_settings.callback(cog, asked)
+    form, screen = shown(asked), asked.channel.screen
+    assert screen.said(COMMAND) == [module._WHO], "nothing to switch from yet"
+    await press_button(form, "dmp:cancel", asked.channel)
+    assert "Send a message to start one" in screen.said(COMMAND)[-1]
+    await pick(
+        shown(await press_change(cog, asked.channel, COMMAND)),
+        "private-1 in Server 700000102",
+        asked.channel,
+    )
+    assert is_card(screen.view(COMMAND), "private-1")
+    assert (await conversation(db_session_factory)).tenant_id == tenants[1].id
+    await cog.cog_unload()
+
+
+async def test_a_server_that_refuses_a_first_message_leaves_the_others_one_press_away(
+    db_session_factory, monkeypatch
+):
+    """One server out of credit must not keep the person from the agents of another."""
+    cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch, count=2)
+    admit = module.admit_cold_dm
+
+    async def out_of_credit(*args, **kwargs):
+        if kwargs["tenant_id"] == tenants[0].id:
+            raise AdmissionDenied(reason="balance_depleted")
+        return await admit(*args, **kwargs)
+
+    monkeypatch.setattr(module, "admit_cold_dm", out_of_credit)
+    msg = message()
+    await cog.on_message(msg)
+    msg.channel.send.assert_awaited_once()
+    assert sent_text(msg.channel.send.await_args).endswith("Server: Server 700000101")
+    panel = shown(await press_change(cog, msg.channel))
+    await pick(panel, "private-1 in Server 700000102", msg.channel)
+    assert is_card(msg.channel.screen.view(), "private-1"), "the refusal became the card"
+    assert (await conversation(db_session_factory)).tenant_id == tenants[1].id
     await cog.cog_unload()
 
 
@@ -966,7 +1169,7 @@ async def _card_from_turn(cog, msg, reply, admission):
     await cog.on_message(msg)
     card_for = reply.await_args.kwargs["card_for"]
     claimed = await conversation(cog.bot.runtime.sessionmaker)
-    return card_for(claimed)(admission, asyncio.Event())
+    return await card_for(claimed)(admission, asyncio.Event())
 
 
 async def test_dm_turn_card_rechecks_delivery_access_before_every_write(
@@ -1054,14 +1257,16 @@ async def test_a_dm_answer_is_a_new_message_that_never_mentions_the_asker(
 async def _new_in_thread(db_session_factory, monkeypatch, *, enabled: bool, owner_id: int):
     """Run /new in a thread of the first server, with the caller's live session there."""
     from daimon.core.features.service import set_workspace_feature
+    from daimon.core.stores.identity import find_platform_principal
     from daimon.core.stores.thread_sessions import get_thread_session_by_id
-    from daimon.testing.factories import make_platform_principal, make_thread_session
+    from daimon.testing.factories import make_thread_session
 
     cog, tenants, *_ = await setup(db_session_factory, monkeypatch)
     async with db_session_factory.begin() as session:
-        principal = await make_platform_principal(
-            session, platform="discord", external_id="999", tenant=tenants[0]
+        principal = await find_platform_principal(
+            session, tenant_id=tenants[0].id, platform="discord", external_id="999"
         )
+        assert principal is not None, "setup made them"
         row = await make_thread_session(
             session,
             tenant=tenants[0],
@@ -1234,10 +1439,19 @@ async def test_recipient_policy_closes_the_dm_turn_card(db_session_factory, monk
 
 
 class _AnsweredCard:
-    def __init__(self, *, answered: bool, ended: bool) -> None:
+    output_authorization = None
+    delivered_answer_chunk_ids = ()
+
+    def __init__(self, *, answered: bool, ended: bool, **built: object) -> None:
         self.was_answered = answered
-        self.ended = ended
+        self.ended = self.outcome_shown = ended
         self.model_marked = False
+        self.turn_id = built.get("turn_id")
+        self.card_message_id = None
+        self.message_ref = None if ended else SimpleNamespace(id=777)
+        self.first_post_attempted = False
+        self.card_discard_failed = False
+        self.discard_for_retry = AsyncMock(return_value="777")
 
     def set_output_authorization(self, authorization) -> None:
         self.authorization = authorization
@@ -1253,14 +1467,11 @@ async def test_answer_is_sent_as_text_only_when_the_card_shows_no_outcome(
 ):
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch)
     await cog.on_message(message())
-    monkeypatch.setattr(
-        module,
-        "DiscordTurnLifecycle",
-        lambda **kwargs: _AnsweredCard(answered=answered, ended=ended),
-    )
+    card = _AnsweredCard(answered=answered, ended=ended)
+    monkeypatch.setattr(module, "DiscordTurnLifecycle", lambda **_: card)
 
     async def answer(deps, **kwargs):
-        kwargs["card_for"](await conversation(db_session_factory))(
+        await kwargs["card_for"](await conversation(db_session_factory))(
             SimpleNamespace(
                 grant=None,
                 backend_revision=None,
@@ -1282,6 +1493,9 @@ async def test_answer_is_sent_as_text_only_when_the_card_shows_no_outcome(
     assert ("the answer" in sent) is not ended, (
         "a card that answered or shows the stop is the outcome; text goes out only without one"
     )
+    assert card.discard_for_retry.await_count == (0 if ended else 1), (
+        "a card the answer did not come from would stay on Working"
+    )
 
 
 async def test_failed_turn_adds_no_second_error_under_an_ended_card(
@@ -1290,11 +1504,13 @@ async def test_failed_turn_adds_no_second_error_under_an_ended_card(
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch)
     await cog.on_message(message())
     monkeypatch.setattr(
-        module, "DiscordTurnLifecycle", lambda **kwargs: _AnsweredCard(answered=False, ended=True)
+        module,
+        "DiscordTurnLifecycle",
+        lambda **kwargs: _AnsweredCard(answered=False, ended=True, **kwargs),
     )
 
     async def fail(deps, **kwargs):
-        kwargs["card_for"](await conversation(db_session_factory))(
+        await kwargs["card_for"](await conversation(db_session_factory))(
             SimpleNamespace(
                 grant=None,
                 backend_revision=None,
@@ -1394,12 +1610,12 @@ async def test_dm_card_edit_drops_the_transport_only_replacement_flag(
 
     def lifecycle(**kwargs):
         built.update(kwargs)
-        return _AnsweredCard(answered=True, ended=True)
+        return _AnsweredCard(answered=True, ended=True, **kwargs)
 
     monkeypatch.setattr(module, "DiscordTurnLifecycle", lifecycle)
 
     async def answer(deps, **kwargs):
-        kwargs["card_for"](await conversation(db_session_factory))(
+        await kwargs["card_for"](await conversation(db_session_factory))(
             SimpleNamespace(
                 grant=None,
                 backend_revision=None,
@@ -1852,9 +2068,10 @@ async def test_several_agents_offer_a_dropdown_and_remember_the_pick(
     task = await offered(cog, msg)
     assert await conversation(db_session_factory) is None, "nothing starts before a choice"
     view = selector(msg)
-    assert [label for _, label in view.servers] == ["private-0", "private-1"]
-    assert "who to talk to" in sent_text(msg.channel.send.await_args_list[0])
-    await view.choose(interaction(), f"{tenants[0].id}/private-1")
+    assert labels(view) == ["private-0", "private-1"]
+    assert sent_text(msg.channel.send.await_args_list[0]) == "Who should answer?"
+    assert not any(isinstance(i, discord.ui.Button) for i in view.walk_children())
+    await answer_question(view, tenants[0], "private-1")
     await asyncio.wait_for(task, 5)
     assert reply.await_count == 1, "the message waited for the pick is answered"
     row = await conversation(db_session_factory)
@@ -1881,10 +2098,14 @@ async def test_new_command_offers_the_agents_when_the_person_must_choose(
     ]
     async with db_session_factory.begin() as session:
         await set_dm_agent_name(session, tenant_id=tenants[0].id, agent_name=None)
-    command = interaction(channel=msg.channel)
-    await cog.new.callback(cog, command)
-    panel = shown(command)
-    assert isinstance(panel, AgentPanel)
+    asked = command(msg.channel)
+    await cog.new.callback(cog, asked)
+    panel = shown(asked)
+    assert isinstance(panel, AgentPicker)
+    assert msg.channel.screen.said(COMMAND) == [
+        "**private-0** in **Server 700000101** can't answer your DMs right now.\n"
+        "-# Switching starts a new conversation."
+    ]
     assert (await conversation(db_session_factory)).scope_id == old.scope_id, "nothing yet"
     assert labels(panel) == ["private-1", "private-2"]
     await pick(panel, "private-1", msg.channel)

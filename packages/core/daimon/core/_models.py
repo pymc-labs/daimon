@@ -6287,6 +6287,33 @@ class LeadMailboxMessageRecord(Base):
     discovered_at: Mapped[datetime | None]
 
 
+class LeadNamedHold(Base):
+    """Sealed named-kind mail link and fixed recipients; never a lead-intake record."""
+
+    __tablename__ = "lead_named_holds"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "source_digest"],
+            ["lead_mailbox_messages.tenant_id", "lead_mailbox_messages.source_digest"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(recipient_ids) = 'array' AND jsonb_array_length(recipient_ids) > 0",
+            name="ck_lead_named_holds_recipients",
+        ),
+        Index("ix_lead_named_holds_expiry", "expires_at"),
+    )
+    tenant_id: Mapped[TenantPk]
+    source_digest: Mapped[str] = mapped_column(primary_key=True)
+    encrypted_link: Mapped[bytes]
+    guild_id: Mapped[str]
+    kind: Mapped[str]
+    recipient_ids: Mapped[list[str]] = mapped_column(JSONB)
+    deliveries: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    created_at: Mapped[datetime]
+    expires_at: Mapped[datetime]
+
+
 class LeadIntakeFailure(Base):
     """A submit that stored nothing, and why: a reason code, never mail or provider text."""
 
@@ -8102,9 +8129,15 @@ class WorkflowTrigger(Base):
             postgresql_where=text("enabled AND next_fire_at IS NOT NULL"),
         ),
         Index("ix_workflow_triggers_places", "places", postgresql_using="gin"),
+        #: Read on every chat message (`chat_triggers_at`).
+        Index(
+            "ix_workflow_triggers_message",
+            "tenant_id",
+            postgresql_where=text("kind = 'message'"),
+        ),
         _one_of(
             "kind",
-            ("manual", "schedule", "webhook", "event", "call", "mention", "poll"),
+            ("manual", "schedule", "webhook", "event", "call", "mention", "message", "poll"),
             "workflow_triggers",
         ),
     )
@@ -8120,7 +8153,7 @@ class WorkflowTrigger(Base):
     last_fired_slot: Mapped[datetime | None]
     seeded_after: Mapped[datetime | None]
     listening_until: Mapped[datetime | None]
-    #: Channels a mention trigger listens in.
+    #: Channels a mention or message trigger listens in.
     places: Mapped[list[str] | None]
     #: A poll's seen items, by key.
     state: Mapped[dict[str, Any] | None]

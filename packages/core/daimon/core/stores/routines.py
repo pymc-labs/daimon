@@ -32,6 +32,7 @@ from daimon.core.private_job_words import (
     private_destination_refusal,
     private_platform_refusal,
 )
+from daimon.core.provider_switch_rules import private_job_provider_allowed
 from daimon.core.routine_files import OUTBOX_FILES, PREFIX, plain_payload
 from daimon.core.routine_move import routine_never_fired
 from daimon.core.stores import connection_run_asks, locked_batch_ids
@@ -175,28 +176,34 @@ async def link_source_routine(
 
 async def _private_can_run(
     session: AsyncSession,
-    *,
-    tenant_id: _uuid.UUID,
-    owner: str | None,
-    agent_id: str,
-    agent_name: str,
-    destination_kind: RoutineDestinationKind | None,
-    destination_id: str | None,
+    row: Routine | RoutineRow,
 ) -> None:
-    tenant = await session.get(Tenant, tenant_id)
+    tenant = await session.get(Tenant, row.tenant_id)
     if tenant is None:
         raise StoreError("Routine tenant no longer exists.")
     if refusal := private_platform_refusal(tenant.platform):
         raise StoreError(refusal)
-    if destination_kind != "dm" or destination_id != owner:
-        raise StoreError(private_destination_refusal(destination_id))
-    if (
-        await agent_native_provider(
-            session, tenant_id=tenant_id, agent_id=agent_id, agent_name=agent_name
-        )
-        is not None
-    ):
+    if row.destination_kind != "dm" or row.destination_id != row.created_by_user_id:
+        raise StoreError(private_destination_refusal(row.destination_id))
+    if not await private_job_save_allowed(session, row):
         raise StoreError(PRIVATE_PROVIDER_REFUSAL)
+
+
+async def private_job_save_allowed(session: AsyncSession, row: Routine | RoutineRow) -> bool:
+    """Check whether a saved private job's agent may hold that job."""
+    return await agent_may_hold_private_job(
+        session, tenant_id=row.tenant_id, agent_id=row.agent_id, agent_name=row.agent_name
+    )
+
+
+async def agent_may_hold_private_job(
+    session: AsyncSession, *, tenant_id: _uuid.UUID, agent_id: str, agent_name: str
+) -> bool:
+    """Check whether an agent may hold a private job, with or without a saved job."""
+    provider = await agent_native_provider(
+        session, tenant_id=tenant_id, agent_id=agent_id, agent_name=agent_name
+    )
+    return private_job_provider_allowed(native=provider is not None)
 
 
 async def create_routine(
@@ -227,36 +234,6 @@ async def create_routine(
     `made_in_channel_id` the one it was created from."""
     if catch_up_policy not in ("skip", "run-once"):
         raise StoreError("catch_up_policy must be skip or run-once")
-    if private:
-        await _private_can_run(
-            session,
-            tenant_id=tenant_id,
-            owner=created_by_user_id,
-            agent_id=agent_id,
-            agent_name=agent_name,
-            destination_kind=destination_kind,
-            destination_id=(
-                created_by_user_id
-                if destination_kind == "dm" and destination_id is None
-                else destination_id
-            ),
-        )
-    destination_id = await _resolve_destination(
-        session, tenant_id, destination_kind, destination_id, created_by_user_id
-    )
-    # Adapter-supplied provenance is an explicit creation snapshot, including
-    # a verified source-free origin. Older host callers use their creation place.
-    if source_provenance_known is None:
-        source_channel_id = source_channel_id or channel_id
-        if destination_kind == "thread":
-            source_thread_id = source_thread_id or destination_id
-        elif destination_kind == "channel":
-            source_channel_id = source_channel_id or destination_id
-        source_provenance_known = destination_kind != "thread" or source_channel_id is not None
-    if destination_kind == "dm":
-        if not source_provenance_known:
-            raise StoreError("Recreate the routine from the channel or thread to get DM delivery.")
-        await validate_dm_source(session, tenant_id, source_channel_id, source_thread_id)
     orm = Routine(
         tenant_id=tenant_id,
         source_routine_id=source_routine_id,
@@ -271,7 +248,11 @@ async def create_routine(
         catch_up_policy=catch_up_policy,
         next_fire_at=next_fire_at,
         destination_kind=destination_kind,
-        destination_id=destination_id,
+        destination_id=(
+            created_by_user_id
+            if destination_kind == "dm" and destination_id is None
+            else destination_id
+        ),
         channel_id=channel_id,
         made_in_channel_id=made_in_channel_id,
         source_thread_id=source_thread_id,
@@ -279,6 +260,26 @@ async def create_routine(
         source_provenance_known=source_provenance_known,
         private=private,
     )
+    if private:
+        await _private_can_run(session, orm)
+    orm.destination_id = await _resolve_destination(
+        session, tenant_id, destination_kind, destination_id, created_by_user_id
+    )
+    # Adapter-supplied provenance is an explicit creation snapshot, including
+    # a verified source-free origin. Older host callers use their creation place.
+    if source_provenance_known is None:
+        orm.source_channel_id = source_channel_id or channel_id
+        if destination_kind == "thread":
+            orm.source_thread_id = source_thread_id or orm.destination_id
+        elif destination_kind == "channel":
+            orm.source_channel_id = orm.source_channel_id or orm.destination_id
+        orm.source_provenance_known = (
+            destination_kind != "thread" or orm.source_channel_id is not None
+        )
+    if destination_kind == "dm":
+        if not orm.source_provenance_known:
+            raise StoreError("Recreate the routine from the channel or thread to get DM delivery.")
+        await validate_dm_source(session, tenant_id, orm.source_channel_id, orm.source_thread_id)
     session.add(orm)
     await session.flush()
     await session.refresh(orm)
@@ -573,11 +574,7 @@ async def _save_routine_edit(
             session, current.tenant_id, current.source_channel_id, current.source_thread_id
         )
     if proposed.private and not pause_only:
-        await _private_can_run(
-            session, tenant_id=proposed.tenant_id, owner=proposed.created_by_user_id,
-            agent_id=proposed.agent_id, agent_name=proposed.agent_name,
-            destination_kind=proposed.destination_kind, destination_id=proposed.destination_id,
-        )  # fmt: skip
+        await _private_can_run(session, proposed)
     if (
         authority_transferred
         or current.destination_kind == "dm"

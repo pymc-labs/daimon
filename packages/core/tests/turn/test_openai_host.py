@@ -231,6 +231,7 @@ class Wire:
                         }
                     },
                 )
+            self.deleted = False
             return httpx.Response(200, json=self.session())
         assert path.startswith("/agents/sessions/" + self.session_id)
         if "/artifacts" in path:
@@ -880,6 +881,54 @@ async def test_keys_file_mounts_and_lives_until_its_session_is_replaced(composed
     replaced = await prepare_openai(request)
     assert replaced.continuity.state == "replaced" and replaced.env_sha256 == "h2"
     assert list(wire.files) == ["file-2"], "the replaced session's file went with it"
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+async def test_person_switch_changes_the_uploaded_openai_file_in_both_directions(composed):
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+    from daimon.testing.builders import new_agent_file
+
+    request, wire, _, _, _ = composed
+    async with request.deps.sessionmaker.begin() as db:
+        await new_agent_file(
+            db,
+            TENANT,
+            agent_id=derive_agent_uuid(tenant_id=TENANT, ma_agent_id=request.admission.agent.id),
+            key="GH_PAT",
+            content="saved-secret",
+        )
+
+    async def mode(value: str) -> None:
+        async with request.deps.sessionmaker.begin() as db:
+            await set_feature_value(
+                db,
+                tenant_id=TENANT,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value=value,
+                set_by=None,
+                surface="cli",
+            )
+
+    wire.upload_size = len(b"GH_PAT=saved-secret\n")
+    first = await prepare_openai(request)
+    assert first.env_sha256 is not None
+    uploads = [r for r in wire.requests if r.method == "POST" and r.url.path == "/v1/files"]
+    assert len(uploads) == 1 and b"GH_PAT=saved-secret" in uploads[-1].content
+
+    await mode("on")
+    hidden = await prepare_openai(request)
+    assert hidden.env_sha256 is None
+    assert len([r for r in wire.requests if r.method == "POST" and r.url.path == "/v1/files"]) == 1
+    assert not wire.files
+
+    await mode("off")
+    restored = await prepare_openai(request)
+    assert restored.env_sha256 == first.env_sha256
+    uploads = [r for r in wire.requests if r.method == "POST" and r.url.path == "/v1/files"]
+    assert len(uploads) == 2 and b"GH_PAT=saved-secret" in uploads[-1].content
 
 
 async def test_restart_replays_same_claim_without_second_post(composed):

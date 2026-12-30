@@ -21,7 +21,7 @@ DMs are on by default; an admin turns them off with `/dm-me disable`, or
 A cold DM is a first message sent straight to the bot, with no `/dm-me`. It needs
 the server's DMs on and an agent that has DMs on and admits the person, chosen
 as [below](#choose-who-may-dm-which-agent). Until the server has a rule or a
-narrower grant, only the default agent answers.
+narrower grant, only the default agent answers a first message.
 
 ```bash
 daimon dm --guild GUILD_ID default AGENT_NAME     # who answers by default
@@ -38,7 +38,9 @@ name and audits the change.
 The web app sets it through the same writer.
 <!-- /knowledge -->
  Once the server has rules or
-narrower grants, clearing it does not stop cold DMs: turn DMs off for that.
+narrower grants, clearing it does not stop cold DMs. On Discord, a member can
+also still start a chat there through **Change**. To stop private chats, turn DMs
+off.
 
 A Slack or Teams DM belongs to one workspace, so a cold DM there starts at
 once with the agent chosen below. An admin can turn DMs off on any platform. With no default, rules or narrower grants, Slack sends the
@@ -112,21 +114,26 @@ When someone DMs the bot, Daimon looks for servers where they are a current
 member, pass the invoker policy and have an agent that admits them.
 
 - **One server** starts a conversation and answers the message.
-- **Several servers** show a server picker only that person can use. It holds
-  their messages for five minutes and checks access again on the pick.
+- **Several servers** ask "Who should answer?" with every agent they may DM. The
+  question holds their messages for five minutes and checks access again on the
+  pick. It then becomes the card below, or says that nothing was answered.
 - **None** runs no turn. A member refused by the invoker policy, a locked rule
   or the default agent is told they may not DM Daimon. Anyone else gets the
   `/dm-me` guidance, which names no server: for example a person no agent
   admits, or a server with DMs off or no agent to route to.
 
 If Daimon can answer their DMs in several servers, a card names the agent and
-server when a conversation starts. It comes back above a reply after four quiet
-hours, at most once per 20 messages or 24 hours. `/dm-settings` shows the card to
-anyone still in that server.
+server when a conversation starts. It comes back with a reply after four quiet
+hours, at most once per 20 messages or 24 hours.
 
-The card's **Change** button lists the agents they may DM in each server, and
-**New conversation**. A pick switches at once. If a reply is running, it stops
-and the chosen agent answers those messages instead. `/new` starts an empty
+**Change** turns the card into a form with the agents they may DM in every
+server, also one with no default agent. They can filter by server and, past 25
+agents, search by name. A pick switches at once, and the form becomes the new
+agent's card. **Cancel**, a message or five minutes without a press also close
+it. `/dm-settings` opens the same form.
+
+If a reply is running, a pick stops it and the chosen agent answers those
+messages instead. `/new`, or **New conversation** in the form, starts an empty
 conversation with the same agent, or the one routing picks if that agent is
 closed to them. When workspace admins
 [monitor](admins.md#read-monitored-conversations) the agent, Daimon does not say
@@ -139,7 +146,7 @@ after it stopped a reply, Daimon asks the person to send the message again.
 
 ## Settings for direct messages
 
-Each setting is a [feature](features.md), set with `daimon features set` or in
+Each setting is a [feature](features.md), set with `daimon features set`.
 
 | Feature | Default | Effect |
 | --- | --- | --- |
@@ -153,8 +160,8 @@ Each setting is a [feature](features.md), set with `daimon features set` or in
 ## Inside a Discord DM
 
 - **Progress card.** A DM turn shows the same card as a thread, with Stop,
-  and the answer lands in the card. A restart leaves the card at its last
-  update.
+  and the answer lands in the card. If Daimon restarts, the card ends and asks
+  the person to check what was done before they ask again.
 - **Approvals.** A write that needs approval posts its card in the DM, and
   only the sender can answer. Slack and Teams DMs do the same. See [Approvals](approvals.md#approvals-in-direct-messages).
 - **Files.** Files the agent saves are attached to the answer, under Discord's
@@ -165,7 +172,9 @@ Each setting is a [feature](features.md), set with `daimon features set` or in
 Before every card update, output chunk and file, Daimon checks the person may
 still receive the answer. That check applies the server's DM switch, the
 recipient policy and the agent's rules, with no admin exemption. The first
-refusal ends delivery silently for that turn.
+refusal ends delivery for that turn. The reply then says that the agent can't
+answer and offers **Change**. When the lookup itself fails, it says that instead,
+also when only the answer's files were not sent.
 
 ## Membership checks
 
@@ -175,7 +184,7 @@ read members, roles and server details.
 
 A positive answer is cached for at most 30 seconds and a negative one for
 five. Private delivery always does a live lookup. A failed or slow lookup
-never grants access; discovery asks the person to try again instead.
+never grants access; discovery asks the person to send the message again instead.
 
 Slack user groups need the `usergroups:read` scope, so reinstall the app
 after adding it. Teams teams are read from the team's roster. A group lookup

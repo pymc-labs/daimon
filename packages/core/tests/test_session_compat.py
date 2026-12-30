@@ -543,6 +543,17 @@ def test_agent_env_file_off_removes_the_mounted_env_file() -> None:
     )
 
 
+def test_chat_without_initial_keys_gets_its_first_file_when_keys_are_added() -> None:
+    decision = _decide_session_compatibility(
+        recorded=make_snapshot(env_sha256=None, env_resource_id=None, env_file_id=None),
+        desired=make_snapshot(env_sha256="new-key-file-hash"),
+    )
+    assert decision == UpdateInPlace(
+        ops=(ReplaceEnvFile(old_resource_id=None, old_file_id=None),),
+        reasons=("env_file",),
+    )
+
+
 def test_replace_env_file_op_defaults_to_the_dot_env_mount_path() -> None:
     op = ReplaceEnvFile(old_resource_id=None, old_file_id=None)
     assert op.mount_path == ".env", "the env file is mounted at .env unless a caller says otherwise"

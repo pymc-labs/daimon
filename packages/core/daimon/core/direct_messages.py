@@ -28,8 +28,20 @@ from daimon.core.access_policy import (
 from daimon.core.authz import build_subject
 from daimon.core.confirmation import ConfirmationHook
 from daimon.core.context_prompt import TurnContext
-from daimon.core.continuity.continuation import check_wake_responder
-from daimon.core.dm_access import DMS_OFF, dm_agent_of, permits_dm, private_chat_refusal
+from daimon.core.continuity.continuation import (
+    HANDOFF_WORK_LEFT_OUT,
+    check_wake_responder,
+    continuation_attended,
+    handoff_work_may_cross,
+    load_asking_agent_id,
+)
+from daimon.core.dm_access import (
+    DMS_OFF,
+    dm_agent_of,
+    permits_dm,
+    private_chat_refusal,
+    sealed_since,
+)
 from daimon.core.dm_access import SEALED_SINCE_MESSAGE as SEALED_SINCE_MESSAGE
 from daimon.core.dm_access import source_is_sealed as _source_is_sealed
 from daimon.core.dm_access import tenant_ready as tenant_ready
@@ -47,6 +59,10 @@ from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.output_runtime import OutputRuntime
 from daimon.core.permissions import limited_among, limited_ids
 from daimon.core.platform_words import words_for
+from daimon.core.provider_switch_rules import (
+    dm_turn_profile_supported,
+    require_private_job_provider,
+)
 from daimon.core.routine_sandbox import RoutineSandbox
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.session_fence_retry import FenceUnavailable, retry_fences, try_fence_or_busy
@@ -72,7 +88,7 @@ from daimon.core.stores.direct_messages import (
 )
 from daimon.core.stores.dm_access import set_pick
 from daimon.core.stores.dm_carry_overs import take_carry_over
-from daimon.core.stores.domain import ChatPlatform, Role, TaskContinuationRow
+from daimon.core.stores.domain import ChatPlatform, Role, TaskContinuationRow, ThreadSessionRow
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.slack_turn_contexts import (
     create_slack_turn_context,
@@ -103,11 +119,15 @@ from daimon.core.turn.prepare import PreparedTurn, bind_session, owner_dm_bindin
 from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.state import TurnState, extract_final_response
-from daimon.core.turn.termination import TerminationReason
+from daimon.core.turn.termination import STOPPED_ENDS, TerminationReason
 from daimon.core.turn.unattended import dm_private_run, dm_routine_sandbox, is_provider_turn
 from daimon.core.turn_hold import RequesterOrg
-from daimon.core.turn_origin import render_turn_origin, turn_origin
-from mux.profiles import MANAGED_AGENTS
+from daimon.core.turn_origin import (
+    HandoffNotice,
+    build_handoff_notice,
+    render_turn_origin,
+    turn_origin,
+)
 from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -124,7 +144,7 @@ DM_AGENT_REFUSED = (
 
 
 class DirectMessageAccessRevoked(UserFacingError):
-    """Private access failed closed; Discord suppresses the reply and logs the reason."""
+    """Private access failed closed: the answer stays unsent, and the log has the reason."""
 
     def __init__(self, reason: str, *, message: str) -> None:
         super().__init__(message)
@@ -152,13 +172,15 @@ class DirectMessageReply:
     ``outputs`` is the session whose saved files the adapter delivers after
     the answer; None when the turn has none. A reply under way
     carries the claimed ``conversation``, so a later claim stops its output;
-    a finished reply's has its claim released.
+    a finished reply's has its claim released, and still goes out after the person
+    started another conversation, unless they ``stopped`` it.
     """
 
     text: str
     conversation: DirectMessageRow
     grant: AdmissionGrant
     outputs: OutputRuntime | None = None
+    stopped: bool = False
 
 
 async def load_dm_access_policy(
@@ -171,7 +193,17 @@ async def load_dm_access_policy(
         raise DirectMessageAccessRevoked("policy_unreadable", message=str(error)) from error
 
 
-async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None:
+def files_unsent_message(place: str) -> str:
+    """Told once when an answer's files stay behind on `DirectMessageMembershipUnknown`."""
+    return (
+        f"I couldn't check that you're still in {place}, so this answer's files weren't sent."
+        "\n\nAsk for them again in a minute."
+    )
+
+
+async def require_dm_delivery(
+    deps: TurnDeps, reply: DirectMessageReply, *, member_groups: frozenset[str] | None = None
+) -> None:
     """Recheck recipient and exact answering agent immediately before private output.
 
     Cold chats check agent access with member privileges. Moved chats use live
@@ -179,7 +211,11 @@ async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None
     A failed membership lookup is decided on the roles and admin standing the
     turn was admitted with: any refusal on those is proved revocation, and
     only when everything else passes does it raise `DirectMessageMembershipUnknown`.
-    Both refuse this output, as does a claim the conversation no longer holds.
+    Both refuse this output, as does a claim the conversation no longer holds. A
+    finished reply also passes after a switch, for the same person's account.
+
+    `member_groups` are the groups of a person the adapter just found to be a member, for a
+    platform that can't be asked from here (Slack); None proves nothing.
     """
     conversation = reply.conversation
     subject = await resolve_subject(
@@ -189,14 +225,14 @@ async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None
         user_id=conversation.external_user_id,
         require_fresh=True,
     )
-    membership_unknown = subject.verified_membership is None
+    looked_up = subject.verified_membership is not None
     resolved_roles = subject.role_ids
-    if membership_unknown:
+    if not looked_up:
         admitted = reply.grant.subject
         subject = replace(
             subject,
             is_admin=admitted.is_admin,
-            role_ids=admitted.role_ids,
+            role_ids=admitted.role_ids if member_groups is None else tuple(member_groups),
             verified_membership=True,
         )
     async with deps.sessionmaker() as session:
@@ -212,6 +248,7 @@ async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None
             cold_dm=reply.grant.cold_dm,
             unattended=reply.grant.act_for_creator or not reply.grant.human_invocation,
             check_claim=True,
+            stopped=reply.stopped,
         )
     if reason == "source_sealed":
         await _quarantine(deps, conversation)
@@ -223,7 +260,7 @@ async def require_dm_delivery(deps: TurnDeps, reply: DirectMessageReply) -> None
         )
     if reason is not None:
         raise DirectMessageAccessRevoked(reason, message=private_delivery_refusal_message(reason))
-    if membership_unknown:
+    if not looked_up and member_groups is None:
         raise DirectMessageMembershipUnknown()
 
 
@@ -444,7 +481,7 @@ async def _quarantine(deps: TurnDeps, conversation: DirectMessageRow) -> None:
         raise DirectMessageAccessRevoked(
             "delivery_access_revoked", message="Private access revoked."
         )
-    raise DirectMessageAccessRevoked("source_sealed", message=SEALED_SINCE_MESSAGE)
+    raise DirectMessageAccessRevoked("source_sealed", message=sealed_since(conversation))
 
 
 async def _require_source_still_unsealed(deps: TurnDeps, conversation: DirectMessageRow) -> None:
@@ -723,8 +760,9 @@ async def start_cold_dm(
 
 
 #: Builds the progress card for an admitted DM turn from its admission and the
-#: turn's cancel event (the card's Stop button sets it).
-DmTurnCard = Callable[[Admission, asyncio.Event], TurnLifecycle]
+#: turn's cancel event (the card's Stop button sets it). Async: the adapter records the
+#: turn before its card can show.
+DmTurnCard = Callable[[Admission, asyncio.Event], Awaitable[TurnLifecycle]]
 
 
 class _CollectReply(TurnLifecycle):
@@ -803,6 +841,7 @@ async def _run_admitted_dm_turn(
     origin: TurnContext = "chat",
     watch_row: TaskContinuationRow | None = None,
     continues: TaskContinuationRow | None = None,
+    handoff: HandoffNotice | None = None,
     confirm_write: ConfirmationHook | None = None,
     approval_host: RoomWriteHost | None = None,
     card_for: DmTurnCard | None = None,
@@ -825,7 +864,8 @@ async def _run_admitted_dm_turn(
     nothing is rendered while the turn runs and the caller delivers the answer;
     with it, the adapter's lifecycle shows progress and may deliver the answer
     itself. A recovery after a dead session renders nothing either way. `continues` is the
-    queued work of the person's own that the turn carries on. Without
+    queued work of the person's own that the turn carries on, unattended when nobody waits on
+    it (`continuation_attended`), and `handoff` says who handed it over. Without
     `confirm_write` a write that needs approval is refused, as on any surface with
     no card. `request_text` is the person's own words, for the turn's MCP context, and
     `request_ref` their message's id; `platform_channel_id` and `platform_message_id`
@@ -834,6 +874,9 @@ async def _run_admitted_dm_turn(
     With `may_end_empty` a turn that ends without text returns empty text, which the
     routine outbox posts nowhere; every other caller gets a placeholder to show.
     """
+    unattended = watch_row is not None or (
+        continues is not None and not continuation_attended(continues)
+    )
     async with (
         destination if destination is not None else nullcontext(),
         turn_origin(
@@ -846,7 +889,7 @@ async def _run_admitted_dm_turn(
             responder_ma_agent_id=prepared.admission.agent.id,
             responder_name=prepared.admission.agent.name,
             role=Role.ADMIN if prepared.admission.is_platform_admin else Role.USER,
-            attended=origin != "routine",
+            attended=origin != "routine" and (continues is None or not unattended),
             sender_foreign=prepared.admission.hold is not None and prepared.admission.hold.client,
             shared_channel=prepared.admission.shared_channel,
             platform_channel_id=platform_channel_id,
@@ -861,6 +904,7 @@ async def _run_admitted_dm_turn(
             features=prepared.admission.features,
             daimon_tools=prepared.admission.toolset.daimon_tools,
             private=origin == "routine" and dm_private_run.get(),
+            handoff=handoff,
         )
         user_message = f"{controls}\n{prompt}"
 
@@ -870,7 +914,7 @@ async def _run_admitted_dm_turn(
 
         cancel = asyncio.Event()
         lifecycle = (
-            card_for(prepared.admission, cancel) if card_for is not None else _CollectReply()
+            await card_for(prepared.admission, cancel) if card_for is not None else _CollectReply()
         )
         try:
             outcome = await run_prepared_turn(
@@ -891,10 +935,15 @@ async def _run_admitted_dm_turn(
                 cancel=cancel,
                 reseed_user_message=reseed,
                 recovery_lifecycle=lambda _: _CollectReply(),
-                origin=origin,
+                origin="handoff" if handoff is not None else origin,
                 deadline=deadline,
-                attended=False if watch_row is not None else None,
+                attended=False if unattended else None,
                 watch_row=watch_row,
+                job_row=(
+                    continues
+                    if continues is not None and continues.reason == "job_finished"
+                    else None
+                ),
                 confirm_write=confirm_write,
                 room_write=approval_host,
             )
@@ -1014,10 +1063,12 @@ async def reply_to_dm_result(
     `groups` (`lookup_dm_groups`); Discord rechecks them in `require_dm_delivery`.
 
     `continues` is the queued work this turn carries on after a request card
-    (`continuity.private_chats`), with `text` its seed and `message_id` its key. The person
-    wrote nothing, so the turn has no message to act for them by, and it runs only as the
-    agent that asked.
+    or a finished job (`continuity.private_chats`), with `text` its seed and `message_id` its
+    key. The person wrote nothing, so the turn has no message to act for them by, it is
+    admitted as that work is in a thread, and it runs only as the agent the work is for.
+    Nobody answers a card in a turn nobody waits on, so that one gets no approvals.
     """
+    attended = None if continues is None else continuation_attended(continues)
     async with owner_dm_turn(deps, platform=platform, owner=external_user_id, wait=True) as fence:
         now = datetime.now(UTC)
         async with deps.sessionmaker.begin() as session:
@@ -1056,7 +1107,8 @@ async def reply_to_dm_result(
                 requester_org=requester_org,
                 platform=platform,
                 external_user_id=external_user_id,
-                origin="chat",
+                origin="chat" if continues is None else continues.reason,
+                attended=attended,
                 channel_id=conversation.channel_id,
                 thread_id=conversation.scope_id,
                 role=role,
@@ -1088,13 +1140,27 @@ async def reply_to_dm_result(
                     user_id=conversation.external_user_id,
                     groups=groups,
                 )
+            left: ThreadSessionRow | None = None
             if continues is not None:
+                # Read before the bind, which supersedes the session of an agent that left.
+                async with deps.sessionmaker() as session:
+                    left = await get_live_thread_session(
+                        session,
+                        tenant_id=conversation.tenant_id,
+                        platform=platform,
+                        thread_id=conversation.scope_id,
+                        account_id=conversation.account_id,
+                    )
+                    asking = await load_asking_agent_id(
+                        session, continues, live_ma_agent_id=left.ma_agent_id if left else None
+                    )
                 check_wake_responder(
                     reason=continues.reason,
                     target_ma_agent_id=continues.target_ma_agent_id,
                     target_name=continues.target_name,
                     admitted_ma_agent_id=admission.agent.id,
                     admitted_name=admission.agent.name,
+                    asking_ma_agent_id=asking,
                 )
             if on_agent is not None:
                 await on_agent(admission.agent.name)
@@ -1131,6 +1197,18 @@ async def reply_to_dm_result(
                 await _quarantine(deps, conversation)
                 raise
             bound = True
+            handoff: HandoffNotice | None = None
+            if continues is not None and continues.reason == "task_handoff":
+                if not handoff_work_may_cross(continues, destination=prepared.space_binding):
+                    text = HANDOFF_WORK_LEFT_OUT
+                config = left.effective_config if left is not None else None
+                handoff = build_handoff_notice(
+                    from_name=config.agent_name if config is not None else None,
+                    from_ma_agent_id=left.ma_agent_id if left is not None else None,
+                    requested_by="the requester",
+                    requested_work=text,
+                    transfer_kind=prepared.continuity.transfer_kind,
+                )
             previous = [
                 TranscriptTurn(
                     role="user" if item["role"] == "user" else "agent", text=item["text"]
@@ -1173,13 +1251,18 @@ async def reply_to_dm_result(
                 destination=_dm_destination(deps, conversation, admission.slack_turn_context_id),
                 on_sealed=lambda: _quarantine(deps, conversation),
                 confirm_write=(
-                    confirmation_for(prepared.admission) if confirmation_for is not None else None
+                    confirmation_for(prepared.admission)
+                    if confirmation_for is not None and attended is not False
+                    else None
                 ),
                 approval_host=(
-                    approval_host_for(conversation) if approval_host_for is not None else None
+                    approval_host_for(conversation)
+                    if approval_host_for is not None and attended is not False
+                    else None
                 ),
                 card_for=card_for(conversation) if card_for is not None else None,
                 continues=continues,
+                handoff=handoff,
                 request_text=text if continues is None else None,
                 request_ref=message_id,
                 platform_channel_id=platform_channel_id,
@@ -1216,6 +1299,7 @@ async def reply_to_dm_result(
                 conversation=conversation.model_copy(update={"claimed_at": None}),
                 grant=grant,
                 outputs=done.outputs,
+                stopped=done.state is not None and done.state.termination in STOPPED_ENDS,
             )
         except (BoundAgentUnavailable, AccessPolicyUnreadable, MAResolverMissError) as error:
             raise _revoked(error) from error
@@ -1534,18 +1618,16 @@ async def _run_dm_fire(
             # gated at the host (`run_prepared_turn`); a watch's read-only turn needs
             # Managed Agents or a self-hosted harness, which the host gates the same way.
             provider = is_provider_turn(admission) and watch_row is None
-            if provider and dm_private_run.get():
-                raise AdmissionDenied(reason="backend_unsupported")
+            if dm_private_run.get():
+                require_private_job_provider(native=provider)
             revision = admission.backend_revision
             hosted = provider or (
                 watch_row is not None
                 and revision is not None
                 and revision.profile == SELFHOSTED_LOOP.profile_id
             )
-            if (
-                revision is not None
-                and revision.profile != MANAGED_AGENTS.profile_id
-                and not hosted
+            if revision is not None and not dm_turn_profile_supported(
+                revision.profile, hosted=hosted
             ):
                 raise DirectMessageAccessRevoked(MANAGED_AGENTS_ONLY, message=MANAGED_AGENTS_ONLY)
             if provider:

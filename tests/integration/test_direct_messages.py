@@ -18,8 +18,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 import httpx
 import pytest
-from daimon.adapters.discord.bot import GLOBAL_CAP_NOTICE, DaimonBot
-from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
+from daimon.adapters.discord.bot import DaimonBot
+from daimon.adapters.discord.commands.direct_messages import (
+    _FULL_NOTICE,  # pyright: ignore[reportPrivateUsage]
+    DirectMessageCog,
+)
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import direct_messages as core_direct_messages
 from daimon.core.access_policy import TenantAccessPolicy
@@ -57,6 +60,7 @@ from daimon.core.turn_queue import TurnQueue
 from daimon.testing import build_turn_router
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_ledger_entry, make_tenant
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.settings_mock import PLAIN_CARDS, mock_settings, with_open_workspace_list
 from daimon.testing.turn_router import AGENT_TEXT
@@ -447,33 +451,35 @@ async def test_concurrent_dm_claims_serialize_and_wrong_owner_has_no_route(
 
 
 async def test_a_dm_turn_whose_owner_fence_drops_stops_instead_of_running_on(
-    db_session, db_session_factory, monkeypatch
+    db_session, db_session_factory, fast_dm_fence_check
 ):
     """A dropped fence connection cancels the turn's body and fails it as interrupted."""
     _tenant, deps, *_ = await _setup(db_session, db_session_factory)
-    monkeypatch.setattr(core_direct_messages, "_FENCE_CHECK_S", 0.05)
     ran_on = False
-    with pytest.raises(core_direct_messages.DirectMessageClaimLost):
-        async with core_direct_messages.owner_dm_turn(
-            deps, platform="discord", owner="42", wait=False
-        ) as fence:
-            async with db_session_factory() as session:
-                await session.execute(
-                    sql_text("SELECT pg_terminate_backend(:pid)"), {"pid": fence.pid}
-                )
-            await asyncio.sleep(10)
-            ran_on = True
+    terminated = False
+    async with hang_limit("dropped direct message fence cancellation"):
+        with pytest.raises(core_direct_messages.DirectMessageClaimLost):
+            async with core_direct_messages.owner_dm_turn(
+                deps, platform="discord", owner="42", wait=False
+            ) as fence:
+                async with db_session_factory() as session:
+                    result = await session.execute(
+                        sql_text("SELECT pg_terminate_backend(:pid)"), {"pid": fence.pid}
+                    )
+                    terminated = bool(result.scalar_one())
+                await asyncio.Event().wait()
+                ran_on = True
+    assert terminated, "the test terminated the fence connection"
     assert fence.lost.is_set(), "the holder noticed its fence is gone"
     assert not ran_on, "the body was cancelled, not left running"
 
 
 async def test_a_waiting_dm_turn_takes_over_once_the_holder_loses_its_fence(
-    db_session, db_session_factory, monkeypatch
+    db_session, db_session_factory, fast_dm_fence_check
 ):
     """The waiter claims over the stopped holder, whose finish and delivery are refused."""
     tenant, deps, admission, *_ = await _setup(db_session, db_session_factory)
     route = await _start(tenant, deps, admission)
-    monkeypatch.setattr(core_direct_messages, "_FENCE_CHECK_S", 0.05)
     turn = functools.partial(
         core_direct_messages.owner_dm_turn, deps, platform="discord", owner="42"
     )
@@ -493,18 +499,23 @@ async def test_a_waiting_dm_turn_takes_over_once_the_holder_loses_its_fence(
         async with turn(wait=True) as fence:
             return await claim(fence, "two")
 
-    with pytest.raises(core_direct_messages.DirectMessageClaimLost):
-        async with turn(wait=False) as held:
-            superseded = await claim(held, "one")
-            waiting = asyncio.create_task(waiter())
-            await asyncio.sleep(0.2)
-            assert not waiting.done(), "the waiter waits while the fence is held"
-            async with db_session_factory() as session:
-                await session.execute(
-                    sql_text("SELECT pg_terminate_backend(:pid)"), {"pid": held.pid}
-                )
-            await asyncio.sleep(10)
-    taken = await asyncio.wait_for(waiting, 5)
+    terminated = False
+    async with hang_limit("dropped direct message fence cancellation"):
+        with pytest.raises(core_direct_messages.DirectMessageClaimLost):
+            async with turn(wait=False) as held:
+                superseded = await claim(held, "one")
+                waiting = asyncio.create_task(waiter())
+                await asyncio.sleep(0.2)
+                assert not waiting.done(), "the waiter waits while the fence is held"
+                async with db_session_factory() as session:
+                    result = await session.execute(
+                        sql_text("SELECT pg_terminate_backend(:pid)"), {"pid": held.pid}
+                    )
+                    terminated = bool(result.scalar_one())
+                await asyncio.Event().wait()
+    assert terminated, "the test terminated the fence connection"
+    async with hang_limit("the waiting direct message turn"):
+        taken = await waiting
     assert taken is not None and superseded is not None, "both messages are claimed"
     assert taken.claimed_at != superseded.claimed_at, "the waiter holds its own claim"
     async with db_session_factory.begin() as session:
@@ -561,8 +572,11 @@ async def test_discord_refuses_a_departed_member_before_running_a_dm(
     message.channel.send = AsyncMock()
     await DirectMessageCog(bot).on_message(message)
     assert not created
-    # Revoked membership is a silent private-route denial.
-    message.channel.send.assert_not_awaited()
+    # The person is told, without a reason or the server's name.
+    message.channel.send.assert_awaited_once()
+    assert _card(message.channel.send.await_args.kwargs).startswith(
+        "This agent can't answer your DMs right now."
+    )
 
 
 @pytest.fixture
@@ -659,7 +673,7 @@ async def test_discord_dm_waits_for_a_global_slot_and_releases_on_success_and_er
             await asyncio.gather(first, second)
     assert replies == ["reply", "reply"]
     assert not any(
-        "view" in call.kwargs and _card(call.kwargs) == GLOBAL_CAP_NOTICE
+        "view" in call.kwargs and _card(call.kwargs) == _FULL_NOTICE
         for call in channel.send.await_args_list
     )
     assert bot.turn_queue.in_flight() == 0
@@ -765,7 +779,7 @@ async def test_discord_drain_stops_a_running_dm_and_never_starts_a_queued_one(
     progress.id = 100
     progress.edit = AsyncMock(return_value=progress)
     posting = asyncio.Event()
-    unsent = "Your message wasn't sent. Please send it again."
+    unsent = "Your message wasn't answered. Send it again."
 
     async def show_progress(**kwargs):
         if _card(kwargs) == unsent:
@@ -940,7 +954,7 @@ async def test_discord_drain_notifies_a_private_answer_before_its_first_card(
         await asyncio.wait_for(bot._drain_and_close(), timeout=2)
         assert task.cancelled()
         assert [_card(call.kwargs) for call in channel.send.await_args_list[1:]] == [
-            "Your message wasn't sent. Please send it again."
+            "Your message wasn't answered. Send it again."
         ]
         assert not sent
     finally:

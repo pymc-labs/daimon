@@ -14,7 +14,6 @@ from uuid import UUID, uuid4
 
 import discord
 import pytest
-from daimon.adapters.discord import room_write_approval
 from daimon.adapters.discord.room_write_approval import (
     RoomWriteApprovals,
     _pages,
@@ -61,6 +60,7 @@ from daimon.core.stores.host_call_cards import MAX_OPEN_PER_ORIGIN
 from daimon.core.stores.mux_state import fixed_clock
 from daimon.core.turn.posture import PolicyApproval, tool_approval_may_wait
 from daimon.testing.factories import bind_origin_to_lease, make_platform_principal
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.turn_fakes import FakeAnthropic, YieldEvent, run_turn_on_leg
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.state.lease import Lease, Slot
@@ -92,6 +92,21 @@ def _copy(text):
     return " ".join(text.replace("**", "").split())
 
 
+def _response():
+    """What a press can call; it is answered once, after which the message is edited."""
+    answered = []
+
+    async def answer(*args, **kwargs):
+        answered.append(True)
+
+    return SimpleNamespace(
+        is_done=lambda: bool(answered),
+        defer=AsyncMock(side_effect=answer),
+        send_message=AsyncMock(side_effect=answer),
+        edit_message=AsyncMock(side_effect=answer),
+    )
+
+
 def _old_view(text, controls=()):
     """A card as it was posted when one text held the request, the warning and the outcome."""
     view = discord.ui.LayoutView(timeout=None)
@@ -117,7 +132,7 @@ class DiscordTransport:
         self.before_send = None
         self.before_edit = None
         self.before_delete = None
-        self.message = SimpleNamespace(id=44, edit=self.edit)
+        self.message = SimpleNamespace(id=44, edit=self.edit, content="")
 
     async def send(self, *, view, allowed_mentions):
         assert allowed_mentions.to_dict()["parse"] == []
@@ -140,7 +155,7 @@ class DiscordTransport:
                 raise discord.HTTPException(SimpleNamespace(status=403, reason="Forbidden"), None)
             del self.visible[message_id]
 
-        self.message = SimpleNamespace(id=message_id, edit=edit, delete=delete)
+        self.message = SimpleNamespace(id=message_id, edit=edit, delete=delete, content="")
         return self.message
 
     async def edit(self, *, view, allowed_mentions):
@@ -170,10 +185,10 @@ class DiscordTransport:
             type=discord.InteractionType.component,
             guild_id=self.guild.id,
             channel_id=self.id if thread is None else thread,
-            message=self.message if message is None else SimpleNamespace(id=message),
+            message=self.message if message is None else SimpleNamespace(id=message, content=""),
             user=SimpleNamespace(id=user),
             data={"custom_id": button.custom_id, "component_type": 2},
-            response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+            response=_response(),
         )
 
 
@@ -189,21 +204,23 @@ class PrivateTransport(DiscordTransport, discord.DMChannel):
         self.recipients = []
 
     def click(self, button, *, user=55, guild=None, channel=33, message=None):
+        pressed = self.message if message is None else SimpleNamespace(id=message, content="")
         return SimpleNamespace(
             type=discord.InteractionType.component,
             guild_id=guild,
             channel_id=channel,
-            message=self.message if message is None else SimpleNamespace(id=message),
+            message=pressed,
             user=SimpleNamespace(id=user),
             data={"custom_id": button.custom_id, "component_type": 2},
-            response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+            response=_response(),
+            original_response=AsyncMock(return_value=pressed),
+            edit_original_response=AsyncMock(),
         )
 
 
 @pytest.fixture
-async def card_case(db_committing_engine, db_clean, request, monkeypatch):
+async def card_case(db_committing_engine, db_clean, request, approval_card_work_budget):
     # These card tests exercise the database outcome, not the live edit deadline.
-    monkeypatch.setattr(room_write_approval, "_EDIT_BUDGET_S", 60.0)
     mode = getattr(request, "param", None)
     private = mode == "private"
     thread = "dm:chat" if private else "22"
@@ -384,7 +401,7 @@ async def test_card_writes_stop_at_lease_loss(card_case, loss):
     if loss == "before_retry":
         card.transport.reject_delete = True
         card.transport.before_edit = edit_if_held
-    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+    async with hang_limit("approval card work"), asyncio.TaskGroup() as tasks:
         if loss == "queued_enable":
             release = asyncio.Event()
             blocker = queue_card_edit(
@@ -416,7 +433,7 @@ async def test_only_the_asker_can_answer_once(card_case, answer_index, state, no
     card = RunningCard(card_case)
     card.issued = replace(card.issued, hold_until=at(60))
 
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with hang_limit("approval card work"), asyncio.TaskGroup() as tasks:
         result = tasks.create_task(card.run())
         await card.ack.wait()
         assert all(button.disabled for button in _buttons(card.transport.sent[0]))
@@ -562,7 +579,7 @@ async def test_approved_change_survives_the_other_card(card_case, answer):
             return result
 
         second.apply_live = wait_for_timeout
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with hang_limit("approval card work"), asyncio.TaskGroup() as tasks:
         turn = tasks.create_task(
             run_turn_on_leg(
                 provider,
@@ -690,7 +707,7 @@ async def test_turn_ends_with_the_stored_notice(card_case, end, monkeypatch):
 
     if end == "early_expiry":
         monkeypatch.setattr(asyncio, "sleep", sleep_and_advance_db)
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with hang_limit("approval card work"), asyncio.TaskGroup() as tasks:
         running = tasks.create_task(card.run())
         await card.ack.wait()
         if end == "stop":
@@ -776,7 +793,7 @@ async def test_pages_from_same_thread_are_posted_together(card_case, interruptio
                 raise discord.HTTPException(SimpleNamespace(status=503, reason="Unavailable"), None)
 
     first.transport.before_send = hold_first_card
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with hang_limit("approval card work"), asyncio.TaskGroup() as tasks:
         first_task = tasks.create_task(first.run())
         await sending_second_page.wait()
         tasks.create_task(second.run())
@@ -838,7 +855,7 @@ async def test_final_edit_retries_without_holding_the_turn(card_case, status):
         finished.set()
 
     card.transport.before_edit = fail_final_edit
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with hang_limit("approval card work"), asyncio.TaskGroup() as tasks:
         running = tasks.create_task(card.run())
         await card.ack.wait()
         card.stopped.set()
@@ -864,7 +881,7 @@ async def test_retire_unsent_always_replaces_approved(
     card_case, end, db_committing_engine, monkeypatch
 ):
     card = RunningCard(card_case)
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with hang_limit("approval card work"), asyncio.TaskGroup() as tasks:
         result = tasks.create_task(card.run())
         await card.ack.wait()
         await card.press(_buttons(card.transport.edits[0])[0])
@@ -899,7 +916,7 @@ async def test_retire_unsent_always_replaces_approved(
         sql_event.listen(engine, "after_cursor_execute", observe)
         try:
             async with (
-                asyncio.timeout(4),
+                hang_limit("approval card work"),
                 asyncio.TaskGroup() as tasks,
                 card.case.factory.begin() as db,
             ):
@@ -928,7 +945,7 @@ async def test_retire_unsent_always_replaces_approved(
 
 async def test_restarted_process_answers_privately_without_touching_the_row(card_case):
     card = RunningCard(card_case)
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with hang_limit("approval card work"), asyncio.TaskGroup() as tasks:
         tasks.create_task(card.run())
         await card.ack.wait()
         pending = await card.stored()
@@ -1015,7 +1032,7 @@ async def test_failed_card_cannot_approve(card_case, failure):
         card.invalidate_on = proofs.Press
         card.transport.before_enable_ack = early_press
 
-    async with asyncio.timeout(4):
+    async with hang_limit("approval card work"):
         result = await card.run()
 
     assert not result.allow
@@ -1048,7 +1065,7 @@ async def test_stop_after_press_with_database_down_keeps_a_retirement_callback(
         card.db_available = False
 
     card.after_press = stop_after_commit
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with hang_limit("approval card work"), asyncio.TaskGroup() as tasks:
         running = tasks.create_task(card.run())
         await card.ack.wait()
         await card.press(_buttons(card.transport.edits[0])[0])
@@ -1060,7 +1077,7 @@ async def test_stop_after_press_with_database_down_keeps_a_retirement_callback(
     assert (await card.stored()).status == "approved"
 
     assert result.retire_unsent is not None
-    async with asyncio.timeout(4):
+    async with hang_limit("approval card work"):
         tick = await ticks.get()
         (watcher,) = card.cards._refreshing.values()
         card.db_available = True
@@ -1093,7 +1110,7 @@ async def test_cancel_during_edit_retires_and_replaces_it(card_case, during):
             await release_edit.wait()
 
     card.transport.before_edit = delay_approved
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with hang_limit("approval card work"), asyncio.TaskGroup() as tasks:
         running = tasks.create_task(card.run())
         if during != "enable":
             await card.ack.wait()
@@ -1114,7 +1131,7 @@ async def test_cancel_during_edit_retires_and_replaces_it(card_case, during):
         assert APPROVAL_UNAVAILABLE in _copy(_text(card.transport.edits[-1]))
         card.db_available = True
         database_recovered.set()
-        async with asyncio.timeout(4):
+        async with hang_limit("approval card work"):
             await asyncio.gather(*card.cards._refreshing.values())
     assert (await card.stored()).status == "retired"
     assert "Nothing changed." in _text(card.transport.edits[-1])
@@ -1131,7 +1148,7 @@ async def test_gateway_lease_loss_drops_approval_press(card_case, loss):
         nonlocal held
         held = False
 
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with hang_limit("approval card work"), asyncio.TaskGroup() as tasks:
         running = tasks.create_task(card.run())
         await card.ack.wait()
         click = card.transport.click(_buttons(card.transport.edits[0])[0])
@@ -1162,7 +1179,7 @@ async def test_second_send_failure_keeps_first_page(card_case):
             raise discord.HTTPException(SimpleNamespace(status=403, reason="Forbidden"), None)
 
     card.transport.before_send = refuse_second
-    async with asyncio.timeout(4):
+    async with hang_limit("approval card work"):
         assert not (await card.run()).allow
     assert len(card.transport.sent) == 1
     assert _text(card.transport.edits[-1]).startswith(_text(card.transport.sent[0]))
@@ -1221,7 +1238,7 @@ async def test_refused_page_removes_posted_details(card_case, position, cleanup,
     card.apply_live = apply_live
     card.transport.before_send = before_send
     with capture_logs() as logs:
-        async with asyncio.timeout(4):
+        async with hang_limit("approval card work"):
             assert not (await card.run()).allow
             if cleanup == "retry and isolate":
                 await retried.wait()
@@ -1260,7 +1277,7 @@ async def test_long_field_preserves_every_character_in_discord_limits(card_case,
         await card.press(_buttons(view)[0])
 
     card.transport.before_enable_ack = press
-    async with asyncio.timeout(4):
+    async with hang_limit("approval card work"):
         assert (await card.run()).allow
     assert "Name" in _text(card.transport.sent[0])
     assert '┃ "' + "a" * 100 in _text(card.transport.sent[0])
@@ -1330,7 +1347,7 @@ async def test_a_twin_outcome_reaches_the_card_and_the_agent(card_case, saved, w
 
     token = tool_approval_may_wait.set(lambda: True)
     try:
-        async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        async with hang_limit("approval card work"), asyncio.TaskGroup() as tasks:
             running = tasks.create_task(second.run())
             await second.ack.wait()
             if when in ("press", "stop"):
@@ -1442,7 +1459,7 @@ async def test_unsent_card_tracks_its_twin(card_case, order, outcome, monkeypatc
         else "**Already handled.**\nThis request was not sent again."
     )
     try:
-        async with asyncio.timeout(4):
+        async with hang_limit("approval card work"):
             await approve(first)
             deleted_snapshot = None
             if order == "restart_pending":
@@ -1630,6 +1647,16 @@ async def test_terminal_notice_uses_the_stored_outcome(card_case, state):
         assert "Nothing changed." not in text
 
 
+@pytest.mark.parametrize("card_case", ["private", None], indirect=True)
+async def test_an_unanswered_card_says_so_in_a_private_chat_only(card_case):
+    _, issued, server = card_case
+    row = issued.row.model_copy(update={"status": "expired", "finished_at": at(2)})
+    notice = _stored_notice(row, server)
+    private = row.evidence.source.private
+    assert (notice.lead == "Not answered in time.") is private
+    assert (notice.lead == "Expired") is not private
+
+
 async def _start_card_lease(card: RunningCard, *, ttl: int) -> Lease:
     row = card.issued.row
     source = row.evidence.source
@@ -1767,7 +1794,7 @@ async def test_restart_reconciles_held_card_beside_open_sibling(card_case, loss)
         )
         if loss == "lease_expires":
             assert "couldn't confirm" in _text(open_message.edit.await_args.kwargs["view"])
-            async with asyncio.timeout(4):
+            async with hang_limit("approval card work"):
                 polling = dict([await ticks.get(), await ticks.get()])
                 held_message.edit.assert_not_awaited()
                 assert (await card.stored()).status == "approved"
@@ -1819,7 +1846,7 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
         )
     else:
         card.transport.before_enable_ack = lambda view: card.press(_buttons(view)[0])
-        async with asyncio.timeout(4):
+        async with hang_limit("approval card work"):
             assert (await card.run()).allow
         active_view = card.transport.edits[0 if state in ("approved_buttons", "claim_ages") else -1]
     claimed = None
@@ -1928,7 +1955,7 @@ async def test_startup_closes_recent_cards_from_stored_message_ids(
         message.edit.assert_awaited_once()
         expected = "Approved." if state == "approved_buttons" else "Making the change…"
         assert expected in displayed()
-    async with asyncio.timeout(4):
+    async with hang_limit("approval card work"):
         if state in (
             "approved_claimed",
             "approved_buttons",
@@ -2045,7 +2072,7 @@ async def test_settlement_refresh_survives_disconnect_and_overlapping_retirement
 
     card.cards = RoomWriteApprovals(wait_for_poll=wait_for_poll)
     card.transport.before_enable_ack = lambda view: card.press(_buttons(view)[0])
-    async with asyncio.timeout(4):
+    async with hang_limit("approval card work"):
         approval = await card.run()
         assert approval.allow and approval.retire_unsent is not None
         claimed = await card.case.claimed()
@@ -2104,7 +2131,7 @@ async def test_private_card_is_answered_from_its_own_channel(card_case, answer_i
     card = RunningCard(card_case)
     ended = "This request has ended. Ask again."
 
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with hang_limit("approval card work"), asyncio.TaskGroup() as tasks:
         result = tasks.create_task(card.run())
         await card.ack.wait()
         [opening] = _texts(card.transport.edits[0])
@@ -2119,8 +2146,11 @@ async def test_private_card_is_answered_from_its_own_channel(card_case, answer_i
             ({"guild": 11}, ended),
         ]:
             click = await card.press(enabled[0], **route)
-            refusal = click.response.send_message.await_args.kwargs
-            assert refusal["ephemeral"] is True and expected in _text(refusal["view"])
+            if "guild" in route:
+                refusal = click.response.send_message.await_args.kwargs
+                assert refusal["ephemeral"] is True and expected in _text(refusal["view"])
+            else:  # in a private chat the refusal is a line on the pressed message
+                assert expected in click.edit_original_response.await_args.kwargs["content"]
             assert (await card.stored()).status == "pending"
         click = await card.press(enabled[answer_index])
         click.response.defer.assert_awaited_once()
@@ -2166,15 +2196,14 @@ async def test_startup_closes_an_open_private_card(card_case):
     assert "This request has ended." in _text(view) and not _buttons(view)
     click = card.transport.click(_buttons(active)[0])
     assert await restarted.handle_press(click)
-    assert "This request has ended. Ask again." in _text(
-        click.response.send_message.await_args.kwargs["view"]
-    )
+    edit = click.edit_original_response.await_args.kwargs
+    assert "This request has ended. Ask again." in edit["content"] and edit["view"] is None
     assert (await card.stored()).status == "pending"
 
 
 async def test_public_card_shows_a_heading_and_the_stored_requester_tag(card_case):
     card = RunningCard(card_case)
-    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+    async with hang_limit("approval card work"), asyncio.TaskGroup() as tasks:
         tasks.create_task(card.run())
         await card.ack.wait()
         view = card.transport.edits[-1]

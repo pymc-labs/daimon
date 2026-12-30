@@ -51,12 +51,15 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import GithubAppSettings, McpSettings
 from daimon.core.credential_env import (
     ENV_REQUIREMENT_PREFIX,
+    KEY_FILE_UNSPECIFIED,
+    GitHubKeyMode,
+    KeyFileChoice,
     github_repo_map_sha256,
     github_repo_script_sha256,
-    session_env_key,
     upload_env_and_mount,
     upload_git_identity_and_mount,
     upload_github_repo_helpers_and_mount,
+    withheld_keys,
 )
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ACCOUNT,
@@ -89,6 +92,7 @@ from daimon.core.github_app_session import (
     resolve_bot_identity,
     revoke_app_access,
 )
+from daimon.core.github_key_policy import legacy_delivery_github_name
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_hold import hold_key
 from daimon.core.mcp_identity import DmRoutineRelay, RelayBinding, SessionKind, identity_relay_urls
@@ -397,6 +401,7 @@ async def project_session_resources(
     legacy_memory_servers: tuple[str, ...] = (),
     mcp_settings: McpSettings | None = None,
     agent_github_app: GithubAppSettings | None = None,
+    github_mode: GitHubKeyMode = "app",
     hide_personal_for: uuid.UUID | None = None,
     requester_is_headless: bool = False,
     app_session_unmapped: bool = False,
@@ -436,9 +441,22 @@ async def project_session_resources(
     if caller_vault and account_id is None:
         raise ScopeViolation("source-preparation", "caller vault has no authorized account")
     async with session_factory() as session:
+        github = github_mode if app_mode else "keep"
         keys = await agent_files.list_agent_file_revisions(
             session, tenant_id=tenant_id, agent_id=agent_uuid
         )
+        withheld: set[str]
+        if github == "person":
+            withheld = withheld_keys(
+                await agent_files.list_agent_files(
+                    session, tenant_id=tenant_id, agent_id=agent_uuid
+                ),
+                github,
+            )
+        elif github == "app":
+            withheld = {key for key, _ in keys if legacy_delivery_github_name(key)}
+        else:
+            withheld = set()
         credentials = (
             await credential_store.list_credential_revisions(
                 session, tenant_id=tenant_id, agent_id=agent_uuid
@@ -520,7 +538,7 @@ async def project_session_resources(
     requirements: list[ResourceBinding] = []
     generations: list[tuple[str, dt.datetime]] = []
     for key, updated in keys:
-        if session_env_key(key, exclude_github=app_mode):
+        if key not in withheld:
             identity = f"{ENV_REQUIREMENT_PREFIX}{tenant_id}:{agent_uuid}:{key}"
             requirements.append(
                 ResourceBinding(
@@ -715,6 +733,7 @@ async def create_session(
     tenant_id: uuid.UUID | None = None,
     agent_uuid: uuid.UUID | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
+    key_file_decision: KeyFileChoice = KEY_FILE_UNSPECIFIED,
     fernet: MultiFernet | None = None,
     github_fallback_pat: str | None = None,
     github_app_id: str | None = None,
@@ -1224,6 +1243,7 @@ async def create_session(
                     tenant_id=tenant_id,
                     agent_id=agent_uuid,
                     exclude_github=app_mode,
+                    decision=key_file_decision,
                 )
                 if toolset.env_file
                 else None

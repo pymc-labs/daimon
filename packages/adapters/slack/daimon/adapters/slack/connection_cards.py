@@ -20,7 +20,7 @@ from daimon.adapters.slack.credential_submissions import post_ephemeral
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.posted_controls import edit_posted_card
 from daimon.adapters.slack.runtime import SlackRuntime
-from daimon.core.access_policy import DM_SCOPE_PREFIX
+from daimon.core.access_policy import real_thread_id
 from daimon.core.connections import chat_cards, connect
 from daimon.core.connections.chat_cards import CARD_PREFIX
 from daimon.core.connections.connect_card import key_note
@@ -44,12 +44,6 @@ log = structlog.get_logger(__name__)
 
 def is_run_card_action(action_id: str) -> bool:
     return action_id.startswith(CARD_PREFIX)
-
-
-def _thread_of(row: CredentialRequestRow) -> str | None:
-    """The thread a card sits in, which a /dm-me conversation's private scope is not."""
-    thread = row.origin_thread_id
-    return None if thread is None or thread.startswith(DM_SCOPE_PREFIX) else thread
 
 
 def _located(row: CredentialRequestRow, channel_id: str, message_ts: str) -> bool:
@@ -101,7 +95,7 @@ async def answer(
 ) -> None:
     """Press a connection's card as `user_id`, and show the presser the answer. The click was
     acknowledged before this runs, as the press may contact the server."""
-    thread = _thread_of(row)
+    thread = real_thread_id(row.origin_thread_id)
 
     async def say(text: str, *, error: bool = False) -> None:
         await post_ephemeral(

@@ -384,7 +384,7 @@ class Chat:
 
 
 @pytest.fixture
-async def chat(both: Both, read_setup: Any) -> AsyncIterator[Chat]:
+async def chat(both: Both, read_setup: Any, approval_card_work_budget: None) -> AsyncIterator[Chat]:
     """`both`, with the change listed too, and a session that has no server attached."""
     setup = read_setup
     tenant = setup.room.tenant_id

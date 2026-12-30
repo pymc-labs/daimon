@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime
 from functools import partial
 from time import time
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import aiohttp
 import anthropic
@@ -38,16 +38,18 @@ from daimon.core.agent_identity import (
 from daimon.core.authz import Subject, build_subject
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings
-from daimon.core.continuity.private_chats import dispatch_private_continuations
+from daimon.core.continuity.continuation import WATCH_REASONS
+from daimon.core.continuity.private_chats import PRIVATE_REASONS, dispatch_private_continuations
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.direct_messages import (
     DM_AGENT_REFUSED,
-    SEALED_SINCE_MESSAGE,
     ColdDmNotices,
     DirectMessageAccessRevoked,
+    DirectMessageMembershipUnknown,
     DirectMessageReply,
     admit_cold_dm,
     cold_dm_text,
+    files_unsent_message,
     is_sealed_slack_message,
     reply_to_dm_result,
     require_dm_delivery,
@@ -67,14 +69,18 @@ from daimon.core.dm_failures import report_dm_issue
 from daimon.core.dm_routing import DmChoose, DmDecision, DmRefused, DmStart, DmUnchecked, Route
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.handoff_context import TranscriptTurn
+from daimon.core.host_calls import wake_prefix
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
+from daimon.core.notice_facts import brief
+from daimon.core.slack_mrkdwn import escape_mrkdwn
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import DirectMessageRow, dm_enabled, get_conversation
 from daimon.core.stores.domain import Role, TaskContinuationRow
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.turn.admission import admit
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.mutation_gate import send_prefix
 from daimon.core.turn.steering import Attached
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.workspace_settings import set_dms
@@ -138,7 +144,9 @@ def _error_message(exc: Exception, *, settings: Settings, team_id: str) -> str:
     other failure gets its cause lines and a Ref, never the exception's text.
     """
     if isinstance(exc, DirectMessageAccessRevoked) and exc.reason == "source_sealed":
-        return SEALED_SINCE_MESSAGE
+        return str(exc)
+    if isinstance(exc, DirectMessageMembershipUnknown):
+        return files_unsent_message("this workspace")
     if isinstance(exc, SlackApiError):
         code = exc.response.get("error")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # SlackApiError.response is untyped
         if code in _SCOPE_ERRORS:
@@ -170,8 +178,9 @@ async def _live_role(
         or user.get("is_bot")
         or user.get("is_stranger")
     ):
-        raise UserFacingError(
-            "Only current members of this workspace can use its DM conversations."
+        raise DirectMessageAccessRevoked(
+            "not_a_member",
+            message="Only current members of this workspace can use its DM conversations.",
         )
     return (
         Role.ADMIN
@@ -680,6 +689,11 @@ def _sent_at(message_id: str) -> datetime | None:
         return None
 
 
+#: A finished job is not read out in a Slack direct message, and a timer or a watch is no answer
+#: to the person: those stay with the general dispatcher.
+_NEXT_TURN: Final = PRIVATE_REASONS.difference(("job_finished",), WATCH_REASONS)
+
+
 async def go_on_in_private(
     runtime: SlackRuntime,
     client: AsyncWebClient,
@@ -688,7 +702,7 @@ async def go_on_in_private(
     team_id: str,
     scope_id: str,
 ) -> None:
-    """Run what an answered request card lets go on in the private chat `scope_id`."""
+    """Run the queued work of the private chat `scope_id` that is its next turn."""
 
     async def run_turn(row: TaskContinuationRow, chat: DirectMessageRow, seed: str) -> None:
         user_id = chat.external_user_id
@@ -700,7 +714,20 @@ async def go_on_in_private(
         )
         key = (team_id, chat.channel_id, user_id)
         answer = _answerer(runtime, client, chat, key, groups=groups, thread={}, continues=row)
-        await answer([{"ts": str(row.idempotency_key), "text": seed}])
+        prefix = (
+            wake_prefix(
+                runtime.sessionmaker,
+                runtime.settings.mcp,
+                tenant_id=tenant_id,
+                platform="slack",
+                thread_id=scope_id,
+                target_ma_agent_id=row.target_ma_agent_id,
+            )
+            if row.reason == "confirmed_call"
+            else None
+        )
+        async with send_prefix(prefix):
+            await answer([{"ts": str(row.idempotency_key), "text": seed}])
 
     async def tell(row: TaskContinuationRow, text: str) -> None:
         await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
@@ -717,7 +744,26 @@ async def go_on_in_private(
         sent_at=_sent_at,
         tell=tell,
         dispatch_errors=(SlackApiError,),
+        reasons=_NEXT_TURN,
     )
+
+
+async def tell_lapsed_reminders(
+    client: AsyncWebClient, rows: Iterable[TaskContinuationRow]
+) -> None:
+    """Say which reminders came due after their conversation was replaced: they ran nowhere."""
+    for row in rows:
+        if row.reason != "timer" or row.requested_work is None:
+            continue
+        text = (
+            "A reminder from an earlier conversation is due:\n"
+            f"“{escape_mrkdwn(brief(row.requested_work, 300))}”"
+            "\n\nAsk Daimon here if you still want it done."
+        )
+        with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
+            await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
+                channel=row.parent_channel_id, **notice_fields(text, neutral=True)
+            )
 
 
 async def _post_answer(
@@ -752,13 +798,34 @@ async def _deliver_files(
     """Send the files the turn saved to the private chat, rechecking access before each."""
     if reply.outputs is None:
         return
+    person = reply.conversation.external_user_id
+    told = False
+
+    async def live_groups() -> frozenset[str]:
+        """The groups of the person, whom Slack still lists as a member."""
+        try:
+            await _live_role(client, user_id=person, team_id=team_id)
+        except (SlackApiError, aiohttp.ClientError, TimeoutError) as exc:
+            raise DirectMessageMembershipUnknown from exc
+        groups = await lookup_dm_groups(
+            runtime.sessionmaker,
+            tenant_id=reply.conversation.tenant_id,
+            user_id=person,
+            groups=user_group_lookup(runtime, client, team_id=team_id),
+        )
+        if groups is None:
+            raise DirectMessageMembershipUnknown
+        return groups
 
     async def may_post() -> bool:
+        nonlocal told
         try:
-            await require_dm_delivery(runtime.turn_deps, reply)
+            await require_dm_delivery(runtime.turn_deps, reply, member_groups=await live_groups())
         except DirectMessageAccessRevoked as exc:
             log.info("slack.dm.output_suppressed", reason=exc.reason)
-            if exc.reason == "source_sealed":
+            unknown = isinstance(exc, DirectMessageMembershipUnknown)
+            if (unknown or exc.reason == "source_sealed") and not told:
+                told = True
                 await _tell_failure(
                     runtime, client, exc, team_id=team_id, channel_id=channel_id, thread=thread
                 )

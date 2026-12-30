@@ -10,7 +10,11 @@ from typing import Any
 
 import httpx
 import pytest
-from daimon.adapters.cli.commands.mcp_signed_pairs import show_pairs, signed_pairs
+from daimon.adapters.cli.commands.mcp_signed_pairs import (
+    show_pairs,
+    signed_pairs,
+    signed_pairs_for_agent,
+)
 from daimon.adapters.cli.runtime import CliRuntime
 from daimon.core.config import (
     AnthropicSettings,
@@ -20,6 +24,8 @@ from daimon.core.config import (
     Settings,
     SignedIdentityServer,
 )
+from daimon.core.db import read_only_snapshot
+from daimon.core.defaults.ma_index import list_agents_by_tenants
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_MANAGED,
     MA_METADATA_KEY_NAME,
@@ -28,7 +34,9 @@ from daimon.core.defaults.metadata import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.agent_backends import put_revision
+from daimon.core.stores.agent_backends import put_revision, revision_view
+from daimon.core.stores.domain import AgentBackendRevision
+from daimon.core.stores.tenants import list_tenants_by_platform
 from daimon.testing.factories import make_tenant
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -190,6 +198,50 @@ async def test_every_pair_is_listed_with_why_it_opens_or_not(
     assert writer.agent_id == "agent_Writer"
     assert {r.method for r in seen} == {"GET"}, "it only reads"
     assert {r.url.host for r in seen} == {"api.anthropic.com"}, "no signed server is asked"
+
+
+async def test_one_agent_reader_agrees_with_the_existing_inventory(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    rt, _ = await _runtime(schema_sessionmaker)
+    all_pairs = await signed_pairs(rt)
+    tenant = (await list_tenants_by_platform(rt.sessionmaker))[0]
+    agents = await list_agents_by_tenants(
+        rt.anthropic, tenant_ids=[tenant.id], records=rt.sessionmaker
+    )
+    for agent in agents[tenant.id]:
+        assert await signed_pairs_for_agent(rt, tenant, agent) == [
+            pair for pair in all_pairs if pair.agent_id == agent.id
+        ]
+
+
+async def test_one_agent_reader_uses_the_callers_snapshot_and_revision_view(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    rt, _ = await _runtime(schema_sessionmaker)
+    tenant = (await list_tenants_by_platform(rt.sessionmaker))[0]
+    agents = await list_agents_by_tenants(
+        rt.anthropic, tenant_ids=[tenant.id], records=rt.sessionmaker
+    )
+    agent = next(agent for agent in agents[tenant.id] if agent.name == "Researcher")
+    proposed = AgentBackendRevision(
+        tenant_id=tenant.id,
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.id),
+        local=2,
+        backend="gemini",
+        agent_name=agent.name,
+        digest="1" * 64,
+        previous_local=1,
+        preview_digest="1" * 64,
+        created_at=dt.datetime.now(dt.UTC),
+    )
+    async with read_only_snapshot(rt.sessionmaker) as session:
+        before = await signed_pairs_for_agent(rt, tenant, agent, session=session)
+        async with revision_view(session, proposed):
+            after = await signed_pairs_for_agent(rt, tenant, agent, session=session)
+    assert {pair.answers_on for pair in before} == {"openai"}
+    assert {pair.answers_on for pair in after} == {"gemini"}
+    assert [pair.closed for pair in after] == [pair.closed for pair in before]
 
 
 async def test_nothing_opens_while_the_connector_relay_is_off(

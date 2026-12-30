@@ -1301,6 +1301,7 @@ def _capability(
     binds: Binding = "session_mutable",
     default: Literal["on", "off"] = "on",
     authority: Authority = _SETTINGS,
+    platforms: frozenset[str] = EVERY_PLATFORM,
 ) -> FeatureSpec:
     """A capability that is On unless a tier turns it Off (Off until one turns it On, for
     `default="off"`); off, the session is not offered its tools (`CAPABILITY_TOOLS`) and what
@@ -1316,7 +1317,7 @@ def _capability(
         binds=binds,
         doc=doc,
         page=page,
-        platforms=EVERY_PLATFORM,
+        platforms=platforms,
         requires=requires,
         authority=authority,
         legacy_env=legacy_env,
@@ -1614,7 +1615,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _staged(
         "github_user_access",
         "Personal GitHub access",
-        "Each request gets only the repositories the asking person's own GitHub account can reach.",
+        "Each request gets repositories the person's GitHub account can reach. Not in use yet.",
         page="github-person-access.md#limit-each-person-to-their-own-github-access",
         category="guardrails",
         tiers=("deployment", "workspace", "agent"),
@@ -1657,6 +1658,16 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "Mention runs.",
         page="workflows-advanced.md#mentions",
         tiers=("deployment", "workspace"),
+        binds="turn",
+        authority=_SERVER_ADMIN,
+    ),
+    _capability(
+        "workflow_messages",
+        "Workflow messages",
+        "Message runs.",
+        page="workflows-advanced.md#messages",
+        tiers=("deployment", "workspace"),
+        platforms=_DISCORD,
         binds="turn",
         authority=_SERVER_ADMIN,
     ),

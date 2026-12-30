@@ -14,14 +14,12 @@ The card is a components-v2 `LayoutView`, which is why nothing here sends
 is the one and only ping in a request's whole lifecycle — every later edit
 goes out with mentions suppressed.
 
-Reuses `_send_message_impl`'s exact require/resolve/permission-check order
-(`tools/discord/_send.py`) rather than re-implementing any of it, so posting
-a credential card carries the same channel-visibility discipline as
-`send_message`.
+Where it may go is `_card_place`'s to say.
 """
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime
 from typing import cast
 
@@ -29,24 +27,15 @@ import discord
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools.discord._card_place import card_place
 from daimon.adapters.mcp.tools.discord._client import (
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
     _require_discord_identity,  # pyright: ignore[reportPrivateUsage]
-    _require_guild_channel,  # pyright: ignore[reportPrivateUsage]
-    _require_guild_id,  # pyright: ignore[reportPrivateUsage]
-    _resolve_channel,  # pyright: ignore[reportPrivateUsage]
-    _resolve_member,  # pyright: ignore[reportPrivateUsage]
     rest_client,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.discord._posted_card import build_card_view
-from daimon.adapters.mcp.tools.discord._visibility import (
-    _check_send_permission,  # pyright: ignore[reportPrivateUsage]
-    _check_thread_view,  # pyright: ignore[reportPrivateUsage]
-    _ensure_thread_parent_cached,  # pyright: ignore[reportPrivateUsage]
-    _require_discord_channel_writable,  # pyright: ignore[reportPrivateUsage]
-)
 from daimon.core.authz import Place
-from daimon.core.connections.connect_card import CONNECT_KINDS, Shown
+from daimon.core.connections.connect_card import Shown
 from daimon.core.continuity.messages import ConfigurationChange
 from daimon.core.credential_requests import (
     CredentialRequestKind,
@@ -54,9 +43,18 @@ from daimon.core.credential_requests import (
     split_skill_repo_target,
 )
 from daimon.core.github_repo_auth import normalize_owner_repo
-from daimon.core.posted_controls import CardKind, CardState, RefusalReason, build_posted_card
+from daimon.core.posted_controls import (
+    CardKind,
+    CardState,
+    RefusalReason,
+    build_posted_card,
+    dm_card,
+)
+from daimon.core.stores.direct_messages import is_dm_thread
 from daimon.core.stores.domain import CredentialRequestRow
+from daimon.core.stores.tenants import get_tenant
 from fastmcp.exceptions import ToolError
+from sqlalchemy.exc import SQLAlchemyError
 
 _log = structlog.get_logger()
 
@@ -105,7 +103,6 @@ async def _post_credential_button_impl(  # pyright: ignore[reportUnusedFunction]
     `build_posted_card` raises for a request that arrives without it.
     """
     requester_id = _require_discord_identity(auth)
-    guild_id = _require_guild_id(auth)
     bot_token = _require_bot_token(runtime)
 
     card = build_posted_card(
@@ -121,31 +118,14 @@ async def _post_credential_button_impl(  # pyright: ignore[reportUnusedFunction]
         branch=branch,
         shown=None if shown is None else shown.model_dump(mode="json"),
     )
-    view = build_card_view(card)
-
-    mentions = discord.AllowedMentions(users=True, everyone=False, roles=False, replied_user=False)
     async with rest_client(bot_token) as c:
-        _, member = await _resolve_member(c, guild_id, requester_id)
-        raw_channel = await _resolve_channel(c, channel_id)
-        if isinstance(raw_channel, discord.DMChannel) and kind in CONNECT_KINDS:
-            # The chat between the requester and the bot: nobody else is in it to see the card.
-            if raw_channel.recipient is None or str(raw_channel.recipient.id) != requester_id:
-                raise ToolError("this private chat is not the requester's")
-            try:
-                return str((await raw_channel.send(view=view, allowed_mentions=mentions)).id)
-            except discord.HTTPException as err:
-                raise ToolError("could not post in the private chat") from err
-        channel = _require_guild_channel(raw_channel, guild_id)
-        if isinstance(channel, discord.Thread):
-            # Thread.permissions_for needs the parent in the guild cache;
-            # the per-call REST client starts with an empty one.
-            await _ensure_thread_parent_cached(channel)
-            await _check_thread_view(c, channel, member, requester_id)
-        _check_send_permission(channel, member)
-        await _require_discord_channel_writable(runtime, auth, channel, origin=origin)
-        if not isinstance(channel, discord.abc.Messageable):
-            raise ToolError("channel does not support sending messages")
-        sent = await channel.send(view=view, allowed_mentions=mentions)
+        place = await card_place(c, runtime, auth, channel_id=channel_id, origin=origin)
+        sent = await place.send(
+            view=build_card_view(place.shown(card)),
+            allowed_mentions=discord.AllowedMentions(
+                users=True, everyone=False, roles=False, replied_user=False
+            ),
+        )
         return str(sent.id)
 
 
@@ -159,12 +139,12 @@ async def edit_card_state(
 ) -> None:
     """Edit one card into `state` from the mcp process. Never raises.
 
-    The OAuth callback lands here rather than in the bot process, so the
-    card's final state has to be written from this side. Same feedback-only
-    contract as `edit_card_replaced`: the durable outcome is already recorded
-    when this runs, so a process with no Discord bot token (the mcp service
-    can be deployed without one) or an unreachable message only costs the
-    card its final words.
+    The OAuth callback lands here rather than in the bot process, and so does a request that
+    a newer form of the same person, thread and agent replaced. The durable outcome is already
+    recorded when this runs, so a process with no Discord bot token (the mcp service can be
+    deployed without one) or an unreachable message only costs the card its final words.
+
+    A row with no thread or message id never had a card to edit.
     """
     card_channel = discord_card_channel(row)
     if card_channel is None or row.posted_message_id is None:
@@ -182,50 +162,29 @@ async def edit_card_state(
         refusal=refusal,
         shown=row.shown,
     )
-    view = build_card_view(card)
     try:
         async with rest_client(_require_bot_token(runtime)) as c:
+            if is_dm_thread("discord", row.origin_thread_id or ""):
+                card = dm_card(card, await _server_name(c, runtime, row.tenant_id))
             message = c.get_partial_messageable(int(card_channel)).get_partial_message(
                 int(row.posted_message_id)
             )
-            await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
-    except (ToolError, ValueError, discord.DiscordException) as err:
+            await message.edit(
+                view=build_card_view(card), allowed_mentions=discord.AllowedMentions.none()
+            )
+    except (ToolError, ValueError, SQLAlchemyError, discord.DiscordException) as err:
         _log.warning(
             "posted_card.edit_failed", err_type=type(err).__name__, kind=row.kind, state=state
         )
 
 
-async def edit_card_replaced(runtime: McpRuntime, *, row: CredentialRequestRow) -> None:
-    """Edit one retired card into the `replaced` state. Never raises.
-
-    Runs right after a newer form for the same person, thread and agent was
-    posted, so the older card stops offering a button nobody should press.
-    The row is already spent by then: a card that cannot be edited (message
-    deleted, thread archived, permissions lost) costs feedback, not
-    correctness, so a Discord refusal is logged and the mint continues.
-
-    A row with no thread or message id never had a card to edit.
-    """
-    card_channel = discord_card_channel(row)
-    if card_channel is None or row.posted_message_id is None:
-        return
-    card = build_posted_card(
-        kind=cast("CardKind", row.kind),
-        state="replaced",
-        agent_name=row.target_name or "the agent",
-        responder_name=row.responder_name or "Daimon",
-        target=row.target,
-        requester_platform_user_id=row.requester_platform_user_id,
-        expires_at=row.expires_at,
-        token=row.token,
-        shown=row.shown,
-    )
-    view = build_card_view(card)
-    async with rest_client(_require_bot_token(runtime)) as c:
-        message = c.get_partial_messageable(int(card_channel)).get_partial_message(
-            int(row.posted_message_id)
-        )
-        try:
-            await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
-        except discord.HTTPException as err:
-            _log.warning("posted_card.replace_failed", err_type=type(err).__name__, kind=row.kind)
+async def _server_name(c: discord.Client, runtime: McpRuntime, tenant_id: uuid.UUID) -> str | None:
+    """The server a card in a direct message is from; None when Discord does not say."""
+    async with runtime.session_factory() as session:
+        tenant = await get_tenant(session, tenant_id)
+    if tenant is None:
+        return None
+    try:
+        return (await c.fetch_guild(int(tenant.external_id))).name
+    except discord.HTTPException:
+        return None

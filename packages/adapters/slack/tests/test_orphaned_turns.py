@@ -627,13 +627,21 @@ async def test_a_delivered_answer_stays_when_the_provider_does_not_answer(
     assert await list_orphaned_turns(db_session, platform="slack") == []
 
 
+@pytest.mark.parametrize("thread_id", ["1000.1", "dm:1b4e"], ids=["thread", "private-chat"])
 async def test_a_finished_answer_takes_the_place_of_a_working_card(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
+    thread_id: str,
 ) -> None:
     fernet_key = Fernet.generate_key().decode()
-    await _seed_orphan(db_session_factory, fernet_key, team_id="T_FINISHED", message_id="2222.2")
+    await _seed_orphan(
+        db_session_factory,
+        fernet_key,
+        team_id="T_FINISHED",
+        thread_id=thread_id,
+        message_id="2222.2",
+    )
     fake_slack_web_client.mock.clear()
     _show_card(fake_slack_web_client.mock, "2222.2", working=True)
     fake_slack_web_client.mock.post(  # pyright: ignore[reportUnknownMemberType]

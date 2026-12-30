@@ -532,14 +532,14 @@ async def skip_thread_wakes(
     thread: WakeThread,
     reason: str,
     now: datetime,
-) -> int:
-    """Settle every due wake in a thread the adapter can no longer reach.
+) -> list[TaskContinuationRow]:
+    """Settle every due wake in a thread the adapter can no longer reach; the settled rows.
 
     For a thread that is gone or forbidden — not for a transient platform
     error, which should leave the rows for the next poll. Each row is claimed
     first, so a row another process is running is left alone.
     """
-    skipped = 0
+    skipped: list[TaskContinuationRow] = []
     for row in await list_dispatchable_wakes(
         sessionmaker,
         tenant_id=thread.tenant_id,
@@ -553,7 +553,7 @@ async def skip_thread_wakes(
         if await settle_wake(
             sessionmaker, claim, status="skipped", now=now, skip_reason=reason, row=row
         ):
-            skipped += 1
+            skipped.append(row)
     return skipped
 
 

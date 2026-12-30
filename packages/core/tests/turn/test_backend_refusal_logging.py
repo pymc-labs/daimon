@@ -284,7 +284,7 @@ def test_an_upstream_failure_is_busy_only_when_a_retry_can_clear_it(cause, busy)
 
 
 def _raised_names() -> set[str]:
-    """Every literal name our code raises: `.unsupported("x")`, `UnsupportedCapability(("x",)`."""
+    """Every literal name our code raises: `.missing_capability_error("x")`, `UnsupportedCapability(("x",)`."""
     import ast
     from pathlib import Path
 
@@ -297,7 +297,9 @@ def _raised_names() -> set[str]:
                     continue
                 func, arg = node.func, node.args[0]
                 called = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-                if called in ("unsupported", "_unsupported") and isinstance(arg, ast.Constant):
+                if called in ("missing_capability_error", "_unsupported") and isinstance(
+                    arg, ast.Constant
+                ):
                     names.add(arg.value)
                 elif called == "UnsupportedCapability" and isinstance(arg, ast.Tuple):
                     names |= {e.value for e in arg.elts if isinstance(e, ast.Constant)}

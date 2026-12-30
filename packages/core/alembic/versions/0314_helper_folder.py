@@ -13,8 +13,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0312_helper_folder"
-down_revision: str | None = "0311_github_person_request"
+revision: str = "0314_helper_folder"
+down_revision: str | None = "0313_workflow_message_trigger"
 branch_labels: str | None = None
 depends_on: str | None = None
 

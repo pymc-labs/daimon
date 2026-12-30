@@ -256,9 +256,7 @@ async def test_a_handoff_notifies_once_when_membership_attempts_are_exhausted(
             assert notices == []
             assert (row.status, row.available_at) == ("pending", None)
         else:
-            assert notices == [
-                "Server membership is temporarily unavailable.\n\nTry again in a minute."
-            ]
+            assert notices == ["I couldn't check your access just now.\n\nTry again in a minute."]
     assert (row.status, row.skip_reason) == ("skipped", "admission_denied:membership_unavailable")
     assert await _dispatch(db_session_factory, caller, run=denial) == ([], [])
 

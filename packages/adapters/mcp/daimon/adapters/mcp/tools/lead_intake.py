@@ -981,13 +981,14 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def lead_intake_read_source(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, message_id: str = "", step: UUID | None = None, mail: str | None = None
     ) -> VerifiedSource:
-        """Read attachment-free original Gmail text for an unexpired discovered message.
+        """Read original Gmail text and attachment names and kinds for a discovered message.
 
         In a routine, run resume to discover mail, read each source here, then
         classify and submit its message id. A workflow's step reads only the mail it
         decides: give `step`, the step id its brief names, and `mail`, the mail its item
         names, then decide it with lead_intake_decide.
-        The result names the sender and subject. Uses the configured tenant mailbox;
+        Attachment content is never read. The result names the sender and subject.
+        Uses the configured tenant mailbox;
         credentials never enter the result. Does not post, archive or change CRM.
         Readers are those of the sales channel configured now.
         """

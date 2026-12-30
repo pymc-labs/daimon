@@ -38,6 +38,7 @@ from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.credential_env import ENV_REQUIREMENT_PREFIX
 from daimon.core.db import allow_provider_lock_wait
 from daimon.core.errors import DaimonError
+from daimon.core.features.staged import github_person_on
 from daimon.core.finer_drops import FINER_DROPS, kept_environment, sandbox_losses
 from daimon.core.host_web_fetch import WEB_FETCH_TOOL
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
@@ -484,6 +485,7 @@ async def capture_preparation_source(
         asks_before_publishing=request.admission.asks_before_publishing,
         mcp_settings=request.deps.mcp,
         agent_github_app=request.deps.agent_github_app,
+        github_mode=("person" if github_person_on(request.admission.features) else "app"),
         hide_personal_for=request.admission.shared_owner,
         slack_turn_context_id=request.admission.slack_turn_context_id,
         # A held turn captures its channel's store only, shared thread or not.

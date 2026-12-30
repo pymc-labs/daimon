@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import uuid
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,7 +14,7 @@ from daimon.adapters.discord.privacy_panel.cascade import (
 )
 from daimon.adapters.discord.privacy_panel.state import PurgePreviewRow
 
-from .conftest import TENANT_ID, _find_button, _make_preview, _make_runtime
+from .conftest import _find_button, _make_panel, _make_preview
 
 
 def _text_displays(container: discord.ui.Container[discord.ui.LayoutView]) -> list[str]:
@@ -28,17 +27,11 @@ def _joined_text(container: discord.ui.Container[discord.ui.LayoutView]) -> str:
 
 
 def _make_view(**overrides: Any) -> CascadePreviewView:
-    base: dict[str, Any] = {
-        "runtime": _make_runtime(),
-        "tenant_id": TENANT_ID,
-        "account_id": uuid.uuid4(),
-        "allowed_user_id": 111,
-        "user_name": "carlos",
-        "preview": _make_preview(),
-        "scope": ("First scope line.", "Second scope line."),
-    }
-    base.update(overrides)
-    return CascadePreviewView(**base)
+    return CascadePreviewView(
+        _make_panel(**overrides),
+        preview=_make_preview(),
+        scope=("First scope line.", "Second scope line."),
+    )
 
 
 def test_cascade_view_has_confirm_and_cancel_only() -> None:
@@ -67,7 +60,7 @@ def test_cascade_view_cancel_is_secondary_style() -> None:
 
 async def test_cascade_interaction_check_rejects_non_invoker() -> None:
     """T-29-05: cascade view also enforces invoker gate."""
-    view = _make_view(allowed_user_id=111)
+    view = _make_view(user_id=111)
     interaction = MagicMock()
     interaction.user.id = 222
     interaction.response.send_message = AsyncMock()

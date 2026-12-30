@@ -4121,3 +4121,32 @@ async def test_an_answer_never_pings_a_bot_that_asked() -> None:
     assert await lc._requester_opted_out() is True  # pyright: ignore[reportPrivateUsage]
     lc._trigger_message = types.SimpleNamespace(author=types.SimpleNamespace(bot=False))  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
     assert await lc._requester_opted_out() is False, "a person is pinged"  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_a_card_closed_for_a_restart_runs_its_hook_only_once_it_is_closed(
+    close_fails: bool,
+) -> None:
+    """The hook retires the turn's record; a card that could not be closed must keep it."""
+    order: list[str] = []
+
+    async def edit(*_args: Any, **kwargs: Any) -> None:
+        if _shown(kwargs).startswith("### Daimon restarted"):
+            if close_fails:
+                raise discord.HTTPException(MagicMock(status=500), "down")
+            order.append("closed")
+
+    async def after() -> None:
+        order.append("after")
+
+    lc = DiscordTurnLifecycle(
+        send=AsyncMock(return_value=_SENTINEL_REF),
+        edit=edit,
+        agent_name="test",
+        model_id="m",
+        cancel_view=_stop_view(),
+    )
+    await lc.post_initial()
+    lc.close_after_restart(after=after)
+    assert await lifecycle_module.drain_retained_card_tasks(0.5) == 0
+    assert order == ([] if close_fails else ["closed", "after"])

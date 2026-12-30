@@ -8,22 +8,38 @@ personal chat routes by the same grants and follows the same DM settings. Only D
 runs a watch's fire in a DM, so a callback watch made in a Slack DM is refused.
 A Discord DM can reach several servers, so a card there names the one answering and
 offers another; a Slack or Teams DM belongs to one workspace, so it has no such card.
+A reminder outlives the conversation it was set in: Discord runs it as a fresh private
+turn, and Slack, which has no such turn, says what it was for.
 No database -- this is a scope check.
 """
 
 from __future__ import annotations
 
+import inspect
 import uuid
 from pathlib import Path
 
 import pytest
 import yaml
 from daimon.core.continuity.continuation import ContinuationRequest
+from daimon.core.door_routine import decide_private_read
 from daimon.core.features.registry import FEATURES
 from daimon.core.slack_oauth import SLACK_BOT_SCOPES
 from daimon.core.stores.watches import require_delivery
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# Claude's proven private DM job may read personal Google data. Hosted DM jobs refuse
+# that path until their private-job proof is implemented; the real-row refusal is in
+# packages/core/tests/test_door_routine_hosted.py.
+HOSTED_DM_PERSONAL_GOOGLE_GAP = "hosted DM jobs refuse personal Google reads"
+
+
+def test_hosted_dm_personal_google_difference_is_explicit() -> None:
+    source = inspect.getsource(decide_private_read)
+    assert HOSTED_DM_PERSONAL_GOOGLE_GAP
+    assert "credential.provider != MANAGED_AGENTS.provider" in source
+    assert "REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE" in source
 
 
 def test_slack_dm_groups_when_listed_then_need_the_user_groups_scope() -> None:
@@ -46,14 +62,22 @@ def test_teams_personal_chats_when_routed_then_follow_the_dm_settings() -> None:
         assert FEATURES[key].on_platform("teams"), f"{key} applies to a personal chat"
 
 
-def test_the_who_is_answering_card_when_a_dm_can_reach_several_servers_then_discord_only() -> None:
+def _platforms_with(name: str) -> set[str]:
     adapters = REPO_ROOT / "packages/adapters"
-    shown_by = {
+    return {
         path.relative_to(adapters).parts[0]
         for path in adapters.glob("*/daimon/**/*.py")
-        if "reminder_due" in path.read_text()
+        if name in path.read_text()
     }
-    assert shown_by == {"discord"}
+
+
+def test_the_who_is_answering_card_when_a_dm_can_reach_several_servers_then_discord_only() -> None:
+    assert _platforms_with("reminder_due") == {"discord"}
+
+
+def test_a_reminder_of_a_replaced_conversation_when_due_then_runs_or_is_told() -> None:
+    assert _platforms_with("run_dm_timer") == {"discord"}
+    assert _platforms_with("tell_lapsed_reminders") == {"slack"}
 
 
 def test_watches_when_made_in_a_dm_then_report_there_on_discord_only() -> None:

@@ -523,6 +523,72 @@ async def test_create_session_mounts_env_resource_when_agent_has_secrets(
     )
 
 
+@pytest.mark.parametrize("first_mode", ("on", "off"))
+@pytest.mark.usefixtures("empty_app_vault")
+async def test_session_creation_uses_the_decided_file_when_the_switch_changes(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    first_mode: str,
+) -> None:
+    from daimon.core.credential_env import agent_key_file
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+
+    tenant = await make_tenant(db_session)
+    agent_uuid = uuid.uuid4()
+    await new_agent_file(db_session, tenant, agent_id=agent_uuid, key="GH_PAT", content="saved")
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value=first_mode,
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    decided = await agent_key_file(
+        db_session_factory, tenant_id=tenant.id, agent_id=agent_uuid, exclude_github=True
+    )
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="off" if first_mode == "on" else "on",
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    bodies: list[dict[str, Any]] = []
+    uploaded: list[bytes] = []
+    handler = _files_and_session_handler(
+        file_id="file_decided", session_id="sess_decided", session_create_bodies=bodies
+    )
+
+    def observe(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/files":
+            uploaded.append(request.content)
+        return handler(request)
+
+    await create_session(
+        build_fake_anthropic_http(observe),
+        agent=_make_agent(anthropic_id="ag_decided"),
+        environment=_make_env(anthropic_id="env_decided"),
+        tenant_id=tenant.id,
+        agent_uuid=agent_uuid,
+        session_factory=db_session_factory,
+        key_file_decision=decided,
+        tool_safety=OPEN_TOOL_SAFETY,
+    )
+    resources = _without_memory_resource(bodies[0].get("resources"))
+    if decided is None:
+        assert resources == [] and uploaded == []
+    else:
+        assert resources == [{"type": "file", "file_id": "file_decided", "mount_path": ".env"}]
+        assert len(uploaded) == 1 and decided.body in uploaded[0]
+
+
 @pytest.mark.usefixtures("empty_app_vault")
 async def test_create_session_omits_resources_when_agent_has_no_secrets(
     db_session: AsyncSession,
@@ -2657,15 +2723,21 @@ async def test_source_projection_refuses_changed_source_before_database_or_nativ
         )
 
 
+@pytest.mark.parametrize("mode", ("off", "shadow"))
 async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
-    db_preflight, db_committing_engine, monkeypatch
+    db_preflight, db_committing_engine, monkeypatch, mode: str
 ):
+    import inspect
+
     from daimon.core.channel_backend import load_backend_agent
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.mux_backend import resource_scope
     from daimon.core.sessions import project_session_resources
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
     from daimon.testing.db import require_owned_sessionmaker
     from mux.testing.drivers.anthropic.ma_transport import ScriptedTransport
+    from sqlalchemy import event, text
 
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     require_owned_sessionmaker(sessions)
@@ -2676,6 +2748,30 @@ async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
         identity = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.id)
         await new_agent_file(
             db, tenant, agent_id=identity, key="SOURCE_KEY", content="private-env-value"
+        )
+        await new_agent_file(db, tenant, agent_id=identity, key="gh_pat", content="older-token")
+        await db.execute(
+            text("""
+            INSERT INTO agent_files (tenant_id, agent_id, key, content)
+            VALUES (:tenant, :agent, 'gh_token', 'old')
+        """),
+            {"tenant": tenant.id, "agent": identity},
+        )
+        await db.execute(
+            text("""
+            INSERT INTO agent_files (tenant_id, agent_id, key, content)
+            VALUES (:tenant, :agent, 'GH_TOKEN', 'old')
+        """),
+            {"tenant": tenant.id, "agent": identity},
+        )
+        await set_feature_value(
+            db,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value=mode,
+            set_by=None,
+            surface="cli",
         )
         credential = await upsert_credential(
             db,
@@ -2694,7 +2790,57 @@ async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
         source = await load_backend_agent(
             client, sessions, tenant_id=tenant.id, agent_name="source", actual_agent=agent
         )
-        projected = await project_session_resources(
+        statements: list[str] = []
+
+        def record_sql(_conn, _cursor, statement, _params, _context, _many):
+            statements.append(statement)
+
+        event.listen(db_committing_engine.sync_engine, "before_cursor_execute", record_sql)
+        try:
+            projected = await project_session_resources(
+                source,
+                agent=agent,
+                environment=ma_environment(tenant_id=str(tenant.id)),
+                session_factory=sessions,
+                tenant_id=tenant.id,
+                agent_uuid=identity,
+                account_id=account.id,
+                resource_scope=resource_scope(tenant_id=str(tenant.id), account_id=str(account.id)),
+                memory_read_only=True,
+                fernet=build_multifernet((Fernet.generate_key().decode(),)),
+                mcp_settings=McpSettings(
+                    public_url=HttpUrl("https://mcp.example.test/mcp"),
+                    jwt_secret=SecretStr("test-jwt"),
+                ),
+                tool_safety=OPEN_TOOL_SAFETY,
+            )
+        finally:
+            event.remove(db_committing_engine.sync_engine, "before_cursor_execute", record_sql)
+    assert not any("agent_files.content" in sql for sql in statements)
+    assert "key_mode(" not in inspect.getsource(project_session_resources), (
+        "the projection must use its prepared mode without querying the switch again"
+    )
+    assert {
+        resource.credential_ref
+        for resource in projected.resource_requirements
+        if resource.credential_ref is not None
+    } == {
+        f"agent-env:{tenant.id}:{identity}:SOURCE_KEY",
+        f"agent-env:{tenant.id}:{identity}:gh_pat",
+        f"agent-env:{tenant.id}:{identity}:gh_token",
+        f"agent-mcp:{credential.id}",
+        f"caller-mcp:{tenant.id}:{account.id}:{identity}",
+    }
+    assert projected.repository_sources == ()
+    assert len(projected.resource_generations) == 4
+    for output in (repr(projected), projected.model_dump_json()):
+        assert "private-env-value" not in output and "private-ciphertext" not in output
+        assert "owned-repo-credential" not in output and "SOURCE_KEY" not in output
+    assert not transport.requests and not transport.violations
+
+    monkeypatch.undo()
+    async with transport.client() as client:
+        personal = await project_session_resources(
             source,
             agent=agent,
             environment=ma_environment(tenant_id=str(tenant.id)),
@@ -2704,27 +2850,97 @@ async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
             account_id=account.id,
             resource_scope=resource_scope(tenant_id=str(tenant.id), account_id=str(account.id)),
             memory_read_only=True,
-            fernet=build_multifernet((Fernet.generate_key().decode(),)),
-            mcp_settings=McpSettings(
-                public_url=HttpUrl("https://mcp.example.test/mcp"), jwt_secret=SecretStr("test-jwt")
-            ),
             tool_safety=OPEN_TOOL_SAFETY,
+            github_mode="person",
+        )
+    personal_keys = {
+        resource.credential_ref
+        for resource in personal.resource_requirements
+        if resource.credential_ref is not None
+    }
+    assert f"agent-env:{tenant.id}:{identity}:gh_pat" not in personal_keys
+    assert f"agent-env:{tenant.id}:{identity}:gh_token" not in personal_keys
+    assert f"agent-env:{tenant.id}:{identity}:SOURCE_KEY" in personal_keys
+    async with transport.client() as client:
+        keep = await project_session_resources(
+            source,
+            agent=agent,
+            environment=ma_environment(tenant_id=str(tenant.id)),
+            session_factory=sessions,
+            tenant_id=tenant.id,
+            agent_uuid=identity,
+            account_id=account.id,
+            resource_scope=resource_scope(tenant_id=str(tenant.id), account_id=str(account.id)),
+            memory_read_only=True,
+            tool_safety=OPEN_TOOL_SAFETY,
+            github_mode="keep",
+        )
+    keep_keys = {
+        resource.credential_ref
+        for resource in keep.resource_requirements
+        if resource.credential_ref is not None
+    }
+    assert f"agent-env:{tenant.id}:{identity}:GH_TOKEN" in keep_keys
+
+    # A sole old lowercase row is still a resource obligation in both legacy
+    # modes, even though serialization removes its value and uploads empty bytes.
+    async with sessions.begin() as db:
+        await db.execute(
+            text(
+                "DELETE FROM agent_files WHERE tenant_id=:tenant AND agent_id=:agent AND key <> 'gh_token'"
+            ),
+            {"tenant": tenant.id, "agent": identity},
+        )
+    for mode in ("app", "keep"):
+        async with transport.client() as client:
+            only_lowercase = await project_session_resources(
+                source,
+                agent=agent,
+                environment=ma_environment(tenant_id=str(tenant.id)),
+                session_factory=sessions,
+                tenant_id=tenant.id,
+                agent_uuid=identity,
+                account_id=account.id,
+                resource_scope=resource_scope(tenant_id=str(tenant.id), account_id=str(account.id)),
+                memory_read_only=True,
+                tool_safety=OPEN_TOOL_SAFETY,
+                github_mode=mode,
+            )
+        assert {
+            resource.credential_ref
+            for resource in only_lowercase.resource_requirements
+            if resource.credential_ref is not None
+            and resource.credential_ref.startswith("agent-env:")
+        } == {f"agent-env:{tenant.id}:{identity}:gh_token"}
+
+    # Explicit keep retains a sole hard-denied uppercase row as an empty-file
+    # obligation, exactly as the old serializer did.
+    async with sessions.begin() as db:
+        await db.execute(
+            text(
+                "UPDATE agent_files SET key='GH_TOKEN' WHERE tenant_id=:tenant AND agent_id=:agent"
+            ),
+            {"tenant": tenant.id, "agent": identity},
+        )
+    async with transport.client() as client:
+        only_uppercase = await project_session_resources(
+            source,
+            agent=agent,
+            environment=ma_environment(tenant_id=str(tenant.id)),
+            session_factory=sessions,
+            tenant_id=tenant.id,
+            agent_uuid=identity,
+            account_id=account.id,
+            resource_scope=resource_scope(tenant_id=str(tenant.id), account_id=str(account.id)),
+            memory_read_only=True,
+            tool_safety=OPEN_TOOL_SAFETY,
+            github_mode="keep",
         )
     assert {
         resource.credential_ref
-        for resource in projected.resource_requirements
-        if resource.credential_ref is not None
-    } == {
-        f"agent-env:{tenant.id}:{identity}:SOURCE_KEY",
-        f"agent-mcp:{credential.id}",
-        f"caller-mcp:{tenant.id}:{account.id}:{identity}",
-    }
-    assert projected.repository_sources == ()
-    assert len(projected.resource_generations) == 2
-    for output in (repr(projected), projected.model_dump_json()):
-        assert "private-env-value" not in output and "private-ciphertext" not in output
-        assert "owned-repo-credential" not in output and "SOURCE_KEY" not in output
-    assert not transport.requests and not transport.violations
+        for resource in only_uppercase.resource_requirements
+        if resource.credential_ref is not None and resource.credential_ref.startswith("agent-env:")
+    } == {f"agent-env:{tenant.id}:{identity}:GH_TOKEN"}
 
 
 async def test_shared_projection_lists_agent_tokens_but_no_caller_vault(

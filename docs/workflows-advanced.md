@@ -1,13 +1,13 @@
 # Advanced workflows
 
-Post to chat, start runs from mentions and polls, save state between runs, and follow
-runs on a board. Each is a field of the workflow spec.
+Post to chat, start runs from mentions, messages and polls, save state between runs, and
+follow runs on a board. Each is a field of the workflow spec.
 
 ## Post to chat
 
 A Post step sends a message and carries on. A Finish step posts the same way.
 `to` is `home`, `owner`, `run_as`, `origin`, a channel or thread id, or a template.
-`origin` is the thread a mention or a chat card started the run in.
+`origin` is the thread a mention, a message or a chat card started the run in.
 
 ```yaml
 nodes:
@@ -17,6 +17,17 @@ nodes:
     thread: "Weekly digest ${{ run.date }}"
     mention: ["person:slack:U123"]
     message: "${{ steps.draft.output.text }}"
+```
+
+`react` goes on a Post or Finish step, in place of `message`. It puts an emoji, or a template
+that renders to one, on the message that started the run. It takes `to: origin` alone, on a
+Discord run that a mention or message trigger started. The reaction carries no files, thread,
+`also`, `mention` or `as_agent`.
+
+```yaml
+deliver:
+  to: origin
+  react: "${{ inputs.away ? '🏖️' : '🐢' }}"
 ```
 
 A templated target must be one of the spec's `destinations`, a thread under a listed
@@ -80,6 +91,45 @@ trigger's own daily spend limit.
 
 A redelivered message starts no second run. A message that starts nothing, such as a
 held concurrency key, stays an ordinary chat message.
+
+## Messages
+
+A message trigger starts a run on each new message a person writes, with no tag of Daimon
+needed. It is Discord only, and the chat goes on as usual. A trigger takes `channels`,
+threads included, or a `match` expression, and needs one of the two. Without `channels` it
+listens in every channel.
+
+The run is for the person who published the workflow, and only where that person can read.
+A message that does not match is not recorded. A channel kept to its own agents gives no
+`text` or `files`.
+
+`message` holds `text`, `author`, `files`, `link` and `mentions`. Each mention has an `id`
+and `away`, which is `away`, `limited` or null. Daimon gives `away` only in rooms that people
+without an internal role cannot view, as [Away reactions](away.md) does.
+
+```yaml
+triggers:
+  - id: tagged
+    kind: message
+    match: message.mentions.exists(p, p.away != null)
+    inputs:
+      away: ${{ message.mentions.exists(p, p.away == 'away') }}
+inputs:
+  type: object
+  required: [away]
+  properties:
+    away: {type: boolean}
+nodes:
+  react:
+    kind: finish
+    deliver:
+      to: origin
+      react: "${{ inputs.away ? '🏖️' : '🐢' }}"
+```
+
+A trigger takes 60 messages a minute. The message and webhook triggers of one workspace take
+600 a minute together. Daimon drops the rest. A workflow that runs no agent, code, tool or
+other workflow costs nothing, so an empty balance or daily limit does not stop it.
 
 ## Polls
 
