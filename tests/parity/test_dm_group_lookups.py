@@ -49,9 +49,9 @@ NO_GRANT_CHECK: dict[str, str] = {
         "behind the Secret sharing feature"
     ),
     "adapters/discord/daimon/adapters/discord/lead_notice.py": (
-        "lead intake's own notice to the owners an operator named, or the routine's owner, not "
-        "a DM with an agent; it applies the deployment's DM policy, the workspace's DM switch and the "
-        "sales channel's readers"
+        "Daimon's notices, not agent DMs: both use the workspace DM switch and deployment DM "
+        "policy; ordinary lead notices check sales-channel readers, while named held-mail "
+        "notices go only to the hold's captured server members"
     ),
     "adapters/discord/daimon/adapters/discord/bot.py": (
         "`open_member_dm` opens the chat that routine, watch and timer delivery asked for after their grant check"
