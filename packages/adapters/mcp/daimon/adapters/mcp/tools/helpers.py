@@ -761,9 +761,9 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     ) -> HelperAnswer:
         """Stop a helper: its running ask and any waiting for it end, and its work stops.
 
-        The answer holds what it had written so far; while it is still `running`, call
-        `wait_for_helpers`. Ask it again with its `ask_id` as `helper` to go on in the same
-        conversation.
+        The answer holds what it had written and saved so far; while it is still `running`,
+        call `wait_for_helpers`. Ask it again with its `ask_id` as `helper` to go on in the
+        same conversation.
         """
         return await _stop_helper_impl(
             runtime, await _auth(ctx), origin_context_id=origin_context_id, ask_id=ask_id

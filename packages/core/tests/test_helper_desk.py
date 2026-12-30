@@ -222,6 +222,31 @@ async def test_a_helper_still_running_when_its_turn_ends_is_stopped(
     assert await _statuses(sm, origin) == {"slow": "stopped"}, "its work ends with the turn"
 
 
+async def test_a_helper_stopped_by_its_turns_end_is_not_asked_for_files(
+    db_committing_engine: AsyncEngine,
+) -> None:
+    """The folder goes with the turn, and on Claude looking would hold its end for seconds."""
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    origin = await _origin(sm, folder=True)
+
+    async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
+        desk.outputs[ask.id] = SessionOutputs({"half.txt": b"half"})
+        await cancel.wait()
+        return "stopped", "stopped"
+
+    await _ask(sm, origin, "slow")
+    desk = _desk(sm, origin, runner, folder=True)
+    serving = asyncio.create_task(desk.serve())
+    await _until(sm, origin, {"slow": "running"})
+    serving.cancel()
+    await asyncio.gather(serving, return_exceptions=True)
+    await desk.stop()
+
+    assert await _statuses(sm, origin) == {"slow": "stopped"}
+    async with sm() as session:
+        assert await helper_folder.list_files(session, origin_id=origin.id) == []
+
+
 async def test_a_helper_that_fails_frees_its_place_for_its_next_ask(
     db_committing_engine: AsyncEngine,
 ) -> None:

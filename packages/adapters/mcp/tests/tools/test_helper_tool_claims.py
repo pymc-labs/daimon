@@ -68,7 +68,7 @@ CLAIMS: dict[str, str] = {
     "True to return as soon as one": f"{_ASK}::test_waiting_for_the_first_returns_when_one_is_over",
     # stop_helper
     "Stop a helper": f"{_ASK}::test_a_helper_is_stopped_with_the_rest_of_its_conversation",
-    "holds what it had written so far": f"{_TEMPORARY}::test_a_stopped_helper_hands_over_what_it_had_written",
+    "holds what it had written and saved so far": f"{_TEMPORARY}::test_a_stopped_helper_hands_over_what_it_had_written",
     "to go on in the same conversation": f"{_TEMPORARY}::test_a_helper_asked_again_goes_on_even_after_it_was_stopped",
     "The ask_id from ask_helper": f"{_ASK}::test_a_turn_reads_only_its_own_asks",
     # the setting's text

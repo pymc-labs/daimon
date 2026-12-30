@@ -8,7 +8,7 @@ if that person had asked the helper there. A helper keeps its own conversation
 per thread, and a copy or temporary helper per turn (`helper_thread_key`). It posts
 nothing, and its last message is the reply.
 The turn shares one folder with its helpers (`daimon.core.helper_folder`): a helper pulls
-it and pushes back with curl, and what it saves as outputs is added when it finishes. One whose
+it and pushes back with curl, and what it saves as outputs is added however it ends. One whose
 sandbox can't reach Daimon gets the files it was shown mounted (`daimon.core.helper_mounts`).
 Images and videos also ride the helper's turn directly (`helper_media`): images on
 every backend, videos where the helper's backend watches them (`video_input`).
@@ -463,6 +463,10 @@ class _Desk:
     picked: dict[str, bool] = field(default_factory=dict[str, bool])
     # What an ask that did not finish had written, for its answer.
     unfinished: dict[uuid.UUID, str] = field(default_factory=dict[uuid.UUID, str])
+    # Where the files an ask's turn saved are, when it may have saved any.
+    outputs: dict[uuid.UUID, OutputRuntime] = field(default_factory=dict[uuid.UUID, OutputRuntime])
+    # The asking turn is over, and the folder with it.
+    over: bool = False
     # The copies' and temporary helpers' turns, whose sessions end with this turn, by thread key.
     lanes: dict[str, PreparedTurn] = field(default_factory=dict[str, PreparedTurn])
     # What the asking agent has, for the agents it makes; read on the first ask of one.
@@ -568,6 +572,7 @@ class _Desk:
         )
 
     async def stop(self) -> None:
+        self.over = True
         for events in self.stops.values():
             for event in events:
                 event.set()
@@ -607,11 +612,14 @@ class _Desk:
             helper_ask_id=str(ask.id), helper_of=str(self.origin.id)
         )
         status: HelperAskStatus
+        notes = ""
         try:
             if ask.setup is not None and ask.setup.model is not None:
                 await self._keep_model(ask, ask.setup.model)
             async with self._provider_context(ask):
                 status, reply = await (self.runner or self._run)(ask, cancel, ask.lane)
+                # However it ended: a helper out of time or money can't be asked for them again.
+                notes = (await self._collect(ask, self.outputs.pop(ask.id, None))).strip()
         # A helper's turn is a named boundary: whatever stops it is the asking
         # agent's to hear about, and must never end the asking turn.
         except Exception as error:
@@ -624,6 +632,8 @@ class _Desk:
         written = self.unfinished.pop(ask.id, "")
         if written and status != "done":
             reply += f"\n\nWhat it had written so far, unfinished:\n{written}"
+        if notes:  # First, so that cutting a long reply never drops it.
+            reply = f"{notes}\n\n{reply}"
         await self._keep_long_reply(ask, reply)
         await self._finish(ask.id, status, reply)
 
@@ -777,7 +787,7 @@ class _Desk:
     async def _collect(self, ask: HelperAskRow, outputs: OutputRuntime | None) -> str:
         """Add what the helper saved as outputs to the folder, under its own directory, on every
         provider. Returns words to put with its reply when something was left out."""
-        if outputs is None or self.folder_token is None:
+        if outputs is None or self.folder_token is None or self.over:
             return ""
         directory = self._dir(ask)
         left: list[str] = []
@@ -1085,6 +1095,9 @@ class _Desk:
                 )
                 # Some providers report what a turn used only after its last render.
                 runs[-1].see(outcome.state)
+                # A turn that used no tool made no files; on Claude, looking would wait seconds.
+                if outcome.outputs is not None and last_tool_index(runs[-1].seen.content) >= 0:
+                    self.outputs[ask.id] = outcome.outputs
             finally:
                 # Also when the turn raised, and for a session that was replaced.
                 for run in runs:
@@ -1100,12 +1113,7 @@ class _Desk:
             log.warning("helpers.turn_errored", kind=outcome.state.error.kind)
             return "failed", refusal_words(outcome.state.error, ask.helper_name)
         reply = extract_final_response(outcome.state.content).strip()
-        reply = reply or f"{ask.helper_name} finished without a reply."
-        # A turn that used no tool made no files; on Claude, looking would wait seconds.
-        outputs = outcome.outputs if last_tool_index(outcome.state.content) >= 0 else None
-        # First, so that cutting a long reply never drops it.
-        notes = (await self._collect(ask, outputs)).strip()
-        return "done", f"{notes}\n\n{reply}" if notes else reply
+        return "done", reply or f"{ask.helper_name} finished without a reply."
 
 
 def _stopped(ask: HelperAskRow) -> str:

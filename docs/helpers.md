@@ -16,7 +16,7 @@ admin may also ask agents no channel uses. It uses four tools, on every model pr
 | `list_helpers` | Lists who it may ask, this turn's asks and the shared folder's commands. |
 | `ask_helper` | Gives a helper a task or another message, and returns its reply. |
 | `wait_for_helpers` | Waits for the first reply or for all, for about a minute at a time. |
-| `stop_helper` | Stops one helper and returns what it had written so far. |
+| `stop_helper` | Stops one helper and returns what it had written and saved so far. |
 
 Admins turn **Ask other agents** (`ask_agents`) off or on for the workspace, an agent
 or a channel; it is on by default. When it is off, the agent asks no other agents and
@@ -73,8 +73,8 @@ asked until the person's next message.
 An agent and its helpers share one folder for the turn, on any model provider. Each copies
 the whole folder in or out with one command while it works, sends one file or deletes one.
 Sending the whole folder back never brings back an older version or a deleted file. When a
-helper finishes, Daimon adds the files it made, and its full reply when that is too long to
-pass on.
+helper finishes or is cut short, Daimon adds the files it saved, and its full reply when
+that is too long to pass on.
 
 The agent can message a helper again by its ask id, and the helper keeps its
 conversation. A message to a busy helper waits until its current reply ends. To redirect
@@ -105,7 +105,8 @@ Limits keep a turn bounded:
 - Copies of self, temporary helpers and agents made in the turn share a $10 budget per
   turn, counted while they run. When it is spent, they all stop. A helper whose provider
   never reports its cost counts as $1.
-- A helper cut short by a limit says which one, and hands over what it had written.
+- A helper cut short by a limit says which one, and hands over what it had written and
+  saved.
 - Copies and subagents that Claude or a self-hosted model runs inside the reply are billed
   as part of it, outside that budget.
 - An agent whose environment has a limited network can open the folder only if that network

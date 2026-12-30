@@ -145,6 +145,24 @@ def _said(words: str) -> dict[str, Any]:
     }
 
 
+def _ran_a_command() -> dict[str, Any]:
+    """Claude's event for a call to the sandbox's shell."""
+    return {
+        "type": "agent.tool_use",
+        "id": "evt_ran",
+        "name": "bash",
+        "input": {"command": "make report.txt"},
+        "evaluated_permission": "allow",
+        "processed_at": datetime.now(UTC).isoformat(),
+    }
+
+
+@pytest.fixture
+def listed_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Claude's list of saved files is read once, not again as time passes."""
+    monkeypatch.setattr(output_delivery, "_POLL_DELAYS_S", (0.0,))
+
+
 class _Live(httpx.AsyncByteStream):
     """A session's events from when it is opened: Daimon listens before it sends a message."""
 
@@ -632,13 +650,14 @@ async def test_a_helper_asked_again_goes_on_even_after_it_was_stopped(team: Team
 
 @pytest.mark.parametrize("grace", [15, 0], ids=["at-once", "waited-for"])
 async def test_a_stopped_helper_hands_over_what_it_had_written(
-    team: Team, monkeypatch: pytest.MonkeyPatch, grace: int
+    team: Team, monkeypatch: pytest.MonkeyPatch, listed_once: None, grace: int
 ) -> None:
     """From `stop_helper`, or from `wait_for_helpers` when stopping takes longer. All of a long
-    one is in the folder."""
+    one is in the folder, with the files it saved."""
     monkeypatch.setattr(tool, "STOP_GRACE_S", grace)
     texts = {"SHORT": "Half done.", "LONG": "word " * helpers.MAX_REPLY_CHARS}
-    Script(team.moves.claude, {key: [_said(said), _spent(1)] for key, said in texts.items()})
+    steps = {key: [_ran_a_command(), _said(said), _spent(1)] for key, said in texts.items()}
+    Script(team.moves.claude, steps)
     head = "Helper was stopped before it finished.\n\nWhat it had written so far, unfinished:\n"
 
     async with _asking(team) as turn:
@@ -659,9 +678,12 @@ async def test_a_stopped_helper_hands_over_what_it_had_written(
             assert answer.status == "stopped"
             return answer
 
-        assert (await stopped("SHORT")).reply == f"{head}Half done."
+        short = await stopped("SHORT")
+        assert short.reply == f"{head}Half done."
+        assert [file.path for file in short.files] == ["SHORT/report.txt"]
         long = await stopped("LONG")
         assert long.reply.startswith(head) and "LONG/reply.md" in long.reply
+        assert {file.path for file in long.files} == {"LONG/reply.md", "LONG/report.txt"}
         async with team.moves.e2e.sessionmaker() as db:
             kept = await helper_folder.read_file(db, origin_id=turn.origin.id, path="LONG/reply.md")
         assert kept == f"{head}{texts['LONG'].strip()}".encode()
@@ -1229,7 +1251,7 @@ async def test_what_a_helpers_own_copies_cost_counts_too(team: Team) -> None:
 
 
 async def test_a_helper_out_of_time_ends_before_the_turn_and_hands_over_what_it_wrote(
-    team: Team, monkeypatch: pytest.MonkeyPatch
+    team: Team, monkeypatch: pytest.MonkeyPatch, listed_once: None
 ) -> None:
     """What it cost was never told, so it counts $1 on top of the $9.70 spent before it."""
     held = [_said("Half done."), *_held_call("daimon-mcp", GATED)]
@@ -1262,6 +1284,7 @@ async def test_a_helper_out_of_time_ends_before_the_turn_and_hands_over_what_it_
             "Helper ran out of time before it finished.\n\n"
             "What it had written so far, unfinished:\nHalf done.",
         )
+        assert [file.path for file in late.files] == ["A_job/report.txt"]
         assert (another.status, another.reply) == ("failed", BUDGET_SPENT)
 
 
