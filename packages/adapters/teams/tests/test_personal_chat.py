@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 from datetime import UTC, datetime
 from time import time
 from types import SimpleNamespace
@@ -26,7 +25,7 @@ from daimon.core import dm_debounce
 from daimon.core.authz import AgentRef
 from daimon.core.direct_messages import DM_AGENT_REFUSED, dm_permission_text
 from daimon.core.dm_access import DmAgent
-from daimon.core.dm_debounce import PICK_EXPIRED, DmBurst
+from daimon.core.dm_debounce import PICK_EXPIRED, DmBurst, DmBursts
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores import dm_access as dm_store
 from daimon.core.stores.direct_messages import set_dm_agent_name, set_dm_enabled
@@ -78,9 +77,11 @@ async def _route(
     *,
     runtime: TeamsRuntime | None = None,
     burst: DmBurst[TeamsInbound] | None = None,
+    bursts: DmBursts[str, TeamsInbound] | None = None,
     marks: list[tuple[str, bool]] | None = None,
+    posted: list[MessageActivityInput] | None = None,
 ) -> tuple[bool, list[MessageActivityInput]]:
-    posted: list[MessageActivityInput] = []
+    posted = posted if posted is not None else []
 
     async def post(card: MessageActivityInput) -> None:
         posted.append(card)
@@ -89,12 +90,15 @@ async def _route(
         (marks if marks is not None else []).append((item.text, on))
 
     inbound = inbound or make_inbound()
+    bursts = bursts or DmBursts(lambda item: item.text)
+    burst = burst or bursts.open(inbound.conversation_id, inbound)
     answered = await route_personal_chat(
         runtime or build_teams_runtime(db),
         inbound,
         tenant_id=TENANT,
         post=post,
-        burst=burst or DmBurst(inbound, lambda item: item.text),
+        burst=burst,
+        bursts=bursts,
         mark=mark,
     )
     return answered, posted
@@ -117,6 +121,12 @@ def _card(posted: list[MessageActivityInput]) -> dict[str, Any]:
     attachments = posted[0].attachments or []
     content: Any = attachments[0].content
     return content.model_dump(by_alias=True, exclude_none=True)
+
+
+def _pick_id(posted: list[MessageActivityInput]) -> str:
+    body = _card(posted[:1]).get("body", [])
+    actions = [a for block in body if block["type"] == "ActionSet" for a in block["actions"]]
+    return str(actions[0]["data"]["pick_id"])
 
 
 @pytest.mark.usefixtures("routed")
@@ -181,7 +191,7 @@ async def test_route_personal_chat_when_several_agents_then_holds_under_a_button
     """The card is up and the burst waits for the pick; nothing answers until then."""
     _agents(monkeypatch, "alpha", "beta")
     runtime = build_teams_runtime(db_session_factory)
-    routing, burst, marks = await _held(db_session_factory, runtime, make_inbound("hello"))
+    routing, burst, _, marks, _ = await _held(db_session_factory, runtime, make_inbound("hello"))
     await asyncio.sleep(0.05)
     assert not routing.done() and marks == [("hello", True)], "the message waits, marked"
     burst.stop()
@@ -230,9 +240,11 @@ async def test_route_personal_chat_when_team_roster_unreadable_then_fails_closed
     assert await _bound(db_session_factory) is None, "nothing pinned"
 
 
-def _click(agent: str, until: int) -> Any:
+def _click(agent: str, until: int, pick_id: str = "") -> Any:
     activity = SimpleNamespace(
-        value=SimpleNamespace(action=SimpleNamespace(data={"agent": agent, "until": until})),
+        value=SimpleNamespace(
+            action=SimpleNamespace(data={"agent": agent, "until": until, "pick_id": pick_id})
+        ),
         conversation=SimpleNamespace(id=CONVERSATION_ID, conversation_type="personal"),
         reply_to_id="1700000000000",
         id="click-1",
@@ -248,27 +260,42 @@ async def _pick(
     monkeypatch: pytest.MonkeyPatch,
     agent: str,
     *,
-    wake: list[str],
-    refuse: Callable[[str], None] = lambda _: None,
+    pick_id: str = "",
+    bursts: DmBursts[str, TeamsInbound] | None = None,
     until: int = 9_999_999_999,
 ) -> Any:
     async def actor(*_: object, **__: object) -> Actor:
         return Actor(AAD_OBJECT_ID, TENANT, False, CONVERSATION_ID)
 
     monkeypatch.setattr(personal_chat, "card_actor", actor)
-    picker = TeamsDmPick(runtime, wake=wake.append, refuse=refuse)
-    return await picker._on_action(_click(agent, until))  # pyright: ignore[reportPrivateUsage]
+    picker = TeamsDmPick(
+        runtime,
+        held=lambda chat, pick_id: bursts.card_burst((chat, pick_id)) if bursts else None,
+    )
+    return await picker._on_action(  # pyright: ignore[reportPrivateUsage]
+        _click(agent, until, pick_id)
+    )
 
 
 async def _held(
     db: async_sessionmaker[AsyncSession], runtime: TeamsRuntime, first: TeamsInbound
-) -> tuple[asyncio.Task[tuple[bool, list[MessageActivityInput]]], DmBurst[TeamsInbound], list[Any]]:
+) -> tuple[
+    asyncio.Task[tuple[bool, list[MessageActivityInput]]],
+    DmBurst[TeamsInbound],
+    DmBursts[str, TeamsInbound],
+    list[Any],
+    list[MessageActivityInput],
+]:
     """Route `first` with a burst, until the card is up and the burst holds."""
-    burst, marks = DmBurst(first, lambda item: item.text), list[tuple[str, bool]]()
-    routing = asyncio.create_task(_route(db, first, runtime=runtime, burst=burst, marks=marks))
+    bursts = DmBursts[str, TeamsInbound](lambda item: item.text)
+    burst, marks = bursts.open(first.conversation_id, first), list[tuple[str, bool]]()
+    posted: list[MessageActivityInput] = []
+    routing = asyncio.create_task(
+        _route(db, first, runtime=runtime, burst=burst, bursts=bursts, marks=marks, posted=posted)
+    )
     while not marks:
         await asyncio.sleep(0.01)
-    return routing, burst, marks
+    return routing, burst, bursts, marks, posted
 
 
 @pytest.mark.usefixtures("routed")
@@ -282,20 +309,23 @@ async def test_dm_pick_when_allowed_then_pins_and_answers_every_held_message(
     _agents(monkeypatch, "alpha", "beta")
     monkeypatch.setattr(dm_debounce, "RECHECK_S", 0.05)
     runtime = build_teams_runtime(db_session_factory)
-    routing, burst, marks = await _held(db_session_factory, runtime, make_inbound("hello"))
+    routing, burst, bursts, marks, posted_card = await _held(
+        db_session_factory, runtime, make_inbound("hello")
+    )
     burst.add(make_inbound("and this"))
 
-    woken: list[str] = []
-    reply = await _pick(runtime, monkeypatch, "beta", wake=woken)
+    reply = await _pick(
+        runtime, monkeypatch, "beta", pick_id=_pick_id(posted_card), bursts=bursts if here else None
+    )
     if here:
-        burst.wake()  # the app wakes its own burst; another process's finds the binding
+        assert burst._wake.is_set(), "this process's click wakes the held burst"  # pyright: ignore[reportPrivateUsage]
     answered, posted = await asyncio.wait_for(routing, 5)
 
     assert answered and len(posted) == 1, "the held burst answers once picked"
     assert await _bound(db_session_factory) == "beta", "the chat is pinned to the pick"
     assert [i.text for i in burst.unanswered] == ["hello", "and this"], "both wait for one turn"
     assert marks == [("hello", True)], "the held message shows 👀"
-    assert woken == [CONVERSATION_ID], "the click wakes the chat's burst"
+    assert burst.refused is False, "the click does not refuse its held burst"
     assert "You chose beta." in str(reply.value), "the card says what was chosen"
 
 
@@ -306,15 +336,16 @@ async def test_dm_pick_when_not_made_in_time_then_told_and_a_late_click_refused(
     _agents(monkeypatch, "alpha", "beta")
     monkeypatch.setattr(personal_chat, "PICK_SECONDS", 0.05)
     runtime = build_teams_runtime(db_session_factory)
-    routing, _, _ = await _held(db_session_factory, runtime, make_inbound("hello"))
+    routing, _, _, _, posted_card = await _held(db_session_factory, runtime, make_inbound("hello"))
     answered, posted = await asyncio.wait_for(routing, 5)
     assert not answered, "nothing answers an unpicked burst"
     assert PICK_EXPIRED.split("\n", 1)[0] in str(_card(posted[1:])), "the person is told"
 
-    woken: list[str] = []
-    reply = await _pick(runtime, monkeypatch, "alpha", wake=woken, until=int(time()) - 1)
+    reply = await _pick(
+        runtime, monkeypatch, "alpha", pick_id=_pick_id(posted_card), until=int(time()) - 1
+    )
     assert PICK_EXPIRED.split("\n", 1)[0] in str(reply.value), "a late click is refused"
-    assert not woken and await _bound(db_session_factory) is None, "nothing pinned"
+    assert await _bound(db_session_factory) is None, "nothing pinned"
 
 
 @pytest.mark.usefixtures("routed")
@@ -324,7 +355,7 @@ async def test_dm_pick_when_the_process_stops_meanwhile_then_holds_nothing_unsai
     """The app keeps a stopped burst for the next boot, so no expiry is said."""
     _agents(monkeypatch, "alpha", "beta")
     runtime = build_teams_runtime(db_session_factory)
-    routing, burst, _ = await _held(db_session_factory, runtime, make_inbound("hello"))
+    routing, burst, _, _, _ = await _held(db_session_factory, runtime, make_inbound("hello"))
     burst.stop()
     answered, posted = await asyncio.wait_for(routing, 5)
     assert (answered, len(posted)) == (False, 1), "only the card was posted"
@@ -337,7 +368,9 @@ async def test_dm_pick_when_a_lock_names_another_agent_then_refused_and_the_hold
     """The refusal on the card speaks for the burst, so it ends at once with no expiry."""
     _agents(monkeypatch, "alpha", "beta")
     runtime = build_teams_runtime(db_session_factory)
-    routing, burst, _ = await _held(db_session_factory, runtime, make_inbound("hello"))
+    routing, burst, bursts, _, posted_card = await _held(
+        db_session_factory, runtime, make_inbound("hello")
+    )
     async with db_session_factory() as session, session.begin():
         await dm_store.add_rule(
             session,
@@ -350,17 +383,14 @@ async def test_dm_pick_when_a_lock_names_another_agent_then_refused_and_the_hold
             now=_NOW,
             position=0,
         )
-    woken: list[str] = []
-    refused: list[str] = []
-
-    def refuse(chat: str) -> None:
-        refused.append(chat)
-        burst.refuse()
-
-    reply = await _pick(runtime, monkeypatch, "beta", wake=woken, refuse=refuse)
+    reply = await _pick(runtime, monkeypatch, "beta", pick_id=_pick_id(posted_card), bursts=bursts)
     answered, posted = await asyncio.wait_for(routing, 5)
 
     assert DM_AGENT_REFUSED.split("\n", 1)[0] in str(reply.value), "the lock refuses another"
-    assert refused == [CONVERSATION_ID], "the click ends the chat's held burst"
+    assert burst.refused, "the click ends the card's held burst"
     assert (answered, len(posted)) == (False, 1), "only the card was posted: no expiry"
-    assert not woken and await _bound(db_session_factory) is None, "nothing pinned or woken"
+    assert await _bound(db_session_factory) is None, "nothing pinned"
+
+    newer = bursts.open(CONVERSATION_ID, make_inbound("new request"))
+    await _pick(runtime, monkeypatch, "beta", pick_id=_pick_id(posted_card), bursts=bursts)
+    assert not newer.refused and not newer.closed, "an old card cannot refuse a newer request"

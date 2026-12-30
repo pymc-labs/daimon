@@ -133,6 +133,21 @@ async def test_an_approval_reply_ends_the_wait_and_stands_alone() -> None:
     assert turns.groups == [["question"], ["yes"]], "the approval gets its own turn"
 
 
+async def test_refusal_stops_groups_already_selected_for_a_burst() -> None:
+    burst = DmBurst("first", str)
+    burst.add("yes")
+    burst.add("third")
+    groups: list[list[str]] = []
+
+    async def answer(group: list[str]) -> None:
+        groups.append(group)
+        burst.refuse()
+        await burst.close()
+
+    await burst.answer(5.0, _Turns().react, answer)
+    assert groups == [["first"]]
+
+
 async def test_an_approval_alone_is_answered_unmarked() -> None:
     turns = _Turns()
     await DmBurst("yes", str).answer(5.0, turns.react, turns.answer)
@@ -200,8 +215,8 @@ async def test_a_failure_leaves_the_rest_unanswered_and_unmarked() -> None:
     await burst.mark("two", turns.react)
     with pytest.raises(RuntimeError):
         await burst.answer(0, turns.react, fail)
-    assert await bursts.end("k", burst) == ["one", "two"], "the caller tells the person"
-    assert turns.marks[-1] == ("two", False) and await bursts.end("k", burst) == [], "once"
+    assert await bursts.end(burst) == ["one", "two"], "the caller tells the person"
+    assert turns.marks[-1] == ("two", False) and await bursts.end(burst) == [], "once"
 
 
 async def test_stopping_ends_a_wait_now() -> None:
@@ -222,13 +237,18 @@ def test_a_message_joins_only_an_open_burst() -> None:
     assert bursts.join("k", "second") is burst and burst.unanswered == ["first", "second"]
     burst.closed = True
     assert bursts.join("k", "late") is None, "a closed burst takes nothing more"
+    refused = bursts.open("k", "next")
+    refused.refuse()
+    assert bursts.join("k", "retry") is None, "a refused burst takes nothing more"
+    refused.add("direct retry")
+    assert refused.unanswered == ["next"]
 
 
 async def test_ending_a_stale_burst_keeps_the_newer_one() -> None:
     bursts: DmBursts[str, str] = DmBursts(str)
     old = bursts.open("k", "first")
     newer = bursts.open("k", "next")
-    await bursts.end("k", old)
+    await bursts.end(old)
     assert bursts.join("k", "still open") is newer and newer.unanswered == ["next", "still open"]
 
 
@@ -243,7 +263,7 @@ async def test_detach_removes_a_refused_burst_before_reaction_cleanup() -> None:
             await release.wait()
 
     await old.mark("first", react)
-    assert bursts.detach("k", old) is old
+    assert bursts.detach(old) is old
     closing = asyncio.create_task(old.close())
     await cleaning.wait()
     assert old.refused
@@ -321,7 +341,7 @@ async def test_a_refused_pick_ends_the_hold_at_once() -> None:
         burst = bursts.open("k", "one")
         holding = asyncio.create_task(burst.hold(lambda: _found([]), _Turns().react, 5.0))
         await clock.advance(0.05)
-        bursts.refuse("k")
+        bursts.refuse(burst)
         assert await clock.finish(holding) is None
     assert burst.refused and not burst.stopped
 

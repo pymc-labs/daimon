@@ -3,23 +3,59 @@
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 DISCORD = "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py"
 SLACK = "packages/adapters/slack/daimon/adapters/slack/direct_messages.py"
 CORE = "packages/core/daimon/core/direct_messages.py"
+DEBOUNCE = "packages/core/daimon/core/dm_debounce.py"
+TEAMS = "packages/adapters/teams/daimon/adapters/teams/app.py"
+TEAMS_PICK = "packages/adapters/teams/daimon/adapters/teams/personal_chat.py"
 
-# A raw read is appropriate only before a workspace is selected. Every start,
-# held pick, and reply with a known workspace uses winning_cold_dm instead.
+# Raw reads identify the current route. Their callers below must check a held
+# scope or workspace before using that row for a queued message.
 RAW_CURRENT_READS = {
-    f"{DISCORD}:DirectMessageCog._conversation": "continue the active DM before a server is selected",
+    f"{DISCORD}:DirectMessageCog._conversation": "identify the current route; callers check a held scope or workspace",
     f"{DISCORD}:DirectMessageCog._current_card": "show the active DM's server before a new choice",
     f"{DISCORD}:DirectMessageCog.start_private_answer": "compare the existing scope before replacing it",
 }
+
+CONVERSATION_READERS = {
+    f"{DISCORD}:DirectMessageCog._show_form": "show the current route before a new choice",
+    f"{DISCORD}:DirectMessageCog._make_move": "compare the requested move with the current scope",
+    f"{DISCORD}:DirectMessageCog._restart": "read the scope the person asked to restart",
+    f"{DISCORD}:DirectMessageCog.go_on": "require the continuation's saved scope",
+    f"{DISCORD}:DirectMessageCog.on_message": "initial read, or compare the selected pick scope",
+    f"{DISCORD}:DirectMessageCog._tell_refused": "avoid editing a card for a replaced scope",
+    f"{DISCORD}:DirectMessageCog._reply": "require the held burst's workspace before each group",
+}
+
+# One row per settlement call shape; the count keeps repeated call sites visible.
+BURST_SETTLEMENTS = Counter(
+    {
+        f"{DISCORD}:DirectMessageCog.on_message:self._bursts.end(burst)": 2,
+        f"{DISCORD}:DirectMessageCog._settle_lost_start:self._bursts.detach(burst)": 1,
+        f"{DISCORD}:DirectMessageCog._settle_lost_start:detached.close()": 1,
+        f"{SLACK}:handle_direct_message:bursts.end(burst)": 2,
+        f"{SLACK}:_answer_burst:runtime.dm_bursts.end(burst)": 2,
+        f"{SLACK}:_tell_lost_cold_start:runtime.dm_bursts.detach(burst)": 1,
+        f"{SLACK}:_tell_lost_cold_start:detached.close()": 1,
+        f"{SLACK}:_pick:runtime.dm_bursts.end(burst)": 1,
+        f"{SLACK}:handle_dm_agent_pick:runtime.dm_bursts.refuse(held)": 2,
+        f"{TEAMS}:TeamsApp._answer_burst:self._dm_bursts.end(burst)": 2,
+        f"{TEAMS_PICK}:TeamsDmPick._on_action:burst.refuse()": 1,
+        f"{DEBOUNCE}:DmBursts.end:burst.close()": 1,
+        f"{DEBOUNCE}:DmBursts.refuse:burst.refuse()": 1,
+        f"{DEBOUNCE}:DmBursts.detach:burst.refuse()": 1,
+    }
+)
 
 # Every end is verified below against its actual handling code. A new caller
 # must be classified before it can silently drop a lost result.
@@ -60,49 +96,57 @@ def _module(path: str) -> str:
     return ".".join(parts[parts.index("daimon") :]).removesuffix(".py").removesuffix(".__init__")
 
 
+def _import_names(node: ast.Import | ast.ImportFrom, path: str) -> dict[str, str]:
+    if isinstance(node, ast.Import):
+        return {
+            alias.asname or alias.name.split(".")[0]: alias.name
+            if alias.asname
+            else alias.name.split(".")[0]
+            for alias in node.names
+        }
+    module = node.module or ""
+    if node.level:
+        base = _module(path).split(".")[: -node.level]
+        module = ".".join([*base, *([module] if module else [])])
+    return {alias.asname or alias.name: f"{module}.{alias.name}" for alias in node.names}
+
+
 def _analyze(sources: Mapping[str, str]) -> tuple[dict[str, ast.AST], list[Call], set[str]]:
     funcs: dict[str, ast.AST] = {}
     calls: list[Call] = []
     module_paths = {_module(path): path for path in sources if "daimon" in Path(path).parts}
-    imports: dict[str, dict[str, str]] = {}
-
     for path, source in sources.items():
         tree = ast.parse(source, filename=path)
-        aliases: dict[str, str] = {}
-        for node in tree.body:
-            if isinstance(node, ast.ImportFrom):
-                imported_module = node.module or ""
-                if node.level:
-                    base = _module(path).split(".")[: -node.level]
-                    imported_module = ".".join(
-                        [*base, *([imported_module] if imported_module else [])]
-                    )
-                for alias in node.names:
-                    aliases[alias.asname or alias.name] = f"{imported_module}.{alias.name}"
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    aliases[alias.asname or alias.name.split(".")[0]] = alias.name
-        imports[path] = aliases
 
         class Visit(ast.NodeVisitor):
-            def __init__(self, path: str, aliases: Mapping[str, str]) -> None:
+            def __init__(self, path: str) -> None:
                 self.path = path
-                self.aliases = aliases
+                self.aliases: list[dict[str, str]] = [{}]
                 self.scope: list[str] = []
                 self.parents: list[ast.AST] = []
 
             def visit_ClassDef(self, node: ast.ClassDef) -> None:
                 self.scope.append(node.name)
+                self.aliases.append(self.aliases[-1].copy())
                 self.generic_visit(node)
+                self.aliases.pop()
                 self.scope.pop()
 
             def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
                 self.scope.append(node.name)
+                self.aliases.append(self.aliases[-1].copy())
                 funcs[f"{self.path}:{'.'.join(self.scope)}"] = node
                 self.generic_visit(node)
+                self.aliases.pop()
                 self.scope.pop()
 
             visit_AsyncFunctionDef = visit_FunctionDef
+
+            def visit_Import(self, node: ast.Import) -> None:
+                self.aliases[-1].update(_import_names(node, self.path))
+
+            def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+                self.aliases[-1].update(_import_names(node, self.path))
 
             def generic_visit(self, node: ast.AST) -> None:
                 self.parents.append(node)
@@ -111,20 +155,20 @@ def _analyze(sources: Mapping[str, str]) -> tuple[dict[str, ast.AST], list[Call]
 
             def visit_Call(self, node: ast.Call) -> None:
                 owner = f"{self.path}:{'.'.join(self.scope)}"
-                target = _resolve(node.func, owner, self.aliases, module_paths)
+                target = _resolve(node.func, owner, self.aliases[-1], module_paths)
                 statement = next(
                     (p for p in reversed(self.parents) if isinstance(p, ast.stmt)), node
                 )
                 calls.append(Call(owner, target, node, statement))
                 self.generic_visit(node)
 
-        Visit(path, aliases).visit(tree)
+        Visit(path).visit(tree)
 
     # Resolve a call to a nested local wrapper from its nearest enclosing scope.
     resolved: list[Call] = []
     for call in calls:
         path, scope = call.owner.split(":", 1)
-        if not isinstance(call.node.func, ast.Name) or call.node.func.id in imports[path]:
+        if not isinstance(call.node.func, ast.Name) or call.target != f"{path}:{call.node.func.id}":
             resolved.append(call)
             continue
         name = call.node.func.id
@@ -174,13 +218,20 @@ def _resolve(
                 return f"{modules[mod]}:{member}"
         return f"{path}:{name}"
     if isinstance(func, ast.Attribute):
-        if isinstance(func.value, ast.Name) and func.value.id in {"self", "cls"}:
-            cls = scope.split(".")[0]
-            return f"{path}:{cls}.{func.attr}"
-        if isinstance(func.value, ast.Name) and func.value.id in aliases:
-            mod = aliases[func.value.id]
+        chain: list[str] = []
+        value: ast.expr = func
+        while isinstance(value, ast.Attribute):
+            chain.append(value.attr)
+            value = value.value
+        if isinstance(value, ast.Name):
+            chain.append(value.id)
+            chain.reverse()
+            if chain[0] in {"self", "cls"} and len(chain) == 2:
+                return f"{path}:{scope.split('.')[0]}.{chain[1]}"
+            qualified = ".".join([aliases.get(chain[0], chain[0]), *chain[1:]])
+            mod, _, member = qualified.rpartition(".")
             if mod in modules:
-                return f"{modules[mod]}:{func.attr}"
+                return f"{modules[mod]}:{member}"
         return f"{path}:{ast.unparse(func)}"
     return f"{path}:{ast.unparse(func)}"
 
@@ -313,7 +364,7 @@ def test_every_cold_start_caller_carries_its_lost_result() -> None:
     _check_inventory(funcs, calls, wrappers, CALLER_ENDS)
 
 
-def test_private_adapters_only_read_raw_routes_before_a_workspace_is_selected() -> None:
+def test_private_adapters_list_every_raw_route_read() -> None:
     _, calls, _ = _inventory()
     actual = {
         call.owner
@@ -322,6 +373,108 @@ def test_private_adapters_only_read_raw_routes_before_a_workspace_is_selected() 
         and call.owner.split(":", 1)[0] in {DISCORD, SLACK}
     }
     assert actual == set(RAW_CURRENT_READS)
+
+
+def test_every_raw_conversation_reader_has_a_scope_or_workspace_end() -> None:
+    funcs, calls, _ = _inventory()
+    actual = {
+        call.owner for call in calls if call.target == f"{DISCORD}:DirectMessageCog._conversation"
+    }
+    assert actual == set(CONVERSATION_READERS)
+    reply = ast.unparse(funcs[f"{DISCORD}:DirectMessageCog._reply"])
+    assert "conversation.tenant_id != tenant_id" in reply
+    assert "await self._settle_lost_start(" in reply
+    on_message = ast.unparse(funcs[f"{DISCORD}:DirectMessageCog.on_message"])
+    assert "found.scope_id != selected_scope" in on_message
+
+
+def _settlement_calls(calls: list[Call]) -> Counter[str]:
+    actual: Counter[str] = Counter()
+    for call in calls:
+        func = call.node.func
+        if not isinstance(func, ast.Attribute):
+            continue
+        receiver = ast.unparse(func.value)
+        manager = receiver.endswith(("bursts", "_bursts"))
+        object_call = receiver in {"burst", "detached"}
+        settling = manager and func.attr in {"end", "detach", "refuse", "refuse_and_end"}
+        direct = object_call and func.attr in {"close", "refuse"}
+        if not (settling or direct):
+            continue
+        if settling:
+            assert len(call.node.args) == 1 and isinstance(call.node.args[0], ast.Name)
+            assert call.node.args[0].id in {"burst", "held"}, (
+                f"burst settlement must carry its object: {call.owner}:{call.node.lineno}"
+            )
+        else:
+            assert not call.node.args
+        actual[f"{call.owner}:{ast.unparse(call.node)}"] += 1
+    return actual
+
+
+def test_every_burst_settlement_holds_its_own_object() -> None:
+    funcs, calls, _ = _inventory()
+    assert _settlement_calls(calls) == BURST_SETTLEMENTS
+    teams_pick = ast.unparse(funcs[f"{TEAMS_PICK}:TeamsDmPick._on_action"])
+    assert "burst = self._held(chat, pick_id)" in teams_pick
+    teams_offer = ast.unparse(funcs[f"{TEAMS_PICK}:route_personal_chat"])
+    assert "pick_id = uuid.uuid4().hex" in teams_offer
+    assert "pick_id=pick_id" in teams_offer
+    assert "bursts.remember_card(card, burst)" in teams_offer
+    assert "bursts.forget_card(card, burst)" in teams_offer
+
+
+def test_a_settled_burst_cannot_dispatch_another_selected_group() -> None:
+    funcs, _, _ = _inventory()
+    join = ast.unparse(funcs[f"{DEBOUNCE}:DmBursts.join"])
+    add = ast.unparse(funcs[f"{DEBOUNCE}:DmBurst.add"])
+    assert "burst.closed or burst.refused" in join
+    assert "self.closed or self.refused" in add
+    answer = funcs[f"{DEBOUNCE}:DmBurst.answer"]
+    assert isinstance(answer, ast.AsyncFunctionDef)
+    loops = [
+        item
+        for item in _local_nodes(answer)
+        if isinstance(item, ast.For) and "split_approvals" in ast.unparse(item.iter)
+    ]
+    assert len(loops) == 1
+    body = loops[0].body
+    assert isinstance(body[0], ast.If) and ast.unparse(body[0].test) == (
+        "self.closed or self.refused"
+    )
+    dispatch = next(
+        index
+        for index, item in enumerate(body)
+        if isinstance(item, ast.Expr) and "answer_group(group)" in ast.unparse(item)
+    )
+    assert isinstance(body[dispatch + 1], ast.If) and ast.unparse(body[dispatch + 1].test) == (
+        "self.closed or self.refused"
+    )
+
+
+def test_discord_keeps_the_held_workspace_until_a_requested_move() -> None:
+    funcs, calls, _ = _inventory()
+    first = ast.unparse(funcs[f"{DISCORD}:DirectMessageCog.on_message"])
+    reply = ast.unparse(funcs[f"{DISCORD}:DirectMessageCog._reply"])
+    assert "scope_id, tenant_id = await self._answer(" in first
+    assert "conversation.tenant_id != tenant_id" in reply
+    assert "return (answered.scope_id, answered.tenant_id)" in reply
+    picker = f"{DISCORD}:DirectMessageCog._offer.start_pick"
+    targets = {call.target for call in calls if call.owner == picker}
+    assert f"{CORE}:winning_cold_dm" in targets
+    assert f"{DISCORD}:DirectMessageCog._conversation" not in targets
+
+
+def test_by_key_burst_settlement_fails_the_scan() -> None:
+    source = {
+        "packages/adapters/slack/daimon/extra.py": """
+async def caller(bursts, key):
+    await bursts.end(key)
+"""
+    }
+    _, calls, _ = _analyze(source)
+    with pytest.raises(AssertionError, match="burst settlement must carry its object"):
+        _settlement_calls(calls)
 
 
 def test_lost_settlers_detach_every_index_before_awaiting() -> None:
@@ -367,7 +520,7 @@ def test_lost_paths_only_use_the_shared_settlers() -> None:
                 if call.owner == key and id(call.node) in body_ids
             ]
             assert helper in names, key
-            assert not ({"_drop", "_tell_dropped", "refuse_and_end", "detach"} & set(names)), key
+            assert not ({"_drop", "_tell_dropped", "detach"} & set(names)), key
 
     settle = funcs[f"{DISCORD}:DirectMessageCog._settle"]
     assert isinstance(settle, ast.AsyncFunctionDef)
@@ -419,3 +572,26 @@ async def caller(): await second()
         assert "lost start result discarded" in str(exc)
     else:
         raise AssertionError("a discarded wrapper result was not found")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        """async def caller():
+    from daimon.core.direct_messages import start_cold_dm
+    await start_cold_dm()
+""",
+        """import daimon.core.direct_messages
+async def caller():
+    await daimon.core.direct_messages.start_cold_dm()
+""",
+    ],
+    ids=["function-local-import", "fully-qualified-call"],
+)
+def test_discarded_import_forms_fail(body: str) -> None:
+    source = {
+        CORE: "async def start_cold_dm(): pass",
+        "packages/adapters/slack/daimon/extra.py": body,
+    }
+    with pytest.raises(AssertionError, match="lost start result discarded"):
+        _check_sources(source, {})

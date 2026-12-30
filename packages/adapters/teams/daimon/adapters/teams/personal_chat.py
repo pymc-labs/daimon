@@ -42,7 +42,7 @@ from daimon.core.dm_access import (
     list_routable_dm_agents,
     lookup_dm_groups,
 )
-from daimon.core.dm_debounce import PICK_EXPIRED, PICK_SECONDS, DmBurst, React
+from daimon.core.dm_debounce import PICK_EXPIRED, PICK_SECONDS, DmBurst, DmBursts, React
 from daimon.core.dm_routing import DmChoose, DmDecision, DmRefused, DmStart, DmUnchecked, Route
 from daimon.core.errors import DaimonError
 from daimon.core.ma_resolver import MAResolverMissError
@@ -184,6 +184,7 @@ async def route_personal_chat(
     tenant_id: uuid.UUID,
     post: Post,
     burst: DmBurst[TeamsInbound],
+    bursts: DmBursts[str, TeamsInbound],
     mark: React[TeamsInbound],
 ) -> bool:
     """True to answer `inbound`; False once the person was told why not.
@@ -219,13 +220,20 @@ async def route_personal_chat(
         await post(notice_card(_refusal(route)))
         return False
     until = int(time() + PICK_SECONDS)
+    pick_id = uuid.uuid4().hex
     choices = [
-        button(VERB, name, "pick", agent=name, until=until) for name in route.agents[:_MAX_CHOICES]
+        button(VERB, name, "pick", agent=name, until=until, pick_id=pick_id)
+        for name in route.agents[:_MAX_CHOICES]
     ]
-    await post(notice_card(_CHOOSE, actions=choices, error=False))
-    found = partial(_binding, runtime, tenant_id=tenant_id, chat=chat)
-    if await burst.hold(found, mark, PICK_SECONDS) is not None:
-        return True
+    card = (chat, pick_id)
+    bursts.remember_card(card, burst)
+    try:
+        await post(notice_card(_CHOOSE, actions=choices, error=False))
+        found = partial(_binding, runtime, tenant_id=tenant_id, chat=chat)
+        if await burst.hold(found, mark, PICK_SECONDS) is not None:
+            return True
+    finally:
+        bursts.forget_card(card, burst)
     if not (burst.stopped or burst.refused):  # a refusal spoke for the burst on its card
         await post(notice_card(PICK_EXPIRED))
     return False
@@ -242,12 +250,10 @@ class TeamsDmPick:
         self,
         runtime: TeamsRuntime,
         *,
-        wake: Callable[[str], None],
-        refuse: Callable[[str], None],
+        held: Callable[[str, str], DmBurst[TeamsInbound] | None],
     ) -> None:
         self._runtime = runtime
-        self._wake = wake
-        self._refuse = refuse
+        self._held = held
 
     async def on_action(
         self, ctx: ActivityContext[AdaptiveCardInvokeActivity]
@@ -263,17 +269,20 @@ class TeamsDmPick:
             return toast(DENIED)
         fields = submitted_fields(activity.value.action.data)
         name, until = str(fields.get("agent") or ""), str(fields.get("until") or "")
+        pick_id = str(fields.get("pick_id") or "")
         if activity.conversation.conversation_type != "personal" or not name:
             return toast(FAILED)
         if not until.isdigit() or int(until) < time():
             return replace_card(notice_adaptive_card(PICK_EXPIRED))
         chat = activity.conversation.id.split(";", 1)[0]
+        burst = self._held(chat, pick_id)
         decision, agents, account_id = await _decide(
             runtime, tenant_id=actor.tenant_id, user_id=actor.user_id
         )
         route = decision.route
         if not decision.may_use(name):
-            self._refuse(chat)
+            if burst is not None:
+                burst.refuse()
             refusal = UNCHECKED if isinstance(route, DmUnchecked) else DM_AGENT_REFUSED
             return replace_card(notice_adaptive_card(refusal))
         agent = next(a for a in agents if a.name == name)
@@ -286,5 +295,6 @@ class TeamsDmPick:
             remember_pick=True,
         )
         log.info("teams.dm.picked", agent=name)
-        self._wake(chat)
+        if burst is not None:
+            burst.wake()
         return replace_card(notice_adaptive_card(f"You chose {name}.", error=False))

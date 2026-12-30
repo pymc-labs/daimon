@@ -129,7 +129,7 @@ from daimon.core.continuity.watch_turn import pause_for_lost_access
 from daimon.core.delivery import WorkflowPoster
 from daimon.core.direct_messages import DirectMessageAccessRevoked, require_dm_turn_grant
 from daimon.core.dm_access import private_chat_over
-from daimon.core.dm_debounce import DmBursts, debounce_seconds
+from daimon.core.dm_debounce import DmBurst, DmBursts, debounce_seconds
 from daimon.core.dm_debounce import React as BurstMark
 from daimon.core.errors import DaimonError
 from daimon.core.features.model_input import FULL_HISTORY, HistoryDepth
@@ -1602,28 +1602,25 @@ class TeamsApp:
                 tenant_id=tenant_id,
                 post=self._post_to(held[0]),
                 burst=burst,
+                bursts=self._dm_bursts,
                 mark=mark,
             )
             if not routed:
                 if not burst.stopped:  # one notice speaks for the whole burst
-                    await self._finish(await self._dm_bursts.end(key, burst))
+                    await self._finish(await self._dm_bursts.end(burst))
                 return
             seconds = await debounce_seconds(
                 self.runtime.sessionmaker, self.runtime.settings, tenant_id, "teams"
             )
             await burst.answer(seconds, mark, answer, steered)
         finally:
-            left = await self._dm_bursts.end(key, burst)
+            left = await self._dm_bursts.end(burst)
             if left := [item for item in left if id(item) not in taken]:
                 self._pending.setdefault(key, []).extend(left)
 
-    def wake_dm(self, chat: str) -> None:
-        """An agent was picked for personal chat `chat`: its held burst, if here, looks now."""
-        self._dm_bursts.wake(chat)
-
-    def refuse_dm(self, chat: str) -> None:
-        """A pick in personal chat `chat` was refused: its held burst, if here, ends now."""
-        self._dm_bursts.refuse(chat)
+    def held_dm_pick(self, chat: str, pick_id: str) -> DmBurst[TeamsInbound] | None:
+        """Return only the burst that posted this pick card on this process."""
+        return self._dm_bursts.card_burst((chat, pick_id))
 
     def _burst_mark(self, tenant_id: uuid.UUID) -> BurstMark[TeamsInbound]:
         """A burst's 👀, only where admission would let the message start a turn."""

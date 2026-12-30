@@ -35,7 +35,7 @@ from .test_cold_dm_real_path import (
 __all__ = ["real_dm"]  # Re-export the real-path fixture for these cases.
 
 
-async def _move_from_other_workspace(real_dm):
+async def _move_from_other_workspace(real_dm, *, disable: bool = True):
     tenant = real_dm.tenants[1]
     async with real_dm.factory.begin() as session:
         await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
@@ -65,8 +65,9 @@ async def _move_from_other_workspace(real_dm):
         source_thread_id=None,
         context=(),
     )
-    async with real_dm.factory.begin() as session:
-        await set_dm_enabled(session, tenant_id=tenant.id, enabled=False)
+    if disable:
+        async with real_dm.factory.begin() as session:
+            await set_dm_enabled(session, tenant_id=tenant.id, enabled=False)
     return moved
 
 
@@ -128,7 +129,8 @@ async def test_first_burst_survives_a_start_during_discovery(
     assert sum(prompt.endswith("joined question") for prompt in prompts) == 1
 
 
-async def test_picker_burst_answers_in_the_winning_conversation(real_dm, monkeypatch):
+@pytest.mark.parametrize("before_click", [False, True], ids=["during-click", "before-click"])
+async def test_picker_burst_answers_in_the_winning_conversation(real_dm, monkeypatch, before_click):
     async with real_dm.factory.begin() as session:
         await set_dm_enabled(session, tenant_id=real_dm.tenants[1].id, enabled=True)
     first, second = _typed("first question", 101), _typed("joined question", 102)
@@ -156,14 +158,18 @@ async def test_picker_burst_answers_in_the_winning_conversation(real_dm, monkeyp
             await clock.finish(shown.wait())
             await clock.finish(real_dm.cog.on_message(second))
             view = selector(first)
-            monkeypatch.setattr(transport, "handle_async_request", pause_listing)
+            if before_click:
+                winner = await moved_chat(real_dm)
+            else:
+                monkeypatch.setattr(transport, "handle_async_request", pause_listing)
             click = interaction()
             picked = tasks.create_task(
                 answer_question(view, real_dm.tenants[0], agent="maya", click=click)
             )
-            await clock.finish(entered.wait())
-            winner = await moved_chat(real_dm)
-            release.set()
+            if not before_click:
+                await clock.finish(entered.wait())
+                winner = await moved_chat(real_dm)
+                release.set()
             await clock.finish(picked)
             await clock.finish(waiting)
 
@@ -174,6 +180,81 @@ async def test_picker_burst_answers_in_the_winning_conversation(real_dm, monkeyp
     assert answers(first) == ["private answer"]
     assert answers(second) == []
     assert first.channel.screen.said()[-1].endswith("**daimon** in **Server 700000101**")
+
+
+@pytest.mark.parametrize("requested", [False, True], ids=["unrequested", "person-picked"])
+async def test_held_workspace_changes_only_for_a_requested_switch(real_dm, requested):
+    original = await moved_chat(real_dm)
+    first, approval, third = (
+        _typed("first question", 201),
+        _typed("yes", 202),
+        _typed("third question", 203),
+    )
+    burst = real_dm.cog._bursts.open((999, 555), first)
+    burst.add(approval)
+    burst.add(third)
+    first_done, continue_groups = asyncio.Event(), asyncio.Event()
+    scope_id, tenant_id = original.scope_id, original.tenant_id
+
+    async def answer(group):
+        nonlocal scope_id, tenant_id
+        scope_id, tenant_id = await real_dm.cog._answer(
+            group, scope_id, tenant_id, burst=burst, follow=True
+        )
+        if group[0] is first:
+            first_done.set()
+            await continue_groups.wait()
+
+    with capture_logs() as logs:
+        async with hang_limit("Discord held workspace remains bound"):
+            draining = asyncio.create_task(burst.answer(5.0, real_dm.cog._react, answer))
+            await first_done.wait()
+            if requested:
+                target = real_dm.tenants[1]
+                async with real_dm.factory.begin() as session:
+                    await set_dm_enabled(session, tenant_id=target.id, enabled=True)
+                admission = await admit_chat(
+                    real_dm.cog.bot.runtime.turn_deps,
+                    target,
+                    external_user_id="999",
+                    channel_id="123",
+                    now=datetime.now(UTC),
+                    role=Role.USER,
+                    verified_membership=True,
+                    is_dm=True,
+                    dm_source_channel_id="123",
+                )
+                real_dm.cog._moves[(999, 555)] = module._Move(
+                    tenant=target,
+                    admission=admission,
+                    remember=False,
+                    row=SimpleNamespace(name="daimon", server="Server 700000102"),
+                    messages=(first.channel.get_partial_message(888),),
+                )
+            else:
+                foreign = await _move_from_other_workspace(real_dm, disable=False)
+                assert foreign.tenant_id != original.tenant_id
+            continue_groups.set()
+            await draining
+    assert answers(first) == ["private answer"]
+    losses = sum(
+        row.get("event") == "discord.dm.dropped" and row.get("reason") == "conversation_moved"
+        for row in logs
+    )
+    if requested:
+        assert answers(approval) == answers(third) == ["private answer"]
+        assert len(real_dm.provider.submissions) == 3
+        assert (await active(real_dm)).tenant_id == target.id
+        assert losses == 0
+    else:
+        assert burst.closed and burst.refused
+        assert answers(approval) == answers(third) == []
+        assert [sent_text(call) for call in approval.channel.send.await_args_list] == [
+            module._DROPPED_NOTICE
+        ]
+        assert third.channel.send.await_count == 0
+        assert len(real_dm.provider.submissions) == 1
+        assert losses == 1
 
 
 async def test_first_burst_releases_before_lost_notice(real_dm):
@@ -489,6 +570,7 @@ async def test_lost_picker_fallback_failure_keeps_the_burst_released(real_dm):
     )
     real_dm.cog._pending[key] = pending
     burst = real_dm.cog._bursts.open(pending, first)
+    pending.burst = burst
     refused = discord.HTTPException(SimpleNamespace(status=404, reason="Not Found"), "gone")
     first.channel.screen.refuse = refused
     first.channel.send.side_effect = refused

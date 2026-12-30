@@ -511,3 +511,39 @@ async def test_foreign_winner_during_picker_is_never_answered(real_slack_dm):
     assert (await active(world)).scope_id == winner.scope_id
     assert answers(world) == []
     assert provider.submissions == []
+
+
+async def test_late_pick_cannot_settle_a_newer_burst(real_slack_dm):
+    world = real_slack_dm
+    await allow_picker(world)
+    offered = asyncio.Event()
+
+    async def post(_url, **kwargs):
+        if "blocks" in kwargs["json"]:
+            offered.set()
+        return CallbackResult(payload=CHAT_OK_PAYLOAD)
+
+    respond_with(world.fake, "chat.postMessage", post)
+    async with hang_limit("late Slack pick keeps newer burst"):
+        waiting = asyncio.create_task(
+            dm_module.handle_direct_message(world.runtime, event("first", "1.1"), team_id=TEAM)
+        )
+        await offered.wait()
+        old = world.runtime.dm_bursts._open[KEY]
+        world.provider.pause_next_listing = True
+        picking = asyncio.create_task(
+            dm_module.handle_dm_agent_pick(world.runtime, pick("9999999999"))
+        )
+        await world.provider.listing_entered.wait()
+        await competing_start(world, other_workspace=True)
+        old.refuse()
+        await world.runtime.dm_bursts.end(old)
+        retry = event("new question", "1.2")
+        newer = world.runtime.dm_bursts.open(KEY, retry)
+        world.provider.release_listing.set()
+        await picking
+        await waiting
+    assert newer.unanswered == [retry]
+    assert not newer.closed and not newer.refused
+    assert world.runtime.dm_bursts._open.get(KEY) is newer
+    assert answers(world) == []

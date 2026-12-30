@@ -90,6 +90,8 @@ class DmBurst[T]:
 
         An approval reply ends the wait at once: it answers a question already asked.
         """
+        if self.closed or self.refused:
+            return
         self._last = monotonic()
         self._first = min(self._first, self._last)
         self.unanswered.append(item)
@@ -171,13 +173,21 @@ class DmBurst[T]:
         handler's to report; anything it raises ends the burst with the rest unanswered.
         `finish` is given the messages a running reply took (`offer`).
         """
+        if self.closed or self.refused:
+            return
         self.seconds = seconds
         if seconds > 0 and not (self._flush or self._stopped):
             await self.mark(self.unanswered[0], react)
-        while batch := await self._take(seconds):
+        while not (self.closed or self.refused):
+            if not (batch := await self._take(seconds)):
+                return
             for group in split_approvals(batch, self._text_of):
+                if self.closed or self.refused:
+                    return
                 self.reply = steering.begin() if self._key_of is not None else None
                 await answer_group(group)
+                if self.closed or self.refused:
+                    return
                 del self.unanswered[: len(group)]
                 if (key_of := self._key_of) is not None:
                     # What the reply took is answered; the rest waits for the next.
@@ -258,6 +268,7 @@ class DmBursts[K: Hashable, T]:
         self, text_of: Callable[[T], str], key_of: Callable[[T], str] | None = None
     ) -> None:
         self._open: dict[K, DmBurst[T]] = {}
+        self._cards: dict[Hashable, DmBurst[T]] = {}
         self._text_of = text_of
         self._key_of = key_of
         self._stopping = False
@@ -265,7 +276,7 @@ class DmBursts[K: Hashable, T]:
     def join(self, key: K, item: T) -> DmBurst[T] | None:
         """Add `item` to the conversation's open burst; None when it has none or holds none."""
         burst = self._open.get(key)
-        if burst is None or burst.closed or burst.seconds == 0:
+        if burst is None or burst.closed or burst.refused or burst.seconds == 0:
             return None
         burst.add(item)
         return burst
@@ -277,19 +288,51 @@ class DmBursts[K: Hashable, T]:
         self._open[key] = burst
         return burst
 
-    def rekey(self, old: K, new: K, *, replace_existing: bool = True) -> bool:
+    def rekey(self, old: K, new: K, burst: DmBurst[T], *, replace_existing: bool = True) -> bool:
         """Move an open burst to a different key, leaving it in place if the move is refused."""
         if not replace_existing and new in self._open:
             return False
-        if (burst := self._open.pop(old, None)) is None:
+        if self._open.get(old) is not burst or burst.closed or burst.refused:
             return False
+        del self._open[old]
         self._open[new] = burst
         return True
 
-    async def end(self, key: K, burst: DmBurst[T]) -> list[T]:
+    def _remove(self, burst: DmBurst[T]) -> bool:
+        for key, current in self._open.items():
+            if current is burst:
+                del self._open[key]
+                self._cards = {
+                    card: held for card, held in self._cards.items() if held is not burst
+                }
+                return True
+        return False
+
+    def remember_card(self, card: Hashable, burst: DmBurst[T]) -> None:
+        """Associate a posted pick card with only the burst that opened it."""
+        if any(current is burst for current in self._open.values()) and not (
+            burst.closed or burst.refused
+        ):
+            self._cards[card] = burst
+
+    def card_burst(self, card: Hashable) -> DmBurst[T] | None:
+        """A late card cannot claim a different burst opened for the same person."""
+        burst = self._cards.get(card)
+        if (
+            burst is not None
+            and not (burst.closed or burst.refused)
+            and any(current is burst for current in self._open.values())
+        ):
+            return burst
+        return None
+
+    def forget_card(self, card: Hashable, burst: DmBurst[T]) -> None:
+        if self._cards.get(card) is burst:
+            del self._cards[card]
+
+    async def end(self, burst: DmBurst[T]) -> list[T]:
         """Close `burst`, so later messages open a new one; the messages it never answered."""
-        if self._open.get(key) is burst:
-            del self._open[key]
+        self._remove(burst)
         return await burst.close()
 
     def wake(self, key: K) -> None:
@@ -297,33 +340,21 @@ class DmBursts[K: Hashable, T]:
         if (burst := self._open.get(key)) is not None:
             burst.wake()
 
-    def refuse(self, key: K) -> None:
-        """A pick for `key` was refused: its held burst ends now."""
-        if (burst := self._open.get(key)) is not None:
+    def refuse(self, burst: DmBurst[T]) -> None:
+        """Refuse a pick's own burst only while that same burst is still open."""
+        if any(current is burst for current in self._open.values()) and not burst.closed:
             burst.refuse()
 
-    def detach(self, key: K, burst: DmBurst[T] | None = None) -> DmBurst[T] | None:
+    def detach(self, burst: DmBurst[T]) -> DmBurst[T] | None:
         """Remove and refuse a burst without awaiting its reaction cleanup.
 
         A caller may then tell the person while a fresh message opens a new burst.
-        The identity check keeps a stale closer from removing that newer burst.
+        An already settled burst cannot remove or refuse a newer one.
         """
-        current = self._open.get(key)
-        if burst is None:
-            burst = current
-        if burst is None:
+        if burst.closed or not self._remove(burst):
             return None
-        if current is burst:
-            del self._open[key]
         burst.refuse()
         return burst
-
-    async def refuse_and_end(self, key: K) -> list[T]:
-        """Release a refused pick before its notice can admit another message."""
-        burst = self.detach(key)
-        if burst is None:
-            return []
-        return await burst.close()
 
     def stop(self) -> None:
         """Skip every wait, now and in bursts opened later: the process is stopping."""

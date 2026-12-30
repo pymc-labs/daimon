@@ -252,6 +252,7 @@ def _attachments(message: discord.Message | _DmRequest) -> list[discord.Attachme
 class _PendingSelection:
     message: discord.Message | _DmRequest
     expires_at: float
+    burst: DmBurst[discord.Message] | None = None
     picker: AgentPicker | None = None
     consumed: bool = False
     started_scope_id: str | None = None
@@ -634,6 +635,7 @@ class DirectMessageCog(commands.Cog):
         self,
         message: discord.Message | _DmRequest,
         *,
+        burst: DmBurst[discord.Message],
         tried: list[uuid.UUID] | None = None,
     ) -> DirectMessageRow | _PendingSelection | _LostStart | None:
         """`tried` collects each server looked at, so a failure can name the last one."""
@@ -695,18 +697,21 @@ class DirectMessageCog(commands.Cog):
         if not rows:
             await self._post(message, notice_card(_DISCOVERY_FAILURE_NOTICE))
             return None
-        return await self._offer(message, rows)
+        return await self._offer(message, rows, burst)
 
     async def _offer(
-        self, message: discord.Message | _DmRequest, rows: list[AgentRow]
+        self,
+        message: discord.Message | _DmRequest,
+        rows: list[AgentRow],
+        burst: DmBurst[discord.Message],
     ) -> _PendingSelection:
         """Ask who should answer `message`; the pick starts the conversation, and the question
         becomes its card."""
         assert isinstance(message.channel, discord.DMChannel), "only a DM asks"
         key = (message.author.id, message.channel.id)
-        pending = _PendingSelection(message, monotonic() + SELECTION_SECONDS)
+        pending = _PendingSelection(message, monotonic() + SELECTION_SECONDS, burst=burst)
         self._pending[key] = pending
-        self._bursts.rekey(key, pending)
+        self._bursts.rekey(key, pending, burst)
 
         async def tell_failure(text: str) -> None:
             pending.refusal = text
@@ -714,9 +719,6 @@ class DirectMessageCog(commands.Cog):
         async def start_pick(row: AgentRow) -> None:
             async with self.bot.runtime.sessionmaker() as session:
                 tenant = await get_tenant(session, row.tenant_id)
-            if await self._conversation(message) is not None:
-                self._suppress(message, "selection_superseded")
-                return
             if tenant is None:
                 self._suppress(message, "tenant_unavailable")
                 return
@@ -783,7 +785,7 @@ class DirectMessageCog(commands.Cog):
             sent = await self._post(message, picker)
         except BaseException:
             self._drop(pending)
-            self._bursts.rekey(pending, key)
+            self._bursts.rekey(pending, key, burst)
             raise
         picker.message = message.channel.get_partial_message(sent.id)
         return pending
@@ -802,7 +804,7 @@ class DirectMessageCog(commands.Cog):
             pending.message,
             reason="pick_failed",
             tenant_id=None,
-            burst_key=pending,
+            burst=pending.burst,
             pending=pending,
         )
 
@@ -821,7 +823,8 @@ class DirectMessageCog(commands.Cog):
             del self._pending[key]
         if pending.picker is not None:
             pending.picker.stop()
-        self._bursts.wake(pending)
+        if pending.burst is not None and not pending.burst.closed:
+            pending.burst.wake()
 
     async def _post(
         self, message: discord.Message | _DmRequest, view: discord.ui.LayoutView
@@ -1314,19 +1317,13 @@ class DirectMessageCog(commands.Cog):
                 message,
                 reason="switch_failed",
                 tenant_id=move.tenant.id,
-                burst_key=(message.author.id, message.channel.id) if burst is not None else None,
                 burst=burst,
                 move=move,
                 notice=failure,
                 already_logged=failed,
             )
             return None
-        await self._finish(
-            move,
-            change_card(failure)
-            if moved is None
-            else identity_card(move.row.name, move.row.server),
-        )
+        await self._finish(move, identity_card(move.row.name, move.row.server))
         return moved
 
     async def _restart_from_form(self, interaction: discord.Interaction, form: AgentPicker) -> None:
@@ -1923,7 +1920,7 @@ class DirectMessageCog(commands.Cog):
                         found = await self._conversation(message)
                         fresh = found is None
                         if fresh and self._open_pick(key) is None:
-                            opened = await self._open(message)
+                            opened = await self._open(message, burst)
                             if isinstance(opened, _PendingSelection):
                                 pending = burst_key = opened
                             elif isinstance(opened, _LostStart):
@@ -1958,8 +1955,8 @@ class DirectMessageCog(commands.Cog):
                             scope_id: str | None = found.scope_id
 
                             async def answer(group: list[discord.Message]) -> None:
-                                nonlocal scope_id
-                                scope_id = await self._answer(
+                                nonlocal scope_id, tenant_id
+                                scope_id, tenant_id = await self._answer(
                                     group,
                                     scope_id,
                                     tenant_id,
@@ -1969,7 +1966,7 @@ class DirectMessageCog(commands.Cog):
                                 )
 
                             if pending is not None and self._bursts.rekey(
-                                burst_key, key, replace_existing=False
+                                burst_key, key, burst, replace_existing=False
                             ):
                                 burst_key = key
                             await burst.answer(seconds, self._react, answer)
@@ -1979,7 +1976,6 @@ class DirectMessageCog(commands.Cog):
                         message,
                         reason="start_lost",
                         tenant_id=lost_start,
-                        burst_key=burst_key,
                         burst=burst,
                     )
                     return
@@ -1988,15 +1984,14 @@ class DirectMessageCog(commands.Cog):
                         message,
                         reason="pick_failed",
                         tenant_id=None,
-                        burst_key=burst_key,
                         burst=burst,
                         pending=pending,
                     )
                     return
-                await self._bursts.end(burst_key, burst)
+                await self._bursts.end(burst)
             finally:
                 # An error no turn handled, or a cancellation: nothing left goes unheard.
-                if left := await self._bursts.end(burst_key, burst):
+                if left := await self._bursts.end(burst):
                     await self._tell_dropped(
                         left[0],
                         reason="burst_interrupted",
@@ -2009,12 +2004,12 @@ class DirectMessageCog(commands.Cog):
                     )
 
     async def _open(
-        self, message: discord.Message
+        self, message: discord.Message, burst: DmBurst[discord.Message]
     ) -> DirectMessageRow | _PendingSelection | _LostStart | None:
         """Open a first chat or offer a picker. Return None if discovery refused it."""
         tried: list[uuid.UUID] = []
         try:
-            return await self._discover(message, tried=tried)
+            return await self._discover(message, burst=burst, tried=tried)
         except _DM_FAILURES as exc:
             tenant_id = tried[-1] if tried else None
             log.warning(
@@ -2032,6 +2027,12 @@ class DirectMessageCog(commands.Cog):
 
     def _open_pick(self, key: tuple[int, int]) -> _PendingSelection | None:
         pending = self._pending.get(key)
+        if (
+            pending is not None
+            and pending.burst is not None
+            and (pending.burst.closed or pending.burst.refused)
+        ):
+            return None
         if pending is not None and (pending.consumed or monotonic() < pending.expires_at):
             return pending
         return None
@@ -2069,11 +2070,17 @@ class DirectMessageCog(commands.Cog):
         *,
         burst: DmBurst[discord.Message],
         follow: bool,
-    ) -> str | None:
+    ) -> tuple[str | None, uuid.UUID]:
         """One turn for `group`, sent into `scope_id`; the conversation the next one goes to."""
         first = group[0]
         try:
-            return await self._reply(group, expected_scope_id=scope_id, burst=burst, follow=follow)
+            return await self._reply(
+                group,
+                expected_scope_id=scope_id,
+                tenant_id=tenant_id,
+                burst=burst,
+                follow=follow,
+            )
         except _DM_FAILURES as exc:
             log.warning(
                 "discord.dm.reply_failed",
@@ -2085,7 +2092,7 @@ class DirectMessageCog(commands.Cog):
             with contextlib.suppress(discord.HTTPException):
                 await self._post(first, notice_card(_REPLY_FAILED_NOTICE))
             await self._report(tenant_id, "reply", first)
-            return scope_id
+            return scope_id, tenant_id
 
     async def _report(
         self,
@@ -2134,7 +2141,6 @@ class DirectMessageCog(commands.Cog):
         *,
         reason: str,
         tenant_id: uuid.UUID | None,
-        burst_key: object | None = None,
         burst: DmBurst[discord.Message] | None = None,
         pending: _PendingSelection | None = None,
         move: _Move | None = None,
@@ -2145,7 +2151,7 @@ class DirectMessageCog(commands.Cog):
         if pending is not None:
             pending.told = True
             self._drop(pending)
-        detached = self._bursts.detach(burst_key, burst) if burst_key is not None else None
+        detached = self._bursts.detach(burst) if burst is not None else None
         if detached is not None:
             await detached.close()
         card_notice = pending is not None or move is not None
@@ -2166,7 +2172,12 @@ class DirectMessageCog(commands.Cog):
             await self._finish(move, change_card(notice))
             if not move.told:
                 with contextlib.suppress(discord.HTTPException):
-                    await self._post(message, notice_card(notice))
+                    await self._post(
+                        message,
+                        notice_card(
+                            _DROPPED_NOTICE if notice.endswith(_DROPPED_NOTICE) else notice
+                        ),
+                    )
 
     async def _explain_no_private_chat(
         self,
@@ -2514,9 +2525,10 @@ class DirectMessageCog(commands.Cog):
         group: list[discord.Message],
         *,
         expected_scope_id: str | None,
+        tenant_id: uuid.UUID,
         burst: DmBurst[discord.Message],
         follow: bool,
-    ) -> str | None:
+    ) -> tuple[str | None, uuid.UUID]:
         """Answer the held `group` in one turn, in `expected_scope_id`.
 
         The conversation the next group goes to: the one that answered or, to `follow`, one
@@ -2524,6 +2536,14 @@ class DirectMessageCog(commands.Cog):
         """
         message = group[0]
         conversation = await self._conversation(message)
+        if conversation is not None and conversation.tenant_id != tenant_id:
+            await self._settle_lost_start(
+                message,
+                reason="conversation_moved",
+                tenant_id=tenant_id,
+                burst=burst,
+            )
+            return expected_scope_id, tenant_id
         if conversation is None or conversation.scope_id != expected_scope_id:
             # Messages sent before /dm-me moved the conversation.
             self._suppress(message, "conversation_moved")
@@ -2533,9 +2553,10 @@ class DirectMessageCog(commands.Cog):
                 tenant_id=conversation.tenant_id if conversation is not None else None,
             )
             if not follow:
-                return expected_scope_id
-            return None if conversation is None else conversation.scope_id
-        return (await self._turns(message, conversation, group, burst=burst)).scope_id
+                return expected_scope_id, tenant_id
+            return (None if conversation is None else conversation.scope_id), tenant_id
+        answered = await self._turns(message, conversation, group, burst=burst)
+        return answered.scope_id, answered.tenant_id
 
     async def _turns(
         self,
@@ -2556,7 +2577,7 @@ class DirectMessageCog(commands.Cog):
         while True:
             if (move := self._moves.pop(key, None)) is not None:
                 moved = await self._make_move(message, move, dropped=stopped, burst=burst)
-                if moved is None and burst is not None:
+                if moved is None and (stopped or burst is not None):
                     return conversation
                 conversation = moved or conversation
             answered = await self._turn(
