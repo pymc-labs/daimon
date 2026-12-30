@@ -39,6 +39,18 @@ LIVE_CALLERS = (
 # An internal caller is listed only when that enclosing function reaches a live path.
 CORE = "packages/core/daimon/core/"
 SWITCH_EXPORTS = {
+    (CORE + "channel_backend.py", "decide_turn_backend"): (
+        CORE + "channel_backend.py",
+        "resolve_turn_backend",
+    ),
+    (CORE + "channel_backend.py", "record_turn_backend"): (
+        CORE + "channel_backend.py",
+        "resolve_turn_backend",
+    ),
+    (CORE + "turn/admission.py", "admission_channel_pin"): (
+        CORE + "turn/admission.py",
+        "_admit_gates",
+    ),
     (CORE + "provider_switch_rules.py", "private_job_provider_allowed"): (
         CORE + "stores/routines.py",
         "agent_may_hold_private_job",
@@ -164,6 +176,42 @@ def test_each_listed_extracted_switch_decision_has_a_live_caller() -> None:
             and node.func.id == decision
             for node in ast.walk(enclosing)
         ), f"{caller_path}:{caller_name} does not call {decision}"
+
+
+def test_live_backend_selection_locks_then_decides_then_records() -> None:
+    tree = ast.parse((ROOT / CORE / "channel_backend.py").read_text())
+    functions = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    live = functions["resolve_turn_backend"]
+    calls = [
+        (node.lineno, node.func.id)
+        for node in ast.walk(live)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    ]
+    sequence = [
+        name for _, name in sorted(calls) if name in {"decide_turn_backend", "record_turn_backend"}
+    ]
+    assert sequence == ["decide_turn_backend", "record_turn_backend"]
+    lock = next(
+        node.lineno
+        for node in ast.walk(live)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "lock_policy_writes_shared"
+    )
+    assert lock < next(line for line, name in calls if name == "decide_turn_backend")
+    for name in ("resolve_turn_backend", "decide_turn_backend", "record_turn_backend"):
+        writes = [
+            node
+            for node in ast.walk(functions[name])
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "put_config_revision"
+        ]
+        assert len(writes) == (1 if name == "record_turn_backend" else 0)
 
 
 @pytest.mark.parametrize(
