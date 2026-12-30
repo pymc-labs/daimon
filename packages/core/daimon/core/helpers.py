@@ -929,12 +929,11 @@ class _Desk:
             self.count(ask.conversation, run, cost, ended=ended)
 
         def led_by(copy: str) -> _Quiet:
-            """The run a copy worked for: the one that ran when it was first seen."""
+            """The run a copy worked for: the one that ran when it was first seen, which
+            is by that run's last render."""
             return leads.setdefault(copy, runs[-1])
 
         def counted() -> _Quiet:
-            for copy in observation.side_costs if runs else ():
-                led_by(copy)
             runs.append(_Quiet(tally))
             return runs[-1]
 
