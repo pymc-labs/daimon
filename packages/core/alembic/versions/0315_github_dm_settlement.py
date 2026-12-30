@@ -7,8 +7,8 @@ schema: expand
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0314_github_dm_settlement"
-down_revision: str | None = "0313_workflow_message_trigger"
+revision: str = "0315_github_dm_settlement"
+down_revision: str | None = "0314_gemini_pending_deletes"
 branch_labels: str | None = None
 depends_on: str | None = None
 
