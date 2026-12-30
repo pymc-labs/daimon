@@ -3,15 +3,17 @@ the chat platform, decides; a platform that cannot answer is a warning, as for o
 
 from __future__ import annotations
 
+import uuid
+from dataclasses import replace
 from typing import Any
 
 import pytest
 from daimon.core.config import McpSettings
 from daimon.core.workflows import service
 from daimon.core.workflows.access import Who
-from daimon.core.workflows.service import Env
+from daimon.core.workflows.service import Env, Invalid
 from daimon.core.workflows.validate import Validation
-from daimon.testing.admin_facts import make_discord_team
+from daimon.testing.admin_facts import DiscordTeam, make_discord_team
 from daimon.testing.sim.network import ProviderNetwork
 from daimon.testing.workflows import NOW, make_world
 from pydantic import HttpUrl, SecretStr
@@ -24,15 +26,11 @@ ARGS = {"source": "cal", "statuses": []}
 ADMIN = ("admin_only_step", "admin_unverified")
 
 
-async def _publish(
-    db_session: AsyncSession,
-    tool: str,
-    who: str | None,
-    *,
-    shared: bool = False,
-    down: bool = False,
-) -> Validation:
-    """Validate the draft as `who`, a person of the team who edits it (None: its owner)."""
+async def _drafted(
+    db_session: AsyncSession, tool: str, who: str | None, *, shared: bool = False
+) -> tuple[DiscordTeam, Env, uuid.UUID, dict[str, Any]]:
+    """A workflow with the step as `who`, a person of the team who edits it (None: its owner),
+    sees it, and its spec with a change that makes it theirs to publish."""
     team = await make_discord_team(db_session)
     step: dict[str, Any] = {"kind": "action", "tool": tool, "args": ARGS if tool == SAVE else {}}
     nodes = {"a": step | {"next": "f"}, "f": {"kind": "finish"}}
@@ -46,10 +44,23 @@ async def _publish(
     settings = world.settings.model_copy(update={"mcp": mcp})
     env = Env(world.sm, settings, Who(world.tenant_id, account), NOW)
     spec = (await service.get_draft(env, world.workflow_id)).spec
-    spec["triggers"] = [{"id": "go", "kind": "manual"}]  # a change that makes it theirs
+    spec["triggers"] = [{"id": "go", "kind": "manual"}]
+    return team, env, world.workflow_id, spec
+
+
+async def _publish(
+    db_session: AsyncSession,
+    tool: str,
+    who: str | None,
+    *,
+    shared: bool = False,
+    down: bool = False,
+) -> Validation:
+    """What an editor's check says when `who` would publish it (`_drafted`)."""
+    team, env, workflow_id, spec = await _drafted(db_session, tool, who, shared=shared)
     team.discord.down = down
     with ProviderNetwork({team.discord.host: team.discord}).installed():
-        return await service.validate(env, world.workflow_id, spec)
+        return await service.validate(env, workflow_id, spec)
 
 
 def _found(result: Validation, codes: tuple[str, ...] = ADMIN) -> dict[str, str | None]:
@@ -73,11 +84,42 @@ async def test_a_member_is_refused_on_the_admin_only_step_in_plain_words(
     assert "daimon" not in message.lower(), "no tool names"
 
 
+async def test_a_member_cannot_publish_the_admin_only_step(db_session: AsyncSession) -> None:
+    team, env, workflow_id, spec = await _drafted(db_session, SAVE, "member")
+    with ProviderNetwork({team.discord.host: team.discord}).installed():
+        revision = (await service.get_draft(env, workflow_id)).revision
+        await service.save_draft(env, workflow_id, base_revision=revision, spec=spec)
+        with pytest.raises(Invalid, match="only an admin can use"):
+            await service.publish(env, workflow_id, "Ship")
+
+
 async def test_a_platform_that_cannot_answer_is_a_warning_and_each_run_asks_again(
     db_session: AsyncSession,
 ) -> None:
     result = await _publish(db_session, LIST, "owner", down=True)
     assert _found(result) == {"warning:admin_unverified": "a"}, result
+
+
+async def test_showing_a_draft_asks_the_platform_nothing_and_publish_asks_it_once(
+    db_session: AsyncSession,
+) -> None:
+    """The platform may be slow: who opens the page doesn't wait for it, and publish asks
+    before it locks the workflow, not again after."""
+    team, env, workflow_id, spec = await _drafted(db_session, LIST, "owner")
+    viewer = replace(env, who=Who(env.who.tenant_id, team.member.account_id))
+
+    def asked() -> int:
+        return len(team.discord.requests("GET", ".*/members/[0-9]+"))
+
+    with ProviderNetwork({team.discord.host: team.discord}).installed():
+        revision = (await service.get_draft(env, workflow_id)).revision
+        await service.save_draft(env, workflow_id, base_revision=revision, spec=spec)
+        await service.get_draft(env, workflow_id)
+        await service.context(env, workflow_id, None)
+        await service.validate(viewer, workflow_id, spec)
+        assert asked() == 0, "the draft view, Ask Daimon and a viewer's check"
+        await service.publish(env, workflow_id, "Ship")
+        assert asked() == 1
 
 
 async def test_a_step_anyone_may_run_is_not_asked_about_the_publisher(

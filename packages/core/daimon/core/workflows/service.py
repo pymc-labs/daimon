@@ -450,7 +450,6 @@ async def publish_checks(
     async with env.sm() as session:
         errors += await provider_refusals(session, env.settings, place, tenant.platform)
         errors += await _publisher_refusals(session, tenant.platform, spec, by)
-        errors += await _admin_step_refusals(env, spec, by)
         errors += await _approver_refusals(session, tenant, spec)
         errors += await _children_refusals(env, session, spec, by, probe=probe)
         errors += await _admission_refusals(env, session, place, tenant.platform, probe=probe)
@@ -475,6 +474,8 @@ async def publish_checks(
             reads = member_reads(env.sm, env.settings, workflow.tenant_id)
             if (private := await private_reach(session, place, by, reads)) is not None:
                 errors.append(private)
+    if probe:  # It asks the platform, so with no transaction open.
+        errors += await _admin_step_refusals(env, spec, by)
     # The surface checks as its caller: another publisher's places are left to the run.
     resolve = env.destinations if probe and by == env.who.account_id else None
     places = await destination_problems(
