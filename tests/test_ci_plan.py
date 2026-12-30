@@ -192,7 +192,15 @@ def test_delete_place_names_runs_both_readers() -> None:
 def test_web_adapter_change_runs_only_its_suites() -> None:
     paths = ["packages/adapters/web/daimon/adapters/web/app.py"]
     suites, jobs = _tests(paths)
-    assert suites == {"web", "parity", "lint", "shard-check", "image-daimon", "door"}
+    assert suites == {
+        "web",
+        "parity",
+        "lint",
+        "shard-check",
+        "image-daimon",
+        "door",
+        "rule-inventory",
+    }
     assert jobs == {
         "lint",
         "pytest-db",
@@ -207,7 +215,22 @@ def test_web_adapter_change_runs_only_its_suites() -> None:
     legs = {job: json.loads(result[job])["include"] for job in plan.MATRICES}
     assert {leg["suite"] for leg in legs["pytest-db"]} == {"parity"}
     assert [leg["suite"] for leg in legs["pytest-db-settled"]] == ["web"]
-    assert legs["pytest-light"] == [{"suite": "door", "paths": "packages/door"}]
+    assert legs["pytest-light"] == [
+        {
+            "suite": "rule-inventory",
+            "paths": "packages/core/tests/test_switch_rule_callers_contract.py",
+        },
+        {"suite": "door", "paths": "packages/door"},
+    ]
+
+
+def test_app_only_production_python_runs_rule_inventory() -> None:
+    suites, _ = _tests(["apps/report-host/src/daimon_report_host/app.py"])
+    assert "rule-inventory" in suites
+    result = plan.plan_tests(["apps/report-host/src/daimon_report_host/app.py"])
+    legs = json.loads(result["pytest-light"])["include"]
+    assert any(leg["suite"] == "rule-inventory" for leg in legs)
+    assert not plan.scans_provider_rules("apps/report-host/tests/test_app.py")
 
 
 def test_a_workflow_change_runs_the_repo_tests_and_the_door() -> None:
@@ -283,7 +306,10 @@ _DOOR_SUITES = {"door", "door-standalone", "core", "mcp", "lint"}
 @pytest.mark.parametrize(
     ("path", "expected"),
     [
-        ("packages/door/daimon_door/_door.py", _DOOR_SUITES | {"discord", "image-daimon"}),
+        (
+            "packages/door/daimon_door/_door.py",
+            _DOOR_SUITES | {"discord", "image-daimon", "rule-inventory"},
+        ),
         ("packages/testing/daimon/testing/door_fixtures/CONTRACT.md", _DOOR_SUITES),
         ("docs/examples/fastmcp_server.py", _DOOR_SUITES),
     ],
