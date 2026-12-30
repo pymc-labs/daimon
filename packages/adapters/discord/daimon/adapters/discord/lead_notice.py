@@ -117,9 +117,7 @@ def discord_named_hold_notifier(
         except (LookupError, ValueError):
             return OUTCOME_BY_CONDITION[Condition.PERMANENT_FAILURE], "Recipient is unavailable"
 
-        async def attempt(
-            url: str, nonce: str, may_send: Callable[[], bool]
-        ) -> tuple[HoldOutcome, str | None]:
+        async def attempt(url: str, nonce: str) -> tuple[HoldOutcome, str | None]:
             if not env_admits(policies, tenant_id, recipient):
                 return (
                     OUTCOME_BY_CONDITION[Condition.POLICY_BLOCKED],

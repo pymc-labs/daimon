@@ -270,7 +270,7 @@ async def enter_send(
                 **delivery,
                 "entered": True,
                 "attempts": attempts + 1,
-                "at": now.isoformat(),
+                "at": max(claim_clock(delivery), now).isoformat(),
             },
         }
         return True

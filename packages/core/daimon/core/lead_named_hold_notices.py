@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
 POLL_INTERVAL_S: Final = 60.0
-type Attempt = Callable[[str, str, Callable[[], bool]], Awaitable[tuple[data.Outcome, str | None]]]
+type Attempt = Callable[[str, str], Awaitable[tuple[data.Outcome, str | None]]]
 type Prepare = Callable[[UUID, str, str], Awaitable[Attempt | tuple[data.Outcome, str | None]]]
 type Clock = Callable[[], datetime]
 
@@ -51,7 +51,6 @@ async def poll_named_holds_once(
                 continue
             state = data.Outcome.RETRY
             reason: str | None = None
-            entered = False
             try:
                 if should_stop():
                     state = data.OUTCOME_BY_CONDITION[data.Condition.WORKER_STOPPING]
@@ -65,9 +64,6 @@ async def poll_named_holds_once(
                     prepared = await send(item.tenant_id, item.guild_id, person)
                     if isinstance(prepared, tuple):
                         state, reason = cast(tuple[data.Outcome, str | None], prepared)
-                        if should_stop():
-                            state = data.OUTCOME_BY_CONDITION[data.Condition.WORKER_STOPPING]
-                            reason = None
                     elif should_stop():
                         state = data.OUTCOME_BY_CONDITION[data.Condition.WORKER_STOPPING]
                     elif not await data.ready_for_send(sessions, item, clock()):
@@ -81,15 +77,17 @@ async def poll_named_holds_once(
                     elif not await data.enter_send(sessions, item, clock()):
                         state = data.OUTCOME_BY_CONDITION[data.Condition.NO_LONGER_ELIGIBLE]
                     else:
-                        entered = True
                         # The row and workspace were read without a lock just
                         # before this one call. A concurrent erasure may finish
                         # after the read; settlement will not restore its row.
-                        state, reason = await prepared(url, item.nonce, lambda: not should_stop())
+                        state, reason = await prepared(url, item.nonce)
             except Exception as exc:
                 log.warning("lead_named_hold.delivery_error", err_type=type(exc).__name__)
-                if should_stop() and not entered:
-                    state = data.OUTCOME_BY_CONDITION[data.Condition.WORKER_STOPPING]
+            # A stopped worker gives back any failed claim, even when the send
+            # call was entered. Settlement restores its original count and nonce.
+            if should_stop() and state != data.Outcome.SENT:
+                state = data.OUTCOME_BY_CONDITION[data.Condition.WORKER_STOPPING]
+                reason = None
             await data.settle(sessions, item, state, reason, clock())
             sent += state == data.Outcome.SENT
         except Exception as exc:

@@ -770,13 +770,18 @@ async def test_idle_named_hold_poller_wakes_without_spending_notice_drain_budget
     assert not any(entry["event"] == "discord.drain_named_holds_pending" for entry in logs)
 
 
-async def test_rate_limited_hold_cut_at_shutdown_recovers_with_the_same_nonce(
-    db_nullpool_engine: AsyncEngine, db_clean: None, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("connection_raises", [False, True])
+async def test_shutdown_cut_hold_recovers_with_the_same_nonce(
+    db_nullpool_engine: AsyncEngine,
+    db_clean: None,
+    monkeypatch: pytest.MonkeyPatch,
+    connection_raises: bool,
 ) -> None:
     import json
     from datetime import timedelta
     from uuid import uuid4
 
+    from aiohttp import ClientConnectionError
     from cryptography.fernet import Fernet
     from daimon.adapters.discord.lead_notice import discord_named_hold_notifier
     from daimon.core.github_credentials import build_multifernet
@@ -814,7 +819,25 @@ async def test_rate_limited_hold_cut_at_shutdown_recovers_with_the_same_nonce(
         ("8",),
     )
     now = datetime.now(UTC)
+    if connection_raises:
+        async with sessions() as session, session.begin():
+            await session.execute(
+                text("UPDATE lead_named_holds SET deliveries = CAST(:delivery AS jsonb)"),
+                {
+                    "delivery": json.dumps(
+                        {
+                            "8": {
+                                "state": "retry",
+                                "at": (now - timedelta(minutes=5)).isoformat(),
+                                "attempts": 4,
+                                "nonce": "42",
+                            }
+                        }
+                    )
+                },
+            )
     gate_cleared = asyncio.Event()
+    request_entered = asyncio.Event()
 
     class ObservedGate(asyncio.Event):
         def clear(self) -> None:
@@ -822,12 +845,17 @@ async def test_rate_limited_hold_cut_at_shutdown_recovers_with_the_same_nonce(
             gate_cleared.set()
 
     class Response:
-        def __init__(self, status: int) -> None:
+        def __init__(self, status: int, closed: asyncio.Event) -> None:
             self.status = status
+            self.closed = closed
             self.reason = "rate limited" if status == 429 else "OK"
             self.headers = {"content-type": "application/json", "Via": "fake-discord"}
 
         async def __aenter__(self) -> Response:
+            if self.status == 599:
+                request_entered.set()
+                await self.closed.wait()
+                raise ClientConnectionError("connection closed during shutdown")
             return self
 
         async def __aexit__(self, *args: Any) -> None:
@@ -841,16 +869,18 @@ async def test_rate_limited_hold_cut_at_shutdown_recovers_with_the_same_nonce(
             self.status = status
             self.nonces: list[str] = []
             self.closed = False
+            self.closed_event = asyncio.Event()
 
         def request(self, *args: Any, **kwargs: Any) -> Response:
             self.nonces.append(json.loads(kwargs["data"])["nonce"])
-            return Response(self.status)
+            return Response(self.status, self.closed_event)
 
         async def close(self) -> None:
             self.closed = True
+            self.closed_event.set()
 
     bot = make_bot(_make_runtime())
-    waiting_session = Session(429)
+    waiting_session = Session(599 if connection_raises else 429)
     bot.http._HTTPClient__session = waiting_session  # pyright: ignore[reportPrivateUsage]
     observed_gate = ObservedGate()
     observed_gate.set()
@@ -880,14 +910,23 @@ async def test_rate_limited_hold_cut_at_shutdown_recovers_with_the_same_nonce(
             interval_s=3600,
         )
     )
-    async with hang_limit("Discord HTTP request reaches global rate limit"):
-        await gate_cleared.wait()
+    async with hang_limit("Discord HTTP request is pending at shutdown"):
+        if connection_raises:
+            await request_entered.wait()
+        else:
+            await gate_cleared.wait()
         await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]
     assert waiting_session.closed
-    assert not bot._named_hold_poller_task.done()  # pyright: ignore[reportPrivateUsage]
-    # Process teardown ends this task after close; no delivery settlement ran.
-    bot._named_hold_poller_task.cancel()  # pyright: ignore[reportPrivateUsage]
-    await asyncio.gather(bot._named_hold_poller_task, return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
+    if connection_raises:
+        # Client closure raises through the real request path. The claim owner
+        # finishes its normal give-back settlement; no task is cancelled.
+        async with hang_limit("closed connection settles the held notice"):
+            await bot._named_hold_poller_task  # pyright: ignore[reportPrivateUsage]
+    else:
+        assert not bot._named_hold_poller_task.done()  # pyright: ignore[reportPrivateUsage]
+        # Process teardown ends a rate-limit wait with no error outcome.
+        bot._named_hold_poller_task.cancel()  # pyright: ignore[reportPrivateUsage]
+        await asyncio.gather(bot._named_hold_poller_task, return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
     async with sessions() as session:
         state = await session.execute(
             text(
@@ -895,23 +934,29 @@ async def test_rate_limited_hold_cut_at_shutdown_recovers_with_the_same_nonce(
                 "FROM lead_named_holds"
             )
         )
-        assert state.one() == ("sending", "1")
+        assert state.one() == (("retry", "4") if connection_raises else ("sending", "1"))
+        if connection_raises:
+            nonce = await session.scalar(
+                text("SELECT deliveries->'8'->>'nonce' FROM lead_named_holds")
+            )
+            assert nonce == "42"
     recovered_client = HTTPClient(asyncio.get_running_loop())
     recovered_client._global_over = asyncio.Event()  # pyright: ignore[reportPrivateUsage]
     recovered_client._global_over.set()  # pyright: ignore[reportPrivateUsage]
     recovered_session = Session(200)
     recovered_client._HTTPClient__session = recovered_session  # pyright: ignore[reportPrivateUsage]
     try:
-        assert (
-            await poll_named_holds_once(
-                sessions,
-                fernet,
-                notifier(recovered_client, lambda: False),
-                clock=lambda: now + timedelta(minutes=1),
+        if not connection_raises:
+            assert (
+                await poll_named_holds_once(
+                    sessions,
+                    fernet,
+                    notifier(recovered_client, lambda: False),
+                    clock=lambda: now + timedelta(minutes=1),
+                )
+                == 0
             )
-            == 0
-        )
-        assert recovered_session.nonces == []
+            assert recovered_session.nonces == []
         assert (
             await poll_named_holds_once(
                 sessions,

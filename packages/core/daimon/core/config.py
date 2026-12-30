@@ -4512,8 +4512,9 @@ class Settings(BaseSettings):
         description=(
             "Seconds between held-mail delivery attempts. A failed channel open or send "
             "spends one attempt; stopping before the call spends none. Five failed "
-            "attempts refuse delivery. A send pending when shutdown's notice budget ends "
-            "is cut and retried after restart with the same nonce to limit duplicates. "
+            "attempts refuse delivery. A send failing during shutdown is given back "
+            "without an attempt. A cut with no error retries after staleness with the "
+            "same nonce to limit duplicates. "
             "Configure DAIMON_NAMED_HOLD_RETRY_SECONDS."
         ),
     )

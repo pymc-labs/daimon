@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import uuid4
@@ -11,6 +10,7 @@ from uuid import uuid4
 import discord
 import pytest
 import structlog.testing
+from aiohttp import ClientConnectionError
 from cryptography.fernet import Fernet
 from daimon.adapters.discord.lead_notice import discord_named_hold_notifier
 from daimon.core._models import LeadNamedHold, Tenant
@@ -49,8 +49,8 @@ def _prepare(send):
     """Adapt a test transport to the production prepare/attempt boundary."""
 
     async def prepare(tenant, guild, person):
-        async def attempt(url, nonce, permitted):
-            return await send(tenant, guild, person, url, nonce, permitted)
+        async def attempt(url, nonce):
+            return await send(tenant, guild, person, url, nonce)
 
         return attempt
 
@@ -144,11 +144,9 @@ async def test_retry_is_bounded_and_refusal_is_the_operator_issue(
         person: str,
         url: str,
         nonce: str,
-        permitted: Callable[[], bool],
     ) -> tuple[Outcome, str | None]:
         calls.append((person, nonce))
         assert url.endswith("/#all/hold-2")
-        assert permitted()
         return Outcome.RETRY, None
 
     for attempt in range(5):
@@ -247,7 +245,6 @@ async def test_crash_after_accepted_send_reuses_nonce_within_window_and_retries_
     assert await prepared(
         "https://mail.google.com/mail/u/owner@example.test/#all/hold-crash",
         first.nonce,
-        lambda: True,
     ) == (Outcome.SENT, None)
     # The process dies before settlement. Its durable claim is all recovery has.
     assert len(gateway.events) == 1
@@ -286,9 +283,7 @@ async def test_second_poller_finishes_another_hold_while_first_is_in_flight(
         person: str,
         _url: str,
         _nonce: str,
-        permitted: Callable[[], bool],
     ) -> tuple[Outcome, str | None]:
-        assert permitted()
         sends.append(person)
         if person == "8":
             entered.set()
@@ -480,6 +475,44 @@ async def test_five_channel_open_failures_refuse_and_list_the_hold(
     ] == [("legal", "8", "Private message did not arrive after five tries")]
 
 
+async def test_fifth_send_connection_error_without_shutdown_is_refused(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions, tenant, fernet, _store, _source = await _held(db_nullpool_engine, "hold-fifth-error")
+    now = datetime.now(UTC)
+    async with sessions() as session, session.begin():
+        row = await session.scalar(select(LeadNamedHold).with_for_update())
+        assert row is not None
+        row.deliveries = {
+            "8": {
+                "state": "retry",
+                "at": (now - timedelta(minutes=5)).isoformat(),
+                "attempts": 4,
+                "nonce": "42",
+            }
+        }
+
+    async def open_dm(_guild: int, _user: int) -> Any:
+        class Channel:
+            async def send(self, **_: object) -> None:
+                raise ClientConnectionError("connection closed")
+
+        return Channel()
+
+    assert (
+        await poll_named_holds_once(
+            sessions,
+            fernet,
+            discord_named_hold_notifier(open_dm, lambda: False, {}),
+            clock=lambda: now,
+        )
+        == 0
+    )
+    assert [
+        (kind, person, reason) for kind, _, person, reason in await issues(sessions, tenant.id)
+    ] == [("legal", "8", "Private message did not arrive after five tries")]
+
+
 @pytest.mark.parametrize("spent_before_open", [0, 4])
 async def test_slow_channel_open_restarts_stale_clock_before_send(
     db_nullpool_engine: AsyncEngine, db_clean: None, spent_before_open: int
@@ -583,9 +616,7 @@ async def test_successful_send_settles_after_a_long_platform_wait(
         _person: str,
         _url: str,
         _nonce: str,
-        permitted: Callable[[], bool],
     ) -> tuple[Outcome, str | None]:
-        assert permitted()
         entered.set()
         await release.wait()
         return Outcome.SENT, None
@@ -628,7 +659,10 @@ async def test_lost_started_claim_counts_one_unconfirmed_attempt(
     first = await claim(sessions, tenant.id, store.digest_of(source), "8", now)
     assert first is not None
     assert await mark_send_prepared(sessions, first, now)
-    assert await enter_send(sessions, first, now)
+    assert await enter_send(sessions, first, now - timedelta(seconds=30))
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None and row.deliveries["8"]["at"] == now.isoformat()
     recovered = await claim(
         sessions, tenant.id, store.digest_of(source), "8", now + timedelta(minutes=3)
     )
@@ -708,7 +742,7 @@ async def test_stopping_worker_gives_back_claim_without_wait_or_attempt(
     async def prepare(_tenant: object, _guild: str, _person: str):
         stop[0] = True
 
-        async def attempt(_url: str, _nonce: str, _permitted: Callable[[], bool]):
+        async def attempt(_url: str, _nonce: str):
             pytest.fail("a stopping worker must not start a send")
 
         return attempt
@@ -771,8 +805,8 @@ async def test_stopping_giveback_lock_wait_never_spends_the_fifth_send(
             assert row is not None
             stop[0] = True
 
-        async def attempt(_url: str, _nonce: str, permitted: Callable[[], bool]):
-            assert not stop[0] and permitted()
+        async def attempt(_url: str, _nonce: str):
+            assert not stop[0]
             return Outcome.SENT, None
 
         return attempt
@@ -865,9 +899,7 @@ async def test_failed_giveback_after_mark_recovers_without_spending_an_attempt(
         _person: str,
         _url: str,
         _nonce: str,
-        permitted: Callable[[], bool],
     ) -> tuple[Outcome, str | None]:
-        assert permitted()
         return Outcome.SENT, None
 
     assert await poll_named_holds_once(sessions, fernet, _prepare(send), clock=lambda: later) == 1
@@ -980,9 +1012,7 @@ async def test_stopping_worker_does_not_claim_rest_of_batch(
         _person: str,
         url: str,
         _nonce: str,
-        permitted: Callable[[], bool],
     ) -> tuple[Outcome, str | None]:
-        assert permitted()
         seen.append(url)
         stop[0] = True
         return Outcome.SENT, None
@@ -1049,7 +1079,6 @@ async def test_stopped_poller_exits_before_a_long_interval(
         _person: str,
         _url: str,
         _nonce: str,
-        _permitted: Callable[[], bool],
     ) -> tuple[Outcome, str | None]:
         pytest.fail("there is no held mail")
 

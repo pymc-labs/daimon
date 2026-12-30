@@ -126,7 +126,7 @@ Intake sends notices by DM to configured owners. A notice contains no email text
 | A routed enquiry needs review. | Review it in the route's private channel. Make sure Daimon can post there. |
 | Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. The message remains in the inbox while it waits. |
 
-Recipients get a private held-mail link. Shutdown cuts a pending send at the notice budget and retries it after restart. The same nonce limits duplicate cards. Five failed attempts create an issue. Only operators can list failed deliveries:
+Recipients get a link. A send failing during shutdown is given back without an attempt. A cut with no error retries after staleness with the same nonce, limiting duplicates. Five failures create an issue. Only operators list failed deliveries:
 
 ```bash
 daimon leads held-issues TENANT_UUID
