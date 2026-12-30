@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import httpx
 import pytest
 from daimon.adapters.discord.commands import direct_messages as module
@@ -238,6 +240,7 @@ def model_prompts(provider):
 
 
 async def test_different_simultaneous_first_messages_each_answer_once_in_one_scope(real_dm):
+    """The first ordinary message is in discovery when the second joins its open burst."""
     first, second = message(101), message(102)
     first.content, second.content = "first message", "second message"
     assert first.reference is None and second.reference is None
@@ -270,6 +273,96 @@ async def test_different_simultaneous_first_messages_each_answer_once_in_one_sco
         "second message",
     ]
     assert set(row.recent_message_ids) == {"101", "102"}
+    async with real_dm.factory() as session:
+        scopes = (
+            (await session.execute(text("SELECT scope_id FROM direct_message_conversations")))
+            .scalars()
+            .all()
+        )
+    assert scopes == [row.scope_id]
+
+
+@pytest.mark.parametrize("held_index", [0, 1])
+async def test_two_first_replies_each_answer_once_regardless_of_ask_lookup_order(
+    real_dm, held_index
+):
+    """Pause either reply's ask lookup so the other opens the conversation first."""
+    first, second = message(101), message(102)
+    first.content, second.content = "first reply", "second reply"
+    for msg in (first, second):
+        msg.reference = discord.MessageReference(
+            message_id=200 + msg.id,
+            channel_id=msg.channel.id,
+            type=discord.MessageReferenceType.reply,
+        )
+
+    lookup_entered, release_lookup = asyncio.Event(), asyncio.Event()
+    listing_entered, release_listing = asyncio.Event(), asyncio.Event()
+    joined = asyncio.Event()
+    factory = real_dm.factory
+    held_task = None
+    paused = False
+
+    class PausedSessions:
+        def __call__(self):
+            nonlocal paused
+            if asyncio.current_task() is not held_task or paused:
+                return factory()
+            paused = True
+
+            @asynccontextmanager
+            async def after_lookup_barrier():
+                lookup_entered.set()
+                await release_lookup.wait()
+                async with factory() as session:
+                    yield session
+
+            return after_lookup_barrier()
+
+        def begin(self):
+            return factory.begin()
+
+    real_dm.cog.bot.runtime.sessionmaker = PausedSessions()
+
+    async def hold_listing():
+        listing_entered.set()
+        await release_listing.wait()
+
+    real_dm.provider.on_listing = hold_listing
+    held, other = (first, second) if held_index == 0 else (second, first)
+    held.add_reaction.side_effect = lambda _: joined.set()
+    with capture_logs() as logs:
+        async with (
+            hang_limit("both first replies to pass ask lookup and finish"),
+            asyncio.TaskGroup() as tasks,
+        ):
+            held_task = tasks.create_task(real_dm.cog.on_message(held))
+            await lookup_entered.wait()
+            tasks.create_task(real_dm.cog.on_message(other))
+            await listing_entered.wait()
+            release_lookup.set()
+            await joined.wait()
+            release_listing.set()
+
+    row = await active(real_dm)
+    prompts = model_prompts(real_dm.provider)
+    assert row is not None
+    assert len(prompts) == len(real_dm.provider.submissions) == 2
+    assert prompts[0].endswith(other.content)
+    for msg in (first, second):
+        assert sum(prompt.endswith(msg.content) for prompt in prompts) == 1
+        assert answers(msg) == ["private answer"]
+    assert len(set(real_dm.provider.streams)) == 1
+    assert sorted(entry["text"] for entry in row.history if entry["role"] == "user") == [
+        "first reply",
+        "second reply",
+    ]
+    assert set(row.recent_message_ids) == {"101", "102"}
+    assert all(
+        entry.get("reason") == "dm_policy"
+        for entry in logs
+        if entry.get("event") == "discord.dm.suppressed"
+    ), "only the disabled workspace may be skipped"
     async with real_dm.factory() as session:
         scopes = (
             (await session.execute(text("SELECT scope_id FROM direct_message_conversations")))
