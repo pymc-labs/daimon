@@ -35,6 +35,7 @@ from daimon.adapters.mcp.tools._pageless import WATCH_TOOLS, without_pages
 from daimon.adapters.mcp.tools.skill_loading import session_skills
 from daimon.core.after_company_data import after_company_data_refusal, connection_used
 from daimon.core.config import Settings
+from daimon.core.connections.declared import declared_policy
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.door_registration import personal_registrations
 from daimon.core.features.deployment import in_workspace
@@ -366,7 +367,8 @@ async def step_refusal(
     editing automations, a tool its list leaves out, a write it may not make. None: allowed.
     Managed Agents decides in the session, so only a provider turn's credential (its registry
     row's surface) or a self-hosted harness's is decided here. An Action step's own-tool
-    credential (`auth.action_step`) calls only its running step's listed tool."""
+    credential (`auth.action_step`) calls only its running step's own tool: one of Daimon's by
+    name, or a read of a company data server through `use_tool`."""
     if auth.action_step:
         if auth.workflow_run_id is None or auth.execution_id is None:
             return _NO_STEP
@@ -377,9 +379,14 @@ async def step_refusal(
                 run_id=auth.workflow_run_id,
                 step_id=auth.execution_id,
             )
-        if allowed is None:
-            return _NO_STEP
-        own = tool in ACTION_STEP_TOOLS and allowed == f"{DAIMON_SERVER_NAME}/{tool}"
+            if allowed is None:
+                return _NO_STEP
+            if tool == "use_tool":
+                policy = await declared_policy(session, runtime.settings, auth.tenant_id)
+                named = [(args or {}).get("connection"), (args or {}).get("tool")]
+                own = named == allowed.split("/", 1) and policy.data_tools.get(allowed) == "read"
+            else:
+                own = tool in ACTION_STEP_TOOLS and allowed == f"{DAIMON_SERVER_NAME}/{tool}"
         return None if own else "This workflow step calls only its own tool."
     if auth.workflow_run_id is None or not auth.server_decides_step:
         return None

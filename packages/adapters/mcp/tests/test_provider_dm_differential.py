@@ -96,6 +96,7 @@ from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.crypto import make_fernet
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp import FastMCP
 from mux.contracts.config import BackendConfig
 from mux.contracts.ids import ChannelRef, ModelRef, Scope, ThreadRef
@@ -159,7 +160,7 @@ async def _audited_tool_app(
     register: Callable[[FastMCP, McpRuntime], None],
 ) -> AsyncIterator[Starlette]:
     """Give every bare MCP app the audit shutdown that the production lifespan gives it."""
-    mcp = FastMCP(
+    mcp = MCPTestServer(
         name,
         auth=DaimonJWTVerifier(secret=secret, sessionmaker=sessions, settings=settings),
     )
@@ -176,10 +177,8 @@ async def _audited_tool_app(
     edge.attach_host_call_gate(HostCallGate(runtime, public_url="https://mcp.example.com/mcp"))
     mcp.add_middleware(edge)
     register(mcp, runtime)
-    try:
+    async with mcp.server_lifetime():
         yield mcp.http_app(path="/mcp", stateless_http=True)
-    finally:
-        await edge.drain_audit()
 
 
 # Door-dispatch differences observed with (no DM facts, DM facts). Connection

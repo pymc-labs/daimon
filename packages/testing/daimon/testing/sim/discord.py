@@ -28,6 +28,8 @@ class DiscordAPI(StrictFake):
         self.channels: list[dict[str, Any]] = []
         self.threads: Callable[[], list[dict[str, Any]]] = lambda: []
         self.members: dict[str, bool] = {}
+        #: Discord cannot answer a member lookup (a server error).
+        self.down = False
         base = f"/api/v10/guilds/{self.guild}"
         self.route("GET", f"{base}/members/([0-9]+)", self._member)
         self.route("GET", f"{base}/members", self._members)
@@ -66,6 +68,8 @@ class DiscordAPI(StrictFake):
         return self._json({"id": bot, "username": "Daimon", "bot": True})
 
     def _member(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        if self.down:
+            return httpx.Response(503, json={"message": "Service unavailable", "code": 0})
         return self._json({"user": {"id": match[1]}, "roles": []})
 
     def _members(self, request: httpx.Request, _: re.Match[str]) -> httpx.Response:
