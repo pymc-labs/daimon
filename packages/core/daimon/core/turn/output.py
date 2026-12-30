@@ -35,7 +35,7 @@ class OutputAuthorization:
     async def check(self) -> None:
         async with self._lock:
             if self.failed:
-                raise _again(self.refusal)
+                raise _refuse_repeated_output(self.refusal)
             try:
                 await self.authorize()
             except asyncio.CancelledError:
@@ -55,7 +55,7 @@ class OutputAuthorization:
         self.failed = True
 
 
-def _again(refusal: AdmissionDenied | None) -> AdmissionDenied:
+def _refuse_repeated_output(refusal: AdmissionDenied | None) -> AdmissionDenied:
     """A fresh copy of the kept refusal, with its reason and detail."""
     if refusal is None:
         return AdmissionDenied(reason="invoker_not_allowed")

@@ -17,6 +17,7 @@ from daimon.core.config import (
     DatabaseSettings,
     DiscordSettings,
     DoorServer,
+    GeminiSettings,
     HubSettings,
     McpIdentitySettings,
     McpOAuthClientSettings,
@@ -430,6 +431,18 @@ def test_gemini_settings_unset_by_default(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "sk-test")
     settings = load_settings(_env_file=None)
     assert settings.gemini.api_key is None, "gemini.api_key optional when unset"
+    assert settings.gemini.pending_delete_retention_days == 60
+
+
+def test_pending_delete_retention_setting_has_a_provider_safe_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://u:p@h/d")
+    monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "sk-test")
+    monkeypatch.setenv("DAIMON_GEMINI__PENDING_DELETE_RETENTION_DAYS", "61")
+    assert load_settings(_env_file=None).gemini.pending_delete_retention_days == 61
+    with pytest.raises(ValidationError):
+        GeminiSettings(pending_delete_retention_days=54)
 
 
 def test_gemini_settings_parsed_from_env(monkeypatch: pytest.MonkeyPatch) -> None:

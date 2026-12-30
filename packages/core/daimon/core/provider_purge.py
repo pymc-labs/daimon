@@ -2,8 +2,7 @@
 
 The erasure saves the OpenAI ones in its work item (`privacy_session_deletes`), and the
 scheduler's sweep deletes them until they are gone (`purge.retry_account_provider_delete`).
-Only OpenAI sessions can be deleted: the Gemini driver has no session delete, so its
-stored interactions stay for Google's own retention, which the privacy policy says.
+Purged accounts' stored Gemini runs are not yet queued for provider deletion.
 Each session is deleted with the key and project header it was created under
 (`usage_transport`), with the keys file it mounted; a session whose key cannot be
 resolved waits, logged, for the key.
