@@ -20,6 +20,7 @@ from daimon.core import profile
 from daimon.core.connections import sign_in
 from daimon.core.connections.model import Person
 from daimon.core.errors import DaimonError
+from daimon.core.ma_identity import derive_agent_uuid
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 
@@ -34,15 +35,9 @@ class MyConnection:
 
 
 @dataclass(frozen=True)
-class MyMemory:
-    agent_id: str
-    files: list[str]
-
-
-@dataclass(frozen=True)
 class MyData:
     connections: list[MyConnection]
-    memory: list[MyMemory]
+    memory_agents: list[profile.ErasableMemoryAgent]
 
 
 @dataclass(frozen=True)
@@ -76,13 +71,14 @@ async def _list_impl(runtime: McpRuntime, auth: AuthIdentity) -> MyData:
                 session, subject=subject, tenant_id=auth.tenant_id, account_id=auth.account_id
             )
             signed_in = await sign_in.held(session, _person(auth))
-            memory = await profile.list_personal_memory(
-                session,
-                runtime.client,
-                subject=subject,
-                tenant_id=auth.tenant_id,
-                account_id=auth.account_id,
-            )
+        memory_agents = await profile.list_erasable_memory_agents(
+            runtime.session_factory,
+            runtime.client,
+            subject=subject,
+            tenant_id=auth.tenant_id,
+            account_id=auth.account_id,
+            records=runtime.session_factory,
+        )
     except DaimonError as err:
         raise ToolError(str(err)) from err
     return MyData(
@@ -90,7 +86,7 @@ async def _list_impl(runtime: McpRuntime, auth: AuthIdentity) -> MyData:
             *(MyConnection(c.kind, c.label, "") for c in connections),
             *(MyConnection("connection", c.name, str(c.id)) for c in signed_in),
         ],
-        memory=[MyMemory(str(m.agent_id), list(m.paths)) for m in memory],
+        memory_agents=memory_agents,
     )
 
 
@@ -102,6 +98,10 @@ async def _forget_impl(
         runtime, auth, tool_name="remove_my_data", origin_context_id=origin_context_id
     )
     try:
+        resolved_agent_id = uuid.UUID(agent_id)
+    except ValueError:
+        resolved_agent_id = derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=agent_id)
+    try:
         async with runtime.session_factory.begin() as session:
             removed = await profile.forget_personal_memory(
                 session,
@@ -109,7 +109,7 @@ async def _forget_impl(
                 subject=mcp_subject(auth),
                 tenant_id=auth.tenant_id,
                 account_id=auth.account_id,
-                agent_id=_uuid(agent_id),
+                agent_id=resolved_agent_id,
             )
     except DaimonError as err:
         raise ToolError(str(err)) from err
@@ -153,8 +153,8 @@ async def _disconnect_impl(
 def register_my_data_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool
     async def list_my_data(ctx: Context) -> MyData:  # pyright: ignore[reportUnusedFunction]
-        """List what is held for you: connected accounts and sign-ins, and personal memory per
-        agent. Ids feed remove_my_data."""
+        """List your connected accounts, sign-ins and agents holding your own notes.
+        The listed ids can be used with remove_my_data; note paths and contents are not shown."""
         return await _list_impl(runtime, await _auth(ctx))
 
     @mcp.tool
@@ -165,9 +165,10 @@ def register_my_data_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         agent_id: str = "",
         key: str = "",
     ) -> MyDataChange:
-        """Remove your own, by ids from list_my_data or list_coding_keys: memory (agent_id), a
-        connected account (its kind, as listed), a sign-in to a connection (key) or a
-        coding_key (key; an admin adds agent_id for another person's)."""
+        """Remove your own data: all your notes with an agent, a connected account,
+        a sign-in to a connection or a coding key. For notes, pass an id from
+        list_my_data.memory_agents as agent_id; use its connection kind or sign-in key. For a coding
+        key, pass key; an admin also passes agent_id for another person's key."""
         auth = await _auth(ctx)
         if kind == "memory":
             if not agent_id:
