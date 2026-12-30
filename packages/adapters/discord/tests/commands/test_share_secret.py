@@ -11,12 +11,16 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
+from cryptography.fernet import Fernet
 from daimon.adapters.discord.commands import share_secret as cmd
 from daimon.core import secret_share_flow as flow
 from daimon.core import secret_shares as words
+from daimon.core.config import Settings
 from daimon.core.discord_card import component_text
 from daimon.core.stores import secret_shares as store
 from daimon.core.stores.secret_shares import Reveal, ShareView
+from daimon.testing.factories import make_tenant
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 SHARE = ShareView(uuid.uuid4(), "1", "2", "Prod DB", "9", "8", datetime.now(UTC))
 TENANT = uuid.uuid4()
@@ -70,7 +74,7 @@ async def test_a_closed_dm_deletes_the_share(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(store, "set_share_card", set_card)
     monkeypatch.setattr(store, "delete_share", delete)
     forbidden = discord.Forbidden(MagicMock(status=403, reason="x"), "closed")
-    recipient = NS(id=2, send=AsyncMock(side_effect=forbidden))
+    recipient = NS(id=2, guild=NS(name="Acme"), send=AsyncMock(side_effect=forbidden))
     tx = _Tx()
     assert await _share(tx, recipient) == (words.dm_closed_text("2"), False)
     assert tx.failed[0] is None, "the share was committed before the send"
@@ -85,7 +89,9 @@ async def test_the_card_names_the_secret_but_never_holds_it(
     monkeypatch.setattr(store, "create_share", AsyncMock(return_value=SHARE))
     set_card = AsyncMock()
     monkeypatch.setattr(store, "set_share_card", set_card)
-    recipient = NS(id=2, send=AsyncMock(return_value=NS(id=8, channel=NS(id=9))))
+    recipient = NS(
+        id=2, guild=NS(name="Acme"), send=AsyncMock(return_value=NS(id=8, channel=NS(id=9)))
+    )
     text, ok = await _share(_Tx(), recipient)
     assert ok and text == words.shared_text(recipient="2", label="Prod DB")
     card = recipient.send.await_args.kwargs["view"]
@@ -93,6 +99,7 @@ async def test_the_card_names_the_secret_but_never_holds_it(
     assert "accent_color" not in container or container["accent_color"] is None
     words_on_card = "\n".join(component_text([container]))
     assert "Prod DB" in words_on_card and "s3cret" not in str(container)
+    assert "in **Acme**" in words_on_card, "the card says which server it is from"
     (row,) = (c for c in container["components"] if c["type"] == 1)
     (button,) = row["components"]
     assert button["label"] == "Reveal"
@@ -145,7 +152,9 @@ async def test_reveal_shows_the_value_privately_and_leaves_only_the_record(
     assert not [c for c in card["view"].to_components()[0]["components"] if c["type"] == 1], (
         "the record has no button"
     )
-    assert "was revealed by <@2>" in "\n".join(component_text(card["view"].to_components()))
+    assert "You revealed **Prod DB** from <@1>" in "\n".join(
+        component_text(card["view"].to_components())
+    )
 
 
 @pytest.mark.usefixtures("on", "found")
@@ -206,6 +215,50 @@ async def test_only_the_sender_sends_a_held_share(monkeypatch: pytest.MonkeyPatc
         == words.REVEAL_REFUSALS["not_sender"]
     )
     post.assert_not_awaited()
+
+
+async def test_a_share_sent_from_the_senders_dm_names_its_server(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    sessions = async_sessionmaker(
+        bind=committing_sessionmaker.kw["bind"],
+        expire_on_commit=False,
+        info={"crypto_keys": (Fernet.generate_key().decode(),)},
+    )
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session, workspace_id="77")
+        held = await store.create_share(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            sender="1",
+            recipient="2",
+            label="Prod DB",
+            value="s3cret",
+            now=datetime.now(UTC),
+            key_name="PROD_DB",
+            awaiting_sender=True,
+        )
+    assert held is not None
+    settings = Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://u:p@localhost/d"},
+            "anthropic": {"api_key": "test"},
+            "features": {"secret_sharing": "on"},
+        }
+    )
+    interaction = _click(1)
+    interaction.guild = None  # Send is pressed in the sender's DM
+    interaction.client.runtime = NS(sessionmaker=sessions, settings=settings)
+    interaction.client.get_guild = {77: NS(name="Acme")}.get
+    recipient = NS(send=AsyncMock(return_value=NS(id=8, channel=NS(id=9))))
+    interaction.client.fetch_user = AsyncMock(return_value=recipient)
+    await cmd.confirm(interaction, tenant.id, held.id)
+    assert recipient.send.await_args is not None, "the recipient got the card"
+    card = recipient.send.await_args.kwargs["view"]
+    assert "<@1> shared **Prod DB** with you in **Acme**." in "\n".join(
+        component_text(card.to_components())
+    )
 
 
 @pytest.mark.usefixtures("found")

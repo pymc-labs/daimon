@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -20,6 +21,7 @@ import pytest
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
 from daimon.adapters.discord.file_edit_card import FileEditCards
+from daimon.adapters.discord.press import LINE_ID
 from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
 from daimon.adapters.scheduler.main import _build_fire
 from daimon.core import door_issue
@@ -809,7 +811,9 @@ async def test_private_chat_checks_current_access(
     discord = http, bot, cog = private_chat()
     # Progress updates also check delivery and can quarantine the chat while
     # the provider is claiming the approval. Exercise that guard in the reply cases.
-    world.monkeypatch.setattr(cog, "_turn_card", lambda *_args: lambda *_args: RecordingLifecycle())
+    world.monkeypatch.setattr(
+        cog, "_turn_card", lambda *_args: AsyncMock(side_effect=lambda *_args: RecordingLifecycle())
+    )
     results = []
     waiting_for_press = asyncio.Event()
     run_proof_transaction = door_issue.run_proof_transaction
@@ -1104,6 +1108,8 @@ class DiscordHTTP:
         self.messages: dict[str, dict] = {}
         self.enabled = asyncio.Event()
         self.replies: list[dict] = []
+        self.pressed: dict[str, dict] = {}
+        self.lines: dict[str, str] = {}
         self.callback_error: Exception | None = None
         self.client.http.request = self.request
         monkeypatch.setattr("discord.webhook.async_.AsyncWebhookAdapter.request", self.callback)
@@ -1160,6 +1166,15 @@ class DiscordHTTP:
         return self.messages[message_id]
 
     async def callback(self, route, session, *, payload=None, **_):
+        """An answer to a press, or the pressed message as it is now."""
+        if route.path.endswith("/messages/@original"):
+            message = self.pressed[route.webhook_token]
+            if route.method == "PATCH":
+                message |= {k: v for k, v in payload.items() if v is not None}
+                parts = [part for box in message["components"] for part in box["components"]]
+                [line] = [part["content"] for part in parts if part.get("id") == LINE_ID]
+                self.lines[route.webhook_token] = line
+            return message
         self.replies.append(payload)
         if self.callback_error is not None:
             raise self.callback_error
@@ -1190,25 +1205,31 @@ class DiscordHTTP:
             data=self._message(message_id, self._user(ASKER), content=content),
         )
 
-    def press(self, answer, *, user=ASKER, **changes):
-        message, control = self.button(answer)
-        return discord.Interaction(
-            data={
-                "id": "730000000000000900",
-                "application_id": "12",
-                "type": 3,
-                "token": "token",
-                "version": 1,
-                "attachment_size_limit": 0,
-                "channel": {"id": ROUTE, "type": 1, "recipients": []},
-                "channel_id": ROUTE,
-                "user": self._user(user),
-                "message": message,
-                "data": {"custom_id": control, "component_type": 2},
-            }
-            | changes,
-            state=self.state,
-        )
+    def press(self, answer, **changes):
+        return self.press_on(*self.button(answer), **changes)
+
+    def press_on(self, posted, control, *, user=ASKER, **changes):
+        data = {
+            "id": "730000000000000900",
+            "application_id": "12",
+            "type": 3,
+            "token": f"token{len(self.pressed)}",
+            "version": 1,
+            "attachment_size_limit": 0,
+            "channel": {"id": ROUTE, "type": 1, "recipients": []},
+            "channel_id": ROUTE,
+            "user": self._user(user),
+            "message": posted,
+            "data": {"custom_id": control, "component_type": 2},
+        } | changes
+        # A press that names another place or message is on that one, not on the card here.
+        is_here = data["channel_id"] == ROUTE and data["message"] is posted
+        self.pressed[data["token"]] = posted if is_here else deepcopy(data["message"])
+        return discord.Interaction(data=data, state=self.state)
+
+    def line(self, press):
+        """What this press put under the words of the pressed message, if anything."""
+        return self.lines.get(press.token)
 
 
 @pytest.fixture
@@ -1224,7 +1245,10 @@ async def private_chat(world, monkeypatch, approval_card_work_budget) -> Callabl
         bot.working_mark = AsyncMock(return_value="👀")
         bot.turn_model_marks = AsyncMock(return_value=())
         bot.runtime = SimpleNamespace(
-            sessionmaker=world.sessions, settings=world.settings, turn_deps=world.deps
+            sessionmaker=world.sessions,
+            settings=world.settings,
+            turn_deps=world.deps,
+            owner_key=1,
         )
         bot.turn_queue = TurnQueue(
             platform="discord", global_cap=2, max_queued_per_tenant=2, max_queued=10, max_wait_s=1
@@ -1266,19 +1290,21 @@ async def test_a_private_message_becomes_a_card_a_press_and_one_write(
         assert "Save this change?" in face and "First" in face
         assert "Expires" in face
         assert "Requester" not in face and "Only the person who asked" not in face
-        for refused in (
-            http.press(answer, user=OTHER),
-            http.press(answer, guild_id=GUILD, member=http.member(ASKER)),
-            http.press(
-                answer,
-                channel_id="730000000000000099",
-                channel={"id": "730000000000000099", "type": 1},
-            ),
+        elsewhere = {"id": "730000000000000099", "type": 1}
+        for refused, in_place in (
+            (http.press(answer, user=OTHER), True),
+            (http.press(answer, guild_id=GUILD, member=http.member(ASKER)), False),
+            (http.press(answer, channel_id=elsewhere["id"], channel=elsewhere), True),
         ):
             before = len(http.replies)
             assert await bot._room_write_cards.handle_press(refused)
-            assert http.replies[before]["type"] == 4  # An answer only the presser sees.
+            (reply,) = http.replies[before:]
+            if in_place:  # The pressed message says why.
+                assert reply["type"] == 6 and http.line(refused)
+            else:
+                assert reply["type"] == 4  # An answer only the presser sees.
             assert (await _rows(world))[0].status == "pending"
+            assert http.button(answer), "the card still takes the right press"
         assert not _sent(world)
 
     async def send():

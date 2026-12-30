@@ -16,6 +16,7 @@ KEYS = (
     "workflow_webhooks",
     "workflow_code",
     "workflow_mentions",
+    "workflow_messages",
     "workflow_polls",
     "workflow_scoped_writes",
     "workflow_run_budget",
@@ -29,6 +30,7 @@ class WorkflowFeatures:
     webhooks: bool
     code: bool
     mentions: bool
+    messages: bool
     polls: bool
     scoped_writes: bool
     run_budget_usd: Decimal
@@ -42,6 +44,7 @@ def workflow_features(features: FeatureSnapshot) -> WorkflowFeatures:
         webhooks=features.on("workflow_webhooks"),
         code=features.on("workflow_code"),
         mentions=features.on("workflow_mentions"),
+        messages=features.on("workflow_messages"),
         polls=features.on("workflow_polls"),
         scoped_writes=features.on("workflow_scoped_writes"),
         run_budget_usd=Decimal(features.value("workflow_run_budget")),

@@ -11,6 +11,7 @@ import structlog
 from anthropic import AsyncAnthropic
 from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.context import DEFAULT_PAGE_LIMIT
+from daimon.core.access_policy import real_thread_id
 from daimon.core.continuity.continuation import (
     ContinuationContextUnavailable,
     HumanMessage,
@@ -120,7 +121,7 @@ async def dispatch_pending_continuations(
             )
             return
         await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
-            channel=channel, thread_ts=thread_id, **notice_fields(text)
+            channel=channel, thread_ts=real_thread_id(thread_id), **notice_fields(text)
         )
 
     await dispatch_core(

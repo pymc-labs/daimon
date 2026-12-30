@@ -55,6 +55,7 @@ from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
 from daimon.core.turn.admission import admit
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn_hold import RequesterOrg
+from daimon.testing.builders import file_meta
 from daimon.testing.connection_server import (
     KEY,
     URL,
@@ -499,12 +500,22 @@ async def private_turns(
         body = json.loads(request.content)
         made = ma_session(
             id=f"sess_{uuid.uuid4().hex}", agent_id=AGENT, environment_id=ENV_ID,
-            resources=body["resources"], metadata=body.get("metadata", {}),
+            # A mounted file comes back with fields of its own that nothing here reads.
+            resources=[r for r in body["resources"] if r["type"] != "file"],
+            metadata=body.get("metadata", {}),
         )  # fmt: skip
         turns.add_session(made, with_archive=True)
         return httpx.Response(200, json=made.model_dump(mode="json"))
 
     turns.add("POST", r"/v1/sessions", create)
+
+    def keep_file(request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        """An agent's saved keys reach its session as a file."""
+        made = f"file_{uuid.uuid4().hex}"
+        kept = file_meta(id=made, filename=".env", size_bytes=len(request.content))
+        return httpx.Response(200, json=kept.model_dump(mode="json"))
+
+    turns.add("POST", r"/v1/files", keep_file)
     stores = make_fake_memory_store_handler()
 
     async def member(_tenant: uuid.UUID, _workspace: str, user: str) -> Membership:

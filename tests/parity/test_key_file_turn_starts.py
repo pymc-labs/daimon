@@ -346,6 +346,11 @@ TABLE: dict[tuple[str, str, str], Row] = {
     ): Row(1, frozenset(["chat turn"]), "Chat turn binds the session before sending."),
     (
         "adapters/discord/daimon/adapters/discord/bot.py",
+        "DaimonBot._go_on_in_private",
+        "run_turn",
+    ): Row(1, frozenset(["same name, not this"]), "A local DM continuation callback."),
+    (
+        "adapters/discord/daimon/adapters/discord/bot.py",
         "DaimonBot._run_channel_timer",
         "run_turn",
     ): Row(
@@ -382,11 +387,6 @@ TABLE: dict[tuple[str, str, str], Row] = {
         "<module>",
         "send",
     ): Row(
-        0,
-        frozenset(["same name, not this"]),
-        "Chat adapter sends messages to people; provider turns use the shared turn boundary.",
-    ),
-    ("adapters/discord/daimon/adapters/discord/credential_modals.py", "<module>", "send"): Row(
         0,
         frozenset(["same name, not this"]),
         "Chat adapter sends messages to people; provider turns use the shared turn boundary.",

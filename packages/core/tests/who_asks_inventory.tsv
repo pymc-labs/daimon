@@ -38,6 +38,7 @@ packages/adapters/discord/daimon/adapters/discord/commands/share_secret.py|Share
 packages/adapters/discord/daimon/adapters/discord/lead_access.py|discord_lead_reads|resolve|1|place||this reads the place for setup, an operator, or a system task
 packages/adapters/discord/daimon/adapters/discord/thread_participation.py|ThreadParticipant.resolve|resolve|1|place||this reads the place for setup, an operator, or a system task
 packages/adapters/discord/daimon/adapters/discord/workflow_cards.py|web_at|links_at|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/discord/daimon/adapters/discord/workflow_asks.py|_asked_in|resolve|1|other||membership check for answering a workflow question in a direct message; it does not choose an agent
 packages/adapters/mcp/daimon/adapters/mcp/connector_relay.py|record_connectors|resolve|1|other||this call does not choose a person-facing room answer
 packages/adapters/mcp/daimon/adapters/mcp/tools/_rule_view.py|_load_view|load_location_responders|1|owed||A non-admin setup viewer must use the member answer before rollout
 packages/adapters/mcp/daimon/adapters/mcp/tools/agent_chat.py|_resolve_environment_name|ScopeContext|1|place||this reads the place for setup, an operator, or a system task

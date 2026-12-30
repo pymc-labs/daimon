@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import Any, Final, Self
 
-from daimon.adapters.discord.card import notice_card
+from daimon.adapters.discord.press import tell_presser
 
 import discord
 from discord.ext import commands
@@ -42,8 +42,4 @@ class StaleThreadSwitchButton(
     async def callback(  # type: ignore[override]  # see from_custom_id
         self, interaction: discord.Interaction[commands.Bot]
     ) -> None:
-        await interaction.response.send_message(
-            view=notice_card(ALREADY_RUNS),
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await tell_presser(interaction, ALREADY_RUNS)

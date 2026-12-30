@@ -28,7 +28,7 @@ adapter boundary here too: the ordinary let-failures-propagate rule does not
 apply, because propagating would mean the exception vanishes into a
 dispatcher we don't control and the user sees nothing but a stuck
 interaction. `callback` below catches broadly with a structlog record and an
-ephemeral reply for exactly that reason.
+line under the pressed message (a private notice in a server) for exactly that reason.
 
 Deliberately defines NO `interaction_check`: the button is delivered into a
 one-to-one direct message, so Discord's own channel membership is the outer
@@ -56,8 +56,8 @@ from typing import Any, Self, cast
 
 import structlog
 from daimon.adapters.discord.bot import DaimonBot
-from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.feedback_modal import FeedbackModal
+from daimon.adapters.discord.press import tell_presser
 from daimon.core.message_feedback import CUSTOM_ID_TEMPLATE, build_custom_id
 
 import discord
@@ -124,9 +124,4 @@ class FeedbackButton(
             # handler and vanish into the same dispatcher, leaving the user
             # with neither the modal nor the apology. Same guard
             # `FeedbackModal.on_error` uses.
-            if interaction.response.is_done():
-                await interaction.followup.send(view=notice_card(_CALLBACK_FAILED), ephemeral=True)
-            else:
-                await interaction.response.send_message(
-                    view=notice_card(_CALLBACK_FAILED), ephemeral=True
-                )
+            await tell_presser(interaction, _CALLBACK_FAILED)

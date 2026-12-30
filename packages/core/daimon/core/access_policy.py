@@ -509,3 +509,16 @@ def place_thread_id(thread_id: str | None) -> str | None:
     if thread_id is not None and thread_id.startswith(CHANNEL_SCOPE_PREFIX):
         return None
     return thread_id
+
+
+def real_thread_id(thread_id: str | None) -> str | None:
+    """The thread a stored scope names on its platform (a Slack `ts`, a Discord thread): none for
+    a private conversation or a channel timer, whose posts go to the top of their channel."""
+    if thread_id is None or thread_id.startswith((DM_SCOPE_PREFIX, CHANNEL_SCOPE_PREFIX)):
+        return None
+    return thread_id
+
+
+def real_channel_id(thread_id: str, parent_channel_id: str) -> str:
+    """The Discord channel a stored scope posts in: its thread, else the parent."""
+    return real_thread_id(thread_id) or parent_channel_id

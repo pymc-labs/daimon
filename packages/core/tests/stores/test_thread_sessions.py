@@ -46,6 +46,7 @@ from daimon.core.stores.thread_sessions import (
     list_orphaned_turns,
     mark_dead,
     mark_turn_active,
+    recent_agents,
     record_app_token_refresh,
     record_snapshot,
     set_pending_unsaved_work,
@@ -55,7 +56,7 @@ from daimon.core.stores.thread_sessions import (
 )
 from daimon.core.who_answers import Origin
 from daimon.testing.builders import new_thread_session
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -1539,3 +1540,29 @@ async def test_transfer_active_turn_never_takes_another_turns_marker(
         for m in await list_orphaned_turns(db_session, platform="discord")
     }
     assert markers == {dead.id: "43", replacement.id: "44"}
+
+
+async def test_recent_agents_when_talked_to_then_latest_first_and_only_the_persons_own(
+    db_session: AsyncSession,
+) -> None:
+    here, there = await make_tenant(db_session), await make_tenant(db_session)
+    mine = {t.id: await make_account(db_session, tenant=t) for t in (here, there)}
+    other = await make_account(db_session, tenant=here)
+    for tenant, account, agent, day in (
+        (here, mine[here.id], "ag_old", 1),
+        (there, mine[there.id], "ag_there", 2),
+        (here, mine[here.id], "ag_new", 3),
+        (here, mine[here.id], "ag_old", 4),
+        (here, other, "ag_theirs", 5),
+        (here, mine[here.id], None, 6),
+    ):
+        row = await make_thread_session(
+            db_session, tenant=tenant, account=account, ma_agent_id=agent
+        )
+        await db_session.execute(
+            update(ThreadSession)
+            .where(ThreadSession.id == row.id)
+            .values(last_turn_at=datetime(2026, 1, day, tzinfo=UTC))
+        )
+    found = await recent_agents(db_session, accounts={t: a.id for t, a in mine.items()})
+    assert found == [(here.id, "ag_old"), (here.id, "ag_new"), (there.id, "ag_there")]

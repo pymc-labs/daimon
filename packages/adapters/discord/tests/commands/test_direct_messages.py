@@ -29,13 +29,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 _GUILD = 700000101
 _PARENT = 2
 _THREAD = 3
-_OVER_BUDGET = "This channel's budget is used up.\n\nAn admin can raise it."
+_OVER_BUDGET = "The channel budget for this conversation is used up.\n\nAn admin can raise it."
 
 
 @pytest.mark.parametrize(
     ("admin", "action", "expected"),
     [
-        (False, "enable", "Only a platform admin can turn Daimon DMs on or off here."),
+        (
+            False,
+            "enable",
+            "Only a server admin can change Daimon's DMs here.\n\nAsk one of them to run this command.",
+        ),
         (True, "enable", "Daimon DMs are on for this server."),
         (True, "disable", "Daimon DMs are off for this server."),
     ],
@@ -141,6 +145,10 @@ async def test_dm_me_agent_goes_through_the_default_agent_writer_and_is_audited(
     assert stored == expected, "the default agent is the one value cold DMs and dm default read"
     assert rows[0].actor_account_id is not None, "the audit row names who ran the command"
     assert rows[0].detail == (expected or "None")
+    said = "\n".join(
+        component_text(interaction.followup.send.await_args.kwargs["view"].to_components())
+    )
+    assert ("private" in said) == (action == "agent"), "it says what the default is now"
 
 
 async def test_dm_me_enable_records_who_turned_dms_on(
@@ -276,6 +284,7 @@ async def test_a_later_dm_turn_over_its_source_budget_tells_the_member(
     member.guild_permissions.administrator = False
     member.guild_permissions.manage_guild = False
     guild = MagicMock()
+    guild.name = "Acme"
     guild.owner_id = 1
     guild.fetch_member = AsyncMock(return_value=member)
     bot = MagicMock()
@@ -307,7 +316,7 @@ async def test_a_later_dm_turn_over_its_source_budget_tells_the_member(
     reply = "\n".join(
         component_text(message.channel.send.await_args.kwargs["view"].to_components())
     )
-    assert reply == _OVER_BUDGET, "the member is told why the DM stopped"
+    assert reply == f"{_OVER_BUDGET}\n\nServer: Acme", "the member is told why, and where"
     assert bot.turn_queue.in_flight() == 0, "the slot is returned"
 
 
@@ -378,6 +387,8 @@ async def test_role_loss_while_dm_runs_prevents_private_result_delivery(
     message.channel.send = AsyncMock()
     message.content = "hello"
     await DirectMessageCog(bot).on_message(message)
-    sent = [call.args[0] for call in message.channel.send.await_args_list]
-    assert not sent, "revoked access suppresses the private result without replying"
+    (sent,) = message.channel.send.await_args_list
+    assert not sent.args, "revoked access suppresses the private result"
+    said = "\n".join(component_text(sent.kwargs["view"].to_components()))
+    assert said.startswith("This agent can't answer your DMs right now."), said
     dm_module.reply_to_dm_result.assert_awaited_once()

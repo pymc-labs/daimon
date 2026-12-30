@@ -516,7 +516,7 @@ async def test_dm_turn_renders_through_the_adapters_card(
     def card_for(claimed):
         claims.append(claimed.claimed_at)
 
-        def build(admitted, cancel):
+        async def build(admitted, cancel):
             built.append((admitted, cancel))
             return card
 

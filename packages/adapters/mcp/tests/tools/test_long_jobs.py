@@ -317,9 +317,7 @@ async def test_start_refuses_origins_without_completion_before_registration_or_s
     )
     try:
         async with Client(mcp) as client:
-            with pytest.raises(
-                ToolError, match="long jobs report back only in Discord threads for now"
-            ):
+            with pytest.raises(ToolError, match="long jobs report back only in Discord for now"):
                 await client.call_tool(
                     "start_long_job",
                     {

@@ -79,6 +79,20 @@ async def test_each_allowed_recipient_gets_a_dm_and_one_failure_skips_only_them(
     dms["3"].send.assert_not_awaited()  # the DM policy leaves 3 out
 
 
+async def test_the_budget_notice_names_the_channel_with_its_server() -> None:
+    dm = AsyncMock()
+
+    async def open_dm(_guild_id: int, _user_id: int) -> Any:
+        return dm
+
+    client = MagicMock()
+    client.get_guild.return_value.name = "Acme"
+    notifier = discord_budget_notifier(_runtime({}), open_dm, lambda: False, client)
+    assert await notifier(_notice()) == 3
+    text = "\n".join(component_text(dm.send.await_args.kwargs["view"].to_components()))
+    assert text.startswith("<#222> in Acme has used its $5.00 monthly budget."), text
+
+
 async def test_a_recipient_the_default_agent_does_not_admit_gets_no_dm(
     default_agent_grant: AsyncMock,
 ) -> None:

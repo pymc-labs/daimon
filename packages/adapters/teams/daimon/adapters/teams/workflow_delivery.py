@@ -19,6 +19,7 @@ a new one.
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import UTC, datetime
 from functools import partial
@@ -30,13 +31,12 @@ from anthropic import AsyncAnthropic
 from daimon.adapters.teams.card import (
     TEAMS_LIMIT,
     agent_named,
-    notice_adaptive_card,
     notice_card,
 )
 from daimon.adapters.teams.direct_chats import BotNotInTeam, DirectChats
 from daimon.adapters.teams.identity import TeamsInbound
 from daimon.adapters.teams.lifecycle import TEAMS_SEND_ERRORS
-from daimon.adapters.teams.workflow_asks import ask_card
+from daimon.adapters.teams.workflow_asks import ask_card, settled_card
 from daimon.core.config import Settings
 from daimon.core.delivery import (
     DeliveryOutcome,
@@ -58,7 +58,6 @@ from daimon.core.teams_graph import GraphUnavailable
 from daimon.core.web_links import WebAt
 from daimon.core.workflows import asks
 from daimon.core.workflows.delivery import (
-    NOTICE_TITLE,
     PostFiles,
     WorkflowPost,
     clear_post,
@@ -72,6 +71,7 @@ from daimon.core.workflows.delivery import (
     with_cut,
 )
 from microsoft_teams.api import MessageActivityInput
+from microsoft_teams.cards import OpenUrlAction
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 __all__ = ["FileDelivery", "make_teams_workflow_poster"]
@@ -252,18 +252,20 @@ def make_teams_workflow_poster(
             return conversation
         # No file goes on the message itself: each follows it (`send_files`).
         files = prepare_files(cleared, per_file=MAX_BYTES_PER_FILE, per_message=0)
-        rendered = await post_text(sessionmaker, cleared, "teams", lines=files.lines)
+        rendered = await post_text(sessionmaker, row, "teams", link=cleared.link, lines=files.lines)
         if (refused := await refusal(cleared)) is not None:
             return _skipped(refused)
         try:
             if row.kind == "ask_update":
                 edit = MessageActivityInput(id=cleared.message_id)
-                await teams.post_card(
-                    conversation, edit.add_card(notice_adaptive_card(rendered.text, error=False))
-                )
+                await teams.post_card(conversation, edit.add_card(settled_card(rendered.text)))
                 return DeliveryOutcome(status="delivered")
             if cleared.notice:
-                card = notice_card(f"{NOTICE_TITLE}\n\n{rendered.text}", error=True)
+                # A card shows one line break as none.
+                facts = re.sub(r"\n+", "\n\n", rendered.text)
+                link = cleared.link
+                run = [OpenUrlAction(title="Open run", url=link)] if link else ()
+                card = notice_card(f"{cleared.heading}\n\n{facts}", actions=run)
                 await teams.post_card(conversation, card)
                 return DeliveryOutcome(status="delivered")
             ask = asks.ask_of(row.payload) if row.kind == "ask" else None

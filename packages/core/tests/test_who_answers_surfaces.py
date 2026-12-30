@@ -150,6 +150,10 @@ OTHER_STORED = {
         "ReviewRunner",
         "review runner starts no turn through admission and picks no agent",
     ),
+    "core/daimon/core/workflows/messages.py": (
+        "record_message",
+        "message trigger records an event; its workflow runs as the publisher's saved workflow",
+    ),
 }
 
 
@@ -254,6 +258,12 @@ def test_every_turn_admission_caller_is_a_person_or_a_named_stored_turn() -> Non
         for node in ast.walk(reviews)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
     } & {"admit", "admit_helper", "pick_agent"}
+    messages = ast.parse((ROOT / "packages/core/daimon/core/workflows/messages.py").read_text())
+    assert not {
+        node.func.id
+        for node in ast.walk(messages)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    } & {"admit", "admit_helper", "pick_agent", "resolve_asking_person"}
 
 
 # Every dynamic call is named so a newly added **kwargs cannot hide a missing

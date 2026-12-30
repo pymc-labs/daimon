@@ -115,6 +115,18 @@ async def test_discord_mention_card_has_no_url_and_slack_mention_is_ephemeral(
     sent = slack_client.chat_postEphemeral.await_args.kwargs
     assert (sent["channel"], sent["thread_ts"], sent["user"]) == ("C1", "123.456", "U1")
     assert "https://" not in sent["text"]
+    await connect_tool._post_slack_connect_card(  # pyright: ignore[reportPrivateUsage]
+        runtime,  # type: ignore[arg-type]
+        slack_auth,  # type: ignore[arg-type]
+        channel_id="D1",
+        thread_id=f"dm:{uuid.uuid4()}",
+        requester_id="U1",
+        url="https://mcp.test/private-link",
+        agent_name="ResearchBot",
+        agent_ma_id="ma_agent",
+    )
+    in_dm = slack_client.chat_postEphemeral.await_args.kwargs
+    assert (in_dm["channel"], in_dm["thread_ts"]) == ("D1", None), "a DM's scope is no message"
     attachment = sent["attachments"][0]
     assert attachment["color"] == "#0C1F40"
     button = next(block for block in attachment["blocks"] if block["type"] == "actions")[

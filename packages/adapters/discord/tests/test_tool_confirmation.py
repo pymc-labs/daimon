@@ -79,9 +79,12 @@ def _buttons(view: discord.ui.LayoutView) -> list[discord.ui.Button[Any]]:
 def _interaction(user_id: int) -> MagicMock:
     interaction = MagicMock()
     interaction.user.id = user_id
+    interaction.response.is_done = MagicMock(return_value=False)
     interaction.response.send_message = AsyncMock()
     interaction.response.edit_message = AsyncMock()
-    interaction.response.defer = AsyncMock()
+    interaction.response.defer = AsyncMock(
+        side_effect=lambda *a, **k: interaction.response.is_done.configure_mock(return_value=True)
+    )
     interaction.edit_original_response = AsyncMock()
     interaction.followup.send = AsyncMock()
     return interaction
@@ -383,7 +386,7 @@ async def test_blocked_always_save_does_not_block_retirement(monkeypatch, db_ses
     runtime = MagicMock(sessionmaker=db_session_factory)
     runtime.settings.turn = TurnSettings(channel_backends=False)
     runtime.settings.discord = None
-    message = SimpleNamespace(id=123, edit=AsyncMock())
+    message = SimpleNamespace(id=123, edit=AsyncMock(), channel=MagicMock())
     channel.send = AsyncMock(return_value=message)
     hook = discord_confirmation_hook(channel, runtime=runtime, tenant_id=prompt.tool_rule.tenant_id)
     waiting = asyncio.create_task(hook(prompt))
@@ -425,7 +428,7 @@ async def test_turn_cancel_after_always_settle_keeps_stopped_card(
         }
     )
     channel = MagicMock()
-    message = SimpleNamespace(id=124, edit=AsyncMock())
+    message = SimpleNamespace(id=124, edit=AsyncMock(), channel=MagicMock())
     channel.send = AsyncMock(return_value=message)
     waiting = asyncio.create_task(discord_confirmation_hook(channel)(prompt))
     while not channel.send.await_count:
@@ -482,7 +485,7 @@ async def test_expired_interaction_updates_the_posted_card_after_commit(
         }
     )
     channel = MagicMock()
-    message = SimpleNamespace(id=125, edit=AsyncMock())
+    message = SimpleNamespace(id=125, edit=AsyncMock(), channel=MagicMock())
     channel.send = AsyncMock(return_value=message)
     entered, release = asyncio.Event(), asyncio.Event()
     clock = [0.0]
@@ -1338,7 +1341,9 @@ class _RoomWorld:
         channel = MagicMock(spec=discord.Thread)
         channel.id = 900
         channel.parent_id = 800
-        channel.send = AsyncMock(return_value=SimpleNamespace(id=5, edit=AsyncMock()))
+        channel.send = AsyncMock(
+            return_value=SimpleNamespace(id=5, edit=AsyncMock(), channel=MagicMock())
+        )
         admission = SimpleNamespace(
             hold=None, agent=SimpleNamespace(name="helper"), audience_mode=self.mode
         )
@@ -1489,7 +1494,7 @@ async def test_the_answer_and_the_retire_edits_of_a_card_are_gated_too(
 @pytest.mark.parametrize("blocked", ["defer", "audience", None])
 async def test_a_deferred_approval_press_keeps_the_card_retired(monkeypatch, blocked):
     channel = MagicMock()
-    message = SimpleNamespace(id=123, edit=AsyncMock())
+    message = SimpleNamespace(id=123, edit=AsyncMock(), channel=MagicMock())
     posted, entered, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     checks = 0
 

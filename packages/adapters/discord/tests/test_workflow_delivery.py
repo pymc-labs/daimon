@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast
@@ -20,6 +21,7 @@ from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.stores import accounts, tenants, workflow_waits
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.file_uploads import WORKFLOW_OUTPUT_PREFIX, stage_upload
+from daimon.core.web_links import TenantLinks, WebLinks
 from daimon.core.workflows import runs
 from daimon.core.workflows.post_step import PostStepExecutor
 from daimon.testing.discord_surface import DiscordMessageCapture, DiscordSurfaceHarness
@@ -52,6 +54,8 @@ async def _all_delivered(
     worlds: list[World] | None = None,
     creator_post_access: bool | None = True,
     guild_membership: bool | None = True,
+    dm_open: bool = False,
+    links: WebLinks | None = None,
 ) -> tuple[DiscordMessageCapture, ...]:
     """Every message the run sent, as `_delivered` runs it; `worlds` collects the world."""
     harness = DiscordSurfaceHarness(evidence_id="wf", session_id="s", root_turn_id="r")
@@ -93,7 +97,9 @@ async def _all_delivered(
     async def membership(tenant_id: object, guild_id: object, user_id: object) -> Membership:
         return Membership(is_member=guild_membership)
 
-    async def closed_dm(guild_id: int, user_id: int) -> discord.abc.Messageable:
+    async def open_dm(guild_id: int, user_id: int) -> discord.abc.Messageable:
+        if dm_open:
+            return thread
         response = SimpleNamespace(status=403, reason="Forbidden")
         raise discord.Forbidden(
             cast("Any", response), {"code": 50007, "message": "Cannot send messages to this user"}
@@ -102,19 +108,19 @@ async def _all_delivered(
     async def no_routine(row: RoutineRow) -> DeliveryOutcome:
         raise AssertionError("no routine is due")
 
-    async def no_links(*_: object) -> None:
-        return None
+    async def links_at(*_: object) -> TenantLinks | None:
+        return links and links.for_tenant(world.tenant_id, admin=False)
 
     monkeypatch.setattr(workflow_delivery, "creator_may_post", may_post)
     poster = workflow_delivery.make_discord_workflow_poster(
         world.sm,
         settings=world.settings,
-        links=no_links,
+        links=links_at,
         fetch_channel=fetch,
-        open_dm=closed_dm,
+        open_dm=open_dm,
         membership_resolver=CachedMembershipResolver(membership),
         output_client=cast("Any", SimpleNamespace()),
-        client=cast("Any", SimpleNamespace()),
+        client=harness.client,
     )
     assert await poll_once(
         world.sm, platform="discord", post=JobPoster(no_routine, poster), now=NOW
@@ -222,14 +228,36 @@ async def test_a_file_that_changed_or_is_gone_is_a_line_and_the_post_still_goes(
 async def test_a_failed_run_sends_the_owner_a_notice_card(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    async def shared(world: World) -> dict[str, Any]:
+        await world.share()
+        return {}
+
     nodes = {"f": {"kind": "finish", "outcome": "failed"}}
-    posted = await _delivered(db_session, nodes, monkeypatch)
+    web = WebLinks("https://daimon.example", frozenset({"workflows"}))
+    [posted] = await _all_delivered(db_session, nodes, monkeypatch, links=web, inputs=shared)
     payload = json.loads(posted.payload_json)
     assert not payload.get("embeds"), "a notice is a card, not an embed"
     (text,) = component_text(payload["components"])
     assert posted.embed_texts == (text,), posted
-    assert text.startswith("### Workflow run failed\n"), posted
-    assert 'Run 1 of "T" failed.' in text, posted
+    assert re.fullmatch(
+        r"### T failed\nRun: 1\nFailed: <t:\d+:f>\nStep: F\n"
+        r"Cause: The workflow ends as failed at this step\.",
+        text,
+    ), "one fact a line, and a channel is in its own server already"
+    assert posted.component_labels == ("Open run",), "the run is one press away"
+    assert "https://daimon.example" in posted.payload_json, posted
+
+
+async def test_a_notice_in_a_direct_message_names_the_server(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nodes = {"f": {"kind": "finish", "deliver": {"to": "home", "message": "Hi"}}}
+    [posted] = await _all_delivered(
+        db_session, nodes, monkeypatch, creator_post_access=False, dm_open=True
+    )
+    (text,) = component_text(json.loads(posted.payload_json)["components"])
+    assert text.startswith("### T: result not posted\nServer: offline QA\nRun: 1\nTried: <t:"), text
+    assert "\nCause: " in text and posted.component_labels == (), "no page, no button"
 
 
 async def test_a_titled_post_finds_its_thread_active_or_archived(
