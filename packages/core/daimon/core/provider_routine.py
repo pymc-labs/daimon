@@ -277,7 +277,10 @@ def require_routine_sandbox(
 
 def routine_sandbox_profile(revision: ResolvedBackend | AgentBackendRevision) -> str:
     """The saved revision's profile, with that revision's provider default if unset."""
-    return revision.profile or backend_profile(revision.backend or DEFAULT_BACKEND)
+    if revision.profile is not None:
+        return revision.profile
+    provider = revision.backend if revision.backend is not None else DEFAULT_BACKEND
+    return backend_profile(provider)
 
 
 async def run_provider_routine(

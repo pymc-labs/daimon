@@ -43,7 +43,7 @@ async def _agent_resolution(session: AsyncSession, row: RoutineFacts) -> PlaceRe
     provider, revision = await agent_native_choice(
         session, tenant_id=row.tenant_id, agent_id=row.agent_id, agent_name=row.agent_name
     )
-    return PlaceResolution(provider or DEFAULT_BACKEND, revision)
+    return PlaceResolution(provider if provider is not None else DEFAULT_BACKEND, revision)
 
 
 async def routine_fire_provider(
@@ -54,9 +54,7 @@ async def routine_fire_provider(
     home: str | None = None,
 ) -> Provider:
     """Resolve the actual fire path's provider, including a fresh DM scope."""
-    if routine_uses_dm_fire(row):
-        return (await _agent_resolution(session, row)).provider
-    return await place_provider(session, row, platform=platform, home=home)
+    return (await routine_fire_resolution(session, row, platform=platform, home=home)).provider
 
 
 async def routine_fire_resolution(
