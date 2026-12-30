@@ -136,8 +136,14 @@ async def _token(world: World, work: runs.StepWork, **changes: Any) -> str:
         return await mint_agent_mcp_token(db, **(given | changes))
 
 
-async def _action(world: World, *, node: dict[str, Any] | None = None, **kw: Any) -> Action:
-    nodes = {"a": node or _node(), "end": {"kind": "finish"}}
+async def _action(
+    world: World,
+    *,
+    node: dict[str, Any] | None = None,
+    nodes: dict[str, Any] | None = None,
+    **kw: Any,
+) -> Action:
+    nodes = nodes or {"a": node or _node(), "end": {"kind": "finish"}}
     flow = await _flow(world, nodes=nodes, defaults={"agent": "reader"}, **kw)
     settings, client = world.deps.settings, world.deps.anthropic
     given = build_connections(
