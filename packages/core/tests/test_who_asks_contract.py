@@ -193,7 +193,7 @@ def test_requester_field_scan_rejects_a_hand_assembled_answer_context() -> None:
 
 
 ROLLOUT_MAY_START = False
-MEMORY_CONDITION = ROOT / "packages/adapters/discord/tests/test_memory_command.py"
+MEMORY_CONDITION = ROOT / "packages/adapters/discord/tests/test_memory_guest.py"
 
 
 def _rollout_ready(may_start: bool, rows: dict[Key, Row]) -> None:
@@ -203,10 +203,12 @@ def _rollout_ready(may_start: bool, rows: dict[Key, Row]) -> None:
 
 def test_space_rollout_waits_for_every_person_answer_reader() -> None:
     rows = _rows()
-    assert any(
-        "commands/memory.py" in path and row.kind == "owed" for (path, _, _, _), row in rows.items()
+    assert all(
+        row.kind == "other" for (path, _, _, _), row in rows.items() if "commands/memory.py" in path
     )
-    assert "test_guest_memory_never_shows_the_room_agents_store" in MEMORY_CONDITION.read_text()
+    assert "test_a_guest_with_a_spaces_role_in_a_room_and_in_a_thread_has_no_command_or_view" in (
+        MEMORY_CONDITION.read_text()
+    )
     _rollout_ready(ROLLOUT_MAY_START, rows)
     with pytest.raises(AssertionError, match="owed before rollout"):
         _rollout_ready(True, rows)
