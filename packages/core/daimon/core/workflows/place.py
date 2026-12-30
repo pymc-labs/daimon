@@ -20,7 +20,7 @@ from daimon.core.stores.domain import RoutineDestinationKind
 from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.workflows.delivery import target_for
 from daimon.core.workflows.preflight import homed
-from daimon.core.workflows.runs import lane_step, node_of, run_spec
+from daimon.core.workflows.runs import action_step, lane_step, node_of, run_spec
 from daimon.core.workflows.spec import ActionNode, AgentNode
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -137,7 +137,7 @@ def _discord_place(
 
 @dataclass(frozen=True)
 class BoundStep:
-    """The agent step a workflow run's credential serves, as its own checks read it."""
+    """The step a workflow run's credential serves, as its own checks read it."""
 
     workflow: WorkflowRow
     subject: Subject
@@ -157,14 +157,16 @@ async def bound_step(
     execution_id: uuid.UUID | None,
     agent_name: str = "",
     agent_id: str = "",
+    action: bool = False,
 ) -> BoundStep | None:
     """The agent step (or For each item) running in the lane a credential's grant names
     (`runs.lane_step`), read as a routine-bound relay credential reads its routine row: the
-    run-as person read live, at the step's `at`.
+    run-as person read live, at the step's `at`. `action`: `execution_id` is instead the
+    running Action step's own id, as its credential names it (`mcp_auth.ACTION_STEP_CLAIM`).
 
     A live run keeps its own version, whatever is published since. None for a run of another
     tenant or no longer running, a live run whose workflow is paused, a run-as person with no
-    id here, or no step running in that lane.
+    id here, or no such step running.
     """
     run = await workflow_runs.get_run(session, run_id, tenant_id=tenant_id)
     if run is None or run.status != "running" or run.run_as_account_id is None:
@@ -175,13 +177,14 @@ async def bound_step(
         return None
     spec = await run_spec(session, run)
     flow = homed(flow, spec)
-    step = await lane_step(session, run, spec, execution_id)
+    find = action_step if action else lane_step
+    step = await find(session, run, spec, execution_id)
     node = node_of(spec, step) if step is not None else None
     ids = await identity.platform_external_ids(
         session, tenant_id=tenant_id, platform=tenant.platform, account_ids=[run.run_as_account_id]
     )
     run_as = ids.get(run.run_as_account_id)
-    if not isinstance(node, AgentNode) or run_as is None:
+    if not isinstance(node, ActionNode if action else AgentNode) or run_as is None:
         return None
     subject = workflow_subject(
         flow,
@@ -194,6 +197,8 @@ async def bound_step(
         origin=run.origin,
     )
     version = run.version if run.mode == "live" else None
+    if isinstance(node, ActionNode):
+        return BoundStep(flow, subject, subject.destination_id, version=version)
     return BoundStep(flow, subject, node.at, node.memory == "personal", version)
 
 

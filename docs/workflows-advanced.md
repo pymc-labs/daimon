@@ -128,8 +128,8 @@ nodes:
 ```
 
 A trigger takes 60 messages a minute. The message and webhook triggers of one workspace take
-600 a minute together. Daimon drops the rest. A workflow that runs no agent, code, tool or
-other workflow costs nothing, so an empty balance or daily limit does not stop it.
+600 a minute together. Daimon drops the rest. A workflow that runs no agent, code or other
+workflow costs nothing, so an empty balance or daily limit does not stop it.
 
 ## Polls
 
@@ -197,6 +197,21 @@ window. Over 5,000 messages or 4 MiB, or without the bot's message content acces
 and returns nothing. Its result is outside input.
 
 A workflow with such an Action publishes only where `DAIMON_MCP__PUBLIC_URL` and
+`DAIMON_MCP__JWT_SECRET` are set.
+
+## Steps for admins
+
+Two Actions are for admins. `tool: daimon-actions/company_emails` lists the work emails the
+team has linked, as `people`: each address with the Discord user id it belongs to. An address
+that more than one person holds is left out, and a team with none linked fails the step.
+`tool: daimon-mcp/replace_away_statuses` saves the
+[away list](away.md#send-statuses-from-another-system) from its `source` and `statuses`.
+
+Both run as the person who published the workflow, and only while that person is an admin.
+Publish refuses the workflow from anyone else, on that step. Where the chat platform cannot
+answer, publish warns and each run checks again. Everyone who can open a shared workflow sees
+the emails its listing step returns, and publish warns of it. That list is Daimon's own data,
+not outside input. The save step publishes only where `DAIMON_MCP__PUBLIC_URL` and
 `DAIMON_MCP__JWT_SECRET` are set.
 
 ## Sealed workflows

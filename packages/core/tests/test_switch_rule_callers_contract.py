@@ -2813,6 +2813,22 @@ SWITCH_EXPORTS = {
         CORE + "fire/admit.py",
         "admit_place",
     ),
+    (CORE + "routine_provider.py", "routine_fire_resolution"): (
+        CORE + "routine_provider.py",
+        "routine_fire_provider",
+    ),
+    (CORE + "routine_provider.py", "place_resolution"): (
+        CORE + "routine_provider.py",
+        "place_provider",
+    ),
+    (CORE + "channel_backend.py", "agent_native_choice"): (
+        CORE + "channel_backend.py",
+        "agent_native_provider",
+    ),
+    (CORE + "provider_routine.py", "routine_sandbox_profile"): (
+        CORE + "provider_routine.py",
+        "with_routine_sandbox",
+    ),
     (CORE + "routine_sandbox.py", "provider_pin_matches_provider"): (
         CORE + "routine_sandbox.py",
         "provider_run_matches_pin",
@@ -2902,7 +2918,11 @@ def test_each_listed_extracted_switch_decision_has_a_live_caller() -> None:
         ("channel_backend.py", "effective_thread_backend"),
         ("continuity/timers.py", "provider_at_fire"),
         ("routine_provider.py", "place_provider"),
+        ("routine_provider.py", "place_resolution"),
         ("routine_provider.py", "routine_fire_provider"),
+        ("routine_provider.py", "routine_fire_resolution"),
+        ("channel_backend.py", "agent_native_choice"),
+        ("provider_routine.py", "routine_sandbox_profile"),
         ("workflows/preflight.py", "provider_refusals"),
         ("workflows/preflight.py", "step_provider"),
         ("workflows/preflight.py", "_provider"),
