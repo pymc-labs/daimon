@@ -2307,6 +2307,7 @@ async def test_admit_answers_a_setup_thread_under_an_isolated_channel_read_only(
     )
 
     assert admission.agent.id == "ag_1", "the setup conversation keeps its responder"
+    assert admission.person is None, "no stored role record cannot invent a requester"
     assert admission.memory_read_only, "setup inside an isolated channel writes no memory"
 
 
@@ -2528,6 +2529,9 @@ async def test_admin_in_an_agent_chat_can_ask_a_helper(
     )
     helper = await admit_helper(deps, request, call, now=_NOW)
     assert helper.agent.id == "ag_2"
+    assert parent.person is None and helper.person is None, (
+        "a helper keeps its bound answer without inventing role evidence"
+    )
     assert helper.grant is not None
     assert helper.grant.subject.is_admin and not helper.grant.helper_here
 

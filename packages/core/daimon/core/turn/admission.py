@@ -1365,7 +1365,11 @@ async def _admit_gates(
             client=client,
             platform_user_id=external_user_id,
             role_ids=(asking_evidence.role_ids or ()) if platform == "discord" else role_ids,
-            verified_membership=asking_evidence.verified_membership,
+            verified_membership=(
+                asking_evidence.verified_membership
+                if platform == "discord"
+                else verified_membership
+            ),
         )
         if (
             platform == "discord"
