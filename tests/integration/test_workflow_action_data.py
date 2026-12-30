@@ -16,7 +16,7 @@ from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import (
     _action_credential,  # pyright: ignore[reportPrivateUsage]
 )
-from daimon.adapters.scheduler.workflows import WorkflowEngine
+from daimon.adapters.scheduler.workflows import WorkflowEngine, run_once
 from daimon.core.authz import Subject
 from daimon.core.company_data_calls import CallLog
 from daimon.core.connections.deps import build as build_connections
@@ -501,13 +501,40 @@ async def test_an_empty_balance_does_not_stop_a_read_that_costs_nothing(world: W
     assert got == [28], "the read answers with no money left"
 
 
+_ERROR = (
+    b'{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"row 7"}],"isError":true}}'
+)
+
+
+async def test_a_read_the_data_server_failed_is_tried_again(world: World) -> None:
+    flow = await _action(world, node=_node(retry={"attempts": 3}))
+    world.wire.replies.extend([relay._json_reply(_ERROR), relay._json_reply(relay.RESULT)])
+
+    async with asgi_lifespan(world.app):
+        await flow.start(origin={"channel": GENERAL})
+        first = await _row(flow)
+        async with world.sessions.begin() as db:  # The wait before the next try is over.
+            await db.execute(
+                sql("UPDATE workflow_steps SET ready_at = :at WHERE id = :id"),
+                {"at": datetime.now(UTC), "id": first.id},
+            )
+        await run_once(flow.engine)
+
+    assert first.status == "ready", f"the first try is not the last: {first}"
+    step = await _row(flow)
+    assert (step.status, step.output) == ("succeeded", {"sent": True, "result": 28}), step
+    async with world.sessions() as db:
+        tries = await workflow_runs.list_attempts(db, step.id)
+    assert [t.status for t in tries] == ["failed", "succeeded"], "the second try reads"
+    assert "row 7" not in str((first, tries)), "the server's own words are never kept"
+
+
 async def test_the_data_servers_own_error_words_stay_out_of_the_run(world: World) -> None:
     flow = await _action(world)
     got: list[Any] = []
-    error = b'{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"row 7"}],"isError":true}}'
 
     async def body(work: runs.StepWork) -> None:
-        got.append(await flow.read(work, reply=relay._json_reply(error)))
+        got.append(await flow.read(work, reply=relay._json_reply(_ERROR)))
 
     await _while_running(flow, body)
     assert "row 7" not in str(got[0]) and "reported an error" in str(got[0]), got

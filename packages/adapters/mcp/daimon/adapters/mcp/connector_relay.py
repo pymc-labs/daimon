@@ -150,8 +150,10 @@ _INVALID_TOKEN_DESCRIPTION: Final = (
 RECONNECT_TEXT: Final = "This connector needs signing in again: the person can press Reconnect."
 GITHUB_TEXT: Final = "This agent can't reach GitHub here. Ask an admin to check its repositories."
 FAILED_TEXT: Final = "The connector didn't answer. Try again later."
+# "Try again" makes the step's `retry` apply: an Action only reads, so another try is safe.
 _DATA_ERROR_TEXT: Final = (
-    "The data server reported an error for this call. Check what the step sends, or ask an admin."
+    "The data server reported an error for this call. Try again. If it keeps failing, check "
+    "what the step sends, or ask an admin."
 )
 HOSTED_UNAVAILABLE_TEXT: Final = "I couldn’t use this data server. Please try again."
 UNKNOWN_RESULT_TEXT: Final = "I couldn't confirm whether this finished. Check before asking again."
