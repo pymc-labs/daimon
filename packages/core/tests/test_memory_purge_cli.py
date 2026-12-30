@@ -151,6 +151,51 @@ def test_every_read_inventory_field_has_a_validator() -> None:
         assert read <= validated, sorted(read - validated)
 
 
+def test_saved_states_and_delete_doors_have_one_definition() -> None:
+    import daimon.adapters.cli.commands.memory_purge as purge
+
+    tree = ast.parse(inspect.getsource(purge))
+    functions = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    assert "_entry_progress" not in functions and "_apply_action" not in functions
+    apply_node = functions["_apply_run"]
+    assert not any(
+        isinstance(node, ast.ExceptHandler)
+        and isinstance(node.type, ast.Name)
+        and node.type.id == "PurgeRefused"
+        for node in ast.walk(apply_node)
+    )
+    for function_name in ("delete", "_clear_pointer_now", "_delete_own_entry_now"):
+        node = functions[function_name]
+        assert any(
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "_may_mutate_now"
+            for call in ast.walk(node)
+        ), function_name
+    assert all(
+        rule.column and rule.action in {"new", "retry", "finish", "none", "person"}
+        for rule in purge._STATE_TABLE.values()
+    )
+    state_reads = [
+        node
+        for node in ast.walk(apply_node)
+        if isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "entry"
+        and isinstance(node.slice, ast.Constant)
+        and node.slice.value == "state"
+    ]
+    assert all(
+        not isinstance(parent, ast.Compare) or node not in ast.walk(parent)
+        for node in state_reads
+        for parent in ast.walk(apply_node)
+    )
+
+
 def test_every_printed_instruction_has_a_follow_through_test() -> None:
     import daimon.adapters.cli.commands.memory_purge as purge
 
@@ -297,22 +342,98 @@ def test_every_inventory_field_rejects_bad_shapes(tmp_path: Path) -> None:
                 else:
                     pytest.fail(f"accepted invalid inventory field: {level}.{key} {mutation}")
     assert cases >= 70
+    outside = str(uuid.uuid4())
+    semantic_cases: list[dict[str, Any]] = []
+    bound = copy.deepcopy(valid)
+    bound["entries"][0]["tenant_id"] = outside
+    bound["entries"][0]["provider_workspace"] = outside
+    semantic_cases.append(bound)
+    move = copy.deepcopy(valid)
+    move["entries"] = [
+        dict(
+            base_entry,
+            kind="unbound",
+            tenant_id=outside,
+            provider_workspace=outside,
+            agent_id=None,
+            store_id="memstore-planted-move",
+            **{"class": "deletable_move"},
+        )
+    ]
+    semantic_cases.append(move)
+    own = copy.deepcopy(valid)
+    own["selfhosted_entries"][0]["tenant_id"] = outside
+    semantic_cases.append(own)
+    missing_local = copy.deepcopy(valid)
+    missing_local["selected_workspace"] = None
+    missing_local["local_workspace_ids"] = [outside]
+    semantic_cases.append(missing_local)
+    selected_missing = copy.deepcopy(valid)
+    selected_missing["local_workspace_ids"] = [outside]
+    semantic_cases.append(selected_missing)
+    for candidate in semantic_cases:
+        path.write_text(json.dumps(candidate))
+        with pytest.raises(PurgeRefused, match="outside the selected workspace"):
+            _load(path)
+    illegal = copy.deepcopy(valid)
+    illegal["entries"][0]["checked_provider_delete"] = True
+    path.write_text(json.dumps(illegal))
+    with pytest.raises(PurgeRefused, match="invalid saved entry"):
+        _load(path)
 
 
 def test_every_apply_state_declares_if_it_may_delete_at_the_provider() -> None:
-    from daimon.adapters.cli.commands.memory_purge import _APPLY_ACTION, _KNOWN_ENTRY_STATES
+    from daimon.adapters.cli.commands.memory_purge import _STATE_TABLE
 
-    expected = {
-        "done": ("skip", False),
-        "changed": ("review", False),
-        "row_changed": ("review", False),
-        "verified_gone": ("finish", False),
-        "in_use": ("retry", True),
-        "delete_sent_unknown": ("retry", True),
-        "pending": ("new", True),
-    }
-    assert set(_KNOWN_ENTRY_STATES) <= set(_APPLY_ACTION)
-    assert {state: tuple(action) for state, action in _APPLY_ACTION.items()} == expected
+    assert len(_STATE_TABLE) >= 30
+    assert all(
+        rule.may_delete == (rule.action in ("new", "retry")) for rule in _STATE_TABLE.values()
+    )
+    assert all(
+        rule.column and (rule.finished or rule.instruction) for rule in _STATE_TABLE.values()
+    )
+
+
+async def test_valid_shaped_out_of_scope_inventory_refuses_before_mutation(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    rt, provider_state, tenant, _, ids = await _plant(db_session, db_session_factory)
+    own = SelfHostedMemoryStore(tenant_id=tenant, agent_id=uuid.uuid4(), scope="shared")
+    db_session.add(own)
+    await db_session.commit()
+    path = tmp_path / "scope.json"
+    base = await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    outside = str(uuid.uuid4())
+    for kind in ("bound", "move", "own", "local_list", "selected_list"):
+        candidate = copy.deepcopy(base)
+        if kind == "bound":
+            target = next(item for item in candidate["entries"] if item["store_id"] == ids["agent"])
+            target["tenant_id"] = target["provider_workspace"] = outside
+        elif kind == "move":
+            target = next(item for item in candidate["entries"] if item["store_id"] == ids["moved"])
+            target["tenant_id"] = target["provider_workspace"] = outside
+        elif kind == "own":
+            candidate["selfhosted_entries"][0]["tenant_id"] = outside
+        elif kind == "local_list":
+            candidate["selected_workspace"] = None
+            candidate["local_workspace_ids"] = []
+        else:
+            candidate["local_workspace_ids"] = []
+        _save(path, candidate)
+        before_calls = list(provider_state.delete_calls)
+        with pytest.raises(PurgeRefused, match="outside the selected workspace"):
+            await apply(
+                rt,
+                path,
+                workspace_id=None if kind == "local_list" else tenant,
+                all_workspaces=kind == "local_list",
+            )
+        assert provider_state.delete_calls == before_calls
+        assert ids["agent"] in provider_state.stores
+        async with rt.sessionmaker() as session:
+            assert await session.get(SelfHostedMemoryStore, own.id) is not None
 
 
 def test_missing_inventory_file_is_an_operator_refusal(tmp_path: Path) -> None:
@@ -323,6 +444,44 @@ def test_missing_inventory_file_is_an_operator_refusal(tmp_path: Path) -> None:
     unsupported.chmod(0o600)
     with pytest.raises(PurgeRefused, match="unsupported version"):
         _load(unsupported)
+
+
+def test_checkpoint_save_distinguishes_failures_before_and_after_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "PLANTED-PATH.json"
+    _save(path, {"marker": "old"}, new=True)
+    old_bytes = path.read_bytes()
+    original_replace = os.replace
+    original_open = os.open
+
+    with monkeypatch.context() as patch:
+
+        def fail_replace(_source: str, _target: str) -> None:
+            raise OSError("PLANTED-PATH")
+
+        patch.setattr(os, "replace", fail_replace)
+        with pytest.raises(PurgeRefused, match="previous file is intact") as before:
+            _save(path, {"marker": "new"})
+        assert "PLANTED-PATH" not in str(before.value)
+        assert path.read_bytes() == old_bytes
+
+    with monkeypatch.context() as patch:
+
+        def fail_directory_open(
+            target: str | os.PathLike[str], flags: int, *args: Any, **kwargs: Any
+        ) -> int:
+            if target == path.parent:
+                raise OSError("PLANTED-PATH")
+            return original_open(target, flags, *args, **kwargs)
+
+        patch.setattr(os, "open", fail_directory_open)
+        with pytest.raises(PurgeRefused, match="saved, but durability was not confirmed") as after:
+            _save(path, {"marker": "new"})
+        assert "PLANTED-PATH" not in str(after.value)
+        assert json.loads(path.read_text()) == {"marker": "new"}
+
+    assert original_replace is os.replace and original_open is os.open
     incomplete = tmp_path / "old-inventory.json"
     incomplete.write_text('{"version":1}')
     incomplete.chmod(0o600)
@@ -407,7 +566,9 @@ def test_inventory_file_errors_have_fixed_cli_output(
 
     with monkeypatch.context() as patch:
         patch.setattr(tempfile, "mkstemp", unwritable_directory)
-        assert "could not be saved" in output_for(save_file(deletion_happened=False))
+        assert "checkpoint was not saved; previous file is intact" in output_for(
+            save_file(deletion_happened=False)
+        )
 
     original_mkdir = Path.mkdir
 
@@ -418,21 +579,21 @@ def test_inventory_file_errors_have_fixed_cli_output(
 
     with monkeypatch.context() as patch:
         patch.setattr(Path, "mkdir", denied_directory)
-        assert "could not be saved" in output_for(save_file(deletion_happened=False))
+        assert "checkpoint was not saved" in output_for(save_file(deletion_happened=False))
 
     def disk_sync_error(*_args: object, **_kwargs: object) -> None:
         raise OSError(marker)
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "fsync", disk_sync_error)
-        assert "could not be saved" in output_for(save_file(deletion_happened=False))
+        assert "checkpoint was not saved" in output_for(save_file(deletion_happened=False))
 
     def disk_error(*_args: object, **_kwargs: object) -> None:
         raise OSError(marker)
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", disk_error)
-        assert "could not be saved" in output_for(save_file(deletion_happened=False))
+        assert "checkpoint was not saved" in output_for(save_file(deletion_happened=False))
         after = output_for(save_file(deletion_happened=True))
         assert "A delete may have happened" in after
         assert "checkpoint was not saved" in after
@@ -579,16 +740,28 @@ async def test_every_apply_checkpoint_after_a_delete_reports_lost_mark(
 ) -> None:
     marker = "PLANTED-PRIVATE-PATH"
 
-    async def planted_run(index: int) -> tuple[CliRuntime, Path, uuid.UUID]:
+    async def planted_run(
+        index: int,
+    ) -> tuple[CliRuntime, FakeMemoryStoreState, Path, uuid.UUID, uuid.UUID]:
         tenant = await make_tenant(db_session, workspace_id=f"checkpoint-{index}")
-        rt = _runtime(db_session_factory, FakeMemoryStoreState())
+        provider_state = FakeMemoryStoreState()
+        rt = _runtime(db_session_factory, provider_state)
         pointer = await rt.anthropic.beta.memory_stores.create(
             name=marker, metadata={"daimon_tenant": str(tenant.id)}
         )
         moved = await rt.anthropic.beta.memory_stores.create(
             name=marker, metadata={"daimon_tenant": str(tenant.id)}
         )
-        own = SelfHostedMemoryStore(tenant_id=tenant.id, agent_id=uuid.uuid4(), scope="shared")
+        first_id = uuid.uuid4()
+        own = SelfHostedMemoryStore(
+            id=first_id, tenant_id=tenant.id, agent_id=uuid.uuid4(), scope="shared"
+        )
+        later = SelfHostedMemoryStore(
+            id=uuid.UUID(int=(first_id.int + 1) % (1 << 128)),
+            tenant_id=tenant.id,
+            agent_id=uuid.uuid4(),
+            scope="shared",
+        )
         db_session.add_all(
             [
                 AgentMemoryStore(
@@ -596,6 +769,7 @@ async def test_every_apply_checkpoint_after_a_delete_reports_lost_mark(
                 ),
                 WorkspaceMoveMap(kind="memory_store", old_id=f"old-{index}", new_id=moved.id),
                 own,
+                later,
             ]
         )
         await db_session.flush()
@@ -612,7 +786,7 @@ async def test_every_apply_checkpoint_after_a_delete_reports_lost_mark(
         await db_session.commit()
         path = tmp_path / f"{marker}-{index}.json"
         await inventory(rt, path, workspace_id=tenant.id, all_workspaces=False)
-        return rt, path, tenant.id
+        return rt, provider_state, path, tenant.id, later.id
 
     original_replace = os.replace
     reached = 0
@@ -622,20 +796,28 @@ async def test_every_apply_checkpoint_after_a_delete_reports_lost_mark(
         reached += 1
         original_replace(source, target)
 
-    rt, path, tenant = await planted_run(0)
+    rt, _, path, tenant, _ = await planted_run(0)
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", count_replace)
         await apply(rt, path, workspace_id=tenant, all_workspaces=False)
     assert reached >= 7  # checked delete, confirming fetch, pointer, move, and own checkpoints
     durations: list[float] = []
-    for ordinal in range(1, reached + 1):
-        rt, path, tenant = await planted_run(ordinal)
+    for ordinal in range(1, reached - 1):
+        rt, provider_state, path, tenant, later_id = await planted_run(ordinal)
         saves = 0
+        calls_at_failure: list[str] = []
 
-        def fail_one(source: str, target: str, *, fail_at: int = ordinal) -> None:
-            nonlocal saves
+        def fail_one(
+            source: str,
+            target: str,
+            *,
+            fail_at: int = ordinal,
+            observed_provider: FakeMemoryStoreState = provider_state,
+        ) -> None:
+            nonlocal saves, calls_at_failure
             saves += 1
             if saves == fail_at:
+                calls_at_failure = list(observed_provider.delete_calls)
                 raise OSError(marker)
             original_replace(source, target)
 
@@ -647,7 +829,7 @@ async def test_every_apply_checkpoint_after_a_delete_reports_lost_mark(
         durations.append(time.monotonic() - started)
         output = str(failure.value)
         if ordinal == 1:
-            assert "inventory file could not be saved" in output
+            assert "checkpoint was not saved" in output
             assert "A delete may have happened" not in output
         else:
             assert "A delete may have happened" in output
@@ -655,6 +837,9 @@ async def test_every_apply_checkpoint_after_a_delete_reports_lost_mark(
             assert "same inventory file" in output
         assert marker not in output and str(path) not in output
         assert saves == ordinal
+        assert provider_state.delete_calls == calls_at_failure
+        async with rt.sessionmaker() as session:
+            assert await session.get(SelfHostedMemoryStore, later_id) is not None
     assert all(duration < 1 for duration in durations), durations
 
 
@@ -968,6 +1153,258 @@ async def test_generated_operator_outcomes_match_provider_truth(
         proof = await verify(rt, path, workspace_id=tenant.id, all_workspaces=False)
         assert proof["rows_left"] == proof["inventory_still_found"] == 0
     assert all(duration < 1 for duration in timings), timings
+
+
+async def test_every_saved_state_is_exercised_against_provider_and_database_truth(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Generated from the saved-state table, including kept and own-memory rows."""
+    from daimon.adapters.cli.commands.memory_purge import _STATE_TABLE
+
+    timing: list[float] = []
+    cases = 0
+    original_replace = os.replace
+    outside_tenant = await make_tenant(db_session, workspace_id="saved-state-outside")
+    outside_own = SelfHostedMemoryStore(
+        tenant_id=outside_tenant.id, agent_id=uuid.uuid4(), scope="shared"
+    )
+    db_session.add(outside_own)
+    await db_session.commit()
+    for (entry_class, saved_state, checked), rule in _STATE_TABLE.items():
+        if entry_class == "selfhosted":
+            outcomes = (
+                ("deleted", "not_found", "changed", "precondition", "save_before", "save_after")
+                if rule.action in ("new", "retry")
+                else ("idle",)
+            )
+        elif rule.action in ("new", "retry"):
+            outcomes = (
+                "deleted",
+                "in_use",
+                "not_found",
+                "error_deleted",
+                "error_kept",
+                "precondition",
+                "row_changed",
+                "save_before",
+                "save_after",
+            )
+        elif rule.action == "finish":
+            outcomes = ("not_found", "found", "precondition", "row_changed", "save_after")
+        else:
+            outcomes = ("idle",)
+        for outcome in outcomes:
+            cases += 1
+            started = time.monotonic()
+            tenant = await make_tenant(db_session, workspace_id=f"saved-state-{cases}")
+            provider_state = FakeMemoryStoreState()
+            rt = _runtime(db_session_factory, provider_state)
+            outside_store = await rt.anthropic.beta.memory_stores.create(
+                name="PLANTED-OUTSIDE-NAME",
+                metadata={"daimon_tenant": str(outside_tenant.id)},
+            )
+            is_own = entry_class == "selfhosted"
+            is_unbound = entry_class in (
+                "deletable_move",
+                "for_person_unbound",
+                "for_person_move_outside_selection",
+            )
+            store_id: str
+            own_id: uuid.UUID | None = None
+            if is_own:
+                own = SelfHostedMemoryStore(
+                    tenant_id=tenant.id, agent_id=uuid.uuid4(), scope="shared"
+                )
+                db_session.add(own)
+                await db_session.flush()
+                own_id = own.id
+                store_id = str(own.id)
+            else:
+                store = await rt.anthropic.beta.memory_stores.create(
+                    name="PLANTED-PRIVATE-NAME", metadata={"daimon_tenant": str(tenant.id)}
+                )
+                store_id = store.id
+                if entry_class == "deletable_move":
+                    db_session.add(
+                        WorkspaceMoveMap(
+                            kind="memory_store", old_id=f"saved-old-{cases}", new_id=store_id
+                        )
+                    )
+                elif not is_unbound:
+                    db_session.add(
+                        AgentMemoryStore(
+                            tenant_id=tenant.id, agent_id=uuid.uuid4(), memory_store_id=store_id
+                        )
+                    )
+            await db_session.commit()
+            path = tmp_path / f"saved-state-{cases}.json"
+            data = await inventory(rt, path, workspace_id=tenant.id, all_workspaces=False)
+            entries = data["selfhosted_entries"] if is_own else data["entries"]
+            entry = next(item for item in entries if item["store_id"] == store_id)
+            entry["state"] = saved_state
+            if is_own:
+                entry["checked_own_delete"] = checked
+                data["entries"] = []
+            else:
+                entry["class"] = entry_class
+                entry["checked_provider_delete"] = checked
+                data["entries"] = [entry]
+                data["selfhosted_entries"] = []
+            _save(path, data)
+
+            if outcome in ("not_found",) or (outcome == "idle" and rule.action == "none"):
+                if is_own:
+                    async with rt.sessionmaker.begin() as session:
+                        await session.execute(
+                            delete(SelfHostedMemoryStore).where(SelfHostedMemoryStore.id == own_id)
+                        )
+                else:
+                    provider_state.stores.pop(store_id, None)
+                    if rule.finished and not is_unbound:
+                        async with rt.sessionmaker.begin() as session:
+                            await session.execute(
+                                delete(AgentMemoryStore).where(
+                                    AgentMemoryStore.memory_store_id == store_id
+                                )
+                            )
+            elif outcome == "in_use":
+                provider_state.delete_in_use.add(store_id)
+            elif outcome == "error_deleted":
+                provider_state.delete_ambiguous_deleted.add(store_id)
+            elif outcome == "error_kept":
+                provider_state.delete_ambiguous_kept.add(store_id)
+            elif outcome == "precondition":
+                rt.settings.features["memory_shared"] = "on"
+            elif outcome == "row_changed":
+                if is_own:
+                    async with rt.sessionmaker.begin() as session:
+                        session.add(
+                            SelfHostedMemory(
+                                store_id=own_id,
+                                tenant_id=tenant.id,
+                                path="/PLANTED-PATH",
+                                content="PLANTED-CONTENT",
+                                content_sha256=content_sha256("PLANTED-CONTENT"),
+                            )
+                        )
+                elif entry_class == "deletable_move":
+                    async with rt.sessionmaker.begin() as session:
+                        await session.execute(
+                            delete(WorkspaceMoveMap).where(WorkspaceMoveMap.new_id == store_id)
+                        )
+                elif not is_unbound:
+                    async with rt.sessionmaker.begin() as session:
+                        row = (
+                            await session.scalars(
+                                select(AgentMemoryStore).where(
+                                    AgentMemoryStore.memory_store_id == store_id
+                                )
+                            )
+                        ).one()
+                        row.memory_store_id = f"memstore-replaced-{cases}"
+
+            saves = 0
+            fail_at = 1 if outcome == "save_before" else 2 if outcome == "save_after" else 0
+
+            def fail_save(source: str, dest: str, *, failure_number: int = fail_at) -> None:
+                nonlocal saves
+                saves += 1
+                if failure_number and saves == failure_number:
+                    raise OSError("PLANTED-PATH")
+                original_replace(source, dest)
+
+            console = Console(record=True, width=300)
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "replace", fail_save)
+                try:
+                    await apply(
+                        rt,
+                        path,
+                        workspace_id=tenant.id,
+                        all_workspaces=False,
+                        on_summary=lambda saved, target=console: print_counts(
+                            target, saved, as_json=True
+                        ),
+                    )
+                    refusal = ""
+                except PurgeRefused as exc:
+                    refusal = str(exc)
+            printed = console.export_text()
+            assert store_id not in refusal + printed
+            assert "PLANTED-PATH" not in refusal + printed
+            assert printed, (entry_class, saved_state, checked, outcome, refusal)
+            report = json.loads(printed)
+            section = "selfhosted" if is_own else "stores"
+            row = next(item for item in report[section] if item["workspace_id"] == str(tenant.id))
+            saved_entry = (_load(path)["selfhosted_entries"] if is_own else _load(path)["entries"])[
+                0
+            ]
+            saved_rule = _STATE_TABLE[
+                (
+                    entry_class,
+                    saved_entry["state"],
+                    saved_entry["checked_own_delete"]
+                    if is_own
+                    else saved_entry["checked_provider_delete"],
+                )
+            ]
+            assert row[saved_rule.column] == 1, (entry_class, saved_state, outcome)
+            assert row["deleted_by_command"] == saved_rule.known_deleted
+            assert row["unknown_delete"] == saved_rule.unknown_delete
+            if is_own:
+                actually_gone = await _own_store_missing(rt, own_id)
+            else:
+                actually_gone = store_id not in provider_state.stores
+            if actually_gone and outcome not in ("not_found", "idle"):
+                assert row["deleted_by_command"] + row["unknown_delete"] >= 1, (
+                    entry_class,
+                    saved_state,
+                    outcome,
+                )
+            if not actually_gone:
+                assert row["deleted_by_command"] <= int(checked)
+            if refusal and "remain incomplete" in refusal:
+                assert not saved_rule.finished
+                assert saved_rule.instruction is not None
+            assert outside_store.id in provider_state.stores
+            async with rt.sessionmaker() as session:
+                assert await session.get(SelfHostedMemoryStore, outside_own.id) is not None
+            if saved_rule.action in ("new", "retry", "finish"):
+                provider_state.delete_in_use.discard(store_id)
+                rt.settings.features["memory_shared"] = "off:locked"
+                await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+                proof = await verify(rt, path, workspace_id=tenant.id, all_workspaces=False)
+                assert proof["incomplete"] == proof["rows_left"] == 0
+            elif saved_rule.action == "person":
+                assert row["review"] == 1
+                with pytest.raises(PurgeRefused, match="Verification failed"):
+                    await verify(rt, path, workspace_id=tenant.id, all_workspaces=False)
+            elif saved_rule.action == "none":
+                proof = await verify(rt, path, workspace_id=tenant.id, all_workspaces=False)
+                assert proof["incomplete"] == proof["rows_left"] == 0
+            timing.append(time.monotonic() - started)
+            async with rt.sessionmaker.begin() as session:
+                await session.execute(
+                    delete(AgentMemoryStore).where(AgentMemoryStore.tenant_id == tenant.id)
+                )
+                await session.execute(
+                    delete(SelfHostedMemory).where(SelfHostedMemory.tenant_id == tenant.id)
+                )
+                await session.execute(
+                    delete(SelfHostedMemoryStore).where(
+                        SelfHostedMemoryStore.tenant_id == tenant.id
+                    )
+                )
+    assert cases >= len(_STATE_TABLE)
+    assert all(duration < 1 for duration in timing), sorted(timing, reverse=True)[:5]
+
+
+async def _own_store_missing(rt: CliRuntime, store_id: uuid.UUID | None) -> bool:
+    async with rt.sessionmaker() as session:
+        return await session.get(SelfHostedMemoryStore, store_id) is None
 
 
 async def _matrix_pointer_exists(rt: CliRuntime, tenant: uuid.UUID, store_id: str) -> bool:
@@ -1307,7 +1744,7 @@ async def test_verify_rejects_move_record_store_left_in_separate_listing(
         await verify(rt, path, workspace_id=None, all_workspaces=True)
 
 
-async def test_move_record_is_ownership_proof_without_workspace_metadata(
+async def test_move_record_without_workspace_metadata_stays_for_a_person(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
     rt, state, _, _, ids = await _plant(db_session, db_session_factory)
@@ -1315,9 +1752,9 @@ async def test_move_record_is_ownership_proof_without_workspace_metadata(
     path = tmp_path / "move-without-metadata.json"
     data = await inventory(rt, path, workspace_id=None, all_workspaces=True)
     moved = next(entry for entry in data["entries"] if entry["store_id"] == ids["moved"])
-    assert moved["class"] == "deletable_move"
+    assert moved["class"] == "for_person_move_outside_selection"
     await apply(rt, path, workspace_id=None, all_workspaces=True)
-    assert ids["moved"] not in state.stores
+    assert ids["moved"] in state.stores
 
 
 async def test_selected_workspace_defers_move_record_store_tagged_for_another_workspace(
@@ -1583,7 +2020,7 @@ async def test_every_saved_action_and_class_uses_the_delete_gate(
     """The matrix comes from the action table, including states with no action."""
     from datetime import timedelta
 
-    from daimon.adapters.cli.commands.memory_purge import _APPLY_ACTION, _TARGET_CLASSES
+    from daimon.adapters.cli.commands.memory_purge import _STATE_TABLE, _TARGET_CLASSES
 
     rt, provider_state, tenant, _, ids = await _plant(db_session, db_session_factory)
     own = SelfHostedMemoryStore(tenant_id=tenant, agent_id=uuid.uuid4(), scope="shared")
@@ -1643,111 +2080,60 @@ async def test_every_saved_action_and_class_uses_the_delete_gate(
 
     event.listen(connection, "before_cursor_execute", observe)
     try:
-        for entry_class, sample in samples.items():
-            for saved_state in _APPLY_ACTION:
-                for provider_absent in (False, True):
-                    if entry_class == "already_gone" and not provider_absent:
-                        continue
-                    if saved_state == "verified_gone" and not provider_absent:
-                        # A reappeared store is a changed-class finding, not a
-                        # refused attempt to clear a missing-store pointer.
-                        continue
-                    entry = dict(sample, **{"class": entry_class, "state": saved_state})
-                    provider_state.stores.update(original_stores)
-                    if provider_absent:
-                        provider_state.stores.pop(entry["store_id"], None)
-                    source["entries"] = [entry]
-                    path.write_text(json.dumps(source))
-                    before_bytes = path.read_bytes()
-                    before_provider = len(provider_state.delete_calls)
-                    sql_deletes.clear()
-                    for _ in range(2):
-                        try:
-                            await apply(rt, path, workspace_id=tenant, all_workspaces=False)
-                        except PurgeRefused as refusal:
-                            message = str(refusal)
-                            assert entry["store_id"] not in message
-                            for file_id in source["selfhosted_entries"][0]["file_ids"]:
-                                assert file_id not in message
-                            assert "GATE-PATH" not in message
-                            assert "GATE-CONTENT" not in message
-                            assert str(path) not in message
-                        assert path.read_bytes() == before_bytes, (
-                            entry_class,
-                            saved_state,
-                            provider_absent,
-                        )
-                        assert provider_state.delete_calls[before_provider:] == []
-                        assert not sql_deletes, (
-                            entry_class,
-                            saved_state,
-                            blocker,
-                            provider_absent,
-                            sql_deletes,
-                        )
-                    if _APPLY_ACTION[saved_state].name in ("skip", "review"):
-                        continue  # These states require a person or a new inventory.
-                    candidate = json.loads(path.read_text())
-                    if blocker == "age":
-                        candidate["created_at"] = datetime.now(UTC).isoformat()
-                    elif blocker in ("switch_on", "switch_unlocked"):
-                        rt.settings.features["memory_shared"] = "off:locked"
-                    else:
-                        async with rt.sessionmaker.begin() as session:
-                            await session.execute(
-                                delete(ErasureWork if blocker == "erasure" else TenantRetirement)
-                            )
-                    path.write_text(json.dumps(candidate))
-                    await apply(rt, path, workspace_id=tenant, all_workspaces=False)
-                    completed = json.loads(path.read_text())
-                    assert completed["entries"][0]["state"] == "done"
-                    assert completed["selfhosted_entries"][0]["state"] == "done"
-                    if entry_class != "deletable_move":
-                        async with rt.sessionmaker.begin() as session:
-                            session.add(
-                                AgentMemoryStore(
-                                    tenant_id=tenant,
-                                    agent_id=uuid.UUID(entry["agent_id"]),
-                                    memory_store_id=entry["store_id"],
-                                )
-                            )
-                    async with rt.sessionmaker.begin() as session:
-                        session.add(
-                            SelfHostedMemoryStore(
-                                id=own.id, tenant_id=tenant, agent_id=own.agent_id, scope="shared"
-                            )
-                        )
-                        await session.flush()
-                        session.add(
-                            SelfHostedMemory(
-                                id=uuid.UUID(source["selfhosted_entries"][0]["file_ids"][0]),
-                                store_id=own.id,
-                                tenant_id=tenant,
-                                path="/GATE-PATH",
-                                content="GATE-CONTENT",
-                                content_sha256=content_sha256("GATE-CONTENT"),
-                            )
-                        )
-                    if blocker in ("switch_on", "switch_unlocked"):
-                        rt.settings.features["memory_shared"] = (
-                            "on" if blocker == "switch_on" else "off"
-                        )
-                    elif blocker in ("erasure", "retirement"):
-                        async with rt.sessionmaker.begin() as session:
-                            if blocker == "erasure":
-                                session.add(
-                                    ErasureWork(
-                                        request_id=uuid.uuid4(),
-                                        account_id=uuid.uuid4(),
-                                        workspace="test",
-                                        server="test",
-                                        issuer="test",
-                                        origin="test",
-                                        op="erase",
-                                    )
-                                )
-                            else:
-                                session.add(TenantRetirement(tenant_id=tenant, pending={}))
+        table_cases = [
+            (entry_class, state, checked, rule)
+            for (entry_class, state, checked), rule in _STATE_TABLE.items()
+            if entry_class in samples
+        ]
+        assert table_cases
+        for entry_class, saved_state, checked, rule in table_cases:
+            sample = samples[entry_class]
+            for provider_absent in (False, True):
+                if entry_class == "already_gone" and not provider_absent:
+                    continue
+                if saved_state == "verified_gone" and not provider_absent:
+                    continue  # A reappeared store changes the entry, without a delete.
+                if checked and provider_absent and rule.action in ("retry", "finish"):
+                    continue  # The command's checked delete earned the finish exemption.
+                entry = dict(
+                    sample,
+                    **{
+                        "class": entry_class,
+                        "state": saved_state,
+                        "checked_provider_delete": checked,
+                    },
+                )
+                provider_state.stores.update(original_stores)
+                if provider_absent:
+                    provider_state.stores.pop(entry["store_id"], None)
+                source["entries"] = [entry]
+                path.write_text(json.dumps(source))
+                before_bytes = path.read_bytes()
+                before_provider = len(provider_state.delete_calls)
+                sql_deletes.clear()
+                for _ in range(2):
+                    try:
+                        await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+                    except PurgeRefused as refusal:
+                        message = str(refusal)
+                        assert entry["store_id"] not in message
+                        assert "GATE-PATH" not in message and "GATE-CONTENT" not in message
+                        assert str(path) not in message
+                    assert path.read_bytes() == before_bytes, (
+                        entry_class,
+                        saved_state,
+                        checked,
+                        provider_absent,
+                    )
+                    assert provider_state.delete_calls[before_provider:] == []
+                    assert not sql_deletes, (
+                        entry_class,
+                        saved_state,
+                        checked,
+                        blocker,
+                        provider_absent,
+                        sql_deletes,
+                    )
     finally:
         event.remove(connection, "before_cursor_execute", observe)
 
@@ -2546,6 +2932,16 @@ async def test_restart_after_each_delete_boundary_preserves_replacement(
                 row.memory_store_id = "memstore_replacement"
         with pytest.raises(PurgeRefused, match="remain incomplete"):
             await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+        summary = Console(record=True)
+        print_counts(summary, _load(path), as_json=True)
+        row_counts = next(
+            row
+            for row in json.loads(summary.export_text())["stores"]
+            if row["workspace_id"] == str(tenant.id)
+        )
+        assert row_counts["review"] == 1
+        assert row_counts["deleted_by_command"] == (boundary != "after_delete")
+        assert row_counts["unknown_delete"] == (boundary == "after_delete")
     else:
         # Model a transient response after the SDK's own retry budget is spent.
         rt.anthropic = build_no_retry_anthropic(make_fake_memory_store_handler(state))
@@ -2626,6 +3022,48 @@ async def test_unknown_post_delete_fetch_keeps_the_pending_checkpoint(
     assert json.loads(path.read_text())["entries"][0]["state"] == "done"
     proof = await verify(rt, path, workspace_id=tenant.id, all_workspaces=False)
     assert proof["incomplete"] == proof["rows_left"] == 0
+
+
+async def test_unchecked_verified_gone_is_unfinished_and_requires_a_fresh_file_when_old(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    from datetime import timedelta
+
+    tenant = await make_tenant(db_session, workspace_id="unchecked-gone")
+    state = FakeMemoryStoreState()
+    rt = _runtime(db_session_factory, state)
+    store = await rt.anthropic.beta.memory_stores.create(
+        name="unchecked", metadata={"daimon_tenant": str(tenant.id)}
+    )
+    db_session.add(
+        AgentMemoryStore(tenant_id=tenant.id, agent_id=uuid.uuid4(), memory_store_id=store.id)
+    )
+    await db_session.commit()
+    path = tmp_path / "unchecked.json"
+    saved = await inventory(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    saved["entries"][0]["state"] = "verified_gone"
+    saved["created_at"] = (datetime.now(UTC) - timedelta(hours=25)).isoformat()
+    _save(path, saved)
+    state.stores.pop(store.id)
+    before = path.read_bytes()
+    with pytest.raises(PurgeRefused, match="start a fresh inventory"):
+        await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    assert path.read_bytes() == before
+    console = Console(record=True)
+    print_counts(console, _load(path), as_json=True)
+    row = next(
+        row
+        for row in json.loads(console.export_text())["stores"]
+        if row["workspace_id"] == str(tenant.id)
+    )
+    assert row["pending_finish"] == 1
+    assert row["deleted_confirmed"] == row["deleted_by_command"] == 0
+    saved["created_at"] = datetime.now(UTC).isoformat()
+    _save(path, saved)
+    await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    assert (await verify(rt, path, workspace_id=tenant.id, all_workspaces=False))["rows_left"] == 0
 
 
 async def test_old_inventory_finishes_verified_gone_but_refuses_a_new_deletion(
