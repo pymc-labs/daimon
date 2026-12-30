@@ -50,7 +50,7 @@ features:
       description: Run, pause or open a workflow
       should_escape: false
     - command: /memory
-      description: What the agent remembers
+      description: Clear your notes with this agent
       should_escape: false
     - command: /billing
       description: Your usage and credit
