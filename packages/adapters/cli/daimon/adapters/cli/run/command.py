@@ -26,14 +26,17 @@ from daimon.core.agent_mcp_credentials import sync_session_vault
 from daimon.core.config import Settings, load_settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
 from daimon.core.errors import UserFacingError
+from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.headless_runner import unattended_ceiling_s
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_tool_annotations import relay_catalogues
 from daimon.core.mux_backend import platform_scope, resource_scope
+from daimon.core.session_compat import stale_memory_session
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.identity import get_or_create_cli_principal
+from daimon.core.stores.session_memory_records import snapshot_for
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import session_owner_tenants
 from daimon.core.turn.ceiling import turn_deadline
@@ -48,6 +51,7 @@ from daimon.core.turn.unattended import (
 )
 from daimon.core.turn.web_search_sources import claude_searches, sources_prefix
 from mux.errors import ScopeViolation
+from mux.profiles import MANAGED_AGENTS
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -111,83 +115,116 @@ async def _run_with_defaults(settings: Settings, session: str, user_message: str
     pause is decided by `unattended_posture`.
     """
     async with build_runtime(settings) as rt:
-        if (conversation_id := conversation_of(session)) is not None:
-            # An agent that is not on Claude: its conversation, not a Managed Agents session.
-            return await chat.run_conversation(
-                rt, conversation_id=conversation_id, user_message=user_message
-            )
-        public_url = str(settings.mcp.public_url) if settings.mcp.public_url is not None else None
-        scope = platform_scope("CLI operator run gate")
-        snapshot = await retrieve_session_record(rt.anthropic, session, scope=scope)
-        tenant_id, platform = await _session_tenant(rt, snapshot)
-        async with rt.sessionmaker() as db:
-            local_tenant = await discover_tenant(db)
-            if tenant_id != local_tenant:
-                raise SessionTenantMismatch(session, tenant_id)
-            await _refuse_foreign_session(db, session_id=session, tenant_id=local_tenant)
-        gate = session_gate(
-            rt.anthropic,
-            session,
-            settings.tool_safety,
-            scope=scope,
-            public_url=public_url,
-            session_factory=rt.sessionmaker,
-            tenant_id=tenant_id,
-            entry_point="cli_run",
+        return await _run_in_runtime(rt, settings, session, user_message)
+
+
+async def _run_in_runtime(
+    rt: CliRuntime, settings: Settings, session: str, user_message: str
+) -> int:
+    if (conversation_id := conversation_of(session)) is not None:
+        # An agent that is not on Claude: its conversation, not a Managed Agents session.
+        return await chat.run_conversation(
+            rt, conversation_id=conversation_id, user_message=user_message
         )
-        # Decide on what a first gate leaves (a healed reserved URL, for one);
-        # the driver gates again before the message and every confirmation.
-        await gate()
-        snapshot = await retrieve_session_record(rt.anthropic, session, scope=scope)
-        # The session's own tools decide: this path has no place features.
-        user_message = (
-            sources_prefix(
-                on=claude_searches([tool.model_dump(mode="json") for tool in snapshot.agent.tools])
-            )
-            + user_message
-        )
-        keys = tuple(key.get_secret_value() for key in rt.settings.crypto.keys)
-        rules_channel = session_rules_channel(snapshot, platform=platform)
-        ceiling_s = await unattended_ceiling_s(
+    public_url = str(settings.mcp.public_url) if settings.mcp.public_url is not None else None
+    scope = platform_scope("CLI operator run gate")
+    snapshot = await retrieve_session_record(rt.anthropic, session, scope=scope)
+    tenant_id, platform = await _session_tenant(rt, snapshot)
+    async with rt.sessionmaker() as db:
+        local_tenant = await discover_tenant(db)
+        if tenant_id != local_tenant:
+            raise SessionTenantMismatch(session, tenant_id)
+        await _refuse_foreign_session(db, session_id=session, tenant_id=local_tenant)
+        memory_snapshot = await snapshot_for(db, session_id=session)
+    if stale_memory_session(
+        memory_snapshot,
+        shared_memory_on=False,
+        personal_memory_on=False,
+        channel_memory_on=False,
+    ):
+        memory = await resolve_features(
             rt.sessionmaker,
             settings,
-            tenant_id=tenant_id,
-            agent_id=snapshot.agent.id,
-            platform=platform,
-            channel_id=rules_channel,
-            thread_id=None,
+            FeaturePlace.of(
+                tenant_id,
+                platform,
+                None,
+                agent_id=snapshot.agent.id,
+                backend=MANAGED_AGENTS.provider,
+            ),
+            keys=("memory_shared", "memory_personal", "memory_channel"),
         )
-        with unattended_sends(gate):
-            return await run_conversation(
-                rt=rt,
-                session_id=session,
-                user_message=user_message,
-                snapshot=snapshot,
-                deadline=turn_deadline(now=datetime.now(UTC), ceiling_s=ceiling_s),
-                tool_confirmation=unattended_posture(
-                    settings.tool_safety,
-                    session=snapshot,
-                    public_url=public_url,
-                    session_factory=rt.sessionmaker,
-                    tenant_id=tenant_id,
-                    channel_id=rules_channel,
-                    fernet=build_multifernet(keys) if keys else None,
-                    entry_point="cli_run",
-                    # No workspace or session credential here, so no relay entry is read;
-                    # the catalogue still keeps an entry's name from trusting a server
-                    # attached elsewhere.
-                    relays=relay_catalogues(
-                        settings.mcp_identity,
-                        public_url=public_url,
-                        workspace=None,
-                        agent_name=snapshot.agent.name,
-                        agent_id=derive_agent_uuid(
-                            tenant_id=tenant_id, ma_agent_id=snapshot.agent.id
-                        ),
-                        own_reads=False,
-                    ),
-                ),
+        if stale_memory_session(
+            memory_snapshot,
+            shared_memory_on=memory.on("memory_shared"),
+            personal_memory_on=memory.on("memory_personal"),
+            channel_memory_on=memory.on("memory_channel"),
+        ):
+            raise UserFacingError(
+                "This conversation may keep memory that is off. Start a new conversation "
+                "with daimon sessions create, then use its session id."
             )
+    gate = session_gate(
+        rt.anthropic,
+        session,
+        settings.tool_safety,
+        scope=scope,
+        public_url=public_url,
+        session_factory=rt.sessionmaker,
+        tenant_id=tenant_id,
+        entry_point="cli_run",
+    )
+    # Decide on what a first gate leaves (a healed reserved URL, for one);
+    # the driver gates again before the message and every confirmation.
+    await gate()
+    snapshot = await retrieve_session_record(rt.anthropic, session, scope=scope)
+    # The session's own tools decide: this path has no place features.
+    user_message = (
+        sources_prefix(
+            on=claude_searches([tool.model_dump(mode="json") for tool in snapshot.agent.tools])
+        )
+        + user_message
+    )
+    keys = tuple(key.get_secret_value() for key in rt.settings.crypto.keys)
+    rules_channel = session_rules_channel(snapshot, platform=platform)
+    ceiling_s = await unattended_ceiling_s(
+        rt.sessionmaker,
+        settings,
+        tenant_id=tenant_id,
+        agent_id=snapshot.agent.id,
+        platform=platform,
+        channel_id=rules_channel,
+        thread_id=None,
+    )
+    with unattended_sends(gate):
+        return await run_conversation(
+            rt=rt,
+            session_id=session,
+            user_message=user_message,
+            snapshot=snapshot,
+            deadline=turn_deadline(now=datetime.now(UTC), ceiling_s=ceiling_s),
+            tool_confirmation=unattended_posture(
+                settings.tool_safety,
+                session=snapshot,
+                public_url=public_url,
+                session_factory=rt.sessionmaker,
+                tenant_id=tenant_id,
+                channel_id=rules_channel,
+                fernet=build_multifernet(keys) if keys else None,
+                entry_point="cli_run",
+                # No workspace or session credential here, so no relay entry is read;
+                # the catalogue still keeps an entry's name from trusting a server
+                # attached elsewhere.
+                relays=relay_catalogues(
+                    settings.mcp_identity,
+                    public_url=public_url,
+                    workspace=None,
+                    agent_name=snapshot.agent.name,
+                    agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=snapshot.agent.id),
+                    own_reads=False,
+                ),
+            ),
+        )
 
 
 async def _session_tenant(

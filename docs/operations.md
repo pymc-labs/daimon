@@ -85,14 +85,14 @@ those tables.
 
 ## Deploy without dropping turns
 
-Count live conversations with a memory store, including unreadable records, by workspace:
+Count recorded conversations with memory or an unreadable snapshot by workspace:
 
 ```bash
 daimon sessions memory-counts --tenant <workspace-uuid>
 ```
 
-The read-only result separates idle, running and paused turns from waiting
-workflow runs. Unknown status counts as running.
+The result separates idle, running and paused turns from waiting workflow runs.
+Unknown states count as running. It does not contact the model provider.
 
 Compose gives workers 90 seconds to stop. They refuse new mentions, drain
 active turns for up to 60 seconds, then cancel deliveries. On restart,

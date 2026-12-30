@@ -249,7 +249,7 @@ async def sessions_memory_counts(
 ) -> None:
     async with rt.sessionmaker() as db:
         tenant_id = await discover_tenant(db, override=tenant)
-    counts = await count_memory_conversations(rt.anthropic, rt.sessionmaker, tenant_id=tenant_id)
+    counts = await count_memory_conversations(rt.sessionmaker, tenant_id=tenant_id)
     emit_rows(
         console,
         [counts],

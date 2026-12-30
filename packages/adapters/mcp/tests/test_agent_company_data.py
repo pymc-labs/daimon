@@ -48,12 +48,14 @@ from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.mcp_identity import generate_signing_key, identity_signer
 from daimon.core.membership import Membership
 from daimon.core.scope import DeploymentDefault
+from daimon.core.session_compat import MemoryMountSnapshot
 from daimon.core.stores import agent_owners, connections
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.company_data_changes import set_switch
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.security_audit import list_events
+from daimon.core.stores.session_memory_records import record_created
 from daimon.core.stores.session_settle_state import has_read_company_data
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workspace_members import replace_members
@@ -385,6 +387,16 @@ async def chat(
     assert not started["result"].get("isError"), started
     assert made.await_args is not None
     created = made.await_args.kwargs
+    # The patched session creator bypassed the local snapshot that real creation writes.
+    async with room.sessions.begin() as db:
+        await record_created(
+            db,
+            session_id=SESSION,
+            tenant_id=room.tenant_id,
+            agent_id=AGENT_ID,
+            account_id=person.account_id,
+            snapshot=MemoryMountSnapshot(),
+        )
     # What `create_session` writes on the session for the marker it was given.
     metadata.update(stamp)
     if created.get("private_dm_id") is not None:

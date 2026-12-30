@@ -93,6 +93,7 @@ from daimon.core.mux_compat import create_owned_agent
 from daimon.core.outside_access import KEEP_GITHUB
 from daimon.core.pricing import MODEL_PRICING, UsageTokens, cost_of
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ResolvedConfig
+from daimon.core.session_compat import MemoryMountSnapshot
 from daimon.core.stores import (
     agent_backends,
     github_access,
@@ -261,6 +262,16 @@ def _runtime(
     *,
     environment_name: str | None = None,
 ) -> McpRuntime:
+    factory = session_factory or MagicMock()
+    if isinstance(factory, MagicMock):
+        # A created session records its mounted resources locally. These API-only
+        # fixtures create sessions with no stores, so plant the same snapshot.
+        async def local_snapshot(statement: Any) -> Any:
+            if "successor_result" in str(statement):
+                return None
+            return MemoryMountSnapshot().model_dump(mode="json")
+
+        factory.return_value.__aenter__.return_value.scalar = AsyncMock(side_effect=local_snapshot)
     settings = MagicMock()
     settings.tool_safety = OPEN_TOOL_SAFETY
     settings.features = {}  # monitoring reads the deployment feature map
@@ -268,7 +279,7 @@ def _runtime(
     settings.mcp.jwt_secret = None
     settings.github.fallback_pat = None
     return McpRuntime(
-        session_factory=session_factory or MagicMock(),
+        session_factory=factory,
         client=client,  # type: ignore[arg-type]
         settings=settings,  # type: ignore[arg-type]
         deployment_default=DeploymentDefault(environment_name=environment_name),

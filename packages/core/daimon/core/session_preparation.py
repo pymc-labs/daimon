@@ -1092,13 +1092,10 @@ async def _prepare_session_for_turn_locked(
         admission = await restrict_inherited_memory(deps, admission, inherited)
         agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(admission.agent.id))
         stale_memory = stale_memory_session(
-            shared_store_id=None if recorded is None else recorded.memory_store_id,
-            personal_store_id=None if recorded is None else recorded.personal_memory_store_id,
-            readable=recorded is not None,
-            shared_memory_on=admission.identity.on(
-                "memory_channel" if admission.hold is not None else "memory_shared"
-            ),
+            recorded,
+            shared_memory_on=admission.identity.on("memory_shared"),
             personal_memory_on=admission.identity.on("memory_personal"),
+            channel_memory_on=admission.identity.on("memory_channel"),
         )
         if stale_memory:
             fresh_start = True

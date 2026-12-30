@@ -5651,6 +5651,24 @@ class ProviderKeyLease(Base):
     expires_at: Mapped[datetime]
 
 
+class SessionMemoryRecord(Base):
+    """Daimon's creation-time memory snapshot for a managed conversation."""
+
+    __tablename__ = "session_memory_records"
+    __table_args__ = (Index("ix_session_memory_records_tenant", "tenant_id"),)
+
+    session_id: Mapped[str] = mapped_column(primary_key=True)
+    tenant_id: Mapped[TenantFK]
+    agent_id: Mapped[str]
+    account_id: Mapped[uuid.UUID | None]
+    snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    successor_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    turn_state: Mapped[str] = mapped_column(default="unknown", server_default="unknown")
+    archived_at: Mapped[datetime | None]
+    created_at: Mapped[TsNow]
+    updated_at: Mapped[TsNowOnUpdate]
+
+
 class SessionSettleState(Base):
     """Whether a headless send left one MA session to be settled.
 

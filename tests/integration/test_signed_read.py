@@ -343,6 +343,9 @@ class World:
             | ({"from_apps": from_apps, "personal_claims": True} if file_edits else {}),
             other_servers=other_servers,
         )
+        # The provider fixture mounts memory stores. Match the capability state
+        # that real creation uses when it writes the session snapshot.
+        self.settings.anthropic.api_key = SecretStr("sk-test")
         self.settings.mcp_identity.signing_key = SecretStr(encode_seed(self.key))
         self.undeclared = self.settings.model_copy(
             update={"mcp_identity": McpIdentitySettings(signing_key=encode_seed(self.key))}

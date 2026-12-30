@@ -1,16 +1,13 @@
-"""Read-only count of conversations that might still carry a memory store."""
+"""Read-only count of locally recorded conversations that might carry memory."""
 
 from __future__ import annotations
 
 import uuid
 
-from anthropic import APIError, AsyncAnthropic
-from anthropic.types.beta import BetaManagedAgentsSession
-from daimon.core.defaults.ma_index import list_agents_for_privacy_deletion
-from daimon.core.defaults.metadata import MA_METADATA_KEY_AGENT_CHAT
-from daimon.core.session_snapshot import SessionSnapshot
-from daimon.core.stores.memory_continuity import ConversationRecord, live_records
-from pydantic import BaseModel, ValidationError
+from daimon.core.session_compat import memory_snapshot_known, stale_memory_session
+from daimon.core.stores.memory_continuity import live_records, mapped_session_ids
+from daimon.core.stores.session_memory_records import list_for_workspace
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -22,95 +19,53 @@ class MemoryContinuityCounts(BaseModel):
     waiting_workflow_run: int = 0
 
 
-def _record_might_hold_store(record: ConversationRecord) -> bool:
-    if not record.recorded_snapshot:
-        return False
-    if record.snapshot is None:
-        return True
-    try:
-        snapshot = SessionSnapshot.model_validate(record.snapshot)
-    except ValidationError:
-        return True
-    return snapshot.memory_store_id is not None or snapshot.personal_memory_store_id is not None
-
-
-def _session_holds_store(session: BetaManagedAgentsSession) -> bool:
-    return any(resource.type == "memory_store" for resource in session.resources or ())
-
-
-async def _paused(client: AsyncAnthropic, session_id: str) -> bool:
-    events = await client.beta.sessions.events.list(
-        session_id,
-        order="desc",
-        limit=1,
-        types=[
-            "session.status_idle",
-            "session.status_running",
-            "session.status_rescheduled",
-            "session.status_terminated",
-        ],
-    )
-    return bool(
-        events.data
-        and events.data[0].type == "session.status_idle"
-        and events.data[0].stop_reason.type == "requires_action"
-    )
-
-
 async def count_memory_conversations(
-    client: AsyncAnthropic,
-    sessionmaker: async_sessionmaker[AsyncSession],
-    *,
-    tenant_id: uuid.UUID,
+    sessionmaker: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID
 ) -> MemoryContinuityCounts:
-    """Count live stored conversations by status; unknown status counts as running.
-
-    A missing or malformed chat snapshot counts even when the provider cannot
-    return the session. A workflow lane is read from its provider session.
-    Direct agent chats have no thread row, so their provider sessions are listed.
-    The command fails if the provider inventory itself cannot be read.
-    """
+    """Count local live records only; unproved turn endings count as running."""
     async with sessionmaker() as db:
-        recorded = await live_records(db, tenant_id=tenant_id)
-    by_id: dict[str, list[ConversationRecord]] = {}
-    for row in recorded:
-        by_id.setdefault(row.session_id, []).append(row)
-
-    sessions: dict[str, BetaManagedAgentsSession] = {}
-    agents = await list_agents_for_privacy_deletion(client, tenant_id=tenant_id)
-    for agent in agents:
-        async for session in client.beta.sessions.list(agent_id=agent.id):
-            if session.archived_at is None and (
-                session.id in by_id or session.metadata.get(MA_METADATA_KEY_AGENT_CHAT) == "true"
-            ):
-                sessions[session.id] = session
-
+        records = await live_records(db, tenant_id=tenant_id)
+        direct = await list_for_workspace(db, tenant_id=tenant_id)
+        mapped = await mapped_session_ids(db, tenant_id=tenant_id)
+    by_id = {row.session_id: row for row in direct}
     idle = running = paused = waiting = 0
-    for session_id in by_id.keys() | sessions.keys():
-        rows = by_id.get(session_id, [])
-        session = sessions.get(session_id)
-        has_recorded_store = any(map(_record_might_hold_store, rows))
-        has_provider_store = session is not None and _session_holds_store(session)
-        missing_workflow = session is None and any(not row.recorded_snapshot for row in rows)
-        if not (has_recorded_store or has_provider_store or missing_workflow):
+    seen: set[str] = set()
+    for row in records:
+        if row.session_id in seen:
             continue
-        if any(row.waiting_workflow for row in rows):
+        seen.add(row.session_id)
+        snapshot = row.snapshot
+        if not row.recorded_snapshot:
+            local = by_id.get(row.session_id)
+            snapshot = None if local is None else local.snapshot
+        if not stale_memory_session(
+            snapshot,
+            shared_memory_on=False,
+            personal_memory_on=False,
+            channel_memory_on=False,
+        ):
+            continue
+        if row.waiting_workflow:
             waiting += 1
-            continue
-        if session is None:
-            running += 1  # Cannot prove an unreadable record is idle.
-            continue
-        try:
-            is_paused = await _paused(client, session_id)
-        except APIError:
-            running += 1
-            continue
-        if is_paused:
-            paused += 1
-        elif session.status == "running" or any(row.turn_running for row in rows):
+        elif row.turn_running or not memory_snapshot_known(snapshot):
             running += 1
         else:
             idle += 1
+    for row in direct:
+        if row.session_id in seen or row.session_id in mapped or row.successor_result is not None:
+            continue
+        if stale_memory_session(
+            row.snapshot,
+            shared_memory_on=False,
+            personal_memory_on=False,
+            channel_memory_on=False,
+        ):
+            if row.turn_state == "idle":
+                idle += 1
+            elif row.turn_state == "paused":
+                paused += 1
+            else:
+                running += 1  # No local proof that this turn ended.
     return MemoryContinuityCounts(
         workspace=tenant_id,
         idle=idle,

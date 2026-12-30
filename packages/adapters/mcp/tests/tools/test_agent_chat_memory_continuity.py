@@ -12,8 +12,10 @@ from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
 from daimon.core.features.snapshot import CACHE
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
+from daimon.core.session_compat import MemoryMountSnapshot
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.session_memory_records import record_created, set_turn_state
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -31,22 +33,49 @@ from ..harness import auth_identity
 
 
 @pytest.mark.parametrize(
-    ("memory_off", "mounted", "readable", "active", "owner_known"),
+    (
+        "memory_off",
+        "mounted",
+        "readable",
+        "active",
+        "paused",
+        "owner_known",
+        "archive_failure",
+        "mount_kind",
+        "off_switch",
+        "provider_idle_while_running",
+    ),
     [
-        (True, True, True, False, True),
-        (True, False, True, False, True),
-        (False, True, True, False, True),
-        (True, True, False, False, True),
-        (True, True, True, True, True),
-        (True, True, True, False, False),
+        (True, True, True, False, False, True, False, "shared", None, False),
+        (True, False, True, False, False, True, False, "shared", None, False),
+        (False, True, True, False, False, True, False, "shared", None, False),
+        (True, True, False, False, False, True, False, "shared", None, False),
+        (True, True, False, False, False, False, False, "shared", None, False),
+        (True, True, True, True, False, True, False, "shared", None, False),
+        (True, True, True, True, False, True, False, "shared", None, True),
+        (True, True, True, False, True, True, False, "shared", None, False),
+        (True, True, True, False, False, False, False, "shared", None, False),
+        (True, True, True, False, False, True, True, "shared", None, False),
+        (True, True, True, False, False, True, False, "shared", "memory_personal", False),
+        (True, True, True, False, False, True, False, "personal", "memory_personal", False),
+        (True, True, True, False, False, True, False, "channel", "memory_shared", False),
+        (True, True, True, False, False, True, False, "channel", "memory_channel", False),
     ],
     ids=[
         "off-mounted",
         "off-empty",
         "on-mounted",
         "off-unreadable",
+        "off-unreadable-owner-unknown",
         "off-running",
+        "off-resuming-provider-idle",
+        "off-paused",
         "off-owner-unknown",
+        "archive-failure-retry",
+        "personal-off-shared-kept",
+        "personal-off-personal-replaced",
+        "shared-off-channel-kept",
+        "channel-off-channel-replaced",
     ],
 )
 async def test_direct_chat_replaces_only_a_known_store_disabled_here(
@@ -56,12 +85,21 @@ async def test_direct_chat_replaces_only_a_known_store_disabled_here(
     mounted: bool,
     readable: bool,
     active: bool,
+    paused: bool,
     owner_known: bool,
+    archive_failure: bool,
+    mount_kind: str,
+    off_switch: str | None,
+    provider_idle_while_running: bool,
 ) -> None:
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     if memory_off:
-        for key in ("memory_shared", "memory_personal", "memory_channel"):
+        for key in (
+            (off_switch,)
+            if off_switch is not None
+            else ("memory_shared", "memory_personal", "memory_channel")
+        ):
             await set_feature_value(
                 db_session,
                 tenant_id=tenant.id,
@@ -82,7 +120,7 @@ async def test_direct_chat_replaces_only_a_known_store_disabled_here(
     router = resolved_agent_env_router(agent, environment)
     client = build_fake_anthropic(
         combine_handlers(make_fake_sessions_handler(state), router.dispatch)
-    )
+    ).with_options(max_retries=0)
     old = await client.beta.sessions.create(
         agent=agent_id,
         environment_id="env_memory",
@@ -96,6 +134,18 @@ async def test_direct_chat_replaces_only_a_known_store_disabled_here(
             else None
         ),
     )
+    if owner_known:
+        await record_created(
+            db_session,
+            session_id=old.id,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            account_id=account.id,
+            snapshot=MemoryMountSnapshot(
+                **{f"{mount_kind}_store_id": "memstore_old"} if mounted else {}
+            ),
+        )
+        await db_session.commit()
     settings = Settings(
         database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://offline/db")),
         anthropic=AnthropicSettings(api_key=SecretStr("offline")),
@@ -119,16 +169,38 @@ async def test_direct_chat_replaces_only_a_known_store_disabled_here(
                 await _continue_turn_impl(runtime, auth, old.id, "next")
             assert len(state.sessions) == 1
             return
-        if active:
-            state.sessions[old.id] = state.sessions[old.id].model_copy(update={"status": "running"})
+        if active or paused:
+            if active and not provider_idle_while_running:
+                state.sessions[old.id] = state.sessions[old.id].model_copy(
+                    update={"status": "running"}
+                )
+            await set_turn_state(
+                db_session, session_id=old.id, state="paused" if paused else "running"
+            )
+            await db_session.commit()
             with pytest.raises(ToolError, match="still answering"):
                 await _continue_turn_impl(runtime, auth, old.id, "next")
             assert len(state.sessions) == 1
+            if paused:
+                return
             state.sessions[old.id] = state.sessions[old.id].model_copy(update={"status": "idle"})
+            await set_turn_state(db_session, session_id=old.id, state="idle")
+            await db_session.commit()
+        if archive_failure:
+            state.archive_failures = 1
         result = await _continue_turn_impl(runtime, auth, old.id, "next")
-        assert (result["handle"] != old.id) == (memory_off and mounted)
-        if memory_off and mounted:
+        replaced = (
+            memory_off and mounted and (off_switch is None or off_switch == f"memory_{mount_kind}")
+        )
+        assert (result["handle"] != old.id) == replaced
+        if replaced:
             assert not state.sessions[result["handle"]].resources
+        if archive_failure:
+            assert state.sessions[old.id].archived_at is None
+            sent = len(state.sent_batches)
+            assert await _continue_turn_impl(runtime, auth, old.id, "next") == result
+            assert len(state.sent_batches) == sent
+            assert state.sessions[old.id].archived_at is not None
     finally:
         CACHE.clear()
         await client.close()

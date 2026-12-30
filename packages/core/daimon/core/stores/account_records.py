@@ -14,6 +14,7 @@ from daimon.core._models import (
     BackendSwitchCard,
     CredentialRequest,
     LongJobCancelAuditRecord,
+    SessionMemoryRecord,
     TaskContinuation,
     ThreadSession,
     TurnOutcome,
@@ -38,6 +39,7 @@ AccountTable = Literal[
     "task_continuations",
     "turn_outcomes",
     "thread_sessions",
+    "session_memory_records",
     "credential_requests",
     "switch_cards",
     "long_job_cancel_audit",
@@ -54,6 +56,8 @@ def _condition(
             return TurnOutcome, TurnOutcome.account_id == account_id
         case "thread_sessions":
             return ThreadSession, ThreadSession.account_id == account_id
+        case "session_memory_records":
+            return SessionMemoryRecord, SessionMemoryRecord.account_id == account_id
         case "switch_cards":
             return BackendSwitchCard, BackendSwitchCard.account_id == account_id
         case "long_job_cancel_audit":

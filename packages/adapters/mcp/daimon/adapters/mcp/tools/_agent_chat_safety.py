@@ -63,6 +63,7 @@ from daimon.core.headless_runner import unattended_ceiling_s
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_tool_annotations import relay_catalogues, session_relay_token
 from daimon.core.stores import session_settle_state
+from daimon.core.stores.session_memory_records import set_turn_state
 from daimon.core.tool_safety import COMPUTE_APPROVAL_TOOLS, ToolCall
 from daimon.core.turn.approvals import (
     AnnotationLookup,
@@ -626,12 +627,17 @@ def watch_turn(
     if (previous := _workers.get(key)) is not None:
         previous.task.cancel()
     _stopped.pop(key, None)
-    task = asyncio.create_task(
-        _watch(
+
+    async def watched() -> bool:
+        ended = await _watch(
             runtime, auth, handle, turn_event_id=turn_event_id, rules_channel_id=rules_channel_id
-        ),
-        context=contextvars.Context(),
-    )
+        )
+        if ended:
+            async with runtime.session_factory.begin() as db:
+                await set_turn_state(db, session_id=handle, state="idle")
+        return ended
+
+    task = asyncio.create_task(watched(), context=contextvars.Context())
     _workers[key] = _Worker(task=task, turn_event_id=turn_event_id)
 
     def finished(done: asyncio.Task[bool]) -> None:
@@ -727,6 +733,8 @@ async def _watch(
             # The run limit: later pauses wait for the owner's `continue_turn` or `await_turn`.
             log.info("mcp.agent_chat.run_limit_reached", session_id=handle)
             _note_stopped(runtime, handle, RUN_LIMIT_MSG)
+            async with runtime.session_factory.begin() as db:
+                await set_turn_state(db, session_id=handle, state="paused")
             return False
         # The session stays gated on any failure; no failure path allows a call.
         log.exception("mcp.agent_chat.confirmation_worker_failed", session_id=handle)

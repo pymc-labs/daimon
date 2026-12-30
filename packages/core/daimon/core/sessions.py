@@ -113,6 +113,7 @@ from daimon.core.memory_resource import (
 )
 from daimon.core.mux_compat import agent_spec, archive_vault, source_environment_record
 from daimon.core.repo_instructions import repo_instructions, with_repo_instructions
+from daimon.core.session_compat import MemoryMountSnapshot
 from daimon.core.session_ports_compat import (
     archive_session_record,
     create_session_record,
@@ -146,6 +147,7 @@ from daimon.core.stores.github_access import (
     asker_or_unknown,
 )
 from daimon.core.stores.github_issued_tokens import register_app_session_vault
+from daimon.core.stores.session_memory_records import record_created
 from daimon.core.thread_models import sent_effort
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn_hold import TurnHold
@@ -1225,6 +1227,9 @@ async def create_session(
             )
 
         resources: list[Resource] = list(extra_resources)
+        personal_mount: BetaManagedAgentsMemoryStoreResourceParam | None = None
+        shared_mount: BetaManagedAgentsMemoryStoreResourceParam | None = None
+        channel_mount: BetaManagedAgentsMemoryStoreResourceParam | None = None
         provisional_session_id = f"pending:{uuid.uuid4()}"
         if tenant_id is not None and agent_uuid is not None and session_factory is not None:
             mount = (
@@ -1246,18 +1251,17 @@ async def create_session(
                 # everyone there, so nothing agent-wide or personal can leak in.
                 if identity.channel_memory:
                     try:
-                        resources.append(
-                            await ensure_channel_memory_store_and_mount(
-                                anthropic,
-                                session_factory,
-                                tenant_id=tenant_id,
-                                agent_id=agent_uuid,
-                                platform=memory_hold.platform,
-                                channel_id=memory_hold.channel_id,
-                                agent_name=resource_agent.name,
-                                read_only=memory_read_only,
-                            )
+                        channel_mount = await ensure_channel_memory_store_and_mount(
+                            anthropic,
+                            session_factory,
+                            tenant_id=tenant_id,
+                            agent_id=agent_uuid,
+                            platform=memory_hold.platform,
+                            channel_id=memory_hold.channel_id,
+                            agent_name=resource_agent.name,
+                            read_only=memory_read_only,
                         )
+                        resources.append(channel_mount)
                     except (anthropic_pkg.APIError, StoreError) as exc:
                         _log.warning(
                             "memory_store.channel_mount_failed",
@@ -1268,7 +1272,6 @@ async def create_session(
                             causes=backend_refusal_causes(exc),
                         )
             else:
-                personal_mount: BetaManagedAgentsMemoryStoreResourceParam | None = None
                 if personal_memory and identity.personal_memory and account_id is not None:
                     try:
                         personal_mount = await ensure_personal_memory_store_and_mount(
@@ -1291,7 +1294,7 @@ async def create_session(
                         )
                 if identity.shared_memory:
                     try:
-                        memory_resource = await ensure_memory_store_and_mount(
+                        shared_mount = await ensure_memory_store_and_mount(
                             anthropic,
                             session_factory,
                             tenant_id=tenant_id,
@@ -1302,7 +1305,7 @@ async def create_session(
                             shared_memory_read_only=shared_memory_read_only,
                             expected_memory_store_id=None,
                         )
-                        resources.append(memory_resource)
+                        resources.append(shared_mount)
                     except (anthropic_pkg.APIError, StoreError) as exc:
                         _log.warning(
                             "memory_store.mount_failed",
@@ -1596,6 +1599,36 @@ async def create_session(
                         session_factory, tenant_id=tenant_id, skill_id=unresolved[0]
                     ),
                 ) from error
+
+            if session_factory is not None and tenant_id is not None:
+                mounted_ids = [
+                    cast(BetaManagedAgentsMemoryStoreResourceParam, resource)["memory_store_id"]
+                    for resource in resources
+                    if resource.get("type") == "memory_store"
+                ]
+                personal_id = (
+                    personal_mount["memory_store_id"] if personal_mount is not None else None
+                )
+                shared_id = shared_mount["memory_store_id"] if shared_mount is not None else None
+                channel_id = channel_mount["memory_store_id"] if channel_mount is not None else None
+                known_ids = {personal_id, shared_id, channel_id}
+                memory_snapshot = MemoryMountSnapshot(
+                    shared_store_id=shared_id,
+                    channel_store_id=channel_id,
+                    personal_store_id=personal_id,
+                    unknown_store_id=next(
+                        (store for store in mounted_ids if store not in known_ids), None
+                    ),
+                )
+                async with session_factory.begin() as db:
+                    await record_created(
+                        db,
+                        session_id=created.id,
+                        tenant_id=tenant_id,
+                        agent_id=agent.id,
+                        account_id=account_id,
+                        snapshot=memory_snapshot,
+                    )
 
             if app_access is not None:
                 assert (

@@ -48,8 +48,25 @@ async def live_records(session: AsyncSession, *, tenant_id: uuid.UUID) -> list[C
         for session_id, snapshot, started in threads
     ] + [
         ConversationRecord(
-            session_id, None, recorded_snapshot=False, waiting_workflow=status == "waiting"
+            session_id,
+            None,
+            recorded_snapshot=False,
+            turn_running=status != "waiting",
+            waiting_workflow=status == "waiting",
         )
         for session_id, status in lanes
         if session_id is not None
     ]
+
+
+async def mapped_session_ids(session: AsyncSession, *, tenant_id: uuid.UUID) -> set[str]:
+    """All chat and workflow session ids, including those replaced or closed."""
+    threads = await session.scalars(
+        select(ThreadSession.ma_session_id).where(ThreadSession.tenant_id == tenant_id)
+    )
+    lanes = await session.scalars(
+        select(WorkflowLane.session_id).where(
+            WorkflowLane.tenant_id == tenant_id, WorkflowLane.session_id.is_not(None)
+        )
+    )
+    return set(threads.all()) | {value for value in lanes.all() if value is not None}

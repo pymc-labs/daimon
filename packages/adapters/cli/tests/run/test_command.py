@@ -23,15 +23,18 @@ from daimon.adapters.cli.run import command as cmd_mod
 from daimon.adapters.cli.run.command import run_conversation
 from daimon.adapters.cli.tenant import discover_tenant
 from daimon.core.config import Settings
-from daimon.core.errors import TurnError
+from daimon.core.errors import TurnError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.session_compat import MemoryMountSnapshot
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.session_memory_records import record_created
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.ceiling import CEILING_MESSAGE
 from daimon.core.turn.io import TurnIO
 from daimon.core.turn.state import TurnState
 from daimon.testing.builders import new_agent_file
+from daimon.testing.ma_models import ma_agent
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
@@ -116,6 +119,50 @@ async def test_run_exits_0_on_end_turn(
     exit_code = await _run_conversation(rt=make_rt())
     assert exit_code == 0
     await _assert_bridge(db_session, captured)
+
+
+async def test_operator_refuses_a_recorded_store_when_its_switch_is_off(
+    make_rt: RuntimeFactory, db_session: AsyncSession
+) -> None:
+    tenant_id = await discover_tenant(db_session)
+    state = FakeSessionsState(ma=FakeMAState())
+    agent = ma_agent(id="ag_memory", tenant_id=tenant_id)
+    state.ma.agents[agent.id] = agent.model_dump(mode="json")
+    client = build_fake_anthropic(
+        combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
+    )
+    old = await client.beta.sessions.create(
+        agent=agent.id,
+        environment_id="env_cli",
+        metadata={"daimon_tenant": str(tenant_id)},
+        resources=[
+            {"type": "memory_store", "memory_store_id": "memstore_old", "access": "read_only"}
+        ],
+    )
+    await record_created(
+        db_session,
+        session_id=old.id,
+        tenant_id=tenant_id,
+        agent_id=agent.id,
+        account_id=None,
+        snapshot=MemoryMountSnapshot(shared_store_id="memstore_old"),
+    )
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant_id,
+        target=FeatureTarget("workspace"),
+        key="memory_shared",
+        value="off",
+        locked=True,
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    runtime = make_rt(client)
+    with pytest.raises(UserFacingError, match="Start a new conversation"):
+        await cmd_mod._run_in_runtime(runtime, runtime.settings, old.id, "next")
+    assert not state.sent_batches
+    await client.close()
 
 
 async def test_run_with_a_session_snapshot_keeps_its_resources_across_mode_changes(

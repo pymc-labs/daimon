@@ -2281,14 +2281,16 @@ async def test_continued_workflow_keeps_the_file_mounted_at_creation_across_mode
 
 
 @pytest.mark.parametrize(
-    ("memory_off", "mounted", "active", "readable", "resume"),
+    ("memory_off", "mounted", "active", "readable", "resume", "read_error"),
     [
-        (True, True, False, True, False),
-        (True, False, False, True, False),
-        (False, True, False, True, False),
-        (True, True, True, True, False),
-        (True, True, False, False, False),
-        (True, True, False, True, True),
+        (True, True, False, True, False, None),
+        (True, False, False, True, False, None),
+        (False, True, False, True, False, None),
+        (True, True, True, True, False, None),
+        (True, True, False, False, False, None),
+        (True, True, False, True, True, None),
+        (True, True, False, True, False, 429),
+        (True, True, False, True, False, 503),
     ],
     ids=[
         "off-mounted",
@@ -2297,6 +2299,8 @@ async def test_continued_workflow_keeps_the_file_mounted_at_creation_across_mode
         "off-running",
         "off-unreadable",
         "off-resuming-paused",
+        "off-provider-rate-limit",
+        "off-provider-outage",
     ],
 )
 async def test_a_waiting_workflow_replaces_only_a_store_disabled_here(
@@ -2309,6 +2313,7 @@ async def test_a_waiting_workflow_replaces_only_a_store_disabled_here(
     active: bool,
     readable: bool,
     resume: bool,
+    read_error: int | None,
 ) -> None:
     tenant_id = headless_identity.tenant_id
     agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_x")
@@ -2318,7 +2323,7 @@ async def test_a_waiting_workflow_replaces_only_a_store_disabled_here(
     ).model_dump(mode="json")
     client = build_fake_anthropic(
         combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
-    )
+    ).with_options(max_retries=0)
     old = await client.beta.sessions.create(
         agent="agent_x",
         environment_id="env_x",
@@ -2328,6 +2333,20 @@ async def test_a_waiting_workflow_replaces_only_a_store_disabled_here(
             else None
         ),
     )
+    from daimon.core.session_compat import MemoryMountSnapshot
+    from daimon.core.stores.session_memory_records import record_created, set_turn_state
+
+    await record_created(
+        db_session,
+        session_id=old.id,
+        tenant_id=tenant_id,
+        agent_id="agent_x",
+        account_id=headless_identity.account_id,
+        snapshot=MemoryMountSnapshot(shared_store_id="memstore_old" if mounted else None),
+    )
+    await db_session.flush()
+    if active:
+        await set_turn_state(db_session, session_id=old.id, state="running")
     settings = Settings(
         database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://offline/db")),
         anthropic=AnthropicSettings(api_key=SecretStr("offline")),
@@ -2355,6 +2374,36 @@ async def test_a_waiting_workflow_replaces_only_a_store_disabled_here(
     )
     if not readable:
         del state.sessions[old.id]
+        with pytest.raises(anthropic.NotFoundError):
+            await run_turn(
+                anthropic=client,
+                agent_id="agent_x",
+                environment_id="env_x",
+                trigger_message="next step",
+                agent_uuid=agent_uuid,
+                session_factory=db_session_factory,
+                session_id=old.id,
+                step=continued,
+                feature_settings=settings,
+            )
+        assert not state.sessions
+        return
+    if read_error is not None:
+        state.retrieve_error = read_error
+        with pytest.raises(TurnError):
+            await run_turn(
+                anthropic=client,
+                agent_id="agent_x",
+                environment_id="env_x",
+                trigger_message="next step",
+                agent_uuid=agent_uuid,
+                session_factory=db_session_factory,
+                session_id=old.id,
+                step=continued,
+                feature_settings=settings,
+            )
+        assert len(state.sessions) == 1
+        return
     if active:
         state.sessions[old.id] = state.sessions[old.id].model_copy(update={"status": "running"})
         from daimon.core.turn.errors import SessionBusyError
@@ -2373,6 +2422,8 @@ async def test_a_waiting_workflow_replaces_only_a_store_disabled_here(
             )
         assert len(state.sessions) == 1
         state.sessions[old.id] = state.sessions[old.id].model_copy(update={"status": "idle"})
+        await set_turn_state(db_session, session_id=old.id, state="idle")
+        await db_session.commit()
     await run_turn(
         anthropic=client,
         agent_id="agent_x",
@@ -2385,7 +2436,7 @@ async def test_a_waiting_workflow_replaces_only_a_store_disabled_here(
         feature_settings=settings,
     )
     new_id = continued.on_session.await_args.args[0]
-    assert (new_id != old.id) == (memory_off and (mounted or not readable) and not resume)
+    assert (new_id != old.id) == (memory_off and mounted and not resume)
     if new_id != old.id:
         assert not any(
             resource.type == "memory_store" for resource in state.sessions[new_id].resources

@@ -85,12 +85,24 @@ class _World:
         self.sent: list[str] = []
         self.agent_status = 200
 
-    def add_session(self, session_id: str, **stamps: str) -> None:
+    async def add_session(self, session_id: str, **stamps: str) -> None:
+        from daimon.core.session_compat import MemoryMountSnapshot
+        from daimon.core.stores.session_memory_records import record_created
+
         self.sessions[session_id] = ma_session(
             id=session_id,
             agent_id=_AGENT,
             metadata={"daimon_account": str(self.account_id), **stamps},
         ).model_dump(mode="json")
+        await record_created(
+            self.db,
+            session_id=session_id,
+            tenant_id=self.tenant_id,
+            agent_id=_AGENT,
+            account_id=self.account_id,
+            snapshot=MemoryMountSnapshot(),
+        )
+        await self.db.commit()
 
     async def origin(self, channel: str, thread: str) -> str:
         now = dt.datetime.now(dt.UTC)
@@ -244,7 +256,7 @@ def _events_text(page: Any) -> str:
 async def test_sealed_transcript_is_refused_from_another_channel(world: _World) -> None:
     """The exploit: in #clientb, "show the events of my session from #acme"."""
     await world.seal(_SEALED)
-    world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
+    await world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
     outside = await world.origin(_OPEN, "thr-b")
 
     with pytest.raises(ToolError, match="read only from inside"):
@@ -259,7 +271,7 @@ async def test_sealed_transcript_is_refused_from_another_channel(world: _World) 
 
 async def test_sealed_transcript_is_readable_from_inside_its_channel(world: _World) -> None:
     await world.seal(_SEALED)
-    world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
+    await world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
     inside = await world.origin(_SEALED, "thr-2")
 
     page = await _list_session_events_impl(
@@ -272,8 +284,8 @@ async def test_sealed_transcript_is_readable_from_inside_its_channel(world: _Wor
 async def test_a_sealed_provider_turn_reads_inside_its_signed_seals_only(world: _World) -> None:
     """A provider turn names no origin: its credential's seals are its inside."""
     await world.seal(_SEALED, "chan-other")
-    world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
-    world.add_session("ses_other", daimon_channel="chan-other", daimon_thread="thr-o")
+    await world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
+    await world.add_session("ses_other", daimon_channel="chan-other", daimon_thread="thr-o")
     sealed = world.auth(seal_ids=frozenset({_SEALED}))
 
     page = await _list_session_events_impl(world.runtime(), sealed, "ses_acme", None, None, None)
@@ -289,9 +301,9 @@ async def test_list_sessions_hides_sealed_conversations_outside_their_channel(
     world: _World,
 ) -> None:
     await world.seal(_SEALED)
-    world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
-    world.add_session("ses_b", daimon_channel=_OPEN, daimon_thread="thr-b")
-    world.add_session("ses_headless", daimon_agent_chat="true")
+    await world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
+    await world.add_session("ses_b", daimon_channel=_OPEN, daimon_thread="thr-b")
+    await world.add_session("ses_headless", daimon_agent_chat="true")
     outside = await world.origin(_OPEN, "thr-b")
     inside = await world.origin(_SEALED, "thr-9")
 
@@ -308,10 +320,10 @@ async def test_an_isolated_channels_sessions_are_read_only_by_its_own_agents(
     """An agent answering C's setup thread runs inside C but is not one of C's own
     agents, so C's conversations stay out of its reach, and held to C it reads no
     others; C's own agent reads C's alone."""
-    world.add_session(
+    await world.add_session(
         "ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1", daimon_sealed=_SEALED
     )
-    world.add_session("ses_b", daimon_channel=_OPEN, daimon_thread="thr-b")
+    await world.add_session("ses_b", daimon_channel=_OPEN, daimon_thread="thr-b")
     setup_thread = await world.origin(_SEALED, "thr-setup")
 
     async def isolate(own_agent: str) -> None:
@@ -344,7 +356,7 @@ async def test_an_isolated_channels_sessions_are_read_only_by_its_own_agents(
 
 
 async def test_sealing_a_channel_later_covers_its_old_conversations(world: _World) -> None:
-    world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
+    await world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
     await _list_session_events_impl(world.runtime(), world.auth(), "ses_acme", None, None, None)
 
     await world.seal(_SEALED)
@@ -357,7 +369,7 @@ async def test_unsealing_does_not_open_a_transcript_written_under_the_seal(
     world: _World,
 ) -> None:
     await world.seal(_SEALED)
-    world.add_session(
+    await world.add_session(
         "ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1", daimon_sealed=_SEALED
     )
     outside = await world.origin(_OPEN, "thr-b")
@@ -380,7 +392,7 @@ async def test_a_thread_sealed_on_its_own_stays_its_own_after_unseal(
 ) -> None:
     """The parent was never sealed: only the sealed thread itself is inside."""
     await world.seal("thr-1")
-    world.add_session(
+    await world.add_session(
         "ses_thread", daimon_channel=_OPEN, daimon_thread="thr-1", daimon_sealed="thr-1"
     )
     sibling = await world.origin(_OPEN, "thr-2")
@@ -402,7 +414,7 @@ async def test_a_sealed_slack_thread_stays_its_own_after_unseal(
 ) -> None:
     world = await _world(db_session, sessionmaker, platform="slack")
     await world.seal("C1:1700000000.000100")
-    world.add_session(
+    await world.add_session(
         "ses_thread",
         daimon_channel="C1",
         daimon_thread="1700000000.000100",
@@ -420,7 +432,7 @@ async def test_an_agent_key_cannot_claim_a_turn_origin_on_the_session_tools(
 ) -> None:
     """Origins belong to chat turns; an agent key is always outside."""
     await world.seal(_SEALED)
-    world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
+    await world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
     inside = await world.origin(_SEALED, "thr-2")
 
     with pytest.raises(ToolError, match="read only from inside"):
@@ -437,8 +449,8 @@ async def test_a_session_from_before_the_stamp_fails_closed_in_a_sealed_tenant(
 ) -> None:
     """Unstamped sessions a thread ran on: the parent channel is unknown."""
     await world.seal(_SEALED)
-    world.add_session("ses_legacy")
-    world.add_session("ses_headless", daimon_agent_chat="true")
+    await world.add_session("ses_legacy")
+    await world.add_session("ses_headless", daimon_agent_chat="true")
     await create_thread_session(
         world.db,
         tenant_id=world.tenant_id,
@@ -463,8 +475,8 @@ async def test_a_sealed_slack_thread_is_its_own_seal(
 ) -> None:
     world = await _world(db_session, sessionmaker, platform="slack")
     await world.seal("C1:1700000000.000100")
-    world.add_session("ses_thread", daimon_channel="C1", daimon_thread="1700000000.000100")
-    world.add_session("ses_sibling", daimon_channel="C1", daimon_thread="1700000000.000999")
+    await world.add_session("ses_thread", daimon_channel="C1", daimon_thread="1700000000.000100")
+    await world.add_session("ses_sibling", daimon_channel="C1", daimon_thread="1700000000.000999")
     sibling = await world.origin("C1", "1700000000.000999")
     same = await world.origin("C1", "1700000000.000100")
 
@@ -480,8 +492,8 @@ async def test_a_sealed_slack_thread_is_its_own_seal(
 
 async def test_agent_key_cannot_read_or_continue_a_sealed_conversation(world: _World) -> None:
     await world.seal(_SEALED)
-    world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
-    world.add_session("ses_mine")
+    await world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
+    await world.add_session("ses_mine")
     runtime = world.runtime()
     auth = world.agent_key_auth()
 
@@ -502,7 +514,7 @@ async def test_an_unfound_agents_session_reads_and_follow_up_name_the_missing_ag
         policy=TenantAccessPolicy(agent_rules={"acme-project": AgentRule(runs_in=(_OPEN,))}),
     )
     await world.db.commit()
-    world.add_session("ses_mine")
+    await world.add_session("ses_mine")
     runtime = world.runtime()
     auth = world.agent_key_auth()
     await _list_events_impl(runtime, auth, "ses_mine", None, None, None)
@@ -523,14 +535,14 @@ async def test_an_agent_key_minted_in_a_sealed_channel_reads_and_continues_it(
     world: _World,
 ) -> None:
     await world.seal(_SEALED)
-    world.add_session(
+    await world.add_session(
         "ses_acme",
         daimon_agent_chat="true",
         daimon_channel=_SEALED,
         daimon_thread="thr-1",
         daimon_sealed=_SEALED,
     )
-    world.add_session("ses_mine")
+    await world.add_session("ses_mine")
     runtime = world.runtime()
     auth = world.agent_key_auth(bound_channel_id=_SEALED)
 
@@ -551,7 +563,7 @@ async def test_mcp_follow_up_keeps_the_existing_file_across_mode_changes(
     agent_id = derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id=_AGENT)
     await new_agent_file(world.db, tenant, agent_id=agent_id, key="GH_PAT", content="secret-value")
     await new_agent_file(world.db, tenant, agent_id=agent_id, key="OTHER", content="ordinary")
-    world.add_session("ses_mine", daimon_agent_chat="true")
+    await world.add_session("ses_mine", daimon_agent_chat="true")
     world.sessions["ses_mine"]["resources"] = [
         {
             "type": "file",
@@ -585,7 +597,7 @@ async def test_a_bound_key_cannot_continue_a_conversation_opened_before_the_seal
     """Its memory is writable and its stamp lacks the seal, so a follow-up
     under the seal would outlive an unseal: the key may read it, not add to it."""
     await world.seal(_SEALED)
-    world.add_session(
+    await world.add_session(
         "ses_acme", daimon_agent_chat="true", daimon_channel=_SEALED, daimon_thread="thr-1"
     )
     runtime = world.runtime()
@@ -603,7 +615,7 @@ async def test_an_agent_key_minted_in_another_channel_stays_outside_the_seal(
     world: _World,
 ) -> None:
     await world.seal(_SEALED)
-    world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
+    await world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
     auth = world.agent_key_auth(bound_channel_id=_OPEN)
 
     with pytest.raises(ToolError, match="read only from inside"):
@@ -613,8 +625,8 @@ async def test_an_agent_key_minted_in_another_channel_stays_outside_the_seal(
 async def test_hub_lists_no_sealed_conversation(world: _World) -> None:
     """A person removed from #acme keeps the hub: it must not list the session."""
     await world.seal(_SEALED)
-    world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
-    world.add_session("ses_mine")
+    await world.add_session("ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1")
+    await world.add_session("ses_mine")
     ma = ma_agent(id=_AGENT, name="acme-project")
 
     listed = await hub._list_my_sessions_impl(world.runtime(), world.agent_key_auth(), ma)  # pyright: ignore[reportPrivateUsage]
@@ -632,7 +644,7 @@ async def test_a_chat_turn_cannot_start_ask_or_continue_through_agent_chat(
     content out under no seal stamp, so a chat turn's credential is refused
     before anything reaches Managed Agents."""
     await world.seal(_SEALED)
-    world.add_session("ses_open", daimon_channel=_OPEN, daimon_thread="thr-b")
+    await world.add_session("ses_open", daimon_channel=_OPEN, daimon_thread="thr-b")
     runtime = world.runtime()
     chat_turn = world.auth(agent_id=world.agent_key_auth().agent_id)
 
@@ -694,7 +706,7 @@ async def test_a_chat_turn_token_does_not_reach_the_agent_chat_turn_tools(
 
 async def test_with_every_seal_removed_the_recorded_seal_still_decides(world: _World) -> None:
     """No seal left in the policy: the inside reader still reads, others don't."""
-    world.add_session(
+    await world.add_session(
         "ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1", daimon_sealed="thr-1"
     )
     same = await world.origin(_SEALED, "thr-1")
@@ -719,7 +731,7 @@ async def test_a_successor_stamped_with_an_inherited_seal_is_refused_outside(
     channel unsealed since: list, get, events and continue all refuse."""
     from daimon.core.session_seal import origin_stamp
 
-    world.add_session(
+    await world.add_session(
         "ses_successor", **origin_stamp(channel_id=_SEALED, thread_id="thr-1", seal={_SEALED})
     )
     outside = await world.origin(_OPEN, "thr-b")
@@ -741,7 +753,7 @@ async def test_a_session_stamped_sealed_by_the_first_release_stays_sealed_to_its
     world: _World,
 ) -> None:
     """#337 wrote a bare "true": read as the stamped channel and thread both."""
-    world.add_session(
+    await world.add_session(
         "ses_acme", daimon_channel=_SEALED, daimon_thread="thr-1", daimon_sealed="true"
     )
     same = await world.origin(_SEALED, "thr-1")
@@ -768,7 +780,7 @@ async def test_unsealing_the_parent_keeps_a_thread_sealed_on_its_own_sealed(
     unsealed later. The thread's own seal still holds: siblings are refused."""
     from daimon.core.session_seal import origin_stamp
 
-    world.add_session(
+    await world.add_session(
         "ses_thread",
         **origin_stamp(channel_id=_SEALED, thread_id="thr-1", seal={_SEALED, "thr-1"}),
     )
@@ -807,7 +819,7 @@ async def test_a_thread_sealed_twice_stays_its_own_through_every_unseal(
 
     world = await _world(db_session, sessionmaker, platform=platform)
     await world.seal(channel, thread_seal)
-    world.add_session(
+    await world.add_session(
         "ses_thread",
         **origin_stamp(channel_id=channel, thread_id=thread, seal={channel, thread_seal}),
     )
@@ -829,7 +841,7 @@ async def test_unsealing_the_parent_keeps_a_slack_thread_sealed_on_its_own_seale
     from daimon.core.session_seal import origin_stamp
 
     world = await _world(db_session, sessionmaker, platform="slack")
-    world.add_session(
+    await world.add_session(
         "ses_thread",
         **origin_stamp(
             channel_id="C1",
@@ -849,7 +861,7 @@ async def test_unsealing_the_parent_keeps_a_slack_thread_sealed_on_its_own_seale
 async def test_unsealing_the_thread_keeps_the_parent_seal(world: _World) -> None:
     from daimon.core.session_seal import origin_stamp
 
-    world.add_session(
+    await world.add_session(
         "ses_thread",
         **origin_stamp(channel_id=_SEALED, thread_id="thr-1", seal={_SEALED, "thr-1"}),
     )
@@ -892,7 +904,7 @@ async def _bearer(world: _World, role: Role) -> str:
     account = await make_account(world.db, tenant=tenant)
     await set_role(world.db, account.id, role)
     await world.db.commit()
-    world.add_session("ses_headless", daimon_agent_chat="true")
+    await world.add_session("ses_headless", daimon_agent_chat="true")
     world.sessions["ses_headless"]["metadata"]["daimon_account"] = str(account.id)
     agent_id = derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id=_AGENT)
     async with world.sessionmaker.begin() as session:
@@ -1076,8 +1088,8 @@ async def test_long_job_source_and_worker_remain_private_after_unseal(
     if private:
         stamps["daimon_private_dm"] = "private-grant"
     job = await _register_long_job(world, **stamps)
-    world.add_session("ses_parent", **stamps)
-    world.add_session("ses_worker", daimon_long_job=str(job.id), **stamps)
+    await world.add_session("ses_parent", **stamps)
+    await world.add_session("ses_worker", daimon_long_job=str(job.id), **stamps)
     runtime = world.runtime()
     auth = world.auth()
     if admin:

@@ -64,6 +64,7 @@ from daimon.core.tool_safety import (
     ToolSafetyPolicy,
 )
 from daimon.core.turn.approvals import unattended_decider
+from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.turn.unattended import refuse_ungated_confirmation
@@ -465,6 +466,72 @@ async def test_a_retry_takes_the_files_its_failed_attempt_made(db_session: Async
     collect = (await world.steps(run.id))["collect"]
     assert lane.sessions == [None, "ses_1"], "the retry lists the session its attempt made"
     assert [f["filename"] for f in collect.files] == ["draft.csv"], "and keeps its own file"
+
+
+async def test_a_busy_memory_turn_keeps_its_workflow_lane(db_session: AsyncSession) -> None:
+    world = await make_world(
+        db_session,
+        {
+            "a": {"kind": "agent", "instructions": "Continue", "next": "done"},
+            "done": {"kind": "finish"},
+        },
+        "a",
+    )
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    async with world.sm.begin() as db:
+        db.add(
+            WorkflowLane(
+                tenant_id=world.tenant_id,
+                run_id=run.id,
+                lane_key="main",
+                agent_id="agent_a",
+                session_id="session_busy",
+            )
+        )
+
+    async def busy(*_args: Any, **_kwargs: Any) -> LaneReply:
+        raise SessionBusyError(
+            pending_reasons=("memory_store",), retry_after=NOW + timedelta(seconds=1)
+        )
+
+    async def on_session(_session_id: str) -> None:
+        pass
+
+    executor = AgentStepExecutor(world.sm, world.settings, busy)
+    step = StepTurn(
+        tools=StepTools(),
+        decide=lambda decision: decision,
+        workflow_run_id=run.id,
+        workflow_step_id=claimed.step.id,
+        on_session=on_session,
+    )
+    spec = parse_spec(
+        {
+            "schema": "daimon.workflow/v1",
+            "name": "T",
+            "start": "a",
+            "nodes": {
+                "a": {"kind": "agent", "instructions": "Continue", "next": "done"},
+                "done": {"kind": "finish"},
+            },
+        }
+    )
+    work = StepWork(claimed.run, claimed.step, spec.nodes["a"], spec, claimed.attempt, {})
+    result = await executor._drive(  # pyright: ignore[reportPrivateUsage]
+        work,
+        "main",
+        StepPlace(),
+        "next",
+        "session_busy",
+        step,
+        ToolSafetyPolicy(enabled=True),
+    )
+    assert isinstance(result, Failed) and result.error_class == "retryable"
+    async with world.sm() as db:
+        lane = await db.scalar(select(WorkflowLane).where(WorkflowLane.run_id == run.id))
+    assert lane is not None
+    assert (lane.status, lane.session_id) == ("open", "session_busy")
 
 
 async def test_redriving_an_archived_lane_opens_a_fresh_agent_session(

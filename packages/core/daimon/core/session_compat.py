@@ -27,9 +27,10 @@ Pure module: no I/O and no clock. `now` is injected, and must be timezone-aware.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Any, Literal
 
 from daimon.core.session_snapshot import (
     SessionSnapshot,
@@ -37,6 +38,7 @@ from daimon.core.session_snapshot import (
     token_scope_identity,
     token_scope_parts,
 )
+from pydantic import BaseModel, ValidationError
 
 type ChangeReason = Literal[
     "agent_identity",
@@ -175,22 +177,80 @@ def tightens_shared_memory(recorded: SessionSnapshot | None, desired: SessionSna
     )
 
 
+class MemoryMountSnapshot(BaseModel):
+    """Daimon's local record of the memory resources attached at session creation."""
+
+    kind: Literal["memory_mounts"] = "memory_mounts"
+    shared_store_id: str | None = None
+    personal_store_id: str | None = None
+    channel_store_id: str | None = None
+    unknown_store_id: str | None = None
+
+
+def memory_snapshot_known(
+    snapshot: SessionSnapshot | MemoryMountSnapshot | Mapping[str, Any] | None,
+) -> bool:
+    """Whether Daimon's saved record can identify its mounted stores."""
+    if snapshot is None:
+        return False
+    try:
+        if isinstance(snapshot, (SessionSnapshot, MemoryMountSnapshot)):
+            return True
+        if snapshot.get("kind") == "memory_mounts":
+            MemoryMountSnapshot.model_validate(snapshot)
+        else:
+            SessionSnapshot.model_validate(snapshot)
+    except (AttributeError, ValidationError):
+        return False
+    return True
+
+
 def stale_memory_session(
+    snapshot: SessionSnapshot | MemoryMountSnapshot | Mapping[str, Any] | None,
     *,
-    shared_store_id: str | None,
-    personal_store_id: str | None,
-    readable: bool,
     shared_memory_on: bool,
     personal_memory_on: bool,
+    channel_memory_on: bool,
 ) -> bool:
-    """An old conversation must start over when its place has disabled a mounted store.
+    """Replace only a locally recorded disabled store, or an unreadable local snapshot.
 
-    An unreadable record may still hold either store, so treat it as mounted.
-    This decision uses the place's current switches, not the values frozen in
-    the old conversation.
+    Provider state is never an input. An unreadable record may name any kind,
+    so any disabled switch makes it stale.
     """
-    return (not shared_memory_on and (not readable or shared_store_id is not None)) or (
-        not personal_memory_on and (not readable or personal_store_id is not None)
+    if shared_memory_on and personal_memory_on and channel_memory_on:
+        return False
+    if snapshot is None:
+        return True
+    try:
+        if isinstance(snapshot, MemoryMountSnapshot):
+            mounts = snapshot
+        elif isinstance(snapshot, SessionSnapshot):
+            mounts = MemoryMountSnapshot(
+                shared_store_id=snapshot.memory_store_id if snapshot.memory_scope is None else None,
+                channel_store_id=(
+                    snapshot.memory_store_id if snapshot.memory_scope is not None else None
+                ),
+                personal_store_id=snapshot.personal_memory_store_id,
+            )
+        elif snapshot.get("kind") == "memory_mounts":
+            mounts = MemoryMountSnapshot.model_validate(snapshot)
+        else:
+            return stale_memory_session(
+                SessionSnapshot.model_validate(snapshot),
+                shared_memory_on=shared_memory_on,
+                personal_memory_on=personal_memory_on,
+                channel_memory_on=channel_memory_on,
+            )
+    except (AttributeError, ValidationError):
+        return True
+    return bool(
+        (mounts.shared_store_id and not shared_memory_on)
+        or (mounts.personal_store_id and not personal_memory_on)
+        or (mounts.channel_store_id and not channel_memory_on)
+        or (
+            mounts.unknown_store_id
+            and not (shared_memory_on and personal_memory_on and channel_memory_on)
+        )
     )
 
 

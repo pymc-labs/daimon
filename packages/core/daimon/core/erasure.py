@@ -601,6 +601,7 @@ ERASABLE: tuple[Erasable, ...] = (
     by_account_record("task_continuations"),
     by_account_record("turn_outcomes"),
     by_account_record("thread_sessions"),
+    by_account_record("session_memory_records"),
     by_account_record("switch_cards"),
     by_account_record("long_job_cancel_audit"),
     by_user(

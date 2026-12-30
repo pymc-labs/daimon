@@ -97,6 +97,11 @@ from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.session_snapshot import MaSkill
 from daimon.core.sessions import create_session
 from daimon.core.stores import access_policy as policy_store
+from daimon.core.stores.session_memory_records import (
+    set_turn_state,
+    snapshot_for,
+    turn_state_for,
+)
 from daimon.core.thread_models import with_model_override
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.approvals import daimon_rule_tools_for
@@ -830,7 +835,7 @@ async def run_turn_impl(
         shared token replaced or removed since the last step reaches this one. Nothing is
         sent yet, so a blip retries; a refusal stops, as the vault may hold a removed token.
         A turn already under way (`StepTurn.resume`) keeps the vault it started with."""
-        shared_memory_on = personal_memory_on = True
+        shared_memory_on = personal_memory_on = channel_memory_on = True
         if session_factory is not None and (step is None or not step.resume):
             place = FeaturePlace.of(
                 tenant_id,
@@ -846,32 +851,29 @@ async def run_turn_impl(
                 place,
                 keys=("memory_personal", "memory_shared", "memory_channel"),
             )
-            shared_memory_on = features.on(
-                "memory_channel" if hold is not None else "memory_shared"
-            )
+            shared_memory_on = features.on("memory_shared")
+            channel_memory_on = features.on("memory_channel")
             personal_memory_on = features.on("memory_personal")
-        replace_for_memory = not (shared_memory_on and personal_memory_on)
+        recorded_memory = None
+        recorded_turn_state = None
+        if session_factory is not None:
+            async with session_factory() as db:
+                recorded_memory = await snapshot_for(db, session_id=session_id)
+                recorded_turn_state = await turn_state_for(db, session_id=session_id)
+        replace_for_memory = (step is None or not step.resume) and stale_memory_session(
+            recorded_memory,
+            shared_memory_on=shared_memory_on,
+            personal_memory_on=personal_memory_on,
+            channel_memory_on=channel_memory_on,
+        )
         try:
             session = await retrieve_session_record(anthropic, session_id, scope=turn_scope)
         except (MuxError, APIError) as err:
-            if replace_for_memory:
-                return await _assemble_session()
             if (busy := read_blip(err)) is not None:
                 raise busy from err
             raise
-        stores = tuple(
-            resource.memory_store_id
-            for resource in session.resources or ()
-            if resource.type == "memory_store"
-        )
-        if (step is None or not step.resume) and stale_memory_session(
-            shared_store_id=stores[0] if stores else None,
-            personal_store_id=stores[0] if stores else None,
-            readable=True,
-            shared_memory_on=shared_memory_on,
-            personal_memory_on=personal_memory_on,
-        ):
-            if session.status not in ("idle", "terminated"):
+        if replace_for_memory:
+            if recorded_turn_state != "idle":
                 raise SessionBusyError(
                     pending_reasons=("memory_store",),
                     retry_after=datetime.now(UTC) + timedelta(seconds=1),
@@ -1112,6 +1114,9 @@ async def run_turn_impl(
             if mcp_settings is not None and session_factory is not None and agent_uuid is not None
             else None,
         )
+        if session_factory is not None:
+            async with session_factory.begin() as db:
+                await set_turn_state(db, session_id=session.id, state="running")
         with (
             structlog.contextvars.bound_contextvars(
                 backend=MANAGED_AGENTS.provider,
@@ -1171,6 +1176,9 @@ async def run_turn_impl(
                 deadline=effective_deadline,
                 resume_existing=step is not None and step.resume,
             )
+        if session_factory is not None and state.termination is not None:
+            async with session_factory.begin() as db:
+                await set_turn_state(db, session_id=session.id, state="idle")
 
         if (observation := current_outcome.get()) is not None:
             observation.finish(state=state)

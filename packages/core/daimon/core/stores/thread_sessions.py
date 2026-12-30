@@ -95,9 +95,23 @@ async def get_live_thread_session(
             .limit(1)
         )
     ).scalar_one_or_none()
-    if orm is None:
-        return None
-    return ThreadSessionRow.model_validate(orm)
+    return None if orm is None else _thread_row(orm)
+
+
+def _thread_row(orm: ThreadSession) -> ThreadSessionRow:
+    """Keep the mapping readable when only its saved configuration is corrupt."""
+    try:
+        return ThreadSessionRow.model_validate(orm)
+    except ValidationError:
+        if orm.effective_config is None:
+            raise
+        try:
+            SessionSnapshot.model_validate(orm.effective_config)
+        except ValidationError:
+            fields = {name: getattr(orm, name) for name in ThreadSessionRow.model_fields}
+            fields["effective_config"] = None
+            return ThreadSessionRow.model_validate(fields)
+        raise
 
 
 async def lock_execution_tenant(session: AsyncSession, *, tenant_id: _uuid.UUID) -> None:
@@ -289,7 +303,7 @@ async def get_thread_session_at(
             .limit(1)
         )
     ).scalar_one_or_none()
-    return None if orm is None else ThreadSessionRow.model_validate(orm)
+    return None if orm is None else _thread_row(orm)
 
 
 async def thread_id_for_chat_grant(
@@ -459,7 +473,7 @@ async def get_latest_thread_session(
     ).scalar_one_or_none()
     if orm is None:
         return None
-    return ThreadSessionRow.model_validate(orm)
+    return _thread_row(orm)
 
 
 async def last_model_marks(
@@ -578,7 +592,7 @@ async def create_thread_session(
     session.add(orm)
     await session.flush()
     await session.refresh(orm)
-    row = ThreadSessionRow.model_validate(orm)
+    row = _thread_row(orm)
     # Imported here: the watch store reads live sessions from this module.
     from daimon.core.stores.watches import follow_live_session
 
@@ -908,7 +922,7 @@ async def get_thread_session_by_id(
     ).scalar_one_or_none()
     if orm is None:
         return None
-    return ThreadSessionRow.model_validate(orm)
+    return _thread_row(orm)
 
 
 async def session_owner_tenants(session: AsyncSession, *, ma_session_id: str) -> set[_uuid.UUID]:
@@ -1214,7 +1228,7 @@ async def lock_orphaned_turn(
         session, orm.active_turn_owner_key
     ):
         return None
-    return ThreadSessionRow.model_validate(orm)
+    return _thread_row(orm)
 
 
 async def retire_dm_scope(

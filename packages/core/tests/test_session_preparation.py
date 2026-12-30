@@ -3177,6 +3177,9 @@ async def test_a_store_mounted_before_memory_was_turned_off_starts_fresh(
     assert second.ma_session_id != first.ma_session_id
     assert not _mounted_stores(transport, second)
     assert await _bound_store_ids(db_session_factory, tenant=tenant) == store_id
+    third = await _prepare(deps, disabled, tenant=tenant, account=account)
+    assert isinstance(third, PreparedTurn)
+    assert third.ma_session_id == second.ma_session_id
 
 
 @pytest.mark.parametrize("status", ["running", "paused"])
@@ -3218,42 +3221,51 @@ async def test_an_active_old_store_finishes_before_the_next_chat_starts_fresh(
 
 
 @pytest.mark.parametrize("active", [False, True], ids=["idle", "turn-active"])
+@pytest.mark.parametrize("malformed", [False, True], ids=["null-snapshot", "bad-snapshot"])
 async def test_an_unreadable_conversation_starts_fresh_with_memory_off(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     active: bool,
+    malformed: bool,
 ) -> None:
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
-    row = await create_thread_session(
-        db_session,
-        tenant_id=tenant.id,
-        platform="discord",
-        thread_id="thread-1",
-        account_id=account.id,
-        ma_session_id="ses_gone",
-    )
-    if active:
-        await mark_turn_active(db_session, id=row.id, active_turn_message_id="in-flight", now=_NOW)
     await db_session.commit()
     transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    first = await _prepare(deps, _admission(account=account), tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn)
+    row = await _live_row(db_session_factory, tenant=tenant, account=account)
+    assert row is not None
+    store_ids = await _bound_store_ids(db_session_factory, tenant=tenant)
+    from daimon.core._models import ThreadSession
+    from sqlalchemy import update
+
+    if active:
+        async with db_session_factory.begin() as db:
+            await mark_turn_active(db, id=row.id, active_turn_message_id="in-flight", now=_NOW)
+    if malformed:
+        await db_session.execute(
+            update(ThreadSession)
+            .where(ThreadSession.id == row.id)
+            .values(effective_config={"kind": "bad-snapshot"})
+        )
+    else:
+        await db_session.execute(
+            update(ThreadSession).where(ThreadSession.id == row.id).values(effective_config=None)
+        )
+    await db_session.commit()
     disabled = _with_features(_admission(account=account), **_NO_MEMORY)
-    outcome = await _prepare(
-        _deps(db_session_factory, transport), disabled, tenant=tenant, account=account
-    )
+    outcome = await _prepare(deps, disabled, tenant=tenant, account=account)
 
     if active:
         assert isinstance(outcome, PreparationBusy)
-        assert transport.creates == 0
+        assert transport.creates == 1
     else:
         assert isinstance(outcome, PreparedTurn)
-        assert outcome.ma_session_id != "ses_gone"
+        assert outcome.ma_session_id != first.ma_session_id
         assert not _mounted_stores(transport, outcome)
-    assert await _bound_store_ids(db_session_factory, tenant=tenant) == {
-        "shared": [],
-        "personal": [],
-        "channel": [],
-    }
+    assert await _bound_store_ids(db_session_factory, tenant=tenant) == store_ids
 
 
 @pytest.mark.parametrize("budget_moves", [False, True], ids=["store-only", "with-budget-channel"])

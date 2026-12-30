@@ -2,22 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
-
-from anthropic.types.beta.sessions import BetaManagedAgentsSessionStatusIdleEvent
-from daimon.core._models import WorkflowLane, WorkflowRun
+from daimon.core._models import ThreadSession, WorkflowLane, WorkflowRun
 from daimon.core.memory_continuity_report import count_memory_conversations
+from daimon.core.session_compat import MemoryMountSnapshot
+from daimon.core.stores.session_memory_records import record_created, set_turn_state
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.testing.factories import make_account, make_tenant
-from daimon.testing.ma_models import ma_agent
-from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from daimon.testing.workflows import make_world
-from mux.testing.drivers.anthropic.ma import (
-    FakeMAState,
-    build_fake_anthropic,
-    combine_handlers,
-    make_fake_ma_handler,
-)
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -36,52 +27,46 @@ async def test_memory_counts_include_unreadable_chat_and_paused_direct_chat(
         account_id=account.id,
         ma_session_id="session_unreadable",
     )
-    await db_session.commit()
-    state = FakeSessionsState(ma=FakeMAState())
-    agent = ma_agent(id="agent_memory", tenant_id=tenant.id, name="helper")
-    state.ma.agents[agent.id] = agent.model_dump(mode="json")
-    client = build_fake_anthropic(
-        combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
-    )
-    direct = await client.beta.sessions.create(
-        agent=agent.id,
-        environment_id="env_memory",
-        metadata={"daimon_tenant": str(tenant.id), "daimon_agent_chat": "true"},
-        resources=[
-            {"type": "memory_store", "memory_store_id": "memstore_old", "access": "read_only"}
-        ],
-    )
-    await client.beta.sessions.create(
-        agent=agent.id,
-        environment_id="env_memory",
-        metadata={"daimon_tenant": str(tenant.id), "daimon_agent_chat": "true"},
-        resources=[
-            {"type": "memory_store", "memory_store_id": "memstore_idle", "access": "read_only"}
-        ],
-    )
-    state.events[direct.id].append(
-        BetaManagedAgentsSessionStatusIdleEvent(
-            id="pause",
-            type="session.status_idle",
-            processed_at=datetime.now(UTC),
-            stop_reason={"type": "requires_action", "event_ids": []},
-        ).model_dump(mode="json")
-    )
-    try:
-        counts = await count_memory_conversations(client, db_session_factory, tenant_id=tenant.id)
-        assert (
-            counts.idle,
-            counts.turn_running,
-            counts.turn_paused,
-            counts.waiting_workflow_run,
-        ) == (
-            1,
-            1,
-            1,
-            0,
+    for session_id, state in (("direct_paused", "paused"), ("direct_running", "rescheduling")):
+        await record_created(
+            db_session,
+            session_id=session_id,
+            tenant_id=tenant.id,
+            agent_id="agent_memory",
+            account_id=account.id,
+            snapshot=MemoryMountSnapshot(shared_store_id="memstore_old"),
         )
-    finally:
-        await client.close()
+        await db_session.flush()
+        await set_turn_state(db_session, session_id=session_id, state=state)
+    await create_thread_session(
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id="retired-thread",
+        account_id=account.id,
+        ma_session_id="retired_session",
+    )
+    await record_created(
+        db_session,
+        session_id="retired_session",
+        tenant_id=tenant.id,
+        agent_id="agent_memory",
+        account_id=account.id,
+        snapshot=MemoryMountSnapshot(shared_store_id="memstore_old"),
+    )
+    await db_session.execute(
+        update(ThreadSession)
+        .where(ThreadSession.ma_session_id == "retired_session")
+        .values(status="dead")
+    )
+    await db_session.commit()
+    counts = await count_memory_conversations(db_session_factory, tenant_id=tenant.id)
+    assert (
+        counts.idle,
+        counts.turn_running,
+        counts.turn_paused,
+        counts.waiting_workflow_run,
+    ) == (0, 2, 1, 0)
 
 
 async def test_memory_counts_include_a_waiting_workflow_with_an_unreadable_session(
@@ -103,15 +88,6 @@ async def test_memory_counts_include_a_waiting_workflow_with_an_unreadable_sessi
         )
     )
     await db_session.commit()
-    state = FakeSessionsState(ma=FakeMAState())
-    client = build_fake_anthropic(
-        combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
-    )
-    try:
-        counts = await count_memory_conversations(
-            client, db_session_factory, tenant_id=world.tenant_id
-        )
-        assert counts.waiting_workflow_run == 1
-        assert counts.idle == counts.turn_running == counts.turn_paused == 0
-    finally:
-        await client.close()
+    counts = await count_memory_conversations(db_session_factory, tenant_id=world.tenant_id)
+    assert counts.waiting_workflow_run == 1
+    assert counts.idle == counts.turn_running == counts.turn_paused == 0

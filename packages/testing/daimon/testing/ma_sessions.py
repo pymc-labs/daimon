@@ -187,6 +187,8 @@ class FakeSessionsState:
     duplicate_mount_path: Literal["reject", "shadow"] = "reject"
     delete_unmounts: bool = False
     events_listable_after_archive: bool = True
+    archive_failures: int = 0  # synthetic fault injection; the archive route already exists.
+    retrieve_error: int | None = None  # synthetic fault injection for the existing read route.
 
     def write_output(self, session_id: str, filename: str, content: bytes | str) -> FileMetadata:
         """Test helper: synthesize a downloadable session OUTPUT file, as if
@@ -519,6 +521,8 @@ def _handle_session_create(state: FakeSessionsState, request: httpx.Request) -> 
 
 
 def _handle_session_retrieve(state: FakeSessionsState, session_id: str) -> httpx.Response:
+    if state.retrieve_error is not None:
+        return _error_response(state.retrieve_error, "session read unavailable", "api_error")
     if session_id in state.deleted_sessions or session_id not in state.sessions:
         return not_found_response(f"no such session: {session_id}")
     # ALWAYS the stored session -- never re-read state.ma.agents, which would
@@ -648,6 +652,9 @@ def _apply_pending_update(state: FakeSessionsState, session_id: str) -> None:
 
 
 def _handle_session_archive(state: FakeSessionsState, session_id: str) -> httpx.Response:
+    if state.archive_failures:
+        state.archive_failures -= 1
+        return _error_response(503, "archive temporarily unavailable", "api_error")
     if session_id in state.deleted_sessions or session_id not in state.sessions:
         return not_found_response(f"no such session: {session_id}")
     archived = state.sessions[session_id].model_copy(

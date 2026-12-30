@@ -78,6 +78,7 @@ from daimon.core.tool_safety import (
     unwrap_daimon_call,
 )
 from daimon.core.turn.approvals import refusal_message
+from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.session_skills import read_blip
 from daimon.core.turn.state import TextBlock, TurnState, daimon_tool_arguments
@@ -1395,7 +1396,8 @@ class AgentStepExecutor:
                     policy=policy,
                 )
         except Exception as err:  # step boundary: a stopped turn's pending calls never answer
-            await self._close_lane(work, lane)
+            if not isinstance(err, SessionBusyError):
+                await self._close_lane(work, lane)
             if isinstance(err, TimeoutError) and bound.expired():
                 return engine.Failed("fatal", TIMED_OUT.format(node.timeout), "step_timeout")
             return classify_step_error(err, site="workflow.agent_step.turn")

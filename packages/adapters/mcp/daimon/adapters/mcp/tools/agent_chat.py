@@ -179,6 +179,14 @@ from daimon.core.stores import session_settle_state
 from daimon.core.stores.github_access import request_repositories
 from daimon.core.stores.github_issued_tokens import touch_unmapped_app_session
 from daimon.core.stores.scoped_config_read import resolve
+from daimon.core.stores.session_memory_records import (
+    mark_archived,
+    record_successor,
+    set_turn_state,
+    snapshot_for,
+    successor_for,
+    turn_state_for,
+)
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.errors import SHELL_UNATTENDED, AdmissionDenied
 from daimon.core.turn.notices import (
@@ -1185,6 +1193,8 @@ async def _start_turn_impl(
         )
         turn_started_at = now()
         told = await _connections(runtime, auth, session) + message
+        async with runtime.session_factory.begin() as db:
+            await set_turn_state(db, session_id=session.id, state="running")
         turn_event_id = await _send_billed(runtime, session, told, scope=mcp_scope(auth))
         await _keep_question(runtime, auth, session, turn_event_id=turn_event_id, message=message)
         channel = rules_channel(auth, session)
@@ -1252,7 +1262,7 @@ async def _continue_turn_impl(
     ):
         raise ToolError(_AGENT_CHANGED_MSG)
 
-    async def ready() -> BetaManagedAgentsSession:
+    async def ready(*, replacing: bool = False) -> BetaManagedAgentsSession:
         """Every check a send needs, then the gate, right before the send."""
         if recheck is not None:
             await recheck()
@@ -1278,7 +1288,7 @@ async def _continue_turn_impl(
                 raise ToolError("This conversation is closed.")
         # A chat turn's bind reconciles here (`prepare_session_for_turn`). Agent
         # chat refuses instead; a resume alone finishes the turn already running.
-        if message is not None:
+        if message is not None and not replacing:
             await _refuse_a_changed_agent(runtime, auth, current)
         await _mirror_shared_mcp_tokens(runtime, auth, current, now=now)
         mcp = runtime.settings.mcp
@@ -1305,7 +1315,42 @@ async def _continue_turn_impl(
 
     async with session_mutation_fence(runtime.session_factory, handle):
         # The fence may have waited behind a transfer or another send.
-        current = await ready()
+        async with runtime.session_factory() as db:
+            successor = await successor_for(db, session_id=handle)
+            memory_snapshot = await snapshot_for(db, session_id=handle)
+        if successor is not None:
+            try:
+                await archive_session_record(runtime.client, handle, scope=mcp_scope(auth))
+            except Exception:
+                log.warning("mcp.agent_chat.successor_archive_retry", session_id=handle)
+            return successor
+        might_hold_memory = stale_memory_session(
+            memory_snapshot,
+            shared_memory_on=False,
+            personal_memory_on=False,
+            channel_memory_on=False,
+        )
+        stale_memory = False
+        if might_hold_memory:
+            identity = await resolve_features(
+                runtime.session_factory,
+                runtime.settings,
+                FeaturePlace.of(
+                    auth.tenant_id,
+                    auth.platform or "mcp",
+                    token_channel_id(auth),
+                    agent_id=session.agent.id,
+                    backend=MANAGED_AGENTS.provider,
+                ),
+                keys=("memory_shared", "memory_personal", "memory_channel"),
+            )
+            stale_memory = stale_memory_session(
+                memory_snapshot,
+                shared_memory_on=identity.on("memory_shared"),
+                personal_memory_on=identity.on("memory_personal"),
+                channel_memory_on=identity.on("memory_channel"),
+            )
+        current = await ready(replacing=stale_memory)
         await record_driver(
             runtime.session_factory,
             managed_session_id=handle,
@@ -1317,6 +1362,8 @@ async def _continue_turn_impl(
         )
         resumed = await resume_paused(runtime, auth, current)
         if resumed is not None:
+            async with runtime.session_factory.begin() as db:
+                await set_turn_state(db, session_id=handle, state="running")
             if message is None:
                 return {
                     "handle": handle,
@@ -1331,39 +1378,31 @@ async def _continue_turn_impl(
                 raise ToolError(_RESUME_FAILED_MSG)
             # The wait may have outlived a policy, rule, access or budget
             # change: decide and gate again for the new message.
-            current = await ready()
+            current = await ready(replacing=stale_memory)
         elif message is None:
             raise ToolError(_MESSAGE_REQUIRED_MSG)
-        # The old session's memory switches are frozen in its creation snapshot.
-        # Decide from this place's switches before sending the next message.
-        identity = await resolve_features(
-            runtime.session_factory,
-            runtime.settings,
-            FeaturePlace.of(
-                auth.tenant_id,
-                auth.platform or "mcp",
-                token_channel_id(auth),
-                agent_id=current.agent.id,
-                backend=MANAGED_AGENTS.provider,
-            ),
-            keys=("memory_shared", "memory_personal", "memory_channel"),
-        )
-        stores = tuple(
-            resource.memory_store_id
-            for resource in current.resources or ()
-            if resource.type == "memory_store"
-        )
-        if stale_memory_session(
-            shared_store_id=stores[0] if stores else None,
-            personal_store_id=stores[0] if stores else None,
-            readable=True,
-            shared_memory_on=identity.on("memory_shared"),
-            personal_memory_on=identity.on("memory_personal"),
-        ):
-            if current.status not in ("idle", "terminated"):
+        if stale_memory:
+            async with runtime.session_factory() as db:
+                prior_state = await turn_state_for(db, session_id=handle)
+            if prior_state not in (None, "idle") or (
+                prior_state is None
+                and (await earlier_turn_open(runtime, auth, handle, new_session=False)).open
+            ):
                 raise ToolError(_MEMORY_TURN_RUNNING_MSG)
             replacement = await _start_turn_impl(runtime, auth, message, now=now, recheck=recheck)
-            await archive_session_record(runtime.client, handle, scope=mcp_scope(auth))
+            async with runtime.session_factory.begin() as db:
+                await record_successor(
+                    db,
+                    session_id=handle,
+                    tenant_id=auth.tenant_id,
+                    agent_id=current.agent.id,
+                    account_id=auth.account_id,
+                    result=replacement,
+                )
+            try:
+                await archive_session_record(runtime.client, handle, scope=mcp_scope(auth))
+            except Exception:
+                log.warning("mcp.agent_chat.successor_archive_retry", session_id=handle)
             return replacement
         send = await record_driver(
             runtime.session_factory,
@@ -1376,6 +1415,8 @@ async def _continue_turn_impl(
         turn_started_at = now()
         # Inside the fence, so settle requests follow the order of the sends.
         told = await _connections(runtime, auth, current) + message
+        async with runtime.session_factory.begin() as db:
+            await set_turn_state(db, session_id=handle, state="running")
         turn_event_id = await _send_billed(runtime, current, told, scope=mcp_scope(auth))
         await _keep_question(runtime, auth, current, turn_event_id=turn_event_id, message=message)
         channel = rules_channel(auth, current)
@@ -1463,6 +1504,8 @@ async def _archive_my_session_impl(
     async with session_mutation_fence(runtime.session_factory, handle):
         require_session_driver(await _verify_agent_owns_session(runtime, auth, handle), auth)
         await archive_session_record(runtime.client, handle, scope=mcp_scope(auth))
+        async with runtime.session_factory.begin() as db:
+            await mark_archived(db, session_id=handle)
     try:
         await archive_relay_vaults(runtime.client, mounted.vault_ids, scope=mcp_scope(auth))
     except Exception:

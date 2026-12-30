@@ -230,6 +230,7 @@ class PurgeReport(BaseModel):
     task_continuations: int = 0
     turn_outcomes: int = 0
     thread_sessions: int = 0
+    session_memory_records: int = 0
     switch_cards: int = 0
     long_job_cancel_audit: int = 0
     secret_shares: int = 0

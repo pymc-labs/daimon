@@ -99,6 +99,7 @@ class PurgePreview(BaseModel):
     task_continuations: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     turn_outcomes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     thread_sessions: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    session_memory_records: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     switch_cards: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     long_job_cancel_audit: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     secret_shares: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -193,6 +194,7 @@ HELD_LABELS: Final[Mapping[str, tuple[str, str]]] = {
     "task_continuations": ("follow-up task", "follow-up tasks"),
     "turn_outcomes": ("reply record", "reply records"),
     "thread_sessions": ("conversation link", "conversation links"),
+    "session_memory_records": ("conversation memory link", "conversation memory links"),
     "agent_chat_session_links": ("agent chat you started", "agent chats you started"),
     "switch_cards": ("pending model switch", "pending model switches"),
     "long_job_cancel_audit": ("record of a stopped long job", "records of stopped long jobs"),

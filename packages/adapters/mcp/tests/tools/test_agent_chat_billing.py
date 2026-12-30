@@ -217,7 +217,19 @@ class _World:
 
     def created(self) -> Any:
         async def create(*_a: Any, **_k: Any) -> BetaManagedAgentsSession:
+            from daimon.core.session_compat import MemoryMountSnapshot
+            from daimon.core.stores.session_memory_records import record_created
+
             self.state.sessions[self.session.id] = self.session
+            async with self.sessionmaker.begin() as db:
+                await record_created(
+                    db,
+                    session_id=self.session.id,
+                    tenant_id=self.tenant_id,
+                    agent_id=_MA_AGENT_ID,
+                    account_id=self.auth.account_id,
+                    snapshot=MemoryMountSnapshot(),
+                )
             return self.session
 
         return patch(
