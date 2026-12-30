@@ -1,0 +1,1 @@
+- **Follow-ups survive reply handovers.** Daimon checks the harness's saved input and receipts before starting another reply for a waiting message. A harness that provides neither can still cause a second answer; appended messages that share one queue identity can also repeat.

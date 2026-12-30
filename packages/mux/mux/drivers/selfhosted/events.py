@@ -54,6 +54,15 @@ log = logging.getLogger(__name__)
 NO_ACTIVE_TURN = "No active turn"
 
 
+def steer_input_id(session: ResourceRef, key: str) -> str:
+    """The stable harness input id for an offer key, including after a restart."""
+    return (
+        key
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", key)
+        else "sh_input_" + str(uuid5(NAMESPACE_URL, session.model_dump_json() + key))
+    )
+
+
 def next_delay(delay: float, *, new: bool, took: float) -> float:
     """The most to wait before the next events read. It grows while nothing happens, except
     after a read the harness held (`wire.EVENTS_WAIT`), which was the wait."""
@@ -221,6 +230,17 @@ class SelfHostedEvents:
         self._cancels: dict[tuple[ResourceRef, str], CancelReceipt] = {}
         self._stream_cursors: dict[ResourceRef, int] = {}
         self._capabilities: dict[ResourceRef, frozenset[str]] = {}
+
+    def steer_key(self, session: ResourceRef, input_id: str) -> str | None:
+        """The host's key for an input the harness says this turn took."""
+        return next(
+            (
+                key
+                for (ref, key), (_, receipt) in self._sends.items()
+                if ref == session and input_id in receipt.input_ids
+            ),
+            None,
+        )
 
     async def capabilities(self, session: ResourceRef) -> frozenset[str]:
         """What the session's harness lists, read once per session (a harness that predates
@@ -579,12 +599,10 @@ class SelfHostedEvents:
         until the input is delivered, asks the harness again for its state."""
         if not message.content:
             raise ProviderError("invalid_request", retryable=False, native_code="empty_input")
-        input_id = (
-            key
-            if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", key)
-            else "sh_input_" + str(uuid5(NAMESPACE_URL, session.model_dump_json() + key))
-        )
-        turn_id = turn_id or (await self.reconcile(scope, session)).active_root_turn
+        input_id = steer_input_id(session, key)
+        turn_id = turn_id or expected_turn
+        if turn_id is None:
+            turn_id = (await self.reconcile(scope, session)).active_root_turn
         if turn_id is None:
             raise ProviderError("conflict", retryable=False, native_code="turn_not_running")
         if expected_turn is not None and expected_turn != turn_id:

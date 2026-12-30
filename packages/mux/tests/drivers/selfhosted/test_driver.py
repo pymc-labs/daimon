@@ -25,7 +25,7 @@ from mux.contracts.resources import (
 )
 from mux.drivers.selfhosted import SelfHostedDriver, wire
 from mux.drivers.selfhosted.config import HarnessConfig
-from mux.drivers.selfhosted.events import next_delay
+from mux.drivers.selfhosted.events import next_delay, steer_input_id
 from mux.drivers.selfhosted.transport import (
     DirectTransport,
     FoundryInvocationsTransport,
@@ -343,16 +343,21 @@ async def test_steer_reaches_the_running_turn_and_a_retry_asks_its_state():
         fake.states["steer-1"] = "delivered"
         taken = await driver.events.send(SCOPE, session.ref, [STEER], key="steer-1")
         cached = await driver.events.send(SCOPE, session.ref, [STEER], key="steer-1")
-        await driver.events.send(SCOPE, session.ref, [STEER], key="steer-3")
+        unusual = await driver.events.send(SCOPE, session.ref, [STEER], key="steer:3")
         events, _ = await driver.events.replay(SCOPE, session.ref)
         fake.finish()
         with pytest.raises(ProviderError) as ended:
             await driver.events.send(SCOPE, session.ref, [STEER], key="steer-2")
         with pytest.raises(ProviderError) as untaken:
-            await driver.events.send(SCOPE, session.ref, [STEER], key="steer-3")
+            await driver.events.send(SCOPE, session.ref, [STEER], key="steer:3")
     assert receipt == again and receipt.status == "queued"
     assert taken == cached and taken.status == "processed"
     assert (receipt.turn_id, receipt.input_ids) == (turn.turn_id, ("steer-1",))
+    assert driver.events.steer_key(session.ref, "steer-1") == "steer-1"
+    assert driver.events.steer_key(session.ref, unusual.input_ids[0]) == "steer:3"
+    assert steer_input_id(session.ref, "steer:3") == unusual.input_ids[0], (
+        "a new driver can match the harness input to the queued key"
+    )
     body = {"input_id": "steer-1", "input": [{"type": "text", "text": "more"}]}
     path = f"/v0/turns/{turn.turn_id}/input"
     assert fake.inputs[:3] == [(path, body)] * 3, "asked again until delivered, then cached"

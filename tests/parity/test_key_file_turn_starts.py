@@ -737,7 +737,7 @@ TABLE: dict[tuple[str, str, str], Row] = {
         frozenset(["same name, not this"]),
         "Import, export, or declaration mentions the name without starting a turn.",
     ),
-    ("core/daimon/core/agent_chat_turns.py", "AgentChats._send", "offer"): Row(
+    ("core/daimon/core/agent_chat_turns.py", "AgentChats._send_with_key", "offer"): Row(
         1,
         frozenset(["a turn on an existing Claude session outside chat"]),
         "Existing session is sent without changing its file.",
@@ -1285,6 +1285,11 @@ TABLE: dict[tuple[str, str, str], Row] = {
     ),
     ("core/daimon/core/turn/steering.py", "offer", "offer"): Row(
         1, frozenset(["same turn, already running"]), "Offers control to the already running turn."
+    ),
+    ("core/daimon/core/turn/steering.py", "register_offer", "offer"): Row(
+        1,
+        frozenset(["same turn, already running"]),
+        "Registers a saved follow-up on the reattached reply before it settles.",
     ),
     ("core/daimon/core/turn/thread_queue.py", "HeldThreads.offer", "offer"): Row(
         1,

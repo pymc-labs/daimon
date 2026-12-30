@@ -62,6 +62,7 @@ _REFUSED = frozenset(
 _TAKEN_BOUND = 10_000
 _taken: dict[str, None] = {}
 _unsettled: dict[str, Reply] = {}
+_resolving: dict[str, asyncio.Task[None]] = {}
 
 current: ContextVar[Reply | None] = ContextVar("steering_reply", default=None)
 
@@ -80,8 +81,36 @@ class Reply:
         self._ended = False
         self._offers: dict[str, asyncio.Task[str | None]] = {}
         self._posts: dict[str, tuple[str, list[MediaBlockParam]]] = {}
+        self._confirmed: set[str] = set()
+        self._confirmation_events: dict[str, asyncio.Event] = {}
+        self.recorded: Callable[[str], Awaitable[bool]] | None = None
+        self.persist_processed: Callable[[str, str], Awaitable[None]] | None = None
+        self.on_open: Callable[[], asyncio.Task[str | None] | None] | None = None
+        self._recovery: asyncio.Task[str | None] | None = None
 
-    def open(self, session: str, steer: Steer, end: End) -> None:
+    def confirm(self, key: str) -> None:
+        """The running turn journaled the harness's proof that it took this input."""
+        if key in self._offers:
+            self._confirmed.add(key)
+            self._confirmation_events[key].set()
+            _unsettled.pop(key, None)
+            _hold(_taken, key, None)
+
+    def confirmed(self, key: str) -> bool:
+        return key in self._confirmed
+
+    def offered(self, key: str, state: str | None) -> bool:
+        """One answer for every exit: the running reply's proof wins over the receipt."""
+        return self.confirmed(key) or state in ("queued", "processed")
+
+    def open(
+        self,
+        session: str,
+        steer: Steer,
+        end: End,
+        *,
+        recorded: Callable[[str], Awaitable[bool]] | None = None,
+    ) -> None:
         """The backend can take steered messages from now on; only the session of the turn
         that bound this reply opens it, never a helper's turn running inside it."""
         if self._steer is None and not self._closed and session == self.session:
@@ -101,6 +130,25 @@ class Reply:
                 await run_in_turn(end)
 
             self._steer, self._end = in_turn, end_in_turn
+            self.recorded = recorded
+            if self.on_open is not None:
+                # Registration is synchronous: settle may begin before another
+                # task gets a turn, and must already see this recovery offer.
+                self._recovery = self.on_open()
+
+    async def wait_recovery(self) -> None:
+        """A reattached turn's saved offer is queried before its finish decision."""
+        if self._recovery is not None:
+            try:
+                await asyncio.shield(self._recovery)
+            except asyncio.CancelledError:
+                caller = asyncio.current_task()
+                if caller is not None and caller.cancelling():
+                    raise
+                if not self._recovery.cancelled():
+                    raise
+            except Exception:
+                log.warning("steering.recovery_failed", exc_info=True)
 
     def offer(
         self, person: str, text: str, key: str, load: Load | None = None
@@ -117,6 +165,7 @@ class Reply:
             return None
         task = asyncio.get_running_loop().create_task(self._post(self._steer, text, key, load))
         self._offers[key] = task
+        self._confirmation_events[key] = asyncio.Event()
         return task
 
     async def _post(self, steer: Steer, text: str, key: str, load: Load | None) -> str | None:
@@ -139,21 +188,59 @@ class Reply:
             if self._closed:  # the reply ended while its files were read
                 return None
         self._posts[key] = text, media
-        return await _status(steer, key, text, media)
+        state = await _status(steer, key, text, media)
+        if state == "processed" and self.persist_processed is not None:
+            await self.persist_processed(key, text)
+        return state
 
     async def settle(self) -> None:
         """Close, then record each offer the backend delivered; one still waiting ends the
         turn, so its answer becomes final. One undecided at the bound waits for `took`."""
         self._closed = True
-        offers = list(self._offers.items())
+        offers = [(key, task) for key, task in self._offers.items() if not self.confirmed(key)]
         for key, _ in offers:
             _hold(_unsettled, key, self)
-        firsts = await asyncio.gather(*(task for _, task in offers), return_exceptions=True)
-        for (key, _), first in zip(offers, firsts, strict=True):
-            await self.decide(key, first if isinstance(first, str | None) else "unknown")
+        try:
+            await self.wait_recovery()
+            await asyncio.gather(*(self._settle_offer(key, task) for key, task in offers))
+        finally:
+            if (caller := asyncio.current_task()) is not None and caller.cancelling():
+                for key, task in offers:
+                    if not self.confirmed(key) and not task.done():
+                        task.cancel()
+
+    async def _settle_offer(self, key: str, task: asyncio.Task[str | None]) -> None:
+        confirmed = asyncio.create_task(self._confirmation_events[key].wait())
+        decision: asyncio.Task[None] | None = None
+        try:
+            done, _ = await asyncio.wait((task, confirmed), return_when=asyncio.FIRST_COMPLETED)
+            if confirmed in done:
+                return
+            try:
+                first = task.result()
+            except (Exception, asyncio.CancelledError):
+                first = "unknown"
+            decision = asyncio.create_task(self.decide(key, first))
+            done, _ = await asyncio.wait((decision, confirmed), return_when=asyncio.FIRST_COMPLETED)
+            if confirmed not in done:
+                await decision
+        except asyncio.CancelledError:
+            if not self.confirmed(key) and not task.done():
+                task.cancel()
+            raise
+        finally:
+            confirmed.cancel()
+            if decision is not None and not decision.done():
+                decision.cancel()
+            await asyncio.gather(
+                confirmed, *((decision,) if decision is not None else ()), return_exceptions=True
+            )
 
     async def decide(self, key: str, state: str | None) -> None:
         """Ask until the offer's answer is final; a resend of the same key is safe."""
+        if key in self._confirmed:
+            _unsettled.pop(key, None)
+            return
         for _ in range(_ASKS):
             if (
                 state not in ("queued", "unknown")
@@ -172,9 +259,11 @@ class Reply:
             state = await _status(self._steer, key, *post)
         if state in ("queued", "unknown"):
             return
-        _unsettled.pop(key, None)
         if state == "processed":
+            if self.persist_processed is not None and (post := self._posts.get(key)) is not None:
+                await self.persist_processed(key, post[0])
             _hold(_taken, key, None)
+        _unsettled.pop(key, None)
 
 
 def _hold[V](held: dict[str, V], key: str, value: V) -> None:
@@ -224,22 +313,31 @@ def bind(
     return reply
 
 
+def register_offer(
+    reply: Reply, person: str, text: str, key: str
+) -> asyncio.Task[str | None] | None:
+    """Register a recovery offer synchronously before settlement can close the reply."""
+    return reply.offer(person, text, key)
+
+
 async def offer(
     reply: Reply | None, person: str, text: str, key: str, load: Load | None = None
 ) -> bool:
     """Whether the running reply took or holds the message (keyed `key`) for now; `load`
     reads the files it carries."""
-    task = reply.offer(person, text, key, load) if reply is not None else None
+    if reply is None:
+        return False
+    task = reply.offer(person, text, key, load)
     if task is None:
         return False
     try:
-        return await asyncio.shield(task) in ("queued", "processed")
+        return reply.offered(key, await asyncio.shield(task))
     except asyncio.CancelledError:
         caller = asyncio.current_task()
         if not task.cancelled() or (caller is not None and caller.cancelling()):
             raise
         # Settling cut the offer short (its files still loading): the next reply takes it.
-        return False
+        return reply.offered(key, None)
 
 
 async def settle(reply: Reply | None) -> None:
@@ -254,11 +352,68 @@ async def took(key: str) -> bool:
     """Whether a reply took the message keyed `key`; it is then answered. One its reply left
     undecided is asked about again, its turn ended; still unknown, the backend could not be
     reached, and the next reply, which needs it too, answers it or fails."""
-    if (reply := _unsettled.pop(key, None)) is not None:
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(reply.decide(key, "unknown"), SETTLE_S)
-        _unsettled.pop(key, None)
+    await resolve_unsettled(key)
     return take_processed(key)
+
+
+async def resolve_unsettled(key: str) -> None:
+    """Finish any harness lookup before a durable queue takes its row lock."""
+    if (reply := _unsettled.get(key)) is None:
+        return
+
+    async def resolve() -> None:
+        # With no definitive receipt or event at the bound, the next reply
+        # takes the uncertain message rather than losing it.
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(reply.decide(key, "unknown"), SETTLE_S)
+        if _unsettled.get(key) is reply:
+            _unsettled.pop(key, None)
+
+    task = _resolving.get(key)
+    if task is None:
+        task = asyncio.create_task(resolve())
+        _resolving[key] = task
+
+        def forget(finished: asyncio.Task[None]) -> None:
+            if _resolving.get(key) is finished:
+                _resolving.pop(key, None)
+
+        task.add_done_callback(forget)
+    await asyncio.shield(task)
+
+
+def unsettled_keys(keys: Sequence[str]) -> tuple[str, ...]:
+    """The locked queue's keys that still need harness I/O outside its row lock."""
+    return tuple(key for key in keys if key in _unsettled)
+
+
+async def partition_followups[T](
+    messages: Sequence[T],
+    key_of: Callable[[T], str | None],
+    *,
+    recorded: Callable[[str], Awaitable[bool]] | None = None,
+    receipt_processed: Callable[[T], bool] | None = None,
+    resolve_unsettled: bool = True,
+) -> tuple[list[T], list[T]]:
+    """Keep each follow-up's identity until the next reply actually starts.
+
+    Return messages the running reply took and those the next reply must answer.
+    Durable queues pass a journal lookup so a restarted process sees the same proof.
+    Messages with no offer key are always kept.
+    """
+    taken: list[T] = []
+    waiting: list[T] = []
+    for message in messages:
+        key = key_of(message)
+        if key is not None and (
+            (receipt_processed is not None and receipt_processed(message))
+            or (await took(key) if resolve_unsettled else False)
+            or (recorded is not None and await recorded(key))
+        ):
+            taken.append(message)
+        else:
+            waiting.append(message)
+    return taken, waiting
 
 
 def take_processed(key: str) -> bool:

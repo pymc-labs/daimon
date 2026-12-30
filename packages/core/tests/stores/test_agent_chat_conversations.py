@@ -6,8 +6,13 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+import pytest
+from daimon.core._models import AgentChatConversation
 from daimon.core.stores import agent_chat_conversations as conversations
+from daimon.core.turn import steering
 from daimon.testing.factories import make_account
+from mux.contracts.ids import ResourceRef
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 NOW = datetime(2026, 12, 18, 12, tzinfo=UTC)
@@ -85,6 +90,358 @@ async def test_a_conversation_runs_one_turn_then_its_queued_follow_up(
         db_session, tenant_id=tenant, account_id=account.id, agent_id="agent"
     )
     assert [each.cost_usd for each in owned] == [Decimal("0.5")], "the late cost is kept"
+
+
+async def test_a_queued_follow_up_from_before_keyed_rows_still_starts(
+    db_session: AsyncSession,
+) -> None:
+    account = await make_account(db_session)
+    key = {"tenant_id": account.tenant_id, "conversation_id": uuid.uuid4()}
+    await conversations.create(
+        db_session,
+        **key,
+        account_id=account.id,
+        external_user_id="person",
+        agent_id="agent",
+        agent_name="helper",
+        platform="discord",
+        channel_id="channel",
+        surface="agent_chat",
+        personal_memory=False,
+        billing_exempt=None,
+        agent_revision="revision",
+        title=None,
+        now=NOW,
+    )
+    await conversations.begin_turn(db_session, **key, turn_id="first", message="first", now=NOW)
+    await conversations.queue_next(db_session, **key, turn_id="next", message="next", now=NOW)
+    following = await conversations.finish_turn(
+        db_session, **key, turn_id="first", error=None, cost_usd=None, now=NOW
+    )
+    assert following is not None and (following.turn_id, following.message) == ("next", "next")
+
+
+@pytest.mark.parametrize("processed_receipt", [False, True])
+async def test_replay_never_uses_an_appended_queue_as_offered_text(
+    db_session: AsyncSession,
+    processed_receipt: bool,
+) -> None:
+    account = await make_account(db_session)
+    key = {"tenant_id": account.tenant_id, "conversation_id": uuid.uuid4()}
+    await conversations.create(
+        db_session,
+        **key,
+        account_id=account.id,
+        external_user_id="person",
+        agent_id="agent",
+        agent_name="helper",
+        platform="discord",
+        channel_id="channel",
+        surface="agent_chat",
+        personal_memory=False,
+        billing_exempt=None,
+        agent_revision="revision",
+        title=None,
+        now=NOW,
+    )
+    await conversations.begin_turn(db_session, **key, turn_id="first", message="first", now=NOW)
+    await conversations.set_session(db_session, **key, session_id="session-offer")
+    await conversations.queue_next(db_session, **key, turn_id="A", message="A", now=NOW)
+    await conversations.queue_next(db_session, **key, turn_id="B", message="B", now=NOW)
+    if processed_receipt:
+        await conversations.record_processed_offer(db_session, **key, key="A", text="A")
+    target = ResourceRef(
+        id="session-offer",
+        kind="session",
+        provider="selfhosted",
+        account_scope_id="account",
+        tenant_id="tenant",
+        account_id="account",
+    )
+    assert await conversations.queued_text_for_input(
+        db_session, tenant_id=account.tenant_id, target=target, input_id="A"
+    ) == (("A", "A") if processed_receipt else None)
+    following = await conversations.finish_turn(
+        db_session, **key, turn_id="first", error=None, cost_usd=None, now=NOW
+    )
+    assert following is not None and following.message == "A\n\nB"
+
+
+async def test_mixed_workers_use_the_legacy_queue_as_the_authority(
+    db_session: AsyncSession,
+) -> None:
+    account = await make_account(db_session)
+
+    async def running() -> dict[str, uuid.UUID]:
+        key = {"tenant_id": account.tenant_id, "conversation_id": uuid.uuid4()}
+        await conversations.create(
+            db_session,
+            **key,
+            account_id=account.id,
+            external_user_id="person",
+            agent_id="agent",
+            agent_name="helper",
+            platform="discord",
+            channel_id="channel",
+            surface="agent_chat",
+            personal_memory=False,
+            billing_exempt=None,
+            agent_revision="revision",
+            title=None,
+            now=NOW,
+        )
+        await conversations.begin_turn(db_session, **key, turn_id="first", message="first", now=NOW)
+        return key
+
+    appended = await running()
+    await conversations.queue_next(
+        db_session, **appended, turn_id="keyed", message="keyed", offer_key="keyed", now=NOW
+    )
+    await db_session.execute(
+        update(AgentChatConversation)
+        .where(AgentChatConversation.id == appended["conversation_id"])
+        .values(next_message="keyed\n\nolder")
+    )
+    read = await conversations.get(db_session, **appended)
+    assert read is not None and read.next_message == "keyed\n\nolder"
+    joined = await conversations.queue_next(
+        db_session, **appended, turn_id="newer", message="newer", now=NOW
+    )
+    assert joined is not None and joined.next_message == "keyed\n\nolder\n\nnewer"
+    added = await conversations.finish_turn(
+        db_session, **appended, turn_id="first", error=None, cost_usd=None, now=NOW
+    )
+    assert added is not None and (added.turn_id, added.message) == (
+        "keyed",
+        "keyed\n\nolder\n\nnewer",
+    )
+
+    drained = await running()
+    await conversations.queue_next(
+        db_session, **drained, turn_id="keyed", message="keyed", offer_key="keyed", now=NOW
+    )
+    await db_session.execute(
+        update(AgentChatConversation)
+        .where(AgentChatConversation.id == drained["conversation_id"])
+        .values(next_turn_id=None, next_message=None)
+    )
+    read = await conversations.get(db_session, **drained)
+    assert read is not None and read.next_message is None
+    cleared = await conversations.finish_turn(
+        db_session, **drained, turn_id="first", error=None, cost_usd=None, now=NOW
+    )
+    assert cleared is not None and cleared.status == "idle" and cleared.next_message is None
+
+    processed = await running()
+    queued = await conversations.queue_next(
+        db_session,
+        **processed,
+        turn_id="keyed",
+        message="already answered",
+        offer_key="keyed",
+        receipt_processed=True,
+        now=NOW,
+    )
+    assert queued is not None and queued.next_message is None
+    assert queued.processed_offers == {"keyed": "already answered"}
+    await conversations.set_session(db_session, **processed, session_id="processed-session")
+    assert await conversations.queued_text_for_input(
+        db_session,
+        tenant_id=account.tenant_id,
+        target=ResourceRef(
+            id="processed-session",
+            kind="session",
+            provider="selfhosted",
+            account_scope_id="account",
+            tenant_id="tenant",
+            account_id="account",
+        ),
+        input_id="keyed",
+    ) == ("keyed", "already answered")
+    # A rolled-back worker finishes using only the scalar fields. On upgrade,
+    # the durable receipt remains, without a second waiting queue.
+    await db_session.execute(
+        update(AgentChatConversation)
+        .where(AgentChatConversation.id == processed["conversation_id"])
+        .values(status="idle", message=None, next_turn_id=None, next_message=None)
+    )
+    began = await conversations.begin_turn(
+        db_session, **processed, turn_id="after-upgrade", message="new request", now=NOW
+    )
+    assert began is not None and began.message == "new request"
+    upgraded = await conversations.finish_turn(
+        db_session, **processed, turn_id="after-upgrade", error=None, cost_usd=None, now=NOW
+    )
+    assert upgraded is not None and upgraded.status == "idle" and upgraded.next_message is None
+    assert upgraded.processed_offers == {}
+    await conversations.record_processed_offer(
+        db_session, **processed, key="late", text="late answer"
+    )
+    archived = await conversations.archive(db_session, **processed, now=NOW)
+    assert archived is not None and archived.processed_offers == {}
+
+
+async def test_old_drain_then_same_text_from_a_new_sender_keeps_the_new_identity(
+    db_session: AsyncSession,
+) -> None:
+    """An old worker clears the scalar queue and queues a new sender's message."""
+    from daimon.core.stores.agent_chat_conversations import Sender
+
+    account = await make_account(db_session)
+    key = {"tenant_id": account.tenant_id, "conversation_id": uuid.uuid4()}
+    await conversations.create(
+        db_session,
+        **key,
+        account_id=account.id,
+        external_user_id="person",
+        agent_id="agent",
+        agent_name="helper",
+        platform="discord",
+        channel_id="channel",
+        surface="agent_chat",
+        personal_memory=False,
+        billing_exempt=None,
+        agent_revision="revision",
+        title=None,
+        now=NOW,
+    )
+    await conversations.begin_turn(db_session, **key, turn_id="first", message="first", now=NOW)
+    await conversations.queue_next(
+        db_session,
+        **key,
+        turn_id="old-offer",
+        message="continue",
+        offer_key="old-offer",
+        receipt_processed=True,
+        now=NOW,
+    )
+    for new_text in ("continue", "continue\n\nmore"):
+        await db_session.execute(
+            update(AgentChatConversation)
+            .where(AgentChatConversation.id == key["conversation_id"])
+            .values(
+                next_turn_id="new-message",
+                next_message=new_text,
+                next_role="member",
+                next_role_ids=["r_member"],
+                next_sender=Sender(
+                    platform="discord", external_user_id="member1", surface="agent_chat"
+                ).model_dump(mode="json"),
+            )
+        )
+        following = await conversations.finish_turn(
+            db_session, **key, turn_id="first", error=None, cost_usd=None, now=NOW
+        )
+        assert following is not None
+        assert (following.turn_id, following.message) == ("new-message", new_text)
+        assert (following.role, following.role_ids) == ("member", ["r_member"])
+        assert following.sender is not None and following.sender.external_user_id == "member1"
+        # Reset the row to another old worker's drain and append in this same scenario.
+        await db_session.execute(
+            update(AgentChatConversation)
+            .where(AgentChatConversation.id == key["conversation_id"])
+            .values(turn_id="first", message="first", next_turn_id=None, next_message=None)
+        )
+
+
+async def test_settlement_receipt_survives_restart_before_finish(
+    db_session: AsyncSession,
+) -> None:
+    account = await make_account(db_session)
+    key = {"tenant_id": account.tenant_id, "conversation_id": uuid.uuid4()}
+    await conversations.create(
+        db_session,
+        **key,
+        account_id=account.id,
+        external_user_id="person",
+        agent_id="agent",
+        agent_name="helper",
+        platform="discord",
+        channel_id="channel",
+        surface="agent_chat",
+        personal_memory=False,
+        billing_exempt=None,
+        agent_revision="revision",
+        title=None,
+        now=NOW,
+    )
+    await conversations.begin_turn(db_session, **key, turn_id="first", message="first", now=NOW)
+    await conversations.queue_next(
+        db_session, **key, turn_id="offered", message="follow-up", offer_key="offered", now=NOW
+    )
+    reply = steering.begin()
+    assert steering.bind("person", "session") is reply
+    answers = iter(("queued", "processed"))
+
+    async def steer(_text: str, _key: str, _media: object) -> str:
+        return next(answers)
+
+    async def end() -> None:
+        return None
+
+    async def save(offer_key: str, text: str) -> None:
+        await conversations.record_processed_offer(db_session, **key, key=offer_key, text=text)
+
+    reply.persist_processed = save
+    reply.open("session", steer, end)
+    assert await steering.offer(reply, "person", "follow-up", "offered")
+    await steering.settle(reply)
+    queued = await conversations.get(db_session, **key)
+    assert queued is not None and queued.next_message is None
+    assert queued.processed_offers == {"offered": "follow-up"}
+    assert reply.confirmed("offered") is False
+    assert steering.take_processed("offered")
+    # A new worker has no reply object or in-memory receipt.
+    steering.current.set(None)
+    await db_session.flush()
+    db_session.expunge_all()
+    following = await conversations.finish_turn(
+        db_session, **key, turn_id="first", error=None, cost_usd=None, now=NOW
+    )
+    assert following is not None and following.status == "idle"
+    assert following.next_message is None
+    assert following.processed_offers == {}, "completed replies shed settled receipts"
+
+
+async def test_exact_receipt_for_one_paragraph_message_still_counts_after_restart(
+    db_session: AsyncSession,
+) -> None:
+    account = await make_account(db_session)
+    key = {"tenant_id": account.tenant_id, "conversation_id": uuid.uuid4()}
+    await conversations.create(
+        db_session,
+        **key,
+        account_id=account.id,
+        external_user_id="person",
+        agent_id="agent",
+        agent_name="helper",
+        platform="discord",
+        channel_id="channel",
+        surface="agent_chat",
+        personal_memory=False,
+        billing_exempt=None,
+        agent_revision="revision",
+        title=None,
+        now=NOW,
+    )
+    await conversations.begin_turn(db_session, **key, turn_id="first", message="first", now=NOW)
+    text = "paragraph one\n\nparagraph two"
+    await conversations.queue_next(
+        db_session, **key, turn_id="one-offer", message=text, offer_key="one-offer", now=NOW
+    )
+    # The receipt is durable, then an older scalar writer leaves the same
+    # waiting message. No text separator is an identity signal.
+    await db_session.execute(
+        update(AgentChatConversation)
+        .where(AgentChatConversation.id == key["conversation_id"])
+        .values(processed_offers={"one-offer": text})
+    )
+    db_session.expunge_all()
+    following = await conversations.finish_turn(
+        db_session, **key, turn_id="first", error=None, cost_usd=None, now=NOW
+    )
+    assert following is not None and following.status == "idle"
+    assert following.next_message is None
 
 
 async def test_a_conversations_turn_costs_answer_from_any_start(db_session: AsyncSession) -> None:

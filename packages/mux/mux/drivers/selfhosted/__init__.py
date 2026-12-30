@@ -31,6 +31,7 @@ from mux.drivers.selfhosted.events import (
     TurnTools,
     agent_tool_policy,
     harness_turn_id,
+    steer_input_id,
 )
 from mux.drivers.selfhosted.models import SelfHostedModels
 from mux.drivers.selfhosted.options import (
@@ -81,6 +82,7 @@ __all__ = [
     "agent_tool_policy",
     "carries_mcp_authorization",
     "harness_turn_id",
+    "steer_input_id",
     "validate_resource_spec",
 ]
 

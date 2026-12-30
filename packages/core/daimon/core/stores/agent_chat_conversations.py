@@ -1,22 +1,26 @@
 """Agent chat conversations with agents on another provider, and their report bundles.
 
 A conversation runs one turn at a time (`turn_id`, `message`, its `sender` and their `role`
-facts); a message sent meanwhile that the running turn does not take waits as the one
-follow-up (`next_turn_id`, `next_message`, `next_sender`, `next_role`), later ones joined to it
-under the newest sender. Every write names the turn it expects, so a
+facts); each message sent meanwhile waits in the scalar `next_*` fields. The
+`next_turn_id` is also the first waiting offer's key. Definitive receipts are
+separate durable facts, never another representation of the waiting queue.
+Every write names the turn it expects, so a
 runner that lost its turn (resumed elsewhere, archived) changes nothing.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
 
-from daimon.core._models import AgentChatBundle, AgentChatConversation
+from daimon.core._models import AgentChatBundle, AgentChatConversation, Journal
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
+from daimon.core.turn import steering
+from mux.contracts.ids import ResourceRef
+from mux.drivers.selfhosted import steer_input_id
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from sqlalchemy import ColumnElement, Update, cast, delete, literal, select, update
 from sqlalchemy.dialects.postgresql import JSONB
@@ -67,6 +71,16 @@ class Sender(BaseModel):
     external_user_id: str
     surface: str
     signed_in_person: bool = False
+
+
+class QueuedFollowUp(BaseModel):
+    """The scalar waiting message, whose turn id is its offer key."""
+
+    turn_id: str
+    text: str
+    role: str | None = None
+    role_ids: list[str] = Field(default_factory=list)
+    sender: Sender | None = None
 
 
 class CostSince(BaseModel):
@@ -125,6 +139,7 @@ class AgentChatConversationRow(BaseModel):
     next_role: str | None
     next_role_ids: list[str]
     next_sender: Sender | None
+    processed_offers: dict[str, str]
     cancel_requested: bool
     cost_usd: Decimal | None
     turn_costs: list[TurnCost]
@@ -209,7 +224,7 @@ async def create(
     )
     session.add(row)
     await session.flush()
-    return AgentChatConversationRow.model_validate(row)
+    return _row(row)
 
 
 async def get(
@@ -218,7 +233,17 @@ async def get(
     row = await session.scalar(
         select(AgentChatConversation).where(*_where(tenant_id, conversation_id))
     )
-    return None if row is None else AgentChatConversationRow.model_validate(row)
+    return None if row is None else _row(row)
+
+
+async def get_locked(
+    session: AsyncSession, *, tenant_id: uuid.UUID, conversation_id: uuid.UUID
+) -> AgentChatConversationRow | None:
+    """Hold the row through the offer proof check and the queue/start decision."""
+    row = await session.scalar(
+        select(AgentChatConversation).where(*_where(tenant_id, conversation_id)).with_for_update()
+    )
+    return None if row is None else _row(row)
 
 
 async def list_owned(
@@ -234,14 +259,14 @@ async def list_owned(
         )
         .order_by(AgentChatConversation.created_at.desc())
     )
-    return [AgentChatConversationRow.model_validate(row) for row in rows]
+    return [_row(row) for row in rows]
 
 
 async def _updated(session: AsyncSession, statement: Update) -> AgentChatConversationRow | None:
     row = await session.scalar(
         statement.returning(AgentChatConversation).execution_options(synchronize_session="fetch")
     )
-    return None if row is None else AgentChatConversationRow.model_validate(row)
+    return None if row is None else _row(row)
 
 
 async def begin_turn(
@@ -283,6 +308,211 @@ async def begin_turn(
     )
 
 
+def _queued(current: AgentChatConversation) -> list[QueuedFollowUp]:
+    # Older workers preserve next_turn_id on append and clear it on drain. The
+    # message and all its authority facts come from these same scalar fields.
+    if current.next_message is None or current.next_turn_id is None:
+        return []
+    return [
+        QueuedFollowUp(
+            turn_id=current.next_turn_id,
+            text=current.next_message,
+            role=current.next_role,
+            role_ids=current.next_role_ids,
+            sender=(
+                None if current.next_sender is None else Sender.model_validate(current.next_sender)
+            ),
+        )
+    ]
+
+
+def _row(current: AgentChatConversation) -> AgentChatConversationRow:
+    return AgentChatConversationRow.model_validate(current)
+
+
+async def queued_text_for_input(
+    session: AsyncSession, *, tenant_id: uuid.UUID, target: ResourceRef, input_id: str
+) -> tuple[str, str] | None:
+    """The durable offer key and text for a harness input replayed by a new worker."""
+    current = await session.scalar(
+        select(AgentChatConversation).where(
+            AgentChatConversation.tenant_id == tenant_id,
+            AgentChatConversation.session_id == target.id,
+        )
+    )
+    if current is None:
+        return None
+    # The queue is work still to do. Its key can locate an immutable offer,
+    # but its appendable text cannot describe what the harness received.
+    for key, text in current.processed_offers.items():
+        if steer_input_id(target, key) == input_id:
+            return key, text
+    key = current.next_turn_id
+    if key is not None and steer_input_id(target, key) == input_id:
+        text = await _offered_text(session, target.id, input_id)
+        if text is not None:
+            return key, text
+    return None
+
+
+async def _offered_text(session: AsyncSession, session_id: str, input_id: str) -> str | None:
+    """The text journaled for an offer at its send, never a later queued append."""
+    event = await session.scalar(
+        select(Journal.event).where(
+            Journal.session_id == session_id,
+            Journal.source_key == "selfhosted:message:steer:" + input_id,
+        )
+    )
+    if event is None or event.get("type") != "user.message":
+        return None
+    payload = event.get("payload", {})
+    if payload.get("mode") != "steer":
+        return None
+    parts = payload.get("content", [])
+    if len(parts) != 1 or parts[0].get("type") != "text":
+        return None
+    return parts[0].get("text")
+
+
+async def recoverable_offer(
+    session: AsyncSession, row: AgentChatConversationRow
+) -> tuple[str, str] | None:
+    """An exact saved offer for this running reply and its own admitted sender."""
+    if (
+        row.session_id is None
+        or row.next_turn_id is None
+        or row.next_message is None
+        or row.next_sender is None
+        or row.next_sender != row.sender
+        or row.next_role != row.role
+        or row.next_role_ids != row.role_ids
+    ):
+        return None
+    text = await _offered_text(session, row.session_id, row.next_turn_id)
+    if text is None or text != row.next_message:
+        return None
+    return row.next_turn_id, text
+
+
+async def record_processed_offer(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    key: str,
+    text: str,
+) -> None:
+    """Persist a definitive harness receipt before any reply decision relies on it."""
+    current = await session.scalar(
+        select(AgentChatConversation).where(*_where(tenant_id, conversation_id)).with_for_update()
+    )
+    if current is not None and current.archived_at is None:
+        current.processed_offers = {**current.processed_offers, key: text}
+        # A worker rolled back to the scalar queue must not dispatch this
+        # definitively processed message. Never clear a joined later message.
+        if current.next_turn_id == key and current.next_message == text:
+            current.next_turn_id = current.next_message = current.next_role = None
+            current.next_role_ids = []
+            current.next_sender = None
+        await session.flush()
+
+
+async def consume_processed_offer(
+    session: AsyncSession, *, tenant_id: uuid.UUID, conversation_id: uuid.UUID, key: str
+) -> AgentChatConversationRow | None:
+    """The sender has read this receipt under the lock; it needs no heartbeat copy."""
+    current = await session.scalar(
+        select(AgentChatConversation).where(*_where(tenant_id, conversation_id)).with_for_update()
+    )
+    if current is None:
+        return None
+    if key in current.processed_offers:
+        current.processed_offers = {
+            name: text for name, text in current.processed_offers.items() if name != key
+        }
+        await session.flush()
+    return _row(current)
+
+
+async def recorded_taken(
+    session: AsyncSession, session_id: str | None, key: str, text: str
+) -> bool:
+    """The harness took this exact queued input, including its original text."""
+    if session_id is None:
+        return False
+    marker = await session.scalar(
+        select(Journal.event).where(
+            Journal.session_id == session_id,
+            Journal.source_key == "selfhosted:taken:" + key,
+        )
+    )
+    input_id = marker.get("payload", {}).get("input_id", key) if marker is not None else key
+    rows = await session.scalars(
+        select(Journal.event).where(
+            Journal.session_id == session_id,
+            Journal.source_key.in_(
+                ("selfhosted:message:steer:" + input_id, "selfhosted:message:steer:" + key)
+            ),
+        )
+    )
+    events = list(rows)
+    # Older journal rows have no marker and no copied text. Their session and
+    # input id still prove the harness event; the separate send row proves text.
+    raw = await session.scalars(
+        select(Journal.event).where(
+            Journal.session_id == session_id,
+            Journal.event["type"].astext == "user.message",
+            Journal.event["native"]["event_type"].astext == "user_input",
+            Journal.event["payload"]["input_id"].astext == input_id,
+        )
+    )
+    proof = (
+        marker is not None
+        and marker.get("payload", {}).get("key") == key
+        or bool(list(raw))
+        or any(
+            event.get("type") == "user.message"
+            and event.get("native", {}).get("event_type") == "user_input"
+            and event.get("payload", {}).get("input_id") == key
+            for event in events
+        )
+    )
+    return proof and any(
+        event.get("type") == "user.message"
+        and any(
+            part.get("type") == "text" and part.get("text") == text
+            for part in event.get("payload", {}).get("content", [])
+        )
+        for event in events
+    )
+
+
+class UnsettledOffers(Exception):
+    """Release the row before asking the harness about these queued keys."""
+
+    def __init__(self, keys: tuple[str, ...]) -> None:
+        self.keys = keys
+
+
+async def _next_reply(
+    session: AsyncSession, current: AgentChatConversation
+) -> list[QueuedFollowUp]:
+    _, waiting = await steering.partition_followups(
+        _queued(current),
+        lambda item: item.turn_id,
+        recorded=lambda key: recorded_taken(
+            session, current.session_id, key, current.next_message or ""
+        ),
+        receipt_processed=lambda item: current.processed_offers.get(item.turn_id) == item.text,
+        resolve_unsettled=False,
+    )
+    if not waiting:
+        current.next_turn_id = current.next_message = current.next_role = None
+        current.next_role_ids = []
+        current.next_sender = None
+    return waiting
+
+
 async def queue_next(
     session: AsyncSession,
     *,
@@ -294,23 +524,40 @@ async def queue_next(
     role: str | None = None,
     role_ids: Sequence[str] = (),
     sender: Sender | None = None,
+    offer_key: str | None = None,
+    receipt_processed: bool = False,
 ) -> AgentChatConversationRow | None:
     """Queue `message` behind the running turn, joined to a follow-up already waiting (whose
     turn id it keeps); None when no turn runs or it is archived."""
+    if offer_key not in (None, turn_id):
+        raise ValueError("an agent-chat offer key must be its queued turn id")
     current = await session.scalar(
         select(AgentChatConversation).where(*_where(tenant_id, conversation_id)).with_for_update()
     )
     if current is None or current.status != "running" or current.archived_at is not None:
         return None
-    if current.next_message is None:
-        current.next_turn_id, current.next_message = turn_id, message
+    if keys := steering.unsettled_keys(
+        tuple(key for key in (current.next_turn_id, offer_key) if key is not None)
+    ):
+        raise UnsettledOffers(keys)
+    await _next_reply(session, current)
+    if receipt_processed:
+        current.processed_offers = {**current.processed_offers, turn_id: message}
+        if current.next_turn_id == turn_id and current.next_message == message:
+            current.next_turn_id = current.next_message = current.next_role = None
+            current.next_role_ids = []
+            current.next_sender = None
     else:
-        current.next_message = f"{current.next_message}\n\n{message}"
-    current.next_role, current.next_role_ids = role, list(role_ids)
-    current.next_sender = _dumped(sender)
+        current.next_turn_id = current.next_turn_id or turn_id
+        current.next_message = (
+            message if current.next_message is None else current.next_message + "\n\n" + message
+        )
+        current.next_role = role
+        current.next_role_ids = list(role_ids)
+        current.next_sender = _dumped(sender)
     current.updated_at = now
     await session.flush()
-    return AgentChatConversationRow.model_validate(current)
+    return _row(current)
 
 
 async def finish_turn(
@@ -322,6 +569,7 @@ async def finish_turn(
     error: str | None,
     cost_usd: Decimal | None,
     now: datetime,
+    retain_processed: Callable[[], Sequence[str]] | None = None,
 ) -> AgentChatConversationRow | None:
     """End `turn_id`: its queued follow-up starts at once, else the conversation rests (idle,
     or failed with `error`). None when `turn_id` is no longer the conversation's turn."""
@@ -332,10 +580,19 @@ async def finish_turn(
     )
     if current is None or current.status != "running":
         return None
+    if keys := steering.unsettled_keys(tuple(item.turn_id for item in _queued(current))):
+        raise UnsettledOffers(keys)
     if error is None:
         current.bundle_id = None
     shown = _settle(current, turn_id, cost_usd)
-    if current.next_message is not None and current.archived_at is None:
+    waiting = await _next_reply(session, current)
+    # A sender that offered through this still-running process may be waiting
+    # for its row-lock decision. All other receipts served the finished reply.
+    keep: set[str] = set(retain_processed()) if retain_processed is not None else set()
+    current.processed_offers = {
+        key: text for key, text in current.processed_offers.items() if key in keep
+    }
+    if waiting and current.archived_at is None:
         current.turn_id, current.message = current.next_turn_id, current.next_message
         current.role, current.role_ids = current.next_role, current.next_role_ids
         current.sender = current.next_sender
@@ -356,7 +613,7 @@ async def finish_turn(
         current.cancel_requested = False
     current.updated_at = now
     await session.flush()
-    return AgentChatConversationRow.model_validate(current)
+    return _row(current)
 
 
 async def set_cost(
@@ -496,7 +753,7 @@ async def list_stale(
         .order_by(AgentChatConversation.runner_seen_at)
         .limit(limit)
     )
-    return [AgentChatConversationRow.model_validate(row) for row in rows]
+    return [_row(row) for row in rows]
 
 
 async def set_session(
@@ -530,7 +787,13 @@ async def archive(
         session,
         update(AgentChatConversation)
         .where(*_where(tenant_id, conversation_id), AgentChatConversation.archived_at.is_(None))
-        .values(archived_at=now, next_turn_id=None, next_message=None, updated_at=now),
+        .values(
+            archived_at=now,
+            next_turn_id=None,
+            next_message=None,
+            processed_offers={},
+            updated_at=now,
+        ),
     )
 
 

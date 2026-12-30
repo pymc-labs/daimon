@@ -7,9 +7,13 @@ from typing import Any, cast
 import pytest
 from daimon.core.dm_debounce import DmBurst
 from daimon.core.media.files import WorkspaceFile, kept
-from daimon.core.turn import steering
+from daimon.core.turn import selfhosted_state, steering
 from daimon.core.turn.hosted_io import HostedTurnIO, SelfHostedTurnIO
 from daimon.core.turn.thread_queue import HeldThreads, ThreadQueue
+from daimon.testing.hang_limit import hang_limit
+from daimon.testing.steering_orders import offer_orders
+from mux.contracts.actions import UserMessage
+from mux.contracts.events import Event, TextPart, UserMessagePayload
 from mux.contracts.ids import ResourceRef, Scope
 from mux.contracts.receipts import SendReceipt
 from mux.errors import ProviderError, UnsupportedCapability
@@ -54,6 +58,215 @@ def running(harness: Harness, person: str = "ann") -> steering.Reply:
     return reply
 
 
+@pytest.mark.parametrize(("route", "answer_lost", "order"), offer_orders())
+@pytest.mark.parametrize("consumer", ["thread", "dm"])
+async def test_generated_offer_orders_answer_once(route, answer_lost, order, consumer):
+    """Events use barriers; the reply's journal proof wins at every offer exit."""
+    entered, answer_gate, answered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    journal: dict[str, Event] = {}
+    ended = False
+
+    class Events:
+        def steer_key(self, session: ResourceRef, input_id: str) -> str | None:
+            return "m1" if input_id == "m1" else None
+
+    class Journal:
+        async def record(self, session: ResourceRef, event: Event, *, source_key=None) -> None:
+            journal.setdefault(source_key, event)
+
+    scope = Scope(tenant_id="t", account_id="a", principal_id="p", authorization_id="z")
+    session = ResourceRef(
+        id="s",
+        kind="session",
+        provider="selfhosted",
+        account_scope_id="t",
+        tenant_id="t",
+        account_id="a",
+    )
+    backend = SimpleNamespace(
+        events=Events(), capabilities=lambda: SimpleNamespace(profile_id="selfhosted.loop")
+    )
+    io = SelfHostedTurnIO(
+        cast(Any, backend), scope, session, persistence=cast(Any, Journal()), root_turn_id="root"
+    )
+    io._steer_messages["m1"] = UserMessage(content=(TextPart(text="also this"),), mode="steer")
+    raw_event = selfhosted_state.message_event(
+        session, UserMessage(content=(), mode="steer"), "m1", cursor=None
+    )
+    input_event = raw_event.model_copy(
+        update={
+            "turn_id": "root",
+            "payload": UserMessagePayload(input_id="m1", content=(), mode="steer").model_dump(
+                mode="json"
+            ),
+            "native": raw_event.native.model_copy(update={"event_type": "user_input"}),
+        }
+    )
+
+    async def send(text: str, key: str, media: Any) -> str:
+        entered.set()
+        await answer_gate.wait()
+        answered.set()
+        if ended:
+            raise ENDED
+        if answer_lost:
+            raise ConnectionError("harness answer lost")
+        return "processed"
+
+    async def end() -> None:
+        nonlocal ended
+        ended = True
+
+    held = HeldThreads[str]() if consumer == "thread" else None
+    if held is not None:
+        held.start_turn("s")
+    reply = steering.current.get() if held is not None else steering.begin()
+    assert reply is not None
+    assert steering.bind("ann", "s", profile="selfhosted.loop") is reply
+    reply.open("s", send, end)
+    queue = ThreadQueue[str, tuple[str, str]](set(), {}, start_turn=lambda _: None)
+    burst = DmBurst(("first", "first"), lambda item: item[1], lambda item: item[0])
+    if held is not None:
+        queue.enqueue("s", ("m1", "also this"))
+        offer_task = asyncio.create_task(held.offer("s", "ann", "also this", "m1"))
+    else:
+        burst.reply = reply
+        burst.add(("m1", "also this"))
+        offer_task = asyncio.create_task(burst.offer("ann", ("m1", "also this")))
+    await entered.wait()
+    settle_task = None
+    for event in order:
+        if event == "answer":
+            answer_gate.set()
+            if (settle_task is None or not settle_task.done()) and not offer_task.done():
+                await answered.wait()
+            if route == "none" or order.index("answer") < order.index("taken"):
+                await offer_task
+        elif event == "taken":
+            if route == "stream":
+                await io.accept_record(input_event)
+            else:
+                await io._record_event(input_event)  # replay's shared journal hook
+        elif event == "complete":
+            started = asyncio.Event()
+
+            async def close(started: asyncio.Event = started) -> None:
+                started.set()
+                await reply.settle()
+
+            settle_task = asyncio.create_task(close())
+            await started.wait()
+        else:
+            assert settle_task is not None
+            if not offer_task.done() and not settle_task.done():
+                settle_task.cancel()
+            async with hang_limit("the settle window to finish or cancel"):
+                await asyncio.gather(settle_task, return_exceptions=True)
+    assert settle_task is not None
+    offered = await offer_task
+    replies: list[tuple[str, str]] = []
+
+    async def run(item: tuple[str, str]) -> None:
+        replies.append(item)
+
+    async def finish(items: list[tuple[str, str]]) -> None:
+        pass
+
+    if held is not None:
+        await queue.drain(
+            "s",
+            initial=[("first", "first")],
+            compose=lambda items: items,
+            run=run,
+            steered=(lambda item: item[0], finish),
+        )
+    else:
+
+        async def answer_group(group: list[tuple[str, str]]) -> None:
+            replies.extend(group)
+
+        async def react(item: tuple[str, str], on: bool) -> None:
+            pass
+
+        await burst.answer(0, react, answer_group, finish)
+    taken = len(replies) == 1
+    assert not await steering.took("m1")
+    messages = [
+        UserMessagePayload.model_validate(value.payload)
+        for value in journal.values()
+        if value.type == "user.message"
+    ]
+    assert len(messages) == (0 if route == "none" else 1)
+    if route != "none":
+        assert [part.text for part in messages[0].content if isinstance(part, TextPart)] == [
+            "also this"
+        ]
+    if route != "none":
+        assert taken
+        assert offered == (not answer_lost or order.index("taken") < order.index("answer"))
+    elif answer_lost or order.index("answer") > order.index("window"):
+        assert not offered and not taken
+    else:
+        assert offered and taken
+
+
+async def test_settle_finishes_when_an_in_flight_offer_is_confirmed():
+    entered, answer = asyncio.Event(), asyncio.Event()
+
+    async def send(text: str, key: str, media: Any) -> str:
+        entered.set()
+        await answer.wait()
+        return "processed"
+
+    async def end() -> None:
+        pass
+
+    reply = steering.begin()
+    assert steering.bind("ann", "s", profile="selfhosted.loop") is reply
+    reply.open("s", send, end)
+    offer_task = asyncio.create_task(steering.offer(reply, "ann", "also this", "m1"))
+    await entered.wait()
+    started = asyncio.Event()
+
+    async def settle() -> None:
+        started.set()
+        await reply.settle()
+
+    settle_task = asyncio.create_task(settle())
+    await started.wait()
+    async with hang_limit("confirmed offer settling without its lost answer"):
+        reply.confirm("m1")
+        await settle_task
+    assert not offer_task.done(), "settle must leave the confirmed offer in flight"
+    answer.set()
+    assert await offer_task
+    assert await steering.took("m1")
+    assert not await steering.took("m1")
+
+
+async def test_settle_stops_asking_when_a_queued_offer_is_confirmed():
+    ending, release_end = asyncio.Event(), asyncio.Event()
+
+    async def send(text: str, key: str, media: Any) -> str:
+        return "queued"
+
+    async def end() -> None:
+        ending.set()
+        await release_end.wait()
+
+    reply = steering.begin()
+    assert steering.bind("ann", "s", profile="selfhosted.loop") is reply
+    reply.open("s", send, end)
+    assert await steering.offer(reply, "ann", "also this", "m1")
+    settle_task = asyncio.create_task(reply.settle())
+    await ending.wait()
+    async with hang_limit("queued offer settling after the harness took it"):
+        reply.confirm("m1")
+        await settle_task
+    assert await steering.took("m1")
+    assert not await steering.took("m1")
+
+
 @pytest.mark.parametrize(
     ("answers", "shown", "taken"),
     [
@@ -95,6 +308,76 @@ async def test_an_offer_undecided_when_settling_ends_is_decided_before_the_next_
     await steering.settle(reply)
     assert await steering.took("m1"), "the turn took it: the next reply must not answer it"
     assert not await steering.took("m1")
+
+
+async def test_unsettled_key_stays_visible_until_its_receipt_is_persisted(monkeypatch):
+    monkeypatch.setattr(steering, "_ASK_GAP_S", 0)
+    state = "queued"
+    saving, saved = asyncio.Event(), asyncio.Event()
+    receipts: list[str] = []
+
+    async def steer(_text: str, _key: str, _media: object) -> str:
+        return state
+
+    async def end() -> None:
+        return None
+
+    async def persist(key: str, _text: str) -> None:
+        saving.set()
+        await saved.wait()
+        receipts.append(key)
+
+    reply = steering.begin()
+    assert steering.bind("ann", "session") is reply
+    reply.open("session", steer, end)
+    reply.persist_processed = persist
+    assert await steering.offer(reply, "ann", "follow-up", "m1")
+    await steering.settle(reply)
+    assert steering.unsettled_keys(("m1",)) == ("m1",)
+    state = "processed"
+    first = asyncio.create_task(steering.resolve_unsettled("m1"))
+    await saving.wait()
+    second = asyncio.create_task(steering.resolve_unsettled("m1"))
+    assert steering.unsettled_keys(("m1",)) == ("m1",)
+    saved.set()
+    await asyncio.gather(first, second)
+    assert receipts == ["m1"]
+    assert steering.unsettled_keys(("m1",)) == ()
+
+
+async def test_settle_cancellation_registers_a_recovery_offer_before_waiting() -> None:
+    entered, release, tick = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def steer(text: str, key: str, media: object) -> str:
+        entered.set()
+        await release.wait()
+        return "queued"
+
+    async def end() -> None:
+        return None
+
+    reply = steering.begin()
+    assert steering.bind("ann", "session") is reply
+
+    def recover() -> asyncio.Task[str | None] | None:
+        return reply.offer("ann", "follow-up", "recovered")
+
+    reply.on_open = recover
+    reply.open("session", steer, end)
+    await entered.wait()
+    settling = asyncio.create_task(reply.settle())
+    asyncio.get_running_loop().call_soon(tick.set)
+    await tick.wait()  # settle has reached its recovery wait, with no elapsed timeout.
+    settling.cancel()  # The bounded settle window ended while the harness was still held.
+    await asyncio.gather(settling, return_exceptions=True)
+    try:
+        assert reply._closed
+        assert steering.unsettled_keys(("recovered",)) == ("recovered",)
+    finally:
+        release.set()
+        await reply.wait_recovery()
+        if steering.unsettled_keys(("recovered",)):
+            await steering.resolve_unsettled("recovered")
 
 
 async def test_a_message_with_files_is_read_once_and_resent_as_first_posted():
@@ -222,6 +505,48 @@ async def test_a_thread_drain_finishes_what_a_reply_took_and_runs_the_rest():
     )
     assert finished == [[("ann", "m1")]]
     assert ran == [[("ann", "m0")], [("bob", "m2")]]
+
+
+async def test_thread_drain_reads_arrivals_after_journal_reconciliation() -> None:
+    held: HeldThreads[str] = HeldThreads()
+    queue: ThreadQueue[str, str] = ThreadQueue(held, {}, start_turn=held.start_turn)
+    held.add("thread")
+    reply = held.reply_for("thread")
+    assert reply is not None
+    checking, release = asyncio.Event(), asyncio.Event()
+    finished: list[list[str]] = []
+    answered: list[str] = []
+
+    async def recorded(key: str) -> bool:
+        if key == "A":
+            checking.set()
+            await release.wait()
+            return True
+        return False
+
+    async def finish(messages: list[str]) -> None:
+        finished.append(messages)
+
+    async def run(message: str) -> None:
+        answered.append(message)
+
+    reply.recorded = recorded
+    queue.enqueue("thread", "A")
+    draining = asyncio.create_task(
+        queue.drain(
+            "thread",
+            compose=lambda messages: messages,
+            run=run,
+            steered=(str, finish),
+        )
+    )
+    await checking.wait()
+    queue.enqueue("thread", "B")
+    release.set()
+    await draining
+    assert finished == [["A"]]
+    assert answered == ["B"]
+    assert queue.pending == {}
 
 
 async def test_a_dm_burst_drops_what_its_reply_took():

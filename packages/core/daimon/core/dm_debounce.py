@@ -73,6 +73,7 @@ class DmBurst[T]:
         self.unanswered: list[T] = [first]
         self.closed = False
         self.reply: steering.Reply | None = None
+        self._recorded: Callable[[str], Awaitable[bool]] | None = None
         self._text_of = text_of
         self._key_of = key_of
         self._marks: list[tuple[T, React[T]]] = []
@@ -159,6 +160,7 @@ class DmBurst[T]:
         react: React[T],
         answer_group: Callable[[list[T]], Awaitable[None]],
         finish: Callable[[list[T]], Awaitable[None]] | None = None,
+        recorded: Callable[[str], Awaitable[bool]] | None = None,
     ) -> None:
         """Answer every message, one turn per group, until nothing is left waiting.
 
@@ -167,6 +169,7 @@ class DmBurst[T]:
         `finish` is given the messages a running reply took (`offer`).
         """
         self.seconds = seconds
+        self._recorded = recorded
         if seconds > 0 and not (self._flush or self._stopped):
             await self.mark(self.unanswered[0], react)
         while batch := await self._take(seconds):
@@ -176,10 +179,14 @@ class DmBurst[T]:
                 del self.unanswered[: len(group)]
                 if (key_of := self._key_of) is not None:
                     # What the reply took is answered; the rest waits for the next.
-                    taken = {id(i) for i in self.unanswered if await steering.took(key_of(i))}
+                    taken, self.unanswered = await steering.partition_followups(
+                        self.unanswered,
+                        key_of,
+                        recorded=self._recorded
+                        or (None if self.reply is None else self.reply.recorded),
+                    )
                     if taken and finish is not None:
-                        await finish([i for i in self.unanswered if id(i) in taken])
-                    self.unanswered = [i for i in self.unanswered if id(i) not in taken]
+                        await finish(taken)
                 await self._unmark()
 
     async def ask_again(self, group: list[T]) -> None:
@@ -190,10 +197,17 @@ class DmBurst[T]:
         """
         assert self._key_of is not None, "only a burst that can steer has a reply to replace"
         waiting = self.unanswered[len(group) :]
-        taken = {id(item) for item in waiting if await steering.took(self._key_of(item))}
-        rest = self.unanswered[len(group) :]  # one may have joined meanwhile
-        group += [item for item in rest if id(item) in taken]
-        self.unanswered = [*group, *(item for item in rest if id(item) not in taken)]
+        taken, _ = await steering.partition_followups(
+            waiting,
+            self._key_of,
+            recorded=self._recorded or (None if self.reply is None else self.reply.recorded),
+        )
+        # A stopped reply has not answered even the messages it took. Retry those
+        # with its original group, while preserving each later arrival.
+        rest = self.unanswered[len(group) :]  # one may have joined during the lookup
+        taken_ids = {id(item) for item in taken}
+        group += taken
+        self.unanswered = [*group, *(item for item in rest if id(item) not in taken_ids)]
         self.reply = steering.begin()
 
     async def offer(self, person: str, item: T, load: steering.Load | None = None) -> bool:

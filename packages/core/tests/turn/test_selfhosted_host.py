@@ -2410,6 +2410,379 @@ async def test_a_reply_past_its_spend_limit_is_stopped_by_the_host_guard(
     assert len(cancellations) == 1, "the harness turn is cancelled"
 
 
+async def test_an_older_harness_delivered_receipt_survives_the_released_fence(composed):
+    from daimon.core.turn import steering
+    from daimon.core.turn.hosted_io import SelfHostedTurnIO
+    from mux.contracts.actions import UserMessage
+    from mux.contracts.events import TextPart
+    from mux.state.lease import StaleFence
+
+    request, wire, _, _ = composed
+    wire.capabilities = ["steer"]  # This harness cannot report taken inputs.
+    prepared = await prepare_selfhosted(request)
+    sent = await prepared.backend.events.send(
+        SCOPE, prepared.session_ref, (UserMessage(content=(TextPart(text="first"),)),), key="first"
+    )
+    assert sent.turn_id is not None
+    wire.events.pop()
+
+    def input_receipt(call):
+        if call.url.path.endswith("/input"):
+            body = json.loads(call.content)
+            return httpx.Response(202, json={"input_id": body["input_id"], "state": "delivered"})
+        return None
+
+    wire.intercept = input_receipt
+
+    class Persistence:
+        async def record(self, session, event, *, source_key=None):
+            raise StaleFence("turn", 1)
+
+    io = SelfHostedTurnIO(
+        prepared.backend,
+        SCOPE,
+        prepared.session_ref,
+        persistence=Persistence(),
+        root_turn_id=sent.turn_id,
+    )
+    reply = steering.begin()
+    assert steering.bind("ann", prepared.session_ref.id, profile=PROFILE) is reply
+    reply.open(prepared.session_ref.id, io._steer, io._end)
+    assert await steering.offer(reply, "ann", "also this", "follow-up")
+    await steering.settle(reply)
+    assert await steering.took("follow-up")
+    assert not await steering.took("follow-up")
+
+
+@pytest.mark.parametrize("fallback_lost", [True, False])
+@pytest.mark.parametrize("offer_key", ["follow-up", "channel:123.45"])
+async def test_replay_records_a_taken_input_after_the_stream_is_lost(
+    composed, fallback_lost, offer_key
+):
+    from daimon.core.turn import steering
+    from daimon.core.turn.hosted_io import SelfHostedTurnIO
+    from mux.contracts.actions import UserMessage
+    from mux.contracts.events import TextPart, UserMessagePayload
+    from mux.drivers.selfhosted import steer_input_id
+
+    request, wire, _, _ = composed
+    wire.capabilities = ["steer", "open_events"]
+    prepared = await prepare_selfhosted(request)
+    input_id = steer_input_id(prepared.session_ref, offer_key)
+    sent = await prepared.backend.events.send(
+        SCOPE, prepared.session_ref, (UserMessage(content=(TextPart(text="first"),)),), key="first"
+    )
+    assert sent.turn_id is not None
+    wire.events.pop()  # Keep the harness's first turn running for the follow-up.
+
+    def handle(call):
+        if call.url.path.endswith("/input"):
+            body = json.loads(call.content)
+            wire.events.append(
+                dict(
+                    seq=len(wire.events) + 1,
+                    session_id=prepared.session_ref.id,
+                    turn_id=sent.turn_id,
+                    at=datetime.now(UTC).isoformat(),
+                    type="user_input",
+                    data={"input_id": body["input_id"]},
+                )
+            )
+            return httpx.Response(202, json={"input_id": body["input_id"], "state": "queued"})
+        return None
+
+    wire.intercept = handle
+    recorded = {}
+    fallback = fallback_lost
+
+    class Persistence:
+        async def record(self, session, event, *, source_key=None):
+            nonlocal fallback
+            if event.id == "selfhosted:message:steer:" + input_id and fallback:
+                fallback = False  # The live stream and fallback write were lost.
+                raise ScopeViolation(session.id, "turn does not hold its binding's lease")
+            recorded.setdefault(source_key, event)
+
+    async def baseline(session, roots, after):
+        return (), True, 0
+
+    io = SelfHostedTurnIO(
+        prepared.backend,
+        SCOPE,
+        prepared.session_ref,
+        persistence=Persistence(),
+        root_turn_id=sent.turn_id,
+        baseline_loader=baseline,
+    )
+    reply = steering.begin()
+    assert steering.bind("ann", prepared.session_ref.id, profile=PROFILE) is reply
+    reply.open(prepared.session_ref.id, io._steer, io._end)
+    assert await steering.offer(reply, "ann", "also this", offer_key)
+    assert len([e for e in recorded.values() if e.type == "user.message"]) == (
+        0 if fallback_lost else 1
+    )
+    replayed = await io.replay()
+    taken = [e for e in recorded.values() if e.type == "user.message"]
+    assert len(taken) == 1
+    assert len([e for e in recorded.values() if e.type == "native.daimon.steer_taken"]) == 1
+    payload = UserMessagePayload.model_validate(taken[0].payload)
+    assert [part.text for part in payload.content if isinstance(part, TextPart)] == ["also this"]
+    display = [event for event in replayed if event.type == "user.message"]
+    assert len(display) == 1
+    assert [part.text for part in display[0].content if part.type == "text"] == ["also this"]
+    assert await steering.took(offer_key)
+    assert not await steering.took(offer_key)
+
+
+async def test_fresh_recorded_reader_matches_the_stable_wire_input_id(composed) -> None:
+    """An old recorded marker can name the wire ID after both send maps are gone."""
+    from types import SimpleNamespace
+    from typing import Any
+
+    from daimon.core.turn.hosted_io import SelfHostedTurnIO
+    from mux.contracts.events import Event, NativeProvenance
+    from mux.drivers.selfhosted import steer_input_id
+
+    request, _, _, _ = composed
+    prepared = await prepare_selfhosted(request)
+    session = prepared.session_ref
+    key = "channel:123.45"
+    input_id = steer_input_id(session, key)
+    marker = Event(
+        type="native.daimon.steer_taken",
+        payload={"key": input_id},
+        id="selfhosted:taken:" + input_id,
+        session_id=session.id,
+        turn_id="root",
+        sequence=0,
+        observed_at=datetime.now(UTC),
+        authority="record",
+        native=NativeProvenance(
+            provider="selfhosted", api_revision="daimon-steer-taken@1", cursor="5"
+        ),
+    )
+
+    class Store:
+        async def read_events(self, session_id, *, after=-1, limit=1000):
+            assert session_id == session.id
+            return [marker] if after < marker.sequence else []
+
+    host = SelfHostedTurnIO(
+        prepared.backend,
+        SCOPE,
+        session,
+        persistence=cast(Any, SimpleNamespace(store=Store())),
+        root_turn_id="root",
+    )
+    assert await host._recorded_taken(key)
+
+
+async def test_recovered_send_opens_its_reply_with_the_saved_root(composed) -> None:
+    """The saved send receipt names the root before recovery offers can run."""
+    from daimon.core.turn import steering
+    from daimon.core.turn.hosted_io import SelfHostedTurnIO
+    from mux.contracts.actions import UserMessage
+    from mux.contracts.events import TextPart
+
+    request, wire, _, _ = composed
+    wire.capabilities = ["steer", "open_events"]
+    prepared = await prepare_selfhosted(request)
+    first = await prepared.backend.events.send(
+        SCOPE,
+        prepared.session_ref,
+        (UserMessage(content=(TextPart(text="first"),)),),
+        key="first",
+    )
+    assert first.turn_id is not None
+    wire.events.pop()  # The root is still running when the saved send returns.
+    offers = []
+
+    def handle(call):
+        if call.url.path.endswith("/input"):
+            body = json.loads(call.content)
+            offers.append(body)
+            return httpx.Response(202, json={"input_id": body["input_id"], "state": "delivered"})
+        return None
+
+    wire.intercept = handle
+
+    class Persistence:
+        async def mutate(self, session, kind, payload, call, response, status):
+            return first
+
+        async def record(self, session, event, *, source_key=None):
+            return None
+
+    async def baseline(session, roots, after):
+        return (), True, 0
+
+    io = SelfHostedTurnIO(
+        prepared.backend,
+        SCOPE,
+        prepared.session_ref,
+        persistence=Persistence(),
+        baseline_loader=baseline,
+    )
+    reply = steering.begin()
+    assert steering.bind("ann", prepared.session_ref.id) is reply
+
+    def recover() -> asyncio.Task[str | None] | None:
+        task = reply.offer("ann", "follow-up", "follow-up")
+        assert task is not None
+        return task
+
+    reply.on_open = recover
+    await io.send([{"type": "user.message", "content": [{"type": "text", "text": "first"}]}])
+    await reply.wait_recovery()
+    assert io._root == first.turn_id
+    assert [offer["input_id"] for offer in offers] == ["follow-up"]
+
+
+@pytest.mark.parametrize("offer_key", ["follow-up", "channel:123.45"])
+async def test_a_fresh_driver_and_host_replay_taken_input_without_offer_maps(composed, offer_key):
+    from daimon.core.dm_debounce import DmBurst
+    from daimon.core.turn import selfhosted_state
+    from daimon.core.turn.hosted_io import SelfHostedTurnIO
+    from daimon.core.turn.thread_queue import HeldThreads, ThreadQueue
+    from mux.contracts.actions import UserMessage
+    from mux.contracts.events import TextPart, UserMessagePayload
+    from mux.drivers.selfhosted import steer_input_id
+
+    request, wire, store, _ = composed
+    wire.capabilities = ["steer", "open_events"]
+    prepared = await prepare_selfhosted(request)
+    input_id = steer_input_id(prepared.session_ref, offer_key)
+    first = await prepared.backend.events.send(
+        SCOPE, prepared.session_ref, (UserMessage(content=(TextPart(text="first"),)),), key="first"
+    )
+    assert first.turn_id is not None
+    wire.events.pop()
+
+    def handle(call):
+        if call.url.path.endswith("/input"):
+            body = json.loads(call.content)
+            wire.events.append(
+                dict(
+                    seq=len(wire.events) + 1,
+                    session_id=prepared.session_ref.id,
+                    turn_id=first.turn_id,
+                    at=datetime.now(UTC).isoformat(),
+                    type="user_input",
+                    data={"input_id": body["input_id"]},
+                )
+            )
+            return httpx.Response(202, json={"input_id": body["input_id"], "state": "queued"})
+        return None
+
+    wire.intercept = handle
+    receipt = await prepared.backend.events.send(
+        SCOPE,
+        prepared.session_ref,
+        (UserMessage(content=(TextPart(text="follow-up"),), mode="steer"),),
+        key=offer_key,
+        expected_turn=first.turn_id,
+    )
+    assert receipt.status == "queued"
+    runtime = selfhosted_host.runtime_for(request.deps.turn_runtimes[PROFILE], REVISION)
+    binding = prepared.backend.events._c.binding(SCOPE, prepared.session_ref)
+    fresh_driver = selfhosted_host.driver(runtime, REVISION, SCOPE, binding, store=store)
+    assert fresh_driver.events.steer_key(prepared.session_ref, input_id) is None
+    fallback = selfhosted_state.message_event(
+        prepared.session_ref,
+        UserMessage(content=(TextPart(text="follow-up"),), mode="steer"),
+        "steer:" + input_id,
+        cursor=None,
+    )
+    recorded = {fallback.id: fallback}
+
+    class Store:
+        async def read_events(self, session_id, *, after=-1, limit=1000):
+            assert session_id == prepared.session_ref.id
+            return [event for event in recorded.values() if event.sequence > after][:limit]
+
+    class Persistence:
+        store = Store()
+
+        async def record(self, session, event, *, source_key=None):
+            recorded.setdefault(source_key, event)
+
+    async def baseline(session, roots, after):
+        return (), True, 0
+
+    async def queued_text(session, key):
+        assert session == prepared.session_ref and key == input_id
+        return offer_key, "follow-up"
+
+    fresh_host = SelfHostedTurnIO(
+        fresh_driver,
+        SCOPE,
+        prepared.session_ref,
+        persistence=Persistence(),
+        root_turn_id=first.turn_id,
+        baseline_loader=baseline,
+        steer_text=queued_text,
+    )
+    assert fresh_host._steer_messages == {}
+    assert not any(event.type == "native.daimon.steer_taken" for event in recorded.values())
+    replayed = await fresh_host.replay()
+    (marker,) = [event for event in recorded.values() if event.type == "native.daimon.steer_taken"]
+    assert marker.payload == {"key": offer_key, "input_id": input_id}
+    assert marker.native.cursor == str(wire.events[-1]["seq"])
+    (taken_input,) = [event for event in recorded.values() if event.type == "user.message"]
+    assert [
+        part.text for part in UserMessagePayload.model_validate(taken_input.payload).content
+    ] == ["follow-up"]
+    assert [
+        part.text for event in replayed if event.type == "user.message" for part in event.content
+    ] == ["follow-up"]
+    assert await fresh_host._recorded_taken(offer_key)
+
+    held = HeldThreads[str]()
+    held.start_turn("thread")
+    running_reply = held.reply_for("thread")
+    assert running_reply is not None
+    running_reply.recorded = fresh_host._recorded_taken
+
+    def start_thread(key: str) -> None:
+        held.start_turn(key)
+        reply = held.reply_for(key)
+        assert reply is not None
+        reply.recorded = fresh_host._recorded_taken
+
+    queue = ThreadQueue[str, tuple[str, str]](held, {}, start_turn=start_thread)
+    queue.enqueue("thread", (offer_key, "follow-up"))
+    thread_replies = []
+
+    async def thread_run(item):
+        thread_replies.append(item)
+
+    async def finished(items):
+        assert items == [(offer_key, "follow-up")]
+
+    await queue.drain(
+        "thread",
+        compose=lambda items: items,
+        run=thread_run,
+        steered=(lambda item: item[0], finished),
+    )
+    assert thread_replies == [], "the first drain after a running turn checks its journal"
+
+    burst = DmBurst(("first", "first"), lambda item: item[1], lambda item: item[0])
+    burst.add((offer_key, "follow-up"))
+    dm_replies = []
+
+    async def dm_run(items):
+        assert burst.reply is not None
+        burst.reply.recorded = fresh_host._recorded_taken
+        dm_replies.extend(items)
+
+    async def react(item, on):
+        pass
+
+    await burst.answer(0, react, dm_run, finished)
+    assert dm_replies == [("first", "first")]
+
+
 async def test_replay_pages_past_five_thousand_records_in_one_turn(composed, monkeypatch):
     from daimon.core.turn.hosted_io import SelfHostedTurnIO
     from daimon.core.turn.reducers import apply
