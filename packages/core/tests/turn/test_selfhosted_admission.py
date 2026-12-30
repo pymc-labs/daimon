@@ -28,6 +28,7 @@ from daimon.testing.turn_fakes import deps_for_pinned_mux
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.profiles.selfhosted import LOOP
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+from mux.testing.drivers.anthropic.ma_models import EMPTY_CLOUD_CONFIG
 
 from ..stores.test_selfhosted_resources import agent_spec, environment_spec, scope
 
@@ -410,15 +411,20 @@ async def test_a_converted_agents_first_turn_makes_its_environment_record(
     await db_session.commit()
     authorized = scope(str(tenant.id), str(account.id))
     await SelfHostedAgents(db_session_factory).create(authorized, agent_spec(), key="agent")
-    at_anthropic = ma_environment(id="env_ws", name="default", tenant_id=tenant.id)
-    assert at_anthropic.config.type == "cloud"
-    if network == "limited":
-        at_anthropic.config.networking = BetaLimitedNetwork(
-            type="limited",
-            allowed_hosts=["example.com"],
-            allow_mcp_servers=False,
-            allow_package_managers=False,
-        )
+    limited = BetaLimitedNetwork(
+        type="limited",
+        allowed_hosts=["example.com"],
+        allow_mcp_servers=False,
+        allow_package_managers=False,
+    )
+    at_anthropic = ma_environment(
+        id="env_ws",
+        name="default",
+        tenant_id=tenant.id,
+        config=EMPTY_CLOUD_CONFIG.model_copy(
+            update={"networking": limited} if network == "limited" else {}
+        ),
+    )
     router = MARouter()
     router.add_environment_list(at_anthropic)
     router.add_environment(at_anthropic)

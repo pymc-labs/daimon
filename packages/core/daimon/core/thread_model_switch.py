@@ -37,7 +37,12 @@ from daimon.core.model_switch import (
     current_model,
     refusal_of,
 )
-from daimon.core.models_catalog import catalog_model, list_model_choices
+from daimon.core.models_catalog import (
+    ModelChoice,
+    catalog_model,
+    list_model_choices,
+    names_to_pick,
+)
 from daimon.core.roster import load_roster
 from daimon.core.stores import security_audit
 from daimon.core.stores.thread_models import (
@@ -290,13 +295,31 @@ async def helper_model(
     try:
         shown, _runs = await _gated(pick, pick_value(model))
     except (AgentBackendRefused, BackendUnsupported, AgentEditError) as error:
-        return refusal_of(error, admin=admin).line
+        refused = refusal_of(error, admin=admin)
+        if refused.reason == "model_not_selectable" and (open_ := await _helper_choices(pick)):
+            return f"That model isn't available. Name another: {names_to_pick(open_)}."
+        return refused.line
     except AmbiguousModel as error:
         return str(error)  # Lists the models it could mean.
     chosen = shown.model
     if chosen.provider == DEFAULT_BACKEND and pick.ma_agent_id.startswith(DAIMON_ID_PREFIXES):
         return HELPER_NOT_ON_CLAUDE
     return HelperModel(value=f"{chosen.provider}:{chosen.id}", label=shown.label)
+
+
+async def _helper_choices(pick: ThreadPick) -> list[ModelChoice]:
+    """The models `helper_model` allows this person for a helper of `pick`'s agent."""
+    choices = await thread_model_picker(pick)
+    revision = await pick.service.current(pick.agent)
+    before = revision.backend if revision is not None and revision.backend else DEFAULT_BACKEND
+    anywhere = pick.service.enabled and await may_pick_provider(pick)
+    record = pick.ma_agent_id.startswith(DAIMON_ID_PREFIXES)
+    return [
+        choice
+        for choice in choices.choices
+        if (anywhere or choice.provider == before)
+        and not (record and choice.provider == DEFAULT_BACKEND)
+    ]
 
 
 async def pick_helper_model(

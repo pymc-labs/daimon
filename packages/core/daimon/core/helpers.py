@@ -60,7 +60,14 @@ from daimon.core.confirmation import ConfirmationHook
 from daimon.core.context_prompt import TurnContext
 from daimon.core.errors import UserFacingError
 from daimon.core.helper_folder import clean_path, folder_commands, one_file
-from daimon.core.helper_spend import UNPRICED, HelperBudget, HelperPrice, helper_price
+from daimon.core.helper_spend import (
+    BUDGET_SPENT,
+    UNPRICED,
+    HelperBudget,
+    HelperPrice,
+    LimitedSession,
+    helper_price,
+)
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.media.filenames import sanitize_title
 from daimon.core.media.files import WorkspaceFile
@@ -764,7 +771,7 @@ class _Desk:
     async def _run(self, ask: HelperAskRow, cancel: asyncio.Event, lane: str | None) -> Answered:
         """One ask as a turn of the helper. It runs in the asking turn's slot, which
         waits meanwhile; taking a slot of its own could wait on the asking turn."""
-        from daimon.core.turn.admission import admit_helper, backend_facts
+        from daimon.core.turn.admission import admit_helper, backend_facts, running_on
         from daimon.core.turn.prepare import bind_session
         from daimon.core.turn.run import run_prepared_turn
         from daimon.core.turn_origin import render_turn_origin, turn_origin
@@ -773,15 +780,18 @@ class _Desk:
         temporary, setup = _is_temporary(ask.conversation), ask.setup
         if temporary and setup is None:
             setup = HelperSetup()  # Never without limits.
+        assert self.admission is not None, "a served turn keeps its admission"
         if ask.lane is None and self.maker is None:
-            assert self.admission is not None, "a served turn keeps its admission"
             self.maker = await helper_maker(deps, self.admission, since=asking.created_at)
         call = HelperCall(
             target=HelperTarget(ma_agent_id=ask.helper_agent_id, name=ask.helper_name),
             thread_key=self._thread_key(ask),
             asked_by=asking.responder_ma_agent_id,
+            asked_on=running_on(self.admission)["provider"],
             setup=setup,
             maker=self.maker if ask.lane is None else None,
+            asking=self.admission.agent,
+            money=self.budget.left(),
         )
         admission = await admit_helper(deps, request, call, now=datetime.now(UTC))
         if ask.lane is None and admission.limits is not None:
@@ -814,6 +824,7 @@ class _Desk:
             reuse_existing=True,
             deadline=self.deadline,
         )
+        limited = await LimitedSession.of(deps, prepared)
         async with turn_origin(
             deps.sessionmaker,
             tenant_id=request.tenant_id,
@@ -871,6 +882,7 @@ class _Desk:
                     fresh.set()
                 return counted()
 
+            ended_in = prepared.ma_session_id
             try:
                 outcome = await run_prepared_turn(
                     deps,
@@ -896,14 +908,23 @@ class _Desk:
                 )
                 # Some providers report what a turn used only after its last render.
                 runs[-1].see(outcome.state)
+                ended_in = outcome.ma_session_id
             finally:
                 # Also when the turn raised, and for a session that was replaced.
                 if price is not None:
+                    own = Decimal(0)
                     for run in runs:
                         cost = price.cost(run.seen, ended=True)
                         self.count(ask.conversation, run, cost, ended=True)
+                        own += cost
+                    if limited is not None:
+                        copies = await limited.cost(ended_in) - own
+                        self.count(ask.conversation, limited, copies, ended=True)
         if cancel.is_set():
             return "stopped", f"{ask.helper_name} was stopped before it finished."
+        stop = outcome.state.stop_reason
+        if stop is not None and str(stop.type) == "budget_reached":
+            return "failed", BUDGET_SPENT
         if outcome.state.error is not None:
             log.warning("helpers.turn_errored", kind=outcome.state.error.kind)
             return "failed", f"{ask.helper_name} stopped with an error before it answered."

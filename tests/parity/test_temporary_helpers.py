@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import re
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -18,18 +19,23 @@ from typing import Any
 import httpx
 import pytest
 from anthropic.types.beta import (
+    BetaLimitedNetwork,
     BetaManagedAgentsAnthropicSkill,
     BetaManagedAgentsMCPServerURLDefinition,
 )
 from daimon.core.anthropic_guard import guard_selfhosted_channel
+from daimon.core.capability_tools import ISOLATED_AGENT_TOOLS
+from daimon.core.config import AnthropicSettings
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.scope import HelperTarget
+from daimon.core.stores import connection_moves
 from daimon.core.stores.agent_files import put_agent_file
 from daimon.core.stores.domain import HelperSetup, helper_thread_key
 from daimon.core.temporary_helpers import (
     SANDBOX_TOOLS,
     TEMPORARY_PROMPT,
+    TOOL_REFUSED,
     HelperMaker,
     HelperRefused,
 )
@@ -42,8 +48,9 @@ from daimon.core.turn.run import RunOutcome, run_prepared_turn
 from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.turn_fakes import RecordingLifecycle, recovery_lifecycle, reseed_user_message
 from mux.testing.drivers.anthropic.ma import MARouter
+from mux.testing.drivers.anthropic.ma_models import EMPTY_CLOUD_CONFIG
 from mux.testing.fake_model_server import say
-from pydantic import TypeAdapter
+from pydantic import SecretStr, TypeAdapter
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -115,11 +122,13 @@ class Team:
         return self.moves.claude.calls, self.moves.openai.requests, self.gemini.calls, self.turns
 
     def serve(self, daimon_url: str) -> None:
-        """Claude's API answers with the agent as it stands, Daimon's server at `daimon_url`."""
+        """Claude's API answers with the agent and environment as they stand, Daimon's server at
+        `daimon_url`."""
         agent, served = self.moves.claude.agent, MARouter()
         agent.mcp_servers[0].url = daimon_url
         served.add_agent_list(agent)
         served.add_agent(agent)
+        served.add_environment(self.moves.claude.environment)
         self.moves.claude.router.routes[:0] = served.routes
 
     async def harness(self, request: Request, call_next: CallNext) -> Response:
@@ -138,8 +147,8 @@ class Team:
         if to != A:
             self.serve(DAIMON)
             mcp = e2e.deps.mcp.model_copy(update={"public_url": DAIMON})
-            e2e.deps = replace(e2e.deps, mcp=mcp, public_url=DAIMON)
             moves.settings = moves.settings.model_copy(update={"mcp": mcp})
+            e2e.deps = replace(e2e.deps, mcp=mcp, public_url=DAIMON, settings=moves.settings)
         made = None
         if setup is None:
             await moves.choose("thread pick", to)
@@ -184,6 +193,7 @@ class Team:
             target=HelperTarget(ma_agent_id=asking.agent.id, name="helper"),
             thread_key=key,
             asked_by=asking.agent.id,
+            asked_on=CLAUDE[0],
             setup=made,
             maker=maker,
         )
@@ -248,6 +258,10 @@ async def team(moves: Moves, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[T
 
     monkeypatch.setattr(httpx.AsyncClient, "__init__", offline)
     agent, e2e = moves.claude.agent, moves.e2e
+    moves.settings = moves.settings.model_copy(
+        update={"anthropic": AnthropicSettings(api_key=SecretStr("offline"))}
+    )
+    e2e.deps = replace(e2e.deps, settings=moves.settings)
     agent.system = "ASKERS-PROMPT"
     agent.skills = [BetaManagedAgentsAnthropicSkill(type="anthropic", skill_id="pdf", version="1")]
     agent.mcp_servers.append(
@@ -262,6 +276,8 @@ async def team(moves: Moves, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[T
         )
     ]
     async with e2e.sessionmaker.begin() as db:
+        # The agent still lists an outside server itself: its workspace hasn't moved them yet.
+        await connection_moves.hold(db, tenant_id=e2e.tenant_id)
         await put_agent_file(
             db,
             tenant_id=e2e.tenant_id,
@@ -325,6 +341,11 @@ def _off(sent: str) -> set[str]:
 async def test_a_temporary_helper_sends_nothing_of_the_asking_agents_it_was_not_given(
     team: Team, to: Choice
 ) -> None:
+    if to == A:
+        # An agent on Claude can't itself answer there while it lists an outside server.
+        agent = team.moves.claude.agent
+        agent.mcp_servers, agent.tools = agent.mcp_servers[:1], agent.tools[:2]
+        team.serve(agent.mcp_servers[0].url)
     _, saved = await team.ask(to)
     missing = [mark for mark in (*THEIRS[to], NAMED[to]) if mark not in saved]
     assert not missing, f"the asking agent itself must show what is looked for: {missing}"
@@ -343,6 +364,15 @@ async def test_a_temporary_helper_sends_nothing_of_the_asking_agents_it_was_not_
     assert not _carried(to, reused), "a reused session must not bring anything back"
 
 
+async def test_a_server_the_harness_cannot_reach_refuses_the_helper_before_anything_is_sent(
+    team: Team,
+) -> None:
+    """An outside server the asking agent still lists itself is not one of the harness's own."""
+    with pytest.raises(HelperRefused, match=TOOL_REFUSED):
+        await team.ask(A, ("notes", "daimon-mcp"))
+    assert not team.turns and not team.moves.e2e.gateway.requests
+
+
 @BACKENDS
 async def test_an_agent_whose_maker_passes_on_a_connector_but_not_daimons_server_runs(
     team: Team, to: Choice
@@ -359,6 +389,25 @@ async def test_an_agent_whose_maker_passes_on_a_connector_but_not_daimons_server
         # Only Claude calls a connector itself. Elsewhere Daimon's server would, so it has none.
         if turn == 0:
             assert ("notes.example" in sent) == (to == CLAUDE)
+
+
+@BACKENDS
+async def test_an_agent_whose_maker_passes_on_shared_connections_alone_gets_only_their_tools(
+    team: Team, to: Choice
+) -> None:
+    maker = HelperMaker(
+        since=datetime(2000, 1, 1, tzinfo=UTC),
+        server_urls=frozenset(),
+        builtins=SANDBOX_TOOLS,
+        daimon_tools=False,
+        connections=True,
+    )
+    _, sent = await team.ask(to, maker=maker)
+    assert NAMED[to] in sent and 'use_tool"' in sent
+    assert MEMORY not in sent and 'search_tools"' not in sent
+    if to in (OPENAI, GEMINI):
+        [listed] = {*re.findall(r'\[[^][]*"use_tool"[^][]*\]', sent)}
+        assert set(json.loads(listed)) <= ISOLATED_AGENT_TOOLS
 
 
 @BACKENDS
@@ -407,3 +456,63 @@ async def test_an_agent_made_this_turn_keeps_its_prompt_and_only_its_makers_tool
         elif to in (GEMINI, A):
             assert SANDBOX[to] not in sent, "a maker with bash off must not hand it on"
         assert TEMPORARY_PROMPT not in sent, "it keeps its own instructions"
+
+
+HOSTS: dict[str, list[str] | None] = {
+    "open": None,
+    "some hosts": ["docs.example"],
+    "no hosts": [],
+    "100 hosts": [f"h{i}.example" for i in range(100)],
+}
+
+
+@pytest.mark.parametrize("made", [False, True], ids=["temporary", "made in the turn"])
+@pytest.mark.parametrize("allowed", HOSTS.values(), ids=HOSTS)
+@BACKENDS
+async def test_a_helper_on_another_provider_keeps_its_places_network_limit(
+    team: Team, to: Choice, allowed: list[str] | None, made: bool
+) -> None:
+    """Claude runs it in the place's own environment. Elsewhere a sandbox is made for it."""
+    if allowed is not None:
+        # As the web page saves one: no other provider has these two permissions.
+        team.moves.claude.environment.config = EMPTY_CLOUD_CONFIG.model_copy(
+            update={
+                "networking": BetaLimitedNetwork(
+                    type="limited",
+                    allowed_hosts=allowed,
+                    allow_mcp_servers=True,
+                    allow_package_managers=True,
+                )
+            }
+        )
+    maker = HelperMaker(
+        since=datetime(2000, 1, 1, tzinfo=UTC),
+        server_urls=frozenset(),
+        builtins=SANDBOX_TOOLS,
+        daimon_tools=False,
+    )
+    team.serve(DAIMON)
+    helper: dict[str, Any] = {"maker": maker} if made else {"setup": ()}
+    # OpenAI holds 100 hosts, and Daimon's own is one more. The team's server holds no limit.
+    unheld = {A: allowed is not None, OPENAI: len(allowed or []) == 100}
+    if unheld.get(to):
+        with pytest.raises(HelperRefused, match="limits the network.*Name another model"):
+            await team.ask(to, **helper)
+        return
+    sent = [(await team.ask(to, **helper))[1] for _ in range(2)]
+    if to == CLAUDE:
+        assert _created(sent[0])["environment_id"] == team.moves.claude.environment.id
+    if to not in (OPENAI, GEMINI):
+        return
+    # Daimon's own host serves the shared folder.
+    hosts = None if allowed is None else [*allowed, httpx.URL(DAIMON).host]
+    if to == OPENAI:
+        [made_in] = re.findall(r'"environment_template_id":"native-template-?(\d*)"', "".join(sent))
+        network = team.moves.sandboxes.specs[int(made_in or 1) - 1].network
+        assert (list(network.allowed_hosts) if network else None) == hosts, network
+        return
+    # Its workspace is made with the first job and reused by name after that.
+    lists = re.findall(r'"allowlist":(\[.*?\])', "".join(sent))
+    found = [[entry["domain"] for entry in json.loads(one)] for one in lists]
+    assert found == ([] if hosts is None else [hosts] * len(found)), found
+    assert bool(found) == (hosts is not None) and '"environment":"workspace"' in sent[1]

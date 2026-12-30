@@ -202,7 +202,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
     if isolated and not agent_origin:
         raise AdmissionDenied(reason="backend_unsupported")
     # Only servers read the reply's MCP credential, so one with none of them mints none.
-    serverless = isolated or (limits is not None and not limits.servers)
+    serverless = isolated or (limits is not None and DAIMON_SERVER_NAME not in limits.servers)
     tariff = SelfhostedTariff.offered(turn.model, setup)
     searches = tariff.abilities().web_search and claude_searches(
         [tool.model_dump(mode="json") for tool in request.admission.agent.tools],

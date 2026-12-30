@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
+from decimal import Decimal
 from secrets import token_hex
 from typing import cast
 
@@ -51,6 +52,12 @@ def sdk_session(record: Session) -> BetaManagedAgentsSession:
     # Match the SDK response parser's permissive construction, including
     # partial resource records and unknown fields, at this temporary M0 edge.
     return construct_type_unchecked(value=record.native, type_=BetaManagedAgentsSession)
+
+
+def session_budget(usd: Decimal) -> dict[str, JsonValue]:
+    """Claude's own limit on what a session costs at list price; a cent at least."""
+    cents = max(1, int(usd * 100))
+    return {"type": "limit", "max_list_cost": {"amount": str(cents), "currency": "USD"}}
 
 
 async def create_session_record(
@@ -188,7 +195,8 @@ async def update_session_record(
     scope: Scope,
     agent_id: str,
     revision: Revision,
-    agent: BetaManagedAgentsSessionAgentUpdateParam,
+    agent: BetaManagedAgentsSessionAgentUpdateParam | None = None,
+    budget: Mapping[str, JsonValue] | None = None,
 ) -> None:
     backend = managed_agents(
         client, scope=scope, resources=frozenset({("session", session_id), ("agent", agent_id)})
@@ -201,7 +209,10 @@ async def update_session_record(
             "anthropic.session_update": ExtensionConfig(
                 namespace="anthropic.session_update",
                 version=1,
-                value={"agent": cast(JsonValue, dict(agent))},
+                value={
+                    **({} if agent is None else {"agent": cast(JsonValue, dict(agent))}),
+                    **({} if budget is None else {"budget": dict(budget)}),
+                },
             )
         },
     )

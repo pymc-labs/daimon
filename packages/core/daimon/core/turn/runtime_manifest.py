@@ -54,6 +54,7 @@ from daimon.core.temporary_helpers import (
     carries_named,
     narrowed_source,
     narrowed_target,
+    refuse_open_network,
 )
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.admission import Admission
@@ -2388,6 +2389,8 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
         if limits.bare and not carries_named(target, limits):
             # It reached here with a tool this provider can't give: never lost in silence.
             raise HelperRefused(TOOL_REFUSED)
+        if limits.environment is not None and not _sandbox_is_ours(request, source, target):
+            refuse_open_network(limits, revision.backend)
     # A record runs a counterpart built from its representation, as a switched source does.
     retain_native = (
         not owned
@@ -2398,7 +2401,8 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
     )
     missing = (
         frozenset[str]()
-        # What a limited helper goes without is left out on purpose.
+        # `preview_source_drops` judged a limited helper whole, by this rule; what it goes
+        # without since then, its limits left out on purpose.
         if runs_itself or limits is not None
         else classify_source_obligations(
             source,
@@ -2417,6 +2421,23 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
     if missing:
         raise UnsupportedCapability(tuple(sorted(missing)), revision.profile)
     return replace(request, source=source, target_spec=target)
+
+
+def _sandbox_is_ours(
+    request: ProviderPreparationRequest, source: BackendAgent, target: AgentSpec
+) -> bool:
+    """Whether the sandbox `target` runs in is set up as its representation asks: not one the
+    operator set up at OpenAI, which serves as it is. The harness never is."""
+    from daimon.core.turn.unattended import shell_always_on
+
+    profile = get_profile(backend_profile(target.model.provider))
+    represented = represented_source(source, target)
+    if profile.profile_id == LOOP.profile_id:
+        return False
+    if shell_always_on(profile.profile_id):
+        return represented is not None and not manifest_has_row(request)
+    runs = any(tool.name == profile.execution_tool for tool in target.tools or ())
+    return not runs or represented is not None and represented.provider_execution
 
 
 async def read_preparation_counterpart(

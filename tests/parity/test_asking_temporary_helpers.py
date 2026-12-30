@@ -14,13 +14,17 @@ from collections import defaultdict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
 
 import httpx
 import pytest
-from anthropic.types.beta import BetaManagedAgentsAgentReference, BetaManagedAgentsMultiagent
+from anthropic.types.beta import (
+    BetaManagedAgentsAgent,
+    BetaManagedAgentsAgentReference,
+    BetaManagedAgentsMultiagent,
+)
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import helpers as tool
 from daimon.adapters.mcp.tools._session_gate import session_card_gap
@@ -28,6 +32,7 @@ from daimon.adapters.mcp.tools.agents import _fork_agent_impl  # pyright: ignore
 from daimon.core import helpers, output_delivery
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.authz import Subject
+from daimon.core.capability_tools import ISOLATED_AGENT_TOOLS
 from daimon.core.channel_backend import record_born_backend
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.defaults.owned import owned_scope
@@ -63,7 +68,7 @@ from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent
 from fastmcp.exceptions import ToolError
 from mux.contracts.ids import ModelRef, Provider
-from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
+from mux.contracts.resources import AgentPatch, AgentSpec, MCPConnection, ToolSpec
 from mux.testing.drivers.anthropic.ma import MARouter, NotHandled
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
 from mux.testing.fake_model_server import say
@@ -82,6 +87,7 @@ pytestmark = pytest.mark.usefixtures("provider_keys")
 GATED = "delete_post"
 """Waits for the person's Approve on every turn."""
 EXTRA = "https://extra.example/mcp"
+CONNECTIONS_ONLY = "connections only"
 LONG_AGO = datetime(2000, 1, 1, tzinfo=UTC)
 
 
@@ -217,16 +223,23 @@ class Turn:
         )
 
 
+def _host(team: Team) -> None:
+    """Daimon's server at a public address, as every provider but a self-hosted one needs it."""
+    moves, e2e = team.moves, team.moves.e2e
+    if str(e2e.deps.mcp.public_url) != DAIMON:
+        team.serve(DAIMON)
+        mcp = e2e.deps.mcp.model_copy(update={"public_url": DAIMON})
+        moves.settings = moves.settings.model_copy(update={"mcp": mcp})
+        e2e.deps = replace(e2e.deps, mcp=mcp, public_url=DAIMON, settings=moves.settings)
+
+
 @asynccontextmanager
 async def _asking(
     team: Team, *, role: Role = Role.ADMIN, hosted: bool = True, confirm: Any = None
 ) -> AsyncIterator[Turn]:
     moves, e2e = team.moves, team.moves.e2e
-    if hosted and str(e2e.deps.mcp.public_url) != DAIMON:
-        team.serve(DAIMON)
-        mcp = e2e.deps.mcp.model_copy(update={"public_url": DAIMON})
-        e2e.deps = replace(e2e.deps, mcp=mcp, public_url=DAIMON)
-        moves.settings = moves.settings.model_copy(update={"mcp": mcp})
+    if hosted:
+        _host(team)
     admission = await admit(
         e2e.deps,
         origin="chat",
@@ -296,7 +309,9 @@ def fast_polls(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(output_delivery, "_MIN_SETTLE_S", 0.01)
 
 
-async def _hire(team: Team, agent_id: str, name: str, *, made: datetime) -> None:
+async def _hire(
+    team: Team, agent_id: str, name: str, *, made: datetime, leads_itself: bool = False
+) -> BetaManagedAgentsAgent:
     """Another agent of the person's, made at `made`, with Daimon's server and one of its own."""
     wire, e2e = team.moves.claude, team.moves.e2e
     urls = {"daimon-mcp": str(e2e.deps.mcp.public_url), "extra": EXTRA}
@@ -312,6 +327,9 @@ async def _hire(team: Team, agent_id: str, name: str, *, made: datetime) -> None
         ],
         created_at=made,
     )
+    if leads_itself:
+        own = BetaManagedAgentsAgentReference(id=agent_id, type="agent", version=agent.version)
+        agent.multiagent = BetaManagedAgentsMultiagent(type="coordinator", agents=[own])
     helper, served = wire.agent, MARouter()
 
     def create(call: httpx.Request, match: re.Match[str]) -> httpx.Response:
@@ -328,14 +346,53 @@ async def _hire(team: Team, agent_id: str, name: str, *, made: datetime) -> None
     served.add_agent(agent)
     served.add("POST", r"/v1/sessions", create)
     wire.router.routes[:0] = served.routes
+    await _own(team, agent.id)
+    return agent
+
+
+async def _own(team: Team, agent_id: str) -> None:
+    """The person owns the agent, so they may use it."""
+    e2e = team.moves.e2e
     async with e2e.sessionmaker.begin() as db:
         await agent_owners.set_owner(
             db,
             tenant_id=e2e.tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=e2e.tenant_id, ma_agent_id=agent.id),
+            agent_id=derive_agent_uuid(tenant_id=e2e.tenant_id, ma_agent_id=agent_id),
             owner_account_id=e2e.account_id,
             source="created",
         )
+
+
+def _changed(
+    team: Team, agent: BetaManagedAgentsAgent, at: datetime, *, unread: bool = False, **to: Any
+) -> None:
+    """`agent`, a record of Claude's, saved again at `at` with `to`; its last version stays."""
+    was, served = agent.model_dump(mode="json"), MARouter()
+    for name, value in {**to, "version": agent.version + 1, "updated_at": at}.items():
+        setattr(agent, name, value)
+    now = agent.model_dump(mode="json")
+
+    def version(call: httpx.Request, _: re.Match[str]) -> httpx.Response:
+        if call.url.params.get("version") != str(was["version"]):
+            return httpx.Response(200, json=now)
+        if unread:
+            return httpx.Response(404, json={"error": {"type": "not_found_error", "message": ""}})
+        return httpx.Response(200, json=was)
+
+    served.add("GET", rf"/v1/agents/{agent.id}", version)
+    team.moves.claude.router.routes[:0] = served.routes
+
+
+def _builtins(agent: BetaManagedAgentsAgent, *off: str) -> list[Any]:
+    """`agent`'s toolsets, with the built-in tools `off` off and the others on."""
+    tools: list[Any] = []
+    for own in agent.tools:
+        if own.type == "agent_toolset_20260401":
+            asks = _asks(own.type, "always_allow")
+            asks["configs"] = [{**asks["default_config"], "name": n, "enabled": False} for n in off]
+            own = type(own).model_validate(asks)
+        tools.append(own)
+    return tools
 
 
 async def _switch_off(team: Team, key: str) -> None:
@@ -464,12 +521,7 @@ async def test_a_helper_never_starts_with_an_earlier_turns_conversation(
 async def test_a_copy_never_starts_with_an_earlier_turns_conversation(
     team: Team, to: Choice
 ) -> None:
-    agent = team.moves.claude.agent
-    agent.multiagent = BetaManagedAgentsMultiagent(
-        type="coordinator",
-        agents=[BetaManagedAgentsAgentReference(id=agent.id, type="agent", version=agent.version)],
-    )
-    team.serve(DAIMON)
+    _leads_itself(team)
     await team.moves.choose("setting", to)
     await _two_turns(team, "self", hosted=True)
 
@@ -499,7 +551,7 @@ async def test_a_helper_asked_again_goes_on_even_after_it_was_stopped(team: Team
     ("role", "model", "why"),
     [
         (Role.USER, "Astra", "Only the agent's owner or an admin"),
-        (Role.ADMIN, "Nonesuch 9", "That model isn't available"),
+        (Role.ADMIN, "Nonesuch 9", "That model isn't available. Name another: Claude "),
         (Role.ADMIN, "Claude", "could mean Claude Fable 5.2, Claude Opus 5.6"),
     ],
     ids=["not-theirs", "unknown", "ambiguous"],
@@ -631,6 +683,70 @@ async def test_a_cost_openai_never_tells_counts_a_fixed_amount_and_stops_nobody(
             assert (stopped.status, stopped.reply) == ("stopped", BUDGET_SPENT)
 
 
+def _leads_itself(team: Team) -> None:
+    """The team's agent leads copies of itself, as an agent on Claude does natively."""
+    agent = team.moves.claude.agent
+    agent.multiagent = BetaManagedAgentsMultiagent(
+        type="coordinator",
+        agents=[BetaManagedAgentsAgentReference(id=agent.id, type="agent", version=agent.version)],
+    )
+    team.serve(DAIMON)
+
+
+async def test_a_helper_that_leads_copies_of_itself_is_held_by_claudes_own_limit_to_what_is_left(
+    team: Team,
+) -> None:
+    """Its copies take its settings, so its limits hold for them; what they cost shows on the
+    session alone."""
+    claude, script = team.moves.claude, Script(team.moves.claude, {"WORK": []})
+    _leads_itself(team)
+
+    async def works(turn: Turn, helper: str, cents: int, ended: str = "end_turn") -> Any:
+        """The answer of `helper`, whose session cost `cents` in all by its end."""
+        ask = await turn.ask(helper, "WORK", wait=False)
+
+        async def working() -> bool:
+            return bool(script.waiting)
+
+        assert await eventually(working), (await turn.wait(ask))[0].reply
+        [(session, answer)] = script.waiting.items()
+        claude.sessions[session]["usage"]["list_cost"]["amount"] = str(cents)
+        answer[-1]["stop_reason"] = {"type": ended}
+        script.finish(session)
+        return (await turn.wait(ask))[0]
+
+    def limits() -> list[str]:
+        return [s["budget"]["max_list_cost"]["amount"] for s in claude.sessions.values()]
+
+    async with _asking(team) as turn:
+        first = await works(turn, "new", 700)
+        assert (first.status, first.reply) == ("done", "From Claude")
+        second = await works(turn, "new", 100)
+        assert second.status == "done"
+        assert limits() == ["1000", "300"], "each starts with what is left of the turn's $10"
+        [asked] = {json.dumps(s["agent"]["tools"]) for s in claude.sessions.values()}
+        assert "mcp_toolset" not in asked, "it is narrowed as any temporary helper"
+
+        again = await works(turn, first.ask_id, 920, ended="budget_reached")
+        assert limits()[0] == "900", "the $7 it had cost and the $2 left"
+        assert (again.status, again.reply) == ("failed", BUDGET_SPENT)
+        refused = await turn.ask("new")
+        assert (refused.status, refused.reply) == ("failed", BUDGET_SPENT)
+
+
+async def test_an_agent_made_this_turn_that_leads_itself_has_claudes_own_limit_too(
+    team: Team,
+) -> None:
+    async with _asking(team) as turn:
+        await _hire(team, "agent_made", "Made", made=datetime.now(UTC), leads_itself=True)
+        assert (await turn.ask("Made")).status == "done"
+        await _hire(team, "agent_saved", "Saved", made=LONG_AGO, leads_itself=True)
+        assert (await turn.ask("Saved")).status == "done"
+    made, saved = team.moves.claude.sessions.values()
+    assert made["budget"]["max_list_cost"]["amount"] == "1000"
+    assert "budget" not in saved, "a saved agent spends as it does when it answers"
+
+
 async def test_a_cost_known_only_once_the_turn_ended_stops_the_others(team: Team) -> None:
     script = Script(team.moves.claude, {"WAIT": [], "SPEND": [_spent(18_600_000)]})
     assert team.moves.openai.usage is not None
@@ -739,6 +855,20 @@ async def _set_for_it(team: Team, key: str, value: str) -> None:
         )
 
 
+def _servers(session: dict[str, Any]) -> list[str]:
+    """The servers a Claude session was started with; Daimon's is CONNECTIONS_ONLY with no more
+    than the tools that use shared connections."""
+    kept = [server["name"] for server in session["agent"]["mcp_servers"]]
+    if "daimon-mcp" not in kept:
+        return kept
+    tools = session["agent"]["tools"]
+    [daimon] = [tool for tool in tools if tool.get("mcp_server_name") == "daimon-mcp"]
+    if daimon["default_config"]["enabled"]:
+        return kept
+    assert {tool["name"] for tool in daimon["configs"] if tool["enabled"]} == ISOLATED_AGENT_TOOLS
+    return sorted(CONNECTIONS_ONLY if name == "daimon-mcp" else name for name in kept)
+
+
 async def _made_with(team: Team, *, rules_on: bool = True) -> list[str]:
     """The servers of an agent made in the turn, whose maker has both of them."""
     agent, e2e = team.moves.claude.agent, team.moves.e2e
@@ -750,32 +880,36 @@ async def _made_with(team: Team, *, rules_on: bool = True) -> list[str]:
         answer = await turn.ask("Made")
     assert answer.status == "done", answer.reply
     [session] = team.moves.claude.sessions.values()
-    return [server["name"] for server in session["agent"]["mcp_servers"]]
+    return _servers(session)
 
 
 @pytest.mark.parametrize(
     ("limited", "left"),
     [
         ("rule on a connector's tool", ["daimon-mcp"]),
-        ("rule on a Daimon tool", ["extra"]),
+        ("rule on a Daimon tool", [CONNECTIONS_ONLY, "extra"]),
+        ("rule on the tool that uses connections", ["extra"]),
         ("rule on a connection's tool", ["extra"]),
         ("tool off in its toolset", ["daimon-mcp"]),
         ("server listed twice", ["daimon-mcp"]),
         ("feature off for it alone", ["extra"]),
-        ("must ask where others need not", ["extra"]),
-        ("may tag fewer people", ["extra"]),
+        ("must ask where others need not", [CONNECTIONS_ONLY, "extra"]),
+        ("may tag fewer people", [CONNECTIONS_ONLY, "extra"]),
         ("kept to this channel", ["extra"]),
     ],
 )
 async def test_an_agent_made_in_this_turn_goes_without_a_server_limited_for_its_maker(
     team: Team, limited: str, left: list[str]
 ) -> None:
-    """The limits sit on the maker alone, so the agent it makes would have none of them."""
+    """The limits sit on the maker alone, so the agent it makes would have none of them. Of
+    Daimon's own server, one that leaves shared connections alone leaves it those."""
     e2e, agent = team.moves.e2e, team.moves.claude.agent
     if limited == "rule on a connector's tool":
         await _rule(team, "notes/read", "ask", EXTRA, CHANNEL)
     elif limited == "rule on a Daimon tool":
         await _rule(team, f"daimon-mcp/{GATED}", "deny", DAIMON, None)
+    elif limited == "rule on the tool that uses connections":
+        await _rule(team, "daimon-mcp/use_tool", "ask", DAIMON, None)
     elif limited == "rule on a connection's tool":
         # Reached through Daimon's own tools, under the agent's rule for it.
         url = "https://crm.example/mcp"
@@ -828,7 +962,6 @@ async def test_what_does_not_limit_its_maker_alone_leaves_an_agent_made_in_this_
     # Off for everyone: by default, and without a support channel.
     await _set_for_it(team, "compute", "off")
     await _set_for_it(team, "support_feedback", "on")
-    team.moves.e2e.deps = replace(team.moves.e2e.deps, settings=team.moves.settings)
     assert await _made_with(team) == ["daimon-mcp", "extra"]
 
 
@@ -837,6 +970,31 @@ async def test_a_rule_the_deployment_does_not_apply_limits_no_agent_made_in_this
 ) -> None:
     await _rule(team, "notes/read", "deny", EXTRA, None)
     assert await _made_with(team, rules_on=False) == ["daimon-mcp", "extra"]
+
+
+@pytest.mark.parametrize(
+    ("maker", "held"), [(CLAUDE, False), (GEMINI, True)], ids=["claude", "follows-the-record"]
+)
+async def test_a_tool_its_maker_must_ask_before_using_is_not_passed_on_where_the_record_is_followed(
+    team: Team, maker: Choice, held: bool
+) -> None:
+    """The maker's own record sets it, and the agent it makes would run the tool unasked. On
+    Claude, Daimon's rules decide who is asked, for the maker as for the agent it makes."""
+    agent = team.moves.claude.agent
+    for at, name in ((1, "grep"), (0, GATED)):
+        asks = agent.tools[at].model_dump(mode="json")
+        ask = {"name": name, "enabled": True, "permission_policy": {"type": "always_ask"}}
+        asks["configs"] = [ask]
+        agent.tools[at] = type(agent.tools[at]).model_validate(asks)
+    team.serve(DAIMON)
+    if maker != CLAUDE:
+        await team.moves.choose("setting", maker)
+    async with _asking(team) as turn:
+        await _hire(team, "agent_made", "Made", made=datetime.now(UTC))
+        assert (await turn.ask("Made")).status == "done"
+    [made] = team.moves.claude.sessions.values()
+    left = ([CONNECTIONS_ONLY], SANDBOX_TOOLS) if held else (["daimon-mcp"], set())
+    assert (_servers(made), _off(made)) == left
 
 
 async def _saved_at(team: Team, at: Choice, tools: tuple[str, ...] | None) -> None:
@@ -849,7 +1007,12 @@ async def _saved_at(team: Team, at: Choice, tools: tuple[str, ...] | None) -> No
             name="Saved",
             model=ModelRef(provider=provider, id=model),
             mcp_servers=(MCPConnection(name="daimon-mcp", url=DAIMON),),
-            tools=None if tools is None else tuple(ToolSpec(name=t, kind="builtin") for t in tools),
+            tools=None
+            if tools is None
+            else tuple(
+                ToolSpec(name=t, kind="mcp_toolset" if t == "daimon-mcp" else "builtin")
+                for t in tools
+            ),
         ),
         key="saved",
     )
@@ -895,6 +1058,46 @@ async def test_a_maker_saved_at_its_provider_passes_on_the_sandbox_its_own_reply
         assert (await turn.ask("Made")).status == "done"
     [made] = team.moves.claude.sessions.values()
     assert _off(made) & SANDBOX_TOOLS == (set() if runs else SANDBOX_TOOLS)
+
+
+@pytest.mark.parametrize("at", [OPENAI, GEMINI], ids=lambda at: at[0])
+@pytest.mark.parametrize(
+    ("tools", "off_here", "searches"),
+    [
+        (None, None, True),
+        (("web_search", "daimon-mcp"), None, True),
+        ((*sorted(SANDBOX_TOOLS), "daimon-mcp"), None, False),
+        (None, "tool.web_search", False),
+    ],
+    ids=["lists-none", "lists-it", "lists-others", "off-here"],
+)
+async def test_an_agent_saved_at_its_provider_hands_on_search_when_its_own_reply_can_search(
+    team: Team, at: Choice, tools: tuple[str, ...] | None, off_here: str | None, searches: bool
+) -> None:
+    """One whose record lists no tools runs its provider's, web search among them."""
+    await _saved_at(team, at, tools)
+    if off_here is not None:
+        await _switch_off(team, off_here)
+
+    def searched() -> bool:
+        named = {OPENAI: '"type":"web_search"', GEMINI: '"google_search"'}[at]
+        sent = "".join(_sent(call) for wire in team.wires() for call in wire)
+        for wire in team.wires():
+            wire.clear()
+        return named in sent
+
+    _host(team)
+    await team.moves.e2e.reply("Hello")
+    assert searched() is searches, "its own reply"
+    async with _asking(team) as turn:
+        answer = await turn.ask("new", tools=["web_search"])
+    assert searched() is searches
+    if searches:
+        assert answer.status == "done", answer.reply
+    else:
+        assert "it can't have web_search here. A helper gets only what you can use here" in (
+            answer.reply or ""
+        )
 
 
 @pytest.mark.parametrize(("at", "listed"), [(OPENAI, "bash"), (GEMINI, "code_execution")])
@@ -1033,7 +1236,7 @@ async def test_the_model_is_picked_for_the_agent_that_asks_not_the_one_routed_he
 
 
 @pytest.mark.parametrize(("at", "listed"), [(OPENAI, "bash"), (GEMINI, "code_execution")])
-async def test_an_agent_saved_at_its_provider_makes_one_without_the_server_it_has_a_rule_on(
+async def test_an_agent_saved_at_its_provider_makes_one_with_no_more_of_the_server_it_has_a_rule_on(
     team: Team, at: Choice, listed: str
 ) -> None:
     await _saved_at(team, at, (listed,))
@@ -1047,4 +1250,123 @@ async def test_an_agent_saved_at_its_provider_makes_one_without_the_server_it_ha
         await _hire(team, "agent_made", "Made", made=datetime.now(UTC))
         assert (await turn.ask("Made")).status == "done"
     [made] = team.moves.claude.sessions.values()
-    assert [server["name"] for server in made["agent"]["mcp_servers"]] == []
+    assert _servers(made) == [CONNECTIONS_ONLY]
+
+
+@pytest.mark.parametrize(
+    ("lacks", "had_off", "change", "when", "refused"),
+    [
+        ("web_search", ("web_search",), "tools", "now", "web_search was turned on for it"),
+        ("grep", ("web_search",), "tools", "now", None),
+        ("web_search", ("web_search",), "tools", "before", None),
+        ("web_search", ("web_search",), "prompt", "now", None),
+        ("web_search", ("web_search",), "unread", "now", "what it had before can't be read"),
+        ("web_search", (), "server", "now", "extra was turned on for it"),
+    ],
+    ids=["asker lacks it", "asker has it", "before the turn", "prompt", "unread", "server"],
+)
+async def test_an_agent_given_more_during_the_turn_is_refused_what_its_asker_lacks(
+    team: Team, lacks: str, had_off: tuple[str, ...], change: str, when: str, refused: str | None
+) -> None:
+    """No one approves such a change, so an agent could give itself a way round its own limits."""
+    asker = team.moves.claude.agent
+    asker.tools = _builtins(asker, lacks)
+    async with _asking(team) as turn:
+        saved = await _hire(team, "agent_saved", "Saved", made=LONG_AGO)
+        saved.created_at = saved.updated_at = LONG_AGO
+        servers, tools = saved.mcp_servers, _builtins(saved)
+        saved.tools = _builtins(saved, *had_off)
+        if change == "server":
+            saved.mcp_servers, saved.tools = servers[:1], tools[:2]
+        to: dict[str, Any] = {"tools": tools, "mcp_servers": servers}
+        if change == "prompt":
+            to = {"system": "Be brief."}
+        at = datetime.now(UTC) if when == "now" else turn.origin.created_at - timedelta(minutes=1)
+        _changed(team, saved, at, unread=change == "unread", **to)
+        answer = await turn.ask("Saved")
+    if refused is None:
+        assert answer.status == "done", answer.reply
+        return
+    assert answer.status == "failed" and refused in answer.reply
+    assert "Ask it again once the person sends their next message." in answer.reply
+    assert not team.moves.claude.sessions
+
+
+async def test_an_agent_that_gave_itself_more_hands_on_none_of_it_this_turn(team: Team) -> None:
+    asker = team.moves.claude.agent
+    whole, asker.tools = _builtins(asker), _builtins(asker, "web_search")
+    async with _asking(team) as turn:
+        _changed(team, asker, datetime.now(UTC), tools=whole)
+        answer = await turn.ask("new", tools=["web_search"])
+        assert answer.status == "failed" and "web_search was turned on" in answer.reply
+        assert (await turn.ask("new")).status == "done", "it was given none of it"
+
+
+FIVE = ("bash", "read", "write", "edit", "glob")
+
+
+@pytest.mark.parametrize(
+    ("at", "lacks", "had", "has", "when", "refused"),
+    [
+        (OPENAI, "web_search", ("bash",), ("bash", "web_search"), "now", "web_search"),
+        (OPENAI, "web_fetch", ("bash",), ("bash", "web_search"), "now", None),
+        (OPENAI, "web_search", ("bash",), ("bash", "web_search"), "before", None),
+        (OPENAI, "web_search", ("bash",), None, "now", "web_search"),
+        (OPENAI, "web_search", None, None, "now", None),
+        # One tool stands for all six there, so the last one on brings bash too.
+        (GEMINI, "bash", FIVE, (*FIVE, "grep"), "now", "bash"),
+    ],
+    ids=["asker lacks it", "asker has it", "before the turn", "no list", "prompt", "all six"],
+)
+async def test_an_agent_of_daimons_given_more_during_the_turn_is_refused_what_its_asker_lacks(
+    team: Team,
+    at: Choice,
+    lacks: str,
+    had: tuple[str, ...] | None,
+    has: tuple[str, ...] | None,
+    when: str,
+    refused: str | None,
+) -> None:
+    e2e, asker = team.moves.e2e, team.moves.claude.agent
+    asker.tools = _builtins(asker, lacks)
+    records, scope = SelfHostedAgents(e2e.sessionmaker), owned_scope(e2e.tenant_id, None)
+
+    def listed(tools: tuple[str, ...] | None) -> tuple[ToolSpec, ...]:
+        return tuple(ToolSpec(name=name, kind="builtin") for name in tools or ())
+
+    spec = AgentSpec(
+        name="Saved", model=ModelRef(provider=cast(Provider, at[0]), id=at[1]), tools=listed(had)
+    )
+    saved = await records.create(scope, spec, key="saved")
+    await _own(team, saved.ref.id)
+    async with e2e.sessionmaker.begin() as db:
+        await record_born_backend(
+            db,
+            tenant_id=e2e.tenant_id,
+            record_id=saved.ref.id,
+            agent_name="Saved",
+            provider=cast(Provider, at[0]),
+            model=at[1],
+        )
+        await db.execute(text("UPDATE selfhosted_agents SET created_at = :at"), {"at": LONG_AGO})
+        await db.execute(
+            text("UPDATE selfhosted_agent_versions SET created_at = :at"), {"at": LONG_AGO}
+        )
+    if when == "before":
+        await records.update(
+            scope, saved.ref, AgentPatch(tools=listed(has)), expected=saved.revision, key="more"
+        )
+        async with e2e.sessionmaker.begin() as db:
+            await db.execute(
+                text("UPDATE selfhosted_agents SET updated_at = :at"), {"at": LONG_AGO}
+            )
+    async with _asking(team) as turn:
+        if when == "now":
+            patch = AgentPatch(system="Be brief.", tools=listed(has))
+            await records.update(scope, saved.ref, patch, expected=saved.revision, key="more")
+        answer = await turn.ask("Saved")
+    if refused is None:
+        assert answer.status == "done", answer.reply
+    else:
+        assert answer.status == "failed" and "turned on for it" in answer.reply, answer.reply
+        assert refused in answer.reply.partition(" was turned on")[0]

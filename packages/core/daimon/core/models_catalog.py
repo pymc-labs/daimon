@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from typing import TYPE_CHECKING, Final
 
 from daimon.core.agent_model_names import (
@@ -178,6 +178,26 @@ def list_model_choices(
     if selfhosted is None:
         return listed
     return (*listed, *(_offered_choice(model, default) for model in selfhosted.models))
+
+
+_NAMED_OF_A_PROVIDER: Final = 4
+
+
+def names_to_pick(choices: Sequence[ModelChoice]) -> str:
+    """`choices`, in catalog order, as one short list to read: each provider's strongest
+    families by their newest model, and how many more there are."""
+    newest: dict[tuple[Provider, str], str] = {}
+    for choice in choices:
+        newest.setdefault((choice.provider, re.sub(r"[\d.]+", "", choice.label)), choice.label)
+    named = [
+        name
+        for provider in PROVIDERS
+        for name in [name for (of, _), name in newest.items() if of == provider][
+            :_NAMED_OF_A_PROVIDER
+        ]
+    ]
+    rest = len(choices) - len(named)
+    return ", ".join(named) + (f" and {rest} more" if rest else "")
 
 
 def editor_models(*, offer: ModelOffer | None, priced: Collection[str]) -> list[CatalogModel]:

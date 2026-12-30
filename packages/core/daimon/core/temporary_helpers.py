@@ -12,33 +12,43 @@ import uuid
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, cast
+from urllib.parse import urlsplit
 
+from anthropic import AnthropicError
 from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.agent_create_params import Tool
+from daimon.core.capability_tools import ISOLATED_AGENT_TOOLS
+from daimon.core.connector_relay import relay_key
 from daimon.core.errors import UserFacingError
 from daimon.core.features.model_input import SessionToolset, builtin_enabled
 from daimon.core.features.registry import BUILTIN_TOOLS, FEATURES
 from daimon.core.features.resolver import ResolvedFeature, extent
 from daimon.core.features.snapshot import FeatureSnapshot
-from daimon.core.features.tool_gate import GATED_KEYS
+from daimon.core.features.tool_gate import CONNECTION_KEYS, GATED_KEYS, connections_open
+from daimon.core.finer_drops import kept_environment, sandbox_losses
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, same_mcp_url
+from daimon.core.memory_store import keeps_daimon_memory
 from daimon.core.permissions import agent_permissions
+from daimon.core.self_helpers import TURN_BUDGET_USD, is_self_roster
 from daimon.core.stores import agent_tool_rules, connections
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import BackendAgent, HelperSetup
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
+from mux.errors import ProviderError
 from mux.profiles import backend_profile, get_profile
 from mux.profiles.selfhosted import LOOP
 from pydantic import JsonValue
 
 if TYPE_CHECKING:
-    from daimon.core.turn.admission import Admission
+    from anthropic.types.beta import BetaEnvironment
+    from daimon.core.turn.admission import Admission, HelperCall
     from daimon.core.turn.deps import TurnDeps
-    from mux.contracts.resources import AgentSpec
+    from mux.contracts.resources import AgentSpec, EnvironmentSpec
 
 TEMPORARY_PROMPT: Final = (
     "You are a temporary helper for another agent, working on one job it gives you. Do exactly "
@@ -75,14 +85,23 @@ AGENT_LIMITS: Final = tuple(
 """The features that limit what an agent does with Daimon's tools when set for it alone. Each
 lists its strictest value last, or is a number."""
 
+RUN_LIMITS: Final = tuple(
+    key
+    for key, spec in FEATURES.items()
+    if "agent" in spec.tiers and spec.effect == "limit" and key not in AGENT_LIMITS
+)
+"""The limits on an agent's own runs: how long, how much history, what a model may cost a day.
+The day's cap counts the team's spending on that model whoever answers, so an agent made in the
+turn can spend there only what its maker still could."""
+
 
 class HelperRefused(UserFacingError):
     """A helper that can't run as asked, in plain words for the agent that asked."""
 
 
 COORDINATOR_REFUSED: Final = (
-    "it leads a team of agents on Claude, and that team can't be taken away for one job. "
-    "Ask a copy or a saved agent instead."
+    "it leads other agents on Claude, and they bring tools of their own that can't be taken "
+    "away for one job. Ask a copy or a saved agent instead."
 )
 FIXED_AGENT_REFUSED: Final = (
     "this channel answers with an agent set up at its model provider, and nothing can be taken "
@@ -95,6 +114,18 @@ SANDBOX_REFUSED: Final = (
     "the model it runs on always comes with a sandbox, and yours is off or cut down. "
     "Make it on another model."
 )
+NETWORK_REFUSED: Final = (
+    "this channel's environment limits the network, and that limit can't hold {where}. "
+    "Name another model."
+)
+WIDENED_REFUSED: Final = (
+    "{what} was turned on for it during this message, and you can't use {it} here yourself. "
+    "Ask it again once the person sends their next message."
+)
+UNREAD_REFUSED: Final = (
+    "it was changed during this message, and what it had before can't be read. "
+    "Ask it again once the person sends their next message."
+)
 TOOL_REFUSED: Final = "the model it would run on can't use every tool you named here."
 
 
@@ -106,6 +137,10 @@ class HelperMaker:
     server_urls: frozenset[str]
     builtins: frozenset[str]
     daimon_tools: bool
+    connections: bool = False
+    """Without Daimon's other tools, it still has the ones that use shared connections."""
+    run_limits: tuple[ResolvedFeature, ...] = ()
+    """`RUN_LIMITS` as they hold for it here."""
 
 
 @dataclass(frozen=True)
@@ -116,6 +151,16 @@ class HelperLimits:
     servers: frozenset[str]
     builtins: frozenset[str]
     bare: bool = True
+    connections_only: bool = False
+    """Of Daimon's server it keeps the tools that use shared connections, and no more."""
+    environment: EnvironmentSpec | None = None
+    """The sandbox another provider than Claude sets up where the place limits the network."""
+    asked_on: str | None = None
+    """The provider the asking agent runs on."""
+    money: Decimal = TURN_BUDGET_USD
+    """What is left of the asking turn's helper money, in US dollars."""
+    run_limits: tuple[ResolvedFeature, ...] = ()
+    """What its maker's own runs are held to."""
 
     @property
     def cut_builtins(self) -> frozenset[str]:
@@ -123,22 +168,57 @@ class HelperLimits:
 
     def narrow(self, toolset: SessionToolset) -> SessionToolset:
         daimon = DAIMON_SERVER_NAME in self.servers
+        whole = daimon and toolset.daimon_tools
+        alone = (
+            whole and self.connections_only and toolset.off_capabilities.isdisjoint(CONNECTION_KEYS)
+        )
         return replace(
             toolset,
-            daimon_tools=daimon and toolset.daimon_tools,
-            connections=daimon and toolset.connections,
+            daimon_tools=whole and not self.connections_only,
+            connections=alone or (daimon and toolset.connections),
             builtins={**toolset.builtins, **dict.fromkeys(self.cut_builtins, False)},
             env_file=False,
             repositories=False,
-            own_memory=not self.bare,
+            own_memory=not self.bare and not self.connections_only,
             servers=self.servers,
         )
 
 
+def _limited_environment(deps: TurnDeps, environment: BetaEnvironment) -> EnvironmentSpec | None:
+    """`environment`, when it limits the network, as every provider can be told of it: the hosts
+    it allows and Daimon's own, which serves the shared folder. Its other permissions (package
+    managers, MCP servers) have no counterpart elsewhere and are left out."""
+    from mux.contracts.resources import EnvironmentSpec, NetworkPolicy
+
+    config = environment.config
+    if config.type != "cloud" or config.networking.type != "limited":
+        return None
+    daimon = urlsplit(deps.mcp.app_root_url or "").hostname
+    hosts = [*config.networking.allowed_hosts]
+    if daimon and daimon not in hosts:
+        hosts.append(daimon)
+    held = config.packages
+    return EnvironmentSpec(
+        name=environment.name,
+        network=NetworkPolicy(mode="limited", allowed_hosts=tuple(hosts)),
+        packages={"system": tuple(held.apt), "python": tuple(held.pip), "npm": tuple(held.npm)},
+    )
+
+
 def helper_limits(
-    setup: HelperSetup | None, maker: HelperMaker | None, agent: BetaManagedAgentsAgent
+    deps: TurnDeps, call: HelperCall, agent: BetaManagedAgentsAgent, environment: BetaEnvironment
 ) -> HelperLimits | None:
     """The limits a helper's turn as `agent` runs under; None for a saved agent or a copy."""
+    kept = _kept_tools(call.setup, call.maker, agent)
+    if kept is None:
+        return None
+    limited = _limited_environment(deps, environment)
+    return replace(kept, environment=limited, asked_on=call.asked_on, money=call.money)
+
+
+def _kept_tools(
+    setup: HelperSetup | None, maker: HelperMaker | None, agent: BetaManagedAgentsAgent
+) -> HelperLimits | None:
     if setup is not None:
         named = frozenset(setup.tools)
         web = named.intersection(WEB_TOOLS)
@@ -150,20 +230,43 @@ def helper_limits(
         for server in agent.mcp_servers
         if any(same_mcp_url(server.url, url) for url in maker.server_urls)
     }
-    if not maker.daimon_tools:
-        kept.discard(DAIMON_SERVER_NAME)
-    elif all(server.name != DAIMON_SERVER_NAME for server in agent.mcp_servers):
-        # Providers other than Claude add Daimon's server to an agent that doesn't list it.
+    # An agent that doesn't list Daimon's server has none of it to keep, unless it is a
+    # self-hosted record: the harness adds the server to those.
+    has = keeps_daimon_memory(agent.id) or any(
+        server.name == DAIMON_SERVER_NAME for server in agent.mcp_servers
+    )
+    if has and (maker.daimon_tools or maker.connections):
         kept.add(DAIMON_SERVER_NAME)
-    return HelperLimits(servers=frozenset(kept), builtins=maker.builtins, bare=False)
+    else:
+        kept.discard(DAIMON_SERVER_NAME)
+    return HelperLimits(
+        servers=frozenset(kept),
+        builtins=maker.builtins,
+        bare=False,
+        connections_only=maker.connections and not maker.daimon_tools,
+        run_limits=maker.run_limits,
+    )
 
 
-def without_agent_features(snapshot: FeatureSnapshot) -> FeatureSnapshot:
-    """`snapshot` with everything a temporary helper goes without Off and locked."""
-    from daimon.core.features.resolver import ResolvedFeature
+def limited_features(snapshot: FeatureSnapshot, limits: HelperLimits) -> FeatureSnapshot:
+    """`snapshot` with everything a temporary helper goes without Off and locked, or with the
+    stricter of its own and its maker's run limits."""
+    if limits.bare:
+        held = {key: ResolvedFeature(key, "off", "agent", locked=True) for key in OFF_FEATURES}
+    else:
+        held = {
+            maker.key: maker
+            for maker in limits.run_limits
+            if (own := snapshot.features.get(maker.key)) is None or _tighter(maker, own)
+        }
+    return replace(snapshot, features={**snapshot.features, **held})
 
-    off = {key: ResolvedFeature(key, "off", "agent", locked=True) for key in OFF_FEATURES}
-    return replace(snapshot, features={**snapshot.features, **off})
+
+def _tighter(maker: ResolvedFeature, own: ResolvedFeature) -> bool:
+    """Whether `maker` holds a run to more than `own`. A limit nobody set may hold nothing (the
+    daily cap), so one that was set is kept over it at the same size."""
+    size = [extent(FEATURES[own.key], limit.value) for limit in (maker, own)]
+    return size[0] < size[1] or (size[0] == size[1] and own.tier == "default")
 
 
 def narrowed_target(target: AgentSpec, limits: HelperLimits) -> AgentSpec:
@@ -171,6 +274,9 @@ def narrowed_target(target: AgentSpec, limits: HelperLimits) -> AgentSpec:
     from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE
     from mux.profiles.anthropic import MULTIAGENT_NAMESPACE
 
+    if target.model.provider != DEFAULT_BACKEND and DAIMON_SERVER_NAME not in limits.servers:
+        # A connected server is reached through Daimon's there, so none comes without it.
+        limits = replace(limits, servers=frozenset())
     cut = limits.cut_builtins
     if cut & SANDBOX_TOOLS and target.model.provider not in (DEFAULT_BACKEND, LOOP.provider):
         cut |= get_profile(backend_profile(target.model.provider)).execution_tools
@@ -199,7 +305,9 @@ def narrowed_target(target: AgentSpec, limits: HelperLimits) -> AgentSpec:
     # purpose; in order, as the catalog keeps them.
     left_out = {
         "mcp": not kept["mcp_servers"],
-        "memory": limits.bare or DAIMON_SERVER_NAME not in limits.servers,
+        "memory": limits.bare
+        or limits.connections_only
+        or DAIMON_SERVER_NAME not in limits.servers,
         "skills": limits.bare,
     }
     drops = {*target.declared_drops, *(name for name, gone in left_out.items() if gone)}
@@ -211,7 +319,8 @@ def narrowed_target(target: AgentSpec, limits: HelperLimits) -> AgentSpec:
 
 def narrowed_source(source: BackendAgent, limits: HelperLimits) -> BackendAgent:
     """`source` as a provider other than Claude reads it under `limits`: its spec and each
-    translation of it, so a provider's own checks compare the helper with itself.
+    translation of it, so a provider's own checks compare the helper with itself. Where the
+    place limits the network, so does the sandbox each translation asks for.
 
     The owner's setup stays whole: consent to a move is pinned to it, not to one job.
     """
@@ -227,6 +336,11 @@ def narrowed_source(source: BackendAgent, limits: HelperLimits) -> BackendAgent:
                     update={
                         "target": narrowed_target(each.target, limits),
                         "session_skills": () if limits.bare else each.session_skills,
+                        "environment": each.environment
+                        if limits.environment is None
+                        else kept_environment(
+                            backend_profile(each.target.model.provider), limits.environment
+                        ),
                     }
                 )
                 for each in source.representations
@@ -241,6 +355,9 @@ def carries_named(target: AgentSpec, limits: HelperLimits) -> bool:
 
     servers = {server.name for server in target.mcp_servers or ()}
     if target.model.provider == LOOP.provider:
+        # The harness takes no server at Daimon's relay: that is how one a Claude agent lists
+        # itself is represented. It relays those of its own records.
+        servers = {s.name for s in target.mcp_servers or () if relay_key(s.url) is None}
         # The harness adds Daimon's server itself, and searches by its model's abilities.
         return limits.servers <= servers | {DAIMON_SERVER_NAME}
     return limits.servers <= servers and (
@@ -273,7 +390,7 @@ async def offered_tools(deps: TurnDeps, admission: Admission) -> tuple[str, ...]
     from daimon.core.features.snapshot import deployment_on
 
     agent, toolset, tools = admission.agent, admission.toolset, _tools_here(admission)
-    web = [name for name in WEB_TOOLS if builtin_enabled(cast(list[Tool], tools), name)]
+    web = [name for name in WEB_TOOLS if builtin_enabled(_reply_tools(deps, admission), name)]
     tenant_id = _tenant_of(admission)
     claude = _provider(admission) == DEFAULT_BACKEND
     hidden = await resolve_hidden_mcp_server_names(
@@ -308,7 +425,10 @@ async def tools_refusal(deps: TurnDeps, admission: Admission, tools: Collection[
     lacking = [name for name in dict.fromkeys(tools) if name not in offered]
     if lacking:
         can = ", ".join(_named(name) for name in offered) or "nothing"
-        return f"it can't have {', '.join(lacking)} here. What you can give it: {can}."
+        return (
+            f"it can't have {', '.join(lacking)} here. A helper gets only what you can use here "
+            f"yourself. What you can give it: {can}."
+        )
     # Other providers reach a connector, and read a page, through Daimon's own connection.
     riding = [name for name in tools if name not in ("web_search", DAIMON_SERVER_NAME)]
     if riding and DAIMON_SERVER_NAME not in tools and _provider(admission) != DEFAULT_BACKEND:
@@ -327,26 +447,72 @@ def _tools_here(admission: Admission) -> list[dict[str, Any]]:
 
 
 def _reply_tools(deps: TurnDeps, admission: Admission) -> list[Tool]:
-    """The toolsets `admission`'s own reply runs; a record its provider keeps may list none, and
-    then runs its host's. No tools when that can't be told."""
+    """The toolsets `admission`'s own reply runs. No tools when that can't be told."""
+    tools = _own_tools(deps, admission.agent, _tenant_of(admission)) or []
+    return cast(list[Tool], admission.toolset.apply_builtins(tools))
+
+
+def _own_tools(
+    deps: TurnDeps, agent: BetaManagedAgentsAgent, tenant_id: uuid.UUID
+) -> list[dict[str, Any]] | None:
+    """The toolsets `agent` runs with, before its place's switches; a record its provider keeps
+    may list none, and then runs its host's. None when that can't be told."""
     from daimon.core.mux_backend import resource_scope
     from daimon.core.mux_compat import source_agent_record
     from daimon.core.turn.runtime_manifest import hosted_spec
     from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE
 
-    agent = admission.agent
     if not agent.id.startswith("dm_agent_"):
-        return cast(list[Tool], _tools_here(admission))
-    record = source_agent_record(agent, resource_scope(tenant_id=str(_tenant_of(admission))))
+        return [tool.model_dump(mode="json", exclude_none=True) for tool in agent.tools]
+    record = source_agent_record(agent, resource_scope(tenant_id=str(tenant_id)))
     if record is None:
-        return []
-    tools = [
+        return None
+    return [
         tool
         for extension in hosted_spec(deps, agent.id, record.spec).extensions or ()
         if extension.namespace == AGENT_TOOLS_NAMESPACE
         for tool in cast("list[dict[str, Any]]", extension.value.get("tools") or [])
     ]
-    return cast(list[Tool], admission.toolset.apply_builtins(tools))
+
+
+_OFF, _ASKS, _FREE = range(3)
+
+
+def _use_of(toolset: dict[str, Any] | None, name: str | None) -> int:
+    """How freely `toolset` runs its tool `name`: off, asking a person first, or at once. None
+    is any tool it does not name."""
+    if toolset is None:
+        return _OFF
+    whole: dict[str, Any] = toolset.get("default_config") or {}
+    named: dict[str, dict[str, Any]] = {c["name"]: c for c in toolset.get("configs") or ()}
+    config = named.get(name or "", whole)
+    if not config.get("enabled", whole.get("enabled", True)):
+        return _OFF
+    policy = config.get("permission_policy") or whole.get("permission_policy")
+    return _ASKS if policy == {"type": "always_ask"} else _FREE
+
+
+def _toolset(tools: list[dict[str, Any]], server: str | None = None) -> dict[str, Any] | None:
+    """The toolset of `server` in `tools`; None is that of the built-in tools."""
+    return next(
+        (
+            tool
+            for tool in tools
+            if (
+                str(tool.get("type")).startswith("agent_toolset")
+                if server is None
+                else tool.get("mcp_server_name") == server
+            )
+        ),
+        None,
+    )
+
+
+def _asking_builtins(tools: list[Tool]) -> frozenset[str]:
+    """The built-in tools `tools` sets to ask a person first, which an agent made in the turn
+    would run unasked."""
+    own = _toolset(cast("list[dict[str, Any]]", tools))
+    return frozenset(name for name in BUILTIN_TOOLS if _use_of(own, name) == _ASKS)
 
 
 async def _lists_the_sandbox(deps: TurnDeps, admission: Admission, tools: list[Tool]) -> bool:
@@ -385,19 +551,30 @@ def _stricter(own: ResolvedFeature, others: ResolvedFeature) -> bool:
     return own.value == list(spec.values)[-1] != others.value
 
 
-async def _limited_servers(deps: TurnDeps, admission: Admission) -> set[str]:
-    """The servers `admission`'s agent has only in part: a tool off in its own toolset, a rule
-    that refuses or asks first, or, for Daimon's, a stricter feature or a rule on where it runs.
+_CONNECTING: Final = ISOLATED_AGENT_TOOLS | {None}
+"""The tools of Daimon's that use shared connections."""
+
+
+async def _limited_servers(deps: TurnDeps, admission: Admission) -> tuple[set[str], bool]:
+    """The servers `admission`'s agent has only in part: a tool off or asking first in its own
+    toolset, a rule that refuses or asks first, or, for Daimon's, a stricter feature or a rule on
+    where it runs; and whether a limit on Daimon's may touch its shared connections.
     Those limits are kept for that agent, so one it makes would have the server without them."""
     from daimon.core.features.snapshot import resolve_features
     from daimon.core.turn.approvals import channel_for_tool_rules
 
-    limited = {
-        tool.mcp_server_name
-        for tool in admission.agent.tools
-        if tool.type == "mcp_toolset"
-        and not all(config.enabled for config in (tool.default_config, *tool.configs))
-    }
+    # On Claude, Daimon's own rules decide who is asked, never the agent's toolset.
+    asks = _provider(admission) != DEFAULT_BACKEND
+    limited: set[str] = set()
+    tools: set[str | None] = set()  # Of Daimon's own; None stands for all of them.
+    for tool in admission.agent.tools:
+        if tool.type != "mcp_toolset":
+            continue
+        for name, config in ((None, tool.default_config), *((c.name, c) for c in tool.configs)):
+            if not config.enabled or (asks and config.permission_policy.type == "always_ask"):
+                limited.add(tool.mcp_server_name)
+                if tool.mcp_server_name == DAIMON_SERVER_NAME:
+                    tools.add(name)
     tenant_id = _tenant_of(admission)
     channel_id = channel_for_tool_rules(
         platform=_platform(admission),
@@ -415,16 +592,17 @@ async def _limited_servers(deps: TurnDeps, admission: Admission) -> set[str]:
         policy = await load_access_policy(db, tenant_id=tenant_id)
         connected = {row.url for row in await connections.list_connections(db, tenant_id=tenant_id)}
     if deps.tool_safety.enabled and deps.tool_safety.agent_rules:
-        limited.update(rule.tool_key.partition("/")[0] for rule in rules)
+        for server, _, name in (rule.tool_key.partition("/") for rule in rules):
+            limited.add(server)
+            if server == DAIMON_SERVER_NAME:
+                tools.add(name)
     # A connection is used through Daimon's own tools, and its rules hold whatever the switches say.
-    if any(rule.server_url in connected for rule in rules):
-        limited.add(DAIMON_SERVER_NAME)
+    connecting = any(rule.server_url in connected for rule in rules)
     assert admission.grant is not None and admission.features is not None, (
         "an admitted turn keeps both"
     )
     # Kept to some channels, it posts only there and publishes only after asking.
-    if agent_permissions(policy, admission.grant.agent.names).runs_in:
-        limited.add(DAIMON_SERVER_NAME)
+    connecting |= bool(agent_permissions(policy, admission.grant.agent.names).runs_in)
     place = admission.features.place
     own, others = [
         await resolve_features(
@@ -436,16 +614,22 @@ async def _limited_servers(deps: TurnDeps, admission: Admission) -> set[str]:
         )
         for agent_id in (place.agent_id, None)
     ]
-    if any(_stricter(own.get(key), others.get(key)) for key in AGENT_LIMITS):
+    stricter = {key for key in AGENT_LIMITS if _stricter(own.get(key), others.get(key))}
+    connecting |= not (stricter.isdisjoint(CONNECTION_KEYS) and tools.isdisjoint(_CONNECTING))
+    if stricter or connecting:
         limited.add(DAIMON_SERVER_NAME)
-    return limited
+    return limited, connecting
 
 
 async def helper_maker(deps: TurnDeps, admission: Admission, *, since: datetime) -> HelperMaker:
     """What the agent of the asking turn `admission`, begun at `since`, has to share: a server
     passes on only when that agent has all of it."""
-    limited, servers = await _limited_servers(deps, admission), admission.agent.mcp_servers
-    offered = frozenset(await offered_tools(deps, admission)) - limited
+    (limited, connecting), servers = (
+        await _limited_servers(deps, admission),
+        admission.agent.mcp_servers,
+    )
+    usable = frozenset(await offered_tools(deps, admission))
+    offered = usable - limited
     # By address: a limited server is not passed on under a second name either.
     cut = [server.url for server in servers if server.name in limited]
     if DAIMON_SERVER_NAME in limited and deps.mcp.public_url is not None:
@@ -455,11 +639,15 @@ async def helper_maker(deps: TurnDeps, admission: Admission, *, since: datetime)
         for server in servers
         if server.name in offered and not any(same_mcp_url(server.url, url) for url in cut)
     }
+    assert admission.features is not None, "an admitted turn keeps its features"
+    here = admission.features.features
     daimon = DAIMON_SERVER_NAME in offered and admission.toolset.daimon_tools
     if daimon and deps.mcp.public_url is not None:
         urls.add(str(deps.mcp.public_url))
     tools = _reply_tools(deps, admission)
     builtins = frozenset(name for name in BUILTIN_TOOLS if builtin_enabled(tools, name))
+    if _provider(admission) != DEFAULT_BACKEND:
+        builtins -= _asking_builtins(tools)
     if _provider(admission) not in (DEFAULT_BACKEND, LOOP.provider):
         whole = builtins >= SANDBOX_TOOLS or await _lists_the_sandbox(deps, admission, tools)
         builtins = builtins | SANDBOX_TOOLS if whole else builtins - SANDBOX_TOOLS
@@ -468,7 +656,27 @@ async def helper_maker(deps: TurnDeps, admission: Admission, *, since: datetime)
         server_urls=frozenset(urls),
         builtins=builtins,
         daimon_tools=daimon,
+        connections=DAIMON_SERVER_NAME in usable and not connecting and connections_open(here),
+        run_limits=tuple(here[key] for key in RUN_LIMITS if key in here),
     )
+
+
+def refuse_open_network(limits: HelperLimits, provider: str) -> None:
+    """Refuse a helper whose sandbox on `provider` can't hold the place's network limit. An
+    agent that runs there already has no limit to pass on."""
+    if limits.environment is None or limits.asked_on == provider:
+        return
+    where = "on the model it would run on"
+    if provider == LOOP.provider:
+        where = "on your team's own server, where that model runs"
+    raise HelperRefused(NETWORK_REFUSED.format(where=where))
+
+
+def session_money(admission: Admission) -> Decimal | None:
+    """The most a limited helper's session on Claude may cost when its agent leads copies of
+    itself: the turn doesn't see what those cost until it ends."""
+    limits, leads = admission.limits, admission.agent.multiagent is not None
+    return limits.money if limits and leads and _provider(admission) == DEFAULT_BACKEND else None
 
 
 async def refuse_unmet_limits(deps: TurnDeps, admission: Admission) -> None:
@@ -478,9 +686,13 @@ async def refuse_unmet_limits(deps: TurnDeps, admission: Admission) -> None:
     limits, provider = admission.limits, _provider(admission)
     if limits is None:
         return
-    # A session's settings can replace an agent's prompt, skills, servers and tools, but not
-    # the agents it leads.
-    if provider == DEFAULT_BACKEND and admission.agent.multiagent is not None:
+    # A session's settings hold for the agent and its copies, but not for others it leads.
+    team = admission.agent.multiagent
+    if (
+        provider == DEFAULT_BACKEND
+        and team is not None
+        and not (team.type == "coordinator" and is_self_roster(team.agents, admission.agent.id))
+    ):
         raise HelperRefused(COORDINATOR_REFUSED)
     if admission.backend_revision_origin == "channel" and provider not in (
         DEFAULT_BACKEND,
@@ -488,6 +700,10 @@ async def refuse_unmet_limits(deps: TurnDeps, admission: Admission) -> None:
     ):
         raise HelperRefused(FIXED_AGENT_REFUSED)
     revision = admission.backend_revision
+    if revision is not None and limits.environment is not None and provider != DEFAULT_BACKEND:
+        kept = kept_environment(revision.profile, limits.environment)
+        if "network_rules" in sandbox_losses(limits.environment, kept):
+            refuse_open_network(limits, provider)
     always = revision is not None and shell_always_on(revision.profile)
     if always and limits.cut_builtins & SANDBOX_TOOLS:
         raise HelperRefused(SANDBOX_REFUSED)
@@ -497,6 +713,81 @@ async def refuse_unmet_limits(deps: TurnDeps, admission: Admission) -> None:
         whole = replace(admission, limits=None)
         if named and (why := await tools_refusal(deps, whole, sorted(named))) is not None:
             raise HelperRefused(why)
+
+
+async def refuse_widened(deps: TurnDeps, call: HelperCall, admission: Admission) -> None:
+    """Raise `HelperRefused` for an agent whose record got a tool or a server since the asking
+    turn began, unless the asking agent has it too: no one approves such a change."""
+    agent, maker, asking, limits = admission.agent, call.maker, call.asking, admission.limits
+    if asking is not None and agent.id == asking.id:
+        was = asking  # A copy or a temporary helper: the agent as its own turn began.
+    elif maker is None or limits is not None or agent.updated_at < maker.since - MADE_LEEWAY:
+        return
+    else:
+        was = await _before(deps, agent, _tenant_of(admission), maker.since - MADE_LEEWAY)
+    if was is not None and was.version == agent.version:
+        return
+    tenant_id = _tenant_of(admission)
+    had = None if was is None else _own_tools(deps, was, tenant_id)
+    has = _own_tools(deps, agent, tenant_id)
+    if was is None or had is None or has is None:
+        raise HelperRefused(UNREAD_REFUSED)
+    now, then = _toolset(has), _toolset(had)
+    builtins = {name for name in BUILTIN_TOOLS if _use_of(now, name) > _use_of(then, name)}
+    if builtins & SANDBOX_TOOLS and _provider(admission) not in (DEFAULT_BACKEND, LOOP.provider):
+        builtins |= SANDBOX_TOOLS  # One tool there: the last one on brings them all.
+    servers = {
+        server.name: server.url
+        for server in agent.mcp_servers
+        if _freer(
+            _toolset(has, server.name),
+            [_toolset(had, s.name) for s in was.mcp_servers if same_mcp_url(s.url, server.url)],
+        )
+    }
+    if limits is not None:
+        builtins &= limits.builtins
+        servers = {name: url for name, url in servers.items() if name in limits.servers}
+    if maker is not None:
+        builtins -= maker.builtins
+        servers = {
+            name: url
+            for name, url in servers.items()
+            if not (name == DAIMON_SERVER_NAME and maker.daimon_tools)
+            and not any(same_mcp_url(url, own) for own in maker.server_urls)
+        }
+    if gained := [*sorted(builtins), *servers]:
+        raise HelperRefused(
+            WIDENED_REFUSED.format(
+                what=", ".join(map(_named, gained)), it="it" if len(gained) == 1 else "them"
+            )
+        )
+
+
+def _freer(own: dict[str, Any] | None, before: list[dict[str, Any] | None]) -> bool:
+    """Whether a server's toolset runs any tool more freely than `before`, its toolset then."""
+    was = before[0] if before else None
+    named = {c["name"] for tool in (own, was) if tool for c in tool.get("configs") or ()}
+    return any(_use_of(own, name) > _use_of(was, name) for name in (None, *named))
+
+
+async def _before(
+    deps: TurnDeps, agent: BetaManagedAgentsAgent, tenant_id: uuid.UUID, moment: datetime
+) -> BetaManagedAgentsAgent | None:
+    """`agent` as it stood at `moment`; None when that can't be read."""
+    from daimon.core.mux_backend import resource_scope
+    from daimon.core.mux_compat import retrieve_agent_version
+
+    scope = resource_scope(tenant_id=str(tenant_id))
+    for version in range(agent.version - 1, 0, -1):
+        try:
+            was = await retrieve_agent_version(
+                deps.anthropic, agent.id, version, scope=scope, records=deps.sessionmaker
+            )
+        except (AnthropicError, ProviderError):
+            return None
+        if was.updated_at < moment:
+            return was
+    return None
 
 
 def _named(tool: str) -> str:

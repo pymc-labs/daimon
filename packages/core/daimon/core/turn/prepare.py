@@ -105,6 +105,7 @@ from daimon.core.stores.thread_sessions import (
     read_session_seals,
     record_session_seals,
 )
+from daimon.core.temporary_helpers import session_money
 from daimon.core.turn.admission import (
     Admission,
     is_direct_mention_admission,
@@ -866,6 +867,7 @@ async def create_ma_session(
             relay_dm_routine=admission.dm_routine_relay,
             identity=identity,
             session_kind=kind,
+            spend_limit=session_money(admission),
         )
 
     while True:

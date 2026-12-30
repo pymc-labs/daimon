@@ -19,6 +19,7 @@ from daimon.core.models_catalog import (
     claude_model_choices,
     editor_models,
     list_model_choices,
+    names_to_pick,
     option_value,
     other_provider_value,
     priced_label,
@@ -209,6 +210,20 @@ def test_catalog_model_refuses_what_the_tenant_cannot_run(value: str) -> None:
 def _offer_of(offer: ModelOffer, models: list[OfferedModel]) -> ModelOffer:
     assert offer.selfhosted is not None
     return ModelOffer(offer.policy, SelfhostedOffer(offer.selfhosted.setup, tuple(models)))
+
+
+def test_a_short_list_names_every_offered_provider_and_counts_the_rest() -> None:
+    choices = list_model_choices(
+        offer=_offer("openai", models=tuple(f"gateway/{x}" for x in "abcdefgh")), default=None
+    )
+    said, _, rest = names_to_pick(choices).rpartition(" and ")
+    assert said == (
+        "Claude Fable 5.2, Claude Opus 5.6, Claude Sonnet 5.6, Claude Haiku 5.5, GPT-6.3 Astra, "
+        "GPT-6.2 Sol, GPT-6 Luna, Model gateway/a, Model gateway/b, Model gateway/c, "
+        "Model gateway/d"
+    ), "the newest of each family, four of a provider at most, and none that isn't offered"
+    assert rest == f"{len(choices) - 11} more"
+    assert names_to_pick(choices[:1]) == "Claude Fable 5.2"
 
 
 def test_catalog_lists_self_hosted_models_from_the_tenants_offer_only() -> None:

@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, cast
 
 import anthropic as anthropic_pkg
@@ -122,6 +123,7 @@ from daimon.core.repo_instructions import repo_instructions, with_repo_instructi
 from daimon.core.session_ports_compat import (
     archive_session_record,
     create_session_record,
+    session_budget,
     session_scope,
 )
 from daimon.core.session_seal import origin_stamp
@@ -814,10 +816,12 @@ async def create_session(
     identity: SessionIdentity = DEFAULT_IDENTITY,
     workflow_run_id: uuid.UUID | None = None,
     workflow_step_id: uuid.UUID | None = None,
+    spend_limit: Decimal | None = None,
 ) -> BetaManagedAgentsSession:
     """Create an MA session. Returns the SDK session object directly.
 
     ``workflow_run_id`` and ``workflow_step_id`` stamp a workflow lane's session.
+    ``spend_limit`` is Claude's own limit on what the session costs, in US dollars.
 
     When ``mcp_settings`` has both ``public_url`` and ``jwt_secret``,
     ``ensure_agent_mcp_vault()`` runs first (refreshing its registered credential
@@ -1657,6 +1661,7 @@ async def create_session(
                     metadata=metadata if metadata else None,
                     vault_ids=mounted_vault_ids or None,
                     resources=resources if resources else None,
+                    budget=None if spend_limit is None else session_budget(spend_limit),
                 )
             except anthropic_pkg.APIError as error:
                 unresolved = unresolved_skill_id(error)

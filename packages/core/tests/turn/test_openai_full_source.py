@@ -178,9 +178,9 @@ class FullWire(Wire):
                 self.agent = {**json.loads(request.content), "id": agent_id, "created_at": 0}
                 self.agents[agent_id] = self.agent
             return httpx.Response(200, json=self.agents.get(path.rsplit("/", 1)[-1], self.agent))
-        if path == "/agents/environments/templates/native-template":
+        if path.startswith("/agents/environments/templates/native-template"):
             self.requests.append(request)
-            return httpx.Response(200, json=self.template)
+            return httpx.Response(200, json={**self.template, "id": path.rsplit("/", 1)[-1]})
         if path == "/agents/sessions" and request.method == "POST":
             self.requests.append(request)
             self.created = json.loads(request.content)

@@ -756,9 +756,7 @@ async def prepare_tenant_environment(
         # Wall-clock time: a turn's `now` can be frozen at admission, and waiting
         # for another replica's create must actually time out.
         now=lambda: datetime.now(UTC),
-        spec=represented.environment
-        if represented is not None and represented.provider_execution
-        else None,
+        spec=represented.environment if represented is not None else None,
     )
     return replace(request, openai_environment_id=environment_id)
 

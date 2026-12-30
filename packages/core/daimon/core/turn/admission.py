@@ -25,6 +25,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from functools import cache, partial
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
@@ -168,6 +169,7 @@ from daimon.core.relay_scope import (
     without_long_term_memory,
 )
 from daimon.core.scope import HelperTarget, ResolvedConfig, ScopeContext
+from daimon.core.self_helpers import TURN_BUDGET_USD
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_snapshot import MaSkill
 from daimon.core.setup_conversations import get_setup_agent, get_setup_responder
@@ -213,8 +215,9 @@ from daimon.core.temporary_helpers import (
     HelperMaker,
     HelperRefused,
     helper_limits,
+    limited_features,
     refuse_unmet_limits,
-    without_agent_features,
+    refuse_widened,
 )
 from daimon.core.thread_models import (
     apply_thread_model,
@@ -380,10 +383,16 @@ class HelperCall:
     person: Standing | None = None
     # The asking agent's MA id: its Approvals also decides the helper's writes.
     asked_by: str | None = None
+    # The provider the asking agent runs on: one it is on already gives its helper no more.
+    asked_on: str | None = None
     # A temporary helper: the model and tools the asking agent gave it.
     setup: HelperSetup | None = None
     # What the asking agent has, for an agent made during its turn (`temporary_helpers`).
     maker: HelperMaker | None = None
+    # The asking agent as its turn began: its copies and temporary helpers get no more.
+    asking: BetaManagedAgentsAgent | None = None
+    # What is left of the asking turn's helper money, in US dollars.
+    money: Decimal = TURN_BUDGET_USD
 
 
 @dataclass(frozen=True)
@@ -2002,7 +2011,7 @@ async def _admit_gates(
             return None
         return chosen.thread_id
 
-    limits = None if helper is None else helper_limits(helper.setup, helper.maker, agent)
+    limits = None if helper is None else helper_limits(deps, helper, agent, environment)
     resolved: dict[tuple[str, str], FeatureSnapshot] = {}
 
     async def features_at(admission: Admission) -> FeatureSnapshot:
@@ -2015,8 +2024,8 @@ async def _admit_gates(
             tenant_id, platform, channel_id, thread_id, agent_id=key[0], backend=key[1]
         )
         features = await place_features(deps, place, admission.agent)
-        if limits is not None and limits.bare:
-            features = without_agent_features(features)
+        if limits is not None:
+            features = limited_features(features, limits)
         resolved[key] = without_long_term_memory(features) if relay_agent else features
         return resolved[key]
 
@@ -2507,6 +2516,8 @@ async def _admit_gates(
     )
     result = await with_skills(replace(result, features=await features_at(result)))
     await refuse_unmet_limits(deps, result)
+    if helper is not None:
+        await refuse_widened(deps, helper, result)
     await require_tool_limits_hold(deps, result)
     if (follow_generation is not None or released) and (
         in_place := await _selfhosted_in_place(deps, state_store, own_slot, result)
