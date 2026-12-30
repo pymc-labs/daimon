@@ -25,6 +25,7 @@ from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.anthropic_guard import require_anthropic_key
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.config import Settings
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.defaults.ma_index import find_agents_by_daimon_tag, list_skills_lenient
 from daimon.core.defaults.mcp_merge import merge_default_mcp_server, merge_default_mcp_toolset
@@ -99,6 +100,7 @@ async def convert_agent_to_daimon(
     subject: Subject,
     provider: Provider | None = None,
     account_id: uuid.UUID | None = None,
+    settings: Settings | None = None,
 ) -> ConvertedAgent:
     """Move the MA agent `name` to a Daimon record on `provider` (default: first keyed).
 
@@ -167,6 +169,7 @@ async def convert_agent_to_daimon(
             old_ma_agent_id=source.id,
             ma_agent_id=created.id,
             agent_name=name,
+            settings=settings,
         )
         backend = managed_agents(
             anthropic, scope=scope, resources=frozenset({("agent", source.id)})
@@ -202,6 +205,7 @@ async def convert_agent_to_anthropic(
     subject: Subject,
     public_url: str | None,
     account_id: uuid.UUID | None = None,
+    settings: Settings | None = None,
 ) -> ConvertedAgent:
     """Move the Daimon record `name` back to a Managed Agents agent on Claude.
 
@@ -256,6 +260,7 @@ async def convert_agent_to_anthropic(
             old_ma_agent_id=record.ref.id,
             ma_agent_id=created.id,
             agent_name=name,
+            settings=settings,
         )
         records, writer = SelfHostedAgents(sessionmaker), owned_scope(tenant_id, None)
         await records.archive(
