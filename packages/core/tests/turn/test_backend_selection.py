@@ -17,7 +17,9 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.session_compat import DEFAULT_MA_CAPABILITIES
 from daimon.core.stores import mux_state
+from daimon.core.stores.domain import AgentBackendRevision
 from daimon.core.stores.mux_state import PostgresStateStore
+from daimon.core.stores.thread_models import put_thread_consent, set_thread_model
 from daimon.core.turn.admission import admit_impl
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.openai_host import OpenAIHostRuntime, prepare_openai
@@ -1084,6 +1086,70 @@ async def _hand_thread_to_other_agent(host):
             kind="handoff",
         )
     return other
+
+
+@pytest.mark.parametrize("initial_backend", [None], indirect=True)
+async def test_live_agent_selection_records_one_effective_revision(selector_host):
+    host = selector_host
+    service, agent, actor = preference_for(host)
+    await service.set_backend(agent, "anthropic", 0, actor)
+
+    first = await host.admit("first-fresh-thread")
+    assert first.backend_revision is not None
+    assert (
+        first.backend_revision.local,
+        first.backend_revision.backend,
+        first.backend_revision.profile,
+        first.backend_revision_origin,
+    ) == (1, "anthropic", "anthropic.managed_agents", "agent")
+    async with host.sessions() as db:
+        assert await mux_state.config_origin(db, REVISION.channel, 1) == "agent"
+        assert await mux_state.next_config_local(db, REVISION.channel) == 2
+
+    second = await host.admit("another-fresh-thread")
+    assert second.backend_revision == first.backend_revision
+    async with host.sessions() as db:
+        assert await mux_state.next_config_local(db, REVISION.channel) == 2
+
+
+@pytest.mark.parametrize("initial_backend", [None], indirect=True)
+async def test_live_conversation_choice_keeps_record_validation(selector_host):
+    host = selector_host
+    agent_id = derive_agent_uuid(tenant_id=TENANT, ma_agent_id="ag_parity_test")
+    choice = AgentBackendRevision(
+        tenant_id=TENANT,
+        agent_id=agent_id,
+        local=1,
+        backend="openai",
+        profile=PROFILE,
+        model="gpt-6-luna",
+        agent_name="test-agent",
+        digest="conversation-choice",
+        preview_digest="conversation-choice",
+        previous_local=None,
+        created_at=datetime(2026, 12, 30, tzinfo=UTC),
+    )
+    async with host.sessions.begin() as db:
+        await set_thread_model(
+            db,
+            tenant_id=TENANT,
+            platform="slack",
+            thread_id="chosen-thread",
+            provider="openai",
+            model="gpt-6-luna",
+        )
+        await put_thread_consent(db, platform="slack", thread_id="chosen-thread", revision=choice)
+
+    with capture_logs() as logs, pytest.raises(AdmissionDenied) as raised:
+        await host.admit("chosen-thread")
+    assert (raised.value.reason, raised.value.cause, raised.value.provider) == (
+        "backend_unsupported",
+        "preparation_failed",
+        "openai",
+    )
+    assert any(row.get("stage") == "preparation_counterpart" for row in logs)
+    async with host.sessions() as db:
+        assert await mux_state.config_origin(db, REVISION.channel, 1) is None
 
 
 @pytest.mark.parametrize("initial_backend", [None], indirect=True)

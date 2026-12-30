@@ -1057,10 +1057,18 @@ async def test_main_scanner_submit_and_health_cannot_expose_a_named_hold(
     store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
     config = _config()
     await store.configure(config, {"hubspot_access_token": "synthetic"})
+    before_public = await _main_public_selection(store)
+    before_health = await store.health()
+    before_list = await store.list(archive_due_only=True)
+    before_notices = await due_lead_notices(sessions, store.fernet, now=datetime.now(UTC))
     source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="private-2"
     )
     await store.capture_named_hold(config, source, "legal", ("8",))
+    assert await _main_public_selection(store) == before_public
+    assert await store.health() == before_health
+    assert await store.list(archive_due_only=True) == before_list
+    assert await due_lead_notices(sessions, store.fernet, now=datetime.now(UTC)) == before_notices
     digest = store.digest_of(source)
 
     assert await _main_seen_source(store, config, source.message_id), (
