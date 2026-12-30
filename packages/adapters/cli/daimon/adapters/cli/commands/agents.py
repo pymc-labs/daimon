@@ -12,6 +12,7 @@ from typing import Annotated, Final, Literal, cast, get_args
 
 import click
 import typer
+from anthropic import APIError
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.cli.commands.channels import agent_rule_app
 from daimon.adapters.cli.commands.mcp_signed_pairs import signed_pairs_for_agent
@@ -1328,7 +1329,15 @@ def agents_backend_check_command(
             await perform_check()
         except (typer.BadParameter, typer.Exit):
             raise
-        except (SQLAlchemyError, ValidationError) as error:
+        except (
+            SQLAlchemyError,
+            ValidationError,
+            APIError,
+            channel_backend.AgentBackendRefused,
+            channel_backend.BackendUnsupported,
+            InvalidConfig,
+            UnsupportedCapability,
+        ) as error:
             rows = unreadable_rows(error)
             sections = {
                 section.name: [item.__dict__ for item in rows if item.section == section.name]

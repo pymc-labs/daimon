@@ -11,6 +11,7 @@ DECISIONS: dict[str, tuple[str, ...]] = {
     "routine_subject": ("row",),
     "is_routine_parent_unknown": ("row",),
     "routine_fire_provider": ("session", "row", "platform", "home"),
+    "routine_fire_resolution": ("session", "row", "platform", "home"),
     "private_job_save_allowed": ("session", "row"),
     "agent_may_hold_private_job": ("session", "tenant_id", "agent_id", "agent_name"),
     "signed_pairs_for_agent": ("rt", "tenant", "agent", "session", "revisions"),
@@ -29,7 +30,7 @@ DECISIONS: dict[str, tuple[str, ...]] = {
         "session",
     ),
     "routine_sandbox_needs_opt_in": ("profile_id",),
-    "routine_sandbox_profile_for_provider": ("provider", "planned", "current"),
+    "routine_sandbox_profile": ("revision",),
     "opted_in_by_many": ("session", "rows", "platform"),
     "pinned_opt_in": ("session", "row", "platform"),
     "revision_selection": ("revision",),
@@ -74,12 +75,13 @@ READ_PRODUCERS = frozenset(
         "stored_revision_selection",
         "routine_subject",
         "routine_fire_provider",
+        "routine_fire_resolution",
         "stored_pin",
         "pinned_opt_in",
         "provider_pin_allows_tools",
         "builtins_allowed",
         "routine_sandbox_needs_opt_in",
-        "routine_sandbox_profile_for_provider",
+        "routine_sandbox_profile",
     }
 )
 
@@ -222,9 +224,7 @@ def test_check_decision_arguments_are_read_values() -> None:
     assert sum(name == "agent_may_hold_private_job" for name, _ in decision_calls(core_source)) == 1
     assert {"builtins_allowed": frozenset({"session_factory"})} == BUILT_INPUTS
     assert "provider_pin_allows_tools(pin, after, identity.agent_id, guardrail_on)" in core_source
-    assert (
-        "routine_sandbox_profile_for_provider(after, selection, current_selection)" in core_source
-    )
+    assert "routine_sandbox_profile(fire_choice.revision)" in core_source
     assert "preview.setting_revision" in cli_source
     assert "preview.target_model" in cli_source
     assert "channel_backend.SET_BACKEND_OPERATION" in cli_source

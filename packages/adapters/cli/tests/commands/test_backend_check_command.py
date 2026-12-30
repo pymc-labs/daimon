@@ -192,10 +192,19 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
     router.add("GET", r"/v1/agents", agents_reply)
     router.add("GET", r"/v1/environments", environments_reply)
     remote_calls: list[tuple[str, str]] = []
+    deny_agent_reads = [False]
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             remote_calls.append(("GET", self.path))
+            if deny_agent_reads[0] and self.path.startswith("/v1/agents"):
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    b'{"type":"error","error":{"type":"permission_error","message":"refused"}}'
+                )
+                return
             port = cast(ThreadingHTTPServer, self.server).server_port
             request = httpx.Request("GET", f"http://127.0.0.1:{port}{self.path}")
             response = router.dispatch(request)
@@ -488,6 +497,30 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
         )
         assert read_only_role.exit_code == 0, (read_only_role.output, read_only_role.exception)
         async with sessions.begin() as db:
+            await db.execute(text(f"REVOKE SELECT ON agent_chat_conversation FROM {reader_role}"))
+        unreadable_chat_count = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            [
+                "agents",
+                "--tenant",
+                str(tenant.id),
+                "backend",
+                "check",
+                "Research",
+                "--to",
+                "anthropic",
+                "--json",
+            ],
+        )
+        assert unreadable_chat_count.exit_code == 1, unreadable_chat_count.output
+        chat_rows = json.loads(
+            unreadable_chat_count.output[unreadable_chat_count.output.index('{\n  "sections"') :]
+        )["sections"]["conversations"]
+        assert [item["verdict"] for item in chat_rows] == ["unknown"]
+        async with sessions.begin() as db:
+            await db.execute(text(f"GRANT SELECT ON agent_chat_conversation TO {reader_role}"))
+        async with sessions.begin() as db:
             await db.execute(text(f"REVOKE SELECT ON watches FROM {reader_role}"))
         unreadable = await asyncio.to_thread(
             CliRunner().invoke,
@@ -753,6 +786,28 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
             historical_switch.output,
             historical_switch.exception,
         )
+        deny_agent_reads[0] = True
+        denied_lookup = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            [
+                "agents",
+                "--tenant",
+                str(tenant.id),
+                "backend",
+                "check",
+                "Research",
+                "--to",
+                "anthropic",
+                "--json",
+            ],
+        )
+        assert denied_lookup.exit_code == 1, denied_lookup.output
+        denied_rows = json.loads(
+            denied_lookup.output[denied_lookup.output.index('{\n  "sections"') :]
+        )
+        assert denied_rows["complete"] is False
+        assert denied_rows["sections"]["target"][0]["verdict"] == "unknown"
         assert remote_calls and all(method == "GET" for method, _ in remote_calls)
         assert all(path.startswith(("/v1/agents", "/v1/environments")) for _, path in remote_calls)
     finally:

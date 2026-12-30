@@ -26,14 +26,14 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.provider_routine import (
     require_routine_sandbox,
     routine_sandbox_needs_opt_in,
-    routine_sandbox_profile_for_provider,
+    routine_sandbox_profile,
 )
 from daimon.core.provider_switch_rules import (
     provider_dm_binding_enabled,
     wake_profile_supported,
     watch_report_supported,
 )
-from daimon.core.routine_provider import routine_fire_provider
+from daimon.core.routine_provider import routine_fire_provider, routine_fire_resolution
 from daimon.core.routine_sandbox import (
     builtins_allowed,
     opted_in_by_many,
@@ -383,9 +383,10 @@ async def check_backend(
                 )
                 continue
             async with revision_view(session, proposed):
-                after = await routine_fire_provider(
+                fire_choice = await routine_fire_resolution(
                     session, subject, platform=workspace.platform, home=subject.home_channel_id
                 )
+                after = fire_choice.provider
                 saved_private_allowed = (
                     await private_job_save_allowed(session, routine) if routine.private else True
                 )
@@ -415,7 +416,18 @@ async def check_backend(
                 )
             )
         elif routine.enabled and not routine.private:
-            profile = routine_sandbox_profile_for_provider(after, selection, current_selection)
+            if fire_choice.revision is None:
+                jobs.append(
+                    row(
+                        "jobs",
+                        "routine",
+                        str(routine.id),
+                        "unknown",
+                        "Job place has a provider but no readable revision; rehearse on staging.",
+                    )
+                )
+                continue
+            profile = routine_sandbox_profile(fire_choice.revision)
             pin = None
             guardrail_on = None
             if tiers.get(routine.id) is not None:
@@ -1058,7 +1070,7 @@ async def check_backend(
         session, tenant_id=tenant_id, agent_ids=set(identity.ids)
     )
     count = len(conversations)
-    items.append(
+    conversation_rows = [
         row(
             "conversations",
             "conversation_count",
@@ -1067,13 +1079,13 @@ async def check_backend(
             f"{'More than ' if conversation_truncated else ''}{count} live conversations; "
             "pins and picks may keep their provider.",
         )
-    )
+    ]
     if proposed is not None and proposed != context.current:
         other_chats = await count_other_agent_chats(
             session, tenant_id=tenant_id, agent_id=identity.agent_id
         )
         if other_chats:
-            items.append(
+            conversation_rows.append(
                 row(
                     "conversations",
                     "agent_chat_changes",
@@ -1082,6 +1094,7 @@ async def check_backend(
                     f"{other_chats} other agent chats end when this revision is saved.",
                 )
             )
+    items.extend(conversation_rows)
 
     claimed, claimed_truncated = await list_claimed_agent_work(
         session,

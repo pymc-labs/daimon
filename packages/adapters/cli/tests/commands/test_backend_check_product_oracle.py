@@ -50,7 +50,7 @@ from daimon.core.provider_switch_rules import (
     wake_profile_supported,
     watch_report_supported,
 )
-from daimon.core.routine_provider import routine_fire_provider
+from daimon.core.routine_provider import routine_fire_provider, routine_fire_resolution
 from daimon.core.routine_sandbox import (
     RoutineSandbox,
     pinned_opt_in,
@@ -60,6 +60,7 @@ from daimon.core.rule_views import is_routine_parent_unknown
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.signed_server_access import list_refusal
 from daimon.core.stores import (
+    agent_backends,
     agent_chat_conversations,
     mux_state,
     thread_models,
@@ -131,6 +132,7 @@ class SavedState:
     pin_provider: str | None = None
     guardrail_off: bool = False
     recreated: bool = False
+    agent_profile: str | None = None
 
 
 def emitted_row_kinds(source: str) -> set[str]:
@@ -289,6 +291,14 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         SavedState("job needs a sandbox", None, "openai", None, "follow"),
         SavedState("job uses provider tools", None, "gemini", None, "follow"),
         SavedState("pinned channel job", None, "gemini", None, "pinned"),
+        SavedState(
+            "channel profile governs job",
+            "openai",
+            "gemini",
+            None,
+            "pinned",
+            agent_profile="openai.conversation_only",
+        ),
         SavedState("agent pin kept", None, "openai", "agent", "kept"),
         SavedState("routine pin follows", None, "openai", "routine", "follow"),
         SavedState("routine pin kept", None, "openai", "routine", "kept"),
@@ -352,6 +362,22 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
             if state.saved_backend is not None
             else None
         )
+        if state.agent_profile is not None:
+            assert current is not None
+            async with sessions.begin() as session:
+                current = await agent_backends.put_revision(
+                    session,
+                    tenant_id=tenant.id,
+                    agent_id=agent.agent_id,
+                    local=current.local + 1,
+                    backend=current.backend,
+                    model=current.model,
+                    profile=state.agent_profile,
+                    digest="saved-profile",
+                    previous_local=current.local,
+                    agent_name=name,
+                    preview_digest="saved-profile",
+                )
         routine = None
         running_chat_id: uuid.UUID | None = None
         idle_chat_id: uuid.UUID | None = None
@@ -737,7 +763,7 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                         if routine.private
                         else True
                     )
-                if f"after {after_provider}" not in job.reason:
+                if job.verdict != "unknown" and f"after {after_provider}" not in job.reason:
                     mismatches.append(
                         f"{state.label}: job provider row {job.reason}, live {after_provider}"
                     )
@@ -751,12 +777,14 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                     actual = ma_agent(tenant_id=tenant.id, name=name, id=source_id)
                     environment = ma_environment(tenant_id=tenant.id, name="Workspace")
                     router = _agent_router(actual, environment)
-                    admission = Admission(
-                        account_id=account.id,
-                        agent=actual,
-                        environment=environment,
-                        config=ResolvedConfig(),
-                        backend_revision=ConfigRevision.create(
+                    async with sessions() as session:
+                        fire_choice = await routine_fire_resolution(
+                            session, routine_subject(routine), platform=tenant.platform
+                        )
+                    live_revision = (
+                        fire_choice.revision
+                        if isinstance(fire_choice.revision, ConfigRevision)
+                        else ConfigRevision.create(
                             ChannelRef(
                                 tenant_id=str(tenant.id),
                                 platform=tenant.platform,
@@ -764,7 +792,14 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                             ),
                             1,
                             backend_selection(after_provider),
-                        ),
+                        )
+                    )
+                    admission = Admission(
+                        account_id=account.id,
+                        agent=actual,
+                        environment=environment,
+                        config=ResolvedConfig(),
+                        backend_revision=live_revision,
                         backend_revision_origin="agent",
                     )
 
@@ -795,6 +830,8 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                             expected_job = "breaks"
                         else:
                             expected_job = "listed"
+                    if fire_choice.revision is None:
+                        expected_job = "unknown"
                     if job.verdict != expected_job:
                         mismatches.append(
                             f"{state.label}: job tools {job.verdict}, live {expected_job}"

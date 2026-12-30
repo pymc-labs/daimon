@@ -16,7 +16,7 @@ LIVE_CALLERS = (
     ("packages/core/daimon/core/continuity/timers.py", "wake_profile_supported"),
     ("packages/core/daimon/core/routine_sandbox.py", "provider_pin_matches_provider"),
     ("packages/core/daimon/core/provider_routine.py", "provider_pin_allows_tools"),
-    ("packages/core/daimon/core/provider_routine.py", "routine_sandbox_profile_for_provider"),
+    ("packages/core/daimon/core/provider_routine.py", "routine_sandbox_profile"),
     ("packages/core/daimon/core/turn/unattended.py", "automatic_native_tools_refused"),
     ("packages/core/daimon/core/turn/unattended_capabilities.py", "session_skills_allowed"),
     ("packages/core/daimon/core/stores/routines.py", "private_job_provider_allowed"),
@@ -86,6 +86,14 @@ SWITCH_EXPORTS = {
         CORE + "fire/admit.py",
         "admit_place",
     ),
+    (CORE + "routine_provider.py", "place_resolution"): (
+        CORE + "routine_provider.py",
+        "place_provider",
+    ),
+    (CORE + "channel_backend.py", "agent_native_choice"): (
+        CORE + "channel_backend.py",
+        "agent_native_provider",
+    ),
     (CORE + "routine_sandbox.py", "provider_pin_matches_provider"): (
         CORE + "routine_sandbox.py",
         "provider_pin_matches_run_agent",
@@ -98,7 +106,7 @@ SWITCH_EXPORTS = {
         CORE + "provider_routine.py",
         "with_routine_sandbox",
     ),
-    (CORE + "provider_routine.py", "routine_sandbox_profile_for_provider"): (
+    (CORE + "provider_routine.py", "routine_sandbox_profile"): (
         CORE + "provider_routine.py",
         "with_routine_sandbox",
     ),
