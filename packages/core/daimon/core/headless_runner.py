@@ -94,7 +94,7 @@ from daimon.core.routine_sandbox import builtins_allowed as _routine_builtins_al
 from daimon.core.rule_views import RoutineOrigin
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.session_snapshot import MaSkill
-from daimon.core.sessions import create_session
+from daimon.core.sessions import create_session, mail_deciding_session_restricted
 from daimon.core.stores import access_policy as policy_store
 from daimon.core.thread_models import with_model_override
 from daimon.core.tool_safety import ToolSafetyPolicy
@@ -191,6 +191,8 @@ class StepTurn:
     workflow_step_id: uuid.UUID
     #: Called with the session id before the first send, so a crash can reattach.
     on_session: Callable[[str], Awaitable[None]]
+    #: The mail-deciding caller offers only its two mail tools to a fresh session.
+    content_free: bool = False
     #: Reattach to the session's turn in flight (a lost worker's) instead of sending.
     resume: bool = False
     #: The turn so far, every render and at the end: the step's live activity.
@@ -772,6 +774,7 @@ async def run_turn_impl(
             agent=with_model_override(agent, model_override),
             environment=environment,
             toolset=toolset,
+            mail_deciding=step is not None and step.content_free,
             mcp_settings=mcp_settings,
             daimon_rule_tools=daimon_rule_tools,
             # Daimon's card-only actions ask here and are refused unattended.
@@ -831,6 +834,19 @@ async def run_turn_impl(
         A turn already under way (`StepTurn.resume`) keeps the vault it started with."""
         try:
             session = await retrieve_session_record(anthropic, session_id, scope=turn_scope)
+            if (
+                step is not None
+                and step.content_free
+                and not mail_deciding_session_restricted(
+                    session,
+                    public_url=str(mcp_settings.public_url)
+                    if mcp_settings is not None and mcp_settings.public_url is not None
+                    else None,
+                )
+            ):
+                from daimon.core.turn.errors import AdmissionDenied
+
+                raise AdmissionDenied(reason="backend_unsupported", cause="session_lost")
             if session.vault_ids and not (step is not None and step.resume):
                 await sync_session_vault(
                     anthropic,

@@ -24,7 +24,7 @@ from daimon.core.stores.workflow_run_events import (
     step_events,
 )
 from daimon.core.stores.workflow_runs import AttemptRow, RunRow, StepRow
-from daimon.core.workflows import engine
+from daimon.core.workflows import engine, mail_step_storage
 from daimon.core.workflows.brief import check_output
 from daimon.core.workflows.endings import ENGINE
 from daimon.core.workflows.graph import ancestors
@@ -131,6 +131,7 @@ async def _record(session: AsyncSession, g: Grant, now: datetime, **data: JsonVa
         proposals = await workflow_proposals.proposals_of(session, g.step.id)
         if any(p.status == "proposed" and (all_wait or p.by_agent) for p in proposals):
             raise StepRefused("Your asks are still open. End your turn and wait for the answer.")
+    data = mail_step_storage.recorded(g.node, data)
     await append_events(
         session,
         run_id=g.run.id,
