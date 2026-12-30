@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from anthropic.types import RawMessageStreamEvent
 from daimon.adapters.discord.card import (
+    DM_RESTARTED_TEXT,
     TURN_RESTARTED_TITLE,
     LiveCardView,
     card_edit,
@@ -675,6 +676,8 @@ class DiscordTurnLifecycle(OutputGate):
         # A terminal render reached Discord (or there was by design nothing to
         # show), so the card is no longer a pending card with a Stop button.
         self._terminal_shown: bool = False
+        # The card finished for an answer that then did not go up, or only in part.
+        self._answer_lost: bool = False
         self._cancel_view = cancel_view
         self._on_first_post = on_first_post
         self._on_replacement = on_replacement
@@ -869,8 +872,11 @@ class DiscordTurnLifecycle(OutputGate):
             return
         await self._edit_message(self._message_ref, **kwargs)
 
-    def close_after_restart(self) -> None:
-        """Retire a posted private progress card within the drain's retained edits budget."""
+    def close_after_restart(self, after: Callable[[], Awaitable[None]] | None = None) -> None:
+        """Retire a posted private progress card within the drain's retained edits budget.
+
+        `after` runs once the card is closed, not if closing it failed.
+        """
         if self._message_ref is None or self.ended:
             return
         self.on_render_stopped()
@@ -882,11 +888,11 @@ class DiscordTurnLifecycle(OutputGate):
                 # Write immediately. Keep the close retained until any late
                 # progress write has had a chance to queue its retained repair.
                 await self.end_card(
-                    "Check what was done before you ask again.",
-                    title=TURN_RESTARTED_TITLE,
-                    settle_progress=False,
+                    DM_RESTARTED_TEXT, title=TURN_RESTARTED_TITLE, settle_progress=False
                 )
                 await self._progress_settled.wait()
+                if after is not None:
+                    await after()
             except Exception:
                 log.warning(
                     "turn.restart_card_close_failed", turn_id=str(self._turn_id), exc_info=True
@@ -895,11 +901,15 @@ class DiscordTurnLifecycle(OutputGate):
         _retain_card_task(asyncio.create_task(close(), name="discord.restart_card_close"))
 
     async def end_card(
-        self, text: str, *, title: str | None = None, settle_progress: bool = True
+        self,
+        said: str | discord.ui.LayoutView,
+        *,
+        title: str | None = None,
+        settle_progress: bool = True,
     ) -> None:
         """Finish a card from the adapter's outer exception/ceiling boundary.
 
-        `text` is Daimon's own fixed error copy, never the agent's, so the edit skips the
+        `said` is Daimon's own fixed copy, never the agent's, so the edit skips the
         room gate (`POST_EXEMPTIONS["turn_notice"]`): a turn whose answer the gate refused
         still ends with its card saying why, not with a pending card that boot recovery
         later calls a restart. The edit only replaces what the card showed.
@@ -912,13 +922,15 @@ class DiscordTurnLifecycle(OutputGate):
                 return
             await self._edit_message(
                 self._message_ref,
-                **card_edit(notice_card(text, title=title)),
+                **card_edit(notice_card(said, title=title) if isinstance(said, str) else said),
                 _allow_replacement=False,
                 recover_missing=False,
                 missing_is_error=True,
                 notice=True,
             )
             self._terminal_shown = True
+            self._answer_lost = False
+            self._summary_ref = None  # a cost priced later has no place on it
         finally:
             self._mark_ended()
             self._card_writes.queue_repair()
@@ -1812,6 +1824,7 @@ class DiscordTurnLifecycle(OutputGate):
                     self._summary_body = _as_delivered(sent, shown, with_summary(chunk, stop))
                     summary_posted = True
         except Exception:
+            self._answer_lost = True
             if not summary_posted:
                 await self._restore_card_summary()
             raise
@@ -2099,6 +2112,11 @@ class DiscordTurnLifecycle(OutputGate):
         pass
 
     @property
+    def turn_id(self) -> uuid.UUID | None:
+        """The turn's durable ID, which its Stop button carries."""
+        return self._turn_id
+
+    @property
     def card_message_id(self) -> str | None:
         """Original status card ID, used to retire its durable intent."""
         card = self._initial_card_message_ref
@@ -2134,6 +2152,12 @@ class DiscordTurnLifecycle(OutputGate):
         including when the terminal edit itself failed.
         """
         return self._terminal_shown
+
+    @property
+    def outcome_shown(self) -> bool:
+        """Whether the person sees how the turn ended. A card can have `ended` for an answer
+        that was then not sent."""
+        return self._terminal_shown and not self._answer_lost
 
     @property
     def first_post_attempted(self) -> bool:

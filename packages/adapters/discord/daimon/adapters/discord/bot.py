@@ -48,6 +48,11 @@ from daimon.adapters.discord.context import (
     forwarded_lines,
 )
 from daimon.adapters.discord.continuation_dispatch import dispatch_pending_continuations
+from daimon.adapters.discord.dm_github_requests import (
+    show_connected,
+    show_expired,
+    show_ready,
+)
 from daimon.adapters.discord.document_versions import (
     DocumentVersions,
     SweepOwner,
@@ -85,6 +90,7 @@ from daimon.adapters.discord.names import (
     list_guilds_once,
     remember_guild_channels,
     remember_guild_user,
+    server_name,
 )
 from daimon.adapters.discord.output_delivery import Conversation, deliver_session_outputs
 from daimon.adapters.discord.outsiders import is_public_thread
@@ -130,7 +136,7 @@ from daimon.adapters.discord.watch_access import require_watch_thread_access
 from daimon.adapters.discord.workflow_asks import AskButton
 from daimon.adapters.discord.workflow_cards import card_editor, card_sender, web_at
 from daimon.adapters.discord.workflow_delivery import make_discord_workflow_poster
-from daimon.core.access_policy import DM_SCOPE_PREFIX
+from daimon.core.access_policy import DM_SCOPE_PREFIX, real_channel_id
 from daimon.core.agent_identity import (
     AgentIdentity,
     identity_enabled_for,
@@ -168,7 +174,10 @@ from daimon.core.continuity.messages import (
     render_current_work_must_finish,
     render_preparation_failed,
 )
-from daimon.core.continuity.private_chats import dispatch_private_continuations
+from daimon.core.continuity.private_chats import (
+    PRIVATE_REASONS,
+    dispatch_private_continuations,
+)
 from daimon.core.continuity.scope_timers import DeliveryRetry, RunScopeTimer
 from daimon.core.continuity.wakes import WakeThread, run_wake_poller, skip_thread_wakes
 from daimon.core.continuity.watch_notices import poll_watch_notices
@@ -199,6 +208,7 @@ from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.membership import Membership
 from daimon.core.model_reactions import model_marks
+from daimon.core.notice_facts import fact_lines, thing_in, with_server
 from daimon.core.ops_alerts import alert_ops
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.outbound.opt_out import untag_opted_out
@@ -212,6 +222,7 @@ from daimon.core.selfhosted_models import open_side_calls
 from daimon.core.stores import write_proofs
 from daimon.core.stores.agent_posts import get_post
 from daimon.core.stores.audience_facts import FACTS_WAIT_S, list_channel_facts
+from daimon.core.stores.direct_messages import DirectMessageRow
 from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.discord_message_admissions import (
     MessageClaim,
@@ -294,7 +305,7 @@ from daimon.core.turn.errors import (
     SessionPreparationFailed,
 )
 from daimon.core.turn.lifecycle import TurnLifecycle
-from daimon.core.turn.mutation_gate import initial_send_prefix
+from daimon.core.turn.mutation_gate import initial_send_prefix, send_prefix
 from daimon.core.turn.notices import RefusalNouns, admission_refusal_text, short_ref
 from daimon.core.turn.orphan_card import decide_orphan_card, read_orphan_turn
 from daimon.core.turn.outcomes import observe_turn, record_refusal
@@ -593,7 +604,7 @@ def admission_refusal_message(
     `request_id` adds the `Ref` line a person quotes to an admin."""
     return admission_refusal_text(
         reason,
-        DISCORD_REFUSAL_NOUNS,
+        RefusalNouns.for_platform("discord", place="dm") if in_dm else DISCORD_REFUSAL_NOUNS,
         bot_name=_resolve_bot_display_name(settings),
         in_dm=in_dm,
         cause=cause,
@@ -662,6 +673,13 @@ def _build_snag_card() -> discord.ui.LayoutView:
         "Setup hit a snag — still working on it. Mention me to nudge it along.",
         title="⚠️ Setup hit a snag",
     )
+
+
+def _naming(card: discord.ui.LayoutView, guild: discord.Guild) -> discord.ui.LayoutView:
+    """`card` with its server named at the end, for a card the owner reads in a direct message."""
+    container = next(c for c in card.children if isinstance(c, discord.ui.Container))
+    container.add_item(discord.ui.TextDisplay(fact_lines(("Server", guild.name))))
+    return card
 
 
 def _pick_post_channel(guild: discord.Guild) -> discord.abc.Messageable | None:
@@ -801,20 +819,24 @@ _PARTICIPATION_BATCH_MAX_QUIET_PERIODS: Final[int] = BATCH_MAX_QUIET_PERIODS
 PROTECTED_CHANNEL_REACTION: Final[str] = "🔒"
 
 
-def protected_channel_notice(protection: ConfirmedProtection, *, channel_id: str) -> str:
+def protected_channel_notice(
+    protection: ConfirmedProtection, *, channel_id: str, server: str | None = None
+) -> str:
     """The DM telling a mentioner why a Who-can-post-Nobody place stayed quiet.
 
     Names the rule that actually matched: a channel rule is changed from the
-    Permissions screen by a server admin; a category rule only from the CLI.
+    Permissions screen by a server admin; a category rule only from the CLI. A DM is
+    outside the server, so it names the server when it is known.
     """
     if protection.scope == "category":
         return (
-            f"Daimon can't reply in <#{channel_id}>: the **Who can post** rule on its "
-            "category is **Nobody**. Whoever runs Daimon for this server can change it."
+            f"Daimon can't reply in {thing_in(f'<#{channel_id}>', server)}: the **Who can post** "
+            "rule on its category is **Nobody**. Whoever runs Daimon for "
+            f"{server or 'this server'} can change it."
         )
     return (
-        f"Daimon can't reply in <#{protection.rule_id}>: its **Who can post** rule is "
-        "**Nobody**. A server admin can change it in `/agent-setup` → "
+        f"Daimon can't reply in {thing_in(f'<#{protection.rule_id}>', server)}: its "
+        "**Who can post** rule is **Nobody**. A server admin can change it in `/agent-setup` → "
         "**Who answers where** → **Permissions**."
     )
 
@@ -1420,6 +1442,7 @@ class DaimonBot(commands.Bot):
         self._stop_write_card_refreshes()
         # Held direct messages are answered now, inside the grace window.
         self.dispatch("drain")
+        await asyncio.sleep(0)  # its listeners start, so what they do is waited for below
         # Pending auto batches are unasked-for turns that have not started;
         # dropping them is free, whereas letting a timer fire mid-drain would
         # admit a new turn the drain is trying to stop.
@@ -1592,6 +1615,7 @@ class DaimonBot(commands.Bot):
                             self.member_reads_channel,
                             self.is_closed,
                             self.runtime.settings.direct_message_policies,
+                            lambda guild_id: server_name(self, guild_id),
                         ),
                         should_stop=lambda: self.draining or self.is_closed(),
                     )
@@ -1611,7 +1635,7 @@ class DaimonBot(commands.Bot):
         from daimon.adapters.discord.commands.agent_setup import AgentSetupCog
         from daimon.adapters.discord.commands.away import AwayCog
         from daimon.adapters.discord.commands.billing import BillingCog
-        from daimon.adapters.discord.commands.cold_dm_views import ChangeButton
+        from daimon.adapters.discord.commands.cold_dm_views import ChangeButton, LeftPicker
         from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
         from daimon.adapters.discord.commands.github import GitHubCog
         from daimon.adapters.discord.commands.help import HelpCog
@@ -1719,6 +1743,8 @@ class DaimonBot(commands.Bot):
         self.add_dynamic_items(PrivateAnswerButton)
         # Change on the card naming who answers a DM: works on every such card there is.
         self.add_dynamic_items(ChangeButton)
+        # The form it opens, left open by a crash: a press opens it afresh.
+        self.add_view(LeftPicker())
         # Switch on a conversation model card from before picks applied at once.
         from daimon.adapters.discord.stale_thread_switch import StaleThreadSwitchButton
 
@@ -1755,7 +1781,7 @@ class DaimonBot(commands.Bot):
                 owner = None
         if owner is not None:
             try:
-                return await owner.send(view=card)
+                return await owner.send(view=_naming(card, guild))
             except discord.HTTPException as exc:
                 log.warning("guild_post_dm_failed", guild_id=str(guild.id), error=str(exc))
         log.warning("guild_post_skipped", guild_id=str(guild.id))
@@ -1773,7 +1799,9 @@ class DaimonBot(commands.Bot):
         welcome = self._welcome_messages.pop(guild.id, None)
         if welcome is not None:
             try:
-                await welcome.edit(**card_edit(card))
+                await welcome.edit(
+                    **card_edit(card if welcome.guild is not None else _naming(card, guild))
+                )
                 return
             except discord.HTTPException as exc:
                 log.warning("guild_welcome_edit_failed", guild_id=str(guild.id), error=str(exc))
@@ -2503,14 +2531,13 @@ class DaimonBot(commands.Bot):
     ) -> None:
         """Recover one intent independently so a delayed search cannot block others."""
         await self.wait_until_ready()
-        thread: discord.Thread | None = None
+        thread: discord.Thread | discord.DMChannel | None = None
         candidate_message_ids: set[int] = set()
         for attempt in range(3):
             try:
-                channel = self.get_channel(int(intent.thread_id)) or await self.fetch_channel(
-                    int(intent.thread_id)
-                )
-                if not isinstance(channel, discord.Thread):
+                room = int(real_channel_id(intent.thread_id, intent.channel_id or intent.thread_id))
+                channel = self.get_channel(room) or await self.fetch_channel(room)
+                if not isinstance(channel, discord.Thread | discord.DMChannel):
                     log.warning(
                         "turn.card_intent_thread_unavailable",
                         intent_id=str(intent.id),
@@ -2582,7 +2609,7 @@ class DaimonBot(commands.Bot):
         self,
         intent: TurnCardIntentRow,
         *,
-        thread: discord.Thread | None,
+        thread: discord.Thread | discord.DMChannel | None,
         candidate_message_ids: set[int] | None = None,
     ) -> None:
         """Count unresolved passes, then retire an aged intent at the configured limit."""
@@ -3623,7 +3650,13 @@ class DaimonBot(commands.Bot):
         dm_sent = False
         try:
             await message.author.send(
-                view=notice_card(protected_channel_notice(protection, channel_id=channel_id))
+                view=notice_card(
+                    protected_channel_notice(
+                        protection,
+                        channel_id=channel_id,
+                        server=message.guild.name if message.guild is not None else None,
+                    )
+                )
             )
             dm_sent = True
         except Exception as exc:  # DMs closed, or the author is a bot
@@ -4798,6 +4831,8 @@ class DaimonBot(commands.Bot):
         return self.get_channel(channel_id) or await self.fetch_channel(channel_id)
 
     async def _post_github_request_expiry(self, request: AccessRequest) -> bool:
+        if request.thread_id.startswith(DM_SCOPE_PREFIX):
+            return await show_expired(self, self.runtime, request)
         try:
             channel = await self._channel_by_id(int(request.thread_id))
             if not isinstance(channel, discord.abc.Messageable):
@@ -4848,6 +4883,9 @@ class DaimonBot(commands.Bot):
                         return False
                     if response.status >= 500:
                         return False
+            if (notice.origin_thread_id or "").startswith(DM_SCOPE_PREFIX):
+                await show_connected(self, self.runtime, tenant, notice)
+                return True
             # Only the person who connected hears about it, privately. Nobody else in
             # the channel needs a follow-up message.
             return True
@@ -4877,7 +4915,11 @@ class DaimonBot(commands.Bot):
             )
             return sent if sent is not None else False
 
-        await poll_watch_notices(self.runtime.sessionmaker, deliver=deliver)
+        await poll_watch_notices(
+            self.runtime.sessionmaker,
+            deliver=deliver,
+            server_of=lambda workspace_id: server_name(self, workspace_id),
+        )
 
     async def member_reads_channel(self, guild_id: int, channel_id: int, user_id: int) -> bool:
         """Whether a member may view `channel_id` and read its history (a lead's sales channel)."""
@@ -4893,14 +4935,16 @@ class DaimonBot(commands.Bot):
         """One round of the workflow cards and, where connections are set up, of the
         connection requests."""
         links = web_at(self.runtime, self._channel_by_id)
-        send = card_sender(self.runtime.sessionmaker, self.open_member_dm)
+        send = card_sender(self.runtime.sessionmaker, self.open_member_dm, client=self)
         workflows = chat_cards.follower(
             self.runtime.sessionmaker,
             self.runtime.settings,
             platform="discord",
             links=links,
             send=send,
-            edit=lambda _, place, card: card_editor(self._channel_by_id, place, card),
+            edit=lambda tenant_id, place, card: card_editor(
+                self._channel_by_id, place, card, client=self, tenant_id=tenant_id
+            ),
         )
         if self.runtime.connections is None:
             return workflows
@@ -5000,7 +5044,7 @@ class DaimonBot(commands.Bot):
         return True
 
     async def _go_on_in_private(self, wake: WakeThread) -> None:
-        """Run what an answered request card lets go on in a private chat."""
+        """Run what is queued for a private chat, but for its timers (`_open_scope_timers`)."""
         from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
 
         cog = self.get_cog("DirectMessageCog")
@@ -5010,7 +5054,21 @@ class DaimonBot(commands.Bot):
         async def tell(row: TaskContinuationRow, text: str) -> None:
             user_id = int(row.requester_external_user_id)
             user = self.get_user(user_id) or await self.fetch_user(user_id)
-            await user.send(view=notice_card(text), allowed_mentions=discord.AllowedMentions.none())
+            tenant = await get_tenant_liveness(self.runtime.sessionmaker, row.tenant_id)
+            server = server_name(self, tenant.external_id) if tenant is not None else None
+            await user.send(
+                view=notice_card(with_server(text, server)),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+        async def run_turn(row: TaskContinuationRow, chat: DirectMessageRow, seed: str) -> None:
+            if row.reason == "github_access_ready":
+                await show_ready(self, self.runtime, row.idempotency_key)
+            confirmed = row.reason == "confirmed_call"
+            async with send_prefix(
+                self._confirmed_call_prefix(row.tenant_id, row) if confirmed else None
+            ):
+                await cog.go_on(row, chat, seed)
 
         await dispatch_private_continuations(
             self.runtime.sessionmaker,
@@ -5018,10 +5076,11 @@ class DaimonBot(commands.Bot):
             tenant_id=wake.tenant_id,
             platform="discord",
             scope_id=wake.thread_id,
-            run_turn=cog.go_on,
+            run_turn=run_turn,
             sent_at=lambda i: discord.utils.snowflake_time(int(i)) if i.isdigit() else None,
             tell=tell,
-            dispatch_errors=(discord.HTTPException,),
+            dispatch_errors=(discord.HTTPException, SQLAlchemyError, MAResolverMissError),
+            reasons=PRIVATE_REASONS,
         )
 
     async def _open_scope_timers(
@@ -5043,10 +5102,10 @@ class DaimonBot(commands.Bot):
             now=datetime.now(UTC),
         )
         for row in rows:
-            if row.reason == "private_input_applied" and row.thread_id.startswith(DM_SCOPE_PREFIX):
+            if row.reason in PRIVATE_REASONS and row.thread_id.startswith(DM_SCOPE_PREFIX):
                 continue  # `_go_on_in_private` runs it.
             if row.reason != "timer":
-                # Nothing else runs in a private scope; never leave one listed forever.
+                # Nothing else runs in a channel's scope; never leave one listed forever.
                 claim = await claim_wake(
                     self.runtime.sessionmaker,
                     idempotency_key=row.idempotency_key,
@@ -5162,6 +5221,7 @@ class DaimonBot(commands.Bot):
                 self.runtime.settings.direct_message_policies, tenant_id
             ),
             membership_resolver=self.membership_resolver,
+            server_of=lambda guild_id: server_name(self, guild_id),
         )
 
     async def _open_watch_report(self, row: TaskContinuationRow) -> None:
@@ -5268,6 +5328,7 @@ class DaimonBot(commands.Bot):
                     self.runtime.settings.direct_message_policies, tenant_id
                 ),
                 membership_resolver=self.membership_resolver,
+                server_of=lambda guild_id: server_name(self, guild_id),
             )
             return
         if watch_delivery_scope(watch) != "new_thread":

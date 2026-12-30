@@ -163,6 +163,8 @@ async def deliver_session_outputs(
             return
         landed = await target.attach(file.content, name)
         if landed is None:
+            if answer is not None:
+                await check_protection()  # the edit may have been refused, not failed
             try:
                 sent = await thread.send(
                     file=discord.File(io.BytesIO(file.content), filename=name),

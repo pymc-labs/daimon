@@ -9,11 +9,13 @@ never shows a live button for a form that can no longer open.
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Literal
 
 import structlog
+from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.stores.credential_requests import expire_unclicked_credential_requests
 from daimon.core.stores.domain import CredentialRequestRow
 from daimon.core.stores.github_access_requests import (
@@ -36,21 +38,37 @@ async def poll_expired_requests_once(
     now: datetime | None = None,
     limit: int = 20,
 ) -> int:
-    """Claim, post and settle groups while the row locks prevent duplicate posts."""
+    """Claim, post and settle groups while the row locks prevent duplicate posts.
+
+    A group whose post fails waits for the next poll; the ones after it are told now.
+    """
     current = now or datetime.now(UTC)
     delivered = 0
+    failed: set[uuid.UUID] = set()
     for _ in range(limit):
         async with sessionmaker.begin() as session:
-            group = await claim_due_expiry_group(session, platform=platform, now=current)
+            group = await claim_due_expiry_group(
+                session, platform=platform, now=current, skip=failed
+            )
             if not group:
                 break
-            if not await post(group[0]):
-                break
-            await mark_expiry_notice_sent(
-                session, request_ids=tuple(row.id for row in group), now=current
-            )
+            request_ids = tuple(row.id for row in group)
+            # One line for a thread. A direct message has a card for each request, and each says so.
+            told = group if group[0].thread_id.startswith(DM_SCOPE_PREFIX) else group[:1]
+            if not all([await _posted(post, request) for request in told]):
+                failed.update(request_ids)
+                continue
+            await mark_expiry_notice_sent(session, request_ids=request_ids, now=current)
             delivered += 1
     return delivered
+
+
+async def _posted(post: PostExpiry, request: AccessRequest) -> bool:
+    try:
+        return await post(request)
+    except Exception:
+        _log.exception("github_request.expiry_post_failed", platform=request.platform)
+        return False
 
 
 async def retire_expired_forms_once(

@@ -29,6 +29,7 @@ from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.dm_access import roles_by_membership, sender_admission
 from daimon.core.membership import MembershipResolver
 from daimon.core.message_split import split_fenced
+from daimon.core.notice_facts import brief, small_line
 from daimon.core.stores.direct_messages import dm_enabled
 from daimon.core.stores.domain import TaskContinuationRow
 from daimon.core.stores.tenants import get_tenant
@@ -140,9 +141,11 @@ async def deliver_dm_timer(
     member_present: Callable[[int, int], Awaitable[bool]],
     dm_policy: Callable[[uuid.UUID], DirectMessagePolicy],
     membership_resolver: MembershipResolver | None,
+    server_of: Callable[[str], str | None] = lambda _guild_id: None,
 ) -> int:
     """Run the DM turn and send its text to the owner in chunks; how many were sent.
 
+    The text opens with a small line naming the timer and its server (`server_of`).
     `open_dm(guild, user)` raises `LookupError` when the owner is not a human member.
     """
     owner = row.requester_external_user_id
@@ -183,8 +186,10 @@ async def deliver_dm_timer(
             raise AdmissionDenied(reason="invoker_not_allowed")
         return guild
 
-    async def turn(_guild: int) -> str:
-        return await run_turn()
+    async def turn(guild: int) -> str:
+        work = brief(row.requested_work or "")
+        label = f'Timer "{work}"' if work else "Timer"
+        return f"{small_line(label, server_of(str(guild)))}\n\n{await run_turn()}"
 
     async def owner_dm(guild: int) -> discord.abc.Messageable:
         return await open_dm(guild, int(owner))

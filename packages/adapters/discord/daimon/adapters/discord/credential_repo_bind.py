@@ -56,8 +56,8 @@ import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.discord.agent_setup.write import load_agent_inline_pat, store_inline_pat
-from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import admin_caller, is_platform_admin
+from daimon.adapters.discord.press import tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.agent_reach import load_target_facts
@@ -113,13 +113,6 @@ async def resolve_ma_agent_for_uuid(
     return None
 
 
-async def _send_ephemeral(interaction: discord.Interaction, content: str) -> None:  # type: ignore[type-arg]  # discord.Interaction default generic arg; only response/followup are used
-    if interaction.response.is_done():
-        await interaction.followup.send(view=notice_card(content), ephemeral=True)
-    else:
-        await interaction.response.send_message(view=notice_card(content), ephemeral=True)
-
-
 async def refuse_if_shared_and_not_admin_for_request(
     interaction: discord.Interaction,  # type: ignore[type-arg]  # discord.Interaction default generic arg; only response/followup/guild_id/user are used
     *,
@@ -172,7 +165,7 @@ async def refuse_if_shared_and_not_admin_for_request(
             request_tenant_id=str(tenant_id),
             interaction_guild_id=interaction.guild_id,
         )
-        await _send_ephemeral(interaction, _WRONG_GUILD_MESSAGE)
+        await tell_presser(interaction, _WRONG_GUILD_MESSAGE)
         return True
     if is_platform_admin(interaction):  # pyright: ignore[reportArgumentType]  # discord.Interaction vs Interaction[commands.Bot]; is_platform_admin only reads user/guild
         return False
@@ -183,7 +176,7 @@ async def refuse_if_shared_and_not_admin_for_request(
         if await is_guild_admin(interaction, action=DelegatedAction.SKILLS):
             return False
     if operation == "repo_bind":
-        await _send_ephemeral(interaction, "Only a platform admin can bind GitHub repos.")
+        await tell_presser(interaction, "Only a platform admin can bind GitHub repos.")
         return True
     agent = await resolve_ma_agent_for_uuid(
         runtime.anthropic, tenant_id=tenant_id, agent_id=agent_id, records=runtime.sessionmaker
@@ -194,7 +187,7 @@ async def refuse_if_shared_and_not_admin_for_request(
             tenant_id=str(tenant_id),
             agent_id=str(agent_id),
         )
-        await _send_ephemeral(interaction, _AGENT_GONE_MESSAGE)
+        await tell_presser(interaction, _AGENT_GONE_MESSAGE)
         return True
     is_daimon_managed = agent.metadata.get(MA_METADATA_KEY_MANAGED) == "true"
     async with runtime.sessionmaker() as session:
@@ -213,7 +206,7 @@ async def refuse_if_shared_and_not_admin_for_request(
         )
     outcome = decide_operation(operation, is_admin=False, target=facts)
     if outcome in ("managed_agent", "needs_admin"):
-        await _send_ephemeral(
+        await tell_presser(
             interaction,
             _SHARED_AGENT_SKILLS_MESSAGE,
         )

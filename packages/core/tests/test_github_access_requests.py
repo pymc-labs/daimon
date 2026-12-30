@@ -6,13 +6,14 @@ import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock
 
 import pytest
 from cryptography.fernet import Fernet
 from daimon.core._models import (
     Account,
+    AgentGitHubGrant,
     CredentialRequest,
     GitHubAccessRequest,
     GitHubConnectInvitation,
@@ -31,11 +32,13 @@ from daimon.core.stores import github_access, github_app_installations, github_p
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.domain import CredentialRequestRow
 from daimon.core.stores.github_access_requests import (
+    AccessRequest,
     cancel_request,
     claim_due_expiry_group,
     dismiss_delivery,
     get_delivery,
     get_request,
+    grant_wake_key,
     list_asker_requests,
     list_waiting,
     mark_expiry_notice_sent,
@@ -51,9 +54,11 @@ from daimon.core.stores.github_request_actions import (
     approve_connected_request,
     approve_connection_request,
     finish_confirmed_requests,
+    go_on_with_granted_dms,
     lock_confirmed_request_repos,
 )
 from daimon.core.stores.task_continuations import get_continuation
+from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
 from pydantic import SecretStr
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -647,6 +652,52 @@ async def test_expiry_poller_posts_once_for_thread(
     assert posted == ["thread"]
 
 
+@pytest.mark.parametrize("failure", ["refused", "raises"])
+async def test_a_thread_that_cannot_be_told_holds_up_no_other(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], failure: str
+) -> None:
+    tenant = await make_tenant(db_session)
+    asker = await make_account(db_session, tenant=tenant)
+    now = datetime.now(UTC)
+    for days, thread in ((10, "broken"), (9, "next"), (8, "last")):
+        await request_access(
+            db_session,
+            tenant_id=tenant.id,
+            requester_account_id=asker.id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id=thread,
+            agent_id=uuid.uuid4(),
+            ma_agent_id="ag_helper",
+            agent_name="Helper",
+            repo_name="example/repo",
+            requested_work="Continue the report",
+            is_admin=True,
+            now=now - timedelta(days=days),
+        )
+    broken, told = True, list[str]()
+
+    async def post(request: Any) -> bool:
+        if request.thread_id == "broken" and broken:
+            if failure == "raises":
+                raise RuntimeError("no connection")
+            return False
+        told.append(request.thread_id)
+        return True
+
+    async def poll() -> int:
+        return await poll_expired_requests_once(
+            db_session_factory, platform="discord", post=post, now=now
+        )
+
+    assert await poll() == 2
+    assert told == ["next", "last"]
+    broken = False
+    assert await poll() == 1
+    assert told == ["next", "last", "broken"], "it is tried again"
+
+
 @pytest.mark.asyncio
 async def test_ready_request_enqueues_one_unfinished_turn(db_session: AsyncSession) -> None:
     tenant_id, asker_id, agent_id = (uuid.uuid4() for _ in range(3))
@@ -772,9 +823,7 @@ async def test_confirmed_connection_applies_one_admin_decision(db_session: Async
     assert {grant.repo_id for grant in grants} == {700, 701}
     assert all(grant.baseline_access == "write" for grant in grants)
     assert await get_continuation(db_session, idempotency_key=request.id) is None
-    grant_wake = await get_continuation(
-        db_session, idempotency_key=uuid.uuid5(request.id, "agent-grant")
-    )
+    grant_wake = await get_continuation(db_session, idempotency_key=grant_wake_key(request.id))
     assert grant_wake is not None and grant_wake.reason == "github_access_ready"
     assert (
         await list_waiting(db_session, tenant_id=tenant_id, visible_agent_ids=frozenset({agent_id}))
@@ -1028,3 +1077,76 @@ async def test_an_archived_workspace_gets_no_expiry_notice_until_it_is_back(
     )
     back = await claim_due_expiry_group(db_session, platform="discord", now=now)
     assert {row.tenant_id for row in back} == {archived_id}
+
+
+@pytest.mark.parametrize(
+    ("before", "ended"), [("none", "cancelled"), ("read", "cancelled"), ("hidden", "replaced")]
+)
+async def test_a_direct_message_goes_on_once_its_agent_may_write(
+    db_session: AsyncSession, before: str, ended: str
+) -> None:
+    """An admin adds the repo in the server, or gives more of one the agent already had."""
+    tenant = await make_tenant(db_session)
+    asker = await make_account(db_session, tenant=tenant)
+    admin = Account(id=uuid.uuid4(), tenant_id=tenant.id, role="admin")
+    db_session.add(admin)
+    agent_id = uuid.uuid4()
+    await github_app_installations.upsert(
+        db_session, installation_id=7, account_login="example", repo_full_names=["example/repo"]
+    )
+    await make_tenant_github_repo(
+        db_session, tenant_id=tenant.id, repo_id=70, full_name="example/repo", installation_id=7
+    )
+
+    async def grant(level: Literal["read", "write"]) -> None:
+        await github_access.stage_grant(
+            db_session,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            repo_id=70,
+            baseline_access=level,
+            ceiling_access=level,
+            granted_by_account_id=admin.id,
+        )
+
+    if before != "none":
+        await grant("read" if before == "read" else "write")
+    if before == "hidden":
+        await db_session.execute(update(AgentGitHubGrant).values(app_visible=False))
+
+    async def ask(repo_name: str) -> AccessRequest:
+        return await request_access(
+            db_session,
+            tenant_id=tenant.id,
+            requester_account_id=asker.id,
+            requester_platform_user_id="person",
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="dm:1b4e",
+            agent_id=agent_id,
+            ma_agent_id="ag_helper",
+            agent_name="Helper",
+            repo_name=repo_name,
+            requested_work="Fix the footer",
+            is_admin=False,
+            required_ability="write",
+        )
+
+    request = await ask("example/repo")
+    assert await go_on_with_granted_dms(db_session) == 0, "nobody gave it yet"
+    await grant("write")
+    assert await go_on_with_granted_dms(db_session) == 1
+
+    async def queued() -> str:
+        work = await get_continuation(db_session, idempotency_key=grant_wake_key(request.id))
+        assert work is not None
+        return work.status
+
+    assert await queued() == "pending", "the asker still has to link GitHub"
+    if ended == "replaced":
+        await ask("example/other")
+    else:
+        assert await cancel_request(
+            db_session, tenant_id=tenant.id, request_id=request.id, account_id=asker.id
+        )
+    assert await queued() == "cancelled", "a request that ended does no work"

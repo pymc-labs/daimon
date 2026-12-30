@@ -476,6 +476,18 @@ async def posts_by_message(
     return [(WaitPost.model_validate(post), Wait.model_validate(wait)) for post, wait in rows]
 
 
+async def tenant_of_post(
+    session: AsyncSession, *, platform: str, message_id: str
+) -> uuid.UUID | None:
+    """The workspace whose ask was posted as `message_id`, on a platform whose ids are global."""
+    stmt = (
+        select(WorkflowWaitPost.tenant_id)
+        .where(WorkflowWaitPost.platform == platform, WorkflowWaitPost.message_id == message_id)
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
 async def list_open_posts_for(
     session: AsyncSession,
     *,

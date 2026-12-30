@@ -417,8 +417,8 @@ class RoutineFireStore:
         await self.retire(session)
         return paused
 
-    async def lapsed_role_card(self) -> tuple[str, str]:
-        return lapsed_role_card(self._row, await routine_agent_name(self._sm, self._row))
+    async def lapsed_role_card(self, server: str | None) -> tuple[str, str]:
+        return lapsed_role_card(self._row, await routine_agent_name(self._sm, self._row), server)
 
     async def heal_agent_id(self, agent_id: str) -> bool:
         row = self._row

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import uuid
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -141,11 +142,25 @@ async def test_ask_derick_by_dm_resolves_by_its_button_and_closes_the_card(
 
     approve = f"wfa:{wait_id}:approve"
     assert "Ask " in await _press(world, monkeypatch, "aad-9", post, approve)
-    await _press(world, monkeypatch, "aad-2", post, approve)
+    closed = await _press(world, monkeypatch, "aad-2", post, approve)
+    assert "Approved.\\n" in closed and "Action.Execute" not in closed, (
+        f"the pressed card itself says so at once: {closed}"
+    )
     assert (await world.get(run.id)).status == "succeeded"
     await _deliver(world, recorder)
-    [closed] = recorder.surviving_messages()
-    assert "Approved by" in str(closed) and "Action.Execute" not in str(closed), closed
+    [queued] = recorder.surviving_messages()
+    assert "Approved." in str(queued) and "Action.Execute" not in str(queued), queued
+
+
+async def test_a_press_daimon_failed_on_says_what_to_do() -> None:
+    data = {"action": workflow_asks.VERB, "custom_id": f"wfa:{uuid.uuid4()}:approve"}
+    activity = SimpleNamespace(
+        value=SimpleNamespace(action=SimpleNamespace(data=data)), reply_to_id="1"
+    )
+    reply = await workflow_asks.AskActions(cast("Any", None)).on_action(
+        cast("Any", SimpleNamespace(activity=activity))
+    )
+    assert "was not saved" in str(cast("Any", reply).value), reply
 
 
 async def test_ask_reviewer_in_a_thread_refuses_strangers(db_session: AsyncSession) -> None:

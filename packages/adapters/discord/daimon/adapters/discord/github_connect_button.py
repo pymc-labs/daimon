@@ -12,8 +12,8 @@ import structlog
 from daimon.adapters.discord.agent_setup.github_connect_card import connect_card
 from daimon.adapters.discord.agent_setup.github_home import connect_controls
 from daimon.adapters.discord.bot import DaimonBot
-from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import admin_caller, is_member_guild_admin
+from daimon.adapters.discord.press import acknowledge, tell_presser
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.github_connect_cards import (
@@ -74,30 +74,17 @@ class GitHubConnectButton(
             await self._reveal(interaction)
         except Exception as error:
             _log.exception("github_connect.button_failed", error_type=type(error).__name__)
-            if interaction.response.is_done():
-                await interaction.followup.send(
-                    view=notice_card("GitHub setup is unavailable. Try again."),
-                    ephemeral=True,
-                )
-            else:
-                await interaction.response.send_message(
-                    view=notice_card("GitHub setup is unavailable. Try again."),
-                    ephemeral=True,
-                )
+            await tell_presser(interaction, "GitHub setup is unavailable. Try again.")
 
     async def _reveal(self, interaction: discord.Interaction[commands.Bot]) -> None:
         if interaction.guild_id is None or interaction.channel_id is None:
-            await interaction.response.send_message(
-                view=notice_card("This connection is no longer available."), ephemeral=True
-            )
+            await tell_presser(interaction, "This connection is no longer available.")
             return
         guild = interaction.guild or interaction.client.get_guild(interaction.guild_id)
         if guild is None:
-            await interaction.response.send_message(
-                view=notice_card("This connection is no longer available."), ephemeral=True
-            )
+            await tell_presser(interaction, "This connection is no longer available.")
             return
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await acknowledge(interaction)
         bot = cast(DaimonBot, interaction.client)
         tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(interaction.guild_id))
         clicker = await _clicker_check(
@@ -109,33 +96,25 @@ class GitHubConnectButton(
             intent_id=self.intent_id,
         )
         if clicker.refusal is not None:
-            await interaction.followup.send(
-                view=notice_card(clicker.refusal),
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            await tell_presser(interaction, clicker.refusal)
             return
         try:
             # The invitation is the requester's, so they must still manage the agent.
             requester = await guild.fetch_member(int(self.requester_id))
         except discord.HTTPException:
-            await interaction.followup.send(
-                view=notice_card("This connection is no longer available."), ephemeral=True
-            )
+            await tell_presser(interaction, "This connection is no longer available.")
             return
         manages = False
         if not is_member_guild_admin(requester, guild_owner_id=guild.owner_id):
             refusal = await _manager_refusal(bot, requester, tenant_id, self.intent_id)
             if refusal is not None:
-                await interaction.followup.send(view=notice_card(refusal), ephemeral=True)
+                await tell_presser(interaction, refusal)
                 return
             manages = True
         settings = bot.runtime.settings
         root = connect_root(settings)
         if root is None:
-            await interaction.followup.send(
-                view=notice_card("GitHub setup is unavailable."), ephemeral=True
-            )
+            await tell_presser(interaction, "GitHub setup is unavailable.")
             return
         credentials = build_multifernet(
             tuple(key.get_secret_value() for key in settings.crypto.keys)
@@ -176,9 +155,7 @@ class GitHubConnectButton(
                     reason="connect link shown to another person",
                 )
         if link is None:
-            await interaction.followup.send(
-                view=notice_card("This connection is no longer available."), ephemeral=True
-            )
+            await tell_presser(interaction, "This connection is no longer available.")
             return
         encrypted_token, agent_name = link
         token = decrypt_token(credentials, encrypted_token)

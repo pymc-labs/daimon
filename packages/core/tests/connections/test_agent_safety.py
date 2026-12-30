@@ -138,7 +138,7 @@ async def test_the_first_question_names_the_connection_who_shared_it_and_its_ser
     assert isinstance(card, ConnectionCard), card
     prompt = _prompt(call, card)
     assert (prompt.title, prompt.buttons) == ("Use Tracker?", ("Use it", "Not now"))
-    facts = "Shared by Ana\nServer: tracker.example.com"
+    facts = "Shared by Ana\nAddress: tracker.example.com"
     readers = "\nOthers in this chat can read the answers." if room else ""
     assert prompt.consequence == f"{facts}{readers}"
     assert "anything" not in str(prompt), "the model's words are not on it"
@@ -207,7 +207,7 @@ async def test_a_card_is_for_the_handle_a_list_showed_and_not_for_a_namesake(
         )  # fmt: skip
     asking.ids["tracker-2"] = twin.id
     card = await _card(asking, _call(FIRST, connection="tracker"), room=True)
-    assert isinstance(card, ConnectionCard) and "Server: tracker.example.com" in card.note, card
+    assert isinstance(card, ConnectionCard) and "Address: tracker.example.com" in card.note, card
     await asking.allow()
     card = await _card(asking, _change(), room=True)
     assert isinstance(card, ConnectionCard) and card.note == "Uses the shared key.", card

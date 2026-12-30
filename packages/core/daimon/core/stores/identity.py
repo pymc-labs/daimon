@@ -15,6 +15,7 @@ from daimon.core._models import (
     PlatformPrincipal,
     PrincipalLink,
     Tenant,
+    UsageEvent,
     WebPerson,
     WorkspaceMember,
     WorkspaceMemberSync,
@@ -186,6 +187,36 @@ async def find_platform_principal(
     )
     orm = (await session.execute(stmt)).scalar_one_or_none()
     return None if orm is None else PlatformPrincipalRow.model_validate(orm)
+
+
+async def list_platform_principals_for_user(
+    session: AsyncSession, *, platform: str, external_id: str
+) -> list[PlatformPrincipalRow]:
+    """One chat user's principals in every workspace of `platform`, the last used first.
+
+    Archived workspaces included. Reads only, as `find_platform_principal`. For a platform
+    whose user ids are the same everywhere (Discord)."""
+    last_used = (
+        select(func.max(UsageEvent.occurred_at))
+        .where(
+            UsageEvent.tenant_id == PlatformPrincipal.tenant_id,
+            UsageEvent.platform_user_id == PlatformPrincipal.external_id,
+        )
+        .scalar_subquery()
+    )
+    stmt = (
+        select(PlatformPrincipal)
+        .join(Tenant, Tenant.id == PlatformPrincipal.tenant_id)
+        .where(
+            PlatformPrincipal.platform == platform,
+            PlatformPrincipal.external_id == external_id,
+            Tenant.platform == platform,
+        )
+        .order_by(
+            func.coalesce(last_used, PlatformPrincipal.created_at).desc(), PlatformPrincipal.id
+        )
+    )
+    return [PlatformPrincipalRow.model_validate(row) for row in await session.scalars(stmt)]
 
 
 async def delete_for_principal(
