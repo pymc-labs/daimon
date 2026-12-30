@@ -53,7 +53,7 @@ DESCRIPTIONS: Mapping[Action, str] = MappingProxyType(
         "here": "Who answers here and what it can use",
         "setup": "Your agents and where they answer",
         "github": "Connect GitHub repos",
-        "memory": "What the agent remembers",
+        "memory": "Clear your notes with this agent",
         "model": "This conversation's model",
         "routines": "Scheduled jobs",
         "workflows": "Run, pause or open a workflow",

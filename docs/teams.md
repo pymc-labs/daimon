@@ -286,7 +286,7 @@ without a leading `/`, is a command.
 | `settings` | In a channel post, see and change every feature for the post, its channel or the organisation; see [features](features.md). |
 | `model` | Pick the model for the conversation you send it in. A different provider shows what changes and asks once. |
 | `routines` | List routines (admins see all); admins create, and admins and creators pause, resume or delete. |
-| `memory` | Show what the agent remembers here. `memory mine` shows your personal memory, and `memory forget-mine` clears it after a code. |
+| `memory` | `memory forget-mine` clears all your notes with this agent after a code. |
 | `privacy` | See, export or delete what Daimon stores about you, or disconnect your Microsoft account. |
 | `billing` | Your usage and credit left. Admins also see spend, channel budgets and can add credit. |
 | `support` | Ask a person; the [limits and menu](support.md) set the cost. |
