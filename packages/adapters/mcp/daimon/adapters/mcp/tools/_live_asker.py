@@ -37,7 +37,7 @@ from daimon.core.stores import session_settle_state as settle_state
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.mux_state import database_clock
 from daimon.core.stores.turn_origins import read_execution_origin
-from daimon.core.workflows.agent_step import StepLimits, running_step_limits
+from daimon.core.workflows.agent_step import StepLimits, running_action_limits, running_step_limits
 from daimon.core.workflows.connected import turn_of_run
 from fastmcp.server.dependencies import get_access_token
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -150,13 +150,15 @@ async def _step(
     runtime: McpRuntime, auth: AuthIdentity, agent_id: uuid.UUID, run_id: uuid.UUID
 ) -> Asking | None:
     """The workflow step the credential is for, while it runs."""
-    step = await running_step_limits(
-        runtime.session_factory,
-        runtime.settings,
-        tenant_id=auth.tenant_id,
-        run_id=run_id,
-        execution_id=auth.execution_id,
-    )
+    sm, settings, tenant_id = runtime.session_factory, runtime.settings, auth.tenant_id
+    if auth.action_step:
+        step = await running_action_limits(
+            sm, settings, tenant_id=tenant_id, run_id=run_id, step_id=auth.execution_id
+        )
+    else:
+        step = await running_step_limits(
+            sm, settings, tenant_id=tenant_id, run_id=run_id, execution_id=auth.execution_id
+        )
     agent = await find_executing_agent(runtime, auth, agent_id)
     if step is None or agent is None:
         return None

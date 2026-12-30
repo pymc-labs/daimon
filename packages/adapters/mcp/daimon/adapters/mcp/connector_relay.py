@@ -36,7 +36,7 @@ from daimon.adapters.mcp.door_relay import (
     receiver_tool_error,
     served_receiver,
 )
-from daimon.adapters.mcp.door_transport import canonical_path
+from daimon.adapters.mcp.door_transport import canonical_path, is_error
 from daimon.adapters.mcp.eval_mcp import answer_relayed
 from daimon.adapters.mcp.identity_relay import (
     REFUSED_TEXT,
@@ -81,7 +81,9 @@ from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
 from daimon.core.mcp_auth import (
+    ACTION_STEP_CLAIM,
     CONTAINED_CLAIM,
     OPENAI_PINNED_MCP_LABEL,
     OPENAI_TEMPLATE_MCP_LABEL,
@@ -150,6 +152,11 @@ _INVALID_TOKEN_DESCRIPTION: Final = (
 RECONNECT_TEXT: Final = "This connector needs signing in again: the person can press Reconnect."
 GITHUB_TEXT: Final = "This agent can't reach GitHub here. Ask an admin to check its repositories."
 FAILED_TEXT: Final = "The connector didn't answer. Try again later."
+# "Try again" makes the step's `retry` apply: an Action only reads, so another try is safe.
+_DATA_ERROR_TEXT: Final = (
+    "The data server reported an error for this call. Try again. If it keeps failing, check "
+    "what the step sends, or ask an admin."
+)
 HOSTED_UNAVAILABLE_TEXT: Final = "I couldn’t use this data server. Please try again."
 UNKNOWN_RESULT_TEXT: Final = "I couldn't confirm whether this finished. Check before asking again."
 _OUTCOME_MAX: Final = 2000
@@ -205,6 +212,8 @@ LoadHostedAgent = Callable[
     ["RelayTurn", "TurnOriginRow"],
     Awaitable[tuple[Mapping[str, Connector], "BetaManagedAgentsAgent"] | None],
 ]
+#: The saved agent a turn's credential names; None when it can't be read.
+LoadAgent = Callable[["RelayTurn"], Awaitable["BetaManagedAgentsAgent | None"]]
 TokenFor = Callable[[RelayTurn, Connector], Awaitable[str | None]]
 OpenSession = Callable[[str, str | None], AbstractAsyncContextManager[McpToolSession]]
 SignedDoor = Callable[[SessionRequest], Awaitable[Response]]
@@ -236,11 +245,14 @@ def _uuid(raw: object) -> uuid.UUID | None:
         return None
 
 
-def _chat_turn(claims: Mapping[str, object]) -> RelayTurn | None:
-    """The turn that any chat credential names; `relay_turn` and `session_credential` pick."""
+def _chat_turn(claims: Mapping[str, object], *, action: bool = False) -> RelayTurn | None:
+    """The turn that any chat credential names; `relay_turn` and `session_credential` pick.
+    `action`: a workflow Action's one-call credential, which has no session."""
     account, tenant = _uuid(claims.get("sub")), _uuid(claims.get("tenant_id"))
     agent, session = _uuid(claims.get("chat_agent_id")), claims.get("chat_session_id")
     platform, exp = claims.get("platform"), claims.get("exp")
+    if action:
+        session = f"action:{claims.get('execution_id')}" if session is None else None
     if (
         account is None
         or tenant is None
@@ -347,6 +359,40 @@ def session_credential(claims: Mapping[str, object]) -> SessionCredential | None
         )
     except ValueError:
         return None
+
+
+def _action_credential(
+    claims: Mapping[str, object],
+) -> tuple[RelayTurn, SessionCredential] | None:
+    """The running Action that a one-call credential (`ACTION_STEP_CLAIM`) names."""
+    turn = _chat_turn(claims, action=True)
+    if (
+        turn is None
+        or claims.get(ACTION_STEP_CLAIM) is not True
+        or claims.get("routine_id") is not None
+        or turn.held
+        or turn.shared
+        or turn.confirmed_call_id is not None
+        or turn.token_jti is None
+        or turn.expires_at is None
+        or turn.workflow_run_id is None
+        or turn.execution_id is None
+    ):
+        return None
+    credential = SessionCredential(
+        tenant_id=turn.tenant_id,
+        account_id=turn.account_id,
+        agent_id=turn.agent_id,
+        grant=turn.chat_session_id,
+        hold=None,
+        jti=turn.token_jti,
+        expires_at=turn.expires_at,
+        asker_user_id=None,
+        workflow_execution=WorkflowExecution(turn.workflow_run_id, turn.execution_id),
+        connection=True,
+        action_step=True,
+    )
+    return turn, credential
 
 
 def _run_credential(
@@ -514,13 +560,14 @@ class ConnectorRelay:
         signed_door: SignedDoor | None = None,
         signed: SignedServers | None = None,
         load_hosted_agent: LoadHostedAgent | None = None,
+        load_agent: LoadAgent | None = None,
         calls: CallLog | None = None,
     ) -> None:
         self._auth, self._settings, self._sessionmaker = auth, settings, sessionmaker
         self._public_url = public_url
         self._route_prefix = urlsplit(public_url).path.rstrip("/") + RELAY_PATH
         self._load, self._token_for, self._post_card = load_connectors, token_for, post_card
-        self._load_hosted_agent = load_hosted_agent
+        self._load_hosted_agent, self._load_agent = load_hosted_agent, load_agent
         self._calls = calls
         self._open, self._clock, self._monotonic = open_session, clock, monotonic
         self._tools = tools or ToolsCache(clock=monotonic)
@@ -628,6 +675,8 @@ class ConnectorRelay:
         """Answer one message of a verified turn. `connection` is a call through the declared
         server's connection, whose own gate has let it through; `by_rule` a change that gate
         lets run without a card."""
+        if connection and claims.get(ACTION_STEP_CLAIM) is True:
+            return await self._action_answer(key, claims, message, raw_body)
         method = str(message["method"])
         turn, credential = relay_turn(claims), session_credential(claims)
         if connection and credential is not None:
@@ -666,6 +715,37 @@ class ConnectorRelay:
             )
             if (call := open_call()) is not None and call.outcome is None:
                 note("refused", "not_served")
+        return response
+
+    async def _action_answer(
+        self,
+        key: str,
+        claims: Mapping[str, object],
+        message: dict[str, JsonValue],
+        raw_body: bytes,
+    ) -> Response:
+        """A workflow Action's read through the declared server's connection, decided, signed and
+        recorded as an agent step's is. It has no session to read its agent from, so the
+        agent's record is read here."""
+        named, request_id = _action_credential(claims), message["id"]
+        if named is None:
+            return _error(request_id, -32001, REFUSED_TEXT)
+        turn, credential = named
+        with self._recorded(key, turn, claims, message):
+            saved = None if self._load_agent is None else await self._load_agent(turn)
+            if saved is None:
+                note("failed", "saved_agent_unavailable")
+                return receiver_tool_error(request_id, HOSTED_UNAVAILABLE_TEXT)
+            response = await self._session_request(
+                key, credential, claims, message, raw_body, saved_agent=saved
+            )
+            call = open_call()
+            if call is not None and call.outcome is None:
+                note("refused", "not_served")
+            theirs = call is None or call.outcome == "tool_error"
+            if theirs and is_error(_rpc_body(response)):
+                # A run's page shows why it failed, never the server's own words.
+                return receiver_tool_error(request_id, _DATA_ERROR_TEXT)
         return response
 
     def _recorded(
@@ -1205,10 +1285,11 @@ class ConnectorRelay:
         *,
         saved_agent: BetaManagedAgentsAgent | None = None,
     ) -> Response:
-        """A Managed Agents session's request, or an unattended run's on another provider, whose
-        `saved_agent` the relay read. It calls its connectors itself, so the only
-        thing here for it is a declared signed receiver of its own workspace. The signed
-        handler reads the agent's connectors afresh for each call, and refuses a shared name.
+        """A Managed Agents session's request, or that of an unattended run on another provider or
+        of a workflow's Action, whose `saved_agent` the relay read. It calls its connectors
+        itself, so the only thing here for it is a declared signed receiver of its own
+        workspace. The signed handler reads the agent's connectors afresh for each call, and
+        refuses a shared name.
 
         Connecting is answered whatever the place, turn or declaration, because a refused
         session goes without the tools for that turn.
@@ -1240,8 +1321,9 @@ class ConnectorRelay:
                     )
                     and (self._signed_door is None or not may_send_write(credential))
                     and not (
-                        # The signed handler decides a workflow step's own writes.
+                        # The signed handler decides an agent step's own writes.
                         self._signed_door is not None
+                        and not credential.action_step
                         and credential.workflow_execution is not None
                         and isinstance(tool, str)
                         and tool_fit(served[1].door, tool, "step") == "runs"
@@ -1793,6 +1875,23 @@ def build_connector_relay(
         found = connectors_of(source.spec)
         return (route_github(found, public_url) if routers.configured else found), saved
 
+    async def load_agent(turn: RelayTurn) -> BetaManagedAgentsAgent | None:
+        from anthropic import AnthropicError
+        from daimon.core.anthropic_guard import AnthropicDisabled
+        from mux.errors import ProviderError
+
+        try:
+            async with asyncio.timeout(FACTS_WAIT_S):
+                return await find_agent_by_derived_uuid_cached(
+                    runtime.client,
+                    runtime.resolver_cache,
+                    tenant_id=turn.tenant_id,
+                    agent_id=turn.agent_id,
+                    records=sessionmaker,
+                )
+        except (AnthropicDisabled, AnthropicError, ProviderError, TimeoutError, ValueError):
+            return None
+
     async def token_for(turn: RelayTurn, connector: Connector) -> str | None:
         if runtime.fernet is None:
             return None
@@ -1818,5 +1917,6 @@ def build_connector_relay(
         signed_door=signed_door,
         signed=signed,
         load_hosted_agent=load_hosted_agent,
+        load_agent=load_agent,
         calls=calls,
     )

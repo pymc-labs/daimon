@@ -50,7 +50,9 @@ class Restart(RuntimeError):
     """The attempt can't go on where it was; the next attempt starts afresh (retryable)."""
 
 
-def classify_step_error(err: BaseException, *, site: str) -> engine.Failed:
+def classify_step_error(
+    err: BaseException, *, site: str, include_traceback: bool = True
+) -> engine.Failed:
     """The step outcome `err` stands for, logged once with its cause (never its text)."""
     failed = _classify(err)
     fields: dict[str, object] = {
@@ -62,7 +64,7 @@ def classify_step_error(err: BaseException, *, site: str) -> engine.Failed:
     }
     if isinstance(err, AdmissionDenied):
         fields |= {"cause": err.cause, "provider": err.provider, "raised_at": err.site}
-    if failed.reason == "step_error":
+    if failed.reason == "step_error" and include_traceback:
         log.exception("workflow.step.errored", **fields)
     else:
         log.warning("workflow.step.errored", **fields)

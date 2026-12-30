@@ -396,6 +396,10 @@ _EXEMPT: dict[tuple[str, str], str] = {
     ("stores/channel_skills.py", "list_channel_skill_ids"): "a read",
     ("stores/company_data_changes.py", "_changes"): "a read for the sweep that prunes",
     ("stores/company_data_changes.py", "sweep"): _NO_POST,
+    (
+        "stores/gemini_pending_deletes.py",
+        "due",
+    ): "deletes provider copies already owed, including for archived workspaces",
     ("stores/compute_sessions.py", "save"): "stores a session of a turn already admitted",
     ("stores/mux_state.py", "pending_outbox"): "operations of turns admitted, fenced by a lease",
     ("stores/usage_events.py", "count_all"): "a count",

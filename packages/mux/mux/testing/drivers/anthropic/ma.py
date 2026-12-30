@@ -27,7 +27,7 @@ import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -63,6 +63,25 @@ class NotHandled(Exception):
 # ---------------------------------------------------------------------------
 
 Handler = Callable[[httpx.Request, re.Match[str]], httpx.Response]
+
+
+def read_tool_enabled(tools: list[dict[str, Any]]) -> bool:
+    """Whether a built-in toolset leaves the provider's read tool usable."""
+    for entry in tools:
+        if entry.get("type") != "agent_toolset_20260401":
+            continue
+        default = cast(dict[str, Any], entry.get("default_config") or {})
+        enabled = default.get("enabled") is not False
+        for config in cast(list[dict[str, Any]], entry.get("configs") or []):
+            if config.get("name") == "read" and config.get("enabled") is not None:
+                enabled = bool(config["enabled"])
+        if enabled:
+            return True
+    return False
+
+
+def _skills_without_read(body: dict[str, Any]) -> bool:
+    return bool(body.get("skills")) and not read_tool_enabled(body.get("tools") or [])
 
 
 @dataclass
@@ -533,6 +552,8 @@ def make_fake_ma_handler(
         if method == "POST" and path == "/v1/agents":
             body: dict[str, Any] = json.loads(request.content)
             err = _validate_mcp_toolset_crossref(body)
+            if err is None and _skills_without_read(body):
+                err = "agent.tools: skills require the read tool; keep read enabled."
             if err:
                 return httpx.Response(
                     400,
@@ -614,6 +635,8 @@ def make_fake_ma_handler(
                 # The response carries the model config form, as a create's does.
                 merged["model"] = {"id": body["model"], "speed": "standard"}
             err = _validate_mcp_toolset_crossref(merged)
+            if err is None and _skills_without_read(merged):
+                err = "agent.tools: skills require the read tool; keep read enabled."
             if err:
                 return httpx.Response(
                     400,

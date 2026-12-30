@@ -487,10 +487,13 @@ class SessionCredential:
     the room have let it through, so nothing has to be attached to the session."""
     by_rule: bool = False
     """An admin gave the tool full access, so the change needs no press on a card."""
+    action_step: bool = False
+    """A workflow's running Action holds it for one call (`ACTION_STEP_CLAIM`): it has no
+    session, and `workflow_execution` names the step itself, not a lane's grant."""
 
     @property
     def unattended(self) -> bool:
-        """A routine or a workflow's agent step made this session, not a person's turn."""
+        """A routine or a workflow's step made this call, not a person's turn."""
         return self.routine_execution is not None or self.workflow_execution is not None
 
 
@@ -857,7 +860,7 @@ async def mint_agent_mcp_token(
     `HOST_BUILTINS_CLAIM`: an unattended turn may use host built-ins only with it.
     ``workflow_execution`` signs an agent step's run and lane grant as MA's chat
     credential does, so the server and relay apply that step's decider and claims;
-    ``action_step`` marks its execution as an Action step's own-tool call
+    ``action_step`` marks its execution as an Action step's one call
     (`ACTION_STEP_CLAIM`). ``isolated`` signs `ISOLATED_CLAIM`: an isolated agent's turn.
     ``routine_fire`` signs the routine and the execution of the fire the turn runs in, as
     MA's chat credential does, so the server knows a routine's run for one. Nothing else may
@@ -1061,9 +1064,11 @@ HOST_BUILTINS_CLAIM = "host_builtins"
 ISOLATED_CLAIM = "daimon_isolated"
 #: The policy and run named by a provider-turn credential; no ordinary mint sets it.
 CONTAINED_CLAIM = "daimon_contained"
-#: An Action step's own-tool call (`workflows.tool_client`): its `execution_id` is the step,
-#: it may call only that step's tool, and it has no admin standing.
+#: An Action step's one call to Daimon's server (`workflows.tool_client`): its `execution_id`
+#: is the step, it may call only that step's tool, one of Daimon's own or a read of company
+#: data through `use_tool`, and it has no admin standing.
 ACTION_STEP_CLAIM = "workflow_action_step"
+CONTENT_FREE_CLAIM = "content_free"
 #: The routine's kind when this run began, signed on its provider credential.
 ROUTINE_STARTED_PRIVATE_CLAIM = "routine_started_private"
 
@@ -1123,6 +1128,10 @@ def registered_agent_claims_match(
             expected |= {"workflow_run_id", "execution_id"}
             if claims.get(ACTION_STEP_CLAIM) is True:
                 expected.add(ACTION_STEP_CLAIM)
+            # A workflow credential may carry this signed caller mark. Current
+            # worker tokens omit it.
+            if claims.get(CONTENT_FREE_CLAIM) is True:
+                expected.add(CONTENT_FREE_CLAIM)
         # A routine's fire: both or neither, and never beside a step.
         elif isinstance(claims.get("routine_id"), str):
             expected |= {"routine_id", "execution_id"}
