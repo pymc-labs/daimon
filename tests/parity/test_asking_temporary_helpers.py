@@ -870,8 +870,14 @@ async def test_a_cost_openai_never_tells_counts_a_fixed_amount_and_stops_nobody(
 async def test_a_helpers_late_usage_reaches_the_turn_that_asked(team: Team) -> None:
     """OpenAI reports after the helper's turn ended, in a read nothing of the turn holds."""
     team.moves.openai.usage = None
+
+    async def counted() -> bool:
+        """The desk's next look at the ask, which may be after its answer was read."""
+        return any(side.refs for side in turn.card.side_costs.values())
+
     async with _asking(team) as turn:
         assert (await turn.ask("new", model="Astra")).status == "done"
+        assert await eventually(counted)
         [(key, side)] = turn.card.side_costs.items()
         assert side.usd is None
         [ref] = side.refs
