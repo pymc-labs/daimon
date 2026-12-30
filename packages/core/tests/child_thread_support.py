@@ -6,12 +6,18 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
+from uuid import UUID
 
 import httpx
 from anthropic import AsyncAnthropic
 from anthropic._models import construct_type
 from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.core.ma import SessionEvent
+from daimon.core.scope import ResolvedConfig
+from daimon.core.turn.admission import Admission
+from daimon.core.turn.deps import TurnDeps
+from daimon.core.turn.prepare import PreparedTurn, bind_recorder
+from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
@@ -63,18 +69,55 @@ class FanoutMA:
             self.requests.append((request.method, path))
             if self.fail(path):
                 error = {"type": "api_error", "message": "Internal server error"}
-                return httpx.Response(500, json={"type": "error", "error": error})
+                return httpx.Response(
+                    500,
+                    headers={"x-should-retry": "false"},  # the SDK would wait before it retries
+                    json={"type": "error", "error": error},
+                )
             return serve(request)
 
+        self.handle = handle
         self.client: AsyncAnthropic = build_fake_anthropic(handle)
 
     def thread(self, thread_id: str) -> dict[str, Any]:
         return next(t for t in self.state.threads[FANOUT] if t["id"] == thread_id)
 
+    def until_listed_again(self, thread_id: str) -> Callable[[str], bool]:
+        """For `fail`: this thread can't be read before the session's threads are listed twice,
+        which the last render does once."""
+        return lambda path: thread_id in path and self.thread_requests().count(("GET", "")) < 2
+
     def thread_requests(self) -> list[tuple[str, str]]:
         """What was asked of the session's threads, as (method, rest of the path)."""
         prefix = f"/v1/sessions/{FANOUT}/threads"
         return [(m, p.removeprefix(prefix)) for m, p in self.requests if p.startswith(prefix)]
+
+
+def prepared_fanout(deps: TurnDeps, *, tenant_id: UUID, account_id: UUID) -> PreparedTurn:
+    """The next turn on the recorded session."""
+    record = bind_recorder(
+        deps,
+        tenant_id=tenant_id,
+        external_user_id="user-1",
+        ma_session_id=FANOUT,
+        model_id=LEAD_MODEL,
+    )
+    admission = Admission(
+        account_id=account_id,
+        agent=ma_agent(id="ag_1", tenant_id=tenant_id, model=LEAD_MODEL),
+        environment=ma_environment(id="env_1", tenant_id=tenant_id),
+        config=ResolvedConfig(agent_name="daimon", environment_name="default"),
+        memory_read_only=False,
+    )
+    return PreparedTurn(
+        admission=admission,
+        ma_session_id=FANOUT,
+        mapping_id=None,
+        watermark=None,
+        reused=True,
+        session_account_id=account_id,
+        _record=record,
+    )
 
 
 def session_events(events: list[dict[str, Any]]) -> list[SessionEvent]:

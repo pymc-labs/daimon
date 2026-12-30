@@ -122,6 +122,11 @@ class SideCost:
     estimated: bool = False
     """Whether `usd` counts a request priced before its usage was read."""
 
+    @property
+    def unread(self) -> bool:
+        """Whether nothing of it could be read, not even which requests it made."""
+        return self.usd is None and not self.refs
+
 
 _WORKER_STATUS: Mapping[str, HelperAskStatus] = {
     "completed": "done",

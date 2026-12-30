@@ -965,6 +965,40 @@ async def test_a_helper_that_leads_copies_of_itself_is_held_by_claudes_own_limit
         assert (refused.status, refused.reply) == ("failed", BUDGET_SPENT)
 
 
+async def test_a_helpers_copies_read_only_after_its_turn_count_for_the_turn_that_asked(
+    team: Team,
+) -> None:
+    script, looks = Script(team.moves.claude, {"WORK": [_spent(2_000_000)]}), 0  # $1 of its own
+    _leads_itself(team)
+
+    def not_yet(call: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        """The first look, for the helper's last render, fails."""
+        nonlocal looks
+        looks += 1
+        if looks > 1:
+            raise NotHandled
+        error = {"type": "api_error", "message": "Internal server error"}
+        return httpx.Response(
+            500, headers={"x-should-retry": "false"}, json={"type": "error", "error": error}
+        )
+
+    events = re.compile(r"/v1/sessions/[^/]+/threads/[^/]+/events")
+    team.moves.claude.router.routes.insert(0, ("GET", events, not_yet))
+
+    async def working() -> bool:
+        return bool(script.waiting)
+
+    async with _asking(team) as turn:
+        ask = await turn.ask("new", "WORK", wait=False)
+        assert await eventually(working)
+        [session] = script.waiting
+        script.copy_worked(session, 4_000_000)  # $2
+        script.finish(session)
+        assert (await turn.wait(ask))[0].status == "done"
+    [cost] = turn.card.side_costs.values()
+    assert (cost.usd, len(cost.refs)) == (Decimal(3), 2), "the copy's part is in it"
+
+
 @pytest.mark.parametrize("in_time", [True, False], ids=["done", "cut-off"])
 async def test_a_helpers_copies_are_billed_and_its_session_archived(
     team: Team, monkeypatch: pytest.MonkeyPatch, in_time: bool

@@ -36,7 +36,12 @@ def shown_cost(
 
 def shown_refs(observation: TurnObservation) -> list[dict[str, str]]:
     """The billed requests of the turn and of everything that ran beside it, as a reply
-    kept for the web app prices them again later. The outcome row keeps the turn's own."""
+    kept for the web app prices them again later. The outcome row keeps the turn's own.
+
+    Empty while a part is unread: priced from the others alone, the reply would show too little
+    and lose its estimate mark."""
+    if any(cost.unread for cost in observation.side_costs.values()):
+        return []
     return [
         *observation.usage_refs(),
         *(ref for cost in observation.side_costs.values() for ref in cost.refs),

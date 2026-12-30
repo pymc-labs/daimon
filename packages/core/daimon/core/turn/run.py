@@ -271,7 +271,7 @@ from daimon.core.turn_origin import (
     with_session_loss,
 )
 from daimon.core.usage_billing import ObservationBilled, ObservationRecorder
-from daimon.core.usage_sweep import SETTLE_BUDGET_S, settle_session
+from daimon.core.usage_sweep import SETTLE_BUDGET_S, note_child_costs, settle_session
 from daimon_door import may_run_under_sitting
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.events import Event
@@ -504,6 +504,8 @@ async def _settle(
     Runs once the turn is over -- after its answer or failure was rendered --
     so it never delays the user's message or spends the turn's ceiling.
     `settle_session` is bounded by its own page count and budget.
+    The copies the last render could not read in time are read once more, and the footer takes
+    what they used.
 
     Named boundary: a failed settle must not fail the user's turn. Recording
     is idempotent, so the next settle on the session retries whatever this one
@@ -539,6 +541,13 @@ async def _settle(
         # Also when it was cut off: a helper that didn't stop in time is.
         if seen.by_id and not settled:
             await _settle_later(deps, session_id=session_id)
+    if observation is not None and any(
+        observation.side_costs[thread_id].unread for thread_id in seen.by_id
+    ):
+        from daimon.core.provider_turn_cost import LATE_TURN_COSTS
+
+        await note_child_costs(deps.anthropic, session_id, observation, scope=scope)
+        LATE_TURN_COSTS.poke(observation)
 
 
 async def _settle_later(deps: TurnDeps, *, session_id: str) -> None:

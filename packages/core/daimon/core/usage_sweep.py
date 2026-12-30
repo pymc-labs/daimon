@@ -349,7 +349,8 @@ async def note_child_costs(
     """Put what the turn's child threads cost, at list price, in its `side_costs`.
 
     Nothing is billed here: the settle after the turn does that. A thread not read within
-    `budget_s`, or whose read failed, keeps its unknown cost, so the answer never waits long.
+    `budget_s`, or whose read failed, keeps its unknown cost, so the answer never waits long;
+    `run._settle` reads once more after it.
     """
     # Imported here: `daimon.core.turn` imports this module.
     from daimon.core.turn.outcomes import SideCost

@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import inspect
 import itertools
+import re
 import textwrap
 import uuid
 from collections.abc import Callable
@@ -38,10 +39,24 @@ from daimon.core.turn.outcomes import SideCost, TurnObservation
 from daimon.core.turn.side_costs import count_helper_cost, follow_helper
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState, UsageTotals
 from daimon.core.usage_totals import ProviderUsageTotals
+from daimon.testing.builders import plain_turn_deps
+from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.turn_fakes import run_prepared
 from microsoft_teams.api import MessageActivityInput, SentActivity
 from mux.contracts.ids import ResourceRef
 from mux.contracts.usage import UsageObservation
 from mux.profiles.openai import PERSISTENT_WORKSPACE
+from mux.testing.drivers.anthropic.ma import sse_response
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from packages.core.tests.child_thread_support import (
+    FANOUT,
+    FIRST,
+    LEAD_MODEL,
+    FanoutMA,
+    prepared_fanout,
+    recorded,
+)
 
 # Observation rates per 1M tokens: input 0.10, output 0.50 (gpt-6-luna);
 # input 0.30, output 2.50 (gemini-3.5-flash-lite). 100k in and 10k out cost 0.015 and 0.055.
@@ -192,6 +207,13 @@ async def _finish(
     platform: str, totals: UsageTotals, model_id: str = "m"
 ) -> Callable[[], list[str]]:
     state = TurnState(content=[TextBlock(kind="text", text="The answer.")], usage_totals=totals)
+    lifecycle, writes = _lifecycle(platform, model_id)
+    await lifecycle.on_terminal_success(state)
+    return writes
+
+
+def _lifecycle(platform: str, model_id: str) -> tuple[Any, Callable[[], list[str]]]:
+    """The platform's own lifecycle, and every write it made, as text."""
     if platform == "discord":
         writes: list[Any] = []
 
@@ -205,24 +227,23 @@ async def _finish(
         discord = DiscordTurnLifecycle(
             send=send, edit=edit, in_dm=False, **_common(model_id=model_id)
         )
-        await discord.on_terminal_success(state)
         # The answer's last line is its summary line (`embed.summary_line`).
-        return lambda: [str(write.get("content") or "").rsplit("\n", 1)[-1] for write in writes]
+        return discord, lambda: [
+            str(write.get("content") or "").rsplit("\n", 1)[-1] for write in writes
+        ]
     if platform == "slack":
         client = _Slack()
         slack = SlackTurnLifecycle(
             client=client, channel="C", thread_ts="1.0", cancel=asyncio.Event(), author_id="U",
             register=lambda *a: None, deregister=lambda *a: None, **_common(model_id=model_id),
         )  # fmt: skip
-        await slack.on_terminal_success(state)
-        return lambda: [str(write["blocks"]) for write in client.writes]
+        return slack, lambda: [str(write["blocks"]) for write in client.writes]
     sender = _Teams()
     teams = TeamsTurnLifecycle(
         sender=sender, conversation_id="c", service_url=None, cancel_key="k",
         **_common(model_id=model_id),
     )  # fmt: skip
-    await teams.on_terminal_success(state)
-    return lambda: list(sender.writes)
+    return teams, lambda: list(sender.writes)
 
 
 def _settle(observation: UsageObservation) -> None:
@@ -443,6 +464,46 @@ async def test_a_helper_whose_provider_reports_late_is_counted_when_it_does(
     late = writes()[len(ended) :]
     assert any(sum_ in w for w in late), f"{platform} never edited the sum in: {late}"
     assert not any("estimate" in w for w in late), f"{platform}: {late}"
+
+
+@pytest.mark.parametrize("platform", _PLATFORMS)
+async def test_a_copy_read_only_once_the_turn_ended_is_edited_into_the_footer(
+    platform: str,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Claude's own copies are read for the last render; one that could not be is read again
+    after the turn."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+
+    async def costs(*, unread: bool) -> list[str]:
+        """Every cost the turn's reply showed, in order."""
+        ma = FanoutMA()
+        ma.state.stream_scripts[FANOUT] = [sse_response(recorded("fanout"))]
+        if unread:
+            ma.fail = ma.until_listed_again(FIRST)
+        deps = plain_turn_deps(ma.client, db_session_factory)
+        lifecycle, writes = _lifecycle(platform, LEAD_MODEL)
+        outcome = TurnObservation(db_session_factory, tenant.id, platform, thread_id="copies")
+        with outcome.activate():
+            await run_prepared(
+                deps,
+                prepared_fanout(deps, tenant_id=tenant.id, account_id=account.id),
+                tenant_id=tenant.id,
+                platform=platform,
+                thread_id="copies",
+                lifecycle=lifecycle,
+            )
+        await LATE_TURN_COSTS.wait()
+        return re.findall(r"\$[\d.]+(?: \(estimate\))?", " ".join(writes()))
+
+    exact = await costs(unread=False)
+    assert exact and not any("estimate" in cost for cost in exact), f"{platform}: {exact}"
+    first, *_, last = await costs(unread=True)
+    assert "(estimate)" in first, f"{platform}: a copy's cost was missing"
+    assert last == exact[-1], f"{platform} kept {last}"
 
 
 @pytest.mark.parametrize("platform", _PLATFORMS)
