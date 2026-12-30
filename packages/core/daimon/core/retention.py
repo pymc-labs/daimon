@@ -321,13 +321,17 @@ async def _logins(sm: async_sessionmaker[AsyncSession], now: datetime) -> None:
         log.info("web_logins.deleted", count=removed)
 
 
-async def _gemini_records(sm: async_sessionmaker[AsyncSession], days: int, now: datetime) -> None:
+async def _gemini_records(
+    sm: async_sessionmaker[AsyncSession], days: int, pending_days: int, now: datetime
+) -> None:
     # Lazy: the sweep pulls the Gemini SDK, which an Anthropic-only install lacks.
     try:
         from daimon.core.turn.gemini_retention import prune_idle_records
     except ImportError:
         return
-    counts = await prune_idle_records(sm, now=now, window=timedelta(days=days))
+    counts = await prune_idle_records(
+        sm, now=now, window=timedelta(days=days), pending_retention_days=pending_days
+    )
     if counts:
         log.info("gemini_records.pruned", **counts)
 
@@ -403,7 +407,12 @@ def rules(settings: Settings) -> list[tuple[str, int, Run, timedelta]]:
         await sweep_ops_events(sm, now=now, retention_days=settings.ops_events.retention_days)
 
     async def gemini(sm: async_sessionmaker[AsyncSession], _: Settings, now: datetime) -> None:
-        await _gemini_records(sm, settings.gemini.records_retention_days, now)
+        await _gemini_records(
+            sm,
+            settings.gemini.records_retention_days,
+            settings.gemini.pending_delete_retention_days,
+            now,
+        )
 
     return [
         ("security_audit", keep.security_audit_days, security, RERUN_EVERY),

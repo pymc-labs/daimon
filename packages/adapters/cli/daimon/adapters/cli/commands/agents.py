@@ -1528,6 +1528,7 @@ async def agents_convert(
             name=name,
             subject=Subject(is_admin=True, operator=True),
             public_url=public_url,
+            settings=rt.settings,
         )
     else:
         converted = await convert_agent_to_daimon(
@@ -1537,6 +1538,7 @@ async def agents_convert(
             name=name,
             subject=Subject(is_admin=True, operator=True),
             provider=to,
+            settings=rt.settings,
         )
     console.print(f"[green]✓ converted agent {name!r} ({converted.agent.id})[/green]")
     # Run as the operator: copies go to the team library, and a move to Claude lists them.

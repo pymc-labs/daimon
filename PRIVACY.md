@@ -170,8 +170,8 @@ had archived. Daimon tells you what it is still deleting, and tries again if tha
 fails. That includes your conversations stored at OpenAI, which Daimon keeps
 trying to delete until OpenAI no longer has them. If an OpenAI key is no longer
 set, they wait for the operator to set it again.
-Google offers no delete for stored Gemini conversations, so Google keeps them
-for its own retention period.
+Daimon does not yet delete your conversations stored at Google, so Google keeps
+them for its own retention period.
 
 Deletion removes your stored name, your private conversations with the
 routing records behind them, the records admins can read for a monitored

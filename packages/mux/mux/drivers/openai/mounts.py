@@ -35,7 +35,7 @@ def path(value: str) -> str:
 def file(scope: Scope, ref: ResourceRef, destination: str, context: Context) -> Object:
     context.check(scope, ref, "artifact")
     if not ref.id.startswith("file:") or not ref.id[5:]:
-        raise context.unsupported("published_artifact_mount")
+        raise context.missing_capability_error("published_artifact_mount")
     return {"type": "file_id", "file_id": ref.id[5:], "path": path(destination)}
 
 
@@ -52,7 +52,7 @@ def workspace_sources(
             or source.ref is not None
             or source.credential_ref is not None
         ):
-            raise context.unsupported("workspace_source")
+            raise context.missing_capability_error("workspace_source")
         value = file(scope, source.artifact, source.target_path, context)
         if source.target_path in destinations:
             raise ValueError("duplicate workspace destination")
@@ -73,7 +73,7 @@ def resources(scope: Scope, bindings: Sequence[ResourceBinding], context: Contex
             or binding.credential_ref is not None
             or binding.native is not None
         ):
-            raise context.unsupported("session_resource")
+            raise context.missing_capability_error("session_resource")
         value = file(scope, binding.resource, binding.target_path, context)
         if binding.id in ids or binding.target_path in destinations:
             raise ValueError("duplicate session resource")
@@ -85,7 +85,7 @@ def resources(scope: Scope, bindings: Sequence[ResourceBinding], context: Contex
 
 def vault_ids(scope: Scope, extension: ExtensionConfig, context: Context) -> list[str]:
     if extension.namespace != "openai.vaults" or extension.version != 1:
-        raise context.unsupported("vault_configuration_version")
+        raise context.missing_capability_error("vault_configuration_version")
     config = VaultMounts.model_validate(dict(extension.value))
     result: list[str] = []
     for vault in config.vaults:

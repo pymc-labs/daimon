@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 import anthropic
 import httpx
 import pytest
+from daimon.core._models import SelfHostedMemoryStore as StoredMemoryRow
+from daimon.core.features.deployment import env_features
 from daimon.core.memory_resource import (
     CHANNEL_MEMORY_INSTRUCTIONS,
     MEMORY_INSTRUCTIONS,
@@ -23,6 +29,9 @@ from daimon.core.memory_resource import (
     ensure_memory_store_and_mount,
     ensure_personal_memory_store_and_mount,
 )
+from daimon.core.memory_store import selfhosted_store
+from daimon.core.mux_backend import resource_scope
+from daimon.core.stores import selfhosted_memory
 from daimon.core.stores.agent_memory_stores import (
     get_memory_store_id,
     get_personal_memory_store_id,
@@ -31,12 +40,14 @@ from daimon.core.stores.agent_memory_stores import (
     list_channel_memory_stores_for_agent,
 )
 from daimon.testing.factories import make_tenant
+from daimon.testing.settings_mock import bare_settings
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
     make_fake_memory_store_handler,
 )
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
 @pytest.mark.parametrize(
@@ -92,8 +103,13 @@ async def test_cold_path_creates_store_and_binding(
     assert bound == mount["memory_store_id"]
 
 
+@pytest.mark.parametrize("locked", [False, True], ids=["unlocked", "deployment-locked-off"])
 async def test_warm_path_makes_no_api_calls(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    locked: bool,
 ) -> None:
     tenant = await make_tenant(db_session)
     agent_id = uuid.uuid4()
@@ -101,6 +117,10 @@ async def test_warm_path_makes_no_api_calls(
         db_session, tenant_id=tenant.id, agent_id=agent_id, memory_store_id="memstore_X"
     )
     await db_session.commit()
+    if locked:
+        monkeypatch.setenv("DAIMON_FEATURES__MEMORY_SHARED", "off:locked")
+        env_features.cache_clear()
+        request.addfinalizer(env_features.cache_clear)
 
     def refuse(request):  # any API call is a test failure
         raise AssertionError(f"warm path must not call the API: {request.url}")
@@ -113,7 +133,228 @@ async def test_warm_path_makes_no_api_calls(
         agent_id=agent_id,
         agent_name="daimon",
     )
-    assert mount["memory_store_id"] == "memstore_X"
+    assert mount is not None and mount["memory_store_id"] == "memstore_X"
+
+
+@pytest.mark.parametrize("source", ["environment", "settings"])
+async def test_cold_path_locked_off_returns_no_store_without_a_provider_call(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    source: str,
+) -> None:
+    from daimon.core.memory_resource import _ensure_store  # pyright: ignore[reportPrivateUsage]
+
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    agent_id = uuid.uuid4()
+    settings = bare_settings() if source == "settings" else None
+    if settings is not None:
+        settings.features["memory_shared"] = "off:locked"
+    else:
+        monkeypatch.setenv("DAIMON_FEATURES__MEMORY_SHARED", "off:locked")
+    env_features.cache_clear()
+    request.addfinalizer(env_features.cache_clear)
+    state = FakeMemoryStoreState()
+    handler = make_fake_memory_store_handler(state)
+    creates: list[str] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        if (request.method, request.url.path) == ("POST", "/v1/memory_stores"):
+            creates.append(request.url.path)
+        return handler(request)
+
+    client = build_fake_anthropic(record)
+
+    async def read(session: AsyncSession) -> str | None:
+        return await get_memory_store_id(session, tenant_id=tenant.id, agent_id=agent_id)
+
+    async def insert(session: AsyncSession, store_id: str) -> str:
+        return await insert_memory_store(
+            session, tenant_id=tenant.id, agent_id=agent_id, memory_store_id=store_id
+        )
+
+    found = await _ensure_store(
+        client,
+        db_session_factory,
+        scope=resource_scope(tenant_id=str(tenant.id)),
+        read_binding=read,
+        insert_binding=insert,
+        kind="shared",
+        settings=settings,
+        name="daimon",
+        description="shared",
+        metadata={},
+    )
+    assert found is None
+    assert creates == []
+    assert state.stores == {}
+    assert await get_memory_store_id(db_session, tenant_id=tenant.id, agent_id=agent_id) is None
+
+
+@pytest.mark.parametrize("kind", ["shared", "personal", "channel"])
+@pytest.mark.parametrize("source", ["environment", "settings"])
+async def test_selfhosted_cold_path_locked_off_returns_none_and_warm_path_still_reads(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    kind: str,
+    source: str,
+) -> None:
+    from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, personal_scope
+
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    agent_id = uuid.uuid4()
+    account_id = uuid.uuid4()
+    scope = {
+        "shared": SHARED_SCOPE,
+        "personal": personal_scope(account_id),
+        "channel": channel_scope("discord", "c1"),
+    }[kind]
+    warm = await selfhosted_store(
+        db_session_factory,
+        tenant_id=tenant.id,
+        agent_id=agent_id,
+        scope=scope,
+        account_id=account_id if kind == "personal" else None,
+        create=True,
+    )
+    assert warm is not None
+    settings = bare_settings() if source == "settings" else None
+    if settings is not None:
+        settings.features[f"memory_{kind}"] = "off:locked"
+    else:
+        monkeypatch.setenv(f"DAIMON_FEATURES__MEMORY_{kind.upper()}", "off:locked")
+    env_features.cache_clear()
+    request.addfinalizer(env_features.cache_clear)
+    assert (
+        await selfhosted_store(
+            db_session_factory,
+            tenant_id=tenant.id,
+            agent_id=uuid.uuid4(),
+            scope=scope,
+            account_id=account_id if kind == "personal" else None,
+            create=True,
+            settings=settings,
+        )
+        is None
+    )
+    found = await selfhosted_store(
+        db_session_factory,
+        tenant_id=tenant.id,
+        agent_id=agent_id,
+        scope=scope,
+        create=True,
+        settings=settings,
+    )
+    assert found is not None and found.id == warm.id
+    if settings is not None:
+        settings.features[f"memory_{kind}"] = "off"
+    else:
+        monkeypatch.setenv(f"DAIMON_FEATURES__MEMORY_{kind.upper()}", "off")
+    env_features.cache_clear()
+    assert (
+        await selfhosted_store(
+            db_session_factory,
+            tenant_id=tenant.id,
+            agent_id=uuid.uuid4(),
+            scope=scope,
+            account_id=account_id if kind == "personal" else None,
+            create=True,
+            settings=settings,
+        )
+        is not None
+    ), "an unlocked deployment value keeps the existing creation behavior"
+
+
+@pytest.mark.parametrize("locked", [True, False], ids=["locked", "unlocked"])
+async def test_selfhosted_store_retired_between_lookup_and_creation(
+    db_committing_engine: AsyncEngine,
+    db_clean: None,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    locked: bool,
+) -> None:
+    normal = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with normal.begin() as session:
+        tenant = await make_tenant(session)
+    agent_id = uuid.uuid4()
+    original = await selfhosted_store(
+        normal,
+        tenant_id=tenant.id,
+        agent_id=agent_id,
+        scope=selfhosted_memory.SHARED_SCOPE,
+        create=True,
+    )
+    assert original is not None
+    if locked:
+        monkeypatch.setenv("DAIMON_FEATURES__MEMORY_SHARED", "off:locked")
+        env_features.cache_clear()
+        request.addfinalizer(env_features.cache_clear)
+    retired = False
+
+    class RetiringSession(AsyncSession):
+        async def scalar(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal retired
+            found = await super().scalar(statement, *args, **kwargs)
+            if found == uuid.UUID(original.id) and not retired:
+                retired = True
+                async with normal.begin() as writer:
+                    await writer.execute(
+                        update(StoredMemoryRow)
+                        .where(StoredMemoryRow.id == found)
+                        .values(archived_at=datetime.now(UTC))
+                    )
+            return found
+
+    racing = async_sessionmaker(
+        db_committing_engine, class_=RetiringSession, expire_on_commit=False
+    )
+    result = await selfhosted_store(
+        racing,
+        tenant_id=tenant.id,
+        agent_id=agent_id,
+        scope=selfhosted_memory.SHARED_SCOPE,
+        create=True,
+    )
+    assert retired
+    async with normal() as session:
+        live = await selfhosted_memory.get_store_id(
+            session,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            scope=selfhosted_memory.SHARED_SCOPE,
+        )
+    if locked:
+        assert result is None and live is None, "no replacement row under the lock"
+    else:
+        assert result is not None and live == uuid.UUID(result.id)
+        assert result.id != original.id, "the unlocked path creates a replacement"
+
+
+def test_store_layer_creator_has_one_caller() -> None:
+    root = Path(__file__).resolve().parents[3]
+    mentions: list[tuple[str, str]] = []
+    for tree in (root / "packages", root / "apps"):
+        for path in tree.rglob("*.py"):
+            parts = path.relative_to(root).parts
+            if "tests" in parts or "testing" in parts:
+                continue
+            for line in path.read_text().splitlines():
+                if re.search(r"\bensure_store\b", line):
+                    mentions.append((str(path.relative_to(root)), line.strip()))
+    assert sorted(mentions) == sorted(
+        [
+            ("packages/core/daimon/core/stores/selfhosted_memory.py", "async def ensure_store("),
+            (
+                "packages/core/daimon/core/memory_store.py",
+                "store_id = await selfhosted_memory.ensure_store(",
+            ),
+        ]
+    ), mentions
 
 
 async def test_lost_race_deletes_orphan_store(

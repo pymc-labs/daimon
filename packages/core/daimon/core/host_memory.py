@@ -20,6 +20,7 @@ import structlog
 from anthropic import AsyncAnthropic
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.channel_audience import audience_mode
+from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.memory_resource import (
     ensure_channel_memory_store_and_mount,
@@ -179,12 +180,14 @@ class HostMemory:
         kind: StoreKind,
         *,
         read_only_message: str | None = None,
+        settings: Settings | None = None,
     ) -> None:
         self._anthropic = anthropic
         self._session_factory = session_factory
         self._place = place
         self._kind = kind
         self._read_only_message = read_only_message
+        self._settings = settings
 
     async def _store(self) -> MemoryStore:
         place = self._place
@@ -203,8 +206,10 @@ class HostMemory:
                 scope=scope,
                 create=True,
                 account_id=place.account_id if self._kind == "personal" else None,
+                settings=self._settings,
             )
-            assert store is not None  # created
+            if store is None:
+                raise HostMemoryError("Memory is off here.")
             return store
         if self._anthropic is None or not anthropic_configured(self._anthropic):
             raise HostMemoryError(ANTHROPIC_MEMORY_UNAVAILABLE)
@@ -219,6 +224,7 @@ class HostMemory:
                 channel_id=place.hold.channel_id,
                 agent_name=place.agent_name,
                 read_only=place.read_only,
+                settings=self._settings,
             )
         elif self._kind == "personal":
             mount = await ensure_personal_memory_store_and_mount(
@@ -228,6 +234,7 @@ class HostMemory:
                 account_id=place.account_id,
                 agent_name=place.agent_name,
                 read_only=place.read_only,
+                settings=self._settings,
             )
         else:
             mount = await ensure_memory_store_and_mount(
@@ -236,7 +243,10 @@ class HostMemory:
                 agent_id=place.agent_id,
                 agent_name=place.agent_name,
                 read_only=place.read_only,
+                settings=self._settings,
             )
+        if mount is None:
+            raise HostMemoryError("Memory is off here.")
         return AnthropicMemoryStore(
             self._anthropic,
             mount["memory_store_id"],

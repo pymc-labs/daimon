@@ -18,7 +18,9 @@ import anthropic
 import httpx
 import structlog
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.content_free_logs import is_marked
 from daimon.core.fire.failure import report_failure
+from daimon.core.observability import capture_exception_with_scope
 from daimon.core.stores import security_audit, workflow_runs, workflow_waits
 from daimon.core.stores.workflow_run_events import NewEvent, append_events
 from daimon.core.stores.workflow_runs import RunRow
@@ -184,6 +186,8 @@ async def contained(
             step_id=str(step_id),
             causes=backend_refusal_causes(err),
         )
+        if is_marked():
+            capture_exception_with_scope(err)
         if run_id is None and step_id is not None:
             async with sm() as session:
                 run_id = await workflow_runs.run_of_step(session, step_id)

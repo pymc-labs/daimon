@@ -477,6 +477,7 @@ async def _provider_step(
     world: World | None = None,
     mode: str = "live",
     before: LaneFiles | None = None,
+    content_free: bool = False,
 ) -> tuple[Any, dict[str, Any], dict[str, Any], runs.StepWork]:
     """Step `a` admitted at a place on `provider`, then one turn of it: what the turn returned,
     what its admission and its run were given, and the step."""
@@ -488,7 +489,9 @@ async def _provider_step(
     assert not isinstance(place, engine.Failed) and place.admitted is not None, place
     assert place.admitted.native == provider, "the place's provider runs the step"
     revision = ConfigRevision.create(
-        channel_ref(world.tenant_id, "discord", HOME), 1, backend_selection(provider)
+        channel_ref(world.tenant_id, "discord", HOME),
+        1,
+        backend_selection(provider, model="local-model" if provider == "selfhosted" else None),
     )
     agent = SimpleNamespace(id="agent_a", name="helper", metadata={})
     admitted: dict[str, Any] = {}
@@ -519,7 +522,7 @@ async def _provider_step(
     step = StepTurn(
         tools=cast("Any", None), decide=lambda p: p, workflow_run_id=work.run.id,
         workflow_step_id=work.step.id, on_session=on_session, resume=resume, skills=("s1",),  # type: ignore[arg-type]
-        before=before or LaneFiles(),
+        before=before or LaneFiles(), content_free=content_free,
     )  # fmt: skip
     reply = await lane(
         work, place=place, message="brief", session_id=None, step=step, policy=ToolSafetyPolicy()
@@ -527,6 +530,33 @@ async def _provider_step(
     ran_turn = bool(ran)
     assert sessions == (["prov_ses"] if ran_turn else []), "the attempt and lane keep the session"
     return reply, admitted, ran, work
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini", "selfhosted"])
+async def test_mail_deciding_step_refuses_other_provider_before_session(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, provider: Provider
+) -> None:
+    reply, admitted, ran, _ = await _provider_step(
+        db_session, monkeypatch, provider, content_free=True
+    )
+    assert isinstance(reply, engine.Failed)
+    assert reply.reason == "content_free_path_unsupported"
+    assert "mail remains unread" in reply.message
+    assert not admitted and not ran, "no provider session receives the step's mail"
+
+
+def test_unknown_mail_deciding_turn_path_refuses() -> None:
+    step = StepTurn(
+        tools=cast("Any", None),
+        decide=lambda p: p,
+        workflow_run_id=uuid.uuid4(),
+        workflow_step_id=uuid.uuid4(),
+        on_session=AsyncMock(),
+        content_free=True,
+    )
+    assert frozenset({"managed_agents"}) == agent_step.CONTENT_FREE_TURN_PATHS
+    refused = agent_step.content_free_path_refusal(step.content_free, path="future_path")
+    assert refused is not None and refused.reason == "content_free_path_unsupported"
 
 
 async def test_a_provider_step_is_billed_to_home_as_on_managed_agents(

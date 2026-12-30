@@ -105,14 +105,14 @@ class SelfHostedArtifacts:
     async def upload(
         self, scope: Scope, body: AsyncIterator[bytes], *, filename: str, media_type: str, key: str
     ) -> Artifact:
-        raise self._c.unsupported("artifact_input")
+        raise self._c.missing_capability_error("artifact_input")
 
     async def list(
         self, scope: Scope, session: ResourceRef, *, page: PageRequest, turn_id: str | None = None
     ) -> Page[Artifact]:
         self._c.check(scope, session, "session")
         if turn_id is not None:
-            raise self._c.unsupported("file_turn_or_order_filter")
+            raise self._c.missing_capability_error("file_turn_or_order_filter")
         if time.monotonic() < self._unavailable_until:
             return Page[Artifact](data=())
         try:

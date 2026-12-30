@@ -82,7 +82,7 @@ class OpenAIConformanceEvents(OpenAIEvents):
     ) -> SendReceipt:
         self._c.check(scope, session, "session")
         if expected_turn is not None:
-            raise self._c.unsupported("expected_turn")
+            raise self._c.missing_capability_error("expected_turn")
         slot = binding_slot(self._binding())
         store = self._store()
         begun = await store.begin_operation(

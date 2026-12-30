@@ -46,23 +46,23 @@ def _destination(value: object) -> bool:
 
 def validate(connection: MCPConnection, context: Context) -> None:
     if connection.transport != "streamable_http":
-        raise context.unsupported("mcp_transport")
+        raise context.missing_capability_error("mcp_transport")
     policy = connection.tool_policy
     if set(policy) - {"allowed_tools", "required"}:
-        raise context.unsupported("mcp_tool_policy")
+        raise context.missing_capability_error("mcp_tool_policy")
     allowed = policy.get("allowed_tools")
     if "allowed_tools" in policy and (
         not isinstance(allowed, list)
         or any(not isinstance(name, str) or not name for name in allowed)
         or len(set(allowed)) != len(allowed)
     ):
-        raise context.unsupported("mcp_allowed_tools")
+        raise context.missing_capability_error("mcp_allowed_tools")
     if "required" in policy and not isinstance(policy["required"], bool):
-        raise context.unsupported("mcp_required")
+        raise context.missing_capability_error("mcp_required")
     if not _destination(connection.url):
-        raise context.unsupported("credential_https_mcp_destination")
+        raise context.missing_capability_error("credential_https_mcp_destination")
     if connection.credential_ref is not None and _REF.fullmatch(connection.credential_ref) is None:
-        raise context.unsupported("mcp_credential_reference")
+        raise context.missing_capability_error("mcp_credential_reference")
 
 
 def tool(connection: MCPConnection, context: Context) -> Object:
@@ -77,7 +77,7 @@ def tool(connection: MCPConnection, context: Context) -> Object:
 
 def encode(connections: Sequence[MCPConnection], context: Context) -> Object:
     if len({c.name for c in connections}) != len(connections):
-        raise context.unsupported("duplicate_mcp_server")
+        raise context.missing_capability_error("duplicate_mcp_server")
     authenticated = [c for c in connections if c.credential_ref is not None]
     if not authenticated:
         return {}
@@ -86,13 +86,13 @@ def encode(connections: Sequence[MCPConnection], context: Context) -> Object:
     if len(authenticated) != len(connections):
         # An authenticated override may copy only resolver-bound MCP tools.
         # Anonymous-only agents retain their credential-free native requests.
-        raise context.unsupported("unbound_mcp_destination")
+        raise context.missing_capability_error("unbound_mcp_destination")
     value = json.dumps([authenticated[0].model_dump(mode="json")], separators=(",", ":"))
     if len(authenticated) > 1 or len(value) > METADATA_LIMIT:
         # A long tool list binds by digest, as several servers do.
         value = _shared_intent(authenticated, context)
     if len(value) > METADATA_LIMIT:
-        raise context.unsupported("mcp_credential_metadata_size")
+        raise context.missing_capability_error("mcp_credential_metadata_size")
     return {KEY: value}
 
 
@@ -115,7 +115,7 @@ def _digest(connections: Sequence[MCPConnection]) -> str:
 def _shared_intent(connections: Sequence[MCPConnection], context: Context) -> str:
     value = shared_intent(connections)
     if value is None:
-        raise context.unsupported("single_bound_mcp_server")
+        raise context.missing_capability_error("single_bound_mcp_server")
     return value
 
 
