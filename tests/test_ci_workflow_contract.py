@@ -882,6 +882,49 @@ def test_anti_pattern_lint_finds_a_new_app_test_folder(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        (
+            "packages/adapters/teams/daimon/adapters/teams/support.py",
+            "class Example:\n    missing_capability_error: str | None = None\n",
+        ),
+        (
+            "packages/door/daimon_door/_document.py",
+            "from elsewhere import error as missing_capability_error\n",
+        ),
+    ],
+)
+def test_anti_pattern_lint_rejects_driver_builder_name_outside_its_packages(
+    tmp_path: Path, path: str, source: str
+) -> None:
+    target = tmp_path / path
+    target.parent.mkdir(parents=True)
+    target.write_text(source)
+    result = subprocess.run(
+        ["bash", str(_ROOT / "scripts/lint_anti_patterns.sh")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1, result.stdout
+    assert f"{path}:" in result.stdout
+    assert "[T11]" in result.stdout
+
+
+def test_anti_pattern_lint_accepts_driver_builder_names_in_this_tree() -> None:
+    result = subprocess.run(
+        ["bash", str(_ROOT / "scripts/lint_anti_patterns.sh")],
+        cwd=_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout
+    assert "[T11]" in result.stdout
+
+
+@pytest.mark.parametrize(
     ("title", "accepted"),
     [
         ("fix: keep the reply", True),
