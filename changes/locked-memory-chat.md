@@ -1,0 +1,1 @@
+- **No new memory stores under a lock.** While a deployment locks memory off, messages, agent conversions and evals create no new store and continue without one.

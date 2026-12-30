@@ -242,9 +242,25 @@ def untrusted_output(node: AnyNode) -> bool:
 
 
 def data_tools(catalog: Catalog | None) -> Mapping[str, Literal["read", "write", "unusable"]]:
-    """The company data servers' tools by `server/tool`, and what an agent step may do."""
+    """The company data servers' tools by `server/tool`, and what a step may do with each: an
+    agent step reads and writes, an Action only reads."""
     policy = catalog.policy if catalog is not None else None
     return policy.data_tools if isinstance(policy, DeclaredPolicy) else {}
+
+
+def reads_company_data(node: AnyNode, catalog: Catalog | None) -> bool:
+    """An Action whose tool is a read, as its company data server declares it."""
+    return isinstance(node, ActionNode) and data_tools(catalog).get(node.tool) == "read"
+
+
+def action_policy(
+    node: ActionNode, catalog: Catalog | None, policy: ToolSafetyPolicy
+) -> ToolSafetyPolicy:
+    """What classes an Action's tool: the operator's `policy`, which for a company data tool
+    also has what its server declares (`declared_policy`)."""
+    if catalog is not None and node.tool in data_tools(catalog):
+        return catalog.policy
+    return policy
 
 
 def _agent_tools(node: AgentNode, spec: Spec, catalog: Catalog) -> frozenset[str]:

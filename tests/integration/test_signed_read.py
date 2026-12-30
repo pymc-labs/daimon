@@ -386,11 +386,12 @@ class World:
             tools=tuple(declared_tools),
         )
 
-    def new_app(self, settings=None):
+    def new_app(self, settings=None, **given):
         return create_mcp_app(
             settings=settings or self.settings,
             sessionmaker=self.sessions,
             anthropic=self.deps.anthropic,
+            **given,
         )
 
     def http(self, *, raise_app_exceptions=True):

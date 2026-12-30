@@ -88,7 +88,7 @@ from daimon.core.workflows.spec import (
 )
 from daimon.core.workflows.state import STATE_LIMIT, merged, reads_of
 from daimon.core.workflows.step_errors import classify_step_error
-from daimon.core.workflows.taint import Catalog, SkillPin, catalog_of
+from daimon.core.workflows.taint import Catalog, SkillPin, action_policy, catalog_of
 from daimon.core.workflows.unattended import CHANGE_FAILED, CHANGE_SENT, may_run_again
 from pydantic import JsonValue
 from sqlalchemy import func, select
@@ -496,11 +496,40 @@ async def running_action_tool(
     """The tool of Action step `step_id` while it runs in run `run_id`: an own-tool call
     signed for that step (`mcp_auth.ACTION_STEP_CLAIM`) may call it and nothing else."""
     run = await _running_run(session, tenant_id=tenant_id, run_id=run_id)
-    step = await workflow_runs.get_step(session, step_id)
-    if run is None or step is None or step.run_id != run.id or step.status != "running":
+    if run is None:
         return None
-    node = node_of(await spec_of(session, run), step)
+    spec = await spec_of(session, run)
+    step = await action_step(session, run, spec, step_id)
+    node = None if step is None else node_of(spec, step)
     return node.tool if isinstance(node, ActionNode) else None
+
+
+async def action_step(
+    session: AsyncSession, run: RunRow, spec: Spec, step_id: uuid.UUID | None
+) -> StepRow | None:
+    """Action step (or For each item) `step_id` of `run` while it runs, else None."""
+    step = None if step_id is None else await workflow_runs.get_step(session, step_id)
+    if step is None or step.run_id != run.id or step.status != "running":
+        return None
+    return step if isinstance(node_of(spec, step), ActionNode) else None
+
+
+async def running_action_work(
+    session: AsyncSession,
+    settings: Settings,
+    *,
+    tenant_id: uuid.UUID,
+    run_id: uuid.UUID,
+    step_id: uuid.UUID | None,
+) -> tuple[StepWork, uuid.UUID] | None:
+    """`running_agent_work` for Action step `step_id` (`action_step`)."""
+    run = await _running_run(session, tenant_id=tenant_id, run_id=run_id)
+    if run is None:
+        return None
+    loaded = await _load(session, settings, run, datetime.now(UTC))
+    step = await action_step(session, run, loaded.spec, step_id)
+    attempt = None if step is None else await workflow_runs.running_attempt(session, step.id)
+    return None if step is None or attempt is None else _work_of(loaded, step, attempt)
 
 
 async def running_agent_work(
@@ -520,9 +549,12 @@ async def running_agent_work(
     found = await lane_attempt(session, run, loaded.spec, execution_id)
     if found is None:
         return None
-    step, attempt = found
+    return _work_of(loaded, *found)
+
+
+def _work_of(loaded: Loaded, step: StepRow, attempt: AttemptRow) -> tuple[StepWork, uuid.UUID]:
     work = StepWork(
-        run,
+        loaded.run,
         step,
         node_of(loaded.spec, step),
         loaded.spec,
@@ -1776,7 +1808,8 @@ async def settle(
         attempts = await workflow_runs.list_attempts(session, step_id)
         number = attempts[-1].number if attempts else 1
         loaded = await _load(session, settings, run, now)
-        delay = _retry_delay_s(settings, node_of(loaded.spec, step), number, outcome)
+        node = node_of(loaded.spec, step)
+        delay = _retry_delay_s(settings, node, number, outcome, loaded.catalog)
         if delay is not None and attempts and await maybe_changed(session, step, attempts[-1].id):
             # A new attempt knows nothing of the change, so a person decides.
             outcome, delay = engine.Unknown(MAY_HAVE_CHANGED), None
@@ -2043,11 +2076,21 @@ async def recheck_blocked(
         await _write_step(session, loaded, step, write, [event], now=now)
 
 
+def _runs_again(settings: Settings, node: AnyNode, catalog: Catalog | None) -> bool:
+    if not isinstance(node, ActionNode):
+        return False
+    return may_run_again(action_policy(node, catalog, settings.tool_safety), node)
+
+
 def _retry_delay_s(
-    settings: Settings, node: AnyNode, number: int, outcome: engine.Outcome
+    settings: Settings,
+    node: AnyNode,
+    number: int,
+    outcome: engine.Outcome,
+    catalog: Catalog | None,
 ) -> int | None:
     """`engine.retry_delay_s`, knowing an Action that reads or is idempotent may run again."""
-    rerun = isinstance(node, ActionNode) and may_run_again(settings.tool_safety, node)
+    rerun = _runs_again(settings, node, catalog)
     return engine.retry_delay_s(node, number, outcome, safe_to_rerun=rerun)
 
 
@@ -2075,7 +2118,7 @@ async def reclaim(sm: Sessions, settings: Settings, *, step_id: uuid.UUID, now: 
             session, step_id=step_id, status="abandoned", now=now, error_class="unknown"
         )
         sent = bool(attempts) and attempts[-1].send_intent_at is not None
-        again = isinstance(node, ActionNode) and may_run_again(settings.tool_safety, node)
+        again = _runs_again(settings, node, loaded.catalog)
         if not sent or again:
             await _retry_later(
                 session, loaded, step, now=now, delay=timedelta(0), message="The worker stopped"
@@ -2235,7 +2278,8 @@ async def settle_from_post(
         loaded = await _load(session, settings, run, now)
         attempts = await workflow_runs.list_attempts(session, step_id)
         number = attempts[-1].number if attempts else 1
-        delay = _retry_delay_s(settings, node_of(loaded.spec, step), number, outcome)
+        node = node_of(loaded.spec, step)
+        delay = _retry_delay_s(settings, node, number, outcome, loaded.catalog)
         if failed and delay is not None:
             await _retry_later(
                 session,

@@ -47,7 +47,8 @@ An agent step may work `at` `home`, `origin` or a channel or thread id. With
 `to: run_as` may use its result. `steps.<id>.posted` lists where it posted itself.
 
 An `action` calls its tool as `defaults.agent`, else the workspace's default agent, and that
-agent must have the tool.
+agent must have the tool. An `action` reads company data only with `defaults.agent` set, and
+never changes it.
 
 An agent step lists `skills` by name from the workspace library; an unknown name is an
 error. An `approval` with `otherwise` sends a reply that names no option to that step.
@@ -108,7 +109,7 @@ Triggers also include `mention` (`channels` or `match`), `message` and `poll` (`
 `tool`, `every`, `key`, and `items`). A `message` trigger is Discord only, fires on each new
 message a person writes and takes `channels`, `match` or both. Its `message` has `text`, `author`,
 `files`, `link` and `mentions`, each with `id` and `away` (`away`, `limited` or null). A workflow
-that runs no agent, code, tool or other workflow costs nothing. A wait can `poll` too. A schedule
+that runs no agent, code or other workflow costs nothing. A wait can `poll` too. A schedule
 takes a cron with `every_weeks` and an `anchor`, or one `at` time. A duration like `2bd` counts
 business days in waits and approvals only.
 

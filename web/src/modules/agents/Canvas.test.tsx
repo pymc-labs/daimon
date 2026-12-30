@@ -37,7 +37,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
   vi.mocked(api.get).mockImplementation(async (path: string) => (path === "/api/features/schema" ? [{ key: "agent_connections", values: [{ value: "on", label: "On" }, { value: "off", label: "Off" }] }]
-    : path.startsWith("/api/features") ? { platform: "discord", features: [{ key: "agent_connections", value: setting, unavailable: null }] } : path.endsWith("/github") ? github : path === "/api/agents" ? [] : path.includes("/knowledge") ? { shared: false, channels: [] } : []) as never)
+    : path.startsWith("/api/features") ? { platform: "discord", features: [{ key: "agent_connections", value: setting, unavailable: null }] } : path.endsWith("/github") ? github : path === "/api/agents" ? [] : []) as never)
 })
 
 describe("Canvas model card", () => {

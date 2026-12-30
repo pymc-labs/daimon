@@ -9,6 +9,7 @@ import { AgentLink } from "@/components/links"
 import { QueryState } from "@/components/QueryState"
 import { Page } from "@/components/shell/Page"
 import { Button } from "@/components/ui/button"
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -24,7 +25,8 @@ import { reset } from "@/modules/chat/turns"
 type AgentRef = { id: string; name: string }
 export type Profile = {
   name: string
-  memory: { agent: AgentRef; files: string[] }[]
+  agents?: AgentRef[]
+  memory: []
   connections: { kind: "microsoft" | "slack" | "connection"; label: string; key: string }[]
   sign_ins: { id: string; provider: string; label: string }[]
   chat_accounts: { platform: string; name: string | null }[]
@@ -89,6 +91,7 @@ const Row = ({ children }: { children: React.ReactNode }) => <div className="fle
 function Body({ d }: { d: Profile }) {
   const qc = useQueryClient()
   const confirm = useConfirm()
+  const [forgetAgent, setForgetAgent] = useState("")
   const done = (msg: string) => { void qc.invalidateQueries({ queryKey: KEY }); toast(msg) }
   const forget = useMutation({
     mutationFn: (id: string) => api.post<{ removed: number }>(`/api/profile/memory/${id}/forget`),
@@ -115,18 +118,18 @@ function Body({ d }: { d: Profile }) {
   const [commitUncertain, setCommitUncertain] = useState(false)
   return (
     <>
-      <Section title="Memory">
-        {!d.memory.length ? <Empty>No agent remembers anything about you</Empty> : d.memory.map((m) => (
-          <Row key={m.agent.id}>
-            <div className="min-w-0 flex-1">
-              <div className="font-medium"><AgentLink id={m.agent.id} name={m.agent.name} /></div>
-              <div className="truncate text-xs text-muted-foreground">{plural(m.files.length, "file")}: {m.files.join(", ")}</div>
-            </div>
-            <Button variant="ghost" size="sm" disabled={forget.isPending} aria-label={`Forget ${m.agent.name}`} onClick={async () => {
-              if (await confirm({ title: `Forget what ${m.agent.name} remembers?`, body: "Its notes about you are deleted.", action: "Forget", destructive: true })) forget.mutate(m.agent.id)
-            }}>Forget</Button>
-          </Row>
-        ))}
+      <Section title="Forget notes">
+        <Row>
+          <span className="min-w-0 flex-1">Clear all your notes with an agent</span>
+          <Select value={forgetAgent} onValueChange={setForgetAgent}>
+            <SelectTrigger aria-label="Agent"><SelectValue placeholder="Choose agent" /></SelectTrigger>
+            <SelectContent><SelectGroup>{d.agents?.map((a) => <SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>)}</SelectGroup></SelectContent>
+          </Select>
+          <Button variant="ghost" size="sm" disabled={!forgetAgent || forget.isPending} onClick={async () => {
+            const agent = d.agents?.find((a) => a.id === forgetAgent)
+            if (agent && await confirm({ title: `Forget all your notes with ${agent.name}?`, body: "All of your notes with this agent are deleted.", action: "Forget", destructive: true })) forget.mutate(agent.id)
+          }}>Forget</Button>
+        </Row>
       </Section>
 
       {!!(accounts.length || chatAccounts.length || signIns.length) && <Section title="Sign-ins">

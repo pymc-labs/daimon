@@ -30,7 +30,9 @@ from anthropic import AsyncAnthropic
 from anthropic.types.beta.beta_managed_agents_memory_store_resource_param import (
     BetaManagedAgentsMemoryStoreResourceParam,
 )
+from daimon.core.config import Settings
 from daimon.core.errors import UserFacingError
+from daimon.core.features.deployment import MemoryKind, memory_creation_locked_off
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_resource import (
     ensure_channel_memory_store_and_mount,
@@ -43,6 +45,7 @@ from daimon.core.memory_store import (
     MemoryStore,
     SelfHostedMemoryStore,
     keeps_daimon_memory,
+    selfhosted_store,
 )
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import (
@@ -74,6 +77,8 @@ class CarriedMemory:
     channels: int = 0
     beside: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
     """`(path, where the old version was put)` for each path both sides held differently."""
+    creation_blocked: bool = False
+    """At least one kind could not be copied because creation is locked off."""
 
     def add(self, scope: str, files: int) -> None:
         if scope == SHARED_SCOPE:
@@ -99,7 +104,14 @@ def memory_receipt(carried: CarriedMemory) -> str:
     if carried.channel:
         channels = "1 channel" if carried.channels == 1 else f"{carried.channels} channels"
         parts.append(f"memory of {channels} ({_files(carried.channel)})")
-    line = f"Memory copied: {', '.join(parts)}." if parts else "No memory to copy."
+    if parts:
+        line = f"Memory copied: {', '.join(parts)}."
+        if carried.creation_blocked:
+            line += " Memory is off here, so the rest of the old memory was left in place."
+    elif carried.creation_blocked:
+        line = "Memory is off here, so the old memory was left in place."
+    else:
+        line = "No memory to copy."
     return " ".join(
         [line]
         + [
@@ -212,6 +224,7 @@ async def carry_memory(
     old_ma_agent_id: str,
     ma_agent_id: str,
     agent_name: str,
+    settings: Settings | None = None,
 ) -> CarriedMemory | None:
     """Copy the memory of the agent converted from `old_ma_agent_id` to `ma_agent_id` to the
     stores the new record keeps; None when both keep it on the same side."""
@@ -219,9 +232,16 @@ async def carry_memory(
         return None
     agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id)
     if keeps_daimon_memory(ma_agent_id):
-        return await _to_daimon(anthropic, sessionmaker, tenant_id=tenant_id, agent_id=agent_id)
+        return await _to_daimon(
+            anthropic, sessionmaker, tenant_id=tenant_id, agent_id=agent_id, settings=settings
+        )
     return await _to_anthropic(
-        anthropic, sessionmaker, tenant_id=tenant_id, agent_id=agent_id, agent_name=agent_name
+        anthropic,
+        sessionmaker,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        agent_name=agent_name,
+        settings=settings,
     )
 
 
@@ -231,6 +251,7 @@ async def _to_daimon(
     *,
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
+    settings: Settings | None,
 ) -> CarriedMemory:
     keys = {"tenant_id": tenant_id, "agent_id": agent_id}
     async with sessionmaker() as session:
@@ -257,16 +278,37 @@ async def _to_daimon(
         sources.append((SHARED_SCOPE, None, shared, clear_shared))
     backend_scope = resource_scope(tenant_id=str(tenant_id))
     carried = CarriedMemory()
+    locked: dict[MemoryKind, bool] = {}
     for scope, account_id, store_id, clear in sources:
+        kind: MemoryKind = (
+            "shared"
+            if scope == SHARED_SCOPE
+            else "personal"
+            if account_id is not None
+            else "channel"
+        )
+        if kind not in locked:
+            locked[kind] = memory_creation_locked_off(kind, settings)
+        if locked[kind]:
+            carried.creation_blocked = True
+            continue
         source = AnthropicMemoryStore(anthropic, store_id, backend_scope)
         try:
-            async with sessionmaker() as session, session.begin():
-                target = await selfhosted_memory.ensure_store(
-                    session, scope=scope, account_id=account_id, **keys
-                )
+            target = await selfhosted_store(
+                sessionmaker,
+                scope=scope,
+                account_id=account_id,
+                create=True,
+                capped=False,
+                settings=settings,
+                **keys,
+            )
+            if target is None:
+                carried.creation_blocked = True
+                continue
             await _copy_store(
                 source,
-                SelfHostedMemoryStore(sessionmaker, tenant_id, target, account_id, capped=False),
+                target,
                 scope,
                 carried,
                 partial(
@@ -335,6 +377,7 @@ async def _to_anthropic(
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
     agent_name: str,
+    settings: Settings | None,
 ) -> CarriedMemory:
     async with sessionmaker() as session:
         stores = await selfhosted_memory.list_live_stores_for_agent(
@@ -342,7 +385,20 @@ async def _to_anthropic(
         )
     backend_scope = resource_scope(tenant_id=str(tenant_id))
     carried = CarriedMemory()
+    locked: dict[MemoryKind, bool] = {}
     for scope, account_id, store_id in stores:
+        kind: MemoryKind = (
+            "shared"
+            if scope == SHARED_SCOPE
+            else "personal"
+            if account_id is not None
+            else "channel"
+        )
+        if kind not in locked:
+            locked[kind] = memory_creation_locked_off(kind, settings)
+        if locked[kind]:
+            carried.creation_blocked = True
+            continue
         if account_id is not None:
             try:
                 async with sessionmaker() as session, session.begin():
@@ -357,7 +413,11 @@ async def _to_anthropic(
             agent_name=agent_name,
             scope=scope,
             account_id=account_id,
+            settings=settings,
         )
+        if mount is None:
+            carried.creation_blocked = True
+            continue
         await _copy_store(
             SelfHostedMemoryStore(sessionmaker, tenant_id, store_id),
             AnthropicMemoryStore(anthropic, mount["memory_store_id"], backend_scope),
@@ -377,10 +437,16 @@ async def _anthropic_mount(
     agent_name: str,
     scope: str,
     account_id: uuid.UUID | None,
-) -> BetaManagedAgentsMemoryStoreResourceParam:
+    settings: Settings | None,
+) -> BetaManagedAgentsMemoryStoreResourceParam | None:
     if scope == SHARED_SCOPE:
         return await ensure_memory_store_and_mount(
-            anthropic, sessionmaker, tenant_id=tenant_id, agent_id=agent_id, agent_name=agent_name
+            anthropic,
+            sessionmaker,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            agent_name=agent_name,
+            settings=settings,
         )
     if account_id is not None:
         return await ensure_personal_memory_store_and_mount(
@@ -390,6 +456,7 @@ async def _anthropic_mount(
             agent_id=agent_id,
             account_id=account_id,
             agent_name=agent_name,
+            settings=settings,
         )
     _, platform, channel_id = scope.split(":", 2)
     return await ensure_channel_memory_store_and_mount(
@@ -400,4 +467,5 @@ async def _anthropic_mount(
         platform=platform,
         channel_id=channel_id,
         agent_name=agent_name,
+        settings=settings,
     )

@@ -7,7 +7,6 @@ from daimon.adapters.web.admin import admin_router
 from daimon.adapters.web.agent_github import agent_github_router
 from daimon.adapters.web.agent_google import agent_google_router
 from daimon.adapters.web.agent_keys import agent_keys_router
-from daimon.adapters.web.agent_knowledge import agent_knowledge_router
 from daimon.adapters.web.agent_library import agent_library_router
 from daimon.adapters.web.agent_lifecycle import agent_lifecycle_router
 from daimon.adapters.web.agent_people import agent_people_router
@@ -149,7 +148,6 @@ def create_app(runtime: WebRuntime) -> FastAPI:
     app.include_router(github_connect_router(runtime))
     app.include_router(agent_google_router(runtime))
     app.include_router(agent_keys_router(runtime))
-    app.include_router(agent_knowledge_router(runtime))
     app.include_router(agent_people_router(runtime))
     app.include_router(agent_tool_rules_router(runtime))
     app.include_router(agent_lifecycle_router(runtime))

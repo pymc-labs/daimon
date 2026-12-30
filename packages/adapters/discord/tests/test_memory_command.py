@@ -1,19 +1,26 @@
-"""/memory command — listing and content display, resolution wiring."""
+"""/memory forget-mine command and resolution wiring."""
 
 from __future__ import annotations
 
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-from daimon.adapters.discord.commands import memory as memory_module
-from daimon.adapters.discord.commands.memory import MemoryCog
+import discord
+import httpx
+from daimon.adapters.discord.commands.memory import VIEWS_GONE, MemoryCog, _resolve_agent
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
+from daimon.core.defaults.owned import create_owned_record, owned_scope
 from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
+from daimon.core.memory_store import selfhosted_store
 from daimon.core.stores.agent_memory_stores import insert_memory_store
-from daimon.testing.factories import make_selfhosted_channel_memory, make_tenant
+from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.selfhosted_memory import personal_scope
+from daimon.testing.factories import make_tenant
 from daimon.testing.settings_mock import bare_settings
+from discord.ext import commands
+from mux.contracts.ids import ModelRef
+from mux.contracts.resources import AgentSpec as RecordAgentSpec
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
@@ -36,7 +43,9 @@ def _interaction(runtime: DiscordRuntime) -> MagicMock:
     return interaction
 
 
-async def _setup(db_session, db_session_factory, *, seed: dict[str, str]):
+async def _setup(
+    db_session, db_session_factory, *, seed: dict[str, str], opened: list[str] | None = None
+):
     """Create tenant + MA agent + channel-resolvable config + bound store."""
     # make_tenant derives tenant_id from (platform, workspace_id) itself — it
     # doesn't take an id= override — so passing the same workspace_id the
@@ -46,9 +55,18 @@ async def _setup(db_session, db_session_factory, *, seed: dict[str, str]):
     tenant = await make_tenant(db_session, workspace_id=str(GUILD_ID))
     assert tenant.id == tenant_id
     mem_state = FakeMemoryStoreState()
-    client = build_fake_anthropic(
-        combine_handlers(make_fake_memory_store_handler(mem_state), make_fake_ma_handler())
-    )
+    upstream = combine_handlers(make_fake_memory_store_handler(mem_state), make_fake_ma_handler())
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if (
+            opened is not None
+            and request.method == "GET"
+            and request.url.path.startswith("/v1/memory_stores/")
+        ):
+            opened.append(str(request.url))
+        return upstream(request)
+
+    client = build_fake_anthropic(handler)
     agent = await client.beta.agents.create(
         name="daimon",
         model="claude-sonnet-4-6",
@@ -75,110 +93,8 @@ async def _setup(db_session, db_session_factory, *, seed: dict[str, str]):
     return runtime
 
 
-async def test_memory_list_shows_paths(db_session, db_session_factory) -> None:
-    runtime = await _setup(
-        db_session,
-        db_session_factory,
-        seed={"/notes/a.md": "alpha", "/prefs/style.md": "tabs"},
-    )
-    cog = MemoryCog(MagicMock())
-    interaction = _interaction(runtime)
-
-    await cog.memory.callback(cog, interaction, path=None)
-
-    sent = interaction.followup.send.call_args
-    text = sent.args[0] if sent.args else sent.kwargs.get("content", "")
-    assert "/notes/a.md" in text and "/prefs/style.md" in text
-    assert sent.kwargs.get("ephemeral") is True
-
-
-async def test_memory_show_renders_content(db_session, db_session_factory) -> None:
-    runtime = await _setup(db_session, db_session_factory, seed={"/notes/a.md": "alpha"})
-    cog = MemoryCog(MagicMock())
-    interaction = _interaction(runtime)
-
-    await cog.memory.callback(cog, interaction, path="/notes/a.md")
-
-    sent = interaction.followup.send.call_args
-    text = sent.args[0] if sent.args else sent.kwargs.get("content", "")
-    assert "alpha" in text
-
-
-async def test_memory_show_escapes_embedded_fences(db_session, db_session_factory) -> None:
-    """Content containing ``` (agents store markdown with code blocks) must
-    not break out of the wrapping fence: exactly one opening and one closing
-    fence in the final message."""
-    content = "notes\n```python\nprint('hi')\n```\nmore notes"
-    runtime = await _setup(db_session, db_session_factory, seed={"/notes/code.md": content})
-    cog = MemoryCog(MagicMock())
-    interaction = _interaction(runtime)
-
-    await cog.memory.callback(cog, interaction, path="/notes/code.md")
-
-    sent = interaction.followup.send.call_args
-    text = sent.args[0] if sent.args else sent.kwargs.get("content", "")
-    assert text.count("```") == 2, f"embedded fence broke out: {text!r}"
-    assert "print('hi')" in text
-
-
-async def test_memory_show_truncates_content_with_closed_fence(
-    db_session, db_session_factory
-) -> None:
-    """Boundary case: content ~2x the platform limit must still render under
-    Discord's hard 2000-char cap with a CLOSED code fence — never truncated
-    mid-fence, which would corrupt rendering for the rest of the message."""
-    huge_content = "x" * 3800  # ~2x _DISCORD_LIMIT (1900)
-    runtime = await _setup(db_session, db_session_factory, seed={"/notes/big.md": huge_content})
-    cog = MemoryCog(MagicMock())
-    interaction = _interaction(runtime)
-
-    await cog.memory.callback(cog, interaction, path="/notes/big.md")
-
-    sent = interaction.followup.send.call_args
-    text = sent.args[0] if sent.args else sent.kwargs.get("content", "")
-    assert len(text) <= 2000, f"exceeds Discord's hard cap: {len(text)} chars"
-    assert text.rstrip().endswith("```"), f"fence not closed: {text[-40:]!r}"
-    assert "truncated" in text
-
-
-async def test_memory_empty_state(db_session, db_session_factory) -> None:
-    runtime = await _setup(db_session, db_session_factory, seed={})
-    cog = MemoryCog(MagicMock())
-    interaction = _interaction(runtime)
-
-    await cog.memory.callback(cog, interaction, path=None)
-
-    sent = interaction.followup.send.call_args
-    text = "\n".join(component_text(sent.kwargs["view"].to_components()))
-    assert "no memory to show here." in text.lower()
-
-
-async def test_memory_hides_an_agent_isolation_keeps_out(db_session, db_session_factory) -> None:
-    """In an isolated channel only its own agents are visible, so a shared agent's memory isn't."""
-    from daimon.core.access_policy import TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
-
-    runtime = await _setup(db_session, db_session_factory, seed={"/notes/a.md": "alpha"})
-    await set_access_policy(
-        db_session,
-        tenant_id=derive_tenant_uuid(platform="discord", workspace_id=str(GUILD_ID)),
-        policy=TenantAccessPolicy(sealed_channel_ids=("42",), isolated_channel_ids=("42",)),
-    )
-    await db_session.commit()
-    cog = MemoryCog(MagicMock())
-    interaction = _interaction(runtime)
-
-    await cog.memory.callback(cog, interaction, path=None)
-
-    text = "\n".join(
-        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
-    )
-    assert "no memory to show here." in text.lower(), "the deployment default answers elsewhere too"
-
-
 async def _seed_personal(db_session, runtime, *, user_id: int, files: dict[str, str]) -> str:
     """Bind a personal store for the member `user_id`, as their first chat session would."""
-    from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
     from daimon.core.stores.agent_memory_stores import insert_personal_memory_store
     from daimon.core.stores.identity import get_or_create_platform_principal
 
@@ -216,7 +132,7 @@ async def _say(runtime, *, user_id: int, path: str | None) -> str:
     await cog.memory.callback(cog, interaction, path=path)
     sent = interaction.followup.send.call_args
     assert sent.kwargs.get("ephemeral") is True
-    # Memory itself is plain text; Daimon's own words come as a card.
+    # The erasure result is a card and never contains stored content.
     return (
         sent.args[0]
         if sent.args
@@ -224,151 +140,148 @@ async def _say(runtime, *, user_id: int, path: str | None) -> str:
     )
 
 
-async def test_memory_mine_shows_only_the_invokers_own_personal_memory(
+async def test_only_forgetting_is_available_and_old_forms_explain_the_change(
     db_session, db_session_factory
 ) -> None:
-    runtime = await _setup(db_session, db_session_factory, seed={"/notes/team.md": "fridays"})
-    await _seed_personal(db_session, runtime, user_id=777, files={"/style.md": "alice-tabs"})
-    await _seed_personal(db_session, runtime, user_id=888, files={"/tone.md": "bob-terse"})
+    assert MemoryCog.memory.name == "memory"
+    assert MemoryCog.memory.guild_only is True
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.none())
+    await bot.add_cog(MemoryCog(bot))
+    registered = bot.tree.get_command("memory")
+    assert registered is not None
+    assert registered.to_dict(bot.tree)["dm_permission"] is False
+    await bot.close()
+    runtime = await _setup(db_session, db_session_factory, seed={"/team.md": "shared secret"})
+    for path in (None, "mine", "/team.md", "mine /team.md"):
+        assert await _say(runtime, user_id=777, path=path) == VIEWS_GONE
 
-    alice = await _say(runtime, user_id=777, path="mine")
-    alice_file = await _say(runtime, user_id=777, path="mine /style.md")
-    bob_probe = await _say(runtime, user_id=888, path="mine /style.md")
 
-    assert "/style.md" in alice and "/tone.md" not in alice
-    assert "alice-tabs" in alice_file
-    assert "alice-tabs" not in bob_probe, "a path never reaches another member's store"
-    assert "No file called /style.md" in bob_probe
-
-
-async def test_forget_mine_needs_confirmation_and_never_clears_another_members(
+async def test_forget_mine_clears_only_the_invokers_notes_without_displaying_them(
     db_session, db_session_factory
 ) -> None:
     import re
 
-    runtime = await _setup(db_session, db_session_factory, seed={"/notes/team.md": "fridays"})
-    alice_store = await _seed_personal(db_session, runtime, user_id=777, files={"/style.md": "x"})
-    bob_store = await _seed_personal(db_session, runtime, user_id=888, files={"/tone.md": "y"})
-    asked = await _say(runtime, user_id=777, path="forget-mine")
-    found = re.search(r"forget-mine ([0-9a-f]{6})", asked)
-    assert found is not None, "the preview offers the code"
-    alice_code = found.group(1)
-    assert await _paths(runtime, alice_store) == ["/style.md"], (
-        "the first step only shows what would go, with its code"
+    from daimon.core.stores.agent_memory_stores import get_personal_memory_store_id
+    from daimon.core.stores.identity import find_platform_principal
+
+    runtime = await _setup(db_session, db_session_factory, seed={"/team.md": "shared secret"})
+    mine = await _seed_personal(
+        db_session, runtime, user_id=777, files={"/style.md": "private secret"}
     )
+    theirs = await _seed_personal(
+        db_session, runtime, user_id=888, files={"/other.md": "someone else"}
+    )
+    asked = await _say(runtime, user_id=777, path="forget-mine")
+    assert "/style.md" not in asked and "private secret" not in asked
+    assert "/team.md" not in asked and "shared secret" not in asked
+    found = re.search(r"forget-mine ([0-9a-f]{6})", asked)
+    assert found is not None
+    assert await _paths(runtime, mine) == ["/style.md"]
+    wrong_person = await _say(runtime, user_id=888, path=f"forget-mine {found.group(1)}")
+    assert "Nothing was deleted" in wrong_person
+    assert await _paths(runtime, mine) == ["/style.md"]
+    assert await _paths(runtime, theirs) == ["/other.md"]
+    done = await _say(runtime, user_id=777, path=f"forget-mine {found.group(1)}")
+    assert "/style.md" not in done and "private secret" not in done
+    assert await _paths(runtime, mine) == []
+    assert await _paths(runtime, theirs) == ["/other.md"]
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(GUILD_ID))
+    async with db_session_factory() as session:
+        principal = await find_platform_principal(
+            session, tenant_id=tenant_id, platform="discord", external_id="777"
+        )
+        assert principal is not None
+        (agent,) = [a async for a in runtime.anthropic.beta.agents.list() if a.name == "daimon"]
+        assert (
+            await get_personal_memory_store_id(
+                session,
+                tenant_id=tenant_id,
+                agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
+                account_id=principal.account_id,
+            )
+            == mine
+        )
 
-    bob_with_alices_code = await _say(runtime, user_id=888, path=f"forget-mine {alice_code}")
-    assert "Nothing was deleted" in bob_with_alices_code
-    assert await _paths(runtime, alice_store) == ["/style.md"]
-    assert await _paths(runtime, bob_store) == ["/tone.md"]
 
-    done = await _say(runtime, user_id=777, path=f"forget-mine {alice_code}")
-    assert "Deleted 1 file " in done
-    assert await _paths(runtime, alice_store) == []
-    assert await _paths(runtime, bob_store) == ["/tone.md"], "only the invoker's store"
-    shared = await _say(runtime, user_id=777, path=None)
-    assert "/notes/team.md" in shared, "the shared memory is untouched"
+async def test_self_hosted_agent_resolves_its_own_store_for_forgetting(
+    db_session, db_session_factory
+) -> None:
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(GUILD_ID))
+    await make_tenant(db_session, workspace_id=str(GUILD_ID))
+    principal = await get_or_create_platform_principal(
+        db_session, tenant_id=tenant_id, platform="discord", external_id="777"
+    )
+    await db_session.commit()
+    record = await create_owned_record(
+        db_session_factory,
+        RecordAgentSpec(name="daimon", model=ModelRef(provider="selfhosted", id="test-model")),
+        scope=owned_scope(tenant_id, None),
+        tenant_id=tenant_id,
+    )
+    store = await selfhosted_store(
+        db_session_factory,
+        tenant_id=tenant_id,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(record.id)),
+        scope=personal_scope(principal.account_id),
+        create=True,
+        account_id=principal.account_id,
+    )
+    assert store is not None and await store.create("/mine.md", "private")
+    runtime = MagicMock(spec=DiscordRuntime)
+    runtime.anthropic = build_fake_anthropic(make_fake_ma_handler())
+    runtime.sessionmaker = db_session_factory
+    runtime.settings = bare_settings()
+    runtime.turn_deps = MagicMock(membership_resolver=None)
+    from daimon.core.scope import DeploymentDefault
+
+    runtime.deployment_default = DeploymentDefault(agent_name="daimon", environment_name="default")
+    resolved = await _resolve_agent(runtime, _interaction(runtime))
+    assert resolved is not None and resolved.daimon_memory
+    asked = await _say(runtime, user_id=777, path="forget-mine")
+    import re
+
+    code = re.search(r"forget-mine ([0-9a-f]{6})", asked)
+    assert code is not None and [row.path for row in await store.records()] == ["/mine.md"]
+    done = await _say(runtime, user_id=777, path=f"forget-mine {code.group(1)}")
+    assert "Deleted 1 file" in done
+    assert await store.records() == []
 
 
-async def _hold_channel(db_session, runtime, *, shared_files: dict[str, str]) -> None:
-    """Mark the invoking channel shared and bind a channel store holding `shared_files`."""
-    from daimon.core.stores.agent_memory_stores import insert_channel_memory_store
+async def test_forget_mine_in_a_shared_channel_keeps_personal_notes(
+    db_session, db_session_factory
+) -> None:
     from daimon.core.stores.shared_channels import mark_channel_shared
 
+    runtime = await _setup(db_session, db_session_factory, seed={"/team.md": "team"})
+    mine = await _seed_personal(db_session, runtime, user_id=777, files={"/mine.md": "private"})
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(GUILD_ID))
-    (agent,) = [a async for a in runtime.anthropic.beta.agents.list() if a.name == "daimon"]
-    store = await runtime.anthropic.beta.memory_stores.create(name="channel", description="d")
-    for path, content in shared_files.items():
-        await runtime.anthropic.beta.memory_stores.memories.create(
-            store.id, path=path, content=content
-        )
-    await insert_channel_memory_store(
-        db_session,
-        tenant_id=tenant_id,
-        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
-        platform="discord",
-        channel_id="42",
-        memory_store_id=store.id,
-    )
     await mark_channel_shared(
         db_session, tenant_id=tenant_id, platform="discord", channel_id="42", source="platform"
     )
     await db_session.commit()
+    for arg in ("forget-mine", "forget-mine abcdef"):
+        text = await _say(runtime, user_id=777, path=arg)
+        assert text == "Personal notes aren't used in this channel."
+        assert "/mine.md" not in text and "private" not in text
+    assert await _paths(runtime, mine) == ["/mine.md"]
 
 
-def _sent_text(interaction: MagicMock) -> str:
-    sent = interaction.followup.send.call_args
-    view = sent.kwargs.get("view")
-    if view is None:
-        return sent.args[0]
-    return "\n".join(component_text(view.to_components()))
-
-
-async def test_memory_in_a_shared_channel_shows_the_channel_store_not_the_agent_wide_one(
+async def test_forget_mine_does_not_find_an_agent_hidden_from_this_channel(
     db_session, db_session_factory
 ) -> None:
-    runtime = await _setup(db_session, db_session_factory, seed={"/wide.md": "internal"})
-    await _hold_channel(db_session, runtime, shared_files={"/channel.md": "agreed here"})
-    cog = MemoryCog(MagicMock())
+    from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
+    from daimon.core.stores.access_policy import set_access_policy
 
-    listing, shown, wide = (_interaction(runtime) for _ in range(3))
-    for interaction, path in ((listing, None), (shown, "/channel.md"), (wide, "/wide.md")):
-        await cog.memory.callback(cog, interaction, path=path)
-
-    assert "/channel.md" in _sent_text(listing) and "/wide.md" not in _sent_text(listing)
-    assert "agreed here" in _sent_text(shown)
-    assert "No memory file called" in _sent_text(wide)
-
-
-async def test_personal_memory_commands_say_it_is_not_used_in_a_shared_channel(
-    db_session, db_session_factory
-) -> None:
-    runtime = await _setup(db_session, db_session_factory, seed={})
-    await _hold_channel(db_session, runtime, shared_files={"/channel.md": "agreed here"})
-    cog = MemoryCog(MagicMock())
-
-    for path in ("mine", "mine /a.md", "forget-mine", "forget-mine abc123"):
-        interaction = _interaction(runtime)
-        await cog.memory.callback(cog, interaction, path=path)
-        assert "Personal memory isn't used in this channel." in _sent_text(interaction)
-
-
-async def test_memory_in_a_self_hosted_channel_shows_the_agents_one_memory(
-    db_session, db_session_factory, monkeypatch
-) -> None:
-    """One memory per agent: a Claude record shows its Anthropic memory even where replies
-    run self-hosted, and an agent that lives on self-hosted shows Daimon's own store."""
-    runtime = await _setup(db_session, db_session_factory, seed={"/claude.md": "other"})
+    opened: list[str] = []
+    runtime = await _setup(db_session, db_session_factory, seed={"/team.md": "team"}, opened=opened)
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(GUILD_ID))
-    agent = await find_agent_by_daimon_tag(
-        runtime.anthropic, tenant_id=tenant_id, name="daimon", records=db_session_factory
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant_id,
+        policy=TenantAccessPolicy(channel_rules={"42": ChannelRule(readers="own", writers="own")}),
     )
-    assert agent is not None, "the deployment default agent exists"
-    for ma_agent_id, path in ((str(agent.id), "/wrong.md"), ("sh_agent_1", "/kept.md")):
-        await make_selfhosted_channel_memory(
-            db_session,
-            tenant_id=tenant_id,
-            platform="discord",
-            channel_id="42",
-            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id),
-            files={path: "self-hosted"},
-        )
     await db_session.commit()
-    cog = MemoryCog(MagicMock())
-
-    async def shown() -> str:
-        interaction = _interaction(runtime)
-        await cog.memory.callback(cog, interaction, path=None)
-        sent = interaction.followup.send.call_args
-        return sent.args[0] if sent.args else sent.kwargs.get("content", "")
-
-    text = await shown()
-    assert "/claude.md" in text and "/wrong.md" not in text, "a Claude record's is Anthropic's"
-
-    async def selfhosted_record(*args: Any, **kwargs: Any) -> Any:
-        found = await find_agent_by_daimon_tag(*args, **kwargs)
-        return found and found.model_copy(update={"id": "sh_agent_1"})
-
-    monkeypatch.setattr(memory_module, "find_agent_by_daimon_tag", selfhosted_record)
-    text = await shown()
-    assert "/kept.md" in text and "/claude.md" not in text, "a self-hosted record's is Daimon's"
+    text = await _say(runtime, user_id=777, path="forget-mine")
+    assert "No agent" in text
+    assert "/team.md" not in text and "team" not in text
+    assert opened == []
