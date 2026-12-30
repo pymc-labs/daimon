@@ -62,6 +62,7 @@ async def handle_memory_command(
     if client is None:
         log.warning("slack.memory_command.no_token", team_id=team_id)
         return
+    neutral = True
     try:
         if request.kind == "invalid":
             message = VIEWS_GONE
@@ -90,8 +91,9 @@ async def handle_memory_command(
                     held=agent.hold is not None,
                 )
                 message = "\n\n".join(x for x in (reply.title, reply.hint) if x)
+                neutral = not reply.error
         await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
-            channel=channel_id, user=user_id, **notice_fields(message, neutral=True)
+            channel=channel_id, user=user_id, **notice_fields(message, neutral=neutral)
         )
     except (DaimonError, anthropic.APIError, SlackApiError) as exc:
         log.warning(

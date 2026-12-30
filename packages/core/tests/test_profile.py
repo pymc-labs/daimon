@@ -17,6 +17,7 @@ from daimon.core.profile import (
     forget_personal_memory,
     list_connections,
     list_erasable_memory_agents,
+    resolve_agent_names,
 )
 from daimon.core.stores.agent_memory_stores import (
     insert_personal_memory_store,
@@ -32,9 +33,10 @@ from daimon.testing.factories import make_account, make_platform_principal, make
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
+    make_fake_ma_handler,
     make_fake_memory_store_handler,
 )
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 NOW = dt.datetime(2026, 11, 3, 12, 0, tzinfo=dt.UTC)
 ME = Subject()
@@ -89,7 +91,7 @@ async def test_self_hosted_personal_memory_forgets_with_no_anthropic_call(
     no_anthropic = cast(AsyncAnthropic, object())  # any call would fail
 
     refs = await list_erasable_memory_agents(
-        db_session,
+        db_session_factory,
         None,
         subject=ME,
         tenant_id=tenant.id,
@@ -139,7 +141,7 @@ async def test_erasable_agents_are_the_union_of_only_own_live_pointer_rows(
         assert store is not None and await store.create("/secret.md", "private")
 
     refs = await list_erasable_memory_agents(
-        db_session,
+        db_session_factory,
         None,
         subject=ME,
         tenant_id=tenant.id,
@@ -188,7 +190,9 @@ async def test_a_memory_store_the_provider_no_longer_has_refuses_forgetting(
         )
 
 
-async def test_an_agent_key_manages_no_personal_data(db_session: AsyncSession) -> None:
+async def test_an_agent_key_manages_no_personal_data(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
     tenant = await make_tenant(db_session, platform="discord")
     me = await make_account(db_session, tenant=tenant)
     key = Subject(via_agent_key=True)
@@ -196,7 +200,7 @@ async def test_an_agent_key_manages_no_personal_data(db_session: AsyncSession) -
         await list_connections(db_session, subject=key, tenant_id=tenant.id, account_id=me.id)
     with pytest.raises(ProfileRefused):
         await list_erasable_memory_agents(
-            db_session, None, subject=key, tenant_id=tenant.id, account_id=me.id
+            db_session_factory, None, subject=key, tenant_id=tenant.id, account_id=me.id
         )
     with pytest.raises(ProfileRefused):
         await disconnect_token(
@@ -264,3 +268,60 @@ async def test_my_coding_keys_list_and_revoke_only_my_own(db_session: AsyncSessi
     assert (
         await list_my_coding_keys(db_session, tenant_id=tenant.id, account_id=me.id, now=NOW) == []
     )
+
+
+async def test_pointer_session_is_closed_before_provider_name_lookup(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    db_engine: AsyncEngine,
+) -> None:
+    from daimon.core.ma_identity import derive_agent_uuid
+
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        me = await make_account(session, tenant=tenant)
+    observed: list[int] = []
+    watching = False
+    ma_handler = make_fake_ma_handler()
+
+    def handler(request):
+        if watching and request.method == "GET" and "/agents" in request.url.path:
+            observed.append(db_engine.sync_engine.pool.checkedout())
+        return ma_handler(request)
+
+    client = build_fake_anthropic(handler)
+    agent = await client.beta.agents.create(
+        name="helper",
+        model="claude-sonnet-4-6",
+        metadata={"daimon_tenant": str(tenant.id), "daimon_name": "helper"},
+    )
+    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.id)
+    async with committing_sessionmaker.begin() as session:
+        await insert_personal_memory_store(
+            session,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            account_id=me.id,
+            memory_store_id="memstore_unused",
+        )
+    watching = True
+    refs = await list_erasable_memory_agents(
+        committing_sessionmaker,
+        client,
+        subject=ME,
+        tenant_id=tenant.id,
+        account_id=me.id,
+        records=committing_sessionmaker,
+    )
+    assert refs[0].name == "helper"
+    assert observed and all(count == 0 for count in observed), observed
+
+
+async def test_name_lookup_without_a_catalog_returns_no_names() -> None:
+    import httpx
+
+    tenant_id, agent_id = uuid.uuid4(), uuid.uuid4()
+    assert await resolve_agent_names(None, tenant_id=tenant_id, agent_ids={agent_id}) == {}
+    client = build_fake_anthropic(
+        lambda _request: httpx.Response(400, json={"error": {"message": "unavailable"}})
+    )
+    assert await resolve_agent_names(client, tenant_id=tenant_id, agent_ids={agent_id}) == {}

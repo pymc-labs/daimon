@@ -171,6 +171,10 @@ async def test_forget_mine_clears_only_the_invokers_notes_without_displaying_the
     found = re.search(r"forget-mine ([0-9a-f]{6})", asked)
     assert found is not None
     assert await _paths(runtime, mine) == ["/style.md"]
+    wrong_person = await _say(runtime, user_id=888, path=f"forget-mine {found.group(1)}")
+    assert "Nothing was deleted" in wrong_person
+    assert await _paths(runtime, mine) == ["/style.md"]
+    assert await _paths(runtime, theirs) == ["/other.md"]
     done = await _say(runtime, user_id=777, path=f"forget-mine {found.group(1)}")
     assert "/style.md" not in done and "private secret" not in done
     assert await _paths(runtime, mine) == []
@@ -191,3 +195,43 @@ async def test_forget_mine_clears_only_the_invokers_notes_without_displaying_the
             )
             == mine
         )
+
+
+async def test_forget_mine_in_a_shared_channel_keeps_personal_notes(
+    db_session, db_session_factory
+) -> None:
+    from daimon.core.stores.shared_channels import mark_channel_shared
+
+    runtime = await _setup(db_session, db_session_factory, seed={"/team.md": "team"})
+    mine = await _seed_personal(db_session, runtime, user_id=777, files={"/mine.md": "private"})
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(GUILD_ID))
+    await mark_channel_shared(
+        db_session, tenant_id=tenant_id, platform="discord", channel_id="42", source="platform"
+    )
+    await db_session.commit()
+    for arg in ("forget-mine", "forget-mine abcdef"):
+        text = await _say(runtime, user_id=777, path=arg)
+        assert text == "Personal notes aren't used in this channel."
+        assert "/mine.md" not in text and "private" not in text
+    assert await _paths(runtime, mine) == ["/mine.md"]
+
+
+async def test_forget_mine_does_not_find_an_agent_hidden_from_this_channel(
+    db_session, db_session_factory
+) -> None:
+    from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
+    from daimon.core.stores.access_policy import set_access_policy
+
+    opened: list[str] = []
+    runtime = await _setup(db_session, db_session_factory, seed={"/team.md": "team"}, opened=opened)
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(GUILD_ID))
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant_id,
+        policy=TenantAccessPolicy(channel_rules={"42": ChannelRule(readers="own", writers="own")}),
+    )
+    await db_session.commit()
+    text = await _say(runtime, user_id=777, path="forget-mine")
+    assert "No agent" in text
+    assert "/team.md" not in text and "team" not in text
+    assert opened == []

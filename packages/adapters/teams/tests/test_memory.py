@@ -149,6 +149,8 @@ async def test_memory_only_forgets_the_senders_notes_without_showing_them(
     )
     code = re.search(r"memory forget-mine ([0-9a-f]{6})", preview)
     assert code is not None
+    before_confirm = await anthropic.beta.memory_stores.memories.list(mine, path_prefix="/")
+    assert [item.path async for item in before_confirm] == ["/style.md"]
     (done,) = await _replies(
         db_session_factory,
         teams_api_fake,
@@ -172,3 +174,123 @@ async def test_memory_only_forgets_the_senders_notes_without_showing_them(
         async for item in await anthropic.beta.memory_stores.memories.list(theirs, path_prefix="/")
     ]
     assert remaining == [] and kept == ["/other.md"]
+
+
+async def test_forget_mine_in_a_shared_channel_stays_held_even_if_answered_in_a_dm(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from daimon.adapters.teams.commands import CommandContext
+    from daimon.adapters.teams.memory import show_memory
+    from daimon.core.stores.shared_channels import mark_channel_shared
+
+    from .conftest import AAD_OBJECT_ID, CHANNEL_ID, make_inbound
+
+    anthropic = await _anthropic(db_session_factory, {"/team.md": "team"})
+    mine = await _seed_personal(
+        db_session_factory,
+        anthropic,
+        aad_object_id=AAD_OBJECT_ID,
+        files={"/mine.md": "private"},
+    )
+    async with db_session_factory.begin() as session:
+        await mark_channel_shared(
+            session,
+            tenant_id=TENANT,
+            platform="teams",
+            channel_id=CHANNEL_ID,
+            source="platform",
+        )
+    asked = make_inbound("memory forget-mine", conversation=CHANNEL_ID, kind="channel")
+    dm = make_inbound("memory forget-mine", conversation="a:direct", kind="dm")
+    for inbound, asked_in in ((asked, None), (dm, asked)):
+        sent = AsyncMock()
+        await show_memory(
+            CommandContext(
+                inbound=inbound,
+                tenant_id=TENANT,
+                args="forget-mine",
+                is_admin=False,
+                runtime=build_teams_runtime(db_session_factory, anthropic=anthropic),
+                send=sent,
+                asked_in=asked_in,
+            )
+        )
+        text = json.dumps(sent.await_args.args[0].model_dump(by_alias=True))
+        assert "Personal notes aren't used in this channel." in text
+        assert "/mine.md" not in text and "private" not in text
+    records = await anthropic.beta.memory_stores.memories.list(mine, path_prefix="/")
+    assert [row.path async for row in records] == ["/mine.md"]
+
+
+async def test_forget_mine_does_not_find_an_agent_hidden_from_this_channel(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from daimon.adapters.teams.commands import CommandContext
+    from daimon.adapters.teams.memory import show_memory
+    from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
+    from daimon.core.stores.access_policy import set_access_policy
+
+    from .conftest import CHANNEL_ID, make_inbound
+
+    anthropic = await _anthropic(db_session_factory, {"/team.md": "team"})
+    async with db_session_factory.begin() as session:
+        await set_access_policy(
+            session,
+            tenant_id=TENANT,
+            policy=TenantAccessPolicy(
+                channel_rules={CHANNEL_ID: ChannelRule(readers="own", writers="own")}
+            ),
+        )
+    sent = AsyncMock()
+    await show_memory(
+        CommandContext(
+            inbound=make_inbound("memory forget-mine", conversation=CHANNEL_ID, kind="channel"),
+            tenant_id=TENANT,
+            args="forget-mine",
+            is_admin=False,
+            runtime=build_teams_runtime(db_session_factory, anthropic=anthropic),
+            send=sent,
+        )
+    )
+    text = json.dumps(sent.await_args.args[0].model_dump(by_alias=True))
+    assert "No agent is available here." in text
+    assert "/team.md" not in text
+
+
+async def test_forget_mine_uses_the_channels_agent(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from daimon.adapters.teams.commands import CommandContext
+    from daimon.adapters.teams.memory import show_memory
+    from daimon.core.scope import ChannelScopeRef
+    from daimon.core.stores.scoped_config_write import set_fields
+
+    from .conftest import CHANNEL_ID, make_inbound
+
+    anthropic = await _anthropic(db_session_factory, None, name="helper")
+    async with db_session_factory.begin() as session:
+        await set_fields(
+            session,
+            scope=ChannelScopeRef(tenant_id=TENANT, channel_id=CHANNEL_ID),
+            tenant_id=TENANT,
+            agent_name="helper",
+        )
+    sent = AsyncMock()
+    await show_memory(
+        CommandContext(
+            inbound=make_inbound("memory forget-mine", conversation=CHANNEL_ID, kind="channel"),
+            tenant_id=TENANT,
+            args="forget-mine",
+            is_admin=False,
+            runtime=build_teams_runtime(db_session_factory, anthropic=anthropic),
+            send=sent,
+        )
+    )
+    text = json.dumps(sent.await_args.args[0].model_dump(by_alias=True))
+    assert "no personal memory with helper" in text

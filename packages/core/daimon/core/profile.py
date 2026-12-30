@@ -67,14 +67,18 @@ async def resolve_agent_names(
     records: async_sessionmaker[AsyncSession] | None = None,
 ) -> dict[uuid.UUID, str]:
     """Resolve labels only for the given tenant-scoped references."""
-    if not agent_ids:
+    if not agent_ids or (client is None and records is None):
         return {}
     names: dict[uuid.UUID, str] = {}
     try:
         agents = await list_agents_by_tenant(client, tenant_id=tenant_id, records=records)
     except (anthropic.APIError, ProviderError):
         # A catalog outage must not hide a person's own erasure targets.
-        agents = await list_agents_by_tenant(None, tenant_id=tenant_id, records=records)
+        agents = (
+            await list_agents_by_tenant(None, tenant_id=tenant_id, records=records)
+            if records is not None
+            else []
+        )
     for agent in agents:
         agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
         if agent_id in agent_ids:
@@ -83,7 +87,7 @@ async def resolve_agent_names(
 
 
 async def list_erasable_memory_agents(
-    session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
     client: AsyncAnthropic | None,
     *,
     subject: Subject,
@@ -93,12 +97,13 @@ async def list_erasable_memory_agents(
 ) -> list[ErasableMemoryAgent]:
     """The caller's live personal-store pointers, with labels but no stored notes."""
     _own_data(subject)
-    provider = await agent_memory_stores.list_live_personal_memory_stores(
-        session, tenant_id=tenant_id, account_id=account_id
-    )
-    selfhosted = await selfhosted_memory.list_live_personal_stores(
-        session, tenant_id=tenant_id, account_id=account_id
-    )
+    async with sessionmaker() as session:
+        provider = await agent_memory_stores.list_live_personal_memory_stores(
+            session, tenant_id=tenant_id, account_id=account_id
+        )
+        selfhosted = await selfhosted_memory.list_live_personal_stores(
+            session, tenant_id=tenant_id, account_id=account_id
+        )
     agent_ids = {agent_id for agent_id, _ in (*provider, *selfhosted)}
     names = await resolve_agent_names(
         client, tenant_id=tenant_id, agent_ids=agent_ids, records=records

@@ -2,21 +2,42 @@
 
 from __future__ import annotations
 
+import uuid
+
 import pytest
 from anthropic import AsyncAnthropic
-from daimon.core.memory_store import AnthropicMemoryStore
+from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+from daimon.core.errors import DaimonError
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.memory_store import AnthropicMemoryStore, selfhosted_store
 from daimon.core.memory_view import (
+    ChannelAgent,
     MemoryRequest,
     PersonalMemoryReply,
+    get_own_personal_memory_store,
     is_strict_memory_args,
     parse_memory_args,
     personal_memory_reply,
+    resolve_channel_agent,
 )
+from daimon.core.scope import DeploymentDefault
+from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.identity import find_platform_principal
+from daimon.core.stores.selfhosted_memory import personal_scope
+from daimon.core.stores.shared_channels import mark_channel_shared
+from daimon.core.turn_hold import RequesterOrg, TurnHold
+from daimon.testing.factories import make_account, make_tenant
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
+    combine_handlers,
+    make_fake_ma_handler,
     make_fake_memory_store_handler,
 )
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+DEFAULT = DeploymentDefault(agent_name="daimon", environment_name="default")
 
 
 @pytest.mark.parametrize(
@@ -125,6 +146,8 @@ async def test_forget_preview_contains_no_paths_or_content() -> None:
     assert "/style.md" not in str(preview) and "tabs" not in str(preview)
     assert "all of your notes" in preview.title
     assert len(state.memories[mine]) == 1
+    none = await _reply(client, None, MemoryRequest("forget_ask"))
+    assert none.title == "You have no personal memory with daimon."
 
 
 async def test_forget_deletes_only_the_previewed_memories_and_keeps_new_ones() -> None:
@@ -189,3 +212,178 @@ async def test_forget_keeps_a_memory_whose_content_changed_after_the_preview() -
 
     assert [m["path"] for m in state.memories[store_id]] == ["/style.md"]
     assert reply.title.startswith("Deleted 0 files") and "Kept 1 file" in reply.title
+
+
+async def _channel_agent_client(tenant_id: uuid.UUID) -> AsyncAnthropic:
+    client = build_fake_anthropic(
+        combine_handlers(
+            make_fake_memory_store_handler(FakeMemoryStoreState()), make_fake_ma_handler()
+        )
+    )
+    await client.beta.agents.create(
+        name="daimon",
+        model="claude-sonnet-4-6",
+        metadata={"daimon_tenant": str(tenant_id), "daimon_name": "daimon"},
+    )
+    return client
+
+
+async def test_forget_mine_in_a_shared_channel_never_opens_the_personal_store(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="slack")
+    client = await _channel_agent_client(tenant.id)
+    await mark_channel_shared(
+        db_session, tenant_id=tenant.id, platform="slack", channel_id="C1", source="platform"
+    )
+    await db_session.commit()
+    agent = await resolve_channel_agent(
+        db_session_factory,
+        client,
+        tenant_id=tenant.id,
+        platform="slack",
+        user_id="U1",
+        channel_id="C1",
+        default=DEFAULT,
+        requester_org=RequesterOrg.HOST,
+        channel_shared=False,
+    )
+    assert agent is not None and agent.hold == TurnHold("slack", "C1", client=False)
+    assert await get_own_personal_memory_store(db_session_factory, client, agent) is None
+    for request in (MemoryRequest("forget_ask"), MemoryRequest("forget_confirm", "abcdef")):
+        reply = await personal_memory_reply(
+            await get_own_personal_memory_store(db_session_factory, client, agent),
+            agent_name="daimon",
+            request=request,
+            command="/memory",
+            held=True,
+        )
+        assert reply.title == "Personal notes aren't used in this channel."
+    async with db_session_factory() as session:
+        assert (
+            await find_platform_principal(
+                session, tenant_id=tenant.id, platform="slack", external_id="U1"
+            )
+            is None
+        )
+
+
+@pytest.mark.parametrize(
+    ("requester_org", "channel_shared"),
+    [
+        (RequesterOrg.UNKNOWN, False),
+        (RequesterOrg.OTHER, False),
+        (RequesterOrg.OUTSIDER, False),
+        (RequesterOrg.HOST, True),
+    ],
+)
+async def test_unproven_requester_resolves_a_held_agent_without_committing_a_person(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    requester_org: RequesterOrg,
+    channel_shared: bool,
+) -> None:
+    tenant = await make_tenant(db_session, platform="slack")
+    client = await _channel_agent_client(tenant.id)
+    await db_session.commit()
+    agent = await resolve_channel_agent(
+        db_session_factory,
+        client,
+        tenant_id=tenant.id,
+        platform="slack",
+        user_id="U1",
+        channel_id="C1",
+        default=DEFAULT,
+        requester_org=requester_org,
+        channel_shared=channel_shared,
+    )
+    assert agent is not None and agent.hold is not None
+    assert await get_own_personal_memory_store(db_session_factory, client, agent) is None
+    async with db_session_factory() as session:
+        assert (
+            await find_platform_principal(
+                session, tenant_id=tenant.id, platform="slack", external_id="U1"
+            )
+            is None
+        )
+
+
+async def test_isolated_channel_hides_the_agent_from_forget_mine(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="slack")
+    client = await _channel_agent_client(tenant.id)
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant.id,
+        policy=TenantAccessPolicy(channel_rules={"C1": ChannelRule(readers="own", writers="own")}),
+    )
+    await db_session.commit()
+    assert (
+        await resolve_channel_agent(
+            db_session_factory,
+            client,
+            tenant_id=tenant.id,
+            platform="slack",
+            user_id="U1",
+            channel_id="C1",
+            default=DEFAULT,
+            requester_org=RequesterOrg.HOST,
+            channel_shared=False,
+        )
+        is None
+    )
+
+
+async def test_forget_mine_clears_a_daimon_owned_store_and_no_one_elses(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="slack")
+    me, other = [await make_account(db_session, tenant=tenant) for _ in range(2)]
+    await db_session.commit()
+    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="sh_agent_1")
+    stores = []
+    for account, path in ((me, "/mine.md"), (other, "/theirs.md")):
+        store = await selfhosted_store(
+            db_session_factory,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            scope=personal_scope(account.id),
+            create=True,
+            account_id=account.id,
+        )
+        assert store is not None and await store.create(path, "private")
+        stores.append(store)
+    client = AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
+    agent = ChannelAgent("daimon", tenant.id, agent_id, me.id, daimon_memory=True)
+    provider = build_fake_anthropic(make_fake_memory_store_handler(FakeMemoryStoreState()))
+    claude_record = ChannelAgent("daimon", tenant.id, agent_id, me.id)
+    assert await get_own_personal_memory_store(db_session_factory, provider, claude_record) is None
+    assert [row.path for row in await stores[0].records()] == ["/mine.md"]
+    own = await get_own_personal_memory_store(db_session_factory, client, agent)
+    assert own is not None
+    preview = await personal_memory_reply(
+        own, agent_name="daimon", request=MemoryRequest("forget_ask"), command="/memory"
+    )
+    assert preview.hint is not None
+    code = preview.hint.split()[-1]
+    result = await personal_memory_reply(
+        own,
+        agent_name="daimon",
+        request=MemoryRequest("forget_confirm", code),
+        command="/memory",
+    )
+    assert result.title.startswith("Deleted 1 file")
+    assert await stores[0].records() == []
+    assert [row.path for row in await stores[1].records()] == ["/theirs.md"]
+
+
+async def test_keyless_provider_personal_store_read_explains_the_missing_key(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="slack")
+    await db_session.commit()
+    agent = ChannelAgent("daimon", tenant.id, uuid.uuid4(), uuid.uuid4())
+    keyless = AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
+    with pytest.raises(DaimonError, match="needs an Anthropic key"):
+        await get_own_personal_memory_store(db_session_factory, keyless, agent)

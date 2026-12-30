@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+from daimon.adapters.slack.blockkit import ERROR_COLOR, NEUTRAL_COLOR
 from daimon.adapters.slack.memory import handle_memory_command
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
@@ -19,6 +21,7 @@ from mux.testing.drivers.anthropic.ma import (
     make_fake_ma_handler,
     make_fake_memory_store_handler,
 )
+from slack_sdk.errors import SlackApiError
 
 TEAM_ID = "T123"
 
@@ -125,9 +128,11 @@ async def test_only_forget_mine_returns_no_stored_paths_or_content(
         assert "/style.md" not in text and "private secret" not in text
     asked = await say("U1", "forget-mine")
     assert "/style.md" not in asked and "private secret" not in asked
+    assert web.chat_postEphemeral.call_args.kwargs["attachments"][0]["color"] == NEUTRAL_COLOR
     code = re.search(r"forget-mine ([0-9a-f]{6})", asked)
     assert code is not None
     await say("U2", f"forget-mine {code.group(1)}")
+    assert web.chat_postEphemeral.call_args.kwargs["attachments"][0]["color"] == ERROR_COLOR
     assert await paths(mine) == ["/style.md"] and await paths(theirs) == ["/other.md"]
     done = await say("U1", f"forget-mine {code.group(1)}")
     assert "Deleted 1 file" in done
@@ -148,3 +153,83 @@ async def test_only_forget_mine_returns_no_stored_paths_or_content(
             )
             == mine
         )
+
+
+@pytest.mark.parametrize("lookup_fails", [False, True])
+async def test_forget_mine_in_a_shared_channel_does_not_read_or_clear_personal_notes(
+    db_session, db_session_factory, lookup_fails: bool
+) -> None:
+    from daimon.core.stores.shared_channels import mark_channel_shared
+
+    runtime, web = await _setup(db_session, db_session_factory, seed={"/team.md": "team"})
+    mine = await _seed_personal(db_session, runtime, user_id="U1", files={"/mine.md": "private"})
+    tenant_id = derive_tenant_uuid(platform="slack", workspace_id=TEAM_ID)
+    await mark_channel_shared(
+        db_session, tenant_id=tenant_id, platform="slack", channel_id="C1", source="platform"
+    )
+    await db_session.commit()
+    if lookup_fails:
+        web.conversations_info.side_effect = SlackApiError(
+            "lookup failed", {"ok": False, "error": "ratelimited"}
+        )
+    for arg in ("forget-mine", "forget-mine abcdef"):
+        await handle_memory_command(runtime, _payload(arg), web)
+        text = shown_text(web.chat_postEphemeral.call_args.kwargs)
+        assert text == "Personal notes aren't used in this channel."
+        assert "/mine.md" not in text and "private" not in text
+    records = await runtime.anthropic.beta.memory_stores.memories.list(mine, path_prefix="/")
+    assert [row.path async for row in records] == ["/mine.md"]
+
+
+async def test_missing_agent_for_forget_mine_keeps_error_styling(
+    db_session, db_session_factory
+) -> None:
+    runtime, web = await _setup(db_session, db_session_factory, seed={})
+    runtime.deployment_default = DeploymentDefault(agent_name="missing", environment_name="default")
+    await handle_memory_command(runtime, _payload("forget-mine"), web)
+    sent = web.chat_postEphemeral.call_args.kwargs
+    assert "not found" in shown_text(sent)
+    assert sent["attachments"][0]["color"] == ERROR_COLOR
+
+
+async def test_forget_mine_does_not_find_an_agent_hidden_from_this_channel(
+    db_session, db_session_factory
+) -> None:
+    from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
+    from daimon.core.stores.access_policy import set_access_policy
+
+    runtime, web = await _setup(db_session, db_session_factory, seed={"/team.md": "team"})
+    tenant_id = derive_tenant_uuid(platform="slack", workspace_id=TEAM_ID)
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant_id,
+        policy=TenantAccessPolicy(channel_rules={"C1": ChannelRule(readers="own", writers="own")}),
+    )
+    await db_session.commit()
+    await handle_memory_command(runtime, _payload("forget-mine"), web)
+    text = shown_text(web.chat_postEphemeral.call_args.kwargs)
+    assert text == "No agent is available here."
+    assert "/team.md" not in text
+
+
+@pytest.mark.parametrize("standing", ["other-team", "lookup-fails", "no-team", "live-shared"])
+async def test_forget_mine_for_an_unproven_slack_member_is_held(
+    db_session, db_session_factory, standing: str
+) -> None:
+    runtime, web = await _setup(db_session, db_session_factory, seed={"/team.md": "team"})
+    mine = await _seed_personal(db_session, runtime, user_id="U1", files={"/mine.md": "private"})
+    if standing == "other-team":
+        web.users_info.return_value = {"user": {"team_id": "T-OTHER"}}
+    elif standing == "lookup-fails":
+        web.users_info.side_effect = SlackApiError(
+            "lookup failed", {"ok": False, "error": "ratelimited"}
+        )
+    elif standing == "no-team":
+        web.users_info.return_value = {"user": {}}
+    else:
+        web.conversations_info.return_value = {"channel": {"is_ext_shared": True}}
+    await handle_memory_command(runtime, _payload("forget-mine"), web)
+    text = shown_text(web.chat_postEphemeral.call_args.kwargs)
+    assert text == "Personal notes aren't used in this channel."
+    records = await runtime.anthropic.beta.memory_stores.memories.list(mine, path_prefix="/")
+    assert [row.path async for row in records] == ["/mine.md"]

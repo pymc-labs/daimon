@@ -211,9 +211,9 @@ agent other people use needs an admin.
 A channel with `readers: own`, or limited readers, changes only from inside it.
 This holds for admins too. The channel's own agent follows the same rule. The
 rule covers permissions, prompt, tools and connections, budget, skills,
-environments, feature switches including memory, and coding keys. It also covers
-the agent's memory text. The panel in the channel and the chat tool in the
-channel count as inside. The hub, a DM, an agent key, a resumed turn
+environments, feature switches including memory, and coding keys. The panel in
+the channel and the chat tool in the channel count as inside. The hub, a DM,
+an agent key, a resumed turn
 and a routine do not. The operator CLI is the recovery path.
 
 <!-- knowledge: web -->

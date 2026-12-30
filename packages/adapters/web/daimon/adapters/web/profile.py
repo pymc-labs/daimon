@@ -201,14 +201,6 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
         found = runtime.anthropic or (runtime.turns.deps.anthropic if runtime.turns else None)
         async with runtime.sessionmaker() as db:
             subject = await acting(db, caller)
-            erasable = await profile.list_erasable_memory_agents(
-                db,
-                found,
-                subject=subject,
-                tenant_id=person.tenant_id,
-                account_id=person.account_id,
-                records=runtime.sessionmaker,
-            )
             accounts = await profile.list_connections(
                 db, subject=subject, tenant_id=person.tenant_id, account_id=person.account_id
             )
@@ -241,6 +233,14 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
                 chat_accounts.append(
                     ChatAccountOut(platform=p.platform, name=known.label if known else None)
                 )
+        erasable = await profile.list_erasable_memory_agents(
+            runtime.sessionmaker,
+            found,
+            subject=subject,
+            tenant_id=person.tenant_id,
+            account_id=person.account_id,
+            records=runtime.sessionmaker,
+        )
         names = await profile.resolve_agent_names(
             found,
             tenant_id=person.tenant_id,

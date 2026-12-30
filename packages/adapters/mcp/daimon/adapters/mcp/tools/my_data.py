@@ -67,18 +67,18 @@ async def _list_impl(runtime: McpRuntime, auth: AuthIdentity) -> MyData:
     subject = mcp_subject(auth)
     try:
         async with runtime.session_factory() as session:
-            memory_agents = await profile.list_erasable_memory_agents(
-                session,
-                runtime.client,
-                subject=subject,
-                tenant_id=auth.tenant_id,
-                account_id=auth.account_id,
-                records=runtime.session_factory,
-            )
             connections = await profile.list_connections(
                 session, subject=subject, tenant_id=auth.tenant_id, account_id=auth.account_id
             )
             signed_in = await sign_in.held(session, _person(auth))
+        memory_agents = await profile.list_erasable_memory_agents(
+            runtime.session_factory,
+            runtime.client,
+            subject=subject,
+            tenant_id=auth.tenant_id,
+            account_id=auth.account_id,
+            records=runtime.session_factory,
+        )
     except DaimonError as err:
         raise ToolError(str(err)) from err
     return MyData(
