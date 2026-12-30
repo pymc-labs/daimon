@@ -80,7 +80,7 @@ from daimon.core.helper_spend import (
     UNREPORTED_USD,
     HelperBudget,
     HelperPrice,
-    LimitedSession,
+    allow_what_is_left,
     helper_price,
 )
 from daimon.core.ma_resolver import MAResolverMissError
@@ -903,12 +903,12 @@ class _Desk:
             if price is None:
                 return
             self.count(ask.conversation, run, price.cost(run.seen, ended=final), ended=ended)
-            # The helper's own copies, which its usage leaves out.
-            for key, side in list(observation.side_costs.items()):
-                usd = side.usd
-                if usd is None:
-                    usd = UNREPORTED_USD if final else Decimal(0)
-                self.count(ask.conversation, (observation.id, key), usd, ended=ended)
+            # The copies its provider ran for it, which its own usage leaves out.
+            sides = [side.usd for side in observation.side_costs.values()]
+            copies = sum((usd for usd in sides if usd is not None), Decimal(0))
+            if final and None in sides:
+                copies += UNREPORTED_USD
+            self.count(ask.conversation, observation.id, copies, ended=ended)
 
         def counted() -> _Quiet:
             runs.append(_Quiet(tally))
@@ -946,7 +946,7 @@ class _Desk:
         )
         if ask.lane is not None:
             self.lanes[call.thread_key] = prepared
-        limited = await LimitedSession.of(deps, prepared)
+        await allow_what_is_left(deps, prepared)
 
         async def mount(session_id: str) -> Mounted | None:
             if folder is None or not needs_mounts(deps, admission, tenant_id=request.tenant_id):
@@ -1026,8 +1026,6 @@ class _Desk:
                     fresh.set()
                 return counted()
 
-            ended_in = prepared.ma_session_id
-
             def label() -> AskedBy | None:
                 return self.labels.get(ask.conversation)
 
@@ -1056,16 +1054,11 @@ class _Desk:
                 )
                 # Some providers report what a turn used only after its last render.
                 runs[-1].see(outcome.state)
-                ended_in = outcome.ma_session_id
             finally:
                 # Also when the turn raised, and for a session that was replaced.
                 for run in runs:
                     tally(run, True, final=True)
                     self.unfinished[ask.id] = run.written() or self.unfinished.get(ask.id, "")
-                if price is not None and limited is not None:
-                    own = sum((price.cost(run.seen, ended=True) for run in runs), Decimal(0))
-                    copies = await limited.cost(ended_in) - own
-                    self.count(ask.conversation, limited, copies, ended=True)
         if cancel.is_set():
             return "stopped", f"{ask.helper_name} was stopped before it finished."
         stop = outcome.state.stop_reason

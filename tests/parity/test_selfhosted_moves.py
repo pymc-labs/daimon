@@ -33,8 +33,10 @@ from daimon.core.thread_model_flow import build_thread_pick, pick_thread_model, 
 from daimon.core.thread_release import caller_slot
 from daimon.core.turn import openai_deployment
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from mux.drivers.openai import mcp_auth, vaults
 from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
     MARouter,
     build_fake_anthropic,
     list_response,
@@ -92,6 +94,12 @@ class ClaudeWire:
     uploaded: list[bytes] = field(default_factory=list)
     mounted: list[bytes] = field(default_factory=list)
     calls: list[httpx.Request] = field(default_factory=list)
+    copies: FakeSessionsState = field(default_factory=lambda: FakeSessionsState(ma=FakeMAState()))
+    """The shared stand-in: it lists a session's events, and the threads of the copies it
+    runs (`threads`, `thread_events`)."""
+
+    def __post_init__(self) -> None:
+        self.copies.events = self.events
 
     def client(self, tenant_id: uuid.UUID, mcp_url: str) -> Any:
         self.agent = ma_agent(
@@ -113,6 +121,7 @@ class ClaudeWire:
         router.add_environment(self.environment)
         router.add_environment_list(self.environment)
         session = r"/v1/sessions/([^/]+)"
+        listed = make_fake_sessions_handler(self.copies)
         for method, path, handler in (
             ("GET", r"/v1/vaults(/.*)?", lambda *_: list_response([])),
             ("POST", r"/v1/vaults(/.*)?", self._vault),
@@ -123,10 +132,11 @@ class ClaudeWire:
             ("GET", session, lambda _, m: httpx.Response(200, json=self.sessions[m[1]])),
             ("POST", session, lambda c, m: self._configured(m[1], json.loads(c.content))),
             ("POST", rf"{session}/archive", self._archive),
-            ("GET", rf"{session}/events", lambda _, m: list_response(self.events[m[1]])),
+            ("GET", rf"{session}/events", lambda call, _: listed(call)),
             ("GET", rf"{session}/events/stream", lambda _, m: sse_response(self.events[m[1]][-3:])),
             ("POST", rf"{session}/events", self._send),
             ("POST", rf"{session}/resources", self._mount),
+            ("GET", rf"{session}/threads(/.*)?", lambda call, _: listed(call)),
         ):
             router.add(method, path, handler)
         return build_fake_anthropic(self._called)
@@ -164,7 +174,10 @@ class ClaudeWire:
             environment_id=self.environment.id,
             metadata=json.loads(call.content).get("metadata"),
         )
-        self.sessions[made.id] = made.model_dump(mode="json")
+        self.copies.sessions[made.id] = made
+        held = self.sessions[made.id] = made.model_dump(mode="json")
+        if self.agent.multiagent is not None:  # its roster here is only ever itself
+            held["agent"]["multiagent"] = {"type": "coordinator", "agents": [{**held["agent"]}]}
         self.sessions[made.id]["usage"]["list_cost"] = {"amount": "0", "currency": "USD"}
         self.events[made.id] = []
         return self._configured(made.id, json.loads(call.content))

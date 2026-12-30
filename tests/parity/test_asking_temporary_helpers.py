@@ -57,6 +57,7 @@ from daimon.core.stores import (
     tenant_ledger,
     thread_models,
     turn_origins,
+    usage_events,
 )
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_tool_rules import Rule
@@ -78,6 +79,7 @@ from daimon.core.turn.outcomes import (
 )
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_origin import turn_origin
+from daimon.core.usage_sweep import sweep_headless_usage
 from daimon.testing.eventually import eventually
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent
@@ -126,7 +128,9 @@ def _spent(output_tokens: int) -> dict[str, Any]:
         "id": "evt_spent",
         "is_error": False,
         "model_request_start_id": "evt_start",
-        "model_usage": ma_model_usage(output_tokens=output_tokens).model_dump(mode="json"),
+        "model_usage": ma_model_usage(input_tokens=0, output_tokens=output_tokens).model_dump(
+            mode="json"
+        ),
         "processed_at": datetime.now(UTC).isoformat(),
     }
 
@@ -146,9 +150,12 @@ class _Live(httpx.AsyncByteStream):
 
     def __init__(self) -> None:
         self.events: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.asked = 0
+        """How often the next event was asked for: each time, all before it were handled."""
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         while True:
+            self.asked += 1
             event = await self.events.get()
             yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
 
@@ -184,6 +191,7 @@ class Script:
             if word in words:
                 self._emit(session, step)
                 self.waiting[session] = answer
+                self.wire.sessions[session]["status"] = "running"
                 return sent
         self._emit(session, answer)
         return sent
@@ -198,7 +206,32 @@ class Script:
             for event in events:
                 live.events.put_nowait(event)
 
+    def copy_worked(self, session: str, output_tokens: int) -> str:
+        """The session's agent put a new copy of itself to work, which is done. The event of
+        what it used, which only the copy's own thread lists."""
+        threads = self.wire.copies.threads.setdefault(session, [])
+        thread, agent = f"sthr_{session}_{len(threads) + 1}", self.wire.sessions[session]["agent"]
+        at, spent = datetime.now(UTC).isoformat(), {**_spent(output_tokens), "id": f"evt_{thread}"}
+        about = {"session_thread_id": thread, "agent_name": agent["name"], "processed_at": at}
+        self._emit(session, [{"type": "session.thread_created", "id": f"{thread}_new", **about}])
+        threads.append(
+            {
+                "id": thread,
+                "type": "session_thread",
+                "session_id": session,
+                "parent_thread_id": "sthr_lead",
+                "agent": agent,
+                "status": "idle",
+                "created_at": at,
+                "updated_at": at,
+                "archived_at": None,
+            }
+        )
+        self.wire.copies.thread_events[thread] = [spent]
+        return spent["id"]
+
     def finish(self, session: str) -> None:
+        self.wire.sessions[session]["status"] = "idle"
         self._emit(session, self.waiting.pop(session, []))
 
 
@@ -882,13 +915,13 @@ def _leads_itself(team: Team) -> None:
 async def test_a_helper_that_leads_copies_of_itself_is_held_by_claudes_own_limit_to_what_is_left(
     team: Team,
 ) -> None:
-    """Its copies take its settings, so its limits hold for them; what they cost shows on the
-    session alone."""
+    """Its copies take its settings, so its limits hold for them. What it used and what they
+    did both count toward the $10, once."""
     claude, script = team.moves.claude, Script(team.moves.claude, {"WORK": []})
     _leads_itself(team)
 
     async def works(turn: Turn, helper: str, cents: int, ended: str = "end_turn") -> Any:
-        """The answer of `helper`, whose session cost `cents` in all by its end."""
+        """The answer of `helper`, who used $1 itself and whose new copy used the rest."""
         ask = await turn.ask(helper, "WORK", wait=False)
 
         async def working() -> bool:
@@ -896,7 +929,11 @@ async def test_a_helper_that_leads_copies_of_itself_is_held_by_claudes_own_limit
 
         assert await eventually(working), (await turn.wait(ask))[0].reply
         [(session, answer)] = script.waiting.items()
-        claude.sessions[session]["usage"]["list_cost"]["amount"] = str(cents)
+        cost = claude.sessions[session]["usage"]["list_cost"]
+        cost["amount"] = str(int(cost["amount"]) + cents)
+        own = {**_spent(2_000_000), "id": f"evt_own_{cost['amount']}"}
+        script._emit(session, [own])  # pyright: ignore[reportPrivateUsage]
+        script.copy_worked(session, (cents - 100) * 20_000)
         answer[-1]["stop_reason"] = {"type": ended}
         script.finish(session)
         return (await turn.wait(ask))[0]
@@ -904,6 +941,7 @@ async def test_a_helper_that_leads_copies_of_itself_is_held_by_claudes_own_limit
     def limits() -> list[str]:
         return [s["budget"]["max_list_cost"]["amount"] for s in claude.sessions.values()]
 
+    await _credit(team, 20)  # the team can pay for more
     async with _asking(team) as turn:
         first = await works(turn, "new", 700)
         assert (first.status, first.reply) == ("done", "From Claude")
@@ -913,12 +951,50 @@ async def test_a_helper_that_leads_copies_of_itself_is_held_by_claudes_own_limit
         [asked] = {json.dumps(s["agent"]["tools"]) for s in claude.sessions.values()}
         assert "mcp_toolset" not in asked, "it is narrowed as any temporary helper"
 
-        again = await works(turn, first.ask_id, 920, ended="budget_reached")
+        again = await works(turn, first.ask_id, 220, ended="budget_reached")
         assert limits()[0] == "900", "the $7 it had cost and the $2 left"
         written = "What it had written so far, unfinished:\nFrom Claude"
         assert (again.status, again.reply) == ("failed", f"{BUDGET_SPENT}\n\n{written}")
         refused = await turn.ask("new")
         assert (refused.status, refused.reply) == ("failed", BUDGET_SPENT)
+
+
+@pytest.mark.parametrize("in_time", [True, False], ids=["done", "cut-off"])
+async def test_a_helpers_copies_are_billed_and_its_session_archived(
+    team: Team, monkeypatch: pytest.MonkeyPatch, in_time: bool
+) -> None:
+    """Also when the helper didn't stop in time, so its turn was cut off before it was settled."""
+    monkeypatch.setattr(HELPER_SESSIONS, "_delays", (0.0, 0.0))
+    monkeypatch.setattr(helpers, "STOP_GRACE_S", 0)
+    claude, script = team.moves.claude, Script(team.moves.claude, {"WORK": []})
+    db, anthropic = team.moves.e2e.sessionmaker, team.moves.e2e.deps.anthropic
+    _leads_itself(team)
+
+    async def working() -> bool:
+        return bool(script.waiting)
+
+    async with _asking(team) as turn:
+        ask = await turn.ask("new", "WORK", wait=False)
+        assert await eventually(working)
+        [session] = script.waiting
+        used = script.copy_worked(session, 2_000_000)
+
+        [live] = script.listening[session]
+
+        async def seen() -> bool:
+            return live.asked > len(claude.events[session])
+
+        assert await eventually(seen)
+        if in_time:
+            script.finish(session)
+            assert (await turn.wait(ask))[0].status == "done"
+    await HELPER_SESSIONS.wait()
+    if not in_time:
+        await sweep_headless_usage(anthropic, db, markup=Decimal(1))
+    async with db() as read:
+        billed = await usage_events.list_event_ids_for_session(read, managed_session_id=session)
+    assert used in billed
+    assert claude.sessions[session]["archived_at"]
 
 
 async def test_an_agent_made_this_turn_that_leads_itself_has_claudes_own_limit_too(

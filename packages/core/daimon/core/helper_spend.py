@@ -14,8 +14,6 @@ from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Final, cast
 
-from anthropic import APIError, AsyncAnthropic
-from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.core.billing_panel import spend_over_cap
 from daimon.core.pricing import (
     MODEL_PRICING,
@@ -36,7 +34,7 @@ from daimon.core.turn.host_spend_cap import priced_cents
 from daimon.core.turn.state import TurnState, UsageTotals
 from daimon.core.usage_totals import ProviderUsageTotals
 from mux.contracts.config import DEFAULT_BACKEND
-from mux.contracts.ids import Provider, Revision, Scope
+from mux.contracts.ids import Provider, Revision
 from mux.profiles.selfhosted import LOOP
 
 if TYPE_CHECKING:
@@ -83,60 +81,32 @@ class HelperPrice:
         return costs
 
 
-@dataclass(frozen=True)
-class LimitedSession:
-    """A helper's session on Claude under Claude's own spending limit (`session_money`). Its
-    cost is read from the session, which counts the agent's copies; the turn's usage doesn't."""
+async def allow_what_is_left(deps: TurnDeps, prepared: PreparedTurn) -> None:
+    """Give a session on Claude that is asked again what is left now (`session_money`). It
+    started with a limit, and may be at its last."""
+    from daimon.core.turn.prepare import admitted_session_scope
 
-    client: AsyncAnthropic
-    scope: Scope
-    id: str
-    before: Decimal
-    """What it had cost before this turn, in US dollars."""
-
-    @classmethod
-    async def of(cls, deps: TurnDeps, prepared: PreparedTurn) -> LimitedSession | None:
-        """The session a helper's turn was bound to, allowed what is left now; None for one
-        without a limit. A new one started with its limit; one asked again may be at its last."""
-        from daimon.core.turn.prepare import admitted_session_scope
-
-        admission, session_id = prepared.admission, prepared.ma_session_id
-        money = session_money(admission)
-        if money is None:
-            return None
-        assert admission.grant is not None, "an admitted turn keeps its grant"
-        scope = admitted_session_scope(
-            admission, tenant_id=admission.grant.tenant_id, session_id=session_id
-        )
-        if not prepared.reused:
-            return cls(deps.anthropic, scope, session_id, Decimal(0))
-        session = await retrieve_session_record(deps.anthropic, session_id, scope=scope)
-        if getattr(session, "budget", None) is None:
-            return None  # Started before its agent led copies, so it has none.
-        before = _list_cost(session)
-        await update_session_record(
-            deps.anthropic,
-            session_id,
-            scope=scope,
-            agent_id=session.agent.id,
-            revision=Revision(local=session.agent.version),
-            budget=session_budget(before + money),
-        )
-        return cls(deps.anthropic, scope, session_id, before)
-
-    async def cost(self, session_id: str) -> Decimal:
-        """What the turn cost, now that it ended in `session_id`: a lost session is replaced."""
-        try:
-            session = await retrieve_session_record(self.client, session_id, scope=self.scope)
-        except APIError:
-            return UNREPORTED_USD
-        return _list_cost(session) - (self.before if session_id == self.id else Decimal(0))
-
-
-def _list_cost(session: BetaManagedAgentsSession) -> Decimal:
-    """What a session cost so far at list price, in US dollars. The SDK has no field for it yet."""
-    usage = session.usage.to_dict()
-    return Decimal(cast(dict[str, str], usage["list_cost"])["amount"]) / 100
+    admission, session_id = prepared.admission, prepared.ma_session_id
+    money = session_money(admission)
+    if money is None or not prepared.reused:
+        return
+    assert admission.grant is not None, "an admitted turn keeps its grant"
+    scope = admitted_session_scope(
+        admission, tenant_id=admission.grant.tenant_id, session_id=session_id
+    )
+    session = await retrieve_session_record(deps.anthropic, session_id, scope=scope)
+    if getattr(session, "budget", None) is None:
+        return  # Started before its agent led copies, so it has none.
+    # What it cost so far, in cents at list price. The SDK has no field for it yet.
+    cents = cast(dict[str, str], session.usage.to_dict()["list_cost"])["amount"]
+    await update_session_record(
+        deps.anthropic,
+        session_id,
+        scope=scope,
+        agent_id=session.agent.id,
+        revision=Revision(local=session.agent.version),
+        budget=session_budget(Decimal(cents) / 100 + money),
+    )
 
 
 async def helper_price(
