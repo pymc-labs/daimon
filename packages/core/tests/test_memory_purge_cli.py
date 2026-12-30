@@ -30,6 +30,7 @@ from daimon.core._models import (
     AgentPersonalMemoryStore,
     ErasureWork,
     SessionSettleState,
+    TenantRetirement,
     ThreadSession,
     Workflow,
     WorkflowAttempt,
@@ -58,6 +59,23 @@ def test_row_classification_requires_fetched_workspace() -> None:
     assert classify_row("workspace-a", "workspace-a", found=True) == "deletable_row"
     assert classify_row("workspace-a", "workspace-b", found=True) == "for_person_metadata"
     assert classify_row("workspace-a", None, found=True) == "for_person_metadata"
+
+
+def test_every_apply_state_declares_if_it_may_delete_at_the_provider() -> None:
+    from daimon.adapters.cli.commands.memory_purge import _APPLY_ACTION, _KNOWN_ENTRY_STATES
+
+    expected = {
+        "done": ("skip", False),
+        "changed": ("review", False),
+        "row_changed": ("review", False),
+        "verified_gone": ("finish", False),
+        "in_use": ("retry", True),
+        "pending": ("new", True),
+        None: ("new", True),
+        "error": ("new", True),
+    }
+    assert set(_KNOWN_ENTRY_STATES) <= set(_APPLY_ACTION)
+    assert {state: tuple(action) for state, action in _APPLY_ACTION.items()} == expected
 
 
 def test_missing_inventory_file_is_an_operator_refusal(tmp_path: Path) -> None:
@@ -666,6 +684,78 @@ async def test_provider_in_use_refusal_leaves_only_that_store_for_retry(
     state.delete_in_use.clear()
     await apply(rt, path, workspace_id=tenant, all_workspaces=False)
     assert ids["room"] not in state.stores
+
+
+@pytest.mark.parametrize("blocker", ["switch", "erasure", "retirement", "age"])
+async def test_in_use_retry_requires_delete_preconditions_while_verified_gone_finishes(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    blocker: str,
+) -> None:
+    from datetime import timedelta
+
+    tenant = await make_tenant(db_session, workspace_id=f"retry-{blocker}")
+    state = FakeMemoryStoreState()
+    rt = _runtime(db_session_factory, state)
+    stores = [
+        await rt.anthropic.beta.memory_stores.create(
+            name=f"retry-{index}", metadata={"daimon_tenant": str(tenant.id)}
+        )
+        for index in range(2)
+    ]
+    db_session.add_all(
+        AgentMemoryStore(tenant_id=tenant.id, agent_id=uuid.uuid4(), memory_store_id=store.id)
+        for store in stores
+    )
+    await db_session.commit()
+    path = tmp_path / "retry.json"
+    await inventory(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    saved = json.loads(path.read_text())
+    by_id = {entry["store_id"]: entry for entry in saved["entries"]}
+    by_id[stores[0].id]["state"] = "in_use"
+    by_id[stores[1].id]["state"] = "verified_gone"
+    await rt.anthropic.beta.memory_stores.delete(stores[1].id)
+    if blocker == "switch":
+        rt.settings.features["memory_shared"] = "on"
+        expected = "off and locked"
+    elif blocker == "age":
+        saved["created_at"] = (datetime.now(UTC) - timedelta(hours=25)).isoformat()
+        expected = "older than 24 hours"
+    else:
+        async with rt.sessionmaker.begin() as session:
+            if blocker == "erasure":
+                session.add(
+                    ErasureWork(
+                        request_id=uuid.uuid4(),
+                        account_id=uuid.uuid4(),
+                        workspace="test",
+                        server="test",
+                        issuer="test",
+                        origin="test",
+                        op="erase",
+                    )
+                )
+                expected = "1 erasure jobs"
+            else:
+                session.add(TenantRetirement(tenant_id=tenant.id, pending={}))
+                expected = "1 workspace retirements"
+    path.write_text(json.dumps(saved))
+    deletes_before = list(state.delete_calls)
+    with pytest.raises(PurgeRefused, match=expected):
+        await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    assert state.delete_calls == deletes_before
+    assert stores[0].id in state.stores
+    assert stores[1].id not in state.stores
+    assert {
+        entry["store_id"]: entry["state"] for entry in json.loads(path.read_text())["entries"]
+    } == {
+        stores[0].id: "in_use",
+        stores[1].id: "done",
+    }
+    async with rt.sessionmaker() as session:
+        rows = (await session.scalars(select(AgentMemoryStore))).all()
+        assert [row.memory_store_id for row in rows] == [stores[0].id]
 
 
 async def test_changed_store_metadata_is_skipped(

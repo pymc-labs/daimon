@@ -17,7 +17,7 @@ import uuid
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 
 import typer
 from anthropic import APIError, NotFoundError
@@ -157,19 +157,26 @@ def _delete_refused_in_use(error: APIError) -> bool:
 
 
 _KNOWN_ENTRY_STATES = frozenset({"verified_gone", "done", "row_changed", "changed", "in_use"})
+
+
+class _ApplyAction(NamedTuple):
+    name: str
+    may_delete_provider: bool
+
+
 _APPLY_ACTION = {
-    "done": "skip",
-    "changed": "review",
-    "row_changed": "review",
-    "verified_gone": "finish",
-    "in_use": "retry",
-    "pending": "new",
-    None: "new",
-    "error": "new",  # Earlier inventory files may hold an ambiguous error, without proof.
+    "done": _ApplyAction("skip", False),
+    "changed": _ApplyAction("review", False),
+    "row_changed": _ApplyAction("review", False),
+    "verified_gone": _ApplyAction("finish", False),
+    "in_use": _ApplyAction("retry", True),
+    "pending": _ApplyAction("new", True),
+    None: _ApplyAction("new", True),
+    "error": _ApplyAction("new", True),  # Earlier files may hold an ambiguous error.
 }
 
 
-def _apply_action(entry: dict[str, Any]) -> str:
+def _apply_action(entry: dict[str, Any]) -> _ApplyAction:
     state = entry.get("state", "pending")
     try:
         return _APPLY_ACTION[state]
@@ -347,27 +354,27 @@ async def apply(
         for entry in data["entries"]
         if entry["class"] in ("deletable_row", "deletable_move", "already_gone")
     ]
-    new_refusal: PurgeRefused | None = None
-    if any(_apply_action(entry) == "new" for entry in targets):
+    actions = [(_apply_action(entry), entry) for entry in targets]
+    delete_refusal: PurgeRefused | None = None
+    if any(action.may_delete_provider for action, _ in actions):
         try:
             if datetime.now(UTC) - datetime.fromisoformat(data["created_at"]) > MAX_INVENTORY_AGE:
                 raise PurgeRefused("The inventory is older than 24 hours; make a new inventory.")
             await _apply_refusals(rt)
         except PurgeRefused as exc:
-            new_refusal = exc
+            delete_refusal = exc
     provider = _Provider(rt)
     failures = 0
-    for entry in targets:
-        action = _apply_action(entry)
-        if action in ("skip", "review"):
+    for action, entry in actions:
+        if action.name in ("skip", "review"):
             continue
-        if action == "new" and new_refusal is not None:
+        if action.may_delete_provider and delete_refusal is not None:
             failures += 1
             continue
         store_id = entry["store_id"]
         current_rows = await pointer_rows(rt.sessionmaker, None)
         current_names = [row for row in current_rows if row["store_id"] == store_id]
-        if action == "finish" and not current_names:
+        if action.name == "finish" and not current_names:
             status, _ = await provider.fetch(store_id)
             if status == "error":
                 failures += 1
@@ -405,7 +412,7 @@ async def apply(
                 failures += 1
             elif status == "not_found":
                 _record_entry_state(entry, "verified_gone")
-        elif action == "finish":
+        elif action.name == "finish":
             # A prior run verified deletion and saved the checkpoint. Recheck
             # before touching the database, including after an interruption.
             if status != "not_found":
@@ -449,7 +456,7 @@ async def apply(
             else:
                 _record_entry_state(entry, "verified_gone")
         _save(path, data)
-        if _apply_action(entry) == "finish":
+        if _apply_action(entry).name == "finish":
             if entry["class"] == "deletable_move":
                 _record_entry_state(entry, "done")
             else:
@@ -467,13 +474,17 @@ async def apply(
                 _record_entry_state(entry, "done" if cleared else "row_changed")
                 failures += not cleared
             _save(path, data)
-    incomplete = sum(_apply_action(entry) != "skip" for entry in targets)
+    incomplete = sum(_apply_action(entry).name != "skip" for entry in targets)
     if failures or incomplete:
         in_use = sum(entry["state"] == "in_use" for entry in targets)
         raise PurgeRefused(
             f"{incomplete} inventory entries remain incomplete ({in_use} in use) "
             "and were left for review."
-            + (f" New deletions refused: {new_refusal}" if new_refusal is not None else "")
+            + (
+                f" Provider deletion refused: {delete_refusal}"
+                if delete_refusal is not None
+                else ""
+            )
         )
     return data
 
