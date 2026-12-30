@@ -138,6 +138,7 @@ async def _live_own(
     from daimon.core.features.toolset import place_toolset
     from daimon.core.stores.agent_daimon_tools import get_enabled_daimon_tools
     from mux.drivers.anthropic import agent_payload
+    from mux.profiles import MANAGED_AGENTS, backend_profile
     from pydantic import TypeAdapter
 
     binding = grant.binding
@@ -145,7 +146,7 @@ async def _live_own(
         return frozenset()
     raw = (
         agent_payload(definition).get("tools")
-        if definition.model.provider == "anthropic"
+        if backend_profile(definition.model.provider) == MANAGED_AGENTS.profile_id
         else project_tools(
             definition.tools,
             {server.name: server for server in definition.mcp_servers or ()},
