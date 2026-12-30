@@ -16,7 +16,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from daimon.core._models import HelperAsk, HelperFolderFile, TurnOrigin
-from daimon.core.helper_folder import MAX_FOLDER_BYTES, MAX_FOLDER_FILES
+from daimon.core.helper_folder import (
+    MAX_FOLDER_BYTES,
+    MAX_FOLDER_FILES,
+    numbered_paths,
+    one_file,
+)
 from daimon.core.stores.domain import HelperFolderFileRow
 from sqlalchemy import func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -187,6 +192,54 @@ async def delete_file(
     return deleted is not None
 
 
+async def _held(
+    session: AsyncSession, origin_id: uuid.UUID
+) -> tuple[dict[str, int], dict[str, list[str]]]:
+    """The size of each file in the folder, and the hashes of every path's versions, the current
+    one last, also when it was deleted since."""
+    rows = await session.execute(
+        select(
+            HelperFolderFile.path,
+            HelperFolderFile.size,
+            HelperFolderFile.sha256,
+            HelperFolderFile.old_sha256s,
+            HelperFolderFile.deleted,
+        ).where(HelperFolderFile.origin_id == origin_id)
+    )
+    sizes: dict[str, int] = {}
+    versions: dict[str, list[str]] = {}
+    for row in rows:
+        if not row.deleted:
+            sizes[row.path] = row.size
+        versions[row.path] = [*row.old_sha256s, row.sha256]
+    return sizes, versions
+
+
+async def add_once(
+    session: AsyncSession, *, access: FolderAccess, name: str, content: bytes, now: datetime
+) -> tuple[str, int] | None:
+    """The path and size of an uploaded file in the folder. It is written there once: one that is
+    there stays as it stands, with every edit since, and one whose name another file has gets a
+    numbered name. None when a folder has its name. Raises as `write_files` does."""
+    await _lock_for(session, access, now)
+    sizes, versions = await _held(session, access.origin_id)
+    digest = (await asyncio.to_thread(hashlib.sha256, content)).hexdigest()
+    free: str | None = None
+    for path in numbered_paths(name):
+        if path in sizes and digest in versions[path]:
+            return path, sizes[path]
+        if path not in sizes:
+            free = free or path
+        # A deleted file leaves its name free, but this one may be under a later number.
+        if path not in versions:
+            break
+    assert free is not None, "the loop ends at a free name"
+    report = await write_files(
+        session, access=access, files=one_file(free, content), keep_newer=False, now=now
+    )
+    return None if report.blocked else (free, len(content))
+
+
 async def write_files(
     session: AsyncSession,
     *,
@@ -205,23 +258,9 @@ async def write_files(
     then drops everything this call saved. `LinkEndedError` when the link stopped working.
     """
     await _lock_for(session, access, now)
-    rows = await session.execute(
-        select(
-            HelperFolderFile.path,
-            HelperFolderFile.size,
-            HelperFolderFile.sha256,
-            HelperFolderFile.old_sha256s,
-            HelperFolderFile.deleted,
-        ).where(HelperFolderFile.origin_id == access.origin_id)
-    )
-    sizes: dict[str, int] = {}
-    # Each path's versions, the current one last, with what this call saves: an archive can
-    # hold a path twice, and its last entry wins.
-    versions: dict[str, list[str]] = {}
-    for row in rows:
-        if not row.deleted:
-            sizes[row.path] = row.size
-        versions[row.path] = [*row.old_sha256s, row.sha256]
+    # Both grow with what this call saves: an archive can hold a path twice, and its last
+    # entry wins.
+    sizes, versions = await _held(session, access.origin_id)
     folders = {folder for path in sizes for folder in _folders_of(path)}
     report = WriteReport()
     async for path, content in files:

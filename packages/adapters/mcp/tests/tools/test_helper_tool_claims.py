@@ -49,6 +49,7 @@ CLAIMS: dict[str, str] = {
     "share one folder for this message": f"{_ASK}::test_the_list_gives_this_turns_asks_and_the_folder_commands",
     "list their paths in `files`": f"{_ASK}::test_files_in_the_folder_are_shown_to_a_helper_and_handles_are_copied_in",
     "A handle id from `create_file_upload_url`": f"{_ASK}::test_files_in_the_folder_are_shown_to_a_helper_and_handles_are_copied_in",
+    "copied in once, under its name, numbered": f"{_ASK}::test_an_uploaded_file_is_put_in_the_folder_once_under_a_name_of_its_own",
     "comes back in the answer's `files`": f"{_ASK}::test_an_answer_lists_only_what_its_own_helper_put_in_the_folder",
     "Helpers and the folder end with your turn": f"{_DESK}::test_a_helper_still_running_when_its_turn_ends_is_stopped",
     "A helper's name or agent id": f"{_ASK}::test_a_helper_asked_again_by_ask_id_keeps_its_conversation_and_checks",

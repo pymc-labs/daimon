@@ -71,6 +71,7 @@ from daimon.core.helper_folder import (
     FOLDER_FULL_BLOCKED,
     clean_path,
     folder_commands,
+    numbered_paths,
     one_file,
 )
 from daimon.core.helper_mounts import Mounted, mount_files, needs_mounts, reaches_daimon
@@ -790,10 +791,7 @@ class _Desk:
             if (await asyncio.to_thread(hashlib.sha256, file.content)).hexdigest() in held:
                 return
             # Some providers give whole paths, others only names: two files may share one.
-            path, stem, number = f"{directory}/{name}", PurePosixPath(name).stem, 2
-            while path in used:
-                path = f"{directory}/{stem}-{number}{PurePosixPath(name).suffix}"
-                number += 1
+            path = next(p for p in numbered_paths(f"{directory}/{name}") if p not in used)
             if clean_path(path) is None:
                 left.append(name)
                 return

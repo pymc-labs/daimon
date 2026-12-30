@@ -38,7 +38,6 @@ from daimon.core.helper_folder import (
     clean_path,
     file_url,
     folder_commands,
-    one_file,
 )
 from daimon.core.helpers import MAX_REPLY_CHARS, TEMPORARY_NAME
 from daimon.core.scope import ScopeContext
@@ -372,7 +371,7 @@ async def _shown_files(
     entries: list[str],
 ) -> list[UploadedFile]:
     """The files to show a helper: each entry is a path in the folder, or an upload handle id
-    whose file is copied into the folder under its name."""
+    whose file is put in the folder once (`helper_folder.add_once`)."""
     held = {f.path: f for f in await helper_folder.list_files(session, origin_id=origin.id)}
     handles = [entry for entry in entries if entry not in held]
     landed = {
@@ -387,30 +386,31 @@ async def _shown_files(
             f"No file {', '.join(missing)} in the folder, and no uploaded file with that handle "
             f"id. {instead}"
         )
-    shown: list[UploadedFile] = []
+    shown: dict[str, UploadedFile] = {}
     for entry in entries:
         if entry in held:
-            shown.append(UploadedFile(id=entry, name=entry, size=held[entry].size))
+            shown[entry] = UploadedFile(id=entry, name=entry, size=held[entry].size)
             continue
         upload = await get_upload(session, tenant_id=auth.tenant_id, handle_id=entry)
-        path = clean_path(landed[entry].name)
-        if upload is None or upload.content is None or path is None:
+        name = clean_path(landed[entry].name)
+        if upload is None or upload.content is None or name is None:
             raise ToolError(f"The uploaded file {landed[entry].name} can't be put in the folder.")
         try:
-            report = await helper_folder.write_files(
+            added = await helper_folder.add_once(
                 session,
                 access=helper_folder.FolderAccess(origin.id, auth.tenant_id),
-                files=one_file(path, upload.content),
-                keep_newer=False,
+                name=name,
+                content=upload.content,
                 now=datetime.now(UTC),
             )
         except helper_folder.FolderFullError as exc:
             full = FOLDER_FULL_BLOCKED if origin.helper_folder_blocked else FOLDER_FULL
             raise ToolError(full) from exc
-        if report.blocked:
-            raise ToolError(f"{path} can't go in the folder: a folder of that name is in the way.")
-        shown.append(UploadedFile(id=path, name=path, size=len(upload.content)))
-    return shown
+        if added is None:
+            raise ToolError(f"{name} can't go in the folder: a folder of that name is in the way.")
+        path, size = added
+        shown[path] = UploadedFile(id=path, name=path, size=size)
+    return list(shown.values())
 
 
 async def _earlier_ask(
@@ -703,10 +703,11 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
         You and your helpers share one folder for this message; `list_helpers` gives its
         commands. Put files in it and list their paths in `files` to show them to a helper.
-        A handle id from `create_file_upload_url` works too: the file is copied in under its
-        name. What a helper writes in the folder comes back in the answer's `files` (`path`,
-        `size`, `url`): download one with `curl -sS -o <name> "<url>"`, or follow `folder_note`
-        when it has no `url`. Send one to the person as you would a file you made.
+        A handle id from `create_file_upload_url` works too: the file is copied in once, under
+        its name, numbered (`data-2.csv`) when another file has that name. What a helper
+        writes in the folder comes back in the answer's `files` (`path`, `size`, `url`):
+        download one with `curl -sS -o <name> "<url>"`, or follow `folder_note` when it has no
+        `url`. Send one to the person as you would a file you made.
 
         Helpers and the folder end with your turn: wait for replies before you answer.
         """

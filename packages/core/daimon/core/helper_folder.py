@@ -13,6 +13,8 @@ import tarfile
 import zlib
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
+from itertools import count
+from pathlib import PurePosixPath
 from typing import IO, NamedTuple, Protocol, cast
 from urllib.parse import quote
 
@@ -70,6 +72,15 @@ def clean_path(raw: str) -> str | None:
     ):
         return None
     return "/".join(parts)
+
+
+def numbered_paths(path: str) -> Iterator[str]:
+    """`path`, then `name-2.csv`, `name-3.csv`: the names a file takes when others have its own."""
+    yield path
+    folder, slash, name = path.rpartition("/")
+    file = PurePosixPath(name)
+    for number in count(2):
+        yield f"{folder}{slash}{file.stem}-{number}{file.suffix}"
 
 
 @dataclass(frozen=True)

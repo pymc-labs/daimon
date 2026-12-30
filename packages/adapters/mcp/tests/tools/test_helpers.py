@@ -521,9 +521,13 @@ async def test_a_helpers_turn_cannot_change_the_conversation(
 
 
 async def _landed(
-    sessionmaker: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, *, of_person: bool = False
+    sessionmaker: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    *,
+    of_person: bool = False,
+    data: bytes = b"a,b",
 ) -> str:
-    """A file the asking agent uploaded with create_file_upload_url; its handle id.
+    """The file `data.csv` the asking agent uploaded with create_file_upload_url; its handle id.
 
     With `of_person`, a web person's own upload instead."""
     now = datetime.now(UTC)
@@ -542,7 +546,7 @@ async def _landed(
             content_type="text/csv",
             now=now,
         )
-        await store_upload_content(session, upload_token=token, data=b"a,b", now=now)
+        await store_upload_content(session, upload_token=token, data=data, now=now)
     return row.id
 
 
@@ -751,6 +755,46 @@ async def test_files_in_the_folder_are_shown_to_a_helper_and_handles_are_copied_
         match=r"No file nope.png in the folder.*Put it in the folder first: curl -sS -T <file> \"\S+/helper-folder/\S+/<path>\"",
     ):
         await _ask(runtime, auth, origin, "argon", files=["nope.png"])
+
+
+async def test_an_uploaded_file_is_put_in_the_folder_once_under_a_name_of_its_own(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    sm = committing_sessionmaker
+    world, auth, origin = await _setup(db_session, sm, folder=True)
+    runtime, access = world.runtime(URL), helper_folder.FolderAccess(origin.id, auth.tenant_id)
+    ours = await _landed(sm, auth.tenant_id)
+    same = await _landed(sm, auth.tenant_id)
+    other = await _landed(sm, auth.tenant_id, data=b"other")
+
+    async def shown(*files: str) -> list[tuple[str, int]]:
+        started = await _ask(runtime, auth, origin, "argon", files=list(files))
+        [ask] = await _asks(sm, auth, origin, started)
+        return [(f.id, f.size) for f in ask.files]
+
+    async def held() -> dict[str, bytes | None]:
+        async with sm() as session:
+            return {
+                f.path: await helper_folder.read_file(session, origin_id=origin.id, path=f.path)
+                for f in await helper_folder.list_files(session, origin_id=origin.id)
+            }
+
+    assert await shown(ours, other, same) == [("data.csv", 3), ("data-2.csv", 5)]
+    assert await shown("data.csv", ours) == [("data.csv", 3)], "one file named twice is one"
+
+    await _put(sm, auth, origin, "data.csv", b"a,b,edited")
+    await _put(sm, auth, origin, "data-2.csv", b"other, edited")
+    assert await shown(ours, other) == [("data.csv", 10), ("data-2.csv", 13)]
+    edited = {"data.csv": b"a,b,edited", "data-2.csv": b"other, edited"}
+    assert await held() == edited, "asking again must not put the upload over an edit"
+
+    async with sm.begin() as session:
+        await helper_folder.delete_file(
+            session, access=access, path="data.csv", now=datetime.now(UTC)
+        )
+    assert await shown(other) == [("data-2.csv", 13)], "its own name is still where it is"
+    assert await shown(ours) == [("data.csv", 3)], "a deleted file is written again"
+    assert await held() == {**edited, "data.csv": b"a,b"}
 
 
 async def test_a_title_is_one_line_cut_at_sixty_characters(
