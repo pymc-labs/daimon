@@ -86,11 +86,6 @@ def claim_clock(delivery: dict[str, str | int]) -> datetime:
     return datetime.fromisoformat(str(delivery["at"]))
 
 
-def call_entered(delivery: dict[str, str | int]) -> bool:
-    """An unknown in-flight row may have sent; a known unentered row has not."""
-    return bool(delivery.get("entered", True))
-
-
 @dataclass(frozen=True)
 class Claim:
     tenant_id: UUID
@@ -100,7 +95,6 @@ class Claim:
     sealed_link: bytes
     token: str
     nonce: str
-    previous: dict[str, str | int]
 
 
 async def due(
@@ -160,20 +154,18 @@ async def claim(
             return None
         if state.get("state") == "sending" and claim_clock(state) > now - STALE:
             return None
-        if state.get("state") == "sending" and not call_entered(state):
-            # A process lost this claim before its outbound call. It did not
-            # consume an attempt; the old nonce remains available to retry.
-            state = {
-                "state": "retry",
-                "at": (now - retry_after).isoformat(),
-                "attempts": int(state.get("attempts", 0)),
-                "nonce": str(state["nonce"]),
-            }
-        if state.get("state") == "retry" and claim_clock(state) > now - retry_after:
-            return None
         attempts = int(state.get("attempts", 0))
-        if state.get("state") == "sending" and attempts >= MAX_ATTEMPTS:
-            _refuse(row, person, now, "Private message delivery could not be confirmed")
+        if person not in row.recipient_ids:
+            return None
+        if attempts >= MAX_ATTEMPTS:
+            reason = (
+                "Private message delivery could not be confirmed"
+                if state.get("state") == "sending"
+                else "Private message did not arrive after five tries"
+            )
+            _refuse(row, person, now, reason)
+            return None
+        if state.get("state") == "retry" and claim_clock(state) > now - retry_after:
             return None
         if not may_send(row, person, now, attempts + 1):
             return None
@@ -186,8 +178,7 @@ async def claim(
                 "at": now.isoformat(),
                 "token": token,
                 "nonce": nonce,
-                "attempts": attempts,
-                "entered": False,
+                "attempts": attempts + 1,
             },
         }
         return Claim(
@@ -198,7 +189,6 @@ async def claim(
             row.encrypted_link,
             token,
             str(nonce),
-            dict(state),
         )
 
 
@@ -221,30 +211,36 @@ async def enter_send(
             return False
         delivery = row.deliveries.get(item.recipient, {})
         attempts = int(delivery.get("attempts", 0))
-        if (
-            delivery.get("token") != item.token
-            or call_entered(delivery)
-            or not may_send(row, item.recipient, now, attempts + 1)
-        ):
+        if delivery.get("token") != item.token or not may_send(row, item.recipient, now, attempts):
             return False
         row.deliveries = {
             **row.deliveries,
             item.recipient: {
                 **delivery,
-                "entered": True,
-                "attempts": attempts + 1,
                 "at": max(claim_clock(delivery), now).isoformat(),
             },
         }
         return True
 
 
+def _settled_entry(
+    delivery: dict[str, str | int], state: Outcome, now: datetime
+) -> dict[str, str | int]:
+    """Change delivery state while retaining the claim's count and nonce."""
+    entry = {**delivery, "state": state.value, "at": now.isoformat()}
+    entry.pop("token", None)
+    return entry
+
+
 def _refuse(row: LeadNamedHold, person: str, now: datetime, reason: str) -> None:
     row.deliveries = {
         **row.deliveries,
         person: {
-            "state": OUTCOME_BY_CONDITION[Condition.ATTEMPTS_EXHAUSTED].value,
-            "at": now.isoformat(),
+            **_settled_entry(
+                row.deliveries.get(person, {}),
+                OUTCOME_BY_CONDITION[Condition.ATTEMPTS_EXHAUSTED],
+                now,
+            ),
             "reason": reason,
         },
     }
@@ -268,7 +264,7 @@ async def ready_for_send(
         delivery = row.deliveries.get(item.recipient, {})
         return (
             delivery.get("token") == item.token
-            and may_send(row, item.recipient, now, int(delivery.get("attempts", 0)) + 1)
+            and may_send(row, item.recipient, now, int(delivery.get("attempts", 0)))
             and await dm_enabled(session, tenant_id=item.tenant_id)
         )
 
@@ -280,33 +276,22 @@ def settle_locked(
     previous = row.deliveries.get(item.recipient, {})
     if previous.get("token") != item.token:
         return
-    if state == Outcome.GIVE_BACK and call_entered(previous):
-        # Send entry is durable. A caller cannot undo its spent attempt.
-        state = Outcome.RETRY
-    if state == Outcome.GIVE_BACK:
-        deliveries = dict(row.deliveries)
-        if item.previous:
-            deliveries[item.recipient] = item.previous
-        else:
-            deliveries[item.recipient] = {
-                "state": "retry",
-                "at": datetime.fromtimestamp(0, UTC).isoformat(),
-                "attempts": 0,
-                "nonce": item.nonce,
-            }
-        row.deliveries = deliveries
-        return
-    # A failed try spends one attempt: entry counted it if the send started;
-    # settlement counts it otherwise. Give-back above spends nothing.
     attempts = int(previous["attempts"])
-    if state == Outcome.RETRY and not call_entered(previous):
-        attempts += 1
+    if state == Outcome.GIVE_BACK:
+        if attempts >= MAX_ATTEMPTS:
+            _refuse(row, item.recipient, now, "Private message did not arrive after five tries")
+            return
+        # A stopped task releases its claim without a retry delay. Its claim
+        # already spent an attempt; a lost release falls back to stale recovery.
+        row.deliveries = {
+            **row.deliveries,
+            item.recipient: _settled_entry(previous, Outcome.RETRY, datetime.fromtimestamp(0, UTC)),
+        }
+        return
     if state == Outcome.RETRY and attempts >= MAX_ATTEMPTS:
         state = OUTCOME_BY_CONDITION[Condition.ATTEMPTS_EXHAUSTED]
         reason = reason or "Private message did not arrive after five tries"
-    entry: dict[str, str | int] = {"state": state.value, "at": now.isoformat()}
-    if state == Outcome.RETRY:
-        entry.update(attempts=attempts, nonce=item.nonce)
+    entry = _settled_entry(previous, state, now)
     if state == Outcome.REFUSED:
         entry["reason"] = (
             reason

@@ -13,7 +13,7 @@ from daimon.core.config import DirectMessagePolicy, env_admits
 from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.lead_intake_notices import LeadNotice, SendNotice
 from daimon.core.lead_named_hold_notices import Attempt, Prepare
-from daimon.core.notice_facts import fact_lines
+from daimon.core.notice_facts import fact_lines, with_server
 from daimon.core.stores.lead_intake_notices import Outcome
 from daimon.core.stores.lead_named_holds import (
     OUTCOME_BY_CONDITION,
@@ -130,13 +130,11 @@ def discord_named_hold_notifier(
                     "Private message blocked by delivery policy",
                 )
             try:
-                where = fact_lines(("Server", server_of(guild_id)))
-                text = (
+                text = with_server(
                     "A mail in the shared inbox needs you.\n"
-                    "Open it in Gmail and act on it; Daimon leaves it unread."
+                    "Open it in Gmail and act on it; Daimon leaves it unread.",
+                    server_of(guild_id),
                 )
-                if where:
-                    text = f"{text}\n\n{where}"
                 await dm.send(
                     view=card_view(
                         text,

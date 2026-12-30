@@ -6,21 +6,21 @@ Lead intake records project enquiries from Gmail or an explicit Discord request 
 
 Apply database migrations and configure `DAIMON_CRYPTO__KEYS`. Lead evidence and integration credentials are encrypted with the deployment's MultiFernet key ring. Keep retired keys until encrypted data has expired or been rotated.
 
-Create two operator-owned JSON files with file mode 0600, then configure the tenant:
+Create two operator-owned JSON files (mode 0600), then configure the tenant:
 
 ```bash
 daimon leads configure TENANT_UUID intake-config.json intake-credentials.json
 ```
 
-The configuration identifies the intake agent, Discord server and destination channel, Gmail connection and mailbox, CRM connection and portal, recipient allowlist, pipeline and stage. It can name a routine, notice owners, resolvers, field mappings and attribution. Values must match configured accounts. `gmail_mailbox` tracks discoveries and scan coverage.
+Configuration identifies the intake agent, Discord server and channel, Gmail connection and mailbox, CRM connection and portal, recipient allowlist, pipeline and stage. It can name a routine, owners, resolvers, mappings and attribution. Values must match accounts. `gmail_mailbox` tracks discoveries and scan coverage.
 
 If attribution is enabled, configure the CRM property and accepted values first. Each attribution needs a value and a verbatim quote from the source message. Daimon checks the property's visible options before creating a deal. A missing property, hidden option or invalid value waits for review. Without an attribution property, supplied attribution is ignored.
 
 Set `reconciliation_start` to an explicit timestamp with a timezone. Use the current time to begin without historical import. Use `mode: "capture"` for the first configuration review. A mode-only change keeps the revision; changes to connections, destinations or other configuration need a higher `revision`.
 
-The credentials file holds the Gmail and CRM credentials. Keep them out of chat and the agent's vault. `daimon leads configure` stores them locally without contacting providers; portal and CRM property checks precede processing.
+Keep Gmail and CRM credentials out of chat and the agent's vault. `daimon leads configure` stores them locally without contacting providers; portal and CRM property checks precede processing.
 
-Gmail needs profiles, messages, lists and modify permission to archive messages. It does not need permission to send email. The CRM needs company, contact and deal access. Create the required unique identity properties before enabling processing. Runtime refuses to write when it cannot verify uniqueness or the configured portal.
+Gmail needs profiles, messages, lists and modify permission to archive messages. It does not need permission to send email. The CRM needs company, contact and deal access. Create unique identity properties before processing. Runtime refuses to write when it cannot verify uniqueness or the configured portal.
 
 The policy command can keep a sender's mail unread, mark deals from posts, or route enquiries to another private channel:
 
@@ -126,7 +126,7 @@ Intake sends notices by DM to configured owners. A notice contains no email text
 | A routed enquiry needs review. | Review it in the route's private channel. Make sure Daimon can post there. |
 | Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. The message remains in the inbox while it waits. |
 
-For named held-mail delivery, a failed try spends one attempt before or after send entry. A started send stays counted; stopping before entry spends none. At shutdown an in-flight send retries with the same identifier, or its fifth attempt is refused and listed. Mail stays unread; the person sees notice or failure. Ordinary intake notices use a separate queue. List named-delivery failures:
+Named held-mail delivery spends one of five attempts at claim; the count never falls. Stopping or dying before send still spends one; a stop releases the claim immediately, while stale recovery handles a lost release. The first claim makes an identifier kept through retries. Five unconfirmed claims end refused and listed, and a final refusal is listed at once; mail stays unread and the person sees notice or failure. Ordinary intake notices use a separate queue; list named-delivery failures:
 
 ```bash
 daimon leads held-issues TENANT_UUID

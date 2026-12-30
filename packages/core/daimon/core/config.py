@@ -4514,12 +4514,12 @@ class Settings(BaseSettings):
         default=60,
         ge=1,
         description=(
-            "Seconds between held-mail delivery attempts. A failed try spends one attempt, "
-            "before or after the send starts; a send that has started stays counted whatever "
-            "happens; stopping before the send starts spends none. An in-flight send at shutdown "
-            "retries after staleness with the same nonce, or on its fifth attempt is refused "
-            "and listed for the operator. Held mail stays unread; the person sees a notice "
-            "or its failure. "
+            "Seconds between held-mail delivery attempts. Each claim spends one of five "
+            "attempts before any outside call; the count never goes down. Stopping or dying "
+            "before the send still uses one. A stopped worker releases its claim for immediate "
+            "retry, or stale recovery does if release is lost. Five unconfirmed claims end "
+            "refused and listed; a final refusal is listed at once. Held mail stays unread; "
+            "the person sees a notice or its failure. "
             "Configure DAIMON_NAMED_HOLD_RETRY_SECONDS."
         ),
     )

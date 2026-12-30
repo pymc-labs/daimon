@@ -719,13 +719,24 @@ async def test_named_hold_drain_wait_bound_leaves_claim_owner_to_finish(
             )
             assert state == "sent"
     else:
+        async with sessions() as session:
+            state = await session.execute(
+                text(
+                    "SELECT deliveries->'8'->>'state', deliveries->'8'->>'attempts' FROM lead_named_holds"
+                )
+            )
+            assert state.one() == ("retry", "1")
         item = await claim(
             sessions, tenant.id, store.digest_of(source), "8", datetime.now(UTC), timedelta(hours=1)
         )
         assert item is not None
-        assert item.previous["state"] == "retry"
-        assert item.previous["attempts"] == 0
-        assert item.previous["nonce"] == item.nonce
+        async with sessions() as session:
+            state = await session.execute(
+                text(
+                    "SELECT deliveries->'8'->>'state', deliveries->'8'->>'attempts' FROM lead_named_holds"
+                )
+            )
+            assert state.one() == ("sending", "2")
 
 
 async def test_idle_named_hold_poller_wakes_without_spending_notice_drain_budget(
@@ -939,7 +950,7 @@ async def test_shutdown_cut_hold_recovers_with_the_same_nonce(
             )
         )
         if connection_raises:
-            assert state.one() in (("sending", "5"), ("refused", None))
+            assert state.one() in (("sending", "5"), ("refused", "5"))
         else:
             assert state.one() == ("sending", "1")
             nonce = await session.scalar(

@@ -422,7 +422,7 @@ async def test_workspace_dm_switch_is_rechecked_after_channel_open(
         row = await session.scalar(select(LeadNamedHold))
         assert row is not None
         assert row.deliveries["8"]["state"] == "retry"
-        assert row.deliveries["8"]["attempts"] == 0
+        assert row.deliveries["8"]["attempts"] == 1
         assert row.deliveries["8"]["nonce"]
 
 
@@ -492,7 +492,7 @@ async def test_five_channel_open_failures_refuse_and_list_the_notice(
     [
         ("timeout", 4, "Private message did not arrive after five tries"),
         ("refused", 0, "Discord could not deliver a private message"),
-        ("stop_before", 4, None),
+        ("stop_before", 2, None),
     ],
 )
 async def test_stop_never_replaces_an_opening_outcome(
@@ -542,23 +542,32 @@ async def test_stop_never_replaces_an_opening_outcome(
         row = await session.scalar(select(LeadNamedHold))
         assert row is not None
         if expected_reason is None:
-            assert row.deliveries == {"8": previous}
+            assert row.deliveries["8"]["state"] == "retry"
+            assert row.deliveries["8"]["attempts"] == 3
+            assert row.deliveries["8"]["nonce"] == "42"
         else:
             assert row.deliveries["8"]["state"] == "refused"
+            assert row.deliveries["8"]["attempts"] == prior_spent + 1
     listed = [
         (kind, person, reason) for kind, _, person, reason in await issues(sessions, tenant.id)
     ]
     assert listed == ([] if expected_reason is None else [("legal", "8", expected_reason)])
+    if expected_reason is None:
+        next_claim = await claim(sessions, tenant.id, _store.digest_of(_source), "8", now)
+        assert next_claim is not None and next_claim.nonce == "42"
+        async with sessions() as session:
+            row = await session.scalar(select(LeadNamedHold))
+            assert row is not None and row.deliveries["8"]["attempts"] == 4
 
 
-async def test_mixed_failures_count_once_and_pre_entry_giveback_counts_none(
+async def test_mixed_claims_count_once_and_pre_entry_release_still_counts(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
     sessions, tenant, _fernet, store, source = await _held(db_nullpool_engine, "hold-mixed")
     digest = store.digest_of(source)
     now = datetime.now(UTC)
     nonce: str | None = None
-    for index, entered in enumerate((False, True, None, False, True, False)):
+    for index, entered in enumerate((False, True, None, False, True)):
         at = now + timedelta(minutes=index)
         item = await claim(sessions, tenant.id, digest, "8", at)
         assert item is not None
@@ -570,17 +579,122 @@ async def test_mixed_failures_count_once_and_pre_entry_giveback_counts_none(
         await settle(
             sessions, item, Outcome.GIVE_BACK if entered is None else Outcome.RETRY, None, at
         )
-        if index < 5:
+        if index < 4:
             async with sessions() as session:
                 row = await session.scalar(select(LeadNamedHold))
                 assert row is not None
                 assert row.deliveries["8"]["state"] == "retry"
-                assert row.deliveries["8"]["attempts"] == (1, 2, 2, 3, 4)[index]
+                assert row.deliveries["8"]["attempts"] == index + 1
                 assert row.deliveries["8"]["nonce"] == nonce
             assert await issues(sessions, tenant.id) == []
     assert [
         (kind, person, reason) for kind, _, person, reason in await issues(sessions, tenant.id)
     ] == [("legal", "8", "Private message did not arrive after five tries")]
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None
+        assert row.deliveries["8"]["state"] == "refused"
+        assert row.deliveries["8"]["attempts"] == 5
+        assert row.deliveries["8"]["nonce"] == nonce
+
+
+@pytest.mark.parametrize("settlement_lost", [False, True])
+@pytest.mark.parametrize(
+    ("entered", "outcome"),
+    [
+        (True, Outcome.SENT),
+        (False, Outcome.RETRY),
+        (True, Outcome.RETRY),
+        (False, Outcome.REFUSED),
+        (False, Outcome.GIVE_BACK),
+    ],
+)
+async def test_claim_spends_once_for_every_outcome_even_if_settlement_is_lost(
+    db_nullpool_engine: AsyncEngine,
+    db_clean: None,
+    entered: bool,
+    outcome: Outcome,
+    settlement_lost: bool,
+) -> None:
+    sessions, tenant, _fernet, store, source = await _held(db_nullpool_engine, "hold-cost")
+    now = datetime.now(UTC)
+    digest = store.digest_of(source)
+    item = await claim(sessions, tenant.id, digest, "8", now)
+    assert item is not None
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None and row.deliveries["8"]["attempts"] == 1
+        assert row.deliveries["8"]["nonce"] == item.nonce
+    if entered:
+        assert await enter_send(sessions, item, now)
+        async with sessions() as session:
+            row = await session.scalar(select(LeadNamedHold))
+            assert row is not None and row.deliveries["8"]["attempts"] == 1
+    if settlement_lost:
+        recovered = await claim(sessions, tenant.id, digest, "8", now + timedelta(minutes=3))
+        assert recovered is not None and recovered.nonce == item.nonce
+        async with sessions() as session:
+            row = await session.scalar(select(LeadNamedHold))
+            assert row is not None and row.deliveries["8"]["attempts"] == 2
+        return
+    await settle(
+        sessions,
+        item,
+        outcome,
+        "Recipient is unavailable" if outcome == Outcome.REFUSED else None,
+        now,
+    )
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None
+        assert row.deliveries["8"]["state"] == (
+            "retry" if outcome == Outcome.GIVE_BACK else outcome.value
+        )
+        assert row.deliveries["8"]["attempts"] == 1
+        assert row.deliveries["8"]["nonce"] == item.nonce
+    if outcome == Outcome.REFUSED:
+        assert [reason for _, _, _, reason in await issues(sessions, tenant.id)] == [
+            "Recipient is unavailable"
+        ]
+    if outcome == Outcome.GIVE_BACK:
+        released = await claim(sessions, tenant.id, digest, "8", now, timedelta(hours=1))
+        assert released is not None and released.nonce == item.nonce
+        async with sessions() as session:
+            row = await session.scalar(select(LeadNamedHold))
+            assert row is not None and row.deliveries["8"]["attempts"] == 2
+
+
+async def test_five_lost_settlements_refuse_without_a_sixth_claim(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions, tenant, _fernet, store, source = await _held(db_nullpool_engine, "hold-lost-five")
+    now = datetime.now(UTC)
+    digest = store.digest_of(source)
+    nonce: str | None = None
+    for number in range(1, 6):
+        at = now + timedelta(minutes=3 * (number - 1))
+        item = await claim(sessions, tenant.id, digest, "8", at)
+        assert item is not None
+        nonce = nonce or item.nonce
+        assert item.nonce == nonce
+        if number % 2:
+            assert await enter_send(sessions, item, at)
+        async with sessions() as session:
+            row = await session.scalar(select(LeadNamedHold))
+            assert row is not None and row.deliveries["8"]["attempts"] == number
+            assert row.deliveries["8"]["nonce"] == nonce
+    recovered_at = now + timedelta(minutes=15)
+    assert await claim(sessions, tenant.id, digest, "8", recovered_at) is None
+    assert await claim(sessions, tenant.id, digest, "8", recovered_at) is None
+    assert await due(sessions, recovered_at) == []
+    assert [reason for _, _, _, reason in await issues(sessions, tenant.id)] == [
+        "Private message delivery could not be confirmed"
+    ]
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None and row.deliveries["8"]["state"] == "refused"
+        assert row.deliveries["8"]["attempts"] == 5
+        assert row.deliveries["8"]["nonce"] == nonce
 
 
 @pytest.mark.parametrize(("prior_spent", "stopping"), [(0, True), (4, True), (4, False)])
@@ -754,22 +868,21 @@ async def test_successful_send_settles_after_a_long_platform_wait(
         assert row is not None and row.deliveries["8"]["state"] == "sent"
 
 
-async def test_lost_unstarted_claim_does_not_consume_an_attempt(
+async def test_lost_claim_before_send_still_spends_an_attempt(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
     sessions, tenant, _fernet, store, source = await _held(db_nullpool_engine, "hold-unstarted")
     now = datetime.now(UTC)
     first = await claim(sessions, tenant.id, store.digest_of(source), "8", now)
-    assert first is not None and first.previous == {}
+    assert first is not None
     recovered = await claim(
         sessions, tenant.id, store.digest_of(source), "8", now + timedelta(minutes=3)
     )
     assert recovered is not None
-    assert recovered.previous["attempts"] == 0
     assert recovered.nonce == first.nonce
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
-        assert row is not None and row.deliveries["8"]["attempts"] == 0
+        assert row is not None and row.deliveries["8"]["attempts"] == 2
 
 
 @pytest.mark.parametrize("prior_spent", [0, 4])
@@ -806,14 +919,13 @@ async def test_lost_started_claim_counts_one_unconfirmed_attempt(
         ] == [("legal", "8", "Private message delivery could not be confirmed")]
         return
     assert recovered is not None
-    assert recovered.previous["attempts"] == prior_spent + 1
     assert recovered.nonce == first.nonce
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
-        assert row is not None and row.deliveries["8"]["attempts"] == prior_spent + 1
+        assert row is not None and row.deliveries["8"]["attempts"] == prior_spent + 2
 
 
-async def test_first_giveback_spends_nothing_and_keeps_nonce_across_claims(
+async def test_first_release_spends_claim_and_keeps_nonce_across_claims(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
     sessions, tenant, _fernet, store, source = await _held(
@@ -822,25 +934,26 @@ async def test_first_giveback_spends_nothing_and_keeps_nonce_across_claims(
     now = datetime.now(UTC)
     digest = store.digest_of(source)
     first = await claim(sessions, tenant.id, digest, "8", now)
-    assert first is not None and first.previous == {}
+    assert first is not None
     await settle(sessions, first, Outcome.GIVE_BACK, None, now)
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
         assert row is not None
-        assert row.deliveries["8"]["attempts"] == 0
+        assert row.deliveries["8"]["attempts"] == 1
         assert row.deliveries["8"]["nonce"] == first.nonce
-    for spent in range(1, 5):
+    for spent in range(1, 4):
         item = await claim(sessions, tenant.id, digest, "8", now + timedelta(minutes=spent))
         assert item is not None and item.nonce == first.nonce
         assert await enter_send(sessions, item, now + timedelta(minutes=spent))
         await settle(sessions, item, Outcome.RETRY, None, now + timedelta(minutes=spent))
-    last = await claim(sessions, tenant.id, digest, "8", now + timedelta(minutes=5))
+    last = await claim(sessions, tenant.id, digest, "8", now + timedelta(minutes=4))
     assert last is not None and last.nonce == first.nonce
-    assert await enter_send(sessions, last, now + timedelta(minutes=5))
-    await settle(sessions, last, Outcome.SENT, None, now + timedelta(minutes=5))
+    assert await enter_send(sessions, last, now + timedelta(minutes=4))
+    await settle(sessions, last, Outcome.SENT, None, now + timedelta(minutes=4))
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
         assert row is not None and row.deliveries["8"]["state"] == "sent"
+        assert row.deliveries["8"]["attempts"] == 5
 
 
 async def test_old_claim_cannot_settle_a_recovered_claim(
@@ -890,7 +1003,7 @@ async def test_exhausted_stale_claim_refuses_once_under_two_workers(
     ] == [("legal", "8", "Private message delivery could not be confirmed")]
 
 
-async def test_stopping_worker_gives_back_claim_without_wait_or_attempt(
+async def test_stopping_worker_releases_claim_without_retry_wait(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
     sessions, tenant, fernet, store, source = await _held(db_nullpool_engine, "hold-stop")
@@ -899,7 +1012,7 @@ async def test_stopping_worker_gives_back_claim_without_wait_or_attempt(
     previous = {
         "state": "retry",
         "at": (now - timedelta(hours=2)).isoformat(),
-        "attempts": 4,
+        "attempts": 3,
         "nonce": "42",
     }
     async with sessions() as session, session.begin():
@@ -928,20 +1041,23 @@ async def test_stopping_worker_gives_back_claim_without_wait_or_attempt(
     )
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
-        assert row is not None and row.deliveries == {"8": previous}
+        assert row is not None
+        assert row.deliveries["8"]["state"] == "retry"
+        assert row.deliveries["8"]["attempts"] == 4
+        assert row.deliveries["8"]["nonce"] == "42"
     next_claim = await claim(
         sessions, tenant.id, store.digest_of(source), "8", now, timedelta(hours=1)
     )
-    assert next_claim is not None and next_claim.previous == previous
+    assert next_claim is not None and next_claim.nonce == "42"
     assert await enter_send(sessions, next_claim, now)
-    await settle(sessions, next_claim, Outcome.GIVE_BACK, None, now)
+    await settle(sessions, next_claim, Outcome.RETRY, None, now)
     assert [
         (kind, person, reason) for kind, _, person, reason in await issues(sessions, tenant.id)
     ] == [("legal", "8", "Private message did not arrive after five tries")]
 
 
 @pytest.mark.parametrize("release_after_first_retry", [True, False])
-async def test_stopping_giveback_lock_wait_never_spends_the_fifth_send(
+async def test_stopping_release_lock_wait_keeps_claim_spent(
     db_nullpool_engine: AsyncEngine,
     db_clean: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -953,7 +1069,7 @@ async def test_stopping_giveback_lock_wait_never_spends_the_fifth_send(
     previous = {
         "state": "retry",
         "at": (now - timedelta(hours=2)).isoformat(),
-        "attempts": 4,
+        "attempts": 3,
         "nonce": "42",
     }
     async with sessions() as session, session.begin():
@@ -1005,10 +1121,10 @@ async def test_stopping_giveback_lock_wait_never_spends_the_fifth_send(
         assert row is not None
         assert row.deliveries["8"]["attempts"] == 4
         if release_after_first_retry:
-            assert row.deliveries["8"] == previous
+            assert row.deliveries["8"]["state"] == "retry"
+            assert row.deliveries["8"]["nonce"] == "42"
         else:
             assert row.deliveries["8"]["state"] == "sending"
-            assert row.deliveries["8"]["entered"] is False
     stop[0] = False
     later = now + timedelta(minutes=3)
     assert (
@@ -1021,9 +1137,10 @@ async def test_stopping_giveback_lock_wait_never_spends_the_fifth_send(
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
         assert row is not None and row.deliveries["8"]["state"] == "sent"
+        assert row.deliveries["8"]["attempts"] == 5
 
 
-async def test_failed_giveback_before_entry_recovers_without_spending_an_attempt(
+async def test_failed_release_before_entry_recovers_with_spent_attempt(
     db_nullpool_engine: AsyncEngine, db_clean: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sessions, tenant, fernet, store, source = await _held(db_nullpool_engine, "hold-mark-giveback")
@@ -1033,7 +1150,7 @@ async def test_failed_giveback_before_entry_recovers_without_spending_an_attempt
     previous = {
         "state": "retry",
         "at": (now - timedelta(minutes=5)).isoformat(),
-        "attempts": 4,
+        "attempts": 3,
         "nonce": "42",
     }
     async with sessions() as session, session.begin():
@@ -1054,7 +1171,6 @@ async def test_failed_giveback_before_entry_recovers_without_spending_an_attempt
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
         assert row is not None
-        assert row.deliveries["8"]["entered"] is False
         assert row.deliveries["8"]["attempts"] == 4
     later = now + timedelta(minutes=3)
 
@@ -1072,10 +1188,41 @@ async def test_failed_giveback_before_entry_recovers_without_spending_an_attempt
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
         assert row is not None and row.deliveries["8"]["state"] == "sent"
+        assert row.deliveries["8"]["attempts"] == 5
 
 
 def test_every_delivery_condition_has_one_outcome() -> None:
     assert set(OUTCOME_BY_CONDITION) == set(Condition)
+
+
+def test_only_claim_writes_the_delivery_attempt_count() -> None:
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse(Path(hold_data.__file__).read_text())
+    writers: list[str] = []
+    for function in tree.body:
+        if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        for node in ast.walk(function):
+            if isinstance(node, ast.Dict) and any(
+                isinstance(key, ast.Constant) and key.value == "attempts" for key in node.keys
+            ):
+                writers.append(function.name)
+            if isinstance(node, ast.Call) and any(
+                keyword.arg == "attempts" for keyword in node.keywords
+            ):
+                writers.append(function.name)
+            if isinstance(node, ast.Assign | ast.AnnAssign):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if any(
+                    isinstance(target, ast.Subscript)
+                    and isinstance(target.slice, ast.Constant)
+                    and target.slice.value == "attempts"
+                    for target in targets
+                ):
+                    writers.append(function.name)
+    assert writers == ["claim"]
     assert OUTCOME_BY_CONDITION == {
         Condition.DELIVERED: Outcome.SENT,
         Condition.TEMPORARY_FAILURE: Outcome.RETRY,
