@@ -12,8 +12,14 @@ longest locally bounded chat, workflow, scheduled and operator turn is 45
 minutes. An MCP agent chat has a 45 minute watcher, but that watcher can stop
 without ending the provider's turn; its running time has no proven upper limit.
 Running MCP chats therefore cannot be excluded by elapsed time. Paused turns
-are knowingly not hunted. **Staging measurement of a paused turn after store
-deletion: [LEAD TO FILL IN].**
+are knowingly not hunted.
+
+Measured on staging on 30 December 2026: a store was
+deleted under a paused, an idle and a running conversation. The provider
+accepted each delete, the turn finished normally, a later message was answered,
+and reads and writes of the notes folder returned ordinary tool errors. So a
+conversation that still holds a deleted store keeps working and loses only its
+notes folder.
 
 ```bash
 uv run daimon memory purge-inventory --workspace-id <workspace-uuid> --file memory-inventory.json
@@ -37,6 +43,6 @@ a deployment-wide run.
 
 Run record: switches locked at [DATE AND TIME]; longest local turn limit 45
 minutes; MCP provider turn upper limit **none proven**; deletion at [DATE AND
-TIME]; paused-turn staging outcome [LEAD TO FILL IN]. After deletion, send one
+TIME]. After deletion, send one
 message to an old chat thread, then list the provider's stores again and
 confirm no Daimon store was recreated.
