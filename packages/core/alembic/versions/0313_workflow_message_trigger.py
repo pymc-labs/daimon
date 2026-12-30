@@ -11,8 +11,8 @@ schema: contract
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0312_workflow_message_trigger"
-down_revision: str | None = "0311_github_person_request"
+revision: str = "0313_workflow_message_trigger"
+down_revision: str | None = "0312_named_mail_holds"
 branch_labels: str | None = None
 depends_on: str | None = None
 
