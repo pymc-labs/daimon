@@ -180,9 +180,9 @@ personal agent memory. It removes your links to a company email, a GitHub
 account and other accounts. In the same workspace, it also removes the same
 link where it waits for a chat ID that has no Daimon account yet. It clears your
 account and platform-user identifiers from security logs and your link to promo
-redemptions. Agents no longer keep notes between conversations. Notes an agent
-stored before that change are being deleted. Until then you can clear yours with
-`/memory forget-mine`, and deleting your account removes them too.
+redemptions. Stored notes are not shown in chat, the web app or personal-data
+tools. You can clear your own notes with `forget-mine` in chat or the forget
+action on your profile. Deleting your account removes them too.
 
 ## What stays after deletion
 
@@ -192,9 +192,8 @@ stored before that change are being deleted. Until then you can clear yours with
 - **Shared conversations.** Messages you wrote in a thread other people still
   use, and the requests you made there. The panel counts them before you
   confirm.
-- **Shared agents.** Notes they stored before memory was switched off may
-  mention you until those notes are deleted. Records they own stay, with the
-  link to your account cleared.
+- **Shared agents.** Their notes may mention you. Records they own stay, with
+  the link to your account cleared.
 - **Anthropic.** Uploaded skill files stay. Conversations stay if Anthropic
   keeps refusing to delete them; the operator can remove them.
 - **Hosted artifacts.** Reports and notebooks expire on their own schedule.

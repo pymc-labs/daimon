@@ -96,9 +96,9 @@ See [Defaults](defaults.md#skills), [GitHub](github.md) and
 
 ## Memory
 
-Agents do not keep notes between conversations. Notes stored before memory was
-switched off are being deleted. You can clear your own notes with an agent using
-`/memory forget-mine` in chat, or the forget action on your profile.
+Stored notes are not shown in chat, the web app or personal-data tools. You can
+clear your own notes with an agent using `forget-mine` in chat or the forget
+action on your profile. Deleting your account removes your personal notes.
 
 **Repository memory** holds notes about a GitHub repo that every agent working on
 it shares. See [Isolation](isolation.md#agent-memory) and

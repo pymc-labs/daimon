@@ -21,7 +21,10 @@ from typing import Literal
 import anthropic
 from anthropic import AsyncAnthropic
 from daimon.core.authz import Subject
+from daimon.core.defaults.ma_index import list_agents_by_tenant
+from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.errors import UserFacingError
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_store import AnthropicMemoryStore
 from daimon.core.memory_view import delete_memory_records
 from daimon.core.mux_backend import resource_scope
@@ -35,7 +38,8 @@ from daimon.core.stores import (
 )
 from daimon.core.stores import microsoft_user_tokens as microsoft_store
 from daimon.core.stores import slack_user_tokens as slack_store
-from sqlalchemy.ext.asyncio import AsyncSession
+from mux.errors import ProviderError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 type ConnectionKind = Literal["microsoft", "slack"]
 
@@ -47,6 +51,62 @@ class ProfileRefused(UserFacingError):
 def _own_data(subject: Subject) -> None:
     if subject.via_agent_key:
         raise ProfileRefused("An agent key can't manage a person's data.")
+
+
+@dataclass(frozen=True, slots=True)
+class ErasableMemoryAgent:
+    id: str
+    name: str
+
+
+async def resolve_agent_names(
+    client: AsyncAnthropic | None,
+    *,
+    tenant_id: uuid.UUID,
+    agent_ids: set[uuid.UUID],
+    records: async_sessionmaker[AsyncSession] | None = None,
+) -> dict[uuid.UUID, str]:
+    """Resolve labels only for the given tenant-scoped references."""
+    if not agent_ids:
+        return {}
+    names: dict[uuid.UUID, str] = {}
+    try:
+        agents = await list_agents_by_tenant(client, tenant_id=tenant_id, records=records)
+    except (anthropic.APIError, ProviderError):
+        # A catalog outage must not hide a person's own erasure targets.
+        agents = await list_agents_by_tenant(None, tenant_id=tenant_id, records=records)
+    for agent in agents:
+        agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
+        if agent_id in agent_ids:
+            names[agent_id] = str(agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name)
+    return names
+
+
+async def list_erasable_memory_agents(
+    session: AsyncSession,
+    client: AsyncAnthropic | None,
+    *,
+    subject: Subject,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    records: async_sessionmaker[AsyncSession] | None = None,
+) -> list[ErasableMemoryAgent]:
+    """The caller's live personal-store pointers, with labels but no stored notes."""
+    _own_data(subject)
+    provider = await agent_memory_stores.list_live_personal_memory_stores(
+        session, tenant_id=tenant_id, account_id=account_id
+    )
+    selfhosted = await selfhosted_memory.list_live_personal_stores(
+        session, tenant_id=tenant_id, account_id=account_id
+    )
+    agent_ids = {agent_id for agent_id, _ in (*provider, *selfhosted)}
+    names = await resolve_agent_names(
+        client, tenant_id=tenant_id, agent_ids=agent_ids, records=records
+    )
+    return [
+        ErasableMemoryAgent(str(agent_id), names.get(agent_id, "Removed agent"))
+        for agent_id in sorted(agent_ids)
+    ]
 
 
 async def forget_personal_memory(

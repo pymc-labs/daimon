@@ -135,7 +135,7 @@ VIEW_ONLY_READERS = frozenset(
 def require_setup(target: AgentTarget, what: str, *, read_only: bool = False) -> None:
     """Refuse unless the actor sees the agent's setup (an admin, or its owner).
 
-    A change, or memory text, of a private channel's own agent also needs the actor inside
+    A change to a private channel's own agent also needs the actor inside
     that channel. A `read_only` view of the setup does not.
     """
     if target.sealed and not read_only:

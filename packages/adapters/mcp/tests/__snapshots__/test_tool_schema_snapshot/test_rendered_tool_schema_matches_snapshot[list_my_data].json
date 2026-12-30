@@ -1,6 +1,7 @@
 {
   "description": [
-    "List your connected accounts and sign-ins. Connection ids feed remove_my_data."
+    "List your connected accounts, sign-ins and agents holding your own notes.",
+    "The listed ids can be used with remove_my_data; note paths and contents are not shown."
   ],
   "parameters": {
     "additionalProperties": false,

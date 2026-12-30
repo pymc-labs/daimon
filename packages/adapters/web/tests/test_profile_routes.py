@@ -33,6 +33,7 @@ from daimon.core.stores import (
     tenants,
     web_chat,
     web_identities,
+    web_invites,
     web_people,
     web_sessions,
     workspace_members,
@@ -239,7 +240,7 @@ async def test_profile_names_a_real_agent_and_forgets_its_planted_store(
         return combine_handlers(memory_handler, ma_handler)(request)
 
     upstream = build_fake_anthropic(handler)
-    async with rig.open(visitor=visitor, anthropic=upstream) as (client, ws):
+    async with rig.open(anthropic=upstream) as (client, ws):
         if agents_off:
             async with rig.factory.begin() as db:
                 await set_feature_value(
@@ -256,18 +257,43 @@ async def test_profile_names_a_real_agent_and_forgets_its_planted_store(
             model="claude-sonnet-4-6",
             metadata={"daimon_tenant": str(ws.tenant_id), "daimon_name": "daimon"},
         )
+        unrelated = await upstream.beta.agents.create(
+            name="private",
+            model="claude-sonnet-4-6",
+            metadata={"daimon_tenant": str(ws.tenant_id), "daimon_name": "private"},
+        )
+        if visitor:
+            invited = await visitor_of(rig.factory, ws, agent_ids=(agent.id,))
+            ws = Workspace(ws.tenant_id, invited)
+            client.cookies.set(
+                _SESSION, await signed_in(rig.factory, invited), domain="web.example.com"
+            )
         store = await upstream.beta.memory_stores.create(name="personal")
         await upstream.beta.memory_stores.memories.create(
             store.id, path="/private.md", content="never show this"
         )
         agent_id = derive_agent_uuid(tenant_id=ws.tenant_id, ma_agent_id=agent.id)
+        other_store = await upstream.beta.memory_stores.create(name="someone-elses")
+        await upstream.beta.memory_stores.memories.create(
+            other_store.id, path="/other.md", content="another person's notes"
+        )
         async with rig.factory.begin() as db:
+            tenant = await tenants.get_tenant(db, ws.tenant_id)
+            assert tenant is not None
+            other = await make_account(db, tenant=tenant)
             await insert_personal_memory_store(
                 db,
                 tenant_id=ws.tenant_id,
                 agent_id=agent_id,
                 account_id=ws.person.account_id,
                 memory_store_id=store.id,
+            )
+            await insert_personal_memory_store(
+                db,
+                tenant_id=ws.tenant_id,
+                agent_id=derive_agent_uuid(tenant_id=ws.tenant_id, ma_agent_id=unrelated.id),
+                account_id=other.id,
+                memory_store_id=other_store.id,
             )
         response = await client.get("/api/profile")
         assert response.status_code == 200, response.text
@@ -278,11 +304,20 @@ async def test_profile_names_a_real_agent_and_forgets_its_planted_store(
         assert opened == [], "the selector must not open the planted store"
         if visitor or agents_off:
             assert (await client.get("/api/agents")).status_code == 403
+        if visitor:
+            assert ws.person.invite_id is not None
+            async with rig.factory() as db:
+                invited_ids = await web_invites.invited_agent_ids(
+                    db, tenant_id=ws.tenant_id, invite_id=ws.person.invite_id
+                )
+            assert invited_ids == frozenset({agent.id})
         gone = await client.post(f"/api/profile/memory/{body['agents'][0]['id']}/forget")
         assert gone.status_code == 200, gone.text
         assert gone.json() == {"removed": 1}
         records = await upstream.beta.memory_stores.memories.list(store.id, path_prefix="/")
         assert [item.path async for item in records] == []
+        others = await upstream.beta.memory_stores.memories.list(other_store.id, path_prefix="/")
+        assert [item.path async for item in others] == ["/other.md"]
         async with rig.factory() as db:
             assert (
                 await get_personal_memory_store_id(
@@ -290,6 +325,46 @@ async def test_profile_names_a_real_agent_and_forgets_its_planted_store(
                 )
                 == store.id
             )
+
+
+async def test_profile_still_offers_and_forgets_notes_for_a_removed_agent(rig: Rig) -> None:
+    from daimon.core.stores.agent_memory_stores import insert_personal_memory_store
+    from mux.testing.drivers.anthropic.ma import (
+        FakeMemoryStoreState,
+        build_fake_anthropic,
+        combine_handlers,
+        make_fake_ma_handler,
+        make_fake_memory_store_handler,
+    )
+
+    memory = FakeMemoryStoreState()
+    upstream = build_fake_anthropic(
+        combine_handlers(make_fake_memory_store_handler(memory), make_fake_ma_handler())
+    )
+    async with rig.open(anthropic=upstream) as (client, ws):
+        store = await upstream.beta.memory_stores.create(name="personal")
+        await upstream.beta.memory_stores.memories.create(
+            store.id, path="/old.md", content="still erasable"
+        )
+        removed_agent_id = uuid.uuid4()
+        async with rig.factory.begin() as db:
+            await insert_personal_memory_store(
+                db,
+                tenant_id=ws.tenant_id,
+                agent_id=removed_agent_id,
+                account_id=ws.person.account_id,
+                memory_store_id=store.id,
+            )
+        profile_response = await client.get("/api/profile")
+        assert profile_response.status_code == 200, profile_response.text
+        assert profile_response.json()["agents"] == [
+            {"id": str(removed_agent_id), "name": "Removed agent"}
+        ]
+        gone = await client.post(f"/api/profile/memory/{removed_agent_id}/forget")
+        assert gone.status_code == 200, gone.text
+        assert gone.json() == {"removed": 1}
+        records = await upstream.beta.memory_stores.memories.list(store.id, path_prefix="/")
+        assert [item.path async for item in records] == []
 
 
 async def test_a_person_sees_and_ends_their_sign_in_to_a_connection(rig: Rig) -> None:

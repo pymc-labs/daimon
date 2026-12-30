@@ -20,9 +20,7 @@ from daimon.core import coding_keys, profile
 from daimon.core.authz import Subject
 from daimon.core.connections import sign_in
 from daimon.core.connections.model import Person
-from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.errors import StoreError
-from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.platform_words import words_for
 from daimon.core.privacy import (
     PurgePreview,
@@ -54,8 +52,6 @@ GONE = "That isn't here any more."
 UNAVAILABLE = "This isn't available right now."
 DELETE_OFF = "Deleting your data is paused. Ask an admin."
 NAME_MISMATCH = "Type your name exactly to confirm."
-REMOVED_AGENT = "Removed agent"
-
 _TARGET = "Profile"
 
 
@@ -196,27 +192,23 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
     async def acting(db: AsyncSession, caller: WebCaller) -> Subject:
         return (await caller.principal(db)).subject
 
-    async def agent_names(caller: WebCaller) -> dict[uuid.UUID, str]:
-        tenant_id = caller.person.tenant_id
-        found = runtime.anthropic or (runtime.turns.deps.anthropic if runtime.turns else None)
-        if found is None:
-            return {}
-        return {
-            derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=a.id): str(
-                a.metadata.get(MA_METADATA_KEY_NAME) or a.name
-            )
-            for a in await runtime.agents.agents(found, tenant_id, records=runtime.sessionmaker)
-        }
-
     def ref(names: dict[uuid.UUID, str], agent_id: uuid.UUID) -> AgentRef:
-        return AgentRef(id=str(agent_id), name=names.get(agent_id, REMOVED_AGENT))
+        return AgentRef(id=str(agent_id), name=names.get(agent_id, "Removed agent"))
 
     @router.get("")
     async def read(caller: Caller) -> ProfileOut:  # pyright: ignore[reportUnusedFunction]
         person = caller.person
-        names = await agent_names(caller)
+        found = runtime.anthropic or (runtime.turns.deps.anthropic if runtime.turns else None)
         async with runtime.sessionmaker() as db:
             subject = await acting(db, caller)
+            erasable = await profile.list_erasable_memory_agents(
+                db,
+                found,
+                subject=subject,
+                tenant_id=person.tenant_id,
+                account_id=person.account_id,
+                records=runtime.sessionmaker,
+            )
             accounts = await profile.list_connections(
                 db, subject=subject, tenant_id=person.tenant_id, account_id=person.account_id
             )
@@ -249,9 +241,15 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
                 chat_accounts.append(
                     ChatAccountOut(platform=p.platform, name=known.label if known else None)
                 )
+        names = await profile.resolve_agent_names(
+            found,
+            tenant_id=person.tenant_id,
+            agent_ids={uuid.UUID(k.agent_id) for k in keys if _is_uuid(k.agent_id)},
+            records=runtime.sessionmaker,
+        )
         return ProfileOut(
             name=person.display_name,
-            agents=[ref(names, agent_id) for agent_id in sorted(names)],
+            agents=[AgentRef(id=a.id, name=a.name) for a in erasable],
             connections=[
                 *(ConnectionOut(kind=c.kind, label=c.label, key="") for c in accounts),
                 *(ConnectionOut(kind="connection", label=c.name, key=str(c.id)) for c in signed_in),

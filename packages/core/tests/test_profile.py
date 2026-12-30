@@ -16,8 +16,12 @@ from daimon.core.profile import (
     disconnect_token,
     forget_personal_memory,
     list_connections,
+    list_erasable_memory_agents,
 )
-from daimon.core.stores.agent_memory_stores import insert_personal_memory_store
+from daimon.core.stores.agent_memory_stores import (
+    insert_personal_memory_store,
+    mark_personal_memory_store_archived,
+)
 from daimon.core.stores.mcp_tokens import create_mcp_token_row
 from daimon.core.stores.microsoft_user_tokens import (
     count_microsoft_user_tokens,
@@ -84,11 +88,67 @@ async def test_self_hosted_personal_memory_forgets_with_no_anthropic_call(
     assert store is not None and await store.create("/a.md", "x"), "seeded"
     no_anthropic = cast(AsyncAnthropic, object())  # any call would fail
 
+    refs = await list_erasable_memory_agents(
+        db_session,
+        None,
+        subject=ME,
+        tenant_id=tenant.id,
+        account_id=me.id,
+        records=db_session_factory,
+    )
+    assert [(ref.id, ref.name) for ref in refs] == [(str(agent), "Removed agent")]
+
     removed = await forget_personal_memory(
         db_session, no_anthropic, subject=ME, tenant_id=tenant.id, account_id=me.id, agent_id=agent
     )
     await db_session.commit()
     assert removed == 1 and await store.records() == [], "forgotten"
+
+
+async def test_erasable_agents_are_the_union_of_only_own_live_pointer_rows(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord")
+    me, other = [await make_account(db_session, tenant=tenant) for _ in range(2)]
+    shared, provider_only, archived, other_only = [uuid.uuid4() for _ in range(4)]
+    for agent_id, account_id in (
+        (shared, me.id),
+        (provider_only, me.id),
+        (archived, me.id),
+    ):
+        await insert_personal_memory_store(
+            db_session,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            account_id=account_id,
+            memory_store_id=f"memstore_{agent_id.hex}",
+        )
+    await mark_personal_memory_store_archived(
+        db_session, tenant_id=tenant.id, agent_id=archived, account_id=me.id
+    )
+    await db_session.commit()
+    for agent_id, account_id in ((shared, me.id), (other_only, other.id)):
+        store = await selfhosted_store(
+            db_session_factory,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            scope=personal_scope(account_id),
+            create=True,
+            account_id=account_id,
+        )
+        assert store is not None and await store.create("/secret.md", "private")
+
+    refs = await list_erasable_memory_agents(
+        db_session,
+        None,
+        subject=ME,
+        tenant_id=tenant.id,
+        account_id=me.id,
+        records=db_session_factory,
+    )
+    assert {ref.id for ref in refs} == {str(shared), str(provider_only)}
+    assert all(ref.name == "Removed agent" for ref in refs)
+    assert "/secret.md" not in repr(refs)
 
 
 async def test_forgetting_with_an_agent_the_person_has_no_memory_with_refuses(
@@ -134,6 +194,10 @@ async def test_an_agent_key_manages_no_personal_data(db_session: AsyncSession) -
     key = Subject(via_agent_key=True)
     with pytest.raises(ProfileRefused):
         await list_connections(db_session, subject=key, tenant_id=tenant.id, account_id=me.id)
+    with pytest.raises(ProfileRefused):
+        await list_erasable_memory_agents(
+            db_session, None, subject=key, tenant_id=tenant.id, account_id=me.id
+        )
     with pytest.raises(ProfileRefused):
         await disconnect_token(
             db_session, subject=key, tenant_id=tenant.id, account_id=me.id, kind="microsoft"

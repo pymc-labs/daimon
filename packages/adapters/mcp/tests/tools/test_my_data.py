@@ -9,13 +9,25 @@ from typing import cast
 import pytest
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import my_data as tool
-from daimon.adapters.mcp.tools.agents import AgentInfo
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import connections, connector_tokens
 from daimon.testing.factories import make_account, make_tenant
+from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .parity_fakes import fake_runtime, make_auth
+
+
+class _As(Middleware):
+    def __init__(self, identity) -> None:
+        self.identity = identity
+
+    async def on_message(self, context: MiddlewareContext, call_next: CallNext):
+        if context.fastmcp_context is not None:
+            await context.fastmcp_context.set_state("auth", self.identity, serializable=False)
+        return await call_next(context)
 
 
 @pytest.fixture(autouse=True)
@@ -34,11 +46,14 @@ async def test_forget_when_not_a_person_then_refused(extra):
         await tool._forget_impl(fake_runtime(), make_auth(**extra), str(uuid.uuid4()))
 
 
-@pytest.mark.parametrize("id_kind", ["listed", "derived"], ids=["agent listing id", "old UUID"])
+@pytest.mark.parametrize("catalog", ["present", "removed"], ids=["live agent", "removed agent"])
+@pytest.mark.parametrize("id_kind", ["listed", "derived"], ids=["listed id", "old UUID"])
 async def test_forget_uses_an_obtainable_agent_id_and_clears_only_the_callers_store(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], id_kind: str
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    id_kind: str,
+    catalog: str,
 ):
-    from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.stores.agent_memory_stores import (
         get_personal_memory_store_id,
         insert_personal_memory_store,
@@ -53,17 +68,31 @@ async def test_forget_uses_an_obtainable_agent_id_and_clears_only_the_callers_st
 
     tenant = await make_tenant(db_session, platform="discord")
     me, other = [await make_account(db_session, tenant=tenant) for _ in range(2)]
-    client = build_fake_anthropic(
-        combine_handlers(
-            make_fake_memory_store_handler(FakeMemoryStoreState()), make_fake_ma_handler()
+    handler = combine_handlers(
+        make_fake_memory_store_handler(FakeMemoryStoreState()), make_fake_ma_handler()
+    )
+    opened: list[str] = []
+
+    def track(request):
+        if request.method == "GET" and request.url.path.startswith("/v1/memory_stores/"):
+            opened.append(str(request.url))
+        return handler(request)
+
+    client = build_fake_anthropic(track)
+    agent = (
+        await client.beta.agents.create(
+            name="helper",
+            model="claude-sonnet-4-6",
+            metadata={"daimon_tenant": str(tenant.id), "daimon_name": "helper"},
         )
+        if catalog == "present"
+        else None
     )
-    agent = await client.beta.agents.create(
-        name="helper",
-        model="claude-sonnet-4-6",
-        metadata={"daimon_tenant": str(tenant.id), "daimon_name": "helper"},
+    agent_uuid = (
+        derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.id)
+        if agent is not None
+        else uuid.uuid4()
     )
-    agent_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.id)
     stores = []
     for account, path in ((me, "/mine.md"), (other, "/theirs.md")):
         store = await client.beta.memory_stores.create(name="personal")
@@ -79,14 +108,29 @@ async def test_forget_uses_an_obtainable_agent_id_and_clears_only_the_callers_st
     await db_session.commit()
     runtime = cast(McpRuntime, SimpleNamespace(session_factory=db_session_factory, client=client))
     auth = dataclasses.replace(make_auth(admin=False), tenant_id=tenant.id, account_id=me.id)
+    mcp = FastMCP("personal data", middleware=[_As(auth)])
+    tool.register_my_data_tools(mcp, runtime)
+    async with Client(mcp) as caller:
+        listed = (await caller.call_tool("list_my_data", {})).structured_content
+        assert listed["memory_agents"] == [
+            {"id": str(agent_uuid), "name": "helper" if agent else "Removed agent"}
+        ]
+        assert "memory" not in listed, "note paths are not returned"
+        assert opened == [], "the personal-data listing must not open a memory store"
+        out = (
+            await caller.call_tool(
+                "remove_my_data",
+                {
+                    "kind": "memory",
+                    "origin_context_id": "ctx",
+                    "agent_id": listed["memory_agents"][0]["id"]
+                    if id_kind == "listed"
+                    else str(agent_uuid),
+                },
+            )
+        ).structured_content
 
-    listed_id = AgentInfo.from_ma(agent).id
-    assert listed_id.startswith("agent_"), "the agent listing returns provider-style ids"
-    out = await tool._forget_impl(
-        runtime, auth, listed_id if id_kind == "listed" else str(agent_uuid)
-    )
-
-    assert out == tool.MyDataChange("forgot_memory", 1)
+    assert out == {"action": "forgot_memory", "removed": 1}
     for store, expected in zip(stores, ([], ["/theirs.md"]), strict=True):
         records = await client.beta.memory_stores.memories.list(store.id, path_prefix="/")
         assert [item.path async for item in records] == expected
@@ -115,6 +159,8 @@ async def test_a_person_ends_their_own_sign_in_to_a_connection(
     from mux.testing.drivers.anthropic.ma import (
         FakeMemoryStoreState,
         build_fake_anthropic,
+        combine_handlers,
+        make_fake_ma_handler,
         make_fake_memory_store_handler,
     )
 
@@ -129,7 +175,7 @@ async def test_a_person_ends_their_own_sign_in_to_a_connection(
             opened.append(str(request.url))
         return memory_handler(request)
 
-    memory_client = build_fake_anthropic(handler)
+    memory_client = build_fake_anthropic(combine_handlers(handler, make_fake_ma_handler()))
     personal = await memory_client.beta.memory_stores.create(name="personal")
     await memory_client.beta.memory_stores.memories.create(
         personal.id, path="/private.md", content="never show this"
@@ -160,7 +206,8 @@ async def test_a_person_ends_their_own_sign_in_to_a_connection(
     auth = dataclasses.replace(make_auth(admin=False), tenant_id=tenant.id, account_id=me.id)
 
     result = await tool._list_impl(runtime, auth)
-    assert not hasattr(result, "memory"), "stored notes are never part of the list"
+    assert not hasattr(result, "memory"), "stored note paths are never part of the list"
+    assert len(result.memory_agents) == 1 and result.memory_agents[0].name == "Removed agent"
     assert opened == [], "listing personal data does not open the memory store"
     listed = result.connections
     with pytest.raises(ToolError):

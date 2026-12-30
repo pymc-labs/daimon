@@ -37,6 +37,7 @@ class MyConnection:
 @dataclass(frozen=True)
 class MyData:
     connections: list[MyConnection]
+    memory_agents: list[profile.ErasableMemoryAgent]
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,14 @@ async def _list_impl(runtime: McpRuntime, auth: AuthIdentity) -> MyData:
     subject = mcp_subject(auth)
     try:
         async with runtime.session_factory() as session:
+            memory_agents = await profile.list_erasable_memory_agents(
+                session,
+                runtime.client,
+                subject=subject,
+                tenant_id=auth.tenant_id,
+                account_id=auth.account_id,
+                records=runtime.session_factory,
+            )
             connections = await profile.list_connections(
                 session, subject=subject, tenant_id=auth.tenant_id, account_id=auth.account_id
             )
@@ -77,6 +86,7 @@ async def _list_impl(runtime: McpRuntime, auth: AuthIdentity) -> MyData:
             *(MyConnection(c.kind, c.label, "") for c in connections),
             *(MyConnection("connection", c.name, str(c.id)) for c in signed_in),
         ],
+        memory_agents=memory_agents,
     )
 
 
@@ -143,7 +153,8 @@ async def _disconnect_impl(
 def register_my_data_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool
     async def list_my_data(ctx: Context) -> MyData:  # pyright: ignore[reportUnusedFunction]
-        """List your connected accounts and sign-ins. Connection ids feed remove_my_data."""
+        """List your connected accounts, sign-ins and agents holding your own notes.
+        The listed ids can be used with remove_my_data; note paths and contents are not shown."""
         return await _list_impl(runtime, await _auth(ctx))
 
     @mcp.tool
@@ -155,8 +166,8 @@ def register_my_data_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         key: str = "",
     ) -> MyDataChange:
         """Remove your own data: all your notes with an agent, a connected account,
-        a sign-in to a connection or a coding key. Use agent_id from list_agents for
-        notes; use the connection kind or sign-in key from list_my_data. For a coding
+        a sign-in to a connection or a coding key. For notes, pass an id from
+        list_my_data.memory_agents as agent_id; use its connection kind or sign-in key. For a coding
         key, pass key; an admin also passes agent_id for another person's key."""
         auth = await _auth(ctx)
         if kind == "memory":

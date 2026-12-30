@@ -207,3 +207,22 @@ def test_reader_scan_follows_imported_helpers_and_provider_store_calls() -> None
     assert not _direct_reader(
         ast.parse("from anthropic.types.beta.memory_stores import BetaManagedAgentsMemoryStore")
     )
+
+
+def test_forget_choice_surfaces_use_the_own_pointer_listing_not_the_agent_catalog() -> None:
+    surfaces = (
+        "packages/adapters/web/daimon/adapters/web/profile.py",
+        "packages/adapters/mcp/daimon/adapters/mcp/tools/my_data.py",
+    )
+    for rel in surfaces:
+        tree = ast.parse((ROOT / rel).read_text())
+        aliases = _imports(tree)
+        calls = {_name(node.func, aliases) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+        assert "daimon.core.profile.list_erasable_memory_agents" in calls, rel
+        assert not any(
+            name.startswith("daimon.core.defaults.ma_index.")
+            or name.startswith("daimon.adapters.mcp.tools.agents.")
+            or name.endswith(".agents.agents")
+            or name.endswith(".list_agents")
+            for name in (*aliases.values(), *calls)
+        ), f"forget choices must not come from the agent catalog: {rel}"

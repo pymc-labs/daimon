@@ -1,8 +1,8 @@
 {
   "description": [
     "Remove your own data: all your notes with an agent, a connected account,",
-    "a sign-in to a connection or a coding key. Use agent_id from list_agents for",
-    "notes; use the connection kind or sign-in key from list_my_data. For a coding",
+    "a sign-in to a connection or a coding key. For notes, pass an id from",
+    "list_my_data.memory_agents as agent_id; use its connection kind or sign-in key. For a coding",
     "key, pass key; an admin also passes agent_id for another person's key."
   ],
   "parameters": {
