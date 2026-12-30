@@ -1,17 +1,17 @@
 """Inventory named provider rules across production Python.
 
-Limits: a function passed as a value, a name looked up by string, and a refusal
-class taken from a variable or a caught error's type are outside this scan.
-A module-level builder reached through an object other than its imported module
-(for example, an instance or a table) is a function passed as a value.
+Limits: a name looked up by string, and a refusal class taken from a variable
+or a caught error's type are outside this scan.
 """
 
 from __future__ import annotations
 
 import ast
 import re
+import tokenize
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -26,6 +26,7 @@ class FixedCall:
     arguments: tuple[tuple[str, object], ...]
     branch: str | None = None
     in_test: bool = False
+    count: int = 1
 
 
 @dataclass(frozen=True)
@@ -856,7 +857,7 @@ _ADDED_RULES = {
         "current invoker authorization",
         dynamic_reasons="invoker_not_allowed or writers_none",
     ),
-    (CORE + "turn/output.py", "_again"): ProviderRule(
+    (CORE + "turn/output.py", "_refuse_repeated_output"): ProviderRule(
         "unrelated",
         "raises",
         "copy of a refusal already decided",
@@ -919,7 +920,7 @@ _ADDED_RULES = {
         "none; capability named by driver caller; preview uses the capability gate",
         driver_gate=("packages/mux/mux/contracts/admission.py", "admit"),
     ),
-    (DRIVERS + "selfhosted/events.py", "refusal"): ProviderRule(
+    (DRIVERS + "selfhosted/events.py", "refuse_missing_capabilities"): ProviderRule(
         "driver",
         "raises",
         "none; capability named by driver caller; preview uses the capability gate",
@@ -1079,9 +1080,10 @@ _EXTRA_RULES = {
         "packages/adapters/discord/daimon/adapters/discord/watch_access.py",
         "require_watch_thread_access",
     ): ProviderRule("runtime", "raises", "current watch owner, delivery, or turn state"),
-    ("packages/adapters/discord/daimon/adapters/discord/watch_delivery.py", "_pause"): ProviderRule(
-        "runtime", "raises", "current watch owner, delivery, or turn state"
-    ),
+    (
+        "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
+        "_refuse_watch_dm_access",
+    ): ProviderRule("runtime", "raises", "current watch owner, delivery, or turn state"),
     (
         "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
         "_watch_of",
@@ -1169,7 +1171,7 @@ _EXTRA_RULES = {
     ("packages/core/daimon/core/turn/openai_environment.py", "_create"): ProviderRule(
         "runtime", "raises", "current hosted environment preparation and provider response"
     ),
-    ("packages/core/daimon/core/turn/openai_environment.py", "_pending"): ProviderRule(
+    ("packages/core/daimon/core/turn/openai_environment.py", "_refuse_pending_setup"): ProviderRule(
         "runtime", "raises", "current hosted environment preparation and provider response"
     ),
     ("packages/core/daimon/core/turn/openai_environment.py", "_recorded_id"): ProviderRule(
@@ -1280,7 +1282,10 @@ _SITE_COUNTS = {
         "packages/adapters/discord/daimon/adapters/discord/watch_access.py",
         "require_watch_thread_access",
     ): (1, 0),
-    ("packages/adapters/discord/daimon/adapters/discord/watch_delivery.py", "_pause"): (1, 0),
+    (
+        "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
+        "_refuse_watch_dm_access",
+    ): (1, 0),
     ("packages/adapters/discord/daimon/adapters/discord/watch_delivery.py", "_watch_of"): (1, 0),
     ("packages/adapters/discord/daimon/adapters/discord/watch_delivery.py", "deliver_dm_report"): (
         1,
@@ -1435,7 +1440,7 @@ _SITE_COUNTS = {
     ),
     ("packages/core/daimon/core/turn/openai_deployment.py", "load_deployment"): (2, 0),
     ("packages/core/daimon/core/turn/openai_environment.py", "_create"): (2, 0),
-    ("packages/core/daimon/core/turn/openai_environment.py", "_pending"): (1, 0),
+    ("packages/core/daimon/core/turn/openai_environment.py", "_refuse_pending_setup"): (1, 0),
     ("packages/core/daimon/core/turn/openai_environment.py", "_recorded_id"): (1, 0),
     ("packages/core/daimon/core/turn/openai_environment.py", "_reread"): (1, 0),
     ("packages/core/daimon/core/turn/openai_environment.py", "tenant_environment"): (2, 0),
@@ -1445,7 +1450,7 @@ _SITE_COUNTS = {
     ("packages/core/daimon/core/turn/openai_host.py", "prepare_openai"): (2, 0),
     ("packages/core/daimon/core/turn/openai_host.py", "runtime_for"): (3, 0),
     ("packages/core/daimon/core/turn/output.py", "OutputAuthorization.check"): (1, 0),
-    ("packages/core/daimon/core/turn/output.py", "_again"): (2, 1),
+    ("packages/core/daimon/core/turn/output.py", "_refuse_repeated_output"): (2, 1),
     ("packages/core/daimon/core/turn/output.py", "audience_output_check.check"): (2, 0),
     ("packages/core/daimon/core/turn/output.py", "audience_output_check.check.check_space"): (1, 0),
     ("packages/core/daimon/core/turn/prepare.py", "_shared_thread"): (1, 0),
@@ -1623,7 +1628,7 @@ _SITE_COUNTS = {
     ("packages/mux/mux/drivers/selfhosted/__init__.py", "SelfHostedDriver.skills"): (1, 0),
     ("packages/mux/mux/drivers/selfhosted/context.py", "Context.missing_capability_error"): (1, 0),
     ("packages/mux/mux/drivers/selfhosted/events.py", "agent_tool_policy"): (5, 0),
-    ("packages/mux/mux/drivers/selfhosted/events.py", "refusal"): (1, 0),
+    ("packages/mux/mux/drivers/selfhosted/events.py", "refuse_missing_capabilities"): (1, 0),
 }
 
 # Counts are copied into each function row; mixed rows keep their labelled entries.
@@ -1708,6 +1713,8 @@ def _refusal_call(call: ast.Call) -> tuple[str, str | None, bool] | None:
     if reason is None and call.args:
         reason = call.args[0]
     if reason is None:
+        if any(kw.arg is None for kw in call.keywords):
+            return name, "**kwargs", True
         return None
     if isinstance(reason, ast.Constant):
         return name, str(reason.value), False
@@ -1717,28 +1724,6 @@ def _refusal_call(call: ast.Call) -> tuple[str, str | None, bool] | None:
 def _driver_package(path: str) -> str | None:
     match = re.search(r"^packages/mux/mux/drivers/([^/]+)/", path)
     return match.group(1) if match else None
-
-
-def _module_name(path: str) -> str:
-    parts = Path(path).with_suffix("").parts
-    if parts[0] == "packages":
-        start = 3 if parts[1] == "adapters" else 2
-    elif "src" in parts:
-        start = parts.index("src") + 1
-    else:
-        start = 0
-    module = parts[start:]
-    return ".".join(module[:-1] if module[-1] == "__init__" else module)
-
-
-def _from_module(path: str, node: ast.ImportFrom) -> str:
-    if not node.level:
-        return node.module or ""
-    current = _module_name(path).split(".")
-    package = current if Path(path).stem == "__init__" else current[:-1]
-    base = package[: len(package) - node.level + 1]
-    suffix = node.module.split(".") if node.module else []
-    return ".".join([*base, *suffix])
 
 
 REFUSAL_CLASSES = frozenset({"AdmissionDenied", "BackendUnsupported", "UnsupportedCapability"})
@@ -1764,8 +1749,7 @@ class ClosedScan:
     driver_builder_calls: int
     calls: list[RuleCall]
     fixed_violations: list[FormUse]
-    method_name_violations: list[FormUse]
-    method_attribute_counts: Counter[str]
+    word_violations: list[FormUse]
 
 
 def _tree_locations(
@@ -1799,14 +1783,20 @@ def _tree_locations(
     return parents, scopes
 
 
-def _closed_scan(root: Path = ROOT) -> ClosedScan:
-    """Classify references by spelling. Unknown uses fail the contract below."""
-    trees: list[tuple[str, ast.AST, dict[ast.AST, ast.AST], dict[ast.AST, str], set[ast.AST]]] = []
+def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> ClosedScan:
+    """Find refusal sites and builder words without resolving Python bindings."""
+    trees: list[
+        tuple[str, str, ast.AST, dict[ast.AST, ast.AST], dict[ast.AST, str], set[ast.AST]]
+    ] = []
     functions: dict[tuple[str, str], ast.FunctionDef | ast.AsyncFunctionDef] = {}
     candidates: dict[tuple[str, str], set[str]] = {}
-    for source in _production_python(root):
-        path = source.relative_to(root).as_posix()
-        tree = ast.parse(source.read_text())
+    sources = {
+        source.relative_to(root).as_posix(): source.read_text()
+        for source in _production_python(root)
+    }
+    sources.update(additions or {})
+    for path, source in sources.items():
+        tree = ast.parse(source)
         parents, scopes = _tree_locations(path, tree, functions, candidates)
         exempt: set[ast.AST] = set()
         for node in ast.walk(tree):
@@ -1828,61 +1818,7 @@ def _closed_scan(root: Path = ROOT) -> ClosedScan:
                 annotation = node.args[1]
             if annotation is not None:
                 exempt.update(ast.walk(annotation))
-        trees.append((path, tree, parents, scopes, exempt))
-
-    function_parents: dict[tuple[str, str], ast.AST | None] = {}
-    for path, tree, parents, scopes, _ in trees:
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                function_parents[path, scopes[node]] = parents.get(node)
-
-    imported_names: dict[str, set[str]] = defaultdict(set)
-    imported_modules: dict[str, set[str]] = defaultdict(set)
-    imports: list[tuple[str, str, ast.Import | ast.ImportFrom, str]] = []
-    for path, tree, _, scopes, _ in trees:
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                module = _from_module(path, node)
-                imports.append((path, scopes[node], node, module))
-                for alias in node.names:
-                    if alias.name != "*":
-                        imported_names[path].add(alias.name)
-                        imported_modules[path].add(f"{module}.{alias.name}")
-            elif isinstance(node, ast.Import):
-                imports.append((path, scopes[node], node, ""))
-                for alias in node.names:
-                    imported_names[path].add(alias.name.split(".", 1)[0])
-                    imported_modules[path].add(alias.name)
-
-    def builder_scope(
-        current: set[tuple[str, str]],
-    ) -> tuple[set[str], dict[str, set[str]], dict[str, set[str]]]:
-        methods = {
-            name.rsplit(".", 1)[-1]
-            for path, name in current
-            if isinstance(function_parents.get((path, name)), ast.ClassDef)
-        }
-        modules: dict[str, set[str]] = defaultdict(set)
-        local_names: dict[str, set[str]] = defaultdict(set)
-        for path, name in current:
-            local_names[path].add(name.rsplit(".", 1)[-1])
-            if "." not in name:
-                modules[name].add(_module_name(path))
-        return methods, modules, local_names
-
-    def builder_name_counts(
-        path: str,
-        node: ast.AST,
-        name: str,
-        methods: set[str],
-        modules: dict[str, set[str]],
-        local_names: dict[str, set[str]],
-    ) -> bool:
-        if isinstance(node, ast.Name):
-            return name in local_names[path] or name in imported_names[path]
-        if isinstance(node, ast.Attribute):
-            return name in methods or bool(modules.get(name, set()) & imported_modules[path])
-        return False
+        trees.append((path, source, tree, parents, scopes, exempt))
 
     for key in SWITCH_EXPORTS:
         if key in functions:
@@ -1895,32 +1831,26 @@ def _closed_scan(root: Path = ROOT) -> ClosedScan:
         if key in functions:
             candidates.setdefault(key, set()).add("named question")
 
-    # A returned construction starts the builder set. A direct returned builder
-    # call grows it until no more names appear. Existing assigned returns are
-    # explicit exceptions below, never inferred from an arbitrary reference.
     calls = [
         (path, node, parents, scopes)
-        for path, tree, parents, scopes, _ in trees
+        for path, _, tree, parents, scopes, _ in trees
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
     ]
-    builders: set[tuple[str, str]] = set()
-    for path, call, parents, scopes in calls:
-        name = _last_identifier(call.func)
-        parent = parents.get(call)
-        if name in REFUSAL_CLASSES and isinstance(parent, ast.Return) and parent.value is call:
-            builders.add((path, scopes[call]))
+    builders: set[tuple[str, str]] = {
+        (path, scopes[call])
+        for path, call, parents, scopes in calls
+        if _last_identifier(call.func) in REFUSAL_CLASSES
+        and isinstance(parent := parents.get(call), ast.Return)
+        and parent.value is call
+    }
     builders.update(_ASSIGNED_RETURN_BUILDERS & functions.keys())
     while True:
-        names = {name.rsplit(".", 1)[-1] for _, name in builders}
-        methods, modules, local_names = builder_scope(builders)
+        builder_names = {function.rsplit(".", 1)[-1] for _, function in builders}
         added = {
             (path, scopes[call])
             for path, call, parents, scopes in calls
-            if _last_identifier(call.func) in names
-            and builder_name_counts(
-                path, call.func, _last_identifier(call.func) or "", methods, modules, local_names
-            )
+            if _last_identifier(call.func) in builder_names
             and isinstance(parent := parents.get(call), ast.Return)
             and parent.value is call
         } - builders
@@ -1928,63 +1858,90 @@ def _closed_scan(root: Path = ROOT) -> ClosedScan:
             break
         builders.update(added)
 
-    builder_names = {name.rsplit(".", 1)[-1] for _, name in builders}
-    methods, modules, local_names = builder_scope(builders)
-    method_name_violations: list[FormUse] = []
-    method_attribute_counts: Counter[str] = Counter()
-    for path, tree, parents, scopes, _ in trees:
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in methods:
-                if (path, scopes[node]) not in builders:
-                    method_name_violations.append(
-                        FormUse(path, scopes[node], node.name, "unrelated method name", node.lineno)
-                    )
-            elif isinstance(node, ast.Attribute) and node.attr in methods:
-                method_attribute_counts[node.attr] += 1
-                parent = parents.get(node)
-                if not isinstance(parent, ast.Call) or parent.func is not node:
-                    method_name_violations.append(
-                        FormUse(
-                            path, scopes[node], node.attr, "unrelated attribute form", node.lineno
-                        )
-                    )
-    driver_names = {
-        name.rsplit(".", 1)[-1] for path, name in builders if _driver_package(path) is not None
-    }
-    driver_packages = {
-        name: {
-            _driver_package(path)
-            for path, function in builders
-            if function.endswith(name) and _driver_package(path)
-        }
-        for name in driver_names
-    }
-    interesting = REFUSAL_CLASSES | builder_names
+    for key in builders:
+        candidates.setdefault(key, set()).add("builder")
+    builder_names = {function.rsplit(".", 1)[-1] for _, function in builders}
+    driver_packages: dict[str, set[str]] = defaultdict(set)
+    for path, function in builders:
+        package = _driver_package(path)
+        if package is not None:
+            driver_packages[function.rsplit(".", 1)[-1]].add(package)
+
     sites: list[RefusalSite] = []
     forms: Counter[tuple[str, str, str, str]] = Counter()
     form_lines: dict[tuple[str, str, str, str], list[int]] = defaultdict(list)
+    word_violations: list[FormUse] = []
+    driver_calls = 0
 
     def record_form(path: str, function: str, name: str, form: str, line: int) -> None:
         key = path, function, name, form
         forms[key] += 1
         form_lines[key].append(line)
 
-    driver_calls = 0
-    for path, tree, parents, scopes, exempt in trees:
+    for path, source, tree, parents, scopes, exempt in trees:
+        tokens = [
+            token
+            for token in tokenize.generate_tokens(StringIO(source).readline)
+            if token.type == tokenize.NAME and token.string in builder_names
+        ]
+        allowed_words: set[tuple[int, int, str]] = set()
+        direct_without_row: set[tuple[int, int, str]] = set()
+        call_words: set[tuple[int, int, str]] = set()
+        aliased_words: set[tuple[int, int, str]] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if (path, scopes[node]) in builders:
+                    definition = next(
+                        (
+                            token
+                            for token in tokens
+                            if token.start[0] == node.lineno
+                            and token.start[1] > node.col_offset
+                            and token.string == node.name
+                        ),
+                        None,
+                    )
+                    assert definition is not None, (
+                        f"builder definition token missing: {path}:{node.lineno}"
+                    )
+                    allowed_words.add((*definition.start, definition.string))
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for token in tokens:
+                    position = (*token.start, token.string)
+                    if (
+                        token.string in driver_packages
+                        and _driver_package(path) not in driver_packages[token.string]
+                    ):
+                        continue
+                    if isinstance(node, ast.ImportFrom) and (
+                        (node.lineno, node.col_offset)
+                        <= token.start
+                        < (node.names[0].lineno, node.names[0].col_offset)
+                    ):
+                        allowed_words.add(position)
+                    for alias in node.names:
+                        if (
+                            (alias.lineno, alias.col_offset)
+                            <= token.start
+                            < (
+                                alias.end_lineno,
+                                alias.end_col_offset,
+                            )
+                        ):
+                            if alias.asname is None:
+                                allowed_words.add(position)
+                            else:
+                                aliased_words.add(position)
         for node in ast.walk(tree):
             if isinstance(node, ast.alias):
                 name = node.name.rsplit(".", 1)[-1]
-                if name in interesting and node.asname not in {None, name}:
+                if name in REFUSAL_CLASSES and node.asname not in {None, name}:
                     record_form(path, scopes[node], name, "alias", node.lineno)
                 continue
-            if not isinstance(node, (ast.Name, ast.Attribute)):
+            if not isinstance(node, (ast.Name, ast.Attribute)) or node in exempt:
                 continue
             name = _last_identifier(node)
-            if name not in interesting or node in exempt:
-                continue
-            if name not in REFUSAL_CLASSES and not builder_name_counts(
-                path, node, name or "", methods, modules, local_names
-            ):
+            if name not in REFUSAL_CLASSES:
                 continue
             function = scopes[node]
             parent = parents.get(node)
@@ -1992,56 +1949,80 @@ def _closed_scan(root: Path = ROOT) -> ClosedScan:
                 outer = parents.get(parent)
                 direct_raise = isinstance(outer, ast.Raise) and outer.exc is parent
                 direct_return = isinstance(outer, ast.Return) and outer.value is parent
-                if name in REFUSAL_CLASSES:
-                    refusal = _refusal_call(parent)
-                    reason = refusal[1] if refusal is not None else None
-                    nonliteral = refusal[2] if refusal is not None else False
-                    sites.append(
-                        RefusalSite(
-                            path, function, name, reason, nonliteral, direct_raise, direct_return
-                        )
+                refusal = _refusal_call(parent)
+                reason = refusal[1] if refusal is not None else None
+                nonliteral = refusal[2] if refusal is not None else False
+                sites.append(
+                    RefusalSite(
+                        path, function, name, reason, nonliteral, direct_raise, direct_return
                     )
-                    candidates.setdefault((path, function), set()).add("refusal")
-                if name in driver_names and _driver_package(path) in driver_packages[name]:
-                    driver_calls += 1
-                    continue
-                if name in driver_names:
-                    record_form(path, function, name, "driver builder outside package", node.lineno)
-                    continue
-                if direct_raise or direct_return:
-                    if name not in REFUSAL_CLASSES:
-                        sites.append(
-                            RefusalSite(
-                                path, function, name, None, False, direct_raise, direct_return
-                            )
-                        )
-                        candidates.setdefault((path, function), set()).add("refusal")
-                else:
+                )
+                candidates.setdefault((path, function), set()).add("refusal")
+                if not (direct_raise or direct_return):
                     record_form(path, function, name, "indirect call", node.lineno)
             else:
                 record_form(
                     path, function, name, type(parent).__name__ if parent else "module", node.lineno
                 )
-    defining_modules = {module for choices in modules.values() for module in choices}
-    for path, function, node, module in imports:
-        if isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                if alias.name == "*" and module in defining_modules:
-                    record_form(
-                        path, function, module, "star import of builder module", node.lineno
-                    )
-                elif alias.asname and f"{module}.{alias.name}" in defining_modules:
-                    record_form(
-                        path,
-                        function,
-                        f"{module}.{alias.name}",
-                        "builder module alias",
-                        node.lineno,
-                    )
-        else:
-            for alias in node.names:
-                if alias.asname and alias.name in defining_modules:
-                    record_form(path, function, alias.name, "builder module alias", node.lineno)
+
+        for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+            name = _last_identifier(call.func)
+            if name not in builder_names:
+                continue
+            func = call.func
+            assert func.end_lineno is not None and func.end_col_offset is not None
+            position = (func.end_lineno, func.end_col_offset - len(name), name)
+            call_words.add(position)
+            parent = parents.get(call)
+            direct_raise = isinstance(parent, ast.Raise) and parent.exc is call
+            direct_return = isinstance(parent, ast.Return) and parent.value is call
+            function = scopes[call]
+            if not (direct_raise or direct_return):
+                continue
+            if name in driver_packages and _driver_package(path) in driver_packages[name]:
+                allowed_words.add(position)
+                driver_calls += 1
+            elif name in driver_packages:
+                continue
+            elif (path, function) in PROVIDER_RULES:
+                allowed_words.add(position)
+                sites.append(
+                    RefusalSite(path, function, name, None, False, direct_raise, direct_return)
+                )
+                candidates.setdefault((path, function), set()).add("refusal")
+            else:
+                direct_without_row.add(position)
+                sites.append(
+                    RefusalSite(path, function, name, None, False, direct_raise, direct_return)
+                )
+                candidates.setdefault((path, function), set()).add("refusal")
+
+        for token in tokens:
+            position = (*token.start, token.string)
+            if position in allowed_words:
+                continue
+            name = token.string
+            enclosing = [
+                (qualified, node)
+                for (file, qualified), node in functions.items()
+                if file == path
+                and (node.lineno, node.col_offset) <= token.start
+                and token.start <= (node.end_lineno, node.end_col_offset)
+            ]
+            function = max(enclosing, key=lambda item: len(item[0]), default=("", None))[0]
+            if position in direct_without_row:
+                form = "builder call needs row"
+            elif name in driver_packages and _driver_package(path) not in driver_packages[name]:
+                form = "driver builder outside package"
+            elif position in aliased_words:
+                form = "alias"
+            elif position in call_words:
+                form = "indirect call"
+            else:
+                form = "word outside direct form"
+            record_form(path, function, name, form, token.start[0])
+            word_violations.append(FormUse(path, function, name, form, token.start[0]))
+
     fixed_names = {
         name.rsplit(".", 1)[-1] for (_, name), row in PROVIDER_RULES.items() if row.fixed_calls
     }
@@ -2061,7 +2042,7 @@ def _closed_scan(root: Path = ROOT) -> ClosedScan:
         for call in recorded_calls
         if call.name in fixed_names and not isinstance(call.call.func, ast.Name)
     ]
-    for path, tree, _, scopes, _ in trees:
+    for path, _, tree, _, scopes, _ in trees:
         for node in ast.walk(tree):
             if isinstance(node, ast.alias) and node.name in fixed_names and node.asname:
                 fixed_violations.append(
@@ -2077,8 +2058,7 @@ def _closed_scan(root: Path = ROOT) -> ClosedScan:
         driver_calls,
         recorded_calls,
         fixed_violations,
-        method_name_violations,
-        method_attribute_counts,
+        word_violations,
     )
 
 
@@ -2092,13 +2072,12 @@ def _last_identifier(node: ast.AST) -> str | None:
 
 # Existing assigned-then-return builders. The reference forms themselves are
 # recorded with file, function, form, count, and reason in _KNOWN_OTHER_FORMS.
-_ASSIGNED_RETURN_BUILDERS = {(CORE + "turn/output.py", "_again")}
+_ASSIGNED_RETURN_BUILDERS = {(CORE + "turn/output.py", "_refuse_repeated_output")}
 
 
 _KNOWN_OTHER_FORMS_TEXT = """\
-packages/adapters/discord/daimon/adapters/discord/watch_delivery.py|deliver_dm_report|_pause|indirect call|1|watch_delivery.py:174: awaits the local refusal builder before raising it
-packages/adapters/discord/daimon/adapters/discord/watch_delivery.py|deliver_dm_report.guild_id|_pause|indirect call|2|watch_delivery.py:118,137: awaits the local refusal builder before raising it
-packages/adapters/mcp/daimon/adapters/mcp/server.py|create_mcp_app|refusal|Call|1|server.py:914: imported connection helper shares the driver builder's name
+packages/adapters/discord/daimon/adapters/discord/watch_delivery.py|deliver_dm_report|_refuse_watch_dm_access|indirect call|1|watch_delivery.py:176: awaits the local refusal builder before raising it
+packages/adapters/discord/daimon/adapters/discord/watch_delivery.py|deliver_dm_report.guild_id|_refuse_watch_dm_access|indirect call|2|watch_delivery.py:118,139: awaits the local refusal builder before raising it
 packages/adapters/slack/daimon/adapters/slack/watch_access.py|require_watch_post_access|pause_for_lost_access|indirect call|1|watch_access.py:64: awaits the imported refusal builder before raising it
 packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._require_watch_owner|pause_for_lost_access|indirect call|1|app.py:2574: awaits the imported refusal builder before raising it
 packages/adapters/web/daimon/adapters/web/turns.py||AdmissionDenied|Tuple|1|turns.py:132: stores a refusal class in the existing caught-error tuple
@@ -2106,7 +2085,7 @@ packages/adapters/web/daimon/adapters/web/turns.py|WebTurns._admitted|AdmissionD
 packages/core/daimon/core/channel_backend.py|backend_refusal_causes|AdmissionDenied|Dict|1|channel_backend.py:1263: existing refusal class to cause mapping
 packages/core/daimon/core/channel_backend.py|backend_refusal_causes|BackendUnsupported|Dict|1|channel_backend.py:1264: existing refusal class to cause mapping
 packages/core/daimon/core/channel_backend.py|backend_refusal_causes|UnsupportedCapability|Dict|1|channel_backend.py:1266: existing refusal class to cause mapping
-packages/core/daimon/core/turn/output.py|_again|AdmissionDenied|indirect call|1|output.py:62: existing assign then return refusal builder
+packages/core/daimon/core/turn/output.py|_refuse_repeated_output|AdmissionDenied|indirect call|1|output.py:62: existing assign then return refusal builder
 packages/core/daimon/core/turn/termination.py|termination_reason|AdmissionDenied|MatchClass|1|termination.py:246: matches a caught refusal class
 """
 
@@ -2140,9 +2119,39 @@ def _assert_known_forms(
     known: dict[tuple[str, str, str, str], tuple[int, str]],
 ) -> None:
     expected = Counter({key: count for key, (count, _) in known.items()})
-    assert scan.other_forms == expected, (
-        f"use a direct form: new={scan.other_forms - expected}; stale={expected - scan.other_forms}"
+    new_builder_counts = Counter(
+        name.rsplit(".", 1)[-1] for key, name in scan.builders if (key, name) not in PROVIDER_RULES
     )
+    new_builders = set(new_builder_counts)
+    existing_builders = {
+        name.rsplit(".", 1)[-1] for key, name in scan.builders if (key, name) in PROVIDER_RULES
+    }
+    repeated = {name for name, count in new_builder_counts.items() if count > 1}
+    assert not (repeated | (new_builders & existing_builders)), (
+        "give this builder a name nothing else uses: "
+        f"{repeated | (new_builders & existing_builders)}"
+    )
+    collisions = [
+        use
+        for use in scan.word_violations
+        if use.name in new_builders and use.form == "word outside direct form"
+    ]
+    assert not collisions, (
+        f"give this builder a name nothing else uses: {collisions[:5]} ({len(collisions)} uses)"
+    )
+    new = scan.other_forms - expected
+    stale = expected - scan.other_forms
+    if new or stale:
+        forms = {key[3] for key in new}
+        if "driver builder outside package" in forms:
+            fix = "keep the driver builder inside its package"
+        elif "alias" in forms:
+            fix = "remove the alias and use a plain import"
+        elif "builder call needs row" in forms:
+            fix = "add a row for the direct builder call"
+        else:
+            fix = "use a direct form"
+        raise AssertionError(f"{fix}: new={new}; stale={stale}")
     for (path, function, name, form), (_, reason) in known.items():
         lines = scan.form_lines[path, function, name, form]
         assert f"{Path(path).name}:{min(lines)}" in reason, (
@@ -2156,7 +2165,25 @@ def _assert_site_counts(scan: ClosedScan, expected: dict[tuple[str, str], tuple[
         counts = actual[site.path, site.function]
         counts[0] += 1
         counts[1] += site.nonliteral
-    assert {key: tuple(value) for key, value in actual.items()} == expected
+    assert {key: tuple(value) for key, value in actual.items()} == expected, (
+        "add a row or update its exact site count"
+    )
+
+
+def _assert_fixed_call_counts(scan: ClosedScan) -> None:
+    for (_, name), row in PROVIDER_RULES.items():
+        if not row.fixed_calls:
+            continue
+        short = name.rsplit(".", 1)[-1]
+        actual = Counter(
+            (call.path, call.function)
+            for call in scan.calls
+            if call.name == short and call.expression == short
+        )
+        listed: Counter[tuple[str, str]] = Counter()
+        for fixed in row.fixed_calls:
+            listed[fixed.path, fixed.function] += fixed.count
+        assert actual == listed, f"fixed call count changed for {name}: {actual} != {listed}"
 
 
 def _assigned_return_shape(function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -2231,12 +2258,6 @@ def test_provider_rule_inventory_matches_product() -> None:
     assert not _missing_export_rows(SWITCH_EXPORTS, PROVIDER_RULES)
     _assert_known_forms(scan, _KNOWN_OTHER_FORMS)
     assert not scan.fixed_violations, f"use a direct form: {scan.fixed_violations}"
-    assert not scan.method_name_violations, (
-        f"use a direct form: method builder name collision: {scan.method_name_violations}"
-    )
-    assert scan.method_attribute_counts == {"missing_capability_error": 106}, (
-        f"method builder name use changed: {scan.method_attribute_counts}"
-    )
     _assert_site_counts(scan, _SITE_COUNTS)
     driver_builders = {key for key in scan.builders if _driver_package(key[0]) is not None}
     for key, row in PROVIDER_RULES.items():
@@ -2317,15 +2338,7 @@ def test_provider_rule_inventory_matches_product() -> None:
                 for call in ast.walk(site)
                 if isinstance(call, ast.Call)
             ), f"{fixed.path}:{fixed.function} no longer asks {name} with {fixed.arguments}"
-        if row.fixed_calls:
-            actual_callers = {
-                (call.path, call.function)
-                for call in scan.calls
-                if call.name == name.rsplit(".", 1)[-1]
-                and call.expression == name.rsplit(".", 1)[-1]
-            }
-            listed_callers = {(fixed.path, fixed.function) for fixed in row.fixed_calls}
-            assert actual_callers == listed_callers, f"{path}:{name} lost a live caller"
+    _assert_fixed_call_counts(scan)
 
 
 def _call_has_fixed_arguments(
@@ -2848,7 +2861,7 @@ def test_scan_follows_driver_builder_outside_its_package(tmp_path: Path) -> None
     assert (
         scan.other_forms[caller_path, "outside", "refusal", "driver builder outside package"] == 1
     )
-    with pytest.raises(AssertionError, match="use a direct form"):
+    with pytest.raises(AssertionError, match="keep the driver builder inside its package"):
         _assert_known_forms(scan, {})
 
 
@@ -2870,22 +2883,22 @@ def test_driver_builder_attribute_outside_its_package_fails(tmp_path: Path) -> N
         ]
         == 1
     )
-    with pytest.raises(AssertionError, match="use a direct form"):
+    with pytest.raises(AssertionError, match="keep the driver builder inside its package"):
         _assert_known_forms(scan, {})
 
 
-def test_unbound_bare_builder_name_does_not_count(tmp_path: Path) -> None:
+def test_builder_word_counts_without_an_import(tmp_path: Path) -> None:
     builder = tmp_path / CORE / "builder.py"
     builder.parent.mkdir(parents=True)
     builder.write_text("def refusal():\n    return AdmissionDenied(reason='backend_unsupported')\n")
     caller_path = CORE + "unbound.py"
     (tmp_path / caller_path).write_text("def other():\n    raise refusal()\n")
     scan = _closed_scan(tmp_path)
-    assert (caller_path, "other") not in scan.candidates
-    assert not scan.other_forms
+    assert (caller_path, "other") in scan.candidates
+    assert scan.other_forms[caller_path, "other", "refusal", "builder call needs row"] == 1
 
 
-def test_import_from_reexport_binds_bare_builder_name(tmp_path: Path) -> None:
+def test_builder_word_counts_with_a_plain_import(tmp_path: Path) -> None:
     builder = tmp_path / CORE / "builder.py"
     builder.parent.mkdir(parents=True)
     builder.write_text("def refusal():\n    return AdmissionDenied(reason='backend_unsupported')\n")
@@ -2898,7 +2911,9 @@ def test_import_from_reexport_binds_bare_builder_name(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("imported", [True, False])
-def test_module_builder_attribute_needs_module_import(tmp_path: Path, imported: bool) -> None:
+def test_builder_attribute_counts_with_or_without_module_import(
+    tmp_path: Path, imported: bool
+) -> None:
     builder = tmp_path / CORE / "builder.py"
     builder.parent.mkdir(parents=True)
     builder.write_text("def refusal():\n    return AdmissionDenied(reason='backend_unsupported')\n")
@@ -2906,29 +2921,51 @@ def test_module_builder_attribute_needs_module_import(tmp_path: Path, imported: 
     source = "import daimon.core.builder\n" if imported else ""
     (tmp_path / caller_path).write_text(source + "def other(mod):\n    raise mod.refusal()\n")
     scan = _closed_scan(tmp_path)
-    assert ((caller_path, "other") in scan.candidates) is imported
+    assert (caller_path, "other") in scan.candidates
+    assert scan.other_forms[caller_path, "other", "refusal", "builder call needs row"] == 1
 
 
 @pytest.mark.parametrize(
     "source",
     [
-        "from daimon.core.builder import *\n",
-        "import daimon.core.builder as renamed\n",
-        "from daimon.core import builder as renamed\n",
+        "from daimon.core.builder import refusal as renamed\n",
+        "from unrelated import refusal as renamed\n",
     ],
 )
-def test_builder_module_star_or_alias_import_fails(tmp_path: Path, source: str) -> None:
+def test_builder_name_alias_import_fails(tmp_path: Path, source: str) -> None:
     builder = tmp_path / CORE / "builder.py"
     builder.parent.mkdir(parents=True)
     builder.write_text("def refusal():\n    return AdmissionDenied(reason='backend_unsupported')\n")
     caller = tmp_path / CORE / "caller.py"
     caller.write_text(source)
     scan = _closed_scan(tmp_path)
-    with pytest.raises(AssertionError, match="use a direct form"):
+    with pytest.raises(AssertionError, match="remove the alias"):
         _assert_known_forms(scan, {})
 
 
-def test_unrelated_same_name_function_does_not_bind_builder(tmp_path: Path) -> None:
+def test_plain_builder_import_survives_another_aliased_import(tmp_path: Path) -> None:
+    builder = tmp_path / CORE / "builder.py"
+    builder.parent.mkdir(parents=True)
+    builder.write_text(
+        "def refuse_one():\n    return AdmissionDenied(reason='backend_unsupported')\n"
+    )
+    caller = tmp_path / CORE / "caller.py"
+    caller.write_text("from elsewhere import refuse_one, other as alias\n")
+    assert not _closed_scan(tmp_path).other_forms
+
+
+def test_builder_word_in_string_or_comment_is_not_a_name(tmp_path: Path) -> None:
+    builder = tmp_path / CORE / "builder.py"
+    builder.parent.mkdir(parents=True)
+    builder.write_text(
+        "def refuse_one():\n    return AdmissionDenied(reason='backend_unsupported')\n"
+    )
+    caller = tmp_path / CORE / "caller.py"
+    caller.write_text("# refuse_one\ntext = 'refuse_one'\n")
+    assert not _closed_scan(tmp_path).other_forms
+
+
+def test_unrelated_same_name_function_violates_word_rule(tmp_path: Path) -> None:
     builder = tmp_path / CORE / "builder.py"
     builder.parent.mkdir(parents=True)
     builder.write_text("def refusal():\n    return AdmissionDenied(reason='backend_unsupported')\n")
@@ -2937,7 +2974,9 @@ def test_unrelated_same_name_function_does_not_bind_builder(tmp_path: Path) -> N
         "def refusal():\n    return None\ndef other():\n    raise refusal()\n"
     )
     scan = _closed_scan(tmp_path)
-    assert (caller_path, "other") not in scan.candidates
+    assert (caller_path, "other") in scan.candidates
+    with pytest.raises(AssertionError, match="give this builder a name nothing else uses"):
+        _assert_known_forms(scan, {})
 
 
 def test_method_builder_name_collision_fails(tmp_path: Path) -> None:
@@ -2954,7 +2993,169 @@ def test_method_builder_name_collision_fails(tmp_path: Path) -> None:
         "class Other:\n    def missing_capability_error(self):\n        return None\n"
     )
     scan = _closed_scan(tmp_path)
-    assert scan.method_name_violations
+    with pytest.raises(AssertionError, match="keep the driver builder inside its package"):
+        _assert_known_forms(scan, {})
+
+
+@pytest.fixture(scope="module")
+def planted_word_scan() -> ClosedScan:
+    """One scan of the real tree with independent, in-memory counterexamples."""
+    fixed_path = CORE + "turn/run.py"
+    source = (ROOT / fixed_path).read_text()
+    function = next(
+        node
+        for name, node in _named_functions(ast.parse(source))
+        if name == "run_prepared_turn_impl.persisted"
+    )
+    first = function.body[0]
+    lines = source.splitlines(keepends=True)
+    lines.insert(
+        first.lineno - 1, " " * first.col_offset + "wake_profile_supported(None, 'planted')\n"
+    )
+    return _closed_scan(
+        ROOT,
+        {
+            DRIVERS + "selfhosted/planted_helper.py": (
+                "from mux.drivers.selfhosted.events import refuse_missing_capabilities\n"
+                "def wrap(parts, missing):\n"
+                "    error = refuse_missing_capabilities(parts, missing)\n"
+                "    return error\n"
+            ),
+            CORE + "planted_wrapper_caller.py": (
+                "from mux.drivers.selfhosted.planted_helper import wrap\n"
+                "def use():\n    raise wrap([], ['cap'])\n"
+            ),
+            CORE + "planted_reexport.py": (
+                "from mux.drivers.selfhosted import completions\n"
+                "def use():\n    raise completions.refuse_missing_capabilities([], ['cap'])\n"
+            ),
+            CORE + "planted_parent.py": (
+                "from daimon.core import turn\n"
+                "def _planted_return_backend_refusal():\n"
+                "    return turn.admission._backend_refusal(None, None, None)\n"
+            ),
+            CORE + "planted_alias.py": (
+                "from daimon.core.turn.admission import _backend_refusal as alias\n"
+            ),
+            CORE + "planted_value.py": "def use():\n    return consume(_backend_refusal)\n",
+            CORE + "planted_class.py": (
+                "class Holder:\n"
+                "    if True:\n"
+                "        def _refuse_branch(self):\n"
+                "            return AdmissionDenied(reason='backend_unsupported')\n"
+                "    def use(self):\n"
+                "        raise self._refuse_branch()\n"
+            ),
+            CORE + "planted_collision.py": (
+                "def fresh_refusal():\n"
+                "    return AdmissionDenied(reason='backend_unsupported')\n"
+                "def unrelated():\n"
+                "    fresh_refusal = object()\n"
+            ),
+            CORE
+            + "planted_kwargs.py": "def refuse(**kwargs):\n    raise AdmissionDenied(**kwargs)\n",
+            fixed_path: "".join(lines),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "path,function,name,form,fix",
+    [
+        (
+            DRIVERS + "selfhosted/planted_helper.py",
+            "wrap",
+            "refuse_missing_capabilities",
+            "indirect call",
+            "use a direct form",
+        ),
+        (
+            CORE + "planted_reexport.py",
+            "use",
+            "refuse_missing_capabilities",
+            "driver builder outside package",
+            "keep the driver builder inside its package",
+        ),
+        (
+            CORE + "planted_parent.py",
+            "_planted_return_backend_refusal",
+            "_backend_refusal",
+            "builder call needs row",
+            "add a row",
+        ),
+        (
+            CORE + "planted_alias.py",
+            "",
+            "_backend_refusal",
+            "alias",
+            "remove the alias",
+        ),
+        (
+            CORE + "planted_value.py",
+            "use",
+            "_backend_refusal",
+            "word outside direct form",
+            "use a direct form",
+        ),
+        (
+            CORE + "planted_class.py",
+            "Holder.use",
+            "_refuse_branch",
+            "builder call needs row",
+            "add a row",
+        ),
+        (
+            CORE + "planted_collision.py",
+            "unrelated",
+            "fresh_refusal",
+            "word outside direct form",
+            "give this builder a name nothing else uses",
+        ),
+    ],
+)
+def test_word_rule_rejects_in_memory_production_additions(
+    planted_word_scan: ClosedScan, path: str, function: str, name: str, form: str, fix: str
+) -> None:
+    scan = planted_word_scan
+    key = path, function, name, form
+    assert scan.other_forms[key] == 1
+    if path.endswith("planted_class.py"):
+        assert (path, "Holder._refuse_branch") in scan.builders
+    if path.endswith("planted_helper.py"):
+        assert (path, "wrap") not in scan.builders
+    focused = Counter({item: count for item, (count, _) in _KNOWN_OTHER_FORMS.items()})
+    focused[key] = scan.other_forms[key]
+    only_this_word = [
+        use for use in scan.word_violations if (use.path, use.function, use.name, use.form) == key
+    ]
+    with pytest.raises(AssertionError, match=fix):
+        _assert_known_forms(
+            replace(scan, other_forms=focused, word_violations=only_this_word), _KNOWN_OTHER_FORMS
+        )
+
+
+def test_fixed_call_count_rejects_a_third_call_in_memory(
+    planted_word_scan: ClosedScan,
+) -> None:
+    with pytest.raises(AssertionError, match="fixed call count changed"):
+        _assert_fixed_call_counts(planted_word_scan)
+
+
+def test_unpacked_refusal_reason_is_a_nonliteral_site_in_memory(
+    planted_word_scan: ClosedScan,
+) -> None:
+    path = CORE + "planted_kwargs.py"
+    site = next(
+        site for site in planted_word_scan.sites if (site.path, site.function) == (path, "refuse")
+    )
+    assert site.reason == "**kwargs" and site.nonliteral
+    relevant = [
+        site
+        for site in planted_word_scan.sites
+        if (site.path, site.function) in _SITE_COUNTS or site.path == path
+    ]
+    with pytest.raises(AssertionError, match="add a row or update its exact site count"):
+        _assert_site_counts(replace(planted_word_scan, sites=relevant), _SITE_COUNTS)
 
 
 def test_export_guard_finds_a_missing_row() -> None:
@@ -3042,7 +3243,8 @@ def test_direct_builders_reach_callers_to_a_fixpoint(tmp_path: Path) -> None:
     _assert_site_counts(
         scan, {(path, "make"): (1, 0), (path, "wrap"): (1, 0), (path, "use"): (1, 0)}
     )
-    assert not scan.other_forms
+    assert scan.other_forms[path, "wrap", "make", "builder call needs row"] == 1
+    assert scan.other_forms[path, "use", "wrap", "builder call needs row"] == 1
 
 
 @pytest.mark.parametrize(
@@ -3061,7 +3263,8 @@ def test_direct_builders_reach_callers_to_a_fixpoint(tmp_path: Path) -> None:
 )
 def test_new_indirect_forms_fail_closed(tmp_path: Path, source: str) -> None:
     scan = _planted_scan(tmp_path, source)
-    with pytest.raises(AssertionError, match="use a direct form"):
+    fix = "remove the alias" if source.startswith("from errors import") else "use a direct form"
+    with pytest.raises(AssertionError, match=fix):
         _assert_known_forms(scan, {})
 
 
