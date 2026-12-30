@@ -26,7 +26,7 @@ from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.turn_origin import render_turn_origin
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.ma_models import ma_agent, ma_agent_payload
-from daimon.testing.mcp_server import MCPTestServer
+from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
@@ -75,9 +75,7 @@ def _sessions_mcp_app(client: AsyncAnthropic, token: str, claims: dict[str, str]
     """Assemble a minimal FastMCP app with the sessions tool group registered
     behind the real auth + identity middleware pipeline."""
     mock_sessionmaker: async_sessionmaker[AsyncSession] = MagicMock()  # type: ignore[assignment]
-    mcp = MCPTestServer(
-        name="sessions-schema-test", auth=StaticTokenVerifier(tokens={token: claims})
-    )
+    mcp = FastMCP(name="sessions-schema-test", auth=StaticTokenVerifier(tokens={token: claims}))
     mcp.add_middleware(production_identity_middleware(mock_sessionmaker))
     register_sessions_tools(mcp, _runtime(client))
     return mcp.http_app()

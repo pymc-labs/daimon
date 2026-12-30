@@ -61,9 +61,8 @@ from daimon.testing.factories import (
     make_tenant,
     make_tenant_config,
 )
-from daimon.testing.mcp_server import MCPTestServer
 from daimon.testing.membership import FixtureMembershipResolver
-from fastmcp import Context
+from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -337,9 +336,7 @@ async def _verified_operator_identity(
             ttl_days=30,
         )
     middleware = production_identity_middleware(sessionmaker)
-    mcp = MCPTestServer(
-        name="identity", auth=DaimonJWTVerifier(secret=secret, sessionmaker=sessionmaker)
-    )
+    mcp = FastMCP(name="identity", auth=DaimonJWTVerifier(secret=secret, sessionmaker=sessionmaker))
     mcp.add_middleware(middleware)
     captured: list[AuthIdentity] = []
 

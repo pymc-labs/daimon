@@ -26,7 +26,6 @@ from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.domain import Role
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing.factories import make_tenant
-from daimon.testing.mcp_server import MCPTestServer
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken
@@ -87,7 +86,7 @@ class _World:
     def app(
         self, *, policy: ToolSafetyPolicy | None = ON, public_url: str | None = PUBLIC_URL
     ) -> FastMCP:
-        mcp = MCPTestServer(name="test")
+        mcp = FastMCP(name="test")
         mcp.add_middleware(
             production_identity_middleware(
                 self.sessionmaker, tool_safety=policy, public_url=public_url

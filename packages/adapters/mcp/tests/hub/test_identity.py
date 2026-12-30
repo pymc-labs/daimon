@@ -16,7 +16,6 @@ from daimon.adapters.mcp.hub.claims import (
 from daimon.adapters.mcp.hub.identity import HubIdentity, HubIdentityMiddleware, _hub_auth
 from daimon.core.hub_identity import HubTenant
 from daimon.testing.asgi import call_mcp_tool
-from daimon.testing.mcp_server import MCPTestServer
 from fastmcp import Context, FastMCP
 from fastmcp.server.auth.jwt_issuer import JWTIssuer
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
@@ -75,7 +74,7 @@ async def test_claims_stay_in_the_token_up_to_the_limit_and_the_token_verifies()
 
 
 def _app_with_tokens(tokens: dict[str, dict[str, object]]) -> FastMCP:
-    mcp = MCPTestServer(name="hub-test", auth=StaticTokenVerifier(tokens=tokens))
+    mcp = FastMCP(name="hub-test", auth=StaticTokenVerifier(tokens=tokens))
     mcp.add_middleware(HubIdentityMiddleware("slack"))
 
     @mcp.tool

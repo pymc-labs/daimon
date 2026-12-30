@@ -32,7 +32,6 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.scope import DeploymentDefault
-from daimon.testing.mcp_server import MCPTestServer
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -97,7 +96,7 @@ async def cli_token_app(
     async def fixture_agent_id_resolver(_ctx: object) -> str | None:
         return None
 
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=fixture_subject_resolver,
@@ -171,7 +170,7 @@ async def test_get_cli_token_gcloud_with_no_agent_id_in_jwt_raises_no_binding(
     async def fixture_agent_id_resolver(_ctx: object) -> str | None:
         return None  # JWT has no agent_id claim
 
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=fixture_subject_resolver,

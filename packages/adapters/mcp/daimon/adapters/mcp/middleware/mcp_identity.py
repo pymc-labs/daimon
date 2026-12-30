@@ -435,7 +435,12 @@ class IdentityMiddleware(Middleware):
 
     async def drain_audit(self) -> None:
         """Wait for tracked, timeout-bounded writes during orderly teardown."""
-        if pending := (*self._audit_tasks, *self._monitoring_tasks):
+        loop = asyncio.get_running_loop()
+        if pending := tuple(
+            task
+            for task in (*self._audit_tasks, *self._monitoring_tasks)
+            if task.get_loop() is loop
+        ):
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def _resolve_request(

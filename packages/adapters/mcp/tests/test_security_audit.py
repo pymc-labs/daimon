@@ -1,8 +1,12 @@
 import asyncio
 import uuid
+from threading import Event, Thread
 
 import pytest
-from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
+from daimon.adapters.mcp.middleware.mcp_identity import (
+    IdentityMiddleware,
+    drain_identity_writers,
+)
 from daimon.core.operation_policy import TargetFacts, decide_operation
 from daimon.core.stores.security_audit import list_events
 from daimon.testing import db as db_fixtures
@@ -120,6 +124,58 @@ async def test_database_drain_waits_for_identity_writer_from_any_server(
     async with pooled_sessionmaker() as session:
         rows = await list_events(session, tenant_id=tenant)
     assert any(row.tool_name == "probe" for row in rows)
+
+
+async def test_identity_writer_drain_skips_tasks_on_another_loop(committing_sessionmaker) -> None:
+    started = Event()
+    release = Event()
+    finished = Event()
+    errors: list[BaseException] = []
+
+    async def absent(_ctx):
+        return None
+
+    async def on_other_loop() -> None:
+        middleware = IdentityMiddleware(
+            subject_resolver=absent,
+            tenant_resolver=absent,
+            role_resolver=absent,
+            agent_id_resolver=absent,
+            is_admin_resolver=absent,
+            internal_resolver=absent,
+            sessionmaker=committing_sessionmaker,
+        )
+
+        async def write() -> None:
+            started.set()
+            await asyncio.to_thread(release.wait)
+            finished.set()
+
+        middleware._queue_monitoring("tool", write)  # pyright: ignore[reportPrivateUsage]
+        await asyncio.to_thread(release.wait)
+        await middleware.drain_audit()
+
+    def run_other_loop() -> None:
+        try:
+            asyncio.run(on_other_loop())
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = Thread(target=run_other_loop)
+    thread.start()
+    try:
+        await asyncio.to_thread(started.wait)
+        drain = asyncio.create_task(drain_identity_writers())
+        marker = asyncio.Event()
+        asyncio.get_running_loop().call_soon(marker.set)
+        await marker.wait()
+        assert drain.done(), "the session loop must not wait on another loop's writer"
+        await drain
+        assert not finished.is_set()
+    finally:
+        release.set()
+        await asyncio.to_thread(thread.join)
+    assert not errors
 
 
 def make_audited_server(sessionmaker, tenant, account):

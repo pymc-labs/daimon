@@ -38,7 +38,7 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import ops_events as store
 from daimon.core.stores import web_audit
 from daimon.testing.asgi import call_mcp_tool
-from daimon.testing.mcp_server import MCPTestServer
+from fastmcp import FastMCP
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -70,9 +70,7 @@ def _app(sessionmaker: async_sessionmaker[AsyncSession]) -> Any:
         ),
         deployment_default=DeploymentDefault(environment_name="default-env"),
     )
-    mcp = MCPTestServer(
-        name="ops", auth=DaimonJWTVerifier(secret=SECRET, sessionmaker=sessionmaker)
-    )
+    mcp = FastMCP(name="ops", auth=DaimonJWTVerifier(secret=SECRET, sessionmaker=sessionmaker))
     settings = MagicMock(discord=DiscordSettings(bot_token=SecretStr("test")))
     mcp.add_middleware(production_identity_middleware(sessionmaker, settings=settings))
     register_ops_issues_tools(mcp, runtime)
@@ -262,7 +260,7 @@ async def test_an_operator_token_stays_read_only(
 
 async def test_every_ops_issue_tool_is_admin_tagged_so_members_never_see_one() -> None:
     """`server.py` hides the `admin` tag; a bare tool would reach every agent's toolset."""
-    mcp = MCPTestServer(name="ops")
+    mcp = FastMCP(name="ops")
     register_ops_issues_tools(mcp, MagicMock(spec=McpRuntime))
 
     tools = await mcp.local_provider.list_tools()

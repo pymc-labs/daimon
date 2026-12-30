@@ -18,9 +18,9 @@ from daimon.core.stores.routines import create_routine
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
-from daimon.testing.mcp_server import MCPTestServer
 from daimon.testing.sim.discord import DiscordAPI
 from daimon.testing.sim.network import ProviderNetwork
+from fastmcp import FastMCP
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -134,7 +134,7 @@ async def test_tool_usage_from_chat_and_routine_credentials(
         _env_file=None,  # pyright: ignore[reportCallIssue]
     )
     async with AsyncAnthropic(api_key="offline") as anthropic:
-        mcp = MCPTestServer(
+        mcp = FastMCP(
             name="tool-usage", auth=DaimonJWTVerifier(secret=SECRET, sessionmaker=sessions)
         )
         mcp.add_middleware(production_identity_middleware(sessions, settings=settings))

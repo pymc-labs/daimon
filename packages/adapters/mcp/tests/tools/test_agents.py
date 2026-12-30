@@ -54,7 +54,7 @@ from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_agent_payload
-from daimon.testing.mcp_server import MCPTestServer
+from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import (
@@ -142,7 +142,7 @@ def _agents_mcp_app(
     """Assemble a minimal FastMCP app with the agents tool group registered
     behind the real auth + identity middleware pipeline."""
     mock_sessionmaker: async_sessionmaker[AsyncSession] = MagicMock()  # type: ignore[assignment]
-    mcp = MCPTestServer(name="agents-schema-test", auth=StaticTokenVerifier(tokens={token: claims}))
+    mcp = FastMCP(name="agents-schema-test", auth=StaticTokenVerifier(tokens={token: claims}))
     mcp.add_middleware(production_identity_middleware(mock_sessionmaker))
     register_agent_tools(mcp, _runtime(client, session_factory=session_factory))
     return mcp.http_app()

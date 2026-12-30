@@ -37,7 +37,6 @@ from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma import no_agents
 from daimon.testing.ma_models import ma_agent
-from daimon.testing.mcp_server import MCPTestServer
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken
@@ -72,7 +71,7 @@ class _Identity(Middleware):
 
 
 def _server(identity: AuthIdentity) -> FastMCP:
-    mcp = MCPTestServer("test")
+    mcp = FastMCP("test")
     mcp.calls = []  # pyright: ignore[reportAttributeAccessIssue]
 
     def register(name: str) -> None:
@@ -419,7 +418,7 @@ class _Agent:
         return _Session(tools)
 
     def app(self) -> FastMCP:
-        mcp = MCPTestServer(name="test")
+        mcp = FastMCP(name="test")
         mcp.add_middleware(production_identity_middleware(self.sessionmaker))
         # Tagged so an agent key's and an operator's narrowed views still hold them.
         tags = {"agent-chat", scope_tag("tenant:read")}

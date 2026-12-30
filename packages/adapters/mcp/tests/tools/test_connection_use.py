@@ -78,9 +78,8 @@ from daimon.core.turn_hold import TurnHold
 from daimon.testing.builders import new_routine, revision_of, set_routine_private
 from daimon.testing.connection_server import run_asks
 from daimon.testing.factories import make_account, make_dm_conversation
-from daimon.testing.mcp_server import MCPTestServer
 from daimon.testing.shared_helpers import door_settings
-from fastmcp import Client
+from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from mux.contracts.actions import UserToolConfirmation
@@ -205,7 +204,7 @@ class Scene:
             sessionmaker=self.sessions,
         )  # fmt: skip
         edge.attach_host_call_gate(HostCallGate(runtime, public_url=_URL))
-        mcp = MCPTestServer("test")
+        mcp = FastMCP("test")
         register_connection_use_tools(mcp, runtime)
         register_connection_chat_tools(mcp, runtime)
         register_connection_form_tools(mcp, runtime)
@@ -1943,7 +1942,7 @@ async def test_an_agent_and_a_coding_tool_get_the_same_tools_and_answers(scene: 
     drift. An app is told to change things with `make_change`, an agent what asks first."""
     await scene.turns.turn()
     await scene.allow()
-    mcp = MCPTestServer("test")
+    mcp = FastMCP("test")
     register_connection_use_tools(mcp, scene.turns.runtime)
     ours = {
         tool.name: tool.to_mcp_tool().model_dump(mode="json", by_alias=True, exclude_none=True)

@@ -22,7 +22,7 @@ from daimon.core.config import (
 from daimon.core.scope import DeploymentDefault
 from daimon.testing.asgi import call_mcp_tool, mcp_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
-from daimon.testing.mcp_server import MCPTestServer
+from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -96,7 +96,7 @@ async def test_register_channel_tools_registers_shared_names() -> None:
         settings=settings,
         deployment_default=DeploymentDefault(),
     )
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     register_channel_tools(mcp, runtime)
 
     tools = await mcp.list_tools()

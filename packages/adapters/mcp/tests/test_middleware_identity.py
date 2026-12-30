@@ -18,8 +18,7 @@ from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransfo
 from daimon.core.host_memory import HOST_MEMORY_TAG
 from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG, PINNED_HOST_TOOLS
 from daimon.testing.asgi import call_mcp_tool, mcp_session
-from daimon.testing.mcp_server import MCPTestServer
-from fastmcp import Client
+from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
@@ -51,7 +50,7 @@ def _make_narrowing_app(
     Uses StaticTokenVerifier so token claims are supplied directly without
     a real DB lookup (the middleware resolvers use get_access_token() claims).
     """
-    mcp = MCPTestServer(name="narrowing-test", auth=StaticTokenVerifier(tokens=token_map))
+    mcp = FastMCP(name="narrowing-test", auth=StaticTokenVerifier(tokens=token_map))
     mcp.add_middleware(production_identity_middleware(sessionmaker))
 
     @mcp.tool(tags={"agent-chat"})  # pyright: ignore[reportArgumentType]
@@ -92,7 +91,7 @@ async def test_identity_middleware_sets_auth_state_on_tool_call(
     async def fixture_agent_id_resolver(_ctx: object) -> str | None:
         return None
 
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=fixture_resolver,
@@ -151,7 +150,7 @@ async def test_identity_middleware_populates_platform_and_external_id_from_claim
     async def fixture_agent_id_resolver(_ctx: object) -> str | None:
         return None
 
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=fixture_subject_resolver,
@@ -201,7 +200,7 @@ async def test_identity_middleware_platform_external_id_none_when_claims_absent(
     async def fixture_agent_id_resolver(_ctx: object) -> str | None:
         return None
 
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=fixture_subject_resolver,
@@ -255,7 +254,7 @@ async def test_identity_middleware_rejects_missing_tenant_id(
     async def fixture_agent_id_resolver(_ctx: object) -> str | None:
         return None
 
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=fixture_resolver,
@@ -323,7 +322,7 @@ async def test_identity_middleware_populates_agent_id_when_claim_present(
     async def fixture_agent_id_resolver(_ctx: object) -> str:
         return str(agent_id)
 
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=fixture_subject_resolver,
@@ -370,7 +369,7 @@ async def test_identity_middleware_agent_id_none_when_claim_absent(
     async def fixture_agent_id_resolver(_ctx: object) -> str | None:
         return None
 
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=fixture_subject_resolver,
@@ -419,7 +418,7 @@ async def test_identity_middleware_malformed_binding_never_reaches_a_tool(
     async def fixture_agent_id_resolver(_ctx: object) -> str:
         return "not-a-uuid"
 
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=fixture_subject_resolver,
@@ -474,7 +473,7 @@ async def test_identity_middleware_populates_platform_user_id_from_injected_clai
     async def fixture_agent_id_resolver(_ctx: object) -> str | None:
         return None
 
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=fixture_subject_resolver,
@@ -527,7 +526,7 @@ async def test_identity_middleware_platform_user_id_none_when_claim_absent(
     async def fixture_agent_id_resolver(_ctx: object) -> str | None:
         return None
 
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=fixture_subject_resolver,
@@ -582,7 +581,7 @@ async def test_identity_middleware_populates_is_admin_from_claim(
     async def fixture_internal_resolver(_ctx: object) -> str:
         return "true"
 
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=fixture_subject_resolver,
@@ -631,7 +630,7 @@ async def test_identity_middleware_defaults_is_admin_false_when_claim_absent(
     async def fixture_agent_id_resolver(_ctx: object) -> str | None:
         return None
 
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=fixture_subject_resolver,
@@ -790,7 +789,7 @@ async def test_db_role_admin_grants_admin(
     async def fixture_agent_id_resolver(_ctx: object) -> str | None:
         return None
 
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=fixture_subject_resolver,
@@ -849,7 +848,7 @@ async def test_discord_vault_token_baked_is_admin_without_internal_does_not_elev
     async def fixture_is_admin_resolver_true(_ctx: object) -> str:
         return "true"  # stale baked is_admin claim on a Discord vault token
 
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=fixture_subject_resolver,
@@ -911,7 +910,7 @@ async def test_internal_token_is_admin_claim_still_grants_admin(
     async def fixture_internal_resolver_true(_ctx: object) -> str:
         return "true"
 
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=fixture_subject_resolver,
@@ -975,7 +974,7 @@ def _make_platform_app(
       - ``untagged_tool`` — no tags, always visible by default
       - ``agent_tool`` tagged {"agent-chat"}
     """
-    mcp = MCPTestServer(name="platform-test", auth=StaticTokenVerifier(tokens=token_map))
+    mcp = FastMCP(name="platform-test", auth=StaticTokenVerifier(tokens=token_map))
     mcp.add_middleware(production_identity_middleware(sessionmaker))
     mcp.add_transform(Visibility(False, tags={"discord"}))
     mcp.add_transform(Visibility(False, tags={"slack"}))
@@ -1204,7 +1203,7 @@ async def test_identity_middleware_binds_a_channel_only_for_an_agent_key(
     async def agent_id(_ctx: object) -> str | None:
         return str(uuid.uuid4()) if agent else None
 
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=subject,
@@ -1369,7 +1368,7 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
     async def no_agent(_ctx: object) -> str | None:
         return None
 
-    mcp = MCPTestServer(name="selfhosted-guard-test")
+    mcp = FastMCP(name="selfhosted-guard-test")
     middleware = IdentityMiddleware(
         subject_resolver=subject,
         tenant_resolver=tenant_resolver,
@@ -1480,7 +1479,7 @@ def _make_host_memory_app(
     sessionmaker: async_sessionmaker[AsyncSession], claims: dict[str, object]
 ) -> ASGIApp:
     """The production host-tool baseline: hidden by tag, shown per credential."""
-    mcp = MCPTestServer(name="host-memory-test", auth=StaticTokenVerifier(tokens={"t": claims}))
+    mcp = FastMCP(name="host-memory-test", auth=StaticTokenVerifier(tokens={"t": claims}))
     mcp.add_middleware(production_identity_middleware(sessionmaker))
     mcp.add_transform(Visibility(False, tags={HOST_MEMORY_TAG}))
     mcp.add_transform(Visibility(False, tags={HOST_WEB_FETCH_TAG}))
