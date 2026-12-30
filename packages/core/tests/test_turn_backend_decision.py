@@ -11,7 +11,6 @@ from daimon.core.channel_backend import (
     AgentBackendRefused,
     ThreadBackend,
     TurnBackendDecision,
-    _record_turn_backend,
     channel_ref,
     decide_turn_backend,
     resolve_turn_backend,
@@ -20,7 +19,7 @@ from daimon.core.channel_backend import (
 from daimon.core.stores.agent_backends import revision_view
 from daimon.core.stores.domain import AgentBackendRevision, BackendAgent
 from daimon.testing.factories import make_tenant
-from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
+from mux.contracts.config import BackendConfig
 from mux.contracts.ids import ChannelRef, Provider
 from sqlalchemy import event
 from sqlalchemy.engine import Connection, Engine
@@ -98,33 +97,6 @@ async def test_direct_decision_refuses_invalid_identity_before_any_read() -> Non
         with pytest.raises(AgentBackendRefused) as raised:
             await decide_turn_backend(NoDatabase(), candidate_channel, candidate_agent)
         assert raised.value.reason == expected
-
-
-async def test_record_refuses_a_decision_for_another_channel_before_any_read() -> None:
-    class NoDatabase:
-        def __getattr__(self, _name: str) -> object:
-            raise AssertionError("channel refusal accessed a database")
-
-    tenant_id = uuid.uuid4()
-    channel = ChannelRef(tenant_id=str(tenant_id), platform="discord", channel_id="first")
-    other = ChannelRef(tenant_id=str(tenant_id), platform="discord", channel_id="second")
-    decision = TurnBackendDecision(channel, None, resolve_default(None), False, "agent")
-    with pytest.raises(AssertionError, match="channel mismatch"):
-        await _record_turn_backend(NoDatabase(), other, decision)
-
-
-async def test_record_refuses_a_revision_from_another_channel_before_any_read() -> None:
-    class NoDatabase:
-        def __getattr__(self, _name: str) -> object:
-            raise AssertionError("channel refusal accessed a database")
-
-    tenant_id = uuid.uuid4()
-    channel = ChannelRef(tenant_id=str(tenant_id), platform="discord", channel_id="first")
-    other = ChannelRef(tenant_id=str(uuid.uuid4()), platform="discord", channel_id="second")
-    revision = ConfigRevision.create(other, 1, resolve_default(None))
-    decision = TurnBackendDecision(channel, revision, None, False, "channel")
-    with pytest.raises(AssertionError, match="channel mismatch"):
-        await _record_turn_backend(NoDatabase(), channel, decision)
 
 
 @pytest.mark.parametrize(

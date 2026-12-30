@@ -3011,6 +3011,18 @@ def test_live_backend_selection_locks_then_decides_then_records() -> None:
         name for _, name in sorted(calls) if name in {"decide_turn_backend", "_record_turn_backend"}
     ]
     assert sequence == ["decide_turn_backend", "_record_turn_backend"]
+    record_callers: list[str] = []
+    for path in sorted([*ROOT.glob("packages/**/*.py"), *ROOT.glob("apps/**/*.py")]):
+        relative = path.relative_to(ROOT).as_posix()
+        if "/tests/" in relative:
+            continue
+        source = path.read_text()
+        if "_record_turn_backend" not in source:
+            continue
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Call) and _last_identifier(node.func) == "_record_turn_backend":
+                record_callers.append(relative)
+    assert record_callers == [CORE + "channel_backend.py"]
     lock = next(
         node.lineno
         for node in ast.walk(live)

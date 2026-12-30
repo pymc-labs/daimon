@@ -2365,7 +2365,6 @@ def _turn_backend_identity(
 class TurnBackendDecision:
     """The read-only choice before an effective revision is recorded."""
 
-    channel: ChannelRef
     revision: ConfigRevision | None
     selection: ResolvedBackend | None
     ever_shared: bool
@@ -2394,17 +2393,17 @@ async def decide_turn_backend(
         and await mux_state.config_origin(session, channel, override.local) != "channel_clear"
     ):
         require_pin_meets_agent(override, setting)
-        return TurnBackendDecision(channel, override, None, ever_shared, "channel")
+        return TurnBackendDecision(override, None, ever_shared, "channel")
     stored_origin, thread_id = "agent", None
     if thread is not None:
         if thread.consent is None:
-            return TurnBackendDecision(channel, None, None, ever_shared, "default")
+            return TurnBackendDecision(None, None, ever_shared, "default")
         if (thread.consent.tenant_id, thread.consent.agent_id) != (tenant_id, agent.agent_id):
             raise AgentBackendRefused("tenant_mismatch")
         setting, stored_origin, thread_id = thread.consent, "thread", thread.thread_id
     agent_choice = revision_selection(setting)
     if agent_choice is None:
-        return TurnBackendDecision(channel, None, None, ever_shared, "default")
+        return TurnBackendDecision(None, None, ever_shared, "default")
     selection = agent_choice
     # A switch runs a target built from the agent's source each turn, so the turn's
     # check needs the revision; settings on Claude and a record born on its provider don't.
@@ -2431,7 +2430,6 @@ async def decide_turn_backend(
         ConfigRevision.create(channel, 1, selection),
     )
     return TurnBackendDecision(
-        channel,
         None,
         selection,
         ever_shared,
@@ -2451,10 +2449,6 @@ async def _record_turn_backend(
     retained_revision: int | None = None,
 ) -> tuple[ConfigRevision | None, bool, Literal["channel", "agent", "default"]]:
     """Find or write the immutable revision for a previously decided selection."""
-    if decision.channel != channel or (
-        decision.revision is not None and decision.revision.channel != channel
-    ):
-        raise AssertionError("backend decision channel mismatch")
     if decision.selection is None:
         return decision.revision, decision.ever_shared, decision.source
     selection = decision.selection
