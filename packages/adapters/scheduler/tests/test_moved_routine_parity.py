@@ -347,7 +347,11 @@ async def _both(
         monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "set")
         on = AsyncMock(return_value=provider)
         monkeypatch.setattr(admit, "place_provider", on)
-        monkeypatch.setattr(routine_provider, "place_provider", on)
+        monkeypatch.setattr(
+            routine_provider,
+            "routine_fire_resolution",
+            AsyncMock(return_value=routine_provider.PlaceResolution(provider, None)),
+        )
         native = _provider(row, text, posts_to, files, reports)
     fired = await _routine_posted(sm, settings, row, text, posts_to, native, reports)
 
