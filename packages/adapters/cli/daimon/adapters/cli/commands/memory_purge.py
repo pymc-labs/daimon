@@ -17,6 +17,8 @@ import tempfile
 import time
 import uuid
 from collections import Counter, defaultdict
+from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, NamedTuple, cast
@@ -50,6 +52,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 MAX_INVENTORY_AGE = timedelta(hours=24)
 _MIN_REQUEST_INTERVAL = 0.2
+_DELETION_HAPPENED: ContextVar[bool] = ContextVar("memory_purge_deletion_happened", default=False)
 
 
 class PurgeRefused(DaimonError):
@@ -80,20 +83,42 @@ def _selected(workspace_id: uuid.UUID | None, all_workspaces: bool) -> str | Non
     return str(workspace_id) if workspace_id is not None else None
 
 
-def _save(
-    path: Path, data: dict[str, Any], *, new: bool = False, after_delete: bool = False
-) -> None:
+def _file_operation[T](operation: Callable[[], T], *, saving: bool) -> T:
+    """One fixed, path-free error boundary for inventory filesystem operations."""
     try:
-        _write_inventory(path, data, new=new)
-    except (OSError, PurgeRefused) as exc:
-        if after_delete:
+        return operation()
+    except FileNotFoundError as exc:
+        if not saving:
+            raise PurgeRefused("The inventory file was not found.") from exc
+        if _DELETION_HAPPENED.get():
+            raise PurgeRefused(
+                "A deletion happened, but its checkpoint was not saved; "
+                "make a new inventory before another apply."
+            ) from exc
+        raise PurgeRefused("The inventory file could not be saved.") from exc
+    except (OSError, UnicodeError, PurgeRefused) as exc:
+        if saving and _DELETION_HAPPENED.get():
             raise PurgeRefused(
                 "A deletion happened, but its checkpoint was not saved; "
                 "make a new inventory before another apply."
             ) from exc
         if isinstance(exc, PurgeRefused):
             raise
-        raise PurgeRefused("The inventory file could not be saved.") from exc
+        raise PurgeRefused(
+            "The inventory file could not be saved."
+            if saving
+            else "The inventory file could not be read."
+        ) from exc
+    except json.JSONDecodeError as exc:
+        raise PurgeRefused("The inventory file is not valid JSON; make a new inventory.") from exc
+
+
+def _file_exists(path: Path) -> bool:
+    return _file_operation(lambda: path.exists(), saving=True)
+
+
+def _save(path: Path, data: dict[str, Any], *, new: bool = False) -> None:
+    _file_operation(lambda: _write_inventory(path, data, new=new), saving=True)
 
 
 def _write_inventory(path: Path, data: dict[str, Any], *, new: bool) -> None:
@@ -121,22 +146,16 @@ def _write_inventory(path: Path, data: dict[str, Any], *, new: bool) -> None:
             os.unlink(temporary)
 
 
-def _load(path: Path) -> dict[str, Any]:
-    try:
-        mode = path.stat().st_mode
-    except FileNotFoundError as exc:
-        raise PurgeRefused("The inventory file was not found.") from exc
-    except OSError as exc:
-        raise PurgeRefused("The inventory file could not be read.") from exc
+def _read_inventory(path: Path) -> object:
+    mode = path.stat().st_mode
     if mode & 0o077:
         raise PurgeRefused("The inventory file is accessible by other users.")
-    try:
-        with path.open(encoding="utf-8") as source:
-            loaded = json.load(source)
-    except (OSError, UnicodeError) as exc:
-        raise PurgeRefused("The inventory file could not be read.") from exc
-    except json.JSONDecodeError as exc:
-        raise PurgeRefused("The inventory file is not valid JSON; make a new inventory.") from exc
+    with path.open(encoding="utf-8") as source:
+        return json.load(source)
+
+
+def _load(path: Path) -> dict[str, Any]:
+    loaded = _file_operation(lambda: _read_inventory(path), saving=False)
     if not isinstance(loaded, dict):
         raise PurgeRefused("The inventory file is not valid JSON; make a new inventory.")
     data = cast(dict[str, Any], loaded)
@@ -274,6 +293,7 @@ class _Provider:
         await self._pace()
         await _may_delete_now(rt, data)
         await self.delete_workspace.delete_memory_store(store_id)
+        _DELETION_HAPPENED.set(True)
 
 
 def _metadata_workspace(store: BetaManagedAgentsMemoryStore) -> str | None:
@@ -341,7 +361,7 @@ async def inventory(
     rt: CliRuntime, path: Path, *, workspace_id: uuid.UUID | None, all_workspaces: bool
 ) -> dict[str, Any]:
     selected = _selected(workspace_id, all_workspaces)
-    if path.exists():
+    if _file_exists(path):
         raise PurgeRefused("The inventory file already exists; choose a new path.")
     fingerprint = _key_fingerprint(rt)
     provider = _Provider(rt)
@@ -403,6 +423,7 @@ async def inventory(
         "key_fingerprint": fingerprint,
         "provider_workspace": None,
         "selected_workspace": selected,
+        "local_workspace_ids": sorted(await workspace_ids(rt.sessionmaker)),
         "listed_ids": sorted(listed_ids),
         "entries": [*rows, *sorted(other, key=lambda item: item["store_id"])],
         "selfhosted_entries": await selfhosted_entries(rt.sessionmaker, selected),
@@ -414,9 +435,7 @@ async def inventory(
 
 def _counts(data: dict[str, Any]) -> list[dict[str, Any]]:
     groups: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
-    local_ids = {entry["tenant_id"] for entry in data["entries"] if entry["kind"] != "unbound"}
-    if data["selected_workspace"] is not None:
-        local_ids.add(data["selected_workspace"])
+    local_ids = set(data.get("local_workspace_ids", []))
     for entry in data["entries"]:
         workspace = entry["tenant_id"] if entry["tenant_id"] in local_ids else "unknown"
         group = groups[(workspace, entry["kind"])]
@@ -528,7 +547,7 @@ async def _clear_pointer_now(
     async with rt.sessionmaker.begin() as session:
         if not checked_delete:
             await _may_delete_now(rt, data, session=session)
-        return await clear_memory_store_if_matches(
+        cleared = await clear_memory_store_if_matches(
             session,
             kind=entry["kind"],
             tenant_id=uuid.UUID(entry["tenant_id"]),
@@ -538,9 +557,42 @@ async def _clear_pointer_now(
             platform=entry["platform"],
             channel_id=entry["channel_id"],
         )
+    if cleared:
+        _DELETION_HAPPENED.set(True)
+    return cleared
+
+
+async def _delete_own_entry_now(rt: CliRuntime, data: dict[str, Any], entry: dict[str, Any]) -> str:
+    delete_started = False
+
+    async def before_delete(session: AsyncSession) -> None:
+        nonlocal delete_started
+        await _may_delete_now(rt, data, session=session)
+        delete_started = True
+
+    state = await delete_selfhosted_entry(
+        rt.sessionmaker,
+        tenant_id=entry["tenant_id"],
+        store_id=entry["store_id"],
+        file_ids=entry["file_ids"],
+        before_delete=before_delete,
+    )
+    if delete_started and state == "done":
+        _DELETION_HAPPENED.set(True)
+    return state
 
 
 async def apply(
+    rt: CliRuntime, path: Path, *, workspace_id: uuid.UUID | None, all_workspaces: bool
+) -> dict[str, Any]:
+    token = _DELETION_HAPPENED.set(False)
+    try:
+        return await _apply_run(rt, path, workspace_id=workspace_id, all_workspaces=all_workspaces)
+    finally:
+        _DELETION_HAPPENED.reset(token)
+
+
+async def _apply_run(
     rt: CliRuntime, path: Path, *, workspace_id: uuid.UUID | None, all_workspaces: bool
 ) -> dict[str, Any]:
     selected = _selected(workspace_id, all_workspaces)
@@ -648,7 +700,7 @@ async def apply(
                 failures += 1
                 continue
             entry["checked_provider_delete"] = True
-            _save(path, data, after_delete=True)
+            _save(path, data)
             checked_delete = True
             status, _ = await provider.fetch(store_id)
             if status == "error" or status != "not_found":
@@ -678,34 +730,21 @@ async def apply(
             continue
         _record_entry_state(entry, "done" if cleared else "row_changed")
         failures += not cleared
-        _save(path, data, after_delete=cleared)
+        _save(path, data)
     for entry in own_entries:
         if entry["state"] != "pending":
             continue
         if delete_refusal is not None:
             failures += 1
             continue
-        own_delete_started = False
-
-        async def before_own_delete(session: AsyncSession) -> None:
-            nonlocal own_delete_started
-            await _may_delete_now(rt, data, session=session)
-            own_delete_started = True
-
         try:
-            entry["state"] = await delete_selfhosted_entry(
-                rt.sessionmaker,
-                tenant_id=entry["tenant_id"],
-                store_id=entry["store_id"],
-                file_ids=entry["file_ids"],
-                before_delete=before_own_delete,
-            )
+            entry["state"] = await _delete_own_entry_now(rt, data, entry)
         except PurgeRefused as exc:
             delete_refusal = exc
             failures += 1
             continue
         failures += entry["state"] != "done"
-        _save(path, data, after_delete=own_delete_started)
+        _save(path, data)
     incomplete = sum(_apply_action(entry).name != "skip" for entry in targets) + sum(
         entry["state"] != "done" for entry in own_entries
     )

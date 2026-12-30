@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ast
+import inspect
 import json
 import os
 import stat
 import tempfile
+import time
 import uuid
 from collections.abc import Coroutine
 from datetime import UTC, datetime
@@ -18,6 +21,7 @@ import httpx
 import pytest
 import typer
 from daimon.adapters.cli.commands.memory_purge import (
+    _DELETION_HAPPENED,
     PurgeRefused,
     _load,
     _save,
@@ -67,6 +71,50 @@ def test_row_classification_requires_fetched_workspace() -> None:
     assert classify_row("workspace-a", "workspace-a", found=True) == "deletable_row"
     assert classify_row("workspace-a", "workspace-b", found=True) == "for_person_metadata"
     assert classify_row("workspace-a", None, found=True) == "for_person_metadata"
+
+
+def test_inventory_filesystem_calls_stay_inside_file_helpers() -> None:
+    import daimon.adapters.cli.commands.memory_purge as purge
+
+    helper_names = {"_file_exists", "_read_inventory", "_write_inventory"}
+    disk_methods = {
+        "exists",
+        "stat",
+        "open",
+        "mkdir",
+        "chmod",
+        "unlink",
+        "replace",
+        "read_text",
+        "write_text",
+        "read_bytes",
+        "write_bytes",
+        "rmdir",
+        "touch",
+        "rename",
+        "lstat",
+        "is_file",
+        "is_dir",
+    }
+    tree = ast.parse(inspect.getsource(purge))
+    offenders: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            or node.name in helper_names
+        ):
+            continue
+        for call in (part for part in ast.walk(node) if isinstance(part, ast.Call)):
+            func = call.func
+            if isinstance(func, ast.Name) and func.id == "open":
+                offenders.append(f"{node.name}:{call.lineno}")
+            if not isinstance(func, ast.Attribute):
+                continue
+            if func.attr in disk_methods or (
+                isinstance(func.value, ast.Name) and func.value.id in {"os", "tempfile"}
+            ):
+                offenders.append(f"{node.name}:{call.lineno}")
+    assert offenders == []
 
 
 def test_every_apply_state_declares_if_it_may_delete_at_the_provider() -> None:
@@ -162,11 +210,15 @@ def test_inventory_file_errors_have_fixed_cli_output(
         patch.setattr(Path, "open", denied_open)
         assert "could not be read" in output_for(read_file())
 
-    async def save_file(*, after_delete: bool) -> None:
-        _save(path, {"version": 1}, after_delete=after_delete)
+    async def save_file(*, deletion_happened: bool) -> None:
+        token = _DELETION_HAPPENED.set(deletion_happened)
+        try:
+            _save(path, {"version": 1})
+        finally:
+            _DELETION_HAPPENED.reset(token)
 
     path.chmod(0o644)
-    assert "A deletion happened" in output_for(save_file(after_delete=True))
+    assert "A deletion happened" in output_for(save_file(deletion_happened=True))
     path.chmod(0o600)
 
     def unwritable_directory(**_kwargs: object) -> tuple[int, str]:
@@ -174,18 +226,90 @@ def test_inventory_file_errors_have_fixed_cli_output(
 
     with monkeypatch.context() as patch:
         patch.setattr(tempfile, "mkstemp", unwritable_directory)
-        assert "could not be saved" in output_for(save_file(after_delete=False))
+        assert "could not be saved" in output_for(save_file(deletion_happened=False))
+
+    original_mkdir = Path.mkdir
+
+    def denied_directory(self: Path, *args: Any, **kwargs: Any) -> None:
+        if self == path.parent:
+            raise OSError(marker)
+        original_mkdir(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "mkdir", denied_directory)
+        assert "could not be saved" in output_for(save_file(deletion_happened=False))
+
+    def disk_sync_error(*_args: object, **_kwargs: object) -> None:
+        raise OSError(marker)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", disk_sync_error)
+        assert "could not be saved" in output_for(save_file(deletion_happened=False))
 
     def disk_error(*_args: object, **_kwargs: object) -> None:
         raise OSError(marker)
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", disk_error)
-        assert "could not be saved" in output_for(save_file(after_delete=False))
-        after = output_for(save_file(after_delete=True))
+        assert "could not be saved" in output_for(save_file(deletion_happened=False))
+        after = output_for(save_file(deletion_happened=True))
         assert "A deletion happened" in after
         assert "checkpoint was not saved" in after
         assert "make a new inventory" in after
+
+
+@pytest.mark.parametrize(
+    ("command", "disk_call"),
+    [
+        ("inventory", "exists"),
+        ("dry_run", "stat"),
+        ("dry_run", "open"),
+        ("apply", "stat"),
+        ("apply", "open"),
+        ("verify", "stat"),
+        ("verify", "open"),
+    ],
+)
+def test_command_file_read_failures_are_path_free(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    disk_call: str,
+) -> None:
+    marker = "PLANTED-PRIVATE-PATH"
+    path = tmp_path / marker
+    path.write_text("{}")
+    path.chmod(0o600)
+    original = getattr(Path, disk_call)
+
+    def fail_for_inventory(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == path:
+            raise OSError(marker)
+        return original(self, *args, **kwargs)
+
+    async def dry_run() -> None:
+        _load(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, disk_call, fail_for_inventory)
+        runtime = cast(CliRuntime, object())
+        operation = (
+            inventory(runtime, path, workspace_id=None, all_workspaces=True)
+            if command == "inventory"
+            else apply(runtime, path, workspace_id=None, all_workspaces=True)
+            if command == "apply"
+            else verify(runtime, path, workspace_id=None, all_workspaces=True)
+            if command == "verify"
+            else dry_run()
+        )
+        console = Console(record=True, width=300)
+        with pytest.raises(typer.Exit) as failure:
+            run_cli(operation, console=console)
+        assert failure.value.exit_code == 1
+        output = console.export_text()
+        assert "inventory file" in output
+        assert marker not in output and str(path) not in output
+        assert "Traceback" not in output
 
 
 async def test_checkpoint_save_error_after_provider_delete_reports_the_lost_mark(
@@ -217,6 +341,89 @@ async def test_checkpoint_save_error_after_provider_delete_reports_the_lost_mark
     assert "checkpoint was not saved" in str(failure.value)
     assert store.id not in state.stores
     assert "checked_provider_delete" not in path.read_text()
+
+
+async def test_every_apply_checkpoint_after_a_delete_reports_lost_mark(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker = "PLANTED-PRIVATE-PATH"
+
+    async def planted_run(index: int) -> tuple[CliRuntime, Path, uuid.UUID]:
+        tenant = await make_tenant(db_session, workspace_id=f"checkpoint-{index}")
+        rt = _runtime(db_session_factory, FakeMemoryStoreState())
+        pointer = await rt.anthropic.beta.memory_stores.create(
+            name=marker, metadata={"daimon_tenant": str(tenant.id)}
+        )
+        moved = await rt.anthropic.beta.memory_stores.create(
+            name=marker, metadata={"daimon_tenant": str(tenant.id)}
+        )
+        own = SelfHostedMemoryStore(tenant_id=tenant.id, agent_id=uuid.uuid4(), scope="shared")
+        db_session.add_all(
+            [
+                AgentMemoryStore(
+                    tenant_id=tenant.id, agent_id=uuid.uuid4(), memory_store_id=pointer.id
+                ),
+                WorkspaceMoveMap(kind="memory_store", old_id=f"old-{index}", new_id=moved.id),
+                own,
+            ]
+        )
+        await db_session.flush()
+        content = marker
+        db_session.add(
+            SelfHostedMemory(
+                store_id=own.id,
+                tenant_id=tenant.id,
+                path=f"/{marker}",
+                content=content,
+                content_sha256=content_sha256(content),
+            )
+        )
+        await db_session.commit()
+        path = tmp_path / f"{marker}-{index}.json"
+        await inventory(rt, path, workspace_id=tenant.id, all_workspaces=False)
+        return rt, path, tenant.id
+
+    original_replace = os.replace
+    reached = 0
+
+    def count_replace(source: str, target: str) -> None:
+        nonlocal reached
+        reached += 1
+        original_replace(source, target)
+
+    rt, path, tenant = await planted_run(0)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", count_replace)
+        await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert reached >= 7  # checked delete, confirming fetch, pointer, move, and own checkpoints
+    durations: list[float] = []
+    for ordinal in range(1, reached + 1):
+        rt, path, tenant = await planted_run(ordinal)
+        saves = 0
+
+        def fail_one(source: str, target: str, *, fail_at: int = ordinal) -> None:
+            nonlocal saves
+            saves += 1
+            if saves == fail_at:
+                raise OSError(marker)
+            original_replace(source, target)
+
+        started = time.monotonic()
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", fail_one)
+            with pytest.raises(PurgeRefused) as failure:
+                await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+        durations.append(time.monotonic() - started)
+        output = str(failure.value)
+        assert "A deletion happened" in output
+        assert "checkpoint was not saved" in output
+        assert "make a new inventory" in output
+        assert marker not in output and str(path) not in output
+        assert saves == ordinal
+    assert all(duration < 1 for duration in durations), durations
 
 
 @pytest.fixture(autouse=True)
@@ -356,6 +563,41 @@ async def _plant(
     )
 
 
+async def test_all_workspace_counts_keep_pointerless_local_workspace(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    local = await make_tenant(db_session, workspace_id="pointerless-local")
+    outside = uuid.uuid4()
+    rt = _runtime(db_session_factory, FakeMemoryStoreState())
+    moved = await rt.anthropic.beta.memory_stores.create(
+        name="PLANTED-LOCAL-NAME", metadata={"daimon_tenant": str(local.id)}
+    )
+    unknown = await rt.anthropic.beta.memory_stores.create(
+        name="PLANTED-UNKNOWN-NAME", metadata={"daimon_tenant": str(outside)}
+    )
+    db_session.add(WorkspaceMoveMap(kind="memory_store", old_id="old", new_id=moved.id))
+    await db_session.commit()
+    data = await inventory(rt, tmp_path / "counts.json", workspace_id=None, all_workspaces=True)
+    assert str(local.id) in data["local_workspace_ids"]
+    for as_json in (False, True):
+        console = Console(record=True, width=300)
+        print_counts(console, data, as_json=as_json)
+        output = console.export_text()
+        assert moved.id not in output and unknown.id not in output
+        assert "PLANTED" not in output
+        if as_json:
+            rows = json.loads(output)["stores"]
+            by_workspace = {row["workspace_id"]: row for row in rows if row["kind"] == "unbound"}
+            assert by_workspace[str(local.id)]["deletable_move"] == 1
+            assert by_workspace["unknown"]["for_person_unbound"] == 1
+            assert str(outside) not in output
+        else:
+            lines = output.splitlines()
+            assert any(line.startswith(str(local.id) + "  unbound") for line in lines)
+            assert any(line.startswith("unknown  unbound") for line in lines)
+            assert str(outside) not in output
+
+
 async def test_inventory_and_apply_one_workspace(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
@@ -390,6 +632,7 @@ async def test_inventory_and_apply_one_workspace(
         "key_fingerprint",
         "provider_workspace",
         "selected_workspace",
+        "local_workspace_ids",
         "listed_ids",
         "entries",
         "selfhosted_entries",
@@ -414,6 +657,8 @@ async def test_inventory_and_apply_one_workspace(
     text_output = console.export_text()
     assert "deletable_row" in text_output
     assert "PLANTED" not in text_output
+    assert all(entry["store_id"] not in text_output for entry in data["entries"])
+    assert all(store_id not in text_output for store_id in ids.values())
     assert str(tenant) in text_output
     assert str(other) not in text_output
     assert state.stores[ids["unknown_only"]]["metadata"]["daimon_tenant"] not in text_output
@@ -421,6 +666,8 @@ async def test_inventory_and_apply_one_workspace(
     print_counts(json_console, data, as_json=True)
     json_output = json_console.export_text()
     assert "PLANTED" not in json_output
+    assert all(entry["store_id"] not in json_output for entry in data["entries"])
+    assert all(store_id not in json_output for store_id in ids.values())
     parsed = json.loads(json_output)
     assert parsed["in_use"]["label"] == "known kinds only"
     assert {row["workspace_id"] for row in parsed["stores"]} == {str(tenant), "unknown", "TOTAL"}
@@ -1236,6 +1483,9 @@ async def test_selfhosted_memory_counts_deletes_files_first_and_verifies_by_work
     human_console = Console(record=True)
     print_counts(human_console, data, as_json=False)
     human_output = human_console.export_text()
+    for store in [*own, another]:
+        assert str(store.id) not in output
+        assert str(store.id) not in human_output
     assert f"selfhosted_memory  {tenant.id}  2  2" in human_output
     assert json.loads(output)["selfhosted"] == [
         {"workspace_id": str(tenant.id), "stores": 2, "files": 2}
@@ -1244,7 +1494,9 @@ async def test_selfhosted_memory_counts_deletes_files_first_and_verifies_by_work
     all_data = await inventory(rt, all_path, workspace_id=None, all_workspaces=True)
     all_console = Console(record=True)
     print_counts(all_console, all_data, as_json=True)
-    assert json.loads(all_console.export_text())["selfhosted"] == sorted(
+    all_output = all_console.export_text()
+    assert all(str(store.id) not in all_output for store in [*own, another])
+    assert json.loads(all_output)["selfhosted"] == sorted(
         [
             {"workspace_id": str(tenant.id), "stores": 2, "files": 2},
             {"workspace_id": str(other.id), "stores": 1, "files": 1},
@@ -1260,6 +1512,11 @@ async def test_selfhosted_memory_counts_deletes_files_first_and_verifies_by_work
         for file_id in entry["file_ids"]:
             assert file_id not in output
             assert file_id not in human_output
+    assert all(
+        file_id not in all_output
+        for entry in all_data["selfhosted_entries"]
+        for file_id in entry["file_ids"]
+    )
     with pytest.raises(PurgeRefused, match='"selfhosted_memories": 2'):
         await verify(rt, path, workspace_id=tenant.id, all_workspaces=False)
 

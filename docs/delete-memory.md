@@ -32,14 +32,16 @@ uv run daimon memory purge-verify --workspace-id <workspace-uuid> --file memory-
 ```
 
 The inventory is an owner-only file of store IDs, own-memory file IDs, row
-keys, fetch results and deletion classes. Printed output is counts per workspace
-id; it carries no store id, file id, name, path or content.
+keys, fetch results and deletion classes. Printed output is counts per known
+local workspace id; `unknown` is reserved for nonlocal ids. It carries no store
+id, file id, name, path or content.
 Its in-use count covers known kinds only and never blocks deletion. Review the
 counts and entries before `--apply`.
 
 Apply can resume from the file after interruption. It deletes Daimon's own memory
-files before their store rows in the selected workspaces. If a checkpoint cannot
-be saved after a delete, make a new inventory before another apply.
+files before their store rows in the selected workspaces. File errors produce a
+fixed refusal without a path. If any later checkpoint cannot be saved after a
+delete in this run, make a new inventory before another apply.
 
 A provider-refused in-use store and its pointer remain for a later run. Before
 each provider store, pointer row, own file or own store delete, the command
