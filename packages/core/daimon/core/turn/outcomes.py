@@ -110,6 +110,16 @@ class HelperLine:
     status: HelperAskStatus
 
 
+@dataclass(frozen=True, slots=True)
+class SideCost:
+    """What one helper, or one of Claude's own copies, used for a turn beside its session."""
+
+    usd: Decimal | None
+    """At list price, before the markup; None while it isn't known."""
+    refs: tuple[dict[str, str], ...] = ()
+    """Its billed requests, as `TurnObservation.usage_refs` names them."""
+
+
 _WORKER_STATUS: Mapping[str, HelperAskStatus] = {
     "completed": "done",
     "errored": "failed",
@@ -170,6 +180,9 @@ class TurnObservation:
     """The helpers this turn's agent asked, first asked first, as they stand now."""
     workers: dict[str, HelperLine] = field(default_factory=dict[str, HelperLine], kw_only=True)
     """The self-hosted agent's own copies, by thread id, as `note_worker` keeps them."""
+    side_costs: dict[str, SideCost] = field(default_factory=dict[str, SideCost], kw_only=True)
+    """What ran for this turn outside its own session, by that session's or thread's id. Its
+    own rows record it: the outcome row leaves it out, the cost a person is shown counts it."""
     alertable: bool = field(default=True, kw_only=True)
     """False for a turn nobody asked for (an unprompted reply): its failure is
     recorded in the outcome row but never logged as `turn.user_failure`."""
@@ -317,6 +330,13 @@ class TurnObservation:
             return None
         total = sum((sample.cost or Decimal(0) for sample in samples), Decimal(0))
         return (total * markup).quantize(Decimal("0.000001"))
+
+    def side_cost(self, markup: Decimal) -> tuple[Decimal, bool]:
+        """What `side_costs` add to the cost shown, with the markup, and whether all of it is
+        known."""
+        known = [cost.usd for cost in self.side_costs.values() if cost.usd is not None]
+        total = (sum(known, Decimal(0)) * markup).quantize(Decimal("0.000001"))
+        return total, len(known) == len(self.side_costs)
 
     def finish(
         self,
