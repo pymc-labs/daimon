@@ -37,7 +37,7 @@ from daimon.testing.factories import (
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import settings as make_settings
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 AGENT = "agent_analyst"
@@ -114,8 +114,9 @@ class Turns:
     async def pressed(self, auth: AuthIdentity, origin: TurnOriginRow) -> AuthIdentity:
         """`auth` for the one call its person approved on a real card of `origin`'s turn, asked
         just now. The call's context is the test's own: set again by each press."""
-        now = datetime.now(UTC)
         async with self.runtime.session_factory.begin() as session:
+            # On the database's clock, as what the card is about was recorded.
+            now = (await session.execute(select(func.now()))).scalar_one()
             made = await create_card(
                 session,
                 tenant_id=self.tenant.id,
