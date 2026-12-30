@@ -347,7 +347,7 @@ class SelfHostedEvents:
         binding = self._c.binding(scope, ref)
         spec = await self._sessions.spec(scope, ref)
         if spec.environment is None:
-            raise self._c.unsupported("selfhosted_environment_required")
+            raise self._c.missing_capability_error("selfhosted_environment_required")
         environment = await self._c.environments.retrieve(scope, spec.environment)
         if environment.lifecycle != "active" or environment.revision != self._c.revision(
             binding, "environment"
@@ -530,12 +530,12 @@ class SelfHostedEvents:
                     key: part.payload.get(key) for key in ("media_type", "filename", "data_base64")
                 }
                 if not all(isinstance(value, str) for value in fields.values()):
-                    raise self._c.unsupported("input_part")
+                    raise self._c.missing_capability_error("input_part")
                 if fields["data_base64"] in watched:
                     continue
                 parts.append(self._file(*cast(tuple[str, str, str], tuple(fields.values()))))
             else:
-                raise self._c.unsupported("input_part")
+                raise self._c.missing_capability_error("input_part")
         return parts
 
     def _file(
@@ -546,7 +546,7 @@ class SelfHostedEvents:
                 media_type=media_type, filename=filename, data_b64=data_b64, watch=watch
             )
         except ValidationError:  # its message would quote the file
-            raise self._c.unsupported("input_part") from None
+            raise self._c.missing_capability_error("input_part") from None
 
     def _effort(
         self, options: Mapping[str, JsonValue], chosen: str | None
@@ -554,13 +554,13 @@ class SelfHostedEvents:
         """The effort on the wire: the host's pick, else the model's `effort` option; any other
         option is refused."""
         if LOOP.undeclared_model_options(options):
-            raise self._c.unsupported("agent_options_or_extensions")
+            raise self._c.missing_capability_error("agent_options_or_extensions")
         value = chosen if chosen is not None else options.get("effort")
         mapped = {str(neutral): wire_value for neutral, wire_value in LOOP.effort_map.items()}
         if value is None:
             return None
         if not isinstance(value, str) or value not in mapped:
-            raise self._c.unsupported("effort")
+            raise self._c.missing_capability_error("effort")
         return cast(Literal["low", "medium", "high"], mapped[value])
 
     async def _steer(
@@ -629,7 +629,7 @@ class SelfHostedEvents:
         if agent.ref != spec.agent or agent.revision != self._c.revision(binding, "agent"):
             raise ContinuityLost(binding.id, ("agent changed since session creation",))
         if spec.environment is None:
-            raise self._c.unsupported("selfhosted_environment_required")
+            raise self._c.missing_capability_error("selfhosted_environment_required")
         environment = await self._c.environments.retrieve(scope, spec.environment)
         self._c.check(scope, environment.ref, "environment")
         if (
@@ -640,9 +640,9 @@ class SelfHostedEvents:
             raise ContinuityLost(binding.id, ("environment changed since session creation",))
         self._c.check_environment(environment)
         if agent.lifecycle != "active" or agent.spec.model.provider != "selfhosted":
-            raise self._c.unsupported("agent_lifecycle_or_provider")
+            raise self._c.missing_capability_error("agent_lifecycle_or_provider")
         if agent.spec.extensions:
-            raise self._c.unsupported("agent_options_or_extensions")
+            raise self._c.missing_capability_error("agent_options_or_extensions")
         turn = self._turn
         turn_id = harness_turn_id(session, key)
         effort = self._effort(agent.spec.model.options, turn.effort)
@@ -656,24 +656,28 @@ class SelfHostedEvents:
             servers: list[wire.MCPServer] = []
             for connection in agent.spec.mcp_servers or ():
                 if connection.transport != "streamable_http":
-                    raise self._c.unsupported("mcp_policy_or_transport")
+                    raise self._c.missing_capability_error("mcp_policy_or_transport")
                 headers: dict[str, str] = {}
                 if connection.credential_ref is not None:
-                    raise self._c.unsupported("credentialed_mcp_requires_scoped_tools_resolver")
+                    raise self._c.missing_capability_error(
+                        "credentialed_mcp_requires_scoped_tools_resolver"
+                    )
                 servers.append(
                     wire.MCPServer(name=connection.name, url=connection.url, headers_env=headers)
                 )
             skills: list[wire.Skill] = []
             for skill in agent.spec.skills or ():
                 if self._skill_resolver is None:
-                    raise self._c.unsupported("skills_bundle")
+                    raise self._c.missing_capability_error("skills_bundle")
                 if skill.version is not None:
-                    raise self._c.unsupported("skills_versions")
+                    raise self._c.missing_capability_error("skills_versions")
                 skills.append(await self._skill_resolver(scope, skill))
         names: set[str] = set()
         for server in servers:
             if server.headers_env and self._tools_resolver is None:
-                raise self._c.unsupported("credentialed_mcp_requires_scoped_tools_resolver")
+                raise self._c.missing_capability_error(
+                    "credentialed_mcp_requires_scoped_tools_resolver"
+                )
             if server.name in names or any(
                 not (
                     re.fullmatch(r"HARNESS_MCP_CRED_[A-Za-z0-9_]+", name)
@@ -681,31 +685,31 @@ class SelfHostedEvents:
                 )
                 for name in server.headers_env.values()
             ):
-                raise self._c.unsupported("mcp_server_names_or_credential_references")
+                raise self._c.missing_capability_error("mcp_server_names_or_credential_references")
             names.add(server.name)
             if (server.headers_env or server.name == "daimon-mcp") and not secure_url(server.url):
-                raise self._c.unsupported("credential_mcp_requires_https")
+                raise self._c.missing_capability_error("credential_mcp_requires_https")
             if (
                 "DAIMON_MCP_AUTHORIZATION" in server.headers_env.values()
                 and server.name != "daimon-mcp"
                 and not wire.daimon_relayed(server, servers)
             ):
-                raise self._c.unsupported("reserved_mcp_credential")
+                raise self._c.missing_capability_error("reserved_mcp_credential")
             if (
                 server.name == "daimon-mcp"
                 and server.headers_env.get("Authorization") != "DAIMON_MCP_AUTHORIZATION"
             ):
-                raise self._c.unsupported("reserved_mcp_credential")
+                raise self._c.missing_capability_error("reserved_mcp_credential")
         total_bytes = 0
         for skill in skills:
             if not isinstance(skill, wire.InlineSkill):
-                raise self._c.unsupported("unbounded_url_skill")
+                raise self._c.missing_capability_error("unbounded_url_skill")
             size = sum(map(len, skill.decoded_files().values()))
             if size > wire.SKILL_MAX_BYTES:
-                raise self._c.unsupported("skill_size_limit")
+                raise self._c.missing_capability_error("skill_size_limit")
             total_bytes += size
         if total_bytes > wire.TURN_SKILLS_MAX_BYTES:
-            raise self._c.unsupported("turn_skills_size_limit")
+            raise self._c.missing_capability_error("turn_skills_size_limit")
         # The harness is asked only once the turn's own checks pass.
         capabilities = await self.capabilities(session)
         parts = self._parts(message, can, capabilities)
@@ -807,7 +811,7 @@ class SelfHostedEvents:
         mcp_authorization: str | None,
     ) -> SendReceipt:
         if len(events) != 1:
-            raise self._c.unsupported("batched_inputs")
+            raise self._c.missing_capability_error("batched_inputs")
         digest = request_digest(
             {"events": [e.model_dump(mode="json") for e in events], "expected_turn": expected_turn}
         )
@@ -969,7 +973,7 @@ class SelfHostedEvents:
             self._sends[session, key] = digest, receipt
             return receipt
         else:
-            raise self._c.unsupported("native_input")
+            raise self._c.missing_capability_error("native_input")
         receipt = SendReceipt(operation_id=key, status="queued", input_ids=(key,), turn_id=turn_id)
         self._sends[session, key] = digest, receipt
         return receipt

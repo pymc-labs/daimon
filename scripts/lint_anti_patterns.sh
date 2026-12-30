@@ -58,6 +58,9 @@
 #       and packages/mux/mux/testing/ (shared packages), mcp/tests/hub/test_app.py
 #       (a Starlette router lifespan), and apps/report-host/tests/conftest.py
 #       (the report host must not import daimon).
+#   T11 A driver refusal builder's name must not occur in another production
+#       Python file. Match the literal word in every form, including strings,
+#       fields, imports and comments; only its two driver packages may use it.
 #
 # Each rule emits a list of file:line matches. Exits non-zero with the number
 # of failing rules if any pattern is found outside an allow-list.
@@ -86,6 +89,20 @@ PROD_SEARCH_PATHS=(
   "packages/adapters/mcp/daimon"
   "packages/adapters/scheduler/daimon"
   "packages/adapters/slack/daimon"
+)
+
+# T11 scans every production package and app, not the narrower historical
+# PROD_SEARCH_PATHS. Test support and migrations follow the repository's
+# production-tree exclusions. The conformance double is under testing/.
+mapfile -d '' -t OTHER_PROD_PYTHON < <(
+  for root in packages apps; do
+    [ -d "$root" ] || continue
+    find "$root" -type f -name '*.py' \
+      ! -path '*/tests/*' ! -path '*/testing/*' \
+      ! -path '*/alembic/*' ! -path '*/migrations/*' \
+      ! -path 'packages/mux/mux/drivers/openai/*' \
+      ! -path 'packages/mux/mux/drivers/selfhosted/*' -print0
+  done
 )
 
 # Files where each rule's match is acceptable (e.g. the fixture file itself
@@ -173,6 +190,7 @@ ALLOWLIST_T10=(
   "packages/adapters/mcp/tests/hub/test_app.py"
   "apps/report-host/tests/conftest.py"
 )
+ALLOWLIST_T11=()
 
 DIVIDER="------------------------------------------------------------------"
 PASS=0
@@ -191,7 +209,7 @@ run_rule() {
   echo "$DIVIDER"
 
   local hits
-  hits=$(grep -rnE "$pattern" "${paths[@]}" </dev/null 2>/dev/null || true)
+  hits=$(grep -rnHE "$pattern" "${paths[@]}" </dev/null 2>/dev/null || true)
   if [ -z "$hits" ]; then
     echo "  no matches"
     PASS=$((PASS + 1))
@@ -289,6 +307,13 @@ run_rule "T10" \
   "Banned: re-defining a shared daimon.testing builder locally (import it from daimon.testing)" \
   'def _?(make_ma_agent|make_fake_agent|make_fake_environment|make_fake_session|make_ma_environment|make_agent_env_handler|build_turn_router|build_anthropic|build_fake_anthropic|build_no_retry_anthropic|make_tarball|make_fernet|make_archive_agent_handler|lifespan|parse_jsonrpc(_response)?|call_tool_via_http|agent_response|environment_response)\s*\(' \
   SEARCH_PATHS ALLOWLIST_T10
+
+# T11: a method reference can be an attribute on any object, so only its
+# spelling and its file's package determine whether it is allowed.
+run_rule "T11" \
+  "Banned: driver refusal builder name outside its driver packages" \
+  'missing_capability_error' \
+  OTHER_PROD_PYTHON ALLOWLIST_T11
 
 
 echo "$DIVIDER"

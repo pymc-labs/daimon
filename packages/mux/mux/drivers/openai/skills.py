@@ -418,7 +418,7 @@ class OpenAISkills:
     async def create(self, scope: Scope, bundle: SkillUpload, *, key: str) -> Skill:
         self._c.authorize(scope, "skill")
         if bundle.display_title is not None:
-            raise self._c.unsupported("skill_display_title")
+            raise self._c.missing_capability_error("skill_display_title")
         body = bundle_zip(bundle)
         if escaped_metadata(bundle):
             raise _unusable()
@@ -436,7 +436,7 @@ class OpenAISkills:
     ) -> SkillVersion:
         self._c.authorize(scope, "skill", skill_id)
         if bundle.display_title is not None:
-            raise self._c.unsupported("skill_display_title")
+            raise self._c.missing_capability_error("skill_display_title")
         body = bundle_zip(bundle)
         if escaped_metadata(bundle):
             raise _unusable()
@@ -469,7 +469,7 @@ class OpenAISkills:
     async def list(self, scope: Scope, *, page: PageRequest) -> Page[Skill]:
         self._c.authorize(scope, "skill")
         if not scope.is_platform:
-            raise self._c.unsupported("tenant_skill_listing")
+            raise self._c.missing_capability_error("tenant_skill_listing")
         return page_of(await self._c.call("GET", "/skills", params=query(page)), self._decode)
 
     @owned
