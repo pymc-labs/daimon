@@ -682,9 +682,11 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         f"{_V}[a message trigger needs channels or a match]",
     ),
     "Its `message` has `text`": _MSG + "test_a_message_trigger_reads_the_message_it_was_given",
-    "A workflow that runs no agent, code, tool or other workflow costs nothing.": (
+    "A workflow that runs no agent, code or other workflow costs nothing.": (
         _MSG + _AWAY_TEST,
         _W + "test_spec.py::test_a_spec_spends_only_through_a_step_that_costs",
+        _W
+        + "test_runs.py::test_a_run_of_free_steps_finishes_on_an_empty_balance_and_an_agent_step_is_held",
     ),
     "`react` goes on a Post or Finish step": (
         _REACT,

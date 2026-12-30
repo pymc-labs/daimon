@@ -96,12 +96,15 @@ EACH = {"kind": "for_each", "items": "${{ [] }}", "next": "f"}
     [
         ({"kind": "approval", "approvers": ["owner"], "next": "f"}, False),
         ({"kind": "wait", "for": "1h", "next": "f"}, False),
-        ({"kind": "wait", "poll": POLL, "next": "f"}, True),
+        ({"kind": "wait", "poll": POLL, "next": "f"}, False),
+        ({"kind": "action", "tool": "daimon-mcp/read_window", "next": "f"}, False),
+        ({"kind": "action", "tool": "daimon-actions/company_emails", "next": "f"}, False),
         ({"kind": "code", "source": "pass", "next": "f"}, True),
         ({"kind": "workflow", "workflow": "w", "next": "f"}, True),
         (EACH | {"do": {"kind": "agent", "instructions": "x"}}, True),
         (EACH | {"do": {"kind": "post", "to": "home", "message": "x"}}, False),
         (EACH | {"do": {"kind": "approval", "approvers": ["owner"]}}, False),
+        (EACH | {"do": {"kind": "action", "tool": "daimon-mcp/read_window"}}, False),
     ],
 )
 def test_a_spec_spends_only_through_a_step_that_costs(node: dict[str, Any], spends: bool) -> None:

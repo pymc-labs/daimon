@@ -588,15 +588,16 @@ AnyNode = (
 
 #: Trigger kinds no person starts: `triggered_by` names nobody for a run they start.
 MACHINE_TRIGGERS: Final = frozenset({"schedule", "webhook", "event", "message", "poll"})
-_FREE: Final = frozenset({"branch", "transform", "wait", "post", "finish", "approval"})
+#: The step kinds that can cost money: they run a model or a sandbox. Any other kind, an
+#: Action and a poll wait included, is metered nowhere. Listing what costs, not what is free,
+#: makes a new kind count as costing until someone says otherwise.
+_COSTS: Final = frozenset({"agent", "code", "workflow"})
 
 
 def can_spend(spec: Spec) -> bool:
     """Whether a run may cost money. One that can't skips the spend gate and daily caps."""
     steps = (n.do if isinstance(n, ForEachNode) else n for n in spec.nodes.values())
-    return any(
-        s.kind not in _FREE or (isinstance(s, WaitNode) and s.poll is not None) for s in steps
-    )
+    return any(s.kind in _COSTS for s in steps)
 
 
 def private_steps(spec: Spec) -> frozenset[str]:
