@@ -20,6 +20,7 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
+from daimon.core.features.registry import FEATURES
 from daimon.testing.source_scan import REPO_ROOT, docstring_ids
 
 from .test_no_foreign_platform_names import (
@@ -27,6 +28,11 @@ from .test_no_foreign_platform_names import (
     _SKIPPED_FILES,  # pyright: ignore[reportPrivateUsage]
     _in_log_call,  # pyright: ignore[reportPrivateUsage]
 )
+
+
+def test_personal_github_access_says_it_is_not_in_use() -> None:
+    assert FEATURES["github_user_access"].doc.endswith("Not in use yet.")
+
 
 #: Whole-word internal terms. "turn" is a noun here; "turn it on" is the verb and fine.
 #: Code spans, paths and identifiers (`mcp_servers`, `/mnt/session/outputs`) are not prose.

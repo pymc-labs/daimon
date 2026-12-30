@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import uuid
+from typing import Literal
 
-from daimon.core.credential_env import assemble_env_bytes
+import pytest
+from daimon.core._models import AgentFile
+from daimon.core.credential_env import GitHubKeyMode, assemble_env_bytes
 from daimon.core.session_snapshot import hash_env_bytes
 from daimon.core.stores.agent_files import list_agent_files
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.turn_keys import (
     list_mounted_key_names,
     list_turn_key_names,
@@ -15,6 +20,7 @@ from daimon.core.turn_keys import (
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
 
 async def test_list_turn_key_names_returns_ascending_by_key(db_session: AsyncSession) -> None:
@@ -37,6 +43,39 @@ async def test_list_turn_key_names_empty_for_agent_with_no_rows(db_session: Asyn
     names = await list_turn_key_names(db_session, tenant_id=tenant.id, agent_id=tenant.id)
 
     assert names == (), "an agent with no stored keys must return an empty tuple, not None"
+
+
+async def test_unreadable_saved_value_keeps_key_name_lookups_best_effort(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    db_session.info["crypto_keys"] = ()
+    db_session.add(
+        AgentFile(
+            tenant_id=tenant.id,
+            agent_id=tenant.id,
+            key="SAVED_KEY",
+            content="unreadable-ciphertext",
+            encoding="fernet_v1",
+        )
+    )
+    await db_session.flush()
+
+    assert await list_turn_key_names(db_session, tenant_id=tenant.id, agent_id=tenant.id) == (
+        "SAVED_KEY",
+    )
+    with capture_logs() as logs:
+        names = await list_mounted_key_names(
+            db_session,
+            tenant_id=tenant.id,
+            agent_id=tenant.id,
+            env_sha256="recorded-hash-of-the-existing-session",
+        )
+    assert names == ()
+    assert [
+        entry["error"] for entry in logs if entry["event"] == "turn_keys.names_unavailable"
+    ] == ["ValueError"]
+    assert "unreadable-ciphertext" not in str(logs)
 
 
 async def test_list_turn_key_names_returns_a_plain_tuple_of_str(db_session: AsyncSession) -> None:
@@ -106,7 +145,47 @@ def test_render_keys_element_escapes_xml_metacharacters() -> None:
 async def _mounted_hash(session: AsyncSession, *, tenant_id: uuid.UUID) -> str:
     """The hash a session freezes when it mounts this agent's current keys."""
     rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=tenant_id)
-    return hash_env_bytes(assemble_env_bytes(rows))
+    return hash_env_bytes(assemble_env_bytes(rows, github="keep"))
+
+
+@pytest.mark.parametrize(
+    ("mode", "github", "expected"),
+    (
+        ("shadow", "app", ("CUSTOM_KEY", "GH_PAT", "OPENAI_API_KEY")),
+        ("on", "person", ("OPENAI_API_KEY",)),
+    ),
+)
+async def test_mounted_key_names_follow_personal_github_mode(
+    db_session: AsyncSession,
+    mode: Literal["shadow", "on"],
+    github: GitHubKeyMode,
+    expected: tuple[str, ...],
+) -> None:
+    tenant = await make_tenant(db_session)
+    await new_agent_file(db_session, tenant, agent_id=tenant.id, key="GH_PAT", content="ordinary")
+    await new_agent_file(
+        db_session, tenant, agent_id=tenant.id, key="CUSTOM_KEY", content="ghs_" + "a" * 20
+    )
+    await new_agent_file(
+        db_session, tenant, agent_id=tenant.id, key="OPENAI_API_KEY", content="ordinary"
+    )
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value=mode,
+        set_by=None,
+        surface="cli",
+    )
+    rows = await list_agent_files(db_session, tenant_id=tenant.id, agent_id=tenant.id)
+    digest = hash_env_bytes(assemble_env_bytes(rows, github=github))
+    assert (
+        await list_mounted_key_names(
+            db_session, tenant_id=tenant.id, agent_id=tenant.id, env_sha256=digest
+        )
+        == expected
+    )
 
 
 async def test_list_mounted_key_names_returns_names_when_hash_matches(

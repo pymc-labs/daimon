@@ -87,6 +87,9 @@ def same_model(old: BaseModel, new: BaseModel) -> None:
 
 
 class SessionFactory:
+    def __init__(self) -> None:
+        self.info: dict[str, object] = {}
+
     async def __aenter__(self) -> "SessionFactory":
         return self
 

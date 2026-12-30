@@ -18,6 +18,8 @@ import importlib.resources
 import re
 import shlex
 import uuid
+from dataclasses import dataclass, field
+from typing import Literal
 
 import structlog
 from anthropic import AsyncAnthropic
@@ -26,7 +28,9 @@ from anthropic.types.beta.beta_managed_agents_file_resource_params import (
     BetaManagedAgentsFileResourceParams,
 )
 from daimon.core.env_file import env_row_skip_reason, serialize_env_file
+from daimon.core.features.staged import github_person_mode
 from daimon.core.github_app_auth import BotIdentity
+from daimon.core.github_key_policy import legacy_delivery_github_name, personal_github_key
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import upload_credential_file
 from daimon.core.stores.agent_files import list_agent_files
@@ -44,6 +48,64 @@ GITHUB_REPOS_MOUNT_PATH = "github-repos.tsv"
 GITHUB_REPO_SCRIPT_MOUNT_PATH = "github-repo.sh"
 _REPOSITORY_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 _TOKEN_VARIABLE = re.compile(r"GH_TOKEN_I[0-9]+_[0-9]+\Z")
+GitHubKeyMode = Literal["keep", "app", "person"]
+
+
+@dataclass(frozen=True)
+class KeyFileDecision:
+    """The exact file a turn may read, including an empty mounted file."""
+
+    body: bytes = field(repr=False)
+    sha256: str
+    rows: tuple[AgentFileRow, ...] = field(repr=False)
+    mode: GitHubKeyMode
+
+
+class KeyFileUnspecified:
+    """Ask for a key-file decision at the point a new session is made."""
+
+
+KEY_FILE_UNSPECIFIED = KeyFileUnspecified()
+KeyFileChoice = KeyFileDecision | None | KeyFileUnspecified
+
+
+def decide_key_file(rows: list[AgentFileRow], *, mode: GitHubKeyMode) -> KeyFileDecision | None:
+    """One delivery decision wherever a key file is made or handed over."""
+    delivered = tuple(row for row in rows if row.key not in withheld_keys(rows, mode))
+    if not delivered:
+        return None
+    body = assemble_env_bytes(list(delivered), github=mode)
+    return KeyFileDecision(body, hashlib.sha256(body).hexdigest(), delivered, mode)
+
+
+async def agent_key_file(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    exclude_github: bool = True,
+) -> KeyFileDecision | None:
+    """Read an agent's rows and decide the next key file made or handed over."""
+    async with session_factory() as session:
+        rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
+        mode = await key_mode(session, tenant_id, agent_id) if exclude_github and rows else "keep"
+    return decide_key_file(rows, mode=mode)
+
+
+async def key_mode(
+    session: AsyncSession, tenant_id: uuid.UUID, agent_id: uuid.UUID
+) -> GitHubKeyMode:
+    """The key policy for this agent's next session or turn."""
+    return "person" if await github_person_mode(session, tenant_id, agent_id) == "on" else "app"
+
+
+def withheld_keys(rows: list[AgentFileRow], github: GitHubKeyMode) -> set[str]:
+    """Names withheld from one keys file; never expose or log their values."""
+    if github == "keep":
+        return set()
+    if github == "app":
+        return {row.key for row in rows if legacy_delivery_github_name(row.key)}
+    return {row.key for row in rows if personal_github_key(row.key, row.content)}
 
 
 def github_repo_script_bytes() -> bytes:
@@ -116,12 +178,7 @@ async def upload_github_repo_helpers_and_mount(
 ENV_REQUIREMENT_PREFIX = "agent-env:"
 
 
-def session_env_key(key: str, *, exclude_github: bool) -> bool:
-    """The session owner's app-mode exclusion, before value decoding/upload."""
-    return not exclude_github or key not in ("GH_TOKEN", "GITHUB_TOKEN")
-
-
-def assemble_env_bytes(rows: list[AgentFileRow]) -> bytes:
+def assemble_env_bytes(rows: list[AgentFileRow], *, github: GitHubKeyMode) -> bytes:
     """Pure: build .env byte content from secret rows.
 
     Returns empty bytes for empty rows (caller decides whether to skip upload).
@@ -141,7 +198,10 @@ def assemble_env_bytes(rows: list[AgentFileRow]) -> bytes:
     admin-set ordinary name such as `DATABASE_URL` still mounts.
     """
     kept: list[tuple[str, str]] = []
+    withheld = withheld_keys(rows, github)
     for row in rows:
+        if row.key in withheld:
+            continue
         problem = env_row_skip_reason(row.key, row.content)
         if problem is not None:
             _log.warning(
@@ -160,6 +220,8 @@ async def upload_env_file(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     rows: list[AgentFileRow],
+    github: GitHubKeyMode = "keep",
+    body: bytes | None = None,
     ttl_hours: int = 1,
     scope: Scope | None = None,
 ) -> str:
@@ -173,7 +235,7 @@ async def upload_env_file(
     file_id = await _upload_disposable(
         anthropic,
         session_factory,
-        content=assemble_env_bytes(rows),
+        content=assemble_env_bytes(rows, github=github) if body is None else body,
         mount_path=_MOUNT_PATH,
         ttl_hours=ttl_hours,
         secret_values=[row.content for row in rows],
@@ -256,6 +318,7 @@ async def upload_env_and_mount(
     agent_id: uuid.UUID,
     ttl_hours: int = 1,
     exclude_github: bool = False,
+    decision: KeyFileChoice = KEY_FILE_UNSPECIFIED,
 ) -> BetaManagedAgentsFileResourceParams | None:
     """Fetch the agent's tenant-scoped secrets, upload them as a `.env`, mount it.
 
@@ -269,18 +332,24 @@ async def upload_env_and_mount(
     The requested mount_path is ".env"; MA serves it at
     `/mnt/session/uploads/.env` (skills read from there).
     """
-    async with session_factory() as session:
-        rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
-    rows = [row for row in rows if session_env_key(row.key, exclude_github=exclude_github)]
-    if not rows:
+    if isinstance(decision, KeyFileUnspecified):
+        decision = await agent_key_file(
+            session_factory,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            exclude_github=exclude_github,
+        )
+    if decision is None:
         return None
 
     file_id = await upload_env_file(
         anthropic,
         session_factory,
-        rows=rows,
+        rows=list(decision.rows),
+        github=decision.mode,
+        body=decision.body,
         ttl_hours=ttl_hours,
         scope=resource_scope(tenant_id=str(tenant_id)),
     )
-    _log.info("credential_env.mounted", file_id=file_id, key_count=len(rows))
+    _log.info("credential_env.mounted", file_id=file_id, key_count=len(decision.rows))
     return {"type": "file", "file_id": file_id, "mount_path": _MOUNT_PATH}

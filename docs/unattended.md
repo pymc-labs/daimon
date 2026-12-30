@@ -202,7 +202,7 @@ turns apart:
 | Turn | Signed as |
 | --- | --- |
 | A routine that posts to a channel or thread, while its run is live | that routine, its room and its owner |
-| A Managed Agents routine that posts to its owner's DM, while its run is live | that routine, the owner and their DM, room `dm` |
+| A routine that posts to its owner's DM, while its run is live: on Claude, or on a hosted provider with DM credentials enabled | that routine, the owner and their DM, room `dm` |
 | Any eligible queued turn that runs in its own thread, or a watch report in the new thread it opened ([every reason](mcp-servers.md#let-a-server-verify-who-is-calling)) | its reason, read as a routine posting there: `watch_fired` for a firing in the watch's own thread, `watch_report` in the new thread |
 | A watch report to its owner's DM, while it runs | its reason, the owner and their DM, room `dm` |
 | A workflow's call to a [connection](connections.md) from a step or Action with no place or in a DM, or from a wait's check | that workflow and the person the run is for as `sub`, with no place. It is not a private chat: a later step may post the result, and the run's page shows it |
@@ -211,7 +211,7 @@ turns apart:
 
 Other turns sign no `routine` or `wake`.
 These include a routine with no destination, and a timer in a DM or channel. On OpenAI and
-Gemini they get no call at all, nor does a routine that posts to its owner's DM. Watch polls, helpers, `daimon run` and checkpoints are the same: a helper
+Gemini they get no call at all. Watch polls, helpers, `daimon run` and checkpoints are the same: a helper
 signs only the asking person and place, as `sub`, `channel` and `room`.
 [An agent chat](#an-agent-chat) signs its own claims.
 

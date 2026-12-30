@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import io
 import json
 import uuid
 from collections.abc import Awaitable, Callable
@@ -73,20 +74,26 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.errors import TurnError
 from daimon.core.lead_intake_execution import current_intake_execution
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.rule_views import RoutineOrigin
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolCall
 from daimon.core.turn.posture import PolicyApproval
 from daimon.core.turn.unattended_capabilities import StepTools
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from mux.errors import ScopeViolation
 from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
     MARouter,
     build_fake_anthropic,
+    combine_handlers,
     list_response,
+    make_fake_ma_handler,
     session_response,
     sse_response,
 )
@@ -2213,6 +2220,64 @@ async def test_a_steps_memory_file_tools_follow_the_built_ins_guardrail(
     )
     read = await postures[0].decide(ToolCall(tool_use_id="t", server_name=None, tool_name="read"))
     assert read.allow is allowed, "the memory's file tools run only where built-ins are allowed"
+
+
+async def test_continued_workflow_keeps_the_file_mounted_at_creation_across_mode_changes(
+    run_turn: RunTurn,
+    headless_identity: HeadlessIdentity,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant_id = headless_identity.tenant_id
+    agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_x")
+    tenant = await get_tenant(db_session, tenant_id)
+    assert tenant is not None
+    await new_agent_file(db_session, tenant, agent_id=agent_uuid, key="gh_pat", content="saved")
+    await db_session.commit()
+    state = FakeSessionsState(ma=FakeMAState())
+    state.ma.agents["agent_x"] = ma_agent(
+        id="agent_x", name="test-agent", model=_MODEL_ID, created_at=_NOW
+    ).model_dump(mode="json")
+    client = build_fake_anthropic(
+        combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
+    )
+    original = b"gh_pat=saved\n"
+    uploaded = await client.beta.files.upload(file=(".env", io.BytesIO(original), "text/plain"))
+    created = await client.beta.sessions.create(
+        agent="agent_x",
+        environment_id="env_x",
+        resources=[{"type": "file", "file_id": uploaded.id, "mount_path": ".env"}],
+    )
+    original_resources = tuple(state.resources[created.id])
+    for mode in ("off", "on", "off"):
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant_id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value=mode,
+            set_by=None,
+            surface="cli",
+        )
+        await db_session.commit()
+        await run_turn(
+            anthropic=client,
+            agent_id="agent_x",
+            environment_id="env_x",
+            trigger_message="next step",
+            agent_uuid=agent_uuid,
+            session_factory=db_session_factory,
+            session_id=created.id,
+            step=headless_runner.StepTurn(
+                tools=StepTools(),
+                decide=lambda base: base,
+                workflow_run_id=uuid.uuid4(),
+                workflow_step_id=uuid.uuid4(),
+                on_session=AsyncMock(return_value=None),
+            ),
+        )
+        assert state.sandbox[created.id]["/mnt/session/uploads/.env"] == original
+        assert tuple(state.resources[created.id]) == original_resources
 
 
 async def test_a_workflow_step_session_is_stamped_and_settles_through_usage_recording(

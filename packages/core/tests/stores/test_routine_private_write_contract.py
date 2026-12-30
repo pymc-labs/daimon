@@ -20,7 +20,7 @@ _STORE = "core/daimon/core/stores/routines.py"
 # the sole operator requester. Read sites and model/migration declarations also count.
 # Each pair is (save-helper or requester mentions, private-flag mentions).
 _REVIEWED_COUNTS: dict[str, tuple[int, int]] = {
-    "adapters/cli/daimon/adapters/cli/commands/routines.py": (2, 14),
+    "adapters/cli/daimon/adapters/cli/commands/routines.py": (2, 18),
     "adapters/cli/daimon/adapters/cli/commands/workflows.py": (0, 1),
     "adapters/discord/daimon/adapters/discord/routine_delivery.py": (0, 2),
     "adapters/mcp/daimon/adapters/mcp/tools/routines.py": (0, 30),
@@ -40,7 +40,7 @@ _REVIEWED_COUNTS: dict[str, tuple[int, int]] = {
     "core/daimon/core/door_decision.py": (0, 3),
     "core/daimon/core/erasure.py": (0, 1),
     "core/daimon/core/features/registry.py": (0, 5),
-    "core/daimon/core/fire/run.py": (0, 10),
+    "core/daimon/core/fire/run.py": (0, 9),
     "core/daimon/core/ops_catalog.py": (0, 2),
     "core/daimon/core/platform_words.py": (0, 10),
     "core/daimon/core/privacy.py": (0, 11),
@@ -50,7 +50,7 @@ _REVIEWED_COUNTS: dict[str, tuple[int, int]] = {
     "core/daimon/core/scheduler.py": (0, 3),
     "core/daimon/core/stores/file_uploads.py": (0, 1),
     "core/daimon/core/stores/retention.py": (0, 1),
-    "core/daimon/core/stores/routines.py": (8, 35),
+    "core/daimon/core/stores/routines.py": (8, 37),
     "core/daimon/core/stores/scoped_config_read.py": (0, 6),
     "core/daimon/core/tool_titles.py": (0, 1),
     "core/daimon/core/turn/person_calls.py": (0, 5),

@@ -32,9 +32,10 @@ from cryptography.fernet import MultiFernet
 from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
 from daimon.core.config import GithubAppSettings
 from daimon.core.credential_env import (
-    assemble_env_bytes,
+    decide_key_file,
     github_repo_map_sha256,
     github_repo_script_sha256,
+    key_mode,
 )
 from daimon.core.db_transient import sqlstate
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
@@ -51,7 +52,6 @@ from daimon.core.session_snapshot import (
     desired_snapshot,
     fingerprint_identity,
     fingerprint_mutable,
-    hash_env_bytes,
     needs_chat_session,
     snapshot_from_retrieved_session,
 )
@@ -422,7 +422,8 @@ async def desired_snapshot_for(
     """
     async with sessionmaker() as session:
         rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_uuid)
-        rows = [row for row in rows if row.key not in ("GH_TOKEN", "GITHUB_TOKEN")]
+        github = await key_mode(session, tenant_id, agent_uuid) if rows else "app"
+        key_file = decide_key_file(rows, mode=github) if toolset.env_file else None
         memory_store_id, personal_memory_store_id = await _desired_memory_stores(
             session,
             tenant_id=tenant_id,
@@ -497,9 +498,7 @@ async def desired_snapshot_for(
         github_repo_script_sha256=(
             github_repo_script_sha256() if has_multi_installation_tokens else None
         ),
-        env_sha256=(
-            hash_env_bytes(assemble_env_bytes(rows)) if rows and toolset.env_file else None
-        ),
+        env_sha256=None if key_file is None else key_file.sha256,
         repo_url=None,
         repo_branch=None,
         memory_store_id=memory_store_id,

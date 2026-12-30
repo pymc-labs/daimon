@@ -130,7 +130,7 @@ from daimon.adapters.discord.watch_access import require_watch_thread_access
 from daimon.adapters.discord.workflow_asks import AskButton
 from daimon.adapters.discord.workflow_cards import card_editor, card_sender, web_at
 from daimon.adapters.discord.workflow_delivery import make_discord_workflow_poster
-from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, DM_SCOPE_PREFIX
+from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.agent_identity import (
     AgentIdentity,
     identity_enabled_for,
@@ -853,10 +853,6 @@ async def requester_membership(guild: discord.Guild, external_user_id: str) -> M
         is_bot=member.bot is True,
         role_ids=tuple(member_role_ids(member)),
     )
-
-
-# Existing continuation callers retain the same live member lookup.
-_requester_role = requester_role
 
 
 class DaimonBot(commands.Bot):
@@ -4951,10 +4947,13 @@ class DaimonBot(commands.Bot):
             # rows are pushed back, not offered every poll, and run if the server comes back
             # (as on Slack and Teams).
             return False
-        if wake.thread_id.startswith(DM_SCOPE_PREFIX):
+        from daimon.core.continuity.timers import timer_dispatch_scope
+
+        scope = timer_dispatch_scope(wake.platform, wake.thread_id)
+        if scope == "dm":
             self._spawn(self._go_on_in_private(wake))
             return await self._open_scope_timers(wake)
-        if wake.thread_id.startswith(CHANNEL_SCOPE_PREFIX):
+        if scope == "channel":
             return await self._open_scope_timers(wake, run_timer=self._run_channel_timer)
         try:
             thread_id = int(wake.thread_id)
@@ -5198,6 +5197,7 @@ class DaimonBot(commands.Bot):
             deliver_dm_report,
             open_report_thread,
         )
+        from daimon.core.continuity.watch_turn import watch_delivery_scope
         from daimon.core.direct_messages import (
             DirectMessageAccessRevoked,
             dm_watch_source,
@@ -5211,7 +5211,7 @@ class DaimonBot(commands.Bot):
             watch = None if firing is None else await get_watch(db, firing.watch_id)
         if watch is None:
             raise AdmissionDenied(reason="runs_elsewhere")
-        if watch.delivery == "dm":
+        if watch_delivery_scope(watch) == "dm":
 
             async def run_turn(current: WatchRow) -> str:
                 async with self.runtime.sessionmaker() as session:
@@ -5270,7 +5270,7 @@ class DaimonBot(commands.Bot):
                 membership_resolver=self.membership_resolver,
             )
             return
-        if watch.delivery != "new_thread":
+        if watch_delivery_scope(watch) != "new_thread":
             raise AdmissionDenied(reason="runs_elsewhere")
         thread = await open_report_thread(self.runtime.sessionmaker, row, client=self)
         if thread.id in self._processing:
@@ -5447,9 +5447,13 @@ class DaimonBot(commands.Bot):
                 else Role.USER
             )
             _role_ids = member_role_ids(member)
+            event_role_ids = tuple(_role_ids)
             category_id, category_unresolved = access.category_id, False
         else:
-            role, _role_ids = await _requester_role(thread.guild, row.requester_external_user_id)
+            membership = await requester_membership(thread.guild, row.requester_external_user_id)
+            role = Role.ADMIN if membership.is_admin else Role.USER
+            _role_ids = list(membership.role_ids)
+            event_role_ids = None if membership.is_member is None else tuple(_role_ids)
             post_state = await _channel_protection_state(
                 self.runtime.sessionmaker, tenant_id=tenant_id, channel=thread
             )
@@ -5460,9 +5464,9 @@ class DaimonBot(commands.Bot):
             self.runtime.turn_deps,
             tenant_id=tenant_id,
             requester_org=RequesterOrg.HOST,
-            # A failed lookup reads as no roles (`requester_role`): leave it to the member
-            # mirror and one fresh fetch rather than call it an outsider.
-            standing=StandingRequest(tuple(_role_ids) or None),
+            # Only a failed lookup has no event evidence; then the member mirror
+            # and one fresh fetch decide the person's standing.
+            standing=StandingRequest(event_role_ids),
             platform="discord",
             external_user_id=row.requester_external_user_id,
             channel_id=row.parent_channel_id,
