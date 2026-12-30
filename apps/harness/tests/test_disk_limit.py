@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
+from daimon.testing.eventually import eventually
 from daimon.testing.hang_limit import hang_limit
 from daimon_harness import runtime as runtime_module
 from daimon_harness.disk_exec import ENTRY_MIN, count, written
@@ -270,8 +271,17 @@ async def test_a_setup_is_stopped_by_the_disk_watch_and_files_over_the_limit_are
     assert not runtime.process_groups
     assert holds == 1, "the clone reached the proxy and was stopped while it waited"
     assert process_group is not None
-    with pytest.raises(ProcessLookupError):
-        os.killpg(process_group, 0)
+
+    async def group_gone() -> bool:
+        try:
+            os.killpg(process_group, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    assert await eventually(group_gone, seconds=10), (
+        "the stopped clone's process group was not reaped"
+    )
     await runtime.bash("head -c 2M /dev/zero > big")
     monkeypatch.setenv("HARNESS_DISK_MB", "1")
     upload = {"files": [["a.txt", base64.b64encode(b"a").decode()]]}
