@@ -42,6 +42,7 @@ from dataclasses import dataclass
 
 from daimon.core.admin_actions import DelegatedAction, admin_for_action, is_personal_user_credential
 from daimon.core.channel_audience import AudienceMode
+from daimon.core.contained_run import ContainedClaim, ContainedGrant
 from daimon.core.stores.domain import McpTokenKind, Role
 from daimon.core.turn_hold import TurnHold
 
@@ -121,6 +122,9 @@ class AuthIdentity:
     action_step: bool = False
     # An isolated agent's: its claim (`mcp_auth.ISOLATED_CLAIM`), or the agent as it is now.
     isolated: bool = False
+    # Verified against the credential's own row by the token verifier.
+    contained_claim: ContainedClaim | None = None
+    contained_grant: ContainedGrant | None = None
 
     def admin_for(self, action: DelegatedAction | None = None) -> bool:
         return (

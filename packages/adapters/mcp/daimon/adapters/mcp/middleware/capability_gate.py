@@ -28,6 +28,7 @@ from typing import Any, Final
 
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
+from daimon.adapters.mcp.contained_access import admits_identity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import ProxiedApprovalRefused
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin, list_running_origins
@@ -488,6 +489,14 @@ class CapabilityGateMiddleware(Middleware):
             raise ToolError(f"{tool} is now called {renamed}. Call {renamed} instead.")
         ctx = context.fastmcp_context
         auth = await ctx.get_state("auth") if ctx is not None else None
+        if isinstance(auth, AuthIdentity) and not await admits_identity(
+            self._runtime.session_factory,
+            self._runtime.settings,
+            auth,
+            server=DAIMON_SERVER_NAME,
+            tool=tool,
+        ):
+            raise ToolError(RUN_UNAVAILABLE)
         if isinstance(auth, AuthIdentity) and (
             refused := await step_refusal(self._runtime, auth, tool, context.message.arguments)
         ):
@@ -554,6 +563,18 @@ class CapabilityGateMiddleware(Middleware):
         auth = await ctx.get_state("auth") if ctx is not None else None
         if not isinstance(auth, AuthIdentity):
             return tools
+        if auth.contained_claim is not None:
+            tools = [
+                tool
+                for tool in tools
+                if await admits_identity(
+                    self._runtime.session_factory,
+                    self._runtime.settings,
+                    auth,
+                    server=DAIMON_SERVER_NAME,
+                    tool=tool.name,
+                )
+            ]
         private = False
         if auth.routine_id is not None:
             from daimon.adapters.mcp.tools._call_place import routine_privacy

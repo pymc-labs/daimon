@@ -2062,6 +2062,10 @@ class McpToken(Base):
             name="ck_mcp_tokens_surface",
         ),
         CheckConstraint(
+            "contained IS NULL OR (kind = 'agent' AND surface = 'provider_turn')",
+            name="ck_mcp_tokens_contained",
+        ),
+        CheckConstraint(
             "skill_bytes_read >= 0 AND skill_calls >= 0", name="ck_mcp_tokens_skill_reads"
         ),
         CheckConstraint(
@@ -2098,6 +2102,8 @@ class McpToken(Base):
     channel_id: Mapped[str | None]
     # `provider_turn`: a chat-execution credential with no confirmation surface.
     surface: Mapped[str | None]
+    # Frozen tool grant for one contained provider turn; NULL for ordinary credentials.
+    contained: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     # Agent purposes distinguish coding, report and internal execution credentials.
     # A CLI row with purpose 'internal' registers a personal company-data key.
     # Ordinary CLI and operator credentials have no purpose.

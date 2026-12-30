@@ -13,11 +13,13 @@ jti-revocation tests:
 from __future__ import annotations
 
 import datetime as dt
+import json
 import uuid
 
 import jwt as pyjwt
 import pytest
 from daimon.adapters.mcp.auth.verifier import (
+    CONTAINED_GRANT_KEY,
     REFUSAL_AUDIT_TOOL,
     SCOPES_CLAIM,
     TOKEN_JTI_CLAIM,
@@ -25,8 +27,10 @@ from daimon.adapters.mcp.auth.verifier import (
     DaimonJWTVerifier,
     would_coding_key_pass,
 )
+from daimon.core.contained_run import ContainedGrant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
+    CONTAINED_CLAIM,
     mint_agent_mcp_token,
     mint_chat_mcp_token,
     mint_cli_mcp_token,
@@ -55,6 +59,66 @@ from .test_owner_coding_key import coding_key_surface
 
 SECRET = b"a" * 32
 LEGACY_CUTOFF = dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)
+
+
+async def test_contained_claim_requires_its_rows_exact_grant(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    now = dt.datetime.now(dt.UTC)
+    grant = ContainedGrant(
+        "future_step",
+        frozenset({"now"}),
+        frozenset(),
+        (),
+        (),
+        (),
+        "agent_one",
+        "https://example.test/mcp",
+    )
+    async with sessionmaker.begin() as s:
+        tenant_id, account_id = await seed_tenant_and_account(s)
+        token = await mint_agent_mcp_token(
+            s,
+            account_id=account_id,
+            tenant_id=tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=grant.agent_id),
+            label="turn",
+            secret=SECRET,
+            now=now,
+            ttl_days=120 / 86400,
+            chat_execution=True,
+            surface="provider_turn",
+            contained_grant=grant,
+            contained_id=uuid.uuid4(),
+        )
+    verifier = DaimonJWTVerifier(secret=SECRET, sessionmaker=sessionmaker)
+    access = await verifier.verify_token(token)
+    assert access is not None
+    assert access.claims[CONTAINED_GRANT_KEY] == grant.to_record()
+    assert CONTAINED_CLAIM in access.claims
+    claims = pyjwt.decode(token, SECRET, algorithms=["HS256"])
+    other = ContainedGrant(
+        "future_step",
+        frozenset({"convert"}),
+        frozenset(),
+        (),
+        (),
+        (),
+        grant.agent_id,
+        grant.own_url,
+    )
+    async with sessionmaker.begin() as s:
+        await s.execute(
+            text("UPDATE mcp_tokens SET contained = CAST(:grant AS jsonb) WHERE jti = :jti"),
+            {"grant": json.dumps(other.to_record()), "jti": uuid.UUID(claims["jti"])},
+        )
+    assert await verifier.verify_token(token) is None
+    async with sessionmaker.begin() as s:
+        await s.execute(
+            text("UPDATE mcp_tokens SET contained = NULL WHERE jti = :jti"),
+            {"jti": uuid.UUID(claims["jti"])},
+        )
+    assert await verifier.verify_token(token) is None
 
 
 async def test_provider_dm_credential_is_refused_off_and_accepted_on(

@@ -26,6 +26,7 @@ import functools
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, TypedDict, cast
 
@@ -33,6 +34,7 @@ import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, resolve_role
 from daimon.adapters.mcp.auth.verifier import (
     CHAT_EXECUTION_CLAIM,
+    CONTAINED_GRANT_KEY,
     EVAL_ITEM_CLAIM,
     FOREIGN_HOME_CLAIM,
     SCOPES_CLAIM,
@@ -62,10 +64,12 @@ from daimon.core.admin_authority import AuthorityCache, resolve_authority
 from daimon.core.anthropic_guard import AnthropicDisabled, without_anthropic
 from daimon.core.channel_backend import is_selfhosted_channel
 from daimon.core.config import Settings
+from daimon.core.contained_run import ContainedGrant, RunIdentity, parse_contained_claim
 from daimon.core.host_memory import HOST_MEMORY_TAG, HOST_MEMORY_TOOLS
 from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG
 from daimon.core.mcp_auth import (
     ACTION_STEP_CLAIM,
+    CONTAINED_CLAIM,
     HOST_BUILTINS_CLAIM,
     ISOLATED_CLAIM,
     ROUTINE_STARTED_PRIVATE_CLAIM,
@@ -490,6 +494,13 @@ class IdentityMiddleware(Middleware):
                 or signed_uuid("execution_id") is None
             ):
                 raise AuthorizationError("malformed routine start kind")
+            if CONTAINED_CLAIM in _token.claims and (
+                parse_contained_claim(_token.claims[CONTAINED_CLAIM]) is None
+                or (verified := ContainedGrant.from_record(_token.claims.get(CONTAINED_GRANT_KEY)))
+                is None
+                or not verified.agent_id
+            ):
+                raise AuthorizationError("malformed contained binding")
 
         # Keep chat execution identity separate from external agent credentials:
         # agent_id controls tool visibility and several authorization gates.
@@ -580,6 +591,24 @@ class IdentityMiddleware(Middleware):
                 # Only a chat credential lists its toolset's names (`search_transform`).
                 daimon_tools = enabled
 
+        contained_claim = (
+            parse_contained_claim(_token.claims.get(CONTAINED_CLAIM)) if _token else None
+        )
+        contained_grant = (
+            ContainedGrant.from_record(_token.claims.get(CONTAINED_GRANT_KEY)) if _token else None
+        )
+        if contained_claim is not None and contained_grant is not None and _token is not None:
+            contained_grant = replace(
+                contained_grant,
+                binding=RunIdentity(
+                    contained_claim.kind,
+                    contained_claim.id,
+                    tenant_id,
+                    account_id,
+                    contained_grant.agent_id,
+                    raw_bound_channel if isinstance(raw_bound_channel, str) else None,
+                ),
+            )
         identity = AuthIdentity(
             routine_id=signed_uuid("routine_id"),
             routine_started_private=(
@@ -647,6 +676,8 @@ class IdentityMiddleware(Middleware):
             daimon_tools=daimon_tools,
             new_own_tools=new_own_tools,
             action_step=action_step,
+            contained_claim=contained_claim,
+            contained_grant=contained_grant,
             isolated=agent_id is None
             and not action_step
             and await self._is_isolated(

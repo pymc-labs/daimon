@@ -90,6 +90,7 @@ from daimon.core.channel_skills import (
     turn_platform_skills,
 )
 from daimon.core.config import env_admits
+from daimon.core.contained_run import ContainedRun
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.dm_access import dm_agent_subject, private_turn_hold_refusal
@@ -495,6 +496,8 @@ class Admission:
     # has one and `DAIMON_TURN__CHANNEL_BACKENDS` is on; None otherwise.
     backend_revision: ConfigRevision | None = field(default=None, compare=False, repr=False)
     backend: BackendAdmission | None = field(default=None, compare=False, repr=False)
+    # Set only when an unattended run has been admitted with a contained policy.
+    contained: ContainedRun | None = None
     # Set by `bind_session` for a shared thread (`daimon.core.shared_threads`):
     # the synthetic owner of its session row. The session is then created and
     # refreshed with no caller credentials. None for every per-caller turn.

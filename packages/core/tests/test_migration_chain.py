@@ -440,6 +440,8 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
         reflected: bool,
         _compare_to: object,
     ) -> bool:
+        if kind == "column" and name == "contained" and expected != HEAD:
+            return False
         if (
             kind == "column"
             and name
@@ -601,6 +603,9 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
         ]
         assert all(f"'{name}'" in via["sqltext"] for name in ("mcp", "cli", "edit"))
     if expected == HEAD:
+        assert "ck_mcp_tokens_contained" in {
+            check["name"] for check in inspector.get_check_constraints("mcp_tokens")
+        }
         [offer_kind] = [
             c
             for c in inspector.get_check_constraints("door_offers")

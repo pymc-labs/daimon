@@ -45,6 +45,12 @@ from daimon.core.authz import (
     build_subject,
     build_turn_place,
 )
+from daimon.core.contained_run import (
+    ContainedClaim,
+    ContainedGrant,
+    contained_tool_policy,
+    parse_contained_claim,
+)
 from daimon.core.lead_intake_execution import (
     WorkflowExecution,
     current_intake_execution,
@@ -793,6 +799,8 @@ async def mint_agent_mcp_token(
     dm_routine_relay: DmRoutineRelay | None = None,
     dm_owner: str | None = None,
     private_kind: bool = False,
+    contained_grant: ContainedGrant | None = None,
+    contained_id: uuid.UUID | None = None,
 ) -> str:
     """Mint a long-lived, revocable, agent-scoped MCP JWT.
 
@@ -861,6 +869,7 @@ async def mint_agent_mcp_token(
     # Registered chat execution retains the ordinary chat surface. External
     # agent keys keep their existing restricted agent-chat surface. The signed
     # identity claim selects the mode; both modes use the same registry owner.
+    from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.stores.mcp_tokens import create_mcp_token_row
     from daimon.core.turn.ceiling import (
         PINNED_CHAT_TOKEN_MAX_TTL_S,
@@ -869,6 +878,29 @@ async def mint_agent_mcp_token(
 
     if template_turn != (label in TEMPLATE_TURN_LABELS):
         raise ValueError("only an agent template's own turn takes a template's label")
+    if (contained_grant is None) != (contained_id is None):
+        raise ValueError("a contained grant and run id are required together")
+    if contained_grant is not None and (
+        not contained_grant.agent_id
+        or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=contained_grant.agent_id) != agent_id
+    ):
+        raise ValueError("a contained grant must name this agent")
+    if contained_grant is not None and contained_grant.daimon_tools and not contained_grant.own_url:
+        raise ValueError("a contained grant needs its server address")
+    if contained_grant is not None and (
+        not chat_execution or surface != "provider_turn" or host_builtins
+    ):
+        raise ValueError("a contained run needs a provider turn without host built-ins")
+    if contained_grant is not None and not contained_tool_policy(contained_grant):
+        raise ValueError("an empty contained grant has no credential")
+    contained_record = None if contained_grant is None else contained_grant.to_record()
+    contained_claim = (
+        None
+        if contained_grant is None or contained_id is None
+        else ContainedClaim.of(contained_grant, contained_id)
+    )
+    if contained_grant is not None:
+        contained_grant.digest()  # Enforce the serialized size before inserting a row.
     max_ttl_s = (
         PROVIDER_TURN_TOKEN_MAX_TTL_S if surface == "provider_turn" else PINNED_CHAT_TOKEN_MAX_TTL_S
     )
@@ -942,6 +974,7 @@ async def mint_agent_mcp_token(
         platform=platform,
         channel_id=channel_id,
         surface=surface,
+        contained=contained_record,
         purpose=purpose,
         client=client,
         eval_item_id=eval_item_id or (current_eval_item.get() if internal else None),
@@ -962,6 +995,8 @@ async def mint_agent_mcp_token(
         claims[HOST_BUILTINS_CLAIM] = True
     if isolated:
         claims[ISOLATED_CLAIM] = True
+    if contained_claim is not None:
+        claims[CONTAINED_CLAIM] = contained_claim.as_dict()
     if workflow_execution is not None:
         claims["workflow_run_id"] = str(workflow_execution.run_id)
         claims["execution_id"] = str(workflow_execution.execution_id)
@@ -1012,6 +1047,8 @@ HOST_BUILTINS_CLAIM = "host_builtins"
 #: An isolated agent's credential: of Daimon's tools the server lists and runs only those
 #: that use connections, and the agent's own memory (`SessionToolset.isolated_tools`).
 ISOLATED_CLAIM = "daimon_isolated"
+#: The policy and run named by a provider-turn credential; no ordinary mint sets it.
+CONTAINED_CLAIM = "daimon_contained"
 #: An Action step's own-tool call (`workflows.tool_client`): its `execution_id` is the step,
 #: it may call only that step's tool, and it has no admin standing.
 ACTION_STEP_CLAIM = "workflow_action_step"
@@ -1056,6 +1093,8 @@ def registered_agent_claims_match(
     # A provider turn's Slack DM context, as on MA's chat credential. The hold
     # claim never reaches here: both readers check it against the row first.
     if chat_execution and row.surface == "provider_turn":
+        if CONTAINED_CLAIM in claims and claims.get(HOST_BUILTINS_CLAIM) is True:
+            return False
         if isinstance(claims.get("slack_turn_context_id"), str):
             expected.add("slack_turn_context_id")
         # Its turn's seals; the identity reader refuses a malformed value.
@@ -1065,6 +1104,8 @@ def registered_agent_claims_match(
             expected.add(HOST_BUILTINS_CLAIM)
         if claims.get(ISOLATED_CLAIM) is True:
             expected.add(ISOLATED_CLAIM)
+        if parse_contained_claim(claims.get(CONTAINED_CLAIM)) is not None:
+            expected.add(CONTAINED_CLAIM)
         # An agent step's run and lane grant: both or neither.
         if isinstance(claims.get("workflow_run_id"), str):
             expected |= {"workflow_run_id", "execution_id"}

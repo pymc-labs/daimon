@@ -16,6 +16,12 @@ from uuid import UUID
 
 from anthropic import AsyncAnthropic
 from daimon.core.agent_record_facts import agent_facts, environment_facts
+from daimon.core.agent_record_ids import (
+    DAIMON_ID_PREFIXES as DAIMON_ID_PREFIXES,
+)
+from daimon.core.agent_record_ids import (
+    SELF_HOSTED_ID_PREFIXES as SELF_HOSTED_ID_PREFIXES,
+)
 from daimon.core.anthropic_guard import (
     ANTHROPIC_UNCONFIGURED_PLACEHOLDER,
     anthropic_configured,
@@ -65,8 +71,6 @@ from mux.profiles.anthropic import ENVIRONMENT_READS_NAMESPACE, RESOURCE_WALK_NA
 from mux.profiles.selfhosted import LOOP
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-SELF_HOSTED_ID_PREFIXES = ("sh_agent_", "sh_env_")
-DAIMON_ID_PREFIXES = (*SELF_HOSTED_ID_PREFIXES, "dm_agent_", "dm_env_")
 PLACE_FIX = "Switch it to another provider, or clear the Claude pin where it runs."
 
 

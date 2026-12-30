@@ -20,6 +20,7 @@ from daimon.adapters.mcp.connection_tools import (
     overview,
     register_connection_tools,
 )
+from daimon.adapters.mcp.contained_access import admits_identity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._call_place import routine_privacy
 from daimon.adapters.mcp.tools._card import require_card_in, require_older_than_card
@@ -92,6 +93,15 @@ class _Approved(Connection):
         return replace(tool, level="full") if alone else tool
 
     async def call(self, tool: str, arguments: Mapping[str, JsonValue], via: Via) -> Result:
+        resolved = self.reach.connection.signed_server or self.reach.connection.key
+        if not await admits_identity(
+            self.runtime.session_factory,
+            self.runtime.settings,
+            self.auth,
+            server=resolved,
+            tool=tool,
+        ):
+            raise ToolError(RUN_UNAVAILABLE)
         # With nobody there to approve, `calls` refuses what asks first itself.
         if self.auth.routine_id is not None:
             live = await routine_privacy(self.runtime, self.auth)

@@ -29,6 +29,7 @@ from daimon.adapters.mcp.auth.verifier import (
     TOKEN_LABEL_CLAIM,
     DaimonJWTVerifier,
 )
+from daimon.adapters.mcp.contained_access import admits_claims
 from daimon.adapters.mcp.door_relay import (
     SessionRequest,
     log_hosted_refusal,
@@ -81,6 +82,7 @@ from daimon.core.features.snapshot import deployment_on
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
+    CONTAINED_CLAIM,
     OPENAI_PINNED_MCP_LABEL,
     OPENAI_TEMPLATE_MCP_LABEL,
     ROUTINE_STARTED_PRIVATE_CLAIM,
@@ -955,6 +957,17 @@ class ConnectorRelay:
                 assert turn is not None and turn.token_jti is not None
                 assert turn.expires_at is not None and isinstance(asker, str)
                 assert served is not None and saved is not None and self._signed_door is not None
+                named_tool = params.get("name") if method == "tools/call" else None
+                if not await admits_claims(
+                    self._sessionmaker,
+                    self._settings,
+                    claims,
+                    server=key,
+                    tool=(named_tool if isinstance(named_tool, str) else "")
+                    if method == "tools/call"
+                    else None,
+                ):
+                    return _hosted_refusal(key, request_id, method, "contained_unavailable")
                 if run is not None:
                     return await self._session_request(
                         key, run, claims, message, raw_body, saved_agent=saved
@@ -985,6 +998,19 @@ class ConnectorRelay:
         if origin is None or connector is None:
             return Response(status_code=403 if origin is None else 404)
         assert turn is not None
+        named_tool = params.get("name") if method == "tools/call" else None
+        if not await admits_claims(
+            self._sessionmaker,
+            self._settings,
+            claims,
+            server=connector.key,
+            tool=named_tool
+            if isinstance(named_tool, str)
+            else ""
+            if method == "tools/call"
+            else None,
+        ):
+            return _error(request_id, -32001, REFUSED_TEXT)
         if (call := open_call()) is not None:
             call.counted = False  # The agent's own connector of the same name takes it.
         if (answer := _handshake(request_id, method, key)) is not None:
@@ -1007,7 +1033,9 @@ class ConnectorRelay:
             listed_for = f"no key, agent {turn.agent_id}" if token is None else token
             reach = _Reach(listed_for, partial(self._open, connector.url, token))
             if method == "tools/list":
-                listed = await self._list(turn, connector, reach)
+                listed = await self._contained_list(
+                    claims, connector.key, await self._list(turn, connector, reach)
+                )
                 return _reply(request_id, {"tools": cast(JsonValue, list(listed))})
             return _reply(
                 request_id, await self._call(turn, origin, connector, reach, params, progress)
@@ -1125,7 +1153,9 @@ class ConnectorRelay:
             # A turn's own list: what the server shows can depend on who asks, and where.
             reach = _Reach(str(origin.id), signed.open, signed=True, asked=asked_by(who))
             if method == "tools/list":
-                listed = await self._list(turn, connector, reach)
+                listed = await self._contained_list(
+                    claims, connector.key, await self._list(turn, connector, reach)
+                )
                 return _reply(request_id, {"tools": cast(JsonValue, list(listed))})
             return _reply(
                 request_id, await self._call(turn, origin, connector, reach, params, progress)
@@ -1184,6 +1214,18 @@ class ConnectorRelay:
         session goes without the tools for that turn.
         """
         request_id, method = message["id"], str(message["method"])
+        params = message.get("params")
+        named_tool = params.get("name") if isinstance(params, dict) else None
+        if not await admits_claims(
+            self._sessionmaker,
+            self._settings,
+            claims,
+            server=key,
+            tool=(named_tool if isinstance(named_tool, str) else "")
+            if method == "tools/call"
+            else None,
+        ):
+            return _error(request_id, -32001, REFUSED_TEXT)
         if (answer := _handshake(request_id, method, key)) is not None:
             return answer
         served = served_receiver(self._settings, key)
@@ -1216,11 +1258,23 @@ class ConnectorRelay:
                         )
                     return receiver_tool_error(request_id, REFUSE_WRITE_NEEDS_PERSON)
                 if self._signed_door is not None:
-                    return await self._signed_door(
+                    response = await self._signed_door(
                         SessionRequest(
                             credential, *served, message, raw_body, saved_agent=saved_agent
                         )
                     )
+                    if CONTAINED_CLAIM not in claims or method != "tools/list":
+                        return response
+                    body = _rpc_body(response)
+                    if "error" in body:
+                        return response
+                    result = body.get("result")
+                    listed = result.get("tools") if isinstance(result, dict) else None
+                    if not isinstance(listed, list):
+                        return _error(request_id, -32001, REFUSED_TEXT)
+                    tools = tuple(item for item in listed if isinstance(item, dict))
+                    filtered = await self._contained_list(claims, key, tools)
+                    return _reply(request_id, {"tools": cast(JsonValue, list(filtered))})
             if method == "tools/call":
                 note("refused", "other_workspace")
                 return receiver_tool_error(request_id, REFUSED_TEXT)
@@ -1299,6 +1353,24 @@ class ConnectorRelay:
     async def _list(self, turn: RelayTurn, connector: Connector, reach: _Reach) -> Tools:
         tools = await self._upstream_tools(turn, connector, reach)
         return tuple(t for t in tools if connector.permission(str(t["name"])) != "disabled")
+
+    async def _contained_list(
+        self, claims: Mapping[str, object], server: str, tools: Tools
+    ) -> Tools:
+        if CONTAINED_CLAIM not in claims:
+            return tools
+        allowed: list[dict[str, JsonValue]] = []
+        for item in tools:
+            name = item.get("name")
+            if isinstance(name, str) and await admits_claims(
+                self._sessionmaker,
+                self._settings,
+                claims,
+                server=server,
+                tool=name,
+            ):
+                allowed.append(item)
+        return tuple(allowed)
 
     async def _find(
         self, turn: RelayTurn, connector: Connector, reach: _Reach, name: str
