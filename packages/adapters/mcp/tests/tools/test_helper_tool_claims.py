@@ -72,10 +72,11 @@ CLAIMS: dict[str, str] = {
     "to go on in the same conversation": f"{_TEMPORARY}::test_a_helper_asked_again_goes_on_even_after_it_was_stopped",
     "The ask_id from ask_helper": f"{_ASK}::test_a_turn_reads_only_its_own_asks",
     # the setting's text
+    "Agents may ask other agents": f"{_ASK}::test_new_is_offered_exactly_where_other_agents_may_be_asked",
     "on any model you may pick": f"{_TEMPORARY}::test_another_models_answer_leaves_no_agent_and_no_model_behind",
-    "use only the tools the agent has": f"{_TEMPORARY}::test_a_tool_the_agent_lacks_and_a_provider_that_is_down_stop_only_that_helper",
-    "are not saved": f"{_TEMPORARY}::test_another_models_answer_leaves_no_agent_and_no_model_behind",
-    "Up to $": f"{_TEMPORARY}::test_the_spending_limit_stops_temporary_helpers_and_no_saved_agent",
+    "gets no tool its agent lacks": f"{_TEMPORARY}::test_a_tool_the_agent_lacks_and_a_provider_that_is_down_stop_only_that_helper",
+    "is not saved": f"{_TEMPORARY}::test_another_models_answer_leaves_no_agent_and_no_model_behind",
+    "Temporary helpers share $": f"{_TEMPORARY}::test_the_spending_limit_stops_temporary_helpers_and_no_saved_agent",
 }
 
 #: Sentences that tell the agent what to do or when; no behaviour to prove.
