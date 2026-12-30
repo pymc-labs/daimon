@@ -17,7 +17,7 @@ import uuid
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any, NamedTuple
+from typing import Annotated, Any, NamedTuple, cast
 
 import typer
 from anthropic import APIError, NotFoundError
@@ -113,8 +113,37 @@ def _load(path: Path) -> dict[str, Any]:
         data: dict[str, Any] = json.load(source)
     if data.get("version") != 1:
         raise PurgeRefused("The inventory file has an unsupported version.")
-    if not isinstance(data.get("selfhosted_entries"), list):
-        raise PurgeRefused("The inventory lacks self-hosted memory; make a new inventory.")
+    own_entries = data.get("selfhosted_entries")
+    if not isinstance(own_entries, list):
+        raise PurgeRefused("The inventory lacks self-hosted file IDs; make a new inventory.")
+    for raw_entry in cast(list[Any], own_entries):
+        if not isinstance(raw_entry, dict):
+            raise PurgeRefused("The inventory lacks self-hosted file IDs; make a new inventory.")
+        entry = cast(dict[str, Any], raw_entry)
+        tenant_id, store_id, raw_file_ids = (
+            entry.get("tenant_id"),
+            entry.get("store_id"),
+            entry.get("file_ids"),
+        )
+        if (
+            not isinstance(tenant_id, str)
+            or not isinstance(store_id, str)
+            or not isinstance(raw_file_ids, list)
+            or any(not isinstance(file_id, str) for file_id in cast(list[Any], raw_file_ids))
+        ):
+            raise PurgeRefused("The inventory lacks self-hosted file IDs; make a new inventory.")
+        file_ids = cast(list[str], raw_file_ids)
+        if len(set(file_ids)) != len(file_ids):
+            raise PurgeRefused("The inventory has duplicate self-hosted file IDs.")
+        try:
+            uuid.UUID(tenant_id)
+            uuid.UUID(store_id)
+            for file_id in file_ids:
+                uuid.UUID(file_id)
+        except ValueError as exc:
+            raise PurgeRefused(
+                "The inventory has invalid self-hosted IDs; make a new inventory."
+            ) from exc
     return data
 
 
@@ -317,7 +346,7 @@ def _selfhosted_counts(data: dict[str, Any]) -> list[dict[str, Any]]:
     for entry in data["selfhosted_entries"]:
         group = groups[entry["tenant_id"]]
         group["stores"] += 1
-        group["files"] += entry["files"]
+        group["files"] += len(entry["file_ids"])
     selected = data["selected_workspace"]
     if selected is not None:
         groups[selected]  # Show zero counts for an empty selected workspace.
@@ -360,7 +389,9 @@ def _check_file(rt: CliRuntime, data: dict[str, Any], selected: str | None) -> N
         raise PurgeRefused("The provider key or endpoint differs from the inventory run.")
 
 
-async def _apply_refusals(rt: CliRuntime) -> None:
+async def _may_delete_now(rt: CliRuntime, data: dict[str, Any]) -> None:
+    if datetime.now(UTC) - datetime.fromisoformat(data["created_at"]) > MAX_INVENTORY_AGE:
+        raise PurgeRefused("The inventory is older than 24 hours; make a new inventory.")
     if any(
         (value := deployment_value(rt.settings, FEATURES[key])) is None
         or value.value != "off"
@@ -392,15 +423,6 @@ async def apply(
     if any(entry["state"] not in ("pending", "done", "changed") for entry in own_entries):
         raise PurgeRefused("The inventory has an unknown self-hosted entry state.")
     delete_refusal: PurgeRefused | None = None
-    if any(action.may_delete_provider for action, _ in actions) or any(
-        entry["state"] == "pending" for entry in own_entries
-    ):
-        try:
-            if datetime.now(UTC) - datetime.fromisoformat(data["created_at"]) > MAX_INVENTORY_AGE:
-                raise PurgeRefused("The inventory is older than 24 hours; make a new inventory.")
-            await _apply_refusals(rt)
-        except PurgeRefused as exc:
-            delete_refusal = exc
     provider = _Provider(rt)
     failures = 0
     for action, entry in actions:
@@ -476,6 +498,13 @@ async def apply(
                     _save(path, data)
                     continue
             try:
+                await _may_delete_now(rt, data)
+            except PurgeRefused as exc:
+                delete_refusal = exc
+                failures += 1
+                _save(path, data)
+                continue
+            try:
                 await provider.delete(store_id)
             except APIError as exc:
                 # Ambiguous mutation: fetch again on the next run. Never clear
@@ -518,11 +547,18 @@ async def apply(
         if delete_refusal is not None:
             failures += 1
             continue
+        try:
+            await _may_delete_now(rt, data)
+        except PurgeRefused as exc:
+            delete_refusal = exc
+            failures += 1
+            _save(path, data)
+            continue
         entry["state"] = await delete_selfhosted_entry(
             rt.sessionmaker,
             tenant_id=entry["tenant_id"],
             store_id=entry["store_id"],
-            files=entry["files"],
+            file_ids=entry["file_ids"],
         )
         failures += entry["state"] != "done"
         _save(path, data)
@@ -534,11 +570,7 @@ async def apply(
         raise PurgeRefused(
             f"{incomplete} inventory entries remain incomplete ({in_use} in use) "
             "and were left for review."
-            + (
-                f" Provider deletion refused: {delete_refusal}"
-                if delete_refusal is not None
-                else ""
-            )
+            + (f" Deletion refused: {delete_refusal}" if delete_refusal is not None else "")
         )
     return data
 

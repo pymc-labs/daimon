@@ -54,7 +54,7 @@ from mux.testing.drivers.anthropic.ma import (
 )
 from pydantic import SecretStr
 from rich.console import Console
-from sqlalchemy import delete, event, select
+from sqlalchemy import delete, event, insert, select
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 
@@ -92,7 +92,15 @@ def test_missing_inventory_file_is_an_operator_refusal(tmp_path: Path) -> None:
     incomplete = tmp_path / "old-inventory.json"
     incomplete.write_text('{"version":1}')
     incomplete.chmod(0o600)
-    with pytest.raises(PurgeRefused, match="lacks self-hosted memory"):
+    with pytest.raises(PurgeRefused, match="make a new inventory"):
+        _load(incomplete)
+    incomplete.write_text('{"version":1,"selfhosted_entries":[{"files":1}]}')
+    with pytest.raises(PurgeRefused, match="make a new inventory"):
+        _load(incomplete)
+    incomplete.write_text(
+        '{"version":1,"selfhosted_entries":[{"tenant_id":"bad","store_id":"bad","file_ids":["bad"]}]}'
+    )
+    with pytest.raises(PurgeRefused, match="invalid self-hosted IDs"):
         _load(incomplete)
 
 
@@ -846,6 +854,10 @@ async def test_selfhosted_memory_counts_deletes_files_first_and_verifies_by_work
         assert marker not in human_output
         assert marker not in path.read_text()
         assert marker not in all_path.read_text()
+    for entry in data["selfhosted_entries"]:
+        for file_id in entry["file_ids"]:
+            assert file_id not in output
+            assert file_id not in human_output
     with pytest.raises(PurgeRefused, match='"selfhosted_memories": 2'):
         await verify(rt, path, workspace_id=tenant.id, all_workspaces=False)
 
@@ -905,6 +917,181 @@ async def test_selfhosted_memory_counts_deletes_files_first_and_verifies_by_work
         )
     proof = await verify(rt, path, workspace_id=tenant.id, all_workspaces=False)
     assert proof["selfhosted_stores"] == proof["selfhosted_memories"] == 0
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+async def test_selfhosted_file_id_change_is_inert_on_rerun(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    replacement: bool,
+) -> None:
+    tenant = await make_tenant(db_session, workspace_id=f"file-change-{replacement}")
+    store = SelfHostedMemoryStore(tenant_id=tenant.id, agent_id=uuid.uuid4(), scope="shared")
+    db_session.add(store)
+    await db_session.flush()
+    original = SelfHostedMemory(
+        tenant_id=tenant.id,
+        store_id=store.id,
+        path="/old.md",
+        content="old",
+        content_sha256=content_sha256("old"),
+    )
+    db_session.add(original)
+    await db_session.commit()
+    rt = _runtime(db_session_factory, FakeMemoryStoreState())
+    path = tmp_path / "file-change.json"
+    data = await inventory(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    assert data["selfhosted_entries"][0]["file_ids"] == [str(original.id)]
+    if replacement:
+        await db_session.execute(delete(SelfHostedMemory).where(SelfHostedMemory.id == original.id))
+    added = SelfHostedMemory(
+        tenant_id=tenant.id,
+        store_id=store.id,
+        path="/added.md",
+        content="added",
+        content_sha256=content_sha256("added"),
+    )
+    db_session.add(added)
+    await db_session.commit()
+    expected_ids = {added.id} if replacement else {original.id, added.id}
+    deletes: list[str] = []
+
+    def record_delete(_conn: object, _cursor: object, statement: str, *args: object) -> None:
+        if statement.lstrip().upper().startswith("DELETE FROM SELFHOSTED_"):
+            deletes.append(statement)
+
+    connection = cast(AsyncConnection, db_session.bind).sync_connection
+    assert connection is not None
+    event.listen(connection, "before_cursor_execute", record_delete)
+    try:
+        for _ in range(2):
+            with pytest.raises(PurgeRefused, match="left for review"):
+                await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+            assert json.loads(path.read_text())["selfhosted_entries"][0]["state"] == "changed"
+    finally:
+        event.remove(connection, "before_cursor_execute", record_delete)
+    assert deletes == []
+    async with rt.sessionmaker() as session:
+        assert await session.get(SelfHostedMemoryStore, store.id) is not None
+        assert set((await session.scalars(select(SelfHostedMemory.id))).all()) == expected_ids
+
+
+@pytest.mark.parametrize("surface", ["provider", "selfhosted"])
+@pytest.mark.parametrize("blocker", ["age", "pending_work", "switch_unlocked"])
+async def test_each_delete_rechecks_preconditions_between_entries(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    surface: str,
+    blocker: str,
+) -> None:
+    from datetime import timedelta
+
+    tenant = await make_tenant(db_session, workspace_id=f"boundary-{surface}-{blocker}")
+    state = FakeMemoryStoreState()
+    rt = _runtime(db_session_factory, state)
+    if surface == "provider":
+        for index in range(2):
+            store = await rt.anthropic.beta.memory_stores.create(
+                name=f"boundary-{index}", metadata={"daimon_tenant": str(tenant.id)}
+            )
+            db_session.add(
+                AgentMemoryStore(
+                    tenant_id=tenant.id, agent_id=uuid.uuid4(), memory_store_id=store.id
+                )
+            )
+    else:
+        db_session.add_all(
+            SelfHostedMemoryStore(tenant_id=tenant.id, agent_id=uuid.uuid4(), scope="shared")
+            for _ in range(2)
+        )
+    await db_session.commit()
+    path = tmp_path / "between.json"
+    saved = await inventory(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    entries = saved["entries"] if surface == "provider" else saved["selfhosted_entries"]
+    assert len(entries) == 2
+    reason = {
+        "age": "older than 24 hours",
+        "pending_work": "1 erasure jobs",
+        "switch_unlocked": "off and locked",
+    }[blocker]
+    connection = cast(AsyncConnection, db_session.bind).sync_connection
+    assert connection is not None
+    if blocker == "age":
+        started = datetime.now(UTC)
+        saved["created_at"] = (started - timedelta(hours=24) + timedelta(seconds=1)).isoformat()
+
+        class MovingDatetime(datetime):
+            ticks = iter((started, started + timedelta(seconds=2)))
+
+            @classmethod
+            def now(cls, tz: object = None) -> datetime:
+                return next(cls.ticks)
+
+        monkeypatch.setattr("daimon.adapters.cli.commands.memory_purge.datetime", MovingDatetime)
+    else:
+        target = (
+            "delete from agent_memory_store"
+            if surface == "provider"
+            else "delete from selfhosted_memory_stores"
+        )
+        fired = False
+
+        def after_first_delete(
+            conn: object, _cursor: object, statement: str, *args: object
+        ) -> None:
+            nonlocal fired
+            if fired or target not in statement.lower():
+                return
+            fired = True
+            if blocker == "switch_unlocked":
+                rt.settings.features["memory_shared"] = "off"
+            else:
+                conn.execute(
+                    insert(ErasureWork).values(
+                        request_id=uuid.uuid4(),
+                        account_id=uuid.uuid4(),
+                        workspace="test",
+                        server="test",
+                        issuer="test",
+                        origin="test",
+                        op="erase",
+                    )
+                )
+
+        event.listen(connection, "after_cursor_execute", after_first_delete)
+    path.write_text(json.dumps(saved))
+    try:
+        with pytest.raises(PurgeRefused, match=reason) as failure:
+            await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    finally:
+        if blocker != "age":
+            event.remove(connection, "after_cursor_execute", after_first_delete)
+    assert "Deletion refused:" in str(failure.value)
+    persisted = json.loads(path.read_text())
+    entries = persisted["entries"] if surface == "provider" else persisted["selfhosted_entries"]
+    assert [entry["state"] for entry in entries] == ["done", "pending"]
+    if surface == "provider":
+        assert state.delete_calls == [entries[0]["store_id"]]
+        assert entries[1]["store_id"] in state.stores
+    else:
+        async with rt.sessionmaker() as session:
+            remaining = set((await session.scalars(select(SelfHostedMemoryStore.id))).all())
+        assert remaining == {uuid.UUID(entries[1]["store_id"])}
+    if blocker == "age":
+        monkeypatch.setattr("daimon.adapters.cli.commands.memory_purge.datetime", datetime)
+        path = tmp_path / "fresh.json"
+        await inventory(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    elif blocker == "pending_work":
+        async with rt.sessionmaker.begin() as session:
+            await session.execute(delete(ErasureWork))
+    else:
+        rt.settings.features["memory_shared"] = "off:locked"
+    await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    proof = await verify(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    assert proof["incomplete"] == proof["rows_left"] == proof["selfhosted_stores"] == 0
 
 
 async def test_changed_store_metadata_is_skipped(

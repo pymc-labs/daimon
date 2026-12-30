@@ -31,19 +31,24 @@ uv run daimon memory purge --workspace-id <workspace-uuid> --file memory-invento
 uv run daimon memory purge-verify --workspace-id <workspace-uuid> --file memory-inventory.json
 ```
 
-The inventory is an owner-only file of store IDs, row keys, fetch results and
-deletion classes. The dry run's in-use count covers known kinds only and never
-blocks deletion. It also counts Daimon's own memory stores and files per
-workspace without showing names, paths or content. Review the counts and
-entries before `--apply`.
+The inventory is an owner-only file of store IDs, own-memory file IDs, row
+keys, fetch results and deletion classes. The dry run shows only counts for
+Daimon's own memory stores and files per workspace, never file IDs, names,
+paths or content. Its in-use count covers known kinds only and never blocks
+deletion. Review the counts and entries before `--apply`.
 
 Apply can resume from the file after interruption. It deletes Daimon's own memory
-files before their store rows in the selected workspaces. A provider-refused
-in-use store and its pointer remain for a later run. An inventory older than
-24 hours cannot start a provider deletion, including an in-use retry. Deletion also requires
-locked-off switches and no pending erasure or retirement. A confirmed-gone
-entry can still clear its pointer. A different provider key is refused.
-Stores without ownership proof remain for a person to review.
+files before their store rows in the selected workspaces.
+
+A provider-refused in-use store and its pointer remain for a later run. Before
+each provider or own-memory deletion, the command checks that the inventory is
+at most 24 hours old,
+all three switches are off and locked, and no erasure or retirement is pending.
+If a check fails part-way, completed entries stay done and later deletions stop.
+Rerun the saved file after restoring the preconditions; an expired file needs a
+fresh inventory. A confirmed-gone entry can still clear its pointer. A
+different provider key is refused. Stores without ownership proof remain for a
+person to review.
 
 Verification fails while any inventoried store or pointer row remains,
 including rows left for a person. It checks rows across the deployment, so a

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections import defaultdict
 from typing import Any
 
 from daimon.core._models import (
@@ -121,32 +122,43 @@ async def pending_work(sessions: async_sessionmaker[AsyncSession]) -> tuple[int,
 async def selfhosted_entries(
     sessions: async_sessionmaker[AsyncSession], selected: str | None
 ) -> list[dict[str, Any]]:
-    """Store IDs and file counts for the selected workspaces, including archived stores."""
-    query = (
-        select(
-            SelfHostedMemoryStore.id,
-            SelfHostedMemoryStore.tenant_id,
-            func.count(SelfHostedMemory.id),
-        )
-        .outerjoin(SelfHostedMemory, SelfHostedMemory.store_id == SelfHostedMemoryStore.id)
-        .group_by(SelfHostedMemoryStore.id, SelfHostedMemoryStore.tenant_id)
-        .order_by(SelfHostedMemoryStore.tenant_id, SelfHostedMemoryStore.id)
+    """Store and file IDs for selected workspaces, including archived stores."""
+    query = select(SelfHostedMemoryStore.id, SelfHostedMemoryStore.tenant_id).order_by(
+        SelfHostedMemoryStore.tenant_id, SelfHostedMemoryStore.id
+    )
+    files_query = select(SelfHostedMemory.store_id, SelfHostedMemory.id).join(
+        SelfHostedMemoryStore, SelfHostedMemoryStore.id == SelfHostedMemory.store_id
     )
     if selected is not None:
-        query = query.where(SelfHostedMemoryStore.tenant_id == uuid.UUID(selected))
+        workspace = uuid.UUID(selected)
+        query = query.where(SelfHostedMemoryStore.tenant_id == workspace)
+        files_query = files_query.where(SelfHostedMemoryStore.tenant_id == workspace)
     async with sessions() as session:
+        file_ids: dict[uuid.UUID, list[str]] = defaultdict(list)
+        for store, file_id in (await session.execute(files_query)).tuples():
+            file_ids[store].append(str(file_id))
         return [
-            {"tenant_id": str(tenant), "store_id": str(store), "files": files, "state": "pending"}
-            for store, tenant, files in (await session.execute(query)).tuples()
+            {
+                "tenant_id": str(tenant),
+                "store_id": str(store),
+                "file_ids": sorted(file_ids[store]),
+                "state": "pending",
+            }
+            for store, tenant in (await session.execute(query)).tuples()
         ]
 
 
 async def delete_selfhosted_entry(
-    sessions: async_sessionmaker[AsyncSession], *, tenant_id: str, store_id: str, files: int
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: str,
+    store_id: str,
+    file_ids: list[str],
 ) -> str:
     """Delete inventoried files before their store, atomically; never follow a changed owner."""
     store_uuid = uuid.UUID(store_id)
     tenant_uuid = uuid.UUID(tenant_id)
+    inventoried_files = {uuid.UUID(value) for value in file_ids}
     async with sessions.begin() as session:
         owner = await session.scalar(
             select(SelfHostedMemoryStore.tenant_id)
@@ -157,16 +169,22 @@ async def delete_selfhosted_entry(
             return "done"
         if owner != tenant_uuid:
             return "changed"
-        current_files = await session.scalar(
-            select(func.count())
-            .select_from(SelfHostedMemory)
-            .where(SelfHostedMemory.store_id == store_uuid)
+        current_files = set(
+            (
+                await session.scalars(
+                    select(SelfHostedMemory.id).where(SelfHostedMemory.store_id == store_uuid)
+                )
+            ).all()
         )
-        if current_files != files:
+        if current_files != inventoried_files:
             return "changed"
-        await session.execute(
-            delete(SelfHostedMemory).where(SelfHostedMemory.store_id == store_uuid)
-        )
+        if inventoried_files:
+            await session.execute(
+                delete(SelfHostedMemory).where(
+                    SelfHostedMemory.store_id == store_uuid,
+                    SelfHostedMemory.id.in_(inventoried_files),
+                )
+            )
         deleted = await session.scalar(
             delete(SelfHostedMemoryStore)
             .where(
