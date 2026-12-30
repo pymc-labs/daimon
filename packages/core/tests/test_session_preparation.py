@@ -45,6 +45,8 @@ from daimon.core._models import TenantLedger, UsageEvent
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import McpIdentitySettings, McpSettings
 from daimon.core.credential_env import assemble_env_bytes
+from daimon.core.features.deployment import deployment_value, env_features
+from daimon.core.features.registry import FEATURES
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
@@ -5599,6 +5601,88 @@ def test_an_unscoped_snapshot_serialises_without_a_scope() -> None:
 
 
 _NO_MEMORY = {"memory_personal": "off", "memory_shared": "off", "memory_channel": "off"}
+
+
+@pytest.mark.parametrize("kind", ["shared", "personal", "channel"])
+@pytest.mark.parametrize(
+    "pointers_removed", [True, False], ids=["deleted-pointers", "unrelated-replacement"]
+)
+async def test_locked_memory_switch_wins_over_a_chat_conversations_record(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    kind: str,
+    pointers_removed: bool,
+) -> None:
+    from daimon.testing.turn_fakes import RecordingLifecycle
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    first_features = {key: "off" for key in _NO_MEMORY}
+    first_features[f"memory_{kind}"] = "on"
+    admission = _with_features(_admission(account=account), **first_features)
+    if kind == "channel":
+        admission = replace(admission, hold=_HELD)
+    first = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn)
+    assert len(_mounted_stores(transport, first)) == 1
+    assert first.snapshot is not None
+    assert f"memory_{kind}" not in dict(first.snapshot.identity_features)
+
+    for key in _NO_MEMORY:
+        monkeypatch.setenv(f"DAIMON_FEATURES__{key.upper()}", "off:locked")
+    env_features.cache_clear()
+    request.addfinalizer(env_features.cache_clear)
+    locked = {}
+    for key in _NO_MEMORY:
+        value = deployment_value(None, FEATURES[key])
+        assert value is not None and value.value == "off" and value.locked
+        locked[key] = ResolvedFeature(key, value.value, value.tier, value.locked)
+    locked_admission = replace(
+        admission,
+        features=FeatureSnapshot(admission.features.place, 1, locked),
+        budget_channel_id="changed" if not pointers_removed else admission.budget_channel_id,
+    )
+    if pointers_removed:
+        async with db_session_factory.begin() as session:
+            table = {
+                "shared": "agent_memory_store",
+                "personal": "agent_personal_memory_store",
+                "channel": "agent_channel_memory_store",
+            }[kind]
+            await session.execute(
+                text(f"DELETE FROM {table} WHERE tenant_id = :tenant_id"), {"tenant_id": tenant.id}
+            )
+
+    before_creates = len(transport.paths("POST", "/v1/memory_stores"))
+    second = await _prepare(deps, locked_admission, tenant=tenant, account=account)
+    assert isinstance(second, PreparedTurn)
+    assert second.ma_session_id != first.ma_session_id
+    if not pointers_removed:
+        assert "budget_channel" in second.continuity.applied
+    assert _mounted_stores(transport, second) == []
+
+    async def reseed() -> str:
+        return "one more message"
+
+    await run_prepared(
+        deps,
+        second,
+        tenant_id=tenant.id,
+        thread_id="thread-1",
+        user_message="one more message",
+        lifecycle=RecordingLifecycle(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda _: RecordingLifecycle(),
+    )
+    assert len(transport.paths("POST", "/v1/memory_stores")) == before_creates
+    assert (await _bound_store_ids(db_session_factory, tenant=tenant))[kind] == (
+        [] if pointers_removed else [_mounted_stores(transport, first)[0].memory_store_id]
+    )
 
 
 async def test_a_relay_agents_channel_turns_never_reuse_a_session_or_carry_work(
