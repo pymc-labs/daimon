@@ -119,7 +119,11 @@ async def test_ceiling_outcome_replays_once_after_a_lock_timeout(
     async with sm.begin() as session:
         tenant = await make_tenant(session)
         mapping = ThreadSession(
-            tenant_id=tenant.id, platform="discord", thread_id="thread", ma_session_id="session"
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread",
+            ma_session_id="session",
+            last_turn_at=datetime.now(UTC),  # On the clock that ends the turn.
         )
         session.add(mapping)
     observation = TurnObservation(sm, tenant.id, "discord", session_id="session")
