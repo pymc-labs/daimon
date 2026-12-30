@@ -70,6 +70,7 @@ from daimon.core.session_compat import (
     decide_session_compatibility,
     resolve_space_label,
     space_binding_changed,
+    stale_memory_session,
     tightens_shared_memory,
 )
 from daimon.core.session_fence_retry import retry_fences
@@ -1055,6 +1056,10 @@ async def _prepare_session_for_turn_locked(
                 and admission.hold is None
                 and not admission.relay_scoped
                 and row.budget_channel_id in ("", admission.budget_channel_id)
+                and admission.identity.on("memory_personal")
+                and admission.identity.on(
+                    "memory_channel" if admission.hold is not None else "memory_shared"
+                )
             ):
                 # No readable configuration to compare: the session is gone or
                 # unreadable, which the turn's own recovery handles. Bind it as
@@ -1086,6 +1091,17 @@ async def _prepare_session_for_turn_locked(
             )
         admission = await restrict_inherited_memory(deps, admission, inherited)
         agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(admission.agent.id))
+        stale_memory = stale_memory_session(
+            shared_store_id=None if recorded is None else recorded.memory_store_id,
+            personal_store_id=None if recorded is None else recorded.personal_memory_store_id,
+            readable=recorded is not None,
+            shared_memory_on=admission.identity.on(
+                "memory_channel" if admission.hold is not None else "memory_shared"
+            ),
+            personal_memory_on=admission.identity.on("memory_personal"),
+        )
+        if stale_memory:
+            fresh_start = True
         if (
             admission.relay_scoped
             and not fresh_start
@@ -1153,7 +1169,10 @@ async def _prepare_session_for_turn_locked(
         ).value
         found = (
             await find_carry_over(observed_space)
-            if fresh_start and not admission.relay_scoped and find_carry_over is not None
+            if fresh_start
+            and not stale_memory
+            and not admission.relay_scoped
+            and find_carry_over is not None
             else None
         )
         if found is not None and observed_space is None and found[1] is not None:

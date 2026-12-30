@@ -22,6 +22,7 @@ from cryptography.fernet import Fernet
 from daimon.adapters.cli.commands.sessions import (
     sessions_create,
     sessions_get,
+    sessions_memory_counts,
     sessions_start_fresh,
 )
 from daimon.adapters.cli.runtime import CliRuntime
@@ -47,13 +48,21 @@ from daimon.core.stores.github_issued_tokens import (
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.thread_session_lineage import mark_retired, request_fresh_start
-from daimon.core.stores.thread_sessions import get_thread_session_by_id
+from daimon.core.stores.thread_sessions import create_thread_session, get_thread_session_by_id
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_environment
+from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from daimon.testing.mcp_sign_ins import SignInVaults
 from daimon.testing.server_keys import save_agent_mcp_credential
 from daimon.testing.workflows import make_world
-from mux.testing.drivers.anthropic.ma import MARouter, list_response
+from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
+    MARouter,
+    build_fake_anthropic,
+    combine_handlers,
+    list_response,
+    make_fake_ma_handler,
+)
 from mux.testing.drivers.anthropic.ma_models import EMPTY_SESSION_STATS, EMPTY_SESSION_USAGE
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from rich.console import Console
@@ -334,6 +343,43 @@ async def test_sessions_get_human_renders_table(
     assert "sess_human" in out
     assert "env_sys" in out
     assert "idle" in out
+
+
+async def test_sessions_memory_counts_lists_unreadable_conversations_by_workspace(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await create_thread_session(
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id="old-thread",
+        account_id=account.id,
+        ma_session_id="session_unreadable",
+    )
+    await db_session.commit()
+    state = FakeSessionsState(ma=FakeMAState())
+    client = build_fake_anthropic(
+        combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
+    )
+    rt = build_cli_runtime(db_session_factory, anthropic=client, settings=_fake_settings())
+    output = StringIO()
+    console = Console(file=output, force_terminal=False, highlight=False)
+    try:
+        await sessions_memory_counts(rt=rt, console=console, tenant=tenant.id, as_json=True)
+        assert json.loads(output.getvalue()) == [
+            {
+                "workspace": str(tenant.id),
+                "idle": 0,
+                "turn_running": 1,
+                "turn_paused": 0,
+                "waiting_workflow_run": 0,
+            }
+        ]
+    finally:
+        await client.close()
 
 
 async def test_sessions_get_missing_raises_api_error(

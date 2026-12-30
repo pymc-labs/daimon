@@ -175,6 +175,25 @@ def tightens_shared_memory(recorded: SessionSnapshot | None, desired: SessionSna
     )
 
 
+def stale_memory_session(
+    *,
+    shared_store_id: str | None,
+    personal_store_id: str | None,
+    readable: bool,
+    shared_memory_on: bool,
+    personal_memory_on: bool,
+) -> bool:
+    """An old conversation must start over when its place has disabled a mounted store.
+
+    An unreadable record may still hold either store, so treat it as mounted.
+    This decision uses the place's current switches, not the values frozen in
+    the old conversation.
+    """
+    return (not shared_memory_on and (not readable or shared_store_id is not None)) or (
+        not personal_memory_on and (not readable or personal_store_id is not None)
+    )
+
+
 def identity_change_reasons(
     recorded: SessionSnapshot, desired: SessionSnapshot, *, now: datetime | None = None
 ) -> tuple[ChangeReason, ...]:

@@ -54,7 +54,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import anthropic
@@ -92,6 +92,7 @@ from daimon.core.routine_files import LANE_UNLISTED, file_key, skipped_entry_key
 from daimon.core.routine_sandbox import RoutineSandbox, run_matches_pin
 from daimon.core.routine_sandbox import builtins_allowed as _routine_builtins_allowed
 from daimon.core.rule_views import RoutineOrigin
+from daimon.core.session_compat import stale_memory_session
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.session_snapshot import MaSkill
 from daimon.core.sessions import create_session
@@ -108,6 +109,7 @@ from daimon.core.turn.ceiling import (
 )
 from daimon.core.turn.driver import run_turn as drive_turn
 from daimon.core.turn.driver import unattended_sends
+from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.outcomes import TurnObservation, current_outcome
 from daimon.core.turn.persistence import MutationRetry, TurnPersistence, current_persistence
@@ -828,8 +830,54 @@ async def run_turn_impl(
         shared token replaced or removed since the last step reaches this one. Nothing is
         sent yet, so a blip retries; a refusal stops, as the vault may hold a removed token.
         A turn already under way (`StepTurn.resume`) keeps the vault it started with."""
+        shared_memory_on = personal_memory_on = True
+        if session_factory is not None and (step is None or not step.resume):
+            place = FeaturePlace.of(
+                tenant_id,
+                platform or "routine",
+                origin_place.channel_id if origin_place is not None else budget_channel_id,
+                origin_place.thread_id if origin_place is not None else None,
+                agent_id=agent_id,
+                backend=MANAGED_AGENTS.provider,
+            )
+            features = await resolve_features(
+                session_factory,
+                feature_settings,
+                place,
+                keys=("memory_personal", "memory_shared", "memory_channel"),
+            )
+            shared_memory_on = features.on(
+                "memory_channel" if hold is not None else "memory_shared"
+            )
+            personal_memory_on = features.on("memory_personal")
+        replace_for_memory = not (shared_memory_on and personal_memory_on)
         try:
             session = await retrieve_session_record(anthropic, session_id, scope=turn_scope)
+        except (MuxError, APIError) as err:
+            if replace_for_memory:
+                return await _assemble_session()
+            if (busy := read_blip(err)) is not None:
+                raise busy from err
+            raise
+        stores = tuple(
+            resource.memory_store_id
+            for resource in session.resources or ()
+            if resource.type == "memory_store"
+        )
+        if (step is None or not step.resume) and stale_memory_session(
+            shared_store_id=stores[0] if stores else None,
+            personal_store_id=stores[0] if stores else None,
+            readable=True,
+            shared_memory_on=shared_memory_on,
+            personal_memory_on=personal_memory_on,
+        ):
+            if session.status not in ("idle", "terminated"):
+                raise SessionBusyError(
+                    pending_reasons=("memory_store",),
+                    retry_after=datetime.now(UTC) + timedelta(seconds=1),
+                )
+            return await _assemble_session()
+        try:
             if session.vault_ids and not (step is not None and step.resume):
                 await sync_session_vault(
                     anthropic,

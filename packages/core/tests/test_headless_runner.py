@@ -2280,6 +2280,118 @@ async def test_continued_workflow_keeps_the_file_mounted_at_creation_across_mode
         assert tuple(state.resources[created.id]) == original_resources
 
 
+@pytest.mark.parametrize(
+    ("memory_off", "mounted", "active", "readable", "resume"),
+    [
+        (True, True, False, True, False),
+        (True, False, False, True, False),
+        (False, True, False, True, False),
+        (True, True, True, True, False),
+        (True, True, False, False, False),
+        (True, True, False, True, True),
+    ],
+    ids=[
+        "off-mounted",
+        "off-empty",
+        "on-mounted",
+        "off-running",
+        "off-unreadable",
+        "off-resuming-paused",
+    ],
+)
+async def test_a_waiting_workflow_replaces_only_a_store_disabled_here(
+    run_turn: RunTurn,
+    headless_identity: HeadlessIdentity,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    memory_off: bool,
+    mounted: bool,
+    active: bool,
+    readable: bool,
+    resume: bool,
+) -> None:
+    tenant_id = headless_identity.tenant_id
+    agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_x")
+    state = FakeSessionsState(ma=FakeMAState())
+    state.ma.agents["agent_x"] = ma_agent(
+        id="agent_x", name="test-agent", model=_MODEL_ID, created_at=_NOW
+    ).model_dump(mode="json")
+    client = build_fake_anthropic(
+        combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
+    )
+    old = await client.beta.sessions.create(
+        agent="agent_x",
+        environment_id="env_x",
+        resources=(
+            [{"type": "memory_store", "memory_store_id": "memstore_old", "access": "read_only"}]
+            if mounted
+            else None
+        ),
+    )
+    settings = Settings(
+        database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://offline/db")),
+        anthropic=AnthropicSettings(api_key=SecretStr("offline")),
+    )
+    if memory_off:
+        for key in ("memory_shared", "memory_personal", "memory_channel"):
+            await set_feature_value(
+                db_session,
+                tenant_id=tenant_id,
+                target=FeatureTarget("workspace"),
+                key=key,
+                value="off",
+                locked=True,
+                set_by=None,
+                surface="cli",
+            )
+    await db_session.commit()
+    continued = headless_runner.StepTurn(
+        tools=StepTools(),
+        decide=lambda base: base,
+        workflow_run_id=uuid.uuid4(),
+        workflow_step_id=uuid.uuid4(),
+        on_session=AsyncMock(return_value=None),
+        resume=resume,
+    )
+    if not readable:
+        del state.sessions[old.id]
+    if active:
+        state.sessions[old.id] = state.sessions[old.id].model_copy(update={"status": "running"})
+        from daimon.core.turn.errors import SessionBusyError
+
+        with pytest.raises(SessionBusyError):
+            await run_turn(
+                anthropic=client,
+                agent_id="agent_x",
+                environment_id="env_x",
+                trigger_message="next step",
+                agent_uuid=agent_uuid,
+                session_factory=db_session_factory,
+                session_id=old.id,
+                step=continued,
+                feature_settings=settings,
+            )
+        assert len(state.sessions) == 1
+        state.sessions[old.id] = state.sessions[old.id].model_copy(update={"status": "idle"})
+    await run_turn(
+        anthropic=client,
+        agent_id="agent_x",
+        environment_id="env_x",
+        trigger_message="next step",
+        agent_uuid=agent_uuid,
+        session_factory=db_session_factory,
+        session_id=old.id,
+        step=continued,
+        feature_settings=settings,
+    )
+    new_id = continued.on_session.await_args.args[0]
+    assert (new_id != old.id) == (memory_off and (mounted or not readable) and not resume)
+    if new_id != old.id:
+        assert not any(
+            resource.type == "memory_store" for resource in state.sessions[new_id].resources
+        )
+
+
 async def test_a_workflow_step_session_is_stamped_and_settles_through_usage_recording(
     run_turn: RunTurn,
     headless_identity: HeadlessIdentity,

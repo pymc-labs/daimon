@@ -34,6 +34,7 @@ from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.features.toolset import place_session
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.memory_continuity_report import count_memory_conversations
 from daimon.core.mux_backend import platform_scope
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.sessions import create_session
@@ -224,6 +225,35 @@ async def sessions_get(*, rt: CliRuntime, console: Console, session_id: str, as_
         console,
         [session],
         columns=_GET_COLUMNS,
+        as_json=as_json,
+    )
+
+
+@sessions_app.command("memory-counts")
+def sessions_memory_counts_command(
+    tenant: Annotated[uuid.UUID, typer.Option("--tenant", help="Workspace UUID.")],
+    as_json: Annotated[bool, JSON_OPTION] = False,
+) -> None:
+    """Count live conversations that still name a memory store or cannot be read."""
+    console = Console(highlight=False)
+
+    async def run() -> None:
+        async with build_runtime(load_settings()) as rt:
+            await sessions_memory_counts(rt=rt, console=console, tenant=tenant, as_json=as_json)
+
+    run_cli(run(), console=console)
+
+
+async def sessions_memory_counts(
+    *, rt: CliRuntime, console: Console, tenant: uuid.UUID, as_json: bool
+) -> None:
+    async with rt.sessionmaker() as db:
+        tenant_id = await discover_tenant(db, override=tenant)
+    counts = await count_memory_conversations(rt.anthropic, rt.sessionmaker, tenant_id=tenant_id)
+    emit_rows(
+        console,
+        [counts],
+        columns=("workspace", "idle", "turn_running", "turn_paused", "waiting_workflow_run"),
         as_json=as_json,
     )
 

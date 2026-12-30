@@ -43,7 +43,13 @@ from daimon.adapters.mcp.tools._ctx import _admission_recheck
 from daimon.adapters.mcp.tools.agent_chat import _continue_turn_impl
 from daimon.core._models import TenantLedger, UsageEvent
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.config import McpIdentitySettings, McpSettings
+from daimon.core.config import (
+    AnthropicSettings,
+    DatabaseSettings,
+    McpIdentitySettings,
+    McpSettings,
+    Settings,
+)
 from daimon.core.credential_env import assemble_env_bytes
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.service import set_workspace_feature
@@ -123,6 +129,7 @@ from mux.testing.drivers.anthropic.ma import (
     not_found_response,
 )
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
+from pydantic import PostgresDsn, SecretStr
 from sqlalchemy import Connection, event, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -330,6 +337,15 @@ async def _settle_every_session(
 def _deps(sessionmaker: async_sessionmaker[AsyncSession], transport: _Transport) -> TurnDeps:
     return plain_turn_deps(
         transport.client(), sessionmaker, membership_resolver=FixtureMembershipResolver("user-1")
+    )
+
+
+def _runtime_settings(deps: TurnDeps) -> Settings:
+    return Settings(
+        database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://offline/db")),
+        anthropic=AnthropicSettings(api_key=SecretStr("offline")),
+        mcp=deps.mcp,
+        tool_safety=deps.tool_safety,
     )
 
 
@@ -3137,6 +3153,109 @@ async def _repoint_shared_store(
         )
 
 
+async def test_a_store_mounted_before_memory_was_turned_off_starts_fresh(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    admission = _admission(account=account)
+    first = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn)
+    assert _mounted_stores(transport, first)
+    store_id = await _bound_store_ids(db_session_factory, tenant=tenant)
+
+    disabled = _with_features(
+        admission, memory_personal="off", memory_shared="off", memory_channel="off"
+    )
+    second = await _prepare(deps, disabled, tenant=tenant, account=account)
+
+    assert isinstance(second, PreparedTurn)
+    assert second.ma_session_id != first.ma_session_id
+    assert not _mounted_stores(transport, second)
+    assert await _bound_store_ids(db_session_factory, tenant=tenant) == store_id
+
+
+@pytest.mark.parametrize("status", ["running", "paused"])
+async def test_an_active_old_store_finishes_before_the_next_chat_starts_fresh(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    status: str,
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    admission = _admission(account=account)
+    first = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn)
+    row = await _live_row(db_session_factory, tenant=tenant, account=account)
+    assert row is not None
+    async with db_session_factory.begin() as db:
+        await mark_turn_active(db, id=row.id, active_turn_message_id="in-flight", now=_NOW)
+    if status == "running":
+        transport.state.sessions[first.ma_session_id] = transport.state.sessions[
+            first.ma_session_id
+        ].model_copy(update={"status": "running"})
+    disabled = _with_features(admission, **_NO_MEMORY)
+    blocked = await _prepare(deps, disabled, tenant=tenant, account=account)
+    assert isinstance(blocked, PreparationBusy)
+    assert transport.creates == 1
+
+    async with db_session_factory.begin() as db:
+        await clear_active_turn(db, id=row.id)
+    transport.state.sessions[first.ma_session_id] = transport.state.sessions[
+        first.ma_session_id
+    ].model_copy(update={"status": "idle"})
+    next_turn = await _prepare(deps, disabled, tenant=tenant, account=account)
+    assert isinstance(next_turn, PreparedTurn)
+    assert next_turn.ma_session_id != first.ma_session_id
+    assert not _mounted_stores(transport, next_turn)
+
+
+@pytest.mark.parametrize("active", [False, True], ids=["idle", "turn-active"])
+async def test_an_unreadable_conversation_starts_fresh_with_memory_off(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    active: bool,
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    row = await create_thread_session(
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id="thread-1",
+        account_id=account.id,
+        ma_session_id="ses_gone",
+    )
+    if active:
+        await mark_turn_active(db_session, id=row.id, active_turn_message_id="in-flight", now=_NOW)
+    await db_session.commit()
+    transport = _Transport()
+    disabled = _with_features(_admission(account=account), **_NO_MEMORY)
+    outcome = await _prepare(
+        _deps(db_session_factory, transport), disabled, tenant=tenant, account=account
+    )
+
+    if active:
+        assert isinstance(outcome, PreparationBusy)
+        assert transport.creates == 0
+    else:
+        assert isinstance(outcome, PreparedTurn)
+        assert outcome.ma_session_id != "ses_gone"
+        assert not _mounted_stores(transport, outcome)
+    assert await _bound_store_ids(db_session_factory, tenant=tenant) == {
+        "shared": [],
+        "personal": [],
+        "channel": [],
+    }
+
+
 @pytest.mark.parametrize("budget_moves", [False, True], ids=["store-only", "with-budget-channel"])
 @pytest.mark.parametrize("active", [False, True], ids=["idle", "active"])
 async def test_leaving_a_memory_store_carries_nothing_and_never_reruns_the_old_session(
@@ -3851,11 +3970,7 @@ async def test_concurrent_sends_and_replacement_preserve_pool_headroom(
         fernet=None,
         session_factory=factory,
         membership_resolver=deps.membership_resolver,
-        settings=SimpleNamespace(
-            mcp=deps.mcp,
-            tool_safety=deps.tool_safety,
-            billing=SimpleNamespace(markup=Decimal(1)),
-        ),
+        settings=_runtime_settings(deps),
     )
     auth = AuthIdentity(
         account_id=first.admission.account_id,
@@ -4064,11 +4179,7 @@ async def test_sends_complete_while_two_replacements_block_on_ma_io(
         fernet=None,
         session_factory=factory,
         membership_resolver=deps.membership_resolver,
-        settings=SimpleNamespace(
-            mcp=deps.mcp,
-            tool_safety=deps.tool_safety,
-            billing=SimpleNamespace(markup=Decimal(1)),
-        ),
+        settings=_runtime_settings(deps),
     )
     recheck = _admission_recheck(
         auth,
@@ -4250,11 +4361,7 @@ async def test_independent_sends_during_replacements_with_old_session_waiters(
         fernet=None,
         session_factory=factory,
         membership_resolver=deps.membership_resolver,
-        settings=SimpleNamespace(
-            mcp=deps.mcp,
-            tool_safety=deps.tool_safety,
-            billing=SimpleNamespace(markup=Decimal(1)),
-        ),
+        settings=_runtime_settings(deps),
     )
     recheck = _admission_recheck(
         auth,
@@ -4795,11 +4902,7 @@ async def test_old_session_cannot_be_written_after_successor_exists(db_session, 
         client=client,
         fernet=None,
         session_factory=db_session_factory,
-        settings=SimpleNamespace(
-            mcp=deps.mcp,
-            tool_safety=deps.tool_safety,
-            billing=SimpleNamespace(markup=Decimal(1)),
-        ),
+        settings=_runtime_settings(deps),
     )
     auth = AuthIdentity(
         account_id=first.admission.account_id,

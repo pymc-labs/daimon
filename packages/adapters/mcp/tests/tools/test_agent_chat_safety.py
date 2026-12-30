@@ -199,6 +199,7 @@ class FakeSession:
         script: list[list[Call]] | None = None,
     ) -> None:
         self.metadata = {"daimon_agent_chat": "true", MA_METADATA_KEY_ACCOUNT: str(account)}
+        self.resources: list[dict[str, str]] = []
         self.tools = [_toolset("linear", frozen, "create_issue")]
         self.servers = [{"name": "linear", "type": "url", "url": _LINEAR_URL}]
         self.script = script or [[("linear", tool, {})]]
@@ -326,6 +327,7 @@ class FakeSession:
             agent=ma_agent(id=_MA_AGENT_ID, tools=self.tools, mcp_servers=self.servers),
             status=self.status,
             metadata=self.metadata,
+            resources=self.resources,
         )
         return self.unconstrainable(snapshot) if self.unconstrainable else snapshot
 
@@ -1000,6 +1002,36 @@ async def test_owner_continue_after_restart_resumes_under_current_policy(
     # Policy on or off, the resume first makes every call pause for the decider.
     assert fake.calls[0][0] == "update" and _asks(fake.calls[0][1]["tools"])
     assert (await _get_session_impl(runtime, _auth(), _SESSION)).status == "idle"
+
+
+async def test_paused_store_turn_finishes_with_memory_off_before_the_next_message(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with factory.begin() as db:
+        await make_tenant(db, id=_TENANT_ID)
+        for key in ("memory_shared", "memory_personal", "memory_channel"):
+            await set_feature_value(
+                db,
+                tenant_id=_TENANT_ID,
+                target=FeatureTarget("workspace"),
+                key=key,
+                value="off",
+                locked=True,
+                set_by=None,
+                surface="cli",
+            )
+    fake = FakeSession()
+    fake.resources = [
+        {"type": "memory_store", "memory_store_id": "memstore_old", "access": "read_write"}
+    ]
+    boundary = fake.pause()
+    await _record(factory, boundary)
+    runtime = _runtime(fake, factory, _ENABLED)
+    started = await _continue_turn_impl(runtime, _auth(), _SESSION, None)
+    await _settle(runtime)
+    assert started["handle"] == _SESSION
+    assert started["turn_event_id"] == boundary
+    assert "message" not in fake.kinds()
 
 
 async def test_continue_with_a_message_resumes_first_then_sends(

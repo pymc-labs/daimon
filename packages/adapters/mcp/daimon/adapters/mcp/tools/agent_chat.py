@@ -146,7 +146,7 @@ from daimon.core.defaults.metadata import (
     private_person_stamp,
 )
 from daimon.core.door_registration import takes_personal_reads
-from daimon.core.features.snapshot import FeaturePlace
+from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.features.toolset import place_session
 from daimon.core.github_app_session import close_headless_app_session
 from daimon.core.ma_identity import derive_agent_uuid
@@ -165,6 +165,7 @@ from daimon.core.outside_place import place_github
 from daimon.core.permissions import agent_permissions, channel_permissions, memory_writable
 from daimon.core.pricing import MODEL_PRICING, cost_of
 from daimon.core.scope import ScopeContext
+from daimon.core.session_compat import stale_memory_session
 from daimon.core.session_mutation import session_mutation_fence
 from daimon.core.session_ports_compat import archive_session_record
 from daimon.core.session_seal import child_seal_ids, seal_ids
@@ -517,6 +518,9 @@ _RESUMED_STILL_RUNNING_MSG = (
     "this conversation was paused on tool confirmations; they are answered and the "
     "reply is running again, so your message was not sent. Poll get_session "
     "until idle, then call continue_turn again."
+)
+_MEMORY_TURN_RUNNING_MSG = (
+    "This conversation is still answering. Wait for it to finish, then send the message again."
 )
 
 _RESUME_FAILED_MSG = (
@@ -1330,6 +1334,37 @@ async def _continue_turn_impl(
             current = await ready()
         elif message is None:
             raise ToolError(_MESSAGE_REQUIRED_MSG)
+        # The old session's memory switches are frozen in its creation snapshot.
+        # Decide from this place's switches before sending the next message.
+        identity = await resolve_features(
+            runtime.session_factory,
+            runtime.settings,
+            FeaturePlace.of(
+                auth.tenant_id,
+                auth.platform or "mcp",
+                token_channel_id(auth),
+                agent_id=current.agent.id,
+                backend=MANAGED_AGENTS.provider,
+            ),
+            keys=("memory_shared", "memory_personal", "memory_channel"),
+        )
+        stores = tuple(
+            resource.memory_store_id
+            for resource in current.resources or ()
+            if resource.type == "memory_store"
+        )
+        if stale_memory_session(
+            shared_store_id=stores[0] if stores else None,
+            personal_store_id=stores[0] if stores else None,
+            readable=True,
+            shared_memory_on=identity.on("memory_shared"),
+            personal_memory_on=identity.on("memory_personal"),
+        ):
+            if current.status not in ("idle", "terminated"):
+                raise ToolError(_MEMORY_TURN_RUNNING_MSG)
+            replacement = await _start_turn_impl(runtime, auth, message, now=now, recheck=recheck)
+            await archive_session_record(runtime.client, handle, scope=mcp_scope(auth))
+            return replacement
         send = await record_driver(
             runtime.session_factory,
             managed_session_id=handle,

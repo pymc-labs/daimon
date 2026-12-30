@@ -4,9 +4,8 @@
 
 ## Upgrade an installation
 
-[Back up](#create-a-backup), review [routine migrations](self-hosting.md#upgrade-with-private-routine-data),
-[the history store's removal](self-hosting.md#remove-the-history-store) and the notes below, then check out the release. Keep your Compose project and
-Postgres volume. `init` migrates the database before workers start.
+[Back up](#create-a-backup) and review [routine migrations](self-hosting.md#upgrade-with-private-routine-data),
+[history store removal](self-hosting.md#remove-the-history-store) and the notes below. Check out the release and keep your Compose project and Postgres volume. `init` migrates the database before workers start.
 
 | Installation | Upgrade |
 | --- | --- |
@@ -25,11 +24,9 @@ docker compose --profile slack up --build -d --timeout 95
 `daimon smoke` verifies an Anthropic deployment: it provisions a dedicated
 smoke tenant, runs one billed turn and exits non-zero unless it was metered.
 
-Every adapter and MCP process must run a timer-aware build before timers are
-created. Apply migration `0029_feat084_timers` first, then update every
-Discord, Slack and MCP process, and only then let agents create timers. An
-older process fails to load a batch that contains a timer row. Downgrading
-that migration deletes every timer row.
+Apply migration `0029_feat084_timers`, then update every Discord, Slack and
+MCP process before agents create timers. Older processes cannot load timer
+rows. Downgrading the migration deletes every timer row.
 
 ### Re-mint tokens without a registry entry
 
@@ -88,10 +85,18 @@ those tables.
 
 ## Deploy without dropping turns
 
-Compose gives workers 90 seconds to stop. They refuse new mentions, wait up
-to 60 seconds for active turns, then cancel remaining deliveries. On restart
-Daimon recovers finished answers or marks interrupted cards. Allow extra
-time when recreating services.
+Count live conversations with a memory store, including unreadable records, by workspace:
+
+```bash
+daimon sessions memory-counts --tenant <workspace-uuid>
+```
+
+The read-only result separates idle, running and paused turns from waiting
+workflow runs. Unknown status counts as running.
+
+Compose gives workers 90 seconds to stop. They refuse new mentions, drain
+active turns for up to 60 seconds, then cancel deliveries. On restart,
+Daimon recovers finished answers or marks interrupted cards.
 
 ```bash
 docker compose up -d --remove-orphans --timeout 95

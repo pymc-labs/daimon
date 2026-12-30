@@ -1,0 +1,1 @@
+- **Conversations with an old memory store start fresh when memory is off.** A returning chat, agent chat or workflow opens a new conversation without carrying its earlier context or attaching the store. Operators can count remaining stored conversations and active turns per workspace with `daimon sessions memory-counts`.
