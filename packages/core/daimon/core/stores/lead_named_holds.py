@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Final
 from uuid import UUID, uuid4
 
+import structlog
 from daimon.core._models import LeadNamedHold
-from daimon.core.erasure import PURGE_LOCK_TIMEOUT, set_purge_lock_timeout
+from daimon.core.erasure import (
+    PURGE_ATTEMPTS,
+    PURGE_LOCK_TIMEOUT,
+    retryable_purge_error,
+    set_purge_lock_timeout,
+)
 from daimon.core.stores.direct_messages import dm_enabled
 from daimon.core.stores.tenants import live_tenant_ids
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -20,6 +28,8 @@ from sqlalchemy.sql.elements import ColumnElement
 # process dies after an unconfirmed outbound request.
 STALE = timedelta(minutes=2)
 MAX_ATTEMPTS = 5
+SETTLE_LOCK_RETRY_S = 0.1
+log = structlog.get_logger()
 REFUSAL_REASONS = frozenset(
     {
         "Discord could not deliver a private message",
@@ -140,9 +150,18 @@ async def claim(
             return None
         if state.get("state") == "sending" and datetime.fromisoformat(state["at"]) > now - STALE:
             return None
+        if state.get("state") == "sending" and state.get("started") is False:
+            # A process lost this claim before its outbound call. It did not
+            # consume an attempt; the old nonce remains available to retry.
+            state = {
+                "state": "retry",
+                "at": (now - retry_after).isoformat(),
+                "attempts": int(state.get("attempts", 0)),
+                "nonce": state["nonce"],
+            }
         if (
             state.get("state") == "retry"
-            and datetime.fromisoformat(state["at"]) > now - retry_after
+            and datetime.fromisoformat(str(state["at"])) > now - retry_after
         ):
             return None
         attempts = int(state.get("attempts", 0))
@@ -153,7 +172,6 @@ async def claim(
             return None
         token = str(uuid4())
         nonce = state.get("nonce") or str(uuid4().int & ((1 << 64) - 1))
-        attempts += 1
         row.deliveries = {
             **row.deliveries,
             person: {
@@ -162,11 +180,49 @@ async def claim(
                 "token": token,
                 "nonce": nonce,
                 "attempts": attempts,
+                "started": False,
             },
         }
         return Claim(
-            tenant_id, digest, row.guild_id, person, row.encrypted_link, token, nonce, dict(state)
+            tenant_id,
+            digest,
+            row.guild_id,
+            person,
+            row.encrypted_link,
+            token,
+            str(nonce),
+            dict(state),
         )
+
+
+async def mark_send_started(
+    sessions: async_sessionmaker[AsyncSession], item: Claim, now: datetime
+) -> bool:
+    """Record one attempted send before calling the platform; never restore an erased row."""
+    async with sessions() as session, session.begin():
+        row = await session.scalar(
+            select(LeadNamedHold)
+            .where(
+                LeadNamedHold.tenant_id == item.tenant_id,
+                LeadNamedHold.source_digest == item.digest,
+                live_hold(now),
+                LeadNamedHold.tenant_id.in_(live_tenant_ids()),
+            )
+            .with_for_update(skip_locked=True)
+        )
+        if row is None:
+            return False
+        delivery = row.deliveries.get(item.recipient, {})
+        attempts = int(delivery.get("attempts", 0))
+        if delivery.get("token") != item.token or not may_send(
+            row, item.recipient, now, attempts + 1
+        ):
+            return False
+        row.deliveries = {
+            **row.deliveries,
+            item.recipient: {**delivery, "attempts": attempts + 1, "started": True},
+        }
+        return True
 
 
 def _refuse(row: LeadNamedHold, person: str, now: datetime, reason: str) -> None:
@@ -198,7 +254,7 @@ async def ready_for_send(
         delivery = row.deliveries.get(item.recipient, {})
         return (
             delivery.get("token") == item.token
-            and may_send(row, item.recipient, now, int(delivery.get("attempts", 0)))
+            and may_send(row, item.recipient, now, int(delivery.get("attempts", 0)) + 1)
             and await dm_enabled(session, tenant_id=item.tenant_id)
         )
 
@@ -241,20 +297,28 @@ async def settle(
     reason: str | None,
     now: datetime,
 ) -> None:
-    """The permanent refusal and operator issue are one update and one commit."""
-    async with sessions() as session, session.begin():
-        await set_purge_lock_timeout(session, timeout=PURGE_LOCK_TIMEOUT)
-        row = await session.scalar(
-            select(LeadNamedHold)
-            .where(
-                LeadNamedHold.tenant_id == item.tenant_id,
-                LeadNamedHold.source_digest == item.digest,
-                live_hold(now),
-            )
-            .with_for_update()
-        )
-        if row is not None:
-            settle_locked(row, item, state, reason, now)
+    """Retry a lock wait with the same outcome, never starting another delivery."""
+    for attempt in range(PURGE_ATTEMPTS):
+        try:
+            async with sessions() as session, session.begin():
+                await set_purge_lock_timeout(session, timeout=PURGE_LOCK_TIMEOUT)
+                row = await session.scalar(
+                    select(LeadNamedHold)
+                    .where(
+                        LeadNamedHold.tenant_id == item.tenant_id,
+                        LeadNamedHold.source_digest == item.digest,
+                        live_hold(now),
+                    )
+                    .with_for_update()
+                )
+                if row is not None:
+                    settle_locked(row, item, state, reason, now)
+            return
+        except DBAPIError as error:
+            if not retryable_purge_error(error) or attempt + 1 == PURGE_ATTEMPTS:
+                raise
+            log.info("lead_named_hold.settle_lock_retry", attempt=attempt + 1)
+            await asyncio.sleep(SETTLE_LOCK_RETRY_S)
 
 
 async def issues(

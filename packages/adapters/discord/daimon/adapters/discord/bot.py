@@ -383,8 +383,8 @@ THREAD_OPEN_FAILED_NOTICE = "Couldn't open a thread. @mention Daimon again."
 _DRAIN_GRACE_S: float = 60.0
 _DRAIN_CLEANUP_S: float = 5.0
 _DRAIN_CARD_EDITS_S: float = 5.0
-#: Budget-limit DMs still sending at drain end. Grace 60 s + 10 + 5 + 5 stays
-#: under the worker's 90 s stop grace, so close() runs before Docker kills.
+#: Budget-limit DMs and the named-hold poller share this wait. The maximum
+#: drain is 60 + 10 + 5 + 5 = 80 s, below Docker's 90 s stop grace.
 _DRAIN_NOTICES_S: float = 10.0
 
 # Bounded concurrency for the on_ready re-seed sweep. Each tenant reconcile
@@ -1025,6 +1025,7 @@ class DaimonBot(commands.Bot):
         # Track spawned background tasks so they aren't GC'd; discard on done.
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._named_hold_poller_task: asyncio.Task[None] | None = None
+        self._named_hold_stop = asyncio.Event()
         self._output_sweeps: dict[str, asyncio.Task[None]] = {}
         self._delivery_notice_thread_ids: set[int] = set()
         # Oversize outputs stay listed; each is announced once, not every sweep.
@@ -1403,6 +1404,7 @@ class DaimonBot(commands.Bot):
             self._room_write_recovery_task.cancel()
 
     async def close(self) -> None:
+        self._named_hold_stop.set()
         self._write_cards_closed = True
         self._stop_write_card_refreshes()
         await super().close()
@@ -1419,12 +1421,7 @@ class DaimonBot(commands.Bot):
         recovery, not abandoned: see `docs/architecture.md`.
         """
         self.draining = True
-        if self._named_hold_poller_task is not None:
-            _, pending = await asyncio.wait(
-                {self._named_hold_poller_task}, timeout=_DRAIN_NOTICES_S
-            )
-            if pending:
-                log.warning("discord.drain_named_holds_pending", budget_s=_DRAIN_NOTICES_S)
+        self._named_hold_stop.set()
         self._stop_write_card_refreshes()
         # Held direct messages are answered now, inside the grace window.
         self.dispatch("drain")
@@ -1452,9 +1449,14 @@ class DaimonBot(commands.Bot):
         )
         # Before close(): it closes the HTTP session a notice still DMs through.
         notices = asyncio.ensure_future(drain_budget_notices())
-        _, late = await asyncio.wait({notices}, timeout=_DRAIN_NOTICES_S)
-        if late:
+        notice_tasks = {notices}
+        if self._named_hold_poller_task is not None:
+            notice_tasks.add(self._named_hold_poller_task)
+        _, late = await asyncio.wait(notice_tasks, timeout=_DRAIN_NOTICES_S)
+        if notices in late:
             log.warning("discord.drain_notices_timed_out", budget_s=_DRAIN_NOTICES_S)
+        if self._named_hold_poller_task in late:
+            log.warning("discord.drain_named_holds_pending", budget_s=_DRAIN_NOTICES_S)
         # Cancellation phase. Grant no further slot first, so releasing a
         # cancelled turn's slot cannot start a queued one this snapshot missed.
         # Cancelled turns leave their provider sessions recoverable: the thread
@@ -1614,6 +1616,7 @@ class DaimonBot(commands.Bot):
                             self.runtime.settings.direct_message_policies,
                         ),
                         should_stop=lambda: self.draining or self.is_closed(),
+                        stop_event=self._named_hold_stop,
                         interval_s=poll_interval(self.runtime.settings.named_hold_retry_seconds),
                         retry_after=timedelta(
                             seconds=self.runtime.settings.named_hold_retry_seconds

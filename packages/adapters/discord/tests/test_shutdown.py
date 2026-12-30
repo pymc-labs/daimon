@@ -623,8 +623,12 @@ async def test_without_a_bot_token_the_process_stays_up_until_it_is_stopped() ->
         await running
 
 
+@pytest.mark.parametrize("pause_at_send", [False, True])
 async def test_named_hold_drain_wait_bound_leaves_claim_owner_to_finish(
-    db_nullpool_engine: AsyncEngine, db_clean: None, monkeypatch: pytest.MonkeyPatch
+    db_nullpool_engine: AsyncEngine,
+    db_clean: None,
+    monkeypatch: pytest.MonkeyPatch,
+    pause_at_send: bool,
 ) -> None:
     from datetime import timedelta
     from uuid import uuid4
@@ -666,35 +670,101 @@ async def test_named_hold_drain_wait_bound_leaves_claim_owner_to_finish(
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def open_dm(_guild: int, _user: int) -> Any:
-        entered.set()
-        await release.wait()
+        if not pause_at_send:
+            entered.set()
+            await release.wait()
 
         class Channel:
             async def send(self, **_: object) -> None:
-                pytest.fail("a stopping worker must not send a card")
+                if not pause_at_send:
+                    pytest.fail("a stopping worker must not send a card")
+                entered.set()
+                await release.wait()
 
         return Channel()
 
     bot = make_bot(_make_runtime())
-    monkeypatch.setattr(bot_module, "_DRAIN_NOTICES_S", 0.01)
+    if not pause_at_send:
+        monkeypatch.setattr(bot_module, "_DRAIN_NOTICES_S", 0.01)
     bot._named_hold_poller_task = asyncio.create_task(
         run_named_hold_poller(
             sessions,
             fernet,
             discord_named_hold_notifier(open_dm, lambda: bot.draining, {}),
             should_stop=lambda: bot.draining,
+            stop_event=bot._named_hold_stop,  # pyright: ignore[reportPrivateUsage]
             interval_s=3600,
         )
     )  # pyright: ignore[reportPrivateUsage]
     async with hang_limit("named hold channel opens"):
         await entered.wait()
-        await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]
+        if pause_at_send:
+            draining = asyncio.create_task(bot._drain_and_close())
+            await bot._named_hold_stop.wait()  # pyright: ignore[reportPrivateUsage]
+            assert not draining.done()
+            release.set()
+            await draining
+        else:
+            await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]
     assert bot._named_hold_poller_task is not None  # pyright: ignore[reportPrivateUsage]
-    assert not bot._named_hold_poller_task.done()  # pyright: ignore[reportPrivateUsage]
+    assert bot._named_hold_poller_task.done() is pause_at_send  # pyright: ignore[reportPrivateUsage]
     release.set()
     await bot._named_hold_poller_task  # pyright: ignore[reportPrivateUsage]
-    item = await claim(
-        sessions, tenant.id, store.digest_of(source), "8", datetime.now(UTC), timedelta(hours=1)
-    )
-    assert item is not None
-    assert item.previous == {}
+    if pause_at_send:
+        async with sessions() as session:
+            state = await session.scalar(
+                text("SELECT deliveries->'8'->>'state' FROM lead_named_holds")
+            )
+            assert state == "sent"
+    else:
+        item = await claim(
+            sessions, tenant.id, store.digest_of(source), "8", datetime.now(UTC), timedelta(hours=1)
+        )
+        assert item is not None
+        assert item.previous == {}
+
+
+async def test_idle_named_hold_poller_wakes_without_spending_notice_drain_budget(
+    db_nullpool_engine: AsyncEngine, db_clean: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import structlog.testing
+    from cryptography.fernet import Fernet
+    from daimon.adapters.discord.lead_notice import discord_named_hold_notifier
+    from daimon.core.github_credentials import build_multifernet
+    from daimon.core.lead_named_hold_notices import run_named_hold_poller
+
+    class ObservedStop(asyncio.Event):
+        def __init__(self) -> None:
+            super().__init__()
+            self.waiting = asyncio.Event()
+
+        async def wait(self) -> bool:
+            self.waiting.set()
+            return await super().wait()
+
+    bot = make_bot(_make_runtime())
+    stop = ObservedStop()
+    bot._named_hold_stop = stop  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(bot_module, "_DRAIN_NOTICES_S", 0.01)
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    fernet = build_multifernet((Fernet.generate_key().decode(),))
+
+    async def open_dm(_guild: int, _user: int) -> Any:
+        pytest.fail("no held mail was due")
+
+    bot._named_hold_poller_task = asyncio.create_task(
+        run_named_hold_poller(
+            sessions,
+            fernet,
+            discord_named_hold_notifier(open_dm, lambda: bot.draining, {}),
+            should_stop=lambda: bot.draining,
+            stop_event=stop,
+            interval_s=3600,
+        )
+    )  # pyright: ignore[reportPrivateUsage]
+    async with hang_limit("named hold poller reaches its idle wait"):
+        await stop.waiting.wait()
+        with structlog.testing.capture_logs() as logs:
+            await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]
+    assert bot._named_hold_poller_task.done()  # pyright: ignore[reportPrivateUsage]
+    assert not any(entry["event"] == "discord.drain_named_holds_pending" for entry in logs)

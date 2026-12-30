@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Final, cast
 from uuid import UUID
@@ -69,6 +70,10 @@ async def poll_named_holds_once(
                         state = data.OUTCOME_BY_CONDITION[data.Condition.NO_LONGER_ELIGIBLE]
                     elif should_stop():
                         state = data.OUTCOME_BY_CONDITION[data.Condition.WORKER_STOPPING]
+                    elif not await data.mark_send_started(sessions, item, clock()):
+                        state = data.OUTCOME_BY_CONDITION[data.Condition.NO_LONGER_ELIGIBLE]
+                    elif should_stop():
+                        state = data.OUTCOME_BY_CONDITION[data.Condition.WORKER_STOPPING]
                     else:
                         # The row and workspace were read without a lock just
                         # before this one call. A concurrent erasure may finish
@@ -89,6 +94,7 @@ async def run_named_hold_poller(
     send: Prepare,
     *,
     should_stop: Callable[[], bool],
+    stop_event: asyncio.Event,
     interval_s: float = POLL_INTERVAL_S,
     retry_after: timedelta = timedelta(minutes=1),
     clock: Clock = lambda: datetime.now(UTC),
@@ -107,4 +113,9 @@ async def run_named_hold_poller(
             log.warning("lead_named_hold.poll_failed", err_type=type(exc).__name__)
         if should_stop():
             break
-        await asyncio.sleep(interval_s)
+        with suppress(TimeoutError):
+            # Only the idle wait has a deadline. An in-flight send and its
+            # settlement keep running until their claim owner finishes.
+            await asyncio.wait_for(stop_event.wait(), timeout=interval_s)
+        if stop_event.is_set():
+            break

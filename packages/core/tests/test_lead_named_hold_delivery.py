@@ -21,6 +21,7 @@ from daimon.core.lead_named_hold_notices import (
     poll_named_holds_once,
     run_named_hold_poller,
 )
+from daimon.core.stores import lead_named_holds as hold_data
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.lead_intake import IntakeStore, erase_named_holds_for_user
 from daimon.core.stores.lead_named_holds import (
@@ -30,10 +31,12 @@ from daimon.core.stores.lead_named_holds import (
     claim,
     due,
     issues,
+    mark_send_started,
     ready_for_send,
     settle,
 )
 from daimon.testing.discord_surface import OfflineDiscordGateway
+from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_tenant
 from daimon.testing.hang_limit import hang_limit
 from sqlalchemy import select
@@ -232,6 +235,7 @@ async def test_crash_after_accepted_send_reuses_nonce_within_window_and_retries_
     notifier = discord_named_hold_notifier(open_dm, lambda: False, {})
     first = await claim(sessions, tenant.id, _store.digest_of(_source), "8", start)
     assert first is not None
+    assert await mark_send_started(sessions, first, start)
     prepared = await notifier(first.tenant_id, first.guild_id, "8")
     assert callable(prepared)
     assert await prepared(
@@ -437,7 +441,7 @@ async def test_private_channel_transport_timeout_retries(
         row = await session.scalar(select(LeadNamedHold))
         assert row is not None
         assert row.deliveries["8"]["state"] == "retry"
-        assert row.deliveries["8"]["attempts"] == 1
+        assert row.deliveries["8"]["attempts"] == 0
     assert await issues(sessions, tenant.id) == []
 
 
@@ -514,23 +518,41 @@ async def test_successful_send_settles_after_a_long_platform_wait(
         assert row is not None and row.deliveries["8"]["state"] == "sent"
 
 
-async def test_lost_claim_counts_one_unconfirmed_attempt(
+async def test_lost_unstarted_claim_does_not_consume_an_attempt(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
-    sessions, tenant, _fernet, store, source = await _held(db_nullpool_engine, "hold-lost")
+    sessions, tenant, _fernet, store, source = await _held(db_nullpool_engine, "hold-unstarted")
+    now = datetime.now(UTC)
+    first = await claim(sessions, tenant.id, store.digest_of(source), "8", now)
+    assert first is not None and first.previous == {}
+    recovered = await claim(
+        sessions, tenant.id, store.digest_of(source), "8", now + timedelta(minutes=3)
+    )
+    assert recovered is not None
+    assert recovered.previous["attempts"] == 0
+    assert recovered.nonce == first.nonce
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None and row.deliveries["8"]["attempts"] == 0
+
+
+async def test_lost_started_claim_counts_one_unconfirmed_attempt(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions, tenant, _fernet, store, source = await _held(db_nullpool_engine, "hold-started")
     now = datetime.now(UTC)
     first = await claim(sessions, tenant.id, store.digest_of(source), "8", now)
     assert first is not None
-    assert first.previous == {}
+    assert await mark_send_started(sessions, first, now)
     recovered = await claim(
         sessions, tenant.id, store.digest_of(source), "8", now + timedelta(minutes=3)
     )
     assert recovered is not None
     assert recovered.previous["attempts"] == 1
+    assert recovered.nonce == first.nonce
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
-        assert row is not None and row.deliveries["8"]["attempts"] == 2
-    assert recovered.nonce == first.nonce
+        assert row is not None and row.deliveries["8"]["attempts"] == 1
 
 
 async def test_old_claim_cannot_settle_a_recovered_claim(
@@ -566,6 +588,7 @@ async def test_exhausted_stale_claim_refuses_once_under_two_workers(
             now + timedelta(minutes=3 * attempt),
         )
         assert item is not None
+        assert await mark_send_started(sessions, item, now + timedelta(minutes=3 * attempt))
         claims.append(item)
     assert len({item.nonce for item in claims}) == 1
     recovered_at = now + timedelta(minutes=15)
@@ -622,6 +645,89 @@ async def test_stopping_worker_gives_back_claim_without_wait_or_attempt(
         sessions, tenant.id, store.digest_of(source), "8", now, timedelta(hours=1)
     )
     assert next_claim is not None and next_claim.previous == previous
+
+
+@pytest.mark.parametrize("release_after_first_retry", [True, False])
+async def test_stopping_giveback_lock_wait_never_spends_the_fifth_send(
+    db_nullpool_engine: AsyncEngine,
+    db_clean: None,
+    monkeypatch: pytest.MonkeyPatch,
+    release_after_first_retry: bool,
+) -> None:
+    sessions, tenant, fernet, store, source = await _held(db_nullpool_engine, "hold-stop-lock")
+    monkeypatch.setattr(hold_data, "PURGE_LOCK_TIMEOUT", "10ms")
+    now = datetime.now(UTC)
+    previous = {
+        "state": "retry",
+        "at": (now - timedelta(hours=2)).isoformat(),
+        "attempts": 4,
+        "nonce": "42",
+    }
+    async with sessions() as session, session.begin():
+        row = await session.scalar(select(LeadNamedHold).with_for_update())
+        assert row is not None
+        row.deliveries = {"8": previous}
+    stop = [False]
+    first_prepare = [True]
+    locker = sessions()
+
+    async def prepare(_tenant: object, _guild: str, _person: str):
+        if first_prepare[0]:
+            first_prepare[0] = False
+            await locker.begin()
+            row = await locker.scalar(select(LeadNamedHold).with_for_update())
+            assert row is not None
+            stop[0] = True
+
+        async def attempt(_url: str, _nonce: str, permitted: Callable[[], bool]):
+            assert not stop[0] and permitted()
+            return Outcome.SENT, None
+
+        return attempt
+
+    with structlog.testing.capture_logs() as logs:
+        worker = asyncio.create_task(
+            poll_named_holds_once(
+                sessions, fernet, prepare, clock=lambda: now, should_stop=lambda: stop[0]
+            )
+        )
+        try:
+            if release_after_first_retry:
+
+                async def retried() -> bool:
+                    return any(
+                        entry["event"] == "lead_named_hold.settle_lock_retry" for entry in logs
+                    )
+
+                assert await eventually(retried)
+                await locker.rollback()
+            async with hang_limit("give-back lock retry finishes"):
+                assert await worker == 0
+        finally:
+            await locker.rollback()
+            await locker.close()
+    assert any(entry["event"] == "lead_named_hold.settle_lock_retry" for entry in logs)
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None
+        assert row.deliveries["8"]["attempts"] == 4
+        if release_after_first_retry:
+            assert row.deliveries["8"] == previous
+        else:
+            assert row.deliveries["8"]["state"] == "sending"
+            assert row.deliveries["8"]["started"] is False
+    stop[0] = False
+    later = now + timedelta(minutes=3)
+    assert (
+        await poll_named_holds_once(
+            sessions, fernet, prepare, clock=lambda: later, should_stop=lambda: stop[0]
+        )
+        == 1
+    )
+    assert await issues(sessions, tenant.id) == []
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None and row.deliveries["8"]["state"] == "sent"
 
 
 def test_every_delivery_condition_has_one_outcome() -> None:
@@ -702,6 +808,7 @@ def test_every_delivery_read_uses_the_live_hold_rule() -> None:
         "due",
         "claim",
         "ready_for_send",
+        "mark_send_started",
         "settle",
         "issues",
     }
@@ -804,6 +911,7 @@ async def test_stopped_poller_exits_before_a_long_interval(
             build_multifernet((Fernet.generate_key().decode(),)),
             _prepare(send),
             should_stop=should_stop,
+            stop_event=asyncio.Event(),
             interval_s=3600,
         )
     assert calls == [2]
