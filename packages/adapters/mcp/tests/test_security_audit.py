@@ -4,12 +4,16 @@ import uuid
 import pytest
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.core.operation_policy import TargetFacts, decide_operation
-from daimon.core.stores.security_audit import list_events
+from daimon.core.stores.security_audit import SecurityAuditEntry, list_events
+from daimon.testing import db as db_fixtures
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.mcp_server import MCPTestServer
-from fastmcp import Client
+from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server import create_proxy
 from fastmcp.tools.base import ToolResult
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .harness import auth_identity
 
@@ -24,6 +28,91 @@ async def drain(server):
     for middleware in server.middleware:
         if isinstance(middleware, IdentityMiddleware):
             await middleware.drain_audit()
+
+
+@pytest.mark.parametrize("construction", ["plain", "proxy", "rebound"])
+async def test_database_drain_waits_for_identity_writer_from_any_server(
+    committing_sessionmaker, construction: str
+) -> None:
+    tenant, account = uuid.uuid4(), uuid.uuid4()
+    await seed_identity(committing_sessionmaker, tenant, account)
+
+    if construction == "proxy":
+        server = create_proxy(FastMCP("upstream"))
+    elif construction == "rebound":
+        Server = FastMCP
+        server = Server("rebound")
+    else:
+        server = FastMCP("plain")
+
+    async def subject(_ctx):
+        return str(account)
+
+    async def tenant_claim(_ctx):
+        return str(tenant)
+
+    async def absent(_ctx):
+        return None
+
+    async def role(_ctx):
+        return "user"
+
+    middleware = IdentityMiddleware(
+        subject_resolver=subject,
+        tenant_resolver=tenant_claim,
+        role_resolver=role,
+        agent_id_resolver=absent,
+        is_admin_resolver=absent,
+        internal_resolver=absent,
+        sessionmaker=committing_sessionmaker,
+    )
+    middleware._audit_timeout = 10  # pyright: ignore[reportPrivateUsage]
+    server.add_middleware(middleware)
+    assert db_fixtures._drain_identity_writers in db_fixtures._PACKAGE_DRAINS  # pyright: ignore[reportPrivateUsage]
+
+    engine = committing_sessionmaker.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    writer_checked_out = asyncio.Event()
+
+    def on_checkout(_connection: object, _record: object, _proxy: object) -> None:
+        task = asyncio.current_task()
+        if task is not None and task.get_name() == "security-audit-write":
+            writer_checked_out.set()
+
+    event.listen(engine.sync_engine, "checkout", on_checkout)
+    try:
+        async with committing_sessionmaker() as lock_session, lock_session.begin():
+            await lock_session.execute(
+                text("LOCK TABLE security_audit_events IN ACCESS EXCLUSIVE MODE")
+            )
+            middleware._queue_audit(  # pyright: ignore[reportPrivateUsage]
+                SecurityAuditEntry(
+                    tenant_id=tenant,
+                    account_id=account,
+                    agent_id=None,
+                    platform=None,
+                    platform_user_id=None,
+                    tool_name="probe",
+                    operation=None,
+                    outcome="allowed",
+                    reason="completed",
+                )
+            )
+            await writer_checked_out.wait()
+            assert middleware._audit_tasks  # pyright: ignore[reportPrivateUsage]
+            teardown = asyncio.create_task(db_fixtures._drain_background_tasks())  # pyright: ignore[reportPrivateUsage]
+            marker = asyncio.Event()
+            asyncio.get_running_loop().call_soon(marker.set)
+            await marker.wait()
+            assert not teardown.done(), "database teardown must await the middleware writer"
+        await teardown
+    finally:
+        event.remove(engine.sync_engine, "checkout", on_checkout)
+
+    assert not middleware._audit_tasks  # pyright: ignore[reportPrivateUsage]
+    async with committing_sessionmaker() as session:
+        rows = await list_events(session, tenant_id=tenant)
+    assert any(row.tool_name == "probe" for row in rows)
 
 
 def make_audited_server(sessionmaker, tenant, account):

@@ -64,6 +64,7 @@ import asyncio
 import os
 import re
 import secrets
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
@@ -1082,6 +1083,16 @@ def add_background_drain(drain: Callable[[], Awaitable[object]]) -> None:
         _PACKAGE_DRAINS.append(drain)
 
 
+async def _drain_identity_writers() -> None:
+    """Drain MCP writers when that optional adapter was used by this test process."""
+    module = sys.modules.get("daimon.adapters.mcp.middleware.mcp_identity")
+    if module is not None:
+        await module.drain_identity_writers()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+
+
+add_background_drain(_drain_identity_writers)
+
+
 async def _end_card_polls() -> None:
     """End the reads of shown approval cards: every two seconds, for up to 90 s, each opens a
     session of the test's own. One already cancelled is only awaited, because a second cancel
@@ -1105,8 +1116,15 @@ async def _drain_background_tasks() -> None:
     the test's sessionmaker and must finish before its connection is returned.
     Forget cached names because the next wipe deletes them.
     """
+    first_error: Exception | None = None
     for drain in _PACKAGE_DRAINS:
-        await drain()
+        try:
+            await drain()
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
     await _end_card_polls()
     from daimon.core.agent_identity import cancel_and_wait_pending_agent_faces
     from daimon.core.channel_budget_notice import drain_budget_notices

@@ -28,6 +28,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, TypedDict, cast
+from weakref import WeakSet
 
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, resolve_role
@@ -186,6 +187,22 @@ async def production_internal_resolver(context: MiddlewareContext) -> str | None
     return "true" if token.claims.get("internal") is True else None
 
 
+_identity_middlewares: WeakSet[IdentityMiddleware] = WeakSet()
+
+
+async def drain_identity_writers() -> None:
+    """Await every live identity middleware's audit and monitoring writers."""
+    first_error: Exception | None = None
+    for middleware in tuple(_identity_middlewares):
+        try:
+            await middleware.drain_audit()
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
+
+
 class IdentityMiddleware(Middleware):
     def __init__(
         self,
@@ -235,6 +252,7 @@ class IdentityMiddleware(Middleware):
         self._monitoring_slots = asyncio.Semaphore(2)
         self._host_call_gate: HostCallGate | None = None
         self._isolation_check: IsolationCheck | None = None
+        _identity_middlewares.add(self)
 
     async def on_request(self, context: MiddlewareContext, call_next: CallNext) -> object:
         if context.method not in {"tools/call", "tools/list"}:

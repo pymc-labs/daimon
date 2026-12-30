@@ -1,4 +1,4 @@
-"""The shared MCP test server closes writers on every entry path."""
+"""The shared MCP test server preserves FastMCP's lifespan contract."""
 
 from __future__ import annotations
 
@@ -7,71 +7,26 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import pytest
-from daimon.testing.db import _drain_background_tasks  # pyright: ignore[reportPrivateUsage]
 from daimon.testing.mcp_server import MCPTestServer
 from fastmcp import Client, Context
-from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from fastmcp.server.middleware import Middleware
 
 
-class _SlowWriter(Middleware):
-    def __init__(self, sm: async_sessionmaker[AsyncSession], method: str) -> None:
-        self.sm = sm
-        self.method = method
-        self.started = asyncio.Event()
-        self.release = asyncio.Event()
-        self.drain_started = asyncio.Event()
-        self.task: asyncio.Task[None] | None = None
-
-    async def on_request(self, context: MiddlewareContext, call_next: CallNext) -> object:
-        result = await call_next(context)
-        if context.method == self.method:
-            self.task = asyncio.create_task(self._write(), name="test-audit-writer")
-        return result
-
-    async def _write(self) -> None:
-        async with self.sm() as session, session.begin():
-            await session.execute(text("SELECT 1"))
-            self.started.set()
-            await self.release.wait()
-
-    async def drain_audit(self) -> None:
-        self.drain_started.set()
-        if self.task is not None:
-            await self.task
-
-
-@pytest.mark.parametrize("method", ["tools/call", "tools/list"])
-async def test_direct_call_writer_finishes_before_database_teardown(
-    db_clean: None, db_engine: AsyncEngine, method: str
-) -> None:
-    server = MCPTestServer("direct-call")
-    writer = _SlowWriter(async_sessionmaker(db_engine), method)
-    server.add_middleware(writer)
+async def test_default_lifespan_value_is_an_empty_dict() -> None:
+    server = MCPTestServer("default-lifespan")
 
     @server.tool
-    async def ping() -> str:  # pyright: ignore[reportUnusedFunction]
-        return "ok"
+    async def read(ctx: Context) -> bool:  # pyright: ignore[reportUnusedFunction]
+        return ctx.lifespan_context == {}
 
-    if method == "tools/call":
-        await server.call_tool("ping", {})
-    else:
-        await server.list_tools()
-    await writer.started.wait()
-    assert writer.task is not None and not writer.task.done()
-    drain = asyncio.create_task(_drain_background_tasks())
-    try:
-        await writer.drain_started.wait()
-        assert not drain.done(), "database teardown must await the direct-call writer"
-    finally:
-        writer.release.set()
-        await drain
-    assert writer.task.done()
+    async with Client(server) as client:
+        result = await client.call_tool("read", {})
+    assert result.data is True
 
 
 async def test_custom_lifespan_value_reaches_tools_and_drains_on_exit() -> None:
     closed = asyncio.Event()
+    drains: list[str] = []
 
     @asynccontextmanager
     async def custom_lifespan(_server: MCPTestServer) -> AsyncIterator[dict[str, str]]:
@@ -82,6 +37,13 @@ async def test_custom_lifespan_value_reaches_tools_and_drains_on_exit() -> None:
 
     server = MCPTestServer("custom-lifespan", lifespan=custom_lifespan)
 
+    class Writer(Middleware):
+        async def drain_audit(self) -> None:
+            assert not closed.is_set()
+            drains.append("drained")
+
+    server.add_middleware(Writer())
+
     @server.tool
     async def read(ctx: Context) -> str:  # pyright: ignore[reportUnusedFunction]
         return ctx.lifespan_context["key"]
@@ -90,21 +52,43 @@ async def test_custom_lifespan_value_reaches_tools_and_drains_on_exit() -> None:
         result = await client.call_tool("read", {})
         assert result.data == "from lifespan"
     assert closed.is_set()
+    assert drains == ["drained"]
 
 
 async def test_nested_server_lifetime_drains_once_after_final_exit() -> None:
     server = MCPTestServer("nested")
-    drained: list[str] = []
+    drains: list[str] = []
 
-    class Writer:
+    class Writer(Middleware):
         async def drain_audit(self) -> None:
-            drained.append("drained")
+            drains.append("drained")
 
-    server.add_middleware(Writer())  # type: ignore[arg-type]
+    server.add_middleware(Writer())
     with pytest.raises(ValueError, match="test exit"):
         async with server.server_lifetime():
             async with server.server_lifetime():
-                pass
-            assert drained == []
+                async with Client(server):
+                    pass
+                assert drains == []
+            assert drains == []
             raise ValueError("test exit")
-    assert drained == ["drained"]
+    assert drains == ["drained"]
+
+
+async def test_helper_drains_other_middleware_after_one_fails() -> None:
+    server = MCPTestServer("drain-errors")
+    drained: list[str] = []
+
+    class Failing(Middleware):
+        async def drain_audit(self) -> None:
+            raise RuntimeError("first drain failed")
+
+    class Following(Middleware):
+        async def drain_audit(self) -> None:
+            drained.append("following")
+
+    server.add_middleware(Failing())
+    server.add_middleware(Following())
+    with pytest.raises(RuntimeError, match="first drain failed"):
+        await server.drain_writers()
+    assert drained == ["following"]

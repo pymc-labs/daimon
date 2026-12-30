@@ -54,6 +54,27 @@ from sqlalchemy.pool import ConnectionPoolEntry, NullPool, QueuePool
 _DEAD_PID = 4194304
 
 
+async def test_package_drains_continue_after_one_fails(db_clean: None) -> None:
+    ran: list[str] = []
+
+    async def failing() -> None:
+        ran.append("failing")
+        raise RuntimeError("first drain failed")
+
+    async def following() -> None:
+        ran.append("following")
+
+    db_fixtures.add_background_drain(failing)
+    db_fixtures.add_background_drain(following)
+    try:
+        with pytest.raises(RuntimeError, match="first drain failed"):
+            await _drain_background_tasks()
+        assert ran == ["failing", "following"]
+    finally:
+        db_fixtures._PACKAGE_DRAINS.remove(failing)  # pyright: ignore[reportPrivateUsage]
+        db_fixtures._PACKAGE_DRAINS.remove(following)  # pyright: ignore[reportPrivateUsage]
+
+
 @pytest.mark.asyncio
 async def test_db_engine_creates_engine(db_engine: AsyncEngine) -> None:
     """db_engine fixture provides an AsyncEngine instance bound to the test DB."""
