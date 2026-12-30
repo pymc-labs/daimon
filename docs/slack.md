@@ -223,10 +223,8 @@ that guest accounts aren't checked on Slack. A channel shared with another
 workspace gets a sharing warning and, for admins, a **Make confidential**
 button. If Slack can't answer, the card says **Outsider check skipped**.
 
-`/memory` shows an agent's shared memory, `/memory mine` your personal memory
-with it, and `/memory forget-mine` clears yours after you confirm a code.
-Replies are visible only to you. In a shared channel the agent uses that
-channel's own memory instead. See [architecture](architecture.md) and
+`/memory forget-mine` clears all your notes with the agent here after a confirmation code.
+See [architecture](architecture.md) and
 [permissions](permissions.md).
 
 `/github` and `/github connect` open the GitHub flow described in

@@ -11,7 +11,9 @@ def test_feedback_and_memory_messages_keep_approved_spacing() -> None:
     assert feedback._SHARED_HINT == (  # pyright: ignore[reportPrivateUsage]
         "Support gets your feedback and a link to the answer, not the answer itself."
     )
-    assert memory._EMPTY == "No memory to show here."  # pyright: ignore[reportPrivateUsage]
+    assert memory.VIEWS_GONE == (
+        "Memory views are gone. Use `/memory forget-mine` to clear all your notes with this agent."
+    )
 
 
 def test_help_lists_registered_commands_on_consecutive_lines() -> None:

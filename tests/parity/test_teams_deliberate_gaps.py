@@ -31,10 +31,9 @@ consent a followed thread stays mention-only; and where Discord's unprompted
 card appears once there is output, Teams posts only the answer and its controls,
 so there is no running card or Cancel button. The `here` card counts only the place it was
 typed in as one the caller can see: naming their other channels would take
-Graph lookups per team, so an agent rule's other channels stay unnamed. Where Teams
-will not deliver `memory` privately in the channel it answers in the 1:1 chat,
-so for a channel whose readers are limited it says why instead, as `/dm-me`
-refuses to carry such a channel's work out. Teams bot commands are typed
+Graph lookups per team, so an agent rule's other channels stay unnamed. Retired
+memory views answer with guidance and open no store, including when a command
+from a limited-readers channel is answered in a 1:1 chat. Teams bot commands are typed
 words (the manifest's command lists and `/` only fill them in), so a message that is
 exactly a command word runs it: a reply of just `here` gets the card, where
 Slack and Discord take `here` as a slash command no reply can trip. The word
@@ -56,7 +55,6 @@ from __future__ import annotations
 import ast
 import dataclasses
 import inspect
-import json
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -87,7 +85,7 @@ from daimon.adapters.teams.identity import TeamsInbound, parse_inbound
 from daimon.adapters.teams.lifecycle import TeamsTurnLifecycle
 from daimon.adapters.teams.private_replies import IN_THREAD
 from daimon.adapters.teams.thread_reader import ThreadReader
-from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.credential_requests import ENV_FILE_TARGET
 from daimon.core.github_connect_cards import build_connect_card
 from daimon.core.here_card import assemble_here_card
@@ -258,7 +256,7 @@ async def test_the_teams_here_card_sees_only_the_place_it_was_typed_in() -> None
     )
 
 
-async def test_teams_memory_from_a_limited_readers_channel_is_not_shown_in_the_chat() -> None:
+async def test_teams_has_no_memory_view_even_from_a_limited_readers_channel() -> None:
     channel = "19:vault@thread.tacv2"
     asked = TeamsInbound(
         kind="channel",
@@ -282,15 +280,9 @@ async def test_teams_memory_from_a_limited_readers_channel_is_not_shown_in_the_c
         send=send,
         asked_in=asked,
     )
-    policy = TenantAccessPolicy(channel_rules={channel: ChannelRule(readers="inside")})
-    with (
-        patch.object(memory, "load_access_policy", AsyncMock(return_value=policy)),
-        patch.object(memory, "get_channel_memory_store", AsyncMock()) as store,
-    ):
-        await memory.show_memory(context)
-    store.assert_not_awaited()
-    assert json.dumps(memory.KEPT_INSIDE)[1:-1] in send.await_args.args[0].model_dump_json(), (
-        "answered in the 1:1 chat, a limited channel's memory stays inside it"
+    await memory.show_memory(context)
+    assert memory.VIEWS_GONE in send.await_args.args[0].model_dump_json(), (
+        "the retired command reads no store, even when answered in another chat"
     )
 
 
