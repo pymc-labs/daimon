@@ -67,12 +67,13 @@ from daimon.core.lead_intake_access import (
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_source import EmailAttachment, is_provider_account_notice
 from daimon.core.stores.lead_intake import IntakeStore
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 log = structlog.get_logger()
 
 
 class VerifiedSource(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
     source: LeadSource
     text: str
     recipients: tuple[str, ...] = ()
