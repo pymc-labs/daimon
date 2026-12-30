@@ -129,7 +129,7 @@ async def test_saved_shared_mode_asks_the_live_shared_thread_rule(
 
 @pytest.mark.parametrize(
     ("backend", "with_opt_in", "refused"),
-    [("openai", False, True), ("openai", True, False), ("gemini", False, False)],
+    [("openai", False, True), ("openai", True, True), ("gemini", False, False)],
 )
 async def test_saved_job_asks_the_live_sandbox_rule(
     db_session: AsyncSession, backend: str, with_opt_in: bool, refused: bool
@@ -159,6 +159,48 @@ async def test_saved_job_asks_the_live_sandbox_rule(
     assert (job.verdict == "breaks") is refused
     if refused:
         assert check_blocks(accepted_items([job], {"routine"}))
+
+
+@pytest.mark.parametrize(("guardrail_off", "expected"), [(True, "breaks"), (False, "unknown")])
+async def test_job_pin_on_target_follows_the_unattended_tool_guardrail(
+    db_session: AsyncSession,
+    guardrail_off: bool,
+    expected: str,
+) -> None:
+    tenant = await make_tenant(db_session)
+    routine = await make_routine(
+        db_session, tenant=tenant, agent_id="agent-1", agent_name="Agent One"
+    )
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("agent", agent_id="agent-1"),
+        key="routine_sandbox_tools",
+        value="on",
+        set_by=None,
+        surface="cli",
+        pin=pin_json(AgentSandboxPin("agent-1", "Workspace", provider="openai")),
+    )
+    if guardrail_off:
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="unattended_capabilities",
+            value="off",
+            set_by=None,
+            surface="cli",
+        )
+    items = await check_backend(
+        db_session,
+        _context(tenant.id, platform="discord", agent_id="agent-1", planned_backend="openai"),
+        tenant_id=tenant.id,
+        target="openai",
+    )
+    job = next(item for item in items if item.section == "jobs" and item.ref == str(routine.id))
+    assert job.verdict == expected
+    assert ("backend_unsupported" if guardrail_off else "environment is unconfirmed") in job.reason
+    assert check_blocks([job])
 
 
 async def test_claimed_job_keeps_its_agent_name_after_the_agent_is_recreated(

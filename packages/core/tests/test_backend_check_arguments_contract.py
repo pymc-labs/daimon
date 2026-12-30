@@ -19,11 +19,22 @@ DECISIONS: dict[str, tuple[str, ...]] = {
     "wake_profile_supported": ("profile", "reason"),
     "watch_report_supported": ("profile",),
     "provider_pin_matches_provider": ("pin", "provider"),
+    "provider_pin_allows_tools": ("pin", "provider", "guardrail_on"),
+    "builtins_allowed": (
+        "session_factory",
+        "settings",
+        "tenant_id",
+        "platform",
+        "agent_id",
+        "session",
+    ),
+    "routine_sandbox_needs_opt_in": ("profile_id",),
+    "routine_sandbox_profile_for_provider": ("provider", "planned", "current"),
     "opted_in_by_many": ("session", "rows", "platform"),
     "pinned_opt_in": ("session", "row", "platform"),
     "revision_selection": ("revision",),
     "require_routine_sandbox": ("profile_id", "opted_in", "refusal"),
-    "require_shared_agent_thread": ("profile", "shared", "agent_choice"),
+    "require_agent_shared_thread": ("profile",),
     "plan_revision": (
         "session",
         "agent",
@@ -44,13 +55,10 @@ OMITTED: dict[str, frozenset[str]] = {
     "require_routine_sandbox": frozenset({"refusal"}),
 }
 
-# The switch command computes these protocol inputs exactly as its writer does.
+# The check passes only stored values or values the live path's builders return.
 BUILT_INPUTS: dict[str, frozenset[str]] = {
-    "plan_revision": frozenset({"expected_revision", "operation"}),
-    # These are checked against the exact live-kind inputs below. The profile is
-    # selected from read revisions, and the opt-in bit is read row presence.
-    "require_routine_sandbox": frozenset({"profile_id", "opted_in"}),
-    "require_shared_agent_thread": frozenset({"profile", "shared", "agent_choice"}),
+    # A session is supplied below; None selects the same-session read overload.
+    "builtins_allowed": frozenset({"session_factory"}),
 }
 READ_PRODUCERS = frozenset(
     {
@@ -58,6 +66,7 @@ READ_PRODUCERS = frozenset(
         "list_routines_for_tenant",
         "find_agent_or_builtin",
         "load_backend_agent",
+        "preview",
         "current_backend_revision",
         "plan_revision",
         "revision_selection",
@@ -65,6 +74,10 @@ READ_PRODUCERS = frozenset(
         "routine_fire_provider",
         "stored_pin",
         "pinned_opt_in",
+        "provider_pin_allows_tools",
+        "builtins_allowed",
+        "routine_sandbox_needs_opt_in",
+        "routine_sandbox_profile_for_provider",
     }
 )
 
@@ -205,23 +218,33 @@ def test_check_decision_arguments_are_read_values() -> None:
     assert argument_violations(core_source) == []
     assert argument_violations(cli_source, function="agents_backend_check_command") == []
     assert sum(name == "agent_may_hold_private_job" for name, _ in decision_calls(core_source)) == 1
+    assert {"builtins_allowed": frozenset({"session_factory"})} == BUILT_INPUTS
+    assert "provider_pin_allows_tools(pin, after, guardrail_on)" in core_source
+    assert (
+        "routine_sandbox_profile_for_provider(after, selection, current_selection)" in core_source
+    )
+    assert "preview.setting_revision" in cli_source
+    assert "preview.target_model" in cli_source
+    assert "channel_backend.SET_BACKEND_OPERATION" in cli_source
+    assert "_require_offered_backend_model(target, model)" in cli_source
+    assert (
+        "_require_offered_backend_model(target, model)"
+        in cli_source[cli_source.index("async def agents_backend_change(") :]
+    )
 
 
 def test_admission_calls_use_saved_profiles_and_the_live_kind_arguments() -> None:
     source = (ROOT / "packages/core/daimon/core/backend_check.py").read_text()
     calls = decision_calls(source)
     sandbox = [call for name, call in calls if name == "require_routine_sandbox"]
-    shared = [call for name, call in calls if name == "require_shared_agent_thread"]
+    shared = [call for name, call in calls if name == "require_agent_shared_thread"]
     assert len(sandbox) == len(shared) == 1
     assert [ast.unparse(arg) for arg in sandbox[0].args] == ["profile"]
-    assert {kw.arg: ast.unparse(kw.value) for kw in sandbox[0].keywords} == {
-        "opted_in": "tiers.get(routine.id) is not None"
-    }
+    assert {kw.arg: ast.unparse(kw.value) for kw in sandbox[0].keywords} == {"opted_in": "opted_in"}
+    assert "provider_pin_allows_tools(pin, after, guardrail_on)" in source
+    assert "if opted_in and routine_sandbox_needs_opt_in(profile):" in source
     assert [ast.unparse(arg) for arg in shared[0].args] == ["profile"]
-    assert {kw.arg: ast.unparse(kw.value) for kw in shared[0].keywords} == {
-        "shared": "True",
-        "agent_choice": "True",
-    }
+    assert shared[0].keywords == []
     assert "selection = revision_selection(proposed)" in source
     assert "current_selection = revision_selection(context.current)" in source
     live = (ROOT / "packages/core/daimon/core/turn/prepare.py").read_text()
@@ -229,7 +252,7 @@ def test_admission_calls_use_saved_profiles_and_the_live_kind_arguments() -> Non
         'admission.shared_owner is not None and admission.backend_revision_origin == "agent"'
         in live
     )
-    assert "require_shared_agent_thread(profile, shared=True, agent_choice=True)" in live
+    assert "require_agent_shared_thread(profile)" in live
 
 
 def test_argument_scan_rejects_built_values_and_missing_defaults() -> None:

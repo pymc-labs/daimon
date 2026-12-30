@@ -15,6 +15,8 @@ LIVE_CALLERS = (
     ("packages/core/daimon/core/direct_messages.py", "dm_turn_profile_supported"),
     ("packages/core/daimon/core/continuity/timers.py", "wake_profile_supported"),
     ("packages/core/daimon/core/routine_sandbox.py", "provider_pin_matches_provider"),
+    ("packages/core/daimon/core/provider_routine.py", "provider_pin_allows_tools"),
+    ("packages/core/daimon/core/provider_routine.py", "routine_sandbox_profile_for_provider"),
     ("packages/core/daimon/core/turn/unattended.py", "automatic_native_tools_refused"),
     ("packages/core/daimon/core/turn/unattended_capabilities.py", "session_skills_allowed"),
     ("packages/core/daimon/core/stores/routines.py", "private_job_provider_allowed"),
@@ -22,7 +24,7 @@ LIVE_CALLERS = (
     ("packages/core/daimon/core/provider_routine.py", "require_routine_sandbox"),
     ("packages/core/daimon/core/turn/run.py", "require_unattended_work"),
     ("packages/core/daimon/core/turn/run.py", "wake_profile_supported"),
-    ("packages/core/daimon/core/turn/prepare.py", "require_shared_agent_thread"),
+    ("packages/core/daimon/core/turn/prepare.py", "require_agent_shared_thread"),
     ("packages/core/daimon/core/turn/prepare.py", "provider_dm_binding_enabled"),
     ("packages/core/daimon/core/turn/gemini_prepare.py", "require_shared_agent_thread"),
     ("packages/core/daimon/core/fire/run.py", "routine_uses_dm_fire"),
@@ -88,6 +90,14 @@ SWITCH_EXPORTS = {
         CORE + "routine_sandbox.py",
         "provider_run_matches_pin",
     ),
+    (CORE + "routine_sandbox.py", "provider_pin_allows_tools"): (
+        CORE + "provider_routine.py",
+        "with_routine_sandbox",
+    ),
+    (CORE + "provider_routine.py", "routine_sandbox_profile_for_provider"): (
+        CORE + "provider_routine.py",
+        "with_routine_sandbox",
+    ),
     (CORE + "continuity/timers.py", "timer_dispatch_scope"): (
         "packages/adapters/discord/daimon/adapters/discord/bot.py",
         "_open_wake_thread",
@@ -101,6 +111,10 @@ SWITCH_EXPORTS = {
         "require_shared_agent_thread",
     ),
     (CORE + "turn/runtimes.py", "require_shared_agent_thread"): (
+        CORE + "turn/runtimes.py",
+        "require_agent_shared_thread",
+    ),
+    (CORE + "turn/runtimes.py", "require_agent_shared_thread"): (
         CORE + "turn/prepare.py",
         "bind_session_impl",
     ),

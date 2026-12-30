@@ -8,7 +8,8 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
-from typing import Literal
+from types import SimpleNamespace
+from typing import Literal, cast
 
 import httpx
 import pytest
@@ -43,16 +44,16 @@ from daimon.core.db import read_only_session_factory
 from daimon.core.errors import StoreError
 from daimon.core.fire.subject import routine_subject
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.provider_routine import require_routine_sandbox
+from daimon.core.provider_routine import with_routine_sandbox
 from daimon.core.provider_switch_rules import (
     provider_dm_binding_enabled,
     wake_profile_supported,
     watch_report_supported,
 )
 from daimon.core.routine_provider import routine_fire_provider
-from daimon.core.routine_sandbox import pinned_opt_in, provider_pin_matches_provider
+from daimon.core.routine_sandbox import RoutineSandbox, pinned_opt_in, provider_pin_matches_provider
 from daimon.core.rule_views import is_routine_parent_unknown
-from daimon.core.scope import DeploymentDefault
+from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.signed_server_access import list_refusal
 from daimon.core.stores import (
     agent_chat_conversations,
@@ -84,6 +85,8 @@ from daimon.core.stores.routines import (
 )
 from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.thread_sessions import create_thread_session
+from daimon.core.turn.admission import Admission
+from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.runtimes import require_shared_agent_thread
 from daimon.testing.factories import (
@@ -100,7 +103,7 @@ from daimon.testing.workflows import (
 from mux.contracts.config import DEFAULT_BACKEND, ConfigRevision
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
-from mux.profiles import MANAGED_AGENTS, backend_profile, backend_selection
+from mux.profiles import MANAGED_AGENTS, backend_selection
 from mux.state.lease import Slot
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from rich.console import Console
@@ -121,6 +124,8 @@ class SavedState:
     watch: bool = False
     shared_mode: bool = False
     inventory: bool = False
+    pin_provider: str | None = None
+    guardrail_off: bool = False
 
 
 def emitted_row_kinds(source: str) -> set[str]:
@@ -258,6 +263,15 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         SavedState("saved same provider", "openai", "openai"),
         SavedState("saved different provider", "openai", "gemini"),
         SavedState("agent pin follows", None, "openai", "agent", "follow"),
+        SavedState(
+            "target pin with tools off",
+            None,
+            "openai",
+            "agent",
+            "follow",
+            pin_provider="openai",
+            guardrail_off=True,
+        ),
         SavedState("job needs a sandbox", None, "openai", None, "follow"),
         SavedState("job uses provider tools", None, "gemini", None, "follow"),
         SavedState("pinned channel job", None, "gemini", None, "pinned"),
@@ -397,9 +411,17 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 )
             if state.pin_tier is not None:
                 pin = (
-                    AgentSandboxPin(source_id, "default")
+                    AgentSandboxPin(
+                        source_id, "Workspace", provider=state.pin_provider or DEFAULT_BACKEND
+                    )
                     if state.pin_tier == "agent"
-                    else SandboxPin(source_id, 1, "environment", datetime(2026, 1, 1, tzinfo=UTC))
+                    else SandboxPin(
+                        source_id,
+                        1,
+                        "environment",
+                        datetime(2026, 1, 1, tzinfo=UTC),
+                        provider=state.pin_provider or DEFAULT_BACKEND,
+                    )
                 )
                 await set_feature_value(
                     db_session,
@@ -414,6 +436,16 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                     set_by=None,
                     surface="cli",
                     pin=pin_json(pin),
+                )
+            if state.guardrail_off:
+                await set_feature_value(
+                    db_session,
+                    tenant_id=tenant.id,
+                    target=FeatureTarget("workspace"),
+                    key="unattended_capabilities",
+                    value="off",
+                    set_by=None,
+                    surface="cli",
                 )
         if state.wake_reason is not None:
             await record_continuation(
@@ -601,7 +633,6 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
             )
         selection = revision_selection(saved)
         assert selection is not None
-        before_selection = revision_selection(current)
         if state.shared_mode:
             mode = next(item for item in items if item.kind == "thread_mode")
             try:
@@ -700,20 +731,53 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 if routine.enabled and not routine.private:
                     async with sessions() as session:
                         chosen = await pinned_opt_in(session, routine, tenant.platform)
-                    profile = (
-                        selection.profile
-                        if selection.backend == after_provider
-                        else before_selection.profile
-                        if before_selection is not None
-                        and before_selection.backend == after_provider
-                        else backend_profile(after_provider)
+                    actual = ma_agent(tenant_id=tenant.id, name=name, id=source_id)
+                    environment = ma_environment(tenant_id=tenant.id, name="Workspace")
+                    router = _agent_router(actual, environment)
+                    admission = Admission(
+                        account_id=account.id,
+                        agent=actual,
+                        environment=environment,
+                        config=ResolvedConfig(),
+                        backend_revision=ConfigRevision.create(
+                            ChannelRef(
+                                tenant_id=str(tenant.id),
+                                platform=tenant.platform,
+                                channel_id="room",
+                            ),
+                            1,
+                            backend_selection(after_provider),
+                        ),
+                        backend_revision_origin="agent",
                     )
-                    try:
-                        require_routine_sandbox(profile, opted_in=chosen is not None)
-                    except AdmissionDenied:
-                        expected_job = "breaks"
-                    else:
-                        expected_job = "listed"
+
+                    async def on_drift() -> None:
+                        return None
+
+                    sandbox = (
+                        RoutineSandbox(stored_pin(chosen), on_drift=on_drift)
+                        if chosen is not None and stored_pin(chosen) is not None
+                        else None
+                    )
+                    async with build_fake_anthropic(router.dispatch) as client:
+                        deps = cast(
+                            TurnDeps,
+                            SimpleNamespace(
+                                anthropic=client, sessionmaker=sessions, settings=settings
+                            ),
+                        )
+                        try:
+                            await with_routine_sandbox(
+                                deps,
+                                admission,
+                                sandbox,
+                                tenant_id=tenant.id,
+                                platform=tenant.platform,
+                            )
+                        except AdmissionDenied:
+                            expected_job = "breaks"
+                        else:
+                            expected_job = "listed"
                     if job.verdict != expected_job:
                         mismatches.append(
                             f"{state.label}: job tools {job.verdict}, live {expected_job}"

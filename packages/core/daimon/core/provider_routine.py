@@ -22,7 +22,12 @@ from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
 from daimon.core.authz import Subject, Surface
 from daimon.core.output_runtime import OutputRuntime
 from daimon.core.routine_provider import routine_thread_id
-from daimon.core.routine_sandbox import RoutineSandbox, builtins_allowed, provider_run_matches_pin
+from daimon.core.routine_sandbox import (
+    RoutineSandbox,
+    builtins_allowed,
+    provider_pin_allows_tools,
+    provider_run_matches_pin,
+)
 from daimon.core.rule_views import RoutineOrigin, routine_destination_channel
 from daimon.core.stores.domain import Role
 from daimon.core.stores.turn_origins import delete_scope_origins
@@ -37,6 +42,9 @@ from daimon.core.turn.run import run_prepared_turn, turn_output_runtime
 from daimon.core.turn.state import TurnState, extract_final_response
 from daimon.core.turn.unattended import is_provider_turn, shell_always_on
 from daimon.core.turn_hold import RequesterOrg, TurnHold
+from mux.contracts.config import ResolvedBackend
+from mux.contracts.ids import Provider
+from mux.profiles import backend_profile
 
 if TYPE_CHECKING:
     from daimon.core.fire.subject import RoutineFacts
@@ -258,10 +266,18 @@ async def with_routine_sandbox(
         )
         if not opted_in:
             await sandbox.on_drift()
-        opted_in = opted_in and await builtins_allowed(
-            deps.sessionmaker, deps.settings, tenant_id, platform, admission.agent.id
+        guardrail_on = (
+            await builtins_allowed(
+                deps.sessionmaker, deps.settings, tenant_id, platform, admission.agent.id
+            )
+            if opted_in
+            else False
         )
-    require_routine_sandbox(revision.profile, opted_in=opted_in, refusal=refusal)
+        opted_in = opted_in and provider_pin_allows_tools(
+            sandbox.pin, revision.backend, guardrail_on
+        )
+    profile = routine_sandbox_profile_for_provider(revision.backend, revision, None)
+    require_routine_sandbox(profile, opted_in=opted_in, refusal=refusal)
     return replace(admission, routine_sandbox_tools=opted_in)
 
 
@@ -269,8 +285,26 @@ def require_routine_sandbox(
     profile_id: str, *, opted_in: bool, refusal: str = SHELL_NEEDS_SANDBOX
 ) -> None:
     """The provider routine's built-in tool admission, shared with switch preflight."""
-    if not opted_in and shell_always_on(profile_id):
+    if not opted_in and routine_sandbox_needs_opt_in(profile_id):
         raise AdmissionDenied(reason="backend_unsupported", detail=refusal)
+
+
+def routine_sandbox_needs_opt_in(profile_id: str) -> bool:
+    """Whether unattended admission requires a pinned sandbox opt-in."""
+    return shell_always_on(profile_id)
+
+
+def routine_sandbox_profile_for_provider(
+    provider: Provider,
+    planned: ResolvedBackend | None,
+    current: ResolvedBackend | None,
+) -> str:
+    """The fire's profile, including a retained provider from before an agent switch."""
+    if planned is not None and planned.backend == provider:
+        return planned.profile
+    if current is not None and current.backend == provider:
+        return current.profile
+    return backend_profile(provider)
 
 
 async def run_provider_routine(

@@ -61,17 +61,14 @@ An OpenAI, Gemini or self-hosted agent that has them gets short open equivalents
 Channels default to Anthropic and the agent's model. Another backend uses its
 default model unless you pass `--model`.
 
-Check first: `listed` confirms saved work; rehearse on staging.
-Zero: complete reads, no known block. Inline rules may be
-missed; watch first job fires. `--accept KIND` acknowledges eligible breaks.
-`backend set --dry-run` shows losses.
-Selection off hides backend commands.
+`backend check` lists work and blocks; rehearse on staging.
+Exit zero means complete reads and no known block.
+`--accept KIND` acknowledges eligible breaks; `backend set --dry-run` shows capture losses.
+Backend commands, including `backend check`, are hidden when selection is off.
 
 ```bash
 daimon agents backend check AGENT --to gemini --model gemini-4-neon
 ```
-
-For channels:
 
 ```bash
 docker compose run --rm init "daimon agents backend set <agent-name-or-id> openai"

@@ -148,6 +148,11 @@ def require_shared_agent_thread(profile: str, *, shared: bool, agent_choice: boo
         raise AdmissionDenied(reason="backend_unsupported")
 
 
+def require_agent_shared_thread(profile: str) -> None:
+    """The agent-origin shared-thread call used by preparation and switch inspection."""
+    require_shared_agent_thread(profile, shared=True, agent_choice=True)
+
+
 def import_channel_runtimes() -> None:
     """Import every provider runtime, in a process that has no event loop yet."""
     for profile in hosted_profiles():

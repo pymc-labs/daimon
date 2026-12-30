@@ -1674,6 +1674,7 @@ class _NoCapture:
 
 
 NO_CAPTURE: Final = _NoCapture()
+SET_BACKEND_OPERATION: Final[Literal["set"]] = "set"
 
 
 class AgentBackendService:
@@ -2180,7 +2181,13 @@ class AgentBackendService:
         """Switch the provider. `settings` None keeps the agent's settings that still apply."""
         model = picked_model(target_backend, model)
         return await self._change(
-            agent, target_backend, expected_revision, actor, "set", model=model, settings=settings
+            agent,
+            target_backend,
+            expected_revision,
+            actor,
+            SET_BACKEND_OPERATION,
+            model=model,
+            settings=settings,
         )
 
     async def clear_backend(

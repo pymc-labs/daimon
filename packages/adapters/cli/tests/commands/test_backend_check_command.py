@@ -107,11 +107,16 @@ def test_check_command_uses_only_read_only_sessions() -> None:
     assert "load_backend_agent(" in source and "readonly," in source
     assert "find_agent_or_builtin(" in source and "records=readonly" in source
     assert "capture_source=channel_backend.NO_CAPTURE" in source
-    assert "await service.preview(agent, target, model)" in source
+    assert "preview = await service.preview(agent, target, model)" in source
     assert "planned = await service.plan_revision(" in source
     assert source.index("await service.preview(agent, target, model)") < source.index(
         "planned = await service.plan_revision("
     )
+    assert source.index("await service.preview(agent, target, model)") < source.index(
+        "async with readonly() as session:\n                current ="
+    )
+    assert "_require_offered_backend_model(target, model)" in source
+    assert "except channel_backend.BackendUnsupported as error:" in source
     assert "target_refusal=refusal" in source
     assert "service.enabled" not in source
     assert "feature_disabled" not in source
@@ -364,6 +369,49 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
             accepted_with_address.output,
             accepted_with_address.exception,
         )
+        invalid_model = "gemini-4-argon"
+        checked_model = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            [
+                "agents",
+                "--tenant",
+                str(tenant.id),
+                "backend",
+                "check",
+                "Research",
+                "--to",
+                "gemini",
+                "--model",
+                invalid_model,
+                "--json",
+            ],
+        )
+        assert checked_model.exit_code == 1, (checked_model.output, checked_model.exception)
+        model_rows = json.loads(
+            checked_model.output[checked_model.output.index('{\n  "sections"') :]
+        )["sections"]
+        assert model_rows["target"][0]["verdict"] == "breaks"
+        assert "--model must be one of:" in model_rows["target"][0]["reason"]
+        set_model = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            [
+                "agents",
+                "--tenant",
+                str(tenant.id),
+                "backend",
+                "set",
+                "Research",
+                "gemini",
+                "--model",
+                invalid_model,
+                "--yes",
+            ],
+        )
+        assert set_model.exit_code != 0
+        assert "--model must be one of:" in set_model.output
+
         async with sessions.begin() as db:
             await db.execute(
                 text(
@@ -592,6 +640,49 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
             )
             alias_sections.append((sections["claimed_work"], sections["workflow_steps"]))
         assert alias_sections[0] == alias_sections[1]
+        require_capability = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            [
+                "agents",
+                "--tenant",
+                str(tenant.id),
+                "backend",
+                "settings",
+                "Research",
+                "--require",
+                "multiagent",
+                "--yes",
+            ],
+        )
+        assert require_capability.exit_code == 0, (
+            require_capability.output,
+            require_capability.exception,
+        )
+        capability_check = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            [
+                "agents",
+                "--tenant",
+                str(tenant.id),
+                "backend",
+                "check",
+                "Research",
+                "--to",
+                "openai",
+                "--json",
+            ],
+        )
+        assert capability_check.exit_code == 1, (
+            capability_check.output,
+            capability_check.exception,
+        )
+        capability_rows = json.loads(
+            capability_check.output[capability_check.output.index('{\n  "sections"') :]
+        )["sections"]
+        assert capability_rows["target"][0]["verdict"] == "breaks"
+        assert "multiagent" in capability_rows["target"][0]["reason"]
         assert remote_calls and all(method == "GET" for method, _ in remote_calls)
         assert all(path.startswith(("/v1/agents", "/v1/environments")) for _, path in remote_calls)
     finally:

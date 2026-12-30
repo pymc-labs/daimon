@@ -86,6 +86,7 @@ __all__ = [
     "pinned_opt_in",
     "provider_run_matches_pin",
     "provider_pin_matches_provider",
+    "provider_pin_allows_tools",
     "routine_place",
     "routine_sandbox",
     "run_matches_pin",
@@ -312,6 +313,13 @@ def provider_pin_matches_provider(pin: AnySandboxPin, provider: str) -> bool:
     return pin.provider == provider
 
 
+def provider_pin_allows_tools(
+    pin: AnySandboxPin | None, provider: str, guardrail_on: bool | None
+) -> bool:
+    """The provider and unattended guardrail part of a fire's sandbox opt-in."""
+    return pin is not None and provider_pin_matches_provider(pin, provider) and guardrail_on is True
+
+
 async def _matches(
     client: AsyncAnthropic,
     pin: AnySandboxPin,
@@ -378,15 +386,22 @@ async def builtins_allowed(
     tenant_id: uuid.UUID | None,
     platform: str | None,
     agent_id: str,
+    *,
+    session: AsyncSession | None = None,
 ) -> bool:
     """Whether `unattended_capabilities` lets an opted-in routine keep its built-ins.
 
     With no store nothing is set, so the default applies; unreadable, they stay off.
     Caps both a routine's own opt-in and an agent-level one.
     """
-    if session_factory is None or tenant_id is None:
+    if tenant_id is None or (session_factory is None and session is None):
         return FEATURES["unattended_capabilities"].default == "on"
     place = FeaturePlace.of(tenant_id, platform or "routine", None, agent_id=agent_id)
+    if session is not None:
+        from daimon.core.features.snapshot import feature_in
+
+        return (await feature_in(session, settings, place, "unattended_capabilities")).on
+    assert session_factory is not None
     found = await place_guardrail(session_factory, settings, place, "unattended_capabilities")
     return found.on
 

@@ -18,7 +18,11 @@ from daimon.core.config import Settings
 from daimon.core.continuity.timers import timer_dispatch_scope
 from daimon.core.fire.subject import routine_subject
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.provider_routine import require_routine_sandbox
+from daimon.core.provider_routine import (
+    require_routine_sandbox,
+    routine_sandbox_needs_opt_in,
+    routine_sandbox_profile_for_provider,
+)
 from daimon.core.provider_switch_rules import (
     provider_dm_binding_enabled,
     wake_profile_supported,
@@ -26,8 +30,10 @@ from daimon.core.provider_switch_rules import (
 )
 from daimon.core.routine_provider import routine_fire_provider
 from daimon.core.routine_sandbox import (
+    builtins_allowed,
     opted_in_by_many,
     pinned_opt_in,
+    provider_pin_allows_tools,
     provider_pin_matches_provider,
 )
 from daimon.core.rule_views import is_routine_parent_unknown
@@ -56,13 +62,12 @@ from daimon.core.stores.thread_sessions import list_recent_live_sessions_for_age
 from daimon.core.stores.watches import count_tenant_watches_for_check, list_tenant_watches
 from daimon.core.stores.workflows import get_version, list_workflows
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.core.turn.runtimes import require_shared_agent_thread
+from daimon.core.turn.runtimes import require_agent_shared_thread
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.preflight import default_agent_name
 from daimon.core.workflows.spec import AgentNode, ForEachNode, parse_spec, slug
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
-from mux.profiles import MANAGED_AGENTS, backend_profile
 from pydantic import ValidationError
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -396,15 +401,58 @@ async def check_backend(
                 )
             )
         elif routine.enabled and not routine.private:
-            profile = (
-                selection.profile
-                if selection is not None and selection.backend == after
-                else current_selection.profile
-                if current_selection is not None and current_selection.backend == after
-                else backend_profile(after)
-            )
+            profile = routine_sandbox_profile_for_provider(after, selection, current_selection)
+            pin = None
+            guardrail_on = None
+            if tiers.get(routine.id) is not None:
+                deciding = await pinned_opt_in(session, routine, workspace.platform)
+                if deciding is None:
+                    jobs.append(
+                        row(
+                            "jobs",
+                            "routine",
+                            str(routine.id),
+                            "unknown",
+                            "Sandbox pin is unreadable.",
+                        )
+                    )
+                    continue
+                pin = stored_pin(deciding)
+                if pin is None:
+                    jobs.append(
+                        row(
+                            "jobs",
+                            "routine",
+                            str(routine.id),
+                            "unknown",
+                            "Sandbox pin is unreadable.",
+                        )
+                    )
+                    continue
+                if provider_pin_matches_provider(pin, after):
+                    try:
+                        guardrail_on = await builtins_allowed(
+                            None,
+                            context.settings,
+                            tenant_id,
+                            workspace.platform,
+                            routine.agent_id,
+                            session=session,
+                        )
+                    except SQLAlchemyError:
+                        jobs.append(
+                            row(
+                                "jobs",
+                                "routine",
+                                str(routine.id),
+                                "unknown",
+                                "Tool setting is unreadable.",
+                            )
+                        )
+                        continue
+            opted_in = provider_pin_allows_tools(pin, after, guardrail_on)
             try:
-                require_routine_sandbox(profile, opted_in=tiers.get(routine.id) is not None)
+                require_routine_sandbox(profile, opted_in=opted_in)
             except AdmissionDenied as error:
                 jobs.append(
                     row(
@@ -413,6 +461,18 @@ async def check_backend(
                         str(routine.id),
                         "breaks",
                         f"{error.reason}: this job needs its tools turned on; {facts}",
+                    )
+                )
+                continue
+            if opted_in and routine_sandbox_needs_opt_in(profile):
+                jobs.append(
+                    row(
+                        "jobs",
+                        "routine",
+                        str(routine.id),
+                        "unknown",
+                        "Sandbox pin matches, but its environment is unconfirmed; "
+                        "rehearse on staging.",
                     )
                 )
                 continue
@@ -930,15 +990,19 @@ async def check_backend(
     shared_word: Word = "listed"
     shared_reason = f"Stored thread mode {stored_mode}."
     if proposed is not None and stored_mode == "shared":
-        profile = selection.profile if selection is not None else MANAGED_AGENTS.profile_id
-        try:
-            require_shared_agent_thread(profile, shared=True, agent_choice=True)
-        except AdmissionDenied as error:
-            shared_word = "breaks"
-            shared_reason = (
-                f"{error.reason}: this provider cannot start the agent's own "
-                "shared conversation. Change the thread mode before switching."
-            )
+        if selection is None:
+            shared_word = "unknown"
+            shared_reason = "Target profile is unreadable."
+        else:
+            profile = selection.profile
+            try:
+                require_agent_shared_thread(profile)
+            except AdmissionDenied as error:
+                shared_word = "breaks"
+                shared_reason = (
+                    f"{error.reason}: this provider cannot start the agent's own "
+                    "shared conversation. Change the thread mode before switching."
+                )
     shared: list[CheckItem] = [
         row(
             "shared_conversations",

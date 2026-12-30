@@ -91,12 +91,12 @@ from daimon.core.specs import (
 )
 from daimon.core.stores import agent_tool_rules as tool_rules_store
 from daimon.core.stores.agent_google_binding import upsert_agent_google_binding
-from daimon.core.stores.domain import HostRule
+from daimon.core.stores.domain import BackendAgent, HostRule
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.notices import conversations_follow_line
 from mux.contracts.config import DEFAULT_BACKEND
-from mux.contracts.ids import ModelRef
+from mux.contracts.ids import ModelRef, Provider
 from mux.profiles import DAIMON_RECORD_PROVIDERS, offered_models, open_models
 from mux.profiles.selfhosted import LOOP
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -1099,11 +1099,19 @@ CHECK_LIMIT_NOTE = (
 )
 
 
+def _require_offered_backend_model(target: Provider, model: str | None) -> None:
+    """The CLI's closed-provider model guard, shared by set and check."""
+    if model is not None and not open_models(target) and model not in offered_models(target):
+        raise typer.BadParameter(
+            f"--model must be one of: {', '.join(offered_models(target)) or 'none here'}."
+        )
+
+
 def _backend_check_identity(
     tenant_id: uuid.UUID,
     requested_name: str,
     actual: BetaManagedAgentsAgent | None,
-    agent: channel_backend.BackendAgent,
+    agent: BackendAgent,
 ) -> CheckIdentity:
     from daimon.core.agent_ownership import own_agent_names
 
@@ -1189,19 +1197,33 @@ def agents_backend_check_command(
                 capture_source=channel_backend.NO_CAPTURE,
                 deployment=settings,
             )
+            refusal = None
+            preview = None
+            try:
+                _require_offered_backend_model(target, model)
+                preview = await service.preview(agent, target, model)
+            except channel_backend.AgentBackendRefused as error:
+                refusal = error.reason
+            except (channel_backend.BackendUnsupported, typer.BadParameter) as error:
+                refusal = str(error)
             async with readonly() as session:
                 current = await current_backend_revision(session, tenant_id, agent.agent_id)
                 planned = None
-                refusal = None
-                expected_revision = current.local if current else 0
-                operation = "set"
-                try:
-                    await service.preview(agent, target, model)
-                    planned = await service.plan_revision(
-                        session, agent, target, expected_revision, operation, model=model
-                    )
-                except channel_backend.AgentBackendRefused as error:
-                    refusal = error.reason
+                if refusal is None:
+                    assert preview is not None
+                    try:
+                        planned = await service.plan_revision(
+                            session,
+                            agent,
+                            target,
+                            preview.setting_revision,
+                            channel_backend.SET_BACKEND_OPERATION,
+                            model=preview.target_model,
+                        )
+                    except channel_backend.AgentBackendRefused as error:
+                        refusal = error.reason
+                    except channel_backend.BackendUnsupported as error:
+                        refusal = str(error)
                 signed_pairs = ()
                 signed_error = None
                 if target != DEFAULT_BACKEND:
@@ -1482,11 +1504,7 @@ async def agents_backend_change(
             raise typer.BadParameter(
                 "--model applies to set with a backend; clear and revert take none."
             )
-        # An open backend's models are the tenant's offer, which the service checks.
-        if not open_models(target) and model not in offered_models(target):
-            raise typer.BadParameter(
-                f"--model must be one of: {', '.join(offered_models(target)) or 'none here'}."
-            )
+        _require_offered_backend_model(target, model)
     if as_json and not yes and not dry_run:
         raise typer.BadParameter("Use --yes with --json after reviewing the backend preview.")
     async with rt.sessionmaker.begin() as session:
