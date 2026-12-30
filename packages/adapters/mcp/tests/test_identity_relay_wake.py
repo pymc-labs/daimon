@@ -21,7 +21,7 @@ from daimon.core.stores.turn_origins import bind_origin_session, create_origin
 from daimon.core.turn.invocation import human_invocation
 from daimon.testing.factories import make_task_continuation, make_tenant
 from daimon.testing.watch_fixtures import install_poll_ports
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .test_identity_relay import (
@@ -429,8 +429,9 @@ async def _fired(
 ) -> tuple[uuid.UUID, uuid.UUID]:
     """The person's poll watch in `REPORT_THREAD`, reporting by `delivery`, fired once: its
     id and the firing's wake key, which names the queued report row."""
-    now = dt.datetime.now(dt.UTC)
     async with factory() as db, db.begin():
+        # On the database's clock, which decides below whether the poll is due.
+        now = (await db.execute(select(func.now()))).scalar_one()
         await install_poll_ports(db)
         await watches.set_watch_control(db, scope="global", enabled=True)
         await create_thread_session(
