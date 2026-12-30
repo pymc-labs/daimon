@@ -77,6 +77,14 @@ repos:
         pass_filenames: false
         files: ^pyproject\.toml$|\.py$
 
+      - id: short-deadlines
+        name: ratchet shortened test deadlines
+        entry: python3 scripts/check_short_deadlines.py
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true
+
       - id: lint-discord-modals
         name: lint discord modals
         entry: uv run python scripts/lint_discord_modals.py
