@@ -84,6 +84,9 @@ BACKENDS: dict[str, Backend] = {
             "restart_resumes_only_this_turn": (
                 "each Gemini turn is its own interaction, and a turn reads only its own"
             ),
+            "a_stop_while_the_message_is_never_answered": (
+                "a Gemini turn's id comes only with the reply, so a stop has nothing to name"
+            ),
         },
         pending={
             "clock_skew_reads_behind": (

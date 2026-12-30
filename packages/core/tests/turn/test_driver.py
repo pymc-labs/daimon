@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from typing import Literal, cast
 
 import pytest
-from anthropic import AsyncAnthropic
+from anthropic import APIConnectionError, AsyncAnthropic
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
 from daimon.core.errors import TurnError
 from daimon.core.turn import driver
@@ -120,6 +120,8 @@ async def test_parent_cancel_during_setup_stop_join(
     else:
         probe.install_streams()
         monkeypatch.setattr(MuxTurnIO, "send", hold)
+        # The Stop gives the message no time to be answered, so it cancels the send at once.
+        monkeypatch.setattr(driver, "ORPHAN_INTERRUPT_TIMEOUT_S", 0.0)
     probe.install_timers()
     probe.install_tasks(select)
     attempt = run_turn_on_leg(
@@ -989,14 +991,15 @@ async def test_inband_rate_limited_session_error_wraps_but_rate_limit_until_stay
     assert final.rate_limit_until is None
 
 
-async def test_interrupt_during_replay_raises_interrupted_without_posting_user_interrupt() -> None:
+async def test_stop_during_replay_interrupts_the_session() -> None:
+    """The message was sent before the connection dropped, so the session still works on it."""
     from daimon.testing.turn_fakes import RaiseConnection
 
     fa = FakeAnthropic()
     # Stream 1 raises APIConnectionError; tenacity will retry.
     fa.beta.sessions.events.stream_scripts = [
         [RaiseConnection()],
-        # If we got here, interrupt didn't fire. Leave a dummy to help diagnose.
+        # The interrupt's own stream: the session went idle.
         [YieldEvent(make_status_idle(event_id="s", stop_reason=make_end_turn()))],
     ]
     cancel = asyncio.Event()
@@ -1016,22 +1019,18 @@ async def test_interrupt_during_replay_raises_interrupted_without_posting_user_i
     lc = RecordingLifecycle()
     final = await run_turn_on_leg(fa, lifecycle=lc, cancel=cancel, now=_now)
 
-    assert final.error is not None
-    assert final.error.kind == "interrupted"
-    # No `user.interrupt` may have been posted during recovery.
-    for _sid, payload in fa.beta.sessions.events.sent_events:
-        for ev in payload:
-            assert ev.get("type") != "user.interrupt"
+    assert final.termination is TerminationReason.INTERRUPTED, "the Stop was taken"
+    assert final.error is None, "a confirmed Stop is not a failure"
+    sent = [ev["type"] for _sid, batch in fa.beta.sessions.events.sent_events for ev in batch]
+    assert sent == ["user.message", "user.interrupt"], "the session is told to stop, once"
 
 
-async def test_interrupt_during_reconnect_stream_open_raises_interrupted_without_user_interrupt() -> (
-    None
-):
+async def test_stop_during_a_reconnects_stream_open_interrupts_the_session() -> None:
     """Cancel observed exactly as a RECONNECT attempt's stream re-open
     resolves is now caught by the stream-open race itself (19-05), not the
     older post-open `reattach` fast-check -- a cancel arriving mid-open on a
     retry attempt is no longer silently ignored until the open resolves.
-    Routes to on_terminal_failure without posting `user.interrupt`, and the
+    The session is interrupted, as its message was sent before the drop, and the
     stream that opened anyway on the losing side of the race is closed."""
     from daimon.testing.turn_fakes import RaiseConnection
 
@@ -1042,6 +1041,7 @@ async def test_interrupt_during_reconnect_stream_open_raises_interrupted_without
     fa.beta.sessions.events.stream_scripts = [
         [RaiseConnection()],
         [YieldEvent(make_status_idle(event_id="s", stop_reason=make_end_turn()))],
+        [YieldEvent(make_status_idle(event_id="ack", stop_reason=make_end_turn()))],
     ]
     cancel = asyncio.Event()
     original_stream = fa.beta.sessions.events.stream
@@ -1060,17 +1060,13 @@ async def test_interrupt_during_reconnect_stream_open_raises_interrupted_without
     lc = RecordingLifecycle()
     final = await run_turn_on_leg(fa, lifecycle=lc, cancel=cancel, now=_now)
 
-    assert final.error is not None
-    assert final.error.kind == "interrupted", "reconnect-open interrupt must surface as interrupted"
-    assert "stream-open" in final.error.message, "message should identify stream-open phase"
+    assert final.termination is TerminationReason.INTERRUPTED, "the Stop was taken"
+    assert final.error is None, "a confirmed Stop is not a failure"
     assert fa.beta.sessions.events.streams[1].closed is True, (
         "the reconnect stream opened on the losing side of the race must be closed"
     )
-    for _sid, payload in fa.beta.sessions.events.sent_events:
-        for ev in payload:
-            assert ev.get("type") != "user.interrupt", (
-                "reconnect-open interrupt must not post user.interrupt"
-            )
+    sent = [ev["type"] for _sid, batch in fa.beta.sessions.events.sent_events for ev in batch]
+    assert sent == ["user.message", "user.interrupt"], "the session is told to stop, once"
 
 
 async def test_interrupt_before_stream_open_raises_interrupted_with_pre_stream_phase() -> None:
@@ -1087,6 +1083,40 @@ async def test_interrupt_before_stream_open_raises_interrupted_with_pre_stream_p
     assert final.error is not None
     assert final.error.kind == "interrupted"
     assert fa.beta.sessions.events.stream_calls == 0
+
+
+@pytest.mark.parametrize("refused", [True, False], ids=["refused", "connection_lost"])
+async def test_a_send_that_fails_after_the_stop(refused: bool) -> None:
+    """A refused message leaves nothing to stop; a lost reply may be a message that arrived."""
+    from daimon.testing.turn_fakes import _make_request, _make_status_error
+
+    fa = FakeAnthropic()
+    events = fa.beta.sessions.events
+    events.stream_scripts = [
+        [BlockForever()],
+        [YieldEvent(make_status_idle(event_id="ack", stop_reason=make_end_turn()))],
+    ]
+    cancel = asyncio.Event()
+    send = events.send
+
+    async def failing(session_id: str, *, events: list[dict[str, object]]) -> object:
+        if events[0]["type"] == "user.interrupt":
+            return await send(session_id, events=events)
+        cancel.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        if refused:
+            raise _make_status_error(404, "no such session")
+        raise APIConnectionError(request=_make_request())
+
+    events.send = failing  # type: ignore[method-assign]
+    lc = RecordingLifecycle()
+    final = await run_turn_on_leg(fa, lifecycle=lc, cancel=cancel, now=_now)
+
+    assert final.termination is TerminationReason.INTERRUPTED
+    sent = [ev["type"] for _sid, batch in events.sent_events for ev in batch]
+    assert sent == ([] if refused else ["user.interrupt"])
+    assert len(lc.terminal_failures) == (1 if refused else 0)
 
 
 async def test_interrupt_mid_consume_posts_user_interrupt_and_ends_clean_on_ack() -> None:

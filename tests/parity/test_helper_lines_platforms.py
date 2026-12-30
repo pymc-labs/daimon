@@ -22,7 +22,6 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 #: Turns that draw no helper section, and why: nothing to draw it on, or nothing to name.
 GAPS = {
     "MCP agent chat, CLI and routines": "they draw no progress card",
-    "Claude's own subagents": "they are not helpers: they are no ask of ours and have no title",
     "OpenAI's agent threads": "they are no ask of ours (`agent.thread.openai.*`)",
 }
 

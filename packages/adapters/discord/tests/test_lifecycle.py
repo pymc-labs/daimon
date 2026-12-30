@@ -63,6 +63,7 @@ from daimon.core.turn.reducers import apply
 from daimon.core.turn.state import McpServerFailure, TextBlock, ToolUseBlock, TurnState
 from daimon.core.turn.status_lines import SUMMARY_GAP as GAP
 from daimon.core.turn.termination import TerminationReason
+from daimon.core.usage_sweep import SettleResult
 from daimon.testing.factories import make_channel_budget, make_ledger_entry, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.turn_fakes import deps_for
@@ -647,8 +648,11 @@ async def test_ceiling_render_supersedes_retained_terminal_replacement(
     monkeypatch.setattr(turn_runner, "decide_before_send", lambda *args, **kwargs: None)
     reconciled: list[str] = []
 
-    async def fake_settle(_anthropic: Any, _sessionmaker: Any, session_id: str, **_: Any) -> None:
+    async def fake_settle(
+        _anthropic: Any, _sessionmaker: Any, session_id: str, **_: Any
+    ) -> SettleResult:
         reconciled.append(session_id)
+        return SettleResult(0, (), (), (), 0, Decimal(0), complete=True)
 
     monkeypatch.setattr(turn_runner, "settle_session", fake_settle)
 

@@ -15,7 +15,7 @@ from mux.testing.drivers.anthropic.ma import list_response, session_response
 
 from .drive import SCOPE, Result, drive, session
 from .script import EARLIER, Clock, Script, piece
-from .wire import Progress, ScriptedBody
+from .wire import Progress, ScriptedBody, transport
 
 PROFILE = "anthropic.managed_agents"
 BASE = "/v1/sessions/session"
@@ -132,7 +132,7 @@ async def run(monkeypatch: pytest.MonkeyPatch, script: Script) -> Result:
     async with AsyncAnthropic(
         api_key="offline",
         max_retries=0,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(wire.handle)),
+        http_client=httpx.AsyncClient(transport=transport(wire)),
     ) as client:
         backend = AnthropicManagedAgents(
             client,

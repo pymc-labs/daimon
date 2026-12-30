@@ -55,6 +55,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_event import (
     BetaManagedAgentsSpanModelRequestEndEvent,
 )
+from daimon.core.pricing import ModelRates
 from daimon.core.tool_safety import ToolCall, ToolVerdict
 from daimon.core.usage_billing import ObservationBilled, ObservationRecorder
 from daimon.core.usage_recording import WebSearchCall
@@ -66,10 +67,17 @@ ExemptReason = Literal["cli-operator-run", "headless-unrecorded", "mcp-internal-
 
 
 class UsageRecorder(Protocol):
-    """Meters one model call or web search; may return the USD it debited (None: none)."""
+    """Meters one model call or web search; may return the USD it debited (None: none).
+
+    `model_id` and `pricing` are given for a child thread's call only, which runs its own
+    model; without them the call is the session's."""
 
     async def __call__(
-        self, *, event: BetaManagedAgentsSpanModelRequestEndEvent | WebSearchCall
+        self,
+        *,
+        event: BetaManagedAgentsSpanModelRequestEndEvent | WebSearchCall,
+        model_id: str = ...,
+        pricing: ModelRates | None = ...,
     ) -> Decimal | None: ...
 
 

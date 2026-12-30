@@ -19,7 +19,7 @@ from openai import AsyncOpenAI
 
 from .drive import READ_TIMEOUT_S, SCOPE, Result, drive, session
 from .script import EARLIER, Clock, Script, piece
-from .wire import Progress, ScriptedBody
+from .wire import Progress, ScriptedBody, transport
 
 PROFILE = "openai.persistent_workspace"
 BASE = "/v1/agents/sessions/session"
@@ -216,7 +216,7 @@ async def run(monkeypatch: pytest.MonkeyPatch, script: Script) -> Result:
     async with AsyncOpenAI(
         api_key="offline-placeholder",
         max_retries=0,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(wire.handle)),
+        http_client=httpx.AsyncClient(transport=transport(wire)),
     ) as sdk:
         backend = OpenAIDriver(
             SDKTransport(sdk),

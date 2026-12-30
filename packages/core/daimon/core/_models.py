@@ -5702,13 +5702,15 @@ class SessionSettleState(Base):
     `settle_requested_at` is written before the send and `settle_turn_event_id`
     (the send's own `user.message`) once it is accepted; both are cleared when
     that turn has been settled (`daimon.core.usage_sweep`). `covered_through`
-    is read only on the reserved cutoff rows: `backlog-cutoff`, when this
-    settle path was deployed, and `web-search-cutoff`, when search billing
-    was. `unattended_turn_event_id` is the latest turn an agent-chat send
-    started (`unattended_turn`), never cleared by a settle. The `agent_chat_*`
-    columns say who drives the session, which sends were recorded and where the
-    session came from (`daimon.core.agent_chat_requester`); the settle columns are
-    billing state and never decide that.
+    is how far a session's child threads are billed (`child_threads_covered`);
+    on the reserved cutoff rows it is a deploy time: `backlog-cutoff` this
+    settle path's, `web-search-cutoff` search billing's and
+    `child-threads-cutoff` child thread billing's.
+    `unattended_turn_event_id` is the latest turn an agent-chat send started
+    (`unattended_turn`), never cleared by a settle. The `agent_chat_*` columns say
+    who drives the session, which sends were recorded and where the session came
+    from (`daimon.core.agent_chat_requester`); the settle columns are billing
+    state and never decide that.
 
     The table keeps its original name; the former catch-up's cursor columns
     are no longer mapped and are dropped later. Private to

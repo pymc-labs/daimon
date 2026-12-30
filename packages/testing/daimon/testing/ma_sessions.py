@@ -49,6 +49,19 @@ fake-sessions design notes for exact file:line citations):
   - `sessions.resources.add`'s `type` kwarg is typed `Literal["file"]` in
     the SDK itself -- a non-file resource can only be exercised here via a
     typed bypass (`cast(Any, ...)`), never through ordinary typed SDK usage.
+
+Child threads (`threads`, `thread_events`; the copies and subagents an agent with a
+`multiagent` roster runs inside its session):
+  - `threads.list` lists the primary, idle and archived threads (observed 2026-10-31), and a
+    child's own events only its own list has (observed).
+  - A child's tool call that needs an answer is also in the session's list, with its
+    `session_thread_id`. The answer finds the child by its `tool_use_id` alone, and is
+    refused once that thread is archived (documented).
+  - An interrupt that names no thread reaches every thread not archived, and each child goes
+    idle with `end_turn` (observed); one that names a terminated thread is a 400 (documented).
+  - A running thread cannot be archived; an idle one can, one waiting for an answer too
+    (documented). None of an archived session can: its threads and events can only be read
+    (synthetic, after the observed refusal to send it events).
 """
 
 from __future__ import annotations
@@ -97,6 +110,9 @@ from anthropic.types.beta.sessions.beta_managed_agents_session_resource import (
 )
 from anthropic.types.beta.sessions.beta_managed_agents_session_status_idle_event import (
     BetaManagedAgentsSessionStatusIdleEvent,
+)
+from anthropic.types.beta.sessions.beta_managed_agents_session_thread_status_idle_event import (
+    BetaManagedAgentsSessionThreadStatusIdleEvent,
 )
 from anthropic.types.beta.sessions.beta_managed_agents_user_custom_tool_result_event import (
     BetaManagedAgentsUserCustomToolResultEvent,
@@ -176,6 +192,13 @@ class FakeSessionsState:
         default_factory=list[tuple[str, list[dict[str, Any]]]]
     )
     deleted_sessions: set[str] = field(default_factory=set[str])
+    # session id -> its threads as `threads.list` gives them; thread id -> its own events.
+    threads: dict[str, list[dict[str, Any]]] = field(
+        default_factory=dict[str, list[dict[str, Any]]]
+    )
+    thread_events: dict[str, list[dict[str, Any]]] = field(
+        default_factory=dict[str, list[dict[str, Any]]]
+    )
     stream_scripts: dict[str, list[httpx.Response]] = field(
         default_factory=dict[str, list[httpx.Response]]
     )
@@ -867,6 +890,80 @@ def _build_response_event(ev: dict[str, Any], event_id: str) -> BaseModel:
     raise ValueError(f"unhandled event type: {etype!r}")
 
 
+def _asking_thread(
+    state: FakeSessionsState, session_id: str, ev: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The child thread whose tool call `ev` answers."""
+    if ev.get("type") != "user.tool_confirmation":
+        return None
+    asked = {e["id"]: e.get("session_thread_id") for e in state.events.get(session_id, [])}
+    asker = asked.get(ev["tool_use_id"])
+    return next((t for t in state.threads.get(session_id, []) if t["id"] == asker), None)
+
+
+def _thread_refusal(
+    state: FakeSessionsState, session_id: str, ev: dict[str, Any]
+) -> httpx.Response | None:
+    if ev.get("result") == "allow" and ev.get("deny_message") is not None:
+        return _error_response(400, "deny_message is only allowed when result is deny.")
+    asker = _asking_thread(state, session_id, ev)
+    if asker is not None and asker["archived_at"] is not None:
+        return _error_response(400, f"Thread {asker['id']} is archived.")
+    named = ev.get("session_thread_id") if ev.get("type") == "user.interrupt" else None
+    for thread in state.threads.get(session_id, []):
+        if thread["id"] == named and thread["status"] == "terminated":
+            return _error_response(400, f"Thread {named} is terminated.")
+    return None
+
+
+def _deliver_to_threads(state: FakeSessionsState, session_id: str, ev: dict[str, Any]) -> None:
+    if (asker := _asking_thread(state, session_id, ev)) is not None:
+        state.thread_events.setdefault(asker["id"], []).append(ev)
+    if ev["type"] != "user.interrupt":
+        return
+    for thread in state.threads.get(session_id, []):
+        if thread["parent_thread_id"] is None or thread["archived_at"] is not None:
+            continue
+        if ev.get("session_thread_id") not in (None, thread["id"]):
+            continue
+        idle = BetaManagedAgentsSessionThreadStatusIdleEvent(
+            id=ma_id("evt"),
+            type="session.thread_status_idle",
+            agent_name=thread["agent"]["name"],
+            processed_at=_now(),
+            session_thread_id=thread["id"],
+            stop_reason=BetaManagedAgentsSessionEndTurn(type="end_turn"),
+        ).model_dump(mode="json")
+        thread.update(status="idle", updated_at=idle["processed_at"])
+        state.thread_events.setdefault(thread["id"], []).append(idle)
+        state.events[session_id].append(idle)
+
+
+def _handle_threads(
+    state: FakeSessionsState, request: httpx.Request, session_id: str, rest: str
+) -> httpx.Response:
+    """`threads`, `threads/{id}`, `threads/{id}/events` and `threads/{id}/archive`."""
+    if session_id in state.deleted_sessions or session_id not in state.sessions:
+        return not_found_response(f"no such session: {session_id}")
+    threads = state.threads.get(session_id, [])
+    if not rest:
+        return _paginate(threads, request.url.params)
+    thread_id, _, action = rest.strip("/").partition("/")
+    thread = next((t for t in threads if t["id"] == thread_id), None)
+    if thread is None:
+        return not_found_response(f"no such thread: {thread_id}")
+    if action == "events":
+        return _paginate(state.thread_events.get(thread_id, []), request.url.params)
+    if action == "archive":
+        if state.sessions[session_id].archived_at is not None:
+            return _error_response(400, "Cannot archive a thread of an archived session.")
+        if thread["status"] in ("running", "rescheduling"):
+            return _error_response(400, "Cannot archive a running thread. Interrupt it first.")
+        at = _now().isoformat()
+        thread.update(status="terminated", archived_at=at, updated_at=at)
+    return httpx.Response(200, json=thread)
+
+
 def _handle_events_send(
     state: FakeSessionsState, session_id: str, request: httpx.Request
 ) -> httpx.Response:
@@ -896,6 +993,10 @@ def _handle_events_send(
         if not model_id.startswith(_SYSTEM_MESSAGE_MODEL_PREFIXES):
             return _error_response(400, f"system.message is not supported on model {model_id!r}.")
 
+    for ev in events:
+        if (refused := _thread_refusal(state, session_id, ev)) is not None:
+            return refused
+
     # "Applies from the next turn": apply any stashed sessions.update patch
     # now, before processing this batch.
     _apply_pending_update(state, session_id)
@@ -909,6 +1010,8 @@ def _handle_events_send(
 
     state.events.setdefault(session_id, []).extend(stored_events)
     state.sent_batches.append((session_id, stored_events))
+    for ev in stored_events:
+        _deliver_to_threads(state, session_id, ev)
 
     result = BetaManagedAgentsSendSessionEvents(data=response_events)  # pyright: ignore[reportArgumentType]
     return httpx.Response(200, json=result.model_dump(mode="json"))
@@ -1106,6 +1209,12 @@ def make_fake_sessions_handler(
                 return _handle_resources_list(state, sid, request)
             if method == "POST":
                 return _handle_resources_add(state, sid, request)
+
+        m = re.fullmatch(
+            r"/v1/sessions/(?P<sid>[^/]+)/threads(?P<rest>(/[^/]+(/events|/archive)?)?)", path
+        )
+        if m and method == ("POST" if path.endswith("/archive") else "GET"):
+            return _handle_threads(state, request, m.group("sid"), m.group("rest"))
 
         m = re.fullmatch(r"/v1/sessions/(?P<sid>[^/]+)/events/stream", path)
         if m and method == "GET":

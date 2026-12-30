@@ -23,8 +23,8 @@ from mux.profiles.anthropic import MULTIAGENT_NAMESPACE
 SELF = "self"
 #: The capability a self roster needs natively, and what the host translates.
 MULTIAGENT: Capability = "multiagent"
-#: Spend of the helpers one asking turn started (`daimon.core.helper_spend`), at list price: the
-#: native coordinator's per-turn budget default, so both paths stop at the same amount.
+#: Spend of the helpers one asking turn started (`daimon.core.helper_spend`), at list price.
+#: Copies and subagents Claude runs inside its own session have no such limit.
 TURN_BUDGET_USD = Decimal("10")
 #: The profile whose harness runs the copies itself, as workers of the reply.
 WORKERS_PROFILE = "selfhosted.loop"

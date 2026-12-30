@@ -992,10 +992,10 @@ async def test_a_stop_during_send_initial_still_interrupts_the_session(
     db_committing_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The driver ends a Stop that lands while the question is being sent without an interrupt.
+    """MA has the question, and would run that turn on for nobody.
 
-    MA would run that turn on for nobody, so the bot interrupts the stopped turn's
-    session itself, before it retires the rows.
+    The driver interrupts a Stop that lands once the question is out, and the bot
+    interrupts the stopped turn's session itself, before it retires the rows.
     """
     _arm(mock_resolve, mock_create_session, mock_find_env, mock_find_agent)
     world = await _world(db_session, db_committing_engine, monkeypatch)

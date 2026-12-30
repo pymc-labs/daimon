@@ -31,6 +31,14 @@ before the backlog cutoff, the time this path was deployed; the operator's
 backlog settle reads only those. No settle bills a web search made before
 search billing was deployed (the web search cutoff); the backlog has none.
 
+A session whose agent has a roster runs copies and subagents as child threads.
+Their calls and searches are not in the session's own event list, only in each
+thread's, so a settle told `child_threads` reads those too and bills each at
+the thread's own model. A chat turn knows from its stream or its agent's
+roster, every other caller from the roster frozen on the session; other
+sessions cost no thread read. A chat turn whose settle did not finish leaves a
+settle request, and the sweep finishes it.
+
 Attribution comes off the metadata `create_session` stamps on every session:
 `daimon_tenant` is the billed tenant, `daimon_account` resolves to the owning
 human's platform user, `daimon_budget_channel` is the channel whose budget the
@@ -49,7 +57,7 @@ import asyncio
 import functools
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -64,6 +72,7 @@ from anthropic.types.beta.sessions import (
     BetaManagedAgentsAgentToolResultEvent,
     BetaManagedAgentsAgentToolUseEvent,
     BetaManagedAgentsSessionEvent,
+    BetaManagedAgentsSessionThread,
     BetaManagedAgentsSpanModelRequestEndEvent,
 )
 from daimon.core import monitoring
@@ -78,29 +87,40 @@ from daimon.core.defaults.metadata import (
 from daimon.core.legacy_workspace import with_legacy_fallback
 from daimon.core.model_presets import model_choice_id
 from daimon.core.mux_backend import managed_agents, platform_scope, resource_ref, resource_scope
-from daimon.core.mux_compat import legacy_call
+from daimon.core.mux_compat import legacy_call, legacy_iter
 from daimon.core.pricing import AGENT_WEB_SEARCH_USD, MODEL_PRICING, ModelRates, cost_of
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.stores import session_settle_state, turn_outcomes, usage_events
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tenant_balance import debit_amount
-from daimon.core.usage_recording import WebSearchCall, record_turn_usage
+from daimon.core.usage_recording import WebSearchCall, record_turn_usage, web_search_call
 from mux.contracts.ids import Scope
-from mux.drivers.anthropic import EventPage, EventQuery, SessionTools
+from mux.drivers.anthropic import (
+    THREADS_NAMESPACE,
+    EventPage,
+    EventQuery,
+    SessionThreads,
+    SessionTools,
+)
+from mux.errors import ProviderError
 from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     # `daimon.core.turn` imports this module for the turn-end settle.
+    from daimon.core.turn.outcomes import TurnObservation
     from daimon.core.turn.posture import UsageRecorder
 
 log = structlog.get_logger(__name__)
 
+_Billable = BetaManagedAgentsSpanModelRequestEndEvent | WebSearchCall
+
 # Bounds for a settle on a caller's path (a chat turn's end, an MCP read).
 SETTLE_MAX_PAGES = 10
 SETTLE_BUDGET_S = 5.0
+CHILD_COSTS_BUDGET_S = 3.0  # reading child threads' costs before a turn's last render
 KEEP_REPLIES_BUDGET_S = 3.0  # monitored replies, kept after the settle
 _PAGE_SIZE = 100
 _CALLS = "span.model_request_end"
@@ -112,6 +132,9 @@ DRAIN_MAX_PAGES = 100
 _SEND_IN_FLIGHT = timedelta(minutes=10)
 # Marked sessions one drain pass settles.
 _DRAIN_BATCH = 50
+# A session holds at most 25 child threads, idle ones included (documented). A settle leaves
+# room for ten more in the next turn, and the agent can still ask these again.
+_KEPT_THREADS = 15
 # Authorization of a settle read the host already validated: a session stamped
 # with a tenant this database holds, or the turn's own admitted session.
 _SETTLE_AUTHORIZATION = "usage_sweep:validated_session"
@@ -176,6 +199,202 @@ def _event_page(page: EventPage) -> _EventPage:
     )
 
 
+@dataclass(frozen=True)
+class _ThreadUsage:
+    calls: tuple[BetaManagedAgentsSpanModelRequestEndEvent, ...]
+    searches: tuple[WebSearchCall, ...]
+    state: Literal["running", "waiting", "ended"]
+    """Where its events leave it: `waiting` is for the answer to a tool call."""
+
+
+class _ChildThreads:
+    """A session's child threads: the copies and subagents Claude runs inside it."""
+
+    def __init__(self, anthropic: AsyncAnthropic, session_id: str, *, scope: Scope) -> None:
+        backend = managed_agents(
+            anthropic, scope=scope, resources=frozenset({("session", session_id)})
+        )
+        self._port = backend.extension(SessionThreads, namespace=THREADS_NAMESPACE, version=1)
+        self._scope = scope
+        self._session = resource_ref(backend, "session", session_id, scope=scope)
+
+    async def children(self) -> list[BetaManagedAgentsSessionThread]:
+        """Archived ones too, the longest unused first."""
+        threads = [
+            cast(
+                BetaManagedAgentsSessionThread,
+                construct_type(value=item.native, type_=BetaManagedAgentsSessionThread),
+            )
+            async for item in legacy_iter(self._port.threads(self._scope, self._session))
+        ]
+        children = [thread for thread in threads if thread.parent_thread_id is not None]
+        return sorted(children, key=lambda thread: thread.updated_at)
+
+    async def usage(self, thread_id: str) -> _ThreadUsage:
+        calls: list[BetaManagedAgentsSpanModelRequestEndEvent] = []
+        searches: list[WebSearchCall] = []
+        seen: set[str] = set()
+        state: Literal["running", "waiting", "ended"] = "ended"
+        async for item in legacy_iter(
+            self._port.thread_events(self._scope, self._session, thread_id)
+        ):
+            event = cast(
+                BetaManagedAgentsSessionEvent,
+                construct_type(value=item.native, type_=BetaManagedAgentsSessionEvent),
+            )
+            if isinstance(event, BetaManagedAgentsSpanModelRequestEndEvent):
+                calls.append(event)
+            elif (search := web_search_call(event, seen)) is not None:
+                searches.append(search)
+            elif (
+                event.type == "session.thread_status_running"
+                or event.type == "session.thread_status_rescheduled"
+            ):
+                state = "running"
+            elif event.type == "session.thread_status_idle":
+                state = "waiting" if event.stop_reason.type == "requires_action" else "ended"
+            elif event.type == "session.thread_status_terminated":
+                state = "ended"
+        return _ThreadUsage(tuple(calls), tuple(searches), state)
+
+    async def make_room(self, children: Sequence[BetaManagedAgentsSessionThread]) -> None:
+        """Archive the longest unused children above `_KEPT_THREADS`, for good: the agent can no
+        longer reach one. Never one that runs or waits for an answer.
+
+        A refusal is only logged, as all is billed by then: an archived session, which is
+        read-only, needs no room, and any other gets it at its next settle."""
+        held = [t for t in children if t.archived_at is None and t.status != "terminated"]
+        try:
+            for thread in held[: max(0, len(held) - _KEPT_THREADS)]:
+                if (await self.usage(thread.id)).state == "ended":
+                    await legacy_call(
+                        self._port.archive_thread(self._scope, self._session, thread.id)
+                    )
+        except (_anthropic.APIError, ProviderError) as error:
+            log.warning(
+                "billing.child_threads_kept",
+                managed_session_id=self._session.id,
+                error=str(error),
+                causes=backend_refusal_causes(error),
+            )
+
+
+def _latest(*times: datetime | None) -> datetime | None:
+    return max((at for at in times if at is not None), default=None)
+
+
+async def _bill_child_threads(
+    threads: _ChildThreads,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    session_id: str,
+    *,
+    bill: Callable[[Sequence[_Billable], str], Awaitable[None]],
+    backlog: bool,
+    read_only: bool,
+) -> bool:
+    """Bill what the child threads used, each at its own model, then keep room for more of
+    them. Whether none of them still runs."""
+    async with sessionmaker() as s:
+        deployed = await session_settle_state.backlog_cutoff(s)
+        since = _latest(deployed, await session_settle_state.child_threads_cutoff(s))
+        searches_since = _latest(since, await session_settle_state.web_search_cutoff(s))
+        covered = _latest(
+            since,
+            await session_settle_state.child_threads_covered(s, managed_session_id=session_id),
+        )
+    children = await threads.children()
+    if backlog:
+        for child in children:
+            calls = (await threads.usage(child.id)).calls
+            await bill(
+                [e for e in calls if deployed is None or e.processed_at < deployed],
+                model_choice_id(child.agent.model),
+            )
+        return True
+    running = False
+    through: datetime | None = None
+    all_ended = True
+    for child in children:
+        at_rest = child.status in ("idle", "terminated")
+        if at_rest and covered is not None and child.updated_at <= covered:
+            continue
+        usage = await threads.usage(child.id)
+        used: list[_Billable] = [e for e in usage.calls if since is None or e.processed_at >= since]
+        used += [
+            e for e in usage.searches if searches_since is None or e.processed_at >= searches_since
+        ]
+        await bill(used, model_choice_id(child.agent.model))
+        running = running or not at_rest or usage.state == "running"
+        # The first one that has not ended is read again next time, with all used after it.
+        all_ended = all_ended and at_rest and usage.state == "ended"
+        if all_ended:
+            through = child.updated_at
+    if through is not None and not read_only:
+        async with sessionmaker() as s, s.begin():
+            await session_settle_state.cover_child_threads(
+                s, managed_session_id=session_id, through=through
+            )
+    await threads.make_room(children)
+    return not running
+
+
+async def note_child_costs(
+    anthropic: AsyncAnthropic,
+    session_id: str,
+    observation: TurnObservation,
+    *,
+    scope: Scope,
+    budget_s: float = CHILD_COSTS_BUDGET_S,
+) -> None:
+    """Put what the turn's child threads cost, at list price, in its `side_costs`.
+
+    Nothing is billed here: the settle after the turn does that. A thread not read within
+    `budget_s`, or whose read failed, keeps its unknown cost, so the answer never waits long.
+    """
+    # Imported here: `daimon.core.turn` imports this module.
+    from daimon.core.turn.outcomes import SideCost
+
+    seen = observation.child_threads.by_id
+    threads = _ChildThreads(anthropic, session_id, scope=scope)
+
+    async def read(thread: BetaManagedAgentsSessionThread) -> None:
+        try:
+            usage = await threads.usage(thread.id)
+        except (_anthropic.APIError, ProviderError) as error:
+            log.warning(
+                "turn.child_cost_unread",
+                session_id=session_id,
+                error=str(error),
+                causes=backend_refusal_causes(error),
+            )
+            return
+        if usage.state == "running":
+            return  # a turn cut off by its time limit: it is still spending
+        # Its earlier calls were an earlier turn's.
+        since = seen[thread.id].since
+        calls = [e for e in usage.calls if e.processed_at >= since]
+        searches = [e for e in usage.searches if e.processed_at >= since]
+        pricing = MODEL_PRICING.get(model_choice_id(thread.agent.model))
+        costs = [cost_of(e.model_usage, pricing) for e in calls]
+        known = sum((debit_amount(c, markup=Decimal(1)) for c in costs), Decimal(0))
+        observation.side_costs[thread.id] = SideCost(
+            None if None in costs else known + AGENT_WEB_SEARCH_USD * len(searches),
+            tuple({"session_id": session_id, "event_id": e.id} for e in (*calls, *searches)),
+        )
+
+    try:
+        async with asyncio.timeout(budget_s):
+            children = await threads.children()
+            await asyncio.gather(*(read(thread) for thread in children if thread.id in seen))
+    except (TimeoutError, _anthropic.APIError, ProviderError) as error:
+        log.warning(
+            "turn.child_costs_unread",
+            session_id=session_id,
+            error=str(error),
+            causes=backend_refusal_causes(error),
+        )
+
+
 async def _list_events(
     anthropic: AsyncAnthropic, session_id: str, *, scope: Scope, query: EventQuery
 ) -> _EventPage:
@@ -194,16 +413,18 @@ async def _list_events(
 class SettleResult:
     """What one settle read and wrote.
 
-    `unbilled` are the calls and `unbilled_searches` the web searches with no
-    usage row when their page was read (all of them reported, none written,
-    for a read-only settle). `debited` and `debit_usd` count only the ledger
-    rows this settle inserted. `complete`
-    means the listing was read to its end within the page and time bounds.
+    `unbilled` are the calls, `unbilled_searches` the web searches and
+    `unbilled_child_calls` the child threads' calls, each with its model, that
+    had no usage row when their page was read (all of them reported, none
+    written, for a read-only settle). `debited` and `debit_usd` count only the
+    ledger rows this settle inserted. `complete` means every listing was read
+    to its end within the page and time bounds, and no child thread still ran.
     """
 
     scanned: int
     unbilled: tuple[BetaManagedAgentsSpanModelRequestEndEvent, ...]
     unbilled_searches: tuple[WebSearchCall, ...]
+    unbilled_child_calls: tuple[tuple[str, BetaManagedAgentsSpanModelRequestEndEvent], ...]
     debited: int
     debit_usd: Decimal
     complete: bool
@@ -220,6 +441,7 @@ async def settle_session(
     deadline: float | None = None,
     backlog: bool = False,
     streamed: bool = False,
+    child_threads: bool = False,
 ) -> SettleResult:
     """Debit the session's model calls and web searches with no ledger row yet, newest first.
 
@@ -243,6 +465,10 @@ async def settle_session(
     long chat session at each turn end costs far more than the rare search a
     cut stream misses.
 
+    `child_threads`: the session has, or may have, child threads, so theirs are
+    read and billed as well. One that did nothing since it was last billed is
+    not read again (`cover_child_threads`).
+
     `scope` authorizes the read: the turn's admitted session scope, or the
     tenant of a validated session stamp. None reads under the platform scope
     for a session this deployment named itself.
@@ -251,12 +477,45 @@ async def settle_session(
     scanned = 0
     unbilled: list[BetaManagedAgentsSpanModelRequestEndEvent] = []
     unbilled_searches: list[WebSearchCall] = []
+    unbilled_child_calls: list[tuple[str, BetaManagedAgentsSpanModelRequestEndEvent]] = []
     # Newest first, a search's result is listed before its use.
     results: dict[str, datetime] = {}
     debited = 0
     debit_usd = Decimal(0)
     complete = False
     timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+
+    async def bill(events: Sequence[_Billable], child_model: str | None = None) -> None:
+        nonlocal scanned, debited, debit_usd
+        scanned += len(events)
+        async with sessionmaker() as s:
+            recorded = await usage_events.recorded_among(
+                s, managed_session_id=session_id, event_ids=[e.id for e in events]
+            )
+        for event in events:
+            if event.id in recorded:
+                continue
+            if isinstance(event, WebSearchCall):
+                unbilled_searches.append(event)
+            elif child_model is None:
+                unbilled.append(event)
+            else:
+                unbilled_child_calls.append((child_model, event))
+            if record is None:
+                continue
+            if child_model is None:
+                debit = await record(event=event)
+            else:
+                pricing = MODEL_PRICING.get(child_model)
+                if pricing is None:
+                    log.warning(
+                        "billing.unpriced_model", model_id=child_model, ma_session_id=session_id
+                    )
+                debit = await record(event=event, model_id=child_model, pricing=pricing)
+            if debit is not None:
+                debited += 1
+                debit_usd += debit
+
     try:
         async with asyncio.timeout(timeout):
             async with sessionmaker() as s:
@@ -276,23 +535,7 @@ async def settle_session(
                     e for e in page.data if isinstance(e, BetaManagedAgentsSpanModelRequestEndEvent)
                 ]
                 searches = _searches(page.data, results, floor=search_floor)
-                scanned += len(calls) + len(searches)
-                async with sessionmaker() as s:
-                    recorded = await usage_events.recorded_among(
-                        s,
-                        managed_session_id=session_id,
-                        event_ids=[e.id for e in (*calls, *searches)],
-                    )
-                for event in (*calls, *searches):
-                    if event.id in recorded:
-                        continue
-                    if isinstance(event, WebSearchCall):
-                        unbilled_searches.append(event)
-                    else:
-                        unbilled.append(event)
-                    if record is not None and (debit := await record(event=event)) is not None:
-                        debited += 1
-                        debit_usd += debit
+                await bill([*calls, *searches])
                 if not page.has_next_page():
                     complete = True
                     break
@@ -300,15 +543,26 @@ async def settle_session(
                     break
                 page = await page.get_next_page()
                 pages += 1
+            if child_threads:
+                stopped = await _bill_child_threads(
+                    _ChildThreads(anthropic, session_id, scope=scope),
+                    sessionmaker,
+                    session_id,
+                    bill=bill,
+                    backlog=backlog,
+                    read_only=record is None,
+                )
+                complete = complete and stopped
     except TimeoutError:
         complete = False  # every debit written so far stands
-    if unbilled or unbilled_searches or not complete:
+    if unbilled or unbilled_searches or unbilled_child_calls or not complete:
         log.info(
             "billing.settled",
             managed_session_id=session_id,
             scanned=scanned,
             unbilled=len(unbilled),
             unbilled_searches=len(unbilled_searches),
+            unbilled_child_calls=len(unbilled_child_calls),
             debited=debited,
             debit_usd=str(debit_usd),
             complete=complete,
@@ -318,6 +572,7 @@ async def settle_session(
         scanned=scanned,
         unbilled=tuple(unbilled),
         unbilled_searches=tuple(unbilled_searches),
+        unbilled_child_calls=tuple(unbilled_child_calls),
         debited=debited,
         debit_usd=debit_usd,
         complete=complete,
@@ -348,15 +603,16 @@ def _searches(
 
 
 def price(
-    calls: Sequence[BetaManagedAgentsSpanModelRequestEndEvent],
-    *,
-    searches: int = 0,
-    pricing: ModelRates | None,
-    markup: Decimal,
+    result: SettleResult, *, pricing: ModelRates | None, markup: Decimal
 ) -> tuple[Decimal, Decimal]:
-    """(provider cost, ledger debit) of `calls` and `searches`, priced as recording would."""
-    costs = [cost_of(event.model_usage, pricing) for event in calls]
-    costs += [float(AGENT_WEB_SEARCH_USD)] * searches
+    """(provider cost, ledger debit) of what `result` found unbilled, priced as recording
+    would: the session's calls at `pricing`, each child thread's at its own model."""
+    costs = [cost_of(event.model_usage, pricing) for event in result.unbilled]
+    costs += [
+        cost_of(event.model_usage, MODEL_PRICING.get(model_id))
+        for model_id, event in result.unbilled_child_calls
+    ]
+    costs += [float(AGENT_WEB_SEARCH_USD)] * len(result.unbilled_searches)
     cost = sum((debit_amount(c, markup=Decimal(1)) for c in costs), Decimal(0))
     debit = sum((debit_amount(c, markup=markup) for c in costs), Decimal(0))
     return cost, debit
@@ -509,6 +765,7 @@ async def settle_stamped_session(
     if billing is None:
         return None
     scope = billing.scope
+    child_threads = session.agent.multiagent is not None
     if billing.exempt_reason is None:
         return await settle_session(
             anthropic,
@@ -518,6 +775,7 @@ async def settle_stamped_session(
             scope=scope,
             max_pages=max_pages,
             deadline=deadline,
+            child_threads=child_threads,
         )
     result = await settle_session(
         anthropic,
@@ -527,13 +785,9 @@ async def settle_stamped_session(
         scope=scope,
         max_pages=max_pages,
         deadline=deadline,
+        child_threads=child_threads,
     )
-    cost, debit = price(
-        result.unbilled,
-        searches=len(result.unbilled_searches),
-        pricing=billing.pricing,
-        markup=markup,
-    )
+    cost, debit = price(result, pricing=billing.pricing, markup=markup)
     log.info(
         "usage_sweep.exempt_skipped",
         tenant_id=str(billing.tenant_id),
@@ -541,7 +795,7 @@ async def settle_stamped_session(
         reason=billing.exempt_reason,
         model_id=billing.model_id,
         priced=billing.pricing is not None,
-        model_calls=len(result.unbilled),
+        model_calls=len(result.unbilled) + len(result.unbilled_child_calls),
         web_searches=len(result.unbilled_searches),
         cost_usd=str(cost),
         would_be_debit_usd=str(debit),
@@ -903,11 +1157,12 @@ async def settle_backlog(
             scope=billing.scope,
             max_pages=None,
             backlog=True,
+            child_threads=session.agent.multiagent is not None,
         )
-        backlog = result.unbilled
-        if not backlog:
+        calls = len(result.unbilled) + len(result.unbilled_child_calls)
+        if not calls:
             continue
-        cost, would_debit = price(backlog, pricing=billing.pricing, markup=markup)
+        cost, would_debit = price(result, pricing=billing.pricing, markup=markup)
         kind = "internal" if billing.tenant_id in internal else "external"
         total = totals.get(billing.tenant_id) or BacklogTotal(
             tenant_id=billing.tenant_id,
@@ -918,7 +1173,7 @@ async def settle_backlog(
         totals[billing.tenant_id] = total.model_copy(
             update={
                 "sessions": total.sessions + 1,
-                "calls": total.calls + len(backlog),
+                "calls": total.calls + calls,
                 "cost_usd": total.cost_usd + cost,
                 "would_debit_usd": total.would_debit_usd + would_debit,
                 "debited_usd": None

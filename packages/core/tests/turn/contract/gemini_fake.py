@@ -79,6 +79,7 @@ class InteractionsWire(FakeTransport):
     async def create(self, request: Mapping[str, JsonValue]) -> Object:
         self.requests.append(deepcopy(dict(request)))
         self.sends += 1
+        await self.progress.reply_to_send()
         return self.interaction(read=False)
 
     async def get(self, interaction_id: str) -> Object:

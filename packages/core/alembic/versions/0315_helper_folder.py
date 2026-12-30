@@ -4,10 +4,16 @@
 `turn_origins.helper_folder_token` is the capability in its links; `helper_folder_blocked`
 says the asking agent's own sandbox can't reach it. `helper_asks` gains the
 helper's own conversation (`lane`), its job in a few words (`title`) and, for a temporary
-helper, how the asking agent set it up (`setup`). The release still running ignores them all.
+helper, how the asking agent set it up (`setup`).
+
+The `child-threads-cutoff` row of `usage_reconcile_progress` records when Claude's own copies
+and subagents began to be billed, so no automatic settle bills what they used before, as
+`web-search-cutoff` does for searches.
+
+The release still running is not affected: it reads neither the columns, the table nor the row.
 
 downgrade: destructive
-schema: expand
+schema: contract
 """
 
 import sqlalchemy as sa
@@ -54,10 +60,17 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["tenant_id"], ["tenants.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("origin_id", "path", name="pk_helper_folder_files"),
     )
+    op.execute(
+        "INSERT INTO usage_reconcile_progress (managed_session_id, covered_through) "
+        "VALUES ('child-threads-cutoff', now()) ON CONFLICT (managed_session_id) DO NOTHING"
+    )
 
 
 def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
+    op.execute(
+        "DELETE FROM usage_reconcile_progress WHERE managed_session_id = 'child-threads-cutoff'"
+    )
     op.drop_table("helper_folder_files")
     op.drop_column("helper_asks", "setup")
     op.drop_column("helper_asks", "title")

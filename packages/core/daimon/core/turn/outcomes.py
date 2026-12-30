@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -16,6 +16,7 @@ import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsSpanModelRequestEndEvent
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.context_prompt import TurnContext
+from daimon.core.ma import SessionEvent
 from daimon.core.model_presets import OPUS, OPUS_FAST
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.pricing import (
@@ -145,6 +146,111 @@ def note_worker(event_type: str, data: Mapping[str, object]) -> None:
         observation.workers[thread] = HelperLine("Copy", title, status)
 
 
+@dataclass
+class ChildThread:
+    """A copy or subagent Claude runs in the session's own thread, as this turn saw it."""
+
+    agent_name: str | None
+    status: HelperAskStatus
+    since: datetime
+    """Its first event of the turn: its earlier calls were an earlier turn's."""
+    latest: datetime
+    reported: bool = False
+    """It has sent the lead its report since it was last put to work."""
+
+
+@dataclass
+class ChildThreads:
+    lead_name: str | None = None
+    turn_event_id: str | None = None
+    """The turn's own `user.message`."""
+    by_id: dict[str, ChildThread] = field(default_factory=dict[str, ChildThread])
+
+    def note(self, event: SessionEvent) -> None:
+        if event.type == "user.message":
+            self.turn_event_id = event.id
+        elif event.type == "session.thread_created":
+            self._start(event.session_thread_id, event.agent_name, event.processed_at)
+        elif event.type == "agent.thread_message_sent":
+            # Work for a thread, one of an earlier turn included.
+            self._start(event.to_session_thread_id, event.to_agent_name, event.processed_at)
+        elif event.type == "agent.thread_message_received":
+            if (child := self._at(event.from_session_thread_id, event.processed_at)) is not None:
+                child.reported = True
+        elif (
+            event.type == "session.thread_status_running"
+            or event.type == "session.thread_status_rescheduled"
+        ):
+            if (child := self._at(event.session_thread_id, event.processed_at)) is not None:
+                child.agent_name = event.agent_name  # the hand-over may not name it
+                child.status, child.reported = "running", False
+            elif event.session_thread_id not in self.by_id:
+                self.lead_name = event.agent_name
+        elif event.type == "session.thread_status_idle":
+            child = self._at(event.session_thread_id, event.processed_at)
+            # One that `requires_action` still works: it waits for an answer.
+            if child is not None and event.stop_reason.type != "requires_action":
+                child.status = "done" if event.stop_reason.type == "end_turn" else "failed"
+        elif event.type == "session.thread_status_terminated":
+            child = self._at(event.session_thread_id, event.processed_at)
+            if child is not None and child.status == "running":
+                child.status = "failed"
+        elif event.type == "user.interrupt":
+            self.stop(event.session_thread_id)
+        elif event.type == "session.status_idle":
+            if event.stop_reason.type != "requires_action":
+                self._end("done")  # the session is idle only once no thread runs
+        elif event.type == "session.status_terminated":
+            self._end("failed")
+
+    def stop(self, thread_id: str | None = None) -> None:
+        """An interrupt took effect. A thread it cut short goes idle like a finished one, just
+        before the interrupt is listed, but without having sent its report."""
+        for key, child in self.by_id.items():
+            cut_short = child.status == "running" or (child.status == "done" and not child.reported)
+            if thread_id in (None, key) and cut_short:
+                child.status = "stopped"
+
+    def _start(self, thread_id: str, agent_name: str | None, at: datetime) -> None:
+        if (child := self.by_id.get(thread_id)) is None:
+            self.by_id[thread_id] = ChildThread(agent_name, "running", since=at, latest=at)
+        elif at >= child.latest:
+            child.status, child.latest, child.reported = "running", at, False
+
+    def _at(self, thread_id: str, at: datetime) -> ChildThread | None:
+        """The child `at` is news for; a replayed older event never undoes a later one."""
+        child = self.by_id.get(thread_id)
+        if child is None or at < child.latest:
+            return None
+        child.latest = at
+        return child
+
+    def _end(self, status: HelperAskStatus) -> None:
+        for child in self.by_id.values():
+            if child.status == "running":
+                child.status = status
+
+
+def note_threads(events: Iterable[SessionEvent], *, stopped: bool = False) -> None:
+    """Record what Claude's own copies and subagents do on the turn's observation, from the
+    session's events: live, replayed or both leave the same lines. `stopped`: an interrupt
+    took effect whose events were read elsewhere."""
+    if (observation := current_outcome.get()) is None:
+        return
+    threads = observation.child_threads
+    for event in events:
+        threads.note(event)
+    if stopped:
+        threads.stop()
+    for thread_id, child in threads.by_id.items():
+        copy = child.agent_name in (None, threads.lead_name)
+        # No title: a message's text never goes on a card.
+        observation.workers[thread_id] = HelperLine(
+            "Copy" if copy else str(child.agent_name), None, child.status
+        )
+        observation.side_costs.setdefault(thread_id, SideCost(None))
+
+
 def backend_label(revision: ConfigRevision | None) -> str:
     """The `provider/profile` a turn runs on; no revision is Claude's Managed Agents."""
     if revision is None:
@@ -181,7 +287,10 @@ class TurnObservation:
     helpers: tuple[HelperLine, ...] = field(default=(), kw_only=True)
     """The helpers this turn's agent asked, first asked first, as they stand now."""
     workers: dict[str, HelperLine] = field(default_factory=dict[str, HelperLine], kw_only=True)
-    """The self-hosted agent's own copies, by thread id, as `note_worker` keeps them."""
+    """The copies and subagents the agent's own provider runs, by thread id, as `note_worker`
+    (self-hosted) and `note_threads` (Claude) keep them."""
+    child_threads: ChildThreads = field(default_factory=ChildThreads, kw_only=True)
+    """What Claude's session events said of its own copies and subagents this turn."""
     side_costs: dict[str, SideCost] = field(default_factory=dict[str, SideCost], kw_only=True)
     """What ran for this turn outside its own session, by that session's or thread's id. Its
     own rows record it: the outcome row leaves it out, the cost a person is shown counts it."""

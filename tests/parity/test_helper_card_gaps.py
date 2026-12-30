@@ -6,10 +6,10 @@ out on purpose:
 
 - MCP agent chat, the CLI and routines draw no progress card, so no module of those
   adapters builds one.
-- Claude's own subagents are not helpers: no helper ask of ours stands behind them and
-  they have no title. The card's lines come only from `TurnObservation.helpers`, which the
-  turn's reducers never write.
-- OpenAI's agent threads (`agent.thread.openai.*`) are likewise no ask of ours.
+- OpenAI's agent threads (`agent.thread.openai.*`) are no ask of ours, and nothing notes them.
+  The copies a self-hosted agent or Claude runs are drawn, from `TurnObservation.workers`.
+
+The asked helpers come only from `TurnObservation.helpers`, which the reducers never write.
 """
 
 from __future__ import annotations
@@ -44,4 +44,4 @@ def test_the_adapters_without_a_progress_card_build_none() -> None:
 
 def test_nothing_in_a_turn_but_the_helper_desk_writes_the_helpers() -> None:
     reducers = (_ROOT / "core/daimon/core/turn/reducers.py").read_text()
-    assert "helpers" not in reducers, "a subagent's events never become a helper line"
+    assert "helpers" not in reducers, "a copy is a worker, never one of the asked helpers"

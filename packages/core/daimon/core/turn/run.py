@@ -102,6 +102,7 @@ from daimon.core.stores.pending_carry_overs import (
     record_pending_carry_over,
 )
 from daimon.core.stores.selfhosted_resources import OWNED_PROVIDERS
+from daimon.core.stores.session_settle_state import request_unfinished_settle
 from daimon.core.stores.thread_session_lineage import link_replacement
 from daimon.core.stores.thread_sessions import (
     get_live_thread_session,
@@ -184,7 +185,12 @@ from daimon.core.turn.lifecycle import (
 )
 from daimon.core.turn.mcp_context import AskNamed, mcp_context_prefix, tool_permission
 from daimon.core.turn.mutation_gate import initial_send_prefix
-from daimon.core.turn.outcomes import TurnObservation, backend_label, current_outcome
+from daimon.core.turn.outcomes import (
+    ChildThreads,
+    TurnObservation,
+    backend_label,
+    current_outcome,
+)
 from daimon.core.turn.output import (
     OutputAuthorization,
     audience_output_check,
@@ -484,8 +490,11 @@ def _finalizer_done(task: asyncio.Future[None]) -> None:
         log.warning("turn.finalize_failed", error=type(error).__name__)
 
 
-async def _settle(deps: TurnDeps, *, session_id: str, scope: Scope, record: UsageRecorder) -> None:
-    """Debit model calls on `session_id` that no live stream metered.
+async def _settle(
+    deps: TurnDeps, *, session_id: str, scope: Scope, record: UsageRecorder, roster: bool = False
+) -> None:
+    """Debit model calls on `session_id` that no live stream metered, and those of the copies
+    and subagents Claude runs inside it, which no stream shows (`roster`: its agent has some).
 
     Runs once the turn is over -- after its answer or failure was rendered --
     so it never delays the user's message or spends the turn's ceiling.
@@ -493,10 +502,14 @@ async def _settle(deps: TurnDeps, *, session_id: str, scope: Scope, record: Usag
 
     Named boundary: a failed settle must not fail the user's turn. Recording
     is idempotent, so the next settle on the session retries whatever this one
-    could not write.
+    could not write. The session may have no next turn, so what its child
+    threads still owe is left to the sweep.
     """
+    observation = current_outcome.get()
+    seen = observation.child_threads if observation is not None else ChildThreads()
+    settled = False
     try:
-        await settle_session(
+        result = await settle_session(
             deps.anthropic,
             deps.sessionmaker,
             session_id,
@@ -504,16 +517,27 @@ async def _settle(deps: TurnDeps, *, session_id: str, scope: Scope, record: Usag
             record=record,
             deadline=time.monotonic() + SETTLE_BUDGET_S,
             streamed=True,
+            child_threads=roster or bool(seen.by_id),
         )
+        settled = result.complete
     except _anthropic.NotFoundError:
         # A deleted session: its events can no longer be listed.
         log.info("billing.settle_skipped", managed_session_id=session_id)
+        settled = True
     except (_anthropic.APIError, SQLAlchemyError) as error:
         log.exception(
             "billing.settle_failed",
             managed_session_id=session_id,
             causes=backend_refusal_causes(error),
         )
+    if seen.by_id and seen.turn_event_id is not None and not settled:
+        try:
+            async with deps.sessionmaker() as s, s.begin():
+                await request_unfinished_settle(
+                    s, managed_session_id=session_id, turn_event_id=seen.turn_event_id
+                )
+        except SQLAlchemyError:
+            log.exception("billing.settle_request_failed", managed_session_id=session_id)
 
 
 __all__ = ["RunOutcome", "run_prepared_turn"]
@@ -4257,6 +4281,7 @@ async def run_prepared_turn_impl(
                 active_admission, tenant_id=tenant_id, session_id=active_session_id_cell[0]
             ),
             record=cast(UsageRecorder, active_record_cell[0]),
+            roster=active_admission.agent.multiagent is not None,
         )
     return replace(
         outcome,

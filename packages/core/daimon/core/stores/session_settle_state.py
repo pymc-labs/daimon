@@ -34,6 +34,14 @@ were never billed, so no settle bills them.
 """
 
 
+CHILD_THREADS_CUTOFF_ID = "child-threads-cutoff"
+"""The row whose `covered_through` is when Claude's own copies and subagents began to be billed.
+
+Written once by the migration that added it. What they used before was never
+billed, so no automatic settle bills it.
+"""
+
+
 async def backlog_cutoff(session: AsyncSession) -> datetime | None:
     """When this settle path was deployed (None on a database that never ran it)."""
     return await _cutoff(session, BACKLOG_CUTOFF_ID)
@@ -42,6 +50,38 @@ async def backlog_cutoff(session: AsyncSession) -> datetime | None:
 async def web_search_cutoff(session: AsyncSession) -> datetime | None:
     """When Claude web searches began to be billed (None on a database that never ran it)."""
     return await _cutoff(session, WEB_SEARCH_CUTOFF_ID)
+
+
+async def child_threads_cutoff(session: AsyncSession) -> datetime | None:
+    """When Claude's own copies and subagents began to be billed (None on a database that
+    never ran it)."""
+    return await _cutoff(session, CHILD_THREADS_CUTOFF_ID)
+
+
+async def child_threads_covered(
+    session: AsyncSession, *, managed_session_id: str
+) -> datetime | None:
+    """A child thread of this session that did nothing after this has nothing left to bill."""
+    return await _cutoff(session, managed_session_id)
+
+
+async def cover_child_threads(
+    session: AsyncSession, *, managed_session_id: str, through: datetime
+) -> None:
+    """Record that the session's child threads are billed up to `through`."""
+    stmt = insert(SessionSettleState).values(
+        managed_session_id=managed_session_id, covered_through=through
+    )
+    await session.execute(
+        stmt.on_conflict_do_update(
+            index_elements=[SessionSettleState.managed_session_id],
+            set_={
+                "covered_through": func.greatest(
+                    SessionSettleState.covered_through, stmt.excluded.covered_through
+                )
+            },
+        )
+    )
 
 
 async def _cutoff(session: AsyncSession, row_id: str) -> datetime | None:
@@ -108,6 +148,29 @@ async def request_settle(
     ).scalar_one()
     assert requested_at is not None  # just written
     return previous, requested_at
+
+
+async def request_unfinished_settle(
+    session: AsyncSession, *, managed_session_id: str, turn_event_id: str
+) -> None:
+    """Have the sweep finish the settle of a chat turn that ended. A request already
+    pending covers it, since a settle reads the whole session."""
+    stmt = insert(SessionSettleState).values(
+        managed_session_id=managed_session_id,
+        settle_turn_event_id=turn_event_id,
+        settle_requested_at=func.clock_timestamp(),
+    )
+    await session.execute(
+        stmt.on_conflict_do_update(
+            index_elements=[SessionSettleState.managed_session_id],
+            set_={
+                "settle_turn_event_id": stmt.excluded.settle_turn_event_id,
+                "settle_requested_at": stmt.excluded.settle_requested_at,
+                "updated_at": func.now(),
+            },
+            where=SessionSettleState.settle_requested_at.is_(None),
+        )
+    )
 
 
 async def name_settle_turn(
