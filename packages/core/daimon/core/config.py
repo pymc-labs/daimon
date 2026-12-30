@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+from daimon.core.constants import PENDING_DELETE_RETENTION_DAYS_DEFAULT
 from daimon.core.features.registry import FEATURES, deployment_key, parse_deployment
 from daimon.core.features.removed import (
     without_removed_blocks,
@@ -2036,6 +2037,14 @@ class GeminiSettings(BaseModel):
         description=(
             "Days a Gemini conversation may sit idle before the scheduler prunes its stored "
             "history. A thread that comes back after that starts a new conversation."
+        ),
+    )
+    pending_delete_retention_days: int = Field(
+        default=PENDING_DELETE_RETENTION_DAYS_DEFAULT,
+        ge=55,
+        description=(
+            "Days to retry deletion of a saved provider object before recording that it was "
+            "left to the provider's retention period. Must be at least 55 days."
         ),
     )
 

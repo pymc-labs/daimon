@@ -19,6 +19,7 @@ from daimon.core.config import (
     SignedIdentityServer,
 )
 from daimon.core.errors import BootstrapError
+from daimon.core.logging_setup import json_line_formatter
 from daimon.core.mcp_identity import encode_seed, generate_signing_key
 from daimon.core.stores import connection_moves
 from daimon.core.stores.connections import list_connections
@@ -315,6 +316,9 @@ class _WarningCollector(logging.Handler):
 
     def __init__(self) -> None:
         super().__init__(level=logging.WARNING)
+        # configure_logging keeps JSON handlers; otherwise it replaces this
+        # collector and the finally block cannot remove the replacement.
+        self.setFormatter(json_line_formatter())
         self.records: list[logging.LogRecord] = []
 
     def emit(self, record: logging.LogRecord) -> None:

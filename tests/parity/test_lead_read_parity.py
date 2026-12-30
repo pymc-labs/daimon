@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 import discord.http
 import httpx
+import jwt
 import pytest
 import pytest_asyncio
 from cryptography.fernet import Fernet
@@ -62,8 +63,9 @@ from daimon.core.lead_intake_service import (
     VerifiedSource,
     refusal_words,
 )
+from daimon.core.lead_source import EmailAttachment
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_auth import mint_chat_mcp_token
+from daimon.core.mcp_auth import CONTENT_FREE_CLAIM, mint_chat_mcp_token
 from daimon.core.membership import Membership
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
@@ -75,6 +77,7 @@ from daimon.testing.factories import make_platform_principal, make_tenant
 from daimon.testing.ma import no_agents
 from fastmcp.exceptions import ToolError
 from pydantic import HttpUrl, PostgresDsn, SecretStr
+from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp
 
@@ -996,6 +999,160 @@ async def _running_step(
         yield run, claimed, attempt
 
 
+@pytest.mark.parametrize(
+    ("entry", "outermost", "framework_logger"),
+    [
+        ("decide", "ContentFreeRequest.__call__", "fastmcp.server.server"),
+        ("proxy_decide", "ContentFreeRequest.__call__", "fastmcp.server.server"),
+        ("read_failed_for_now", "ContentFreeRequest.__call__", "fastmcp.server.server"),
+        ("read_outside_handler", "ContentFreeRequest.__call__", "fastmcp.server.server"),
+    ],
+)
+async def test_a_mail_step_tool_error_keeps_its_text_out_of_logs_and_error_reports(
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    entry: str,
+    outermost: str,
+    framework_logger: str,
+) -> None:
+    import sentry_sdk
+    import structlog
+    from daimon.adapters.mcp.tools import lead_intake as lead_tool
+    from daimon.core.lead_intake_execution import DECIDE_TOOL, READ_SOURCE_TOOL
+    from daimon.core.lead_intake_service import FailedForNow, IntakeService
+    from daimon.core.logging_setup import clear_process_state, configure_logging
+    from daimon.testing.sentry_capture import capture_sentry
+    from sentry_sdk.integrations.asyncio import AsyncioIntegration
+    from sentry_sdk.integrations.starlette import StarletteIntegration
+
+    marker = "PRIVATE_MAIL_MARKER_38af4"
+
+    def broken_draft(_draft: object) -> object:
+        raise RuntimeError(f"tool quoted {marker}")
+
+    async def failed_for_now(_self: IntakeService, _message_id: str) -> VerifiedSource:
+        raise FailedForNow(f"tool quoted {marker}")
+
+    async def outside_handler(_intake: object, _mail: str | None) -> str:
+        raise RuntimeError(f"tool quoted {marker}")
+
+    if entry in {"decide", "proxy_decide"}:
+        monkeypatch.setattr(lead_tool, "parse_draft", broken_draft)
+    elif entry == "read_failed_for_now":
+        monkeypatch.setattr(IntakeService, "read_source", failed_for_now)
+    elif entry == "read_outside_handler":
+        monkeypatch.setattr(lead_tool, "_step_mail", outside_handler)
+    world = await _world(sessions, reconfigure=False)
+    owner = world.accounts[BOTH]
+    decides = {
+        "kind": "agent",
+        "agent": "helper",
+        "instructions": "Decide this mail.",
+        "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+        "session": "fresh",
+        "skills": ["lead-intake"],
+        "untrusted_waiver": "Each mail is decided alone.",
+    }
+    flow_id = await _bind_flow(world, owner, decides, A, "mails", "mail")
+    config, _ = await world.store.configuration()
+    own = world.store.source_digest(config, "m-own")
+    await world.store.record_discovered(config, ["m-own"], uuid.uuid4())
+    configure_logging("INFO", process="test")
+    try:
+        with capture_sentry(
+            integrations=[StarletteIntegration(), AsyncioIntegration()]
+        ) as transport:
+            async with _running_step(world, flow_id, owner, "step", {"mails": [{"mail": own}]}) as (
+                _,
+                _,
+                attempt,
+            ):
+                # Exercise the server-first claim before production workers mint it.
+                claims = jwt.decode(
+                    world.tokens["step"],
+                    SECRET,
+                    algorithms=["HS256"],
+                    options={"verify_exp": False},
+                )
+                world.tokens["step"] = jwt.encode(
+                    {**claims, CONTENT_FREE_CLAIM: True}, SECRET, algorithm="HS256"
+                )
+                if entry == "decide":
+                    refused, reply = await world.mcp(
+                        "step",
+                        "lead_intake_decide",
+                        mail=own,
+                        step=str(attempt.id),
+                        draft={"classification": "other", "reason": "ordinary"},
+                    )
+                elif entry == "proxy_decide":
+                    refused, reply = await world.mcp(
+                        "step",
+                        "call_tool",
+                        name="lead_intake_decide",
+                        arguments={
+                            "mail": own,
+                            "step": str(attempt.id),
+                            "draft": {"classification": "other", "reason": "ordinary"},
+                        },
+                    )
+                else:
+                    refused, reply = await world.mcp(
+                        "step", "lead_intake_read_source", mail=own, step=str(attempt.id)
+                    )
+            sentry_sdk.flush()
+    finally:
+        structlog.reset_defaults()
+        clear_process_state()
+    output = capsys.readouterr()
+    assert refused
+    assert marker not in reply
+    assert reply == "Tool call failed (ToolError)."
+    rendered = output.out + output.err
+    assert marker not in rendered, f"{entry} escaped {outermost}"
+    assert framework_logger in rendered
+    expected_error = "FailedForNow" if entry == "read_failed_for_now" else "RuntimeError"
+    assert any(
+        isinstance(payload, dict)
+        and any(
+            value.get("type") == expected_error
+            for value in (payload.get("exception") or {}).get("values", [])
+        )
+        for payload in transport.payloads
+    ), "FastMCP's escaping error must reach the error reporter"
+    assert marker not in transport.rendered()
+
+
+async def test_an_ordinary_chat_calling_the_mail_read_tool_keeps_ordinary_logs(
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import structlog
+    from daimon.core.content_free_logs import is_marked
+    from daimon.core.logging_setup import clear_process_state, configure_logging
+
+    marker = "PRIVATE_MAIL_MARKER_83b6a"
+    seen: list[bool] = []
+
+    async def broken_read(_self: IntakeService, _message_id: str) -> VerifiedSource:
+        seen.append(is_marked())
+        raise RuntimeError(f"tool quoted {marker}")
+
+    monkeypatch.setattr(IntakeService, "read_source", broken_read)
+    world = await _world(sessions, reconfigure=False)
+    configure_logging("INFO", process="test")
+    try:
+        refused, _ = await world.mcp(BOTH, "lead_intake_read_source", message_id="m-own")
+    finally:
+        structlog.reset_defaults()
+        clear_process_state()
+    assert refused and seen == [False]
+    output = capsys.readouterr()
+    assert marker in output.out + output.err
+
+
 @pytest.mark.parametrize("home", [A, None], ids=["homed", "homeless"])
 async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
     sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch, home: str | None
@@ -1017,6 +1174,7 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
     assert refusal is not None
 
     fetched: list[str] = []
+    marker = "PRIVATE_MAIL_MARKER_9af2d"
 
     async def source(
         _self: HttpIntakePorts, _config: IntakeConfig, source: LeadSource, _actor: str | None
@@ -1025,7 +1183,13 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
         if source.message_id == "m-deleted":  # listed, then deleted in Gmail
             request = httpx.Request("GET", "https://gmail.googleapis.com/")
             raise httpx.HTTPStatusError("gone", request=request, response=httpx.Response(404))
-        return VerifiedSource(source=source, text=_sentinel("own-mail"), subject="Own")
+        return VerifiedSource(
+            source=source,
+            text=_sentinel("own-mail") + marker,
+            sender_name=marker,
+            subject=marker,
+            attachments=(EmailAttachment(name=f"{marker}.png", kind="image/png"),),
+        )
 
     monkeypatch.setattr(HttpIntakePorts, "source", source)
     world = await _world(sessions, reconfigure=False)
@@ -1069,7 +1233,7 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
         naming = {"source", "message_id"}
         assert naming <= fields["lead_intake_submit"] and not naming & fields["lead_intake_decide"]
         step = str(attempt.id)
-        decision = {"classification": "other", "reason": "A newsletter."}
+        decision = {"classification": "other", "reason": marker}
         # Fields that name a mail, in the form models send them: the step's mail is decided.
         stray = {"source": {"kind": "gmail", "message_id": other}}
         arguments: dict[str, dict[str, object]] = {
@@ -1120,12 +1284,30 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
             )
         # The step's end is the decision in fixed words, never the agent's own.
         assert done is not None and done.result == "complete", done
-        assert done.output is None and done.summary == "Not a lead."
+        assert done.output is None and done.summary is None
         mail = LeadSource(
             kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="m-own"
         )
         decided = await world.store.existing(mail)
         assert decided is not None and decided.status == "rejected"
+        assert decided.submission is not None and decided.submission.reason == marker
+        async with sessions() as session:
+            workflow_tables = await session.scalars(
+                sql_text(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = current_schema() AND table_name LIKE 'workflow_%'"
+                )
+            )
+            for table in workflow_tables:
+                assert isinstance(table, str) and table.isidentifier()
+                found = await session.scalar(
+                    sql_text(
+                        f'SELECT EXISTS (SELECT 1 FROM "{table}" t '
+                        "WHERE position(:marker in row_to_json(t)::text) > 0)"
+                    ),
+                    {"marker": marker},
+                )
+                assert not found, table
         other_mail = mail.model_copy(update={"message_id": other})
         assert await world.store.existing(other_mail) is None, "the draft's mail is not decided"
         other_digest = world.store.source_digest(config, other)
@@ -1161,7 +1343,7 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
             ended = await step_tools.recorded(
                 session, run_id=later.id, key=runs.key_of(item.step), attempt_id=retry.id
             )
-        assert ended is not None and ended.summary == "Not a lead.", ended
+        assert ended is not None and ended.summary is None, ended
         assert fetched == ["m-own", "m-own"], "nothing is read or decided again"
 
     # A draft sent as JSON text, naming a mail decided already: the step's own is decided.
@@ -1191,7 +1373,7 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
                 session, run_id=late.id, key=runs.key_of(item.step), attempt_id=attempt.id
             )
         assert ended is not None and (ended.result, ended.kind) == ("fail", "missing_data")
-        assert ended.reason == "This mail can no longer be decided here."
+        assert ended.reason == "Mail decision failed."
 
     # Still listed, but deleted in Gmail: reading says so, and deciding ends the step as
     # failed, so the run goes on and the mail is tried again next time.

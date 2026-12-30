@@ -79,6 +79,7 @@ from daimon.core.workflows import (
     answers,
     brief,
     inbox,
+    mail_step_storage,
     run_views,
     runs,
     service,
@@ -126,6 +127,7 @@ from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session
 from pydantic import JsonValue
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
 from .test_fan_out import spend_caller, spent_caller
 
@@ -1846,6 +1848,354 @@ async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
     pin = SkillPin(id="skill_lead", version="7")
     assert await agent_step.skill_text(cast(Any, None), world.tenant_id, pin) == parts[1].strip()
     assert len(downloads) == 1, "a version never changes, so it is read once"
+
+
+async def test_a_mail_decision_recovers_a_lost_session_without_storing_its_reason(
+    db_session: AsyncSession,
+) -> None:
+    from daimon.core.turn.errors import AdmissionDenied
+
+    marker = "PRIVATE_MAIL_MARKER_528b7"
+    nodes = {
+        "a": {
+            "kind": "agent",
+            "instructions": "Read and decide this mail",
+            "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+            "session": "fresh",
+        }
+    }
+    world = await make_world(db_session, nodes, "a")
+    run = await world.run()
+
+    async def decided(lane: Lane, work: StepWork, message: str) -> None:
+        await lane.call(
+            lambda s, g: step_tools.complete(
+                s, g, output=None, summary=marker, route=None, reason=marker, now=NOW
+            )
+        )
+
+    lane = Lane(
+        world,
+        [
+            raises(
+                AdmissionDenied(reason="backend_unsupported", cause="session_lost", detail=marker)
+            ),
+            decided,
+        ],
+    )
+    await drive(world, run.id, lane)
+    step = (await world.steps(run.id))["a"]
+    assert step.status == "succeeded" and step.summary is None
+    assert lane.sessions == [None, None]
+    async with world.sm() as session:
+        shown = await run_views.step_detail(session, run, "a", None, now=NOW)
+        events = await list_events(session, run.id)
+    assert shown is not None and marker not in shown.model_dump_json()
+    assert marker not in str(events)
+    await world.verified(run.id)
+
+
+async def test_a_mail_decision_recovers_its_saved_session_in_one_attempt(
+    db_session: AsyncSession, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sentry_sdk
+    import structlog
+    from daimon.core.config import McpSettings
+    from daimon.core.headless_runner import run_turn as run_headless_turn
+    from daimon.core.logging_setup import configure_log_level
+    from daimon.core.observability import capture_exception_with_scope
+    from daimon.core.tool_safety import OPEN_TOOL_SAFETY
+    from daimon.core.turn.errors import AdmissionDenied
+    from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
+    from daimon.testing.sentry_capture import capture_sentry
+    from mux.testing.drivers.anthropic.ma import (
+        FakeMAState,
+        combine_handlers,
+        make_fake_ma_handler,
+    )
+    from pydantic import HttpUrl
+
+    marker = "PRIVATE_MAIL_MARKER_67b1c"
+    nodes = {
+        "a": {
+            "kind": "agent",
+            "instructions": "Read and decide this mail",
+            "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+            "session": "fresh",
+        }
+    }
+    world = await make_world(db_session, nodes, "a")
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    async with world.sm.begin() as session:
+        attempt = await workflow_runs.running_attempt(session, claimed.step.id)
+        assert attempt is not None
+
+    agent = ma_agent(
+        id="agent_saved",
+        name="saved-agent",
+        model="claude-sonnet-4-5",
+        created_at=NOW,
+        skills=[{"type": "anthropic", "skill_id": "xlsx", "version": "latest"}],
+        tools=[
+            {
+                "type": "agent_toolset_20260401",
+                "configs": [],
+                "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+            },
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "daimon-mcp",
+                "configs": [],
+                "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+            },
+        ],
+        mcp_servers=[{"type": "url", "name": "daimon-mcp", "url": "https://x/mcp"}],
+    )
+    provider = FakeSessionsState(ma=FakeMAState())
+    provider.ma.agents[agent.id] = agent.model_dump(mode="json")
+    client = build_fake_anthropic(
+        combine_handlers(make_fake_sessions_handler(provider), make_fake_ma_handler(provider.ma))
+    )
+    old = await client.beta.sessions.create(agent=agent.id, environment_id="env_x")
+    assert old.agent.skills and old.agent.tools[0].type == "agent_toolset_20260401"
+    async with world.sm.begin() as session:
+        await workflow_runs.set_attempt_session(
+            session, attempt_id=attempt.id, session_id=old.id, now=NOW
+        )
+    mcp = McpSettings(public_url=HttpUrl("https://x/mcp"))
+
+    async def lost(lane: Lane, work: StepWork, message: str) -> None:
+        assert lane.step is not None
+        error = AdmissionDenied(reason="backend_unsupported", cause="session_lost", detail=marker)
+        structlog.get_logger().warning("turn.failed", error=f"provider quoted {marker}")
+        capture_exception_with_scope(error)
+        await run_headless_turn(
+            anthropic=client,
+            agent_id=agent.id,
+            environment_id="env_x",
+            trigger_message=message,
+            session_id=old.id,
+            step=lane.step,
+            tenant_id=world.tenant_id,
+            account_id=world.owner,
+            mcp_settings=mcp,
+            tool_safety=OPEN_TOOL_SAFETY,
+        )
+        pytest.fail("an old deciding session must enter recovery before receiving mail")
+
+    async def decided(lane: Lane, work: StepWork, message: str) -> None:
+        assert lane.step is not None
+        await run_headless_turn(
+            anthropic=client,
+            agent_id=agent.id,
+            environment_id="env_x",
+            trigger_message=message,
+            step=lane.step,
+            tenant_id=world.tenant_id,
+            account_id=world.owner,
+            mcp_settings=mcp,
+            tool_safety=OPEN_TOOL_SAFETY,
+        )
+        await lane.call(
+            lambda s, g: step_tools.complete(
+                s, g, output=None, summary=marker, route=None, reason=marker, now=NOW
+            )
+        )
+
+    lane = Lane(world, [lost, decided])
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+    configure_log_level("INFO")
+    try:
+        with capture_sentry() as transport:
+            await runs.execute(
+                world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW
+            )
+            sentry_sdk.flush()
+    finally:
+        structlog.reset_defaults()
+    assert marker not in capsys.readouterr().out
+    assert marker not in transport.rendered()
+    assert lane.sessions == [old.id, None]
+    assert provider.events[old.id] == [] and old.id not in provider.pending_agent_update
+    assert len(provider.sent_batches) == 1 and provider.sent_batches[0][0] != old.id
+    replacement = provider.sessions[provider.sent_batches[0][0]]
+    assert replacement.agent.skills == []
+    assert [tool.mcp_server_name for tool in replacement.agent.tools] == ["daimon-mcp"]
+    assert (await world.steps(run.id))["a"].status == "succeeded"
+    async with world.sm() as session:
+        attempts = await workflow_runs.list_attempts(session, claimed.step.id)
+        shown = await run_views.step_detail(session, run, "a", None, now=NOW)
+        events = await list_events(session, run.id)
+    assert len(attempts) == 1 and shown is not None
+    assert marker not in shown.model_dump_json() and marker not in str(events)
+    await world.verified(run.id)
+
+
+async def test_a_mail_decision_cuts_a_provider_error_logged_by_the_turn_driver(
+    db_session: AsyncSession, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sentry_sdk
+    import structlog
+    from daimon.core.logging_setup import clear_process_state, configure_logging
+    from daimon.core.observability import capture_exception_with_scope
+    from daimon.testing.sentry_capture import capture_sentry
+    from daimon.testing.turn_fakes import FakeAnthropic, RaiseStatus, run_turn_on_leg
+
+    marker = "PRIVATE_MAIL_MARKER_38af4"
+    nodes = {
+        "a": {
+            "kind": "agent",
+            "instructions": "Read and decide this mail",
+            "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+            "session": "fresh",
+        }
+    }
+    world = await make_world(db_session, nodes, "a")
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+
+    async def provider_error(lane: Lane, work: StepWork, message: str) -> Failed:
+        fake = FakeAnthropic()
+        fake.beta.sessions.events.stream_scripts = [[RaiseStatus(status_code=400, message=marker)]]
+        state = await run_turn_on_leg(fake)
+        assert state.error is not None and state.error.kind == "upstream"
+        capture_exception_with_scope(RuntimeError(state.error.message))
+        return Failed("fatal", state.error.message)
+
+    lane = Lane(world, [provider_error])
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+    configure_logging("INFO", process="test")
+    try:
+        with capture_sentry() as transport:
+            await runs.execute(
+                world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW
+            )
+            sentry_sdk.flush()
+    finally:
+        structlog.reset_defaults()
+        clear_process_state()
+    output = capsys.readouterr()
+    rendered = output.out + output.err
+    assert marker not in rendered and marker not in transport.rendered()
+    assert '"event": "turn.failed"' in rendered and transport.payloads
+    assert (await world.steps(run.id))["a"].error_message == "Mail decision failed."
+    await world.verified(run.id)
+
+
+async def test_an_escaping_deciding_turn_error_is_reported_with_fixed_text(
+    db_session: AsyncSession, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Entry: runs.execute; outer frame: its content-free scope; escaping logger:
+    runs.execute's step classifier after AgentStepExecutor unwinds.
+    """
+    import sentry_sdk
+    import structlog
+    from daimon.core.logging_setup import clear_process_state, configure_logging
+    from daimon.testing.sentry_capture import capture_sentry
+
+    marker = "PRIVATE_MAIL_MARKER_38af4"
+    nodes = {
+        "a": {
+            "kind": "agent",
+            "instructions": "Read and decide this mail",
+            "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+            "session": "fresh",
+        }
+    }
+    world = await make_world(db_session, nodes, "a")
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+
+    async def broken_target(_work: StepWork) -> tuple[str, str]:
+        raise RuntimeError(f"turn quoted {marker}")
+
+    executor = AgentStepExecutor(
+        world.sm, world.settings, Lane(world, []), targets=broken_target, clock=lambda: NOW
+    )
+    configure_logging("INFO", process="test")
+    try:
+        with capture_sentry() as transport:
+            await runs.execute(
+                world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW
+            )
+            sentry_sdk.flush()
+    finally:
+        structlog.reset_defaults()
+        clear_process_state()
+    rendered = capsys.readouterr().out
+    assert '"event": "workflow.step.errored"' in rendered
+    assert marker not in rendered and marker not in transport.rendered()
+    assert any(
+        isinstance(payload, dict)
+        and any(
+            value.get("type") == "RuntimeError"
+            for value in (payload.get("exception") or {}).get("values", [])
+        )
+        for payload in transport.payloads
+    ), "the escaping worker error must reach the error reporter"
+    assert (await world.steps(run.id))["a"].error_message == "Mail decision failed."
+    await world.verified(run.id)
+
+
+async def test_a_mail_decision_stores_a_fixed_brief_and_logs_no_exception_text(
+    db_session: AsyncSession,
+) -> None:
+    marker = "PRIVATE_MAIL_MARKER_05e34"
+    nodes = {
+        "a": {
+            "kind": "agent",
+            "instructions": f"Read this mail: {marker}",
+            "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+            "session": "fresh",
+        }
+    }
+    world = await make_world(db_session, nodes, "a")
+    run = await world.run()
+    lane = Lane(world, [raises(RuntimeError(marker))])
+    with capture_logs() as logs:
+        await drive(world, run.id, lane)
+    assert len(lane.steps) == 1 and lane.steps[0].content_free
+    async with world.sm() as session:
+        events = await list_events(session, run.id)
+    briefs = [e.data for e in events if e.type == step_tools.BRIEF_SENT]
+    assert len(briefs) == 1 and briefs[0]["brief"] == "Mail decision step started."
+    assert marker not in str(logs)
+    assert any(log["event"] == "workflow.step.errored" for log in logs)
+    step = (await world.steps(run.id))["a"]
+    assert step.status == "failed" and step.error_message == "Mail decision failed."
+    await world.verified(run.id)
+
+
+async def test_mail_decision_refuses_other_turn_path_before_brief_or_session(
+    db_session: AsyncSession,
+) -> None:
+    nodes = {
+        "a": {
+            "kind": "agent",
+            "instructions": "Read and decide this mail",
+            "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+            "session": "fresh",
+        }
+    }
+    world = await make_world(db_session, nodes, "a")
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    lane = Lane(
+        world,
+        [idle],
+        place=StepPlace(admitted=cast("Any", SimpleNamespace(native="selfhosted"))),
+    )
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+    await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
+    step = (await world.steps(run.id))["a"]
+    assert step.status == "failed"
+    assert step.error_message == mail_step_storage.PATH_UNSUPPORTED_MESSAGE
+    assert not lane.sessions and not lane.messages
+    async with world.sm() as session:
+        events = await list_events(session, run.id)
+    assert not any(e.type == step_tools.BRIEF_SENT for e in events)
+    await world.verified(run.id)
 
 
 _ENDPOINT = "https://daimon.example/mcp"
