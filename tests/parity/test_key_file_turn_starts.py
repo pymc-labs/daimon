@@ -900,8 +900,23 @@ TABLE: dict[tuple[str, str, str], Row] = {
         ),
         "New session is made in nested _assemble_session; continued path retains its file.",
     ),
+    ("core/daimon/core/helper_mounts.py", "<module>", "add_session_file_record"): Row(
+        1,
+        frozenset(["same name, not this"]),
+        "Import, export, or declaration mentions the name without starting a turn.",
+    ),
+    ("core/daimon/core/helper_mounts.py", "mount_files", "add_session_file_record"): Row(
+        1,
+        frozenset(["same name, not this"]),
+        "Mounts files of the turn's shared folder in a helper's session, never a key file.",
+    ),
+    ("core/daimon/core/helpers.py", "<module>", "bind_session"): Row(
+        1,
+        frozenset(["same name, not this"]),
+        "Import, export, or declaration mentions the name without starting a turn.",
+    ),
     ("core/daimon/core/helpers.py", "_Desk._run", "bind_session"): Row(
-        2, frozenset(["chat turn"]), "Chat turn binds the session before sending."
+        1, frozenset(["chat turn"]), "Chat turn binds the session before sending."
     ),
     ("core/daimon/core/helpers.py", "_Desk._run", "run_prepared_turn"): Row(
         2, frozenset(["chat turn"]), "Chat turn binds the session before sending."

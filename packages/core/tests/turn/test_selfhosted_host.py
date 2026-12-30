@@ -2624,7 +2624,7 @@ async def test_a_selfhosted_agents_copies_reach_the_card_and_never_the_reply(com
         await drain_outcomes()
         assert outcome.state.error is None, outcome.state.error
         assert "Price the plans" not in str(outcome.state.content)
-        lines = ("☑️ Copy: Price the plans", "🚫 Copy: Check the totals")
+        lines = ("☑️ Copy: Price the plans", "⏹️ Copy: Check the totals")
         assert format_helper_lines(turn_helpers()) == lines
         # A replay brings the same events again: the same lines.
         note_worker("agent.thread.started", dict(thread_id="w1", title="Price the plans"))
