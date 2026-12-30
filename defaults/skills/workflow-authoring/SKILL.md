@@ -47,7 +47,8 @@ An agent step may work `at` `home`, `origin` or a channel or thread id. With
 `to: run_as` may use its result. `steps.<id>.posted` lists where it posted itself.
 
 An `action` calls its tool as `defaults.agent`, else the workspace's default agent, and that
-agent must have the tool.
+agent must have the tool. An `action` reads company data only with `defaults.agent` set, and
+never changes it.
 
 An agent step lists `skills` by name from the workspace library; an unknown name is an
 error. An `approval` with `otherwise` sends a reply that names no option to that step.

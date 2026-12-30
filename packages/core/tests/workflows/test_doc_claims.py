@@ -970,6 +970,10 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     ),
     "It works where its run started, or with no place.": _ACTION_READS,
     "It only reads, so a change needs an Agent step.": _ACTION_WRITES,
+    "An `action` reads company data only with `defaults.agent` set": (
+        _DATA_PUBLISH + "test_an_action_reads_company_data_with_the_workflows_own_agent",
+        _ACTION_WRITES,
+    ),
     "A step on OpenAI needs its built-in tools approved": _SHELL,
     "The agent must be allowed to use connections": _DATA
     + "test_running_step_loses_the_data_server_at_once",
