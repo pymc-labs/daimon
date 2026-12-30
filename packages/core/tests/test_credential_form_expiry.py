@@ -314,6 +314,7 @@ async def test_invalid_invocation_refuses_before_connecting(now, limit) -> None:
 async def test_edit_timeout_leaves_pending_and_continues_to_other_cards(expiry_sm, monkeypatch):
     from daimon.core import credential_form_expiry as job
 
+    normal_edit_timeout = job._EDIT_TIMEOUT_S
     monkeypatch.setattr(job, "_EDIT_TIMEOUT_S", 0.05)
     rows = [await seed(expiry_sm), await seed(expiry_sm)]
     rows.sort(key=lambda row: row.token)
@@ -325,6 +326,7 @@ async def test_edit_timeout_leaves_pending_and_continues_to_other_cards(expiry_s
                 await asyncio.Event().wait()
             finally:
                 cancelled.set()
+                monkeypatch.setattr(job, "_EDIT_TIMEOUT_S", normal_edit_timeout)
         return True
 
     result = await poll_credential_form_expiries_once(expiry_sm, now=_NOW, edit=edit)

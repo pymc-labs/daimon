@@ -892,7 +892,6 @@ async def test_a_deleted_channel_is_answered_from_memory_and_never_stored(
 async def test_a_channel_not_answered_in_time_is_asked_again_a_minute_later(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(platform_names, "_LOOKUP_TIMEOUT_S", 0.05)
     platform_names.forget_all()
     asked: list[str] = []
     slow = True
@@ -909,7 +908,9 @@ async def test_a_channel_not_answered_in_time_is_asked_again_a_minute_later(
         )
 
     tenant = uuid.uuid4()
-    first = await ask()
+    with monkeypatch.context() as first_lookup:
+        first_lookup.setattr(platform_names, "_LOOKUP_TIMEOUT_S", 0.05)
+        first = await ask()
     slow = False
     soon = await ask()
     memo = platform_names._missed  # pyright: ignore[reportPrivateUsage]

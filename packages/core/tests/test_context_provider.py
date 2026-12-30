@@ -620,11 +620,12 @@ async def test_provider_http_has_a_wall_clock_cap(monkeypatch) -> None:
     def handle(request):
         return httpx.Response(200, stream=SlowStream())
 
-    monkeypatch.setattr(context_module, "DETACHED_CALL_TIMEOUT_SECONDS", 0.05)
     provider = McpProvider(httpx.MockTransport(handle))
     owner = ContextProviders(provider=provider)
 
     async def short(request):
+        # The config read succeeds under its normal ceiling; only HTTP is stalled.
+        monkeypatch.setattr(context_module, "DETACHED_CALL_TIMEOUT_SECONDS", 0.05)
         return LoadedProvider(
             CONFIG.model_copy(
                 update={
@@ -1469,7 +1470,8 @@ async def test_keepwarm_close_cancels_inflight_ping() -> None:
 async def test_keepwarm_timeout_is_bounded_and_swallowed(monkeypatch, warm_clock, phase) -> None:
     from daimon.core import context_provider as module
 
-    monkeypatch.setattr(module, "KEEPWARM_TIMEOUT_SECONDS", 0.01)
+    if phase == "load":
+        monkeypatch.setattr(module, "KEEPWARM_TIMEOUT_SECONDS", 0.01)
 
     async def handle(request):
         await asyncio.Event().wait()
@@ -1477,6 +1479,7 @@ async def test_keepwarm_timeout_is_bounded_and_swallowed(monkeypatch, warm_clock
     async def load():
         if phase == "load":
             await asyncio.Event().wait()
+        monkeypatch.setattr(module, "KEEPWARM_TIMEOUT_SECONDS", 0.01)
         return [ProviderConfig(endpoint="https://provider.invalid/mcp", enabled=True)]
 
     provider = McpProvider(httpx.MockTransport(handle))
