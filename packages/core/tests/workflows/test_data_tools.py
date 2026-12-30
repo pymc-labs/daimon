@@ -265,9 +265,7 @@ async def test_an_action_reads_company_data_with_the_workflows_own_agent(
     them, so the workspace's default agent does not do."""
     world, env = await _world(db_session, _READ, defaults=None)
     errors = [p.message for p in (await _validated(env, world)).errors]
-    assert errors == ["Set the workflow's default agent, which Get item is used with"], (
-        "it says why"
-    )
+    assert errors == ["Set defaults.agent, the agent that Get item is used with"], "it says why"
 
 
 async def test_a_poll_cannot_call_a_data_tool(db_session: AsyncSession) -> None:

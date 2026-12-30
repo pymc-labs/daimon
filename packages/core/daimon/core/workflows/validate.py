@@ -781,7 +781,7 @@ def _check_action(
             report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
     elif agent is None and node.tool in data_tools(catalog):
         # The version keeps a named agent's tools, which each read is checked by.
-        message = f"Set the workflow's default agent, which {tool_label(node.tool)} is used with"
+        message = f"Set defaults.agent, the agent that {tool_label(node.tool)} is used with"
         report.error("no_agent", message, node_id)
     elif catalog is not None and agent is not None and agent not in catalog.agents:
         report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
