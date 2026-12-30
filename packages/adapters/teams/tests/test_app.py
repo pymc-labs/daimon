@@ -564,7 +564,6 @@ async def test_the_controls_follow_the_sweep_or_its_time_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Finished, failed or overdue, the sweep is followed by the controls; never cut short."""
-    monkeypatch.setattr(app_module, "CONTROLS_WAIT_S", 0.05)
     events: list[str] = []
     lifecycle: Any = SimpleNamespace(
         release_controls=AsyncMock(side_effect=lambda: events.append("controls"))
@@ -580,11 +579,12 @@ async def test_the_controls_follow_the_sweep_or_its_time_limit(
         task = asyncio.create_task(sweep(outcome, delay))
         await app_module._controls_after(task, lifecycle)
     slow = asyncio.create_task(sweep("late", 0.1))
-    await app_module._controls_after(slow, lifecycle)
+    with monkeypatch.context() as overdue_sweep:
+        overdue_sweep.setattr(app_module, "CONTROLS_WAIT_S", 0.05)
+        await app_module._controls_after(slow, lifecycle)
     await slow
     assert events == ["swept", "controls", "failed", "controls", "controls", "late"]
 
-    monkeypatch.setattr(app_module, "CONTROLS_WAIT_S", 30.0)
     stuck = asyncio.create_task(sweep("never", 3600))
     waiting = asyncio.create_task(app_module._controls_after(stuck, lifecycle))
     await asyncio.sleep(0)

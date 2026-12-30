@@ -190,24 +190,22 @@ async def test_concurrent_turns_create_only_one_channel_webhook() -> None:
     channel.send.assert_awaited_once_with(content="-# Writer\ntwo")
 
 
-async def test_pending_create_does_not_make_later_posts_wait(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_pending_create_does_not_make_later_posts_wait() -> None:
     client, channel, hook = _world()
+    started = asyncio.Event()
     release = asyncio.Event()
 
     async def create(*, name: str) -> MagicMock:
+        started.set()
         await release.wait()
         return hook
 
     channel.create_webhook = AsyncMock(side_effect=create)
-    monkeypatch.setattr(post_transport, "_CREATE_WAIT_SECONDS", 0.2)
     first = DiscordPostTransport(client, channel, name="Research", avatar_url=None, builtin=False)
     later = DiscordPostTransport(client, channel, name="Writer", avatar_url=None, builtin=False)
     first_post = asyncio.create_task(first.send(content="first"))
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    await asyncio.wait_for(later.send(content="second"), 0.05)
+    await asyncio.wait_for(started.wait(), 5)  # sleep-ok: bound a failed start
+    await asyncio.wait_for(later.send(content="second"), 5)  # sleep-ok: bound a blocked send
     channel.send.assert_awaited_once_with(content="-# Writer\nsecond")
     release.set()
     await first_post
@@ -277,9 +275,10 @@ async def test_create_429_falls_back_within_budget_and_respects_cooldown(
         return hook
 
     channel.create_webhook = AsyncMock(side_effect=create)
-    monkeypatch.setattr(post_transport, "_CREATE_WAIT_SECONDS", 0.01)
     transport = _discord_post_transport(client, channel)
-    await transport.send(content="first")
+    with monkeypatch.context() as first_send:
+        first_send.setattr(post_transport, "_CREATE_WAIT_SECONDS", 0.01)
+        await transport.send(content="first")
     channel.send.assert_awaited_once_with(content="-# Research\nfirst")
     release.set()
     await post_transport._creation_tasks[channel.id]  # pyright: ignore[reportPrivateUsage]
@@ -370,22 +369,20 @@ async def test_webhook_limit_is_cached_across_turns() -> None:
     client.http.channel_webhooks.assert_awaited_once()
 
 
-async def test_cached_edit_does_not_wait_for_pending_create(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_cached_edit_does_not_wait_for_pending_create() -> None:
     client, channel, hook = _world()
+    started = asyncio.Event()
     release = asyncio.Event()
 
     async def create(*, name: str) -> MagicMock:
+        started.set()
         await release.wait()
         return hook
 
     channel.create_webhook = AsyncMock(side_effect=create)
-    monkeypatch.setattr(post_transport, "_CREATE_WAIT_SECONDS", 0.2)
     transport = _discord_post_transport(client, channel)
     post = asyncio.create_task(transport.send(content="first"))
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
+    await asyncio.wait_for(started.wait(), 5)  # sleep-ok: bound a failed start
     known = MagicMock(spec=discord.Webhook)
     known.id = 31
     known.edit_message = AsyncMock(return_value=MagicMock(spec=discord.Message))
@@ -394,7 +391,7 @@ async def test_cached_edit_does_not_wait_for_pending_create(
     message.webhook_id = known.id
     message.application_id = client.application_id
     message.id = 40
-    await asyncio.wait_for(transport.edit(message, content="updated"), 0.05)
+    await asyncio.wait_for(transport.edit(message, content="updated"), 5)  # sleep-ok: bound an edit
     known.edit_message.assert_awaited_once_with(40, content="updated")
     release.set()
     await post
