@@ -1,6 +1,6 @@
 # Lead intake
 
-Lead intake records project enquiries from Gmail or an explicit Discord request to register a lead. It is an optional workflow. The `lead-intake` skill helps classify messages and prepare a dossier. Daimon keeps reply text as a labelled draft in the lead's private Discord thread. It does not provide a public form or send email.
+Lead intake optionally records project enquiries from Gmail or an explicit Discord request. The `lead-intake` skill helps classify messages and prepare a dossier. Daimon keeps reply text as a labelled draft in the lead's private Discord thread. It does not provide a public form or send email.
 
 ## Operator setup
 
@@ -111,9 +111,11 @@ A later message from an address already associated with a lead still on record j
 
 When `--deals-from-posts` is on, intake waits for the deal associated with the Discord post and does not create one itself. An uncertain CRM write remains pending until recovery finds the remote result. An uncertain Discord post is checked against channel history or resolved by a person; Daimon does not blindly post it again.
 
-The tools `lead_intake_submit` and `lead_intake_resume` record and recover work. `lead_intake_resolve` records an authorized person's evidence and exact CRM selections before resuming. `lead_intake_get`, `lead_intake_list` and `lead_intake_health` provide private readback. Lists paginate with `after_id` and omit records the caller cannot read; health reports aggregate counts. Every submission that stores nothing receives a reason code.
+`lead_intake_submit` and `lead_intake_resume` record and recover work. `lead_intake_resolve` records an authorized person's evidence and exact CRM selections before resuming. `lead_intake_get`, `lead_intake_list` and `lead_intake_health` provide private readback. Lists paginate with `after_id` and omit unreadable records; health reports aggregate counts. Every submission that stores nothing receives a reason code.
 
-`lead_intake_decide` decides one message in a workflow step and ends that step. It has no tools beyond those needed for that message, no browser access, no memory and no other skills. Whoever publishes the workflow approves its external-mail access. The research step receives only the sender's company domain, looks it up online and stores up to five lines for the dossier.
+`lead_intake_decide` ends mail steps on Managed Agents. The run view omits plan prose, arguments, output and summary; its reason stays in the intake record. The model reads mail; provider logs and later error reports are outside this limit. Other providers and self-hosted harnesses stop the step before reading mail. Both `lead_intake_read_source` and `lead_intake_decide` return the same fixed sentence for malformed arguments to every caller, preventing quoted mail content.
+
+Research stores up to five dossier lines.
 
 ## When intake needs a person
 

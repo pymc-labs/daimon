@@ -45,18 +45,23 @@ import ast
 import bisect
 import contextvars
 import copy
+import datetime as dt
 import json
 import logging
+import math
 import re
 import sys
 import traceback
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Iterable, Mapping
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 import regex
 import sentry_sdk
 import structlog
+from daimon.core.content_free_logs import WITHHELD, diagnostic_value, is_marked
 from daimon.core.release import current_release
 from sentry_sdk.scrubber import DEFAULT_DENYLIST, EventScrubber
 
@@ -778,6 +783,8 @@ def _scrub_event(event: Event, hint: Hint) -> Event | None:
     A scrubber bug must neither drop the error report nor let the original
     through, so any failure falls back to type names and a fixed message.
     """
+    if is_marked():
+        return _stripped_event(event, message=WITHHELD, hint=hint)
     reset = _event_text_budget.set(_EVENT_TEXT_BUDGET)
     try:
         return _scrub_event_fields(event, hint)
@@ -787,26 +794,93 @@ def _scrub_event(event: Event, hint: Hint) -> Event | None:
         _event_text_budget.reset(reset)
 
 
-def _stripped_event(event: Event) -> Event:
-    stripped: dict[str, object] = {
-        key: event[key]  # pyright: ignore[reportTypedDictNotRequiredAccess]
-        for key in ("event_id", "timestamp", "level", "platform", "environment", "release", "type")
-        if key in event
-    }
+def _stripped_event(
+    event: Event, *, message: str = "[redaction failed]", hint: Hint | None = None
+) -> Event:
+    stripped: dict[str, object] = (
+        _report_metadata(event)
+        if message == WITHHELD
+        else {
+            key: event[key]  # pyright: ignore[reportTypedDictNotRequiredAccess]
+            for key in (
+                "event_id",
+                "timestamp",
+                "level",
+                "platform",
+                "environment",
+                "release",
+                "type",
+            )
+            if key in event
+        }
+    )
     exceptions = event.get("exception")
+    actual = hint.get("exc_info") if hint is not None else None
+    actual_class = (
+        actual[0].__name__
+        if isinstance(actual, tuple) and actual and isinstance(actual[0], type)
+        else WITHHELD
+    )
     if isinstance(exceptions, dict):
         values = [
             {
-                "type": str(cast("dict[str, object]", v).get("type", "Exception")),
-                "value": "[redaction failed]",
+                "type": (
+                    actual_class
+                    if message == WITHHELD
+                    else str(cast("dict[str, object]", v).get("type", "Exception"))
+                ),
+                "value": message,
             }
             for v in cast("list[object]", exceptions.get("values") or [])
             if isinstance(v, dict)
         ]
         stripped["exception"] = {"values": values}
     else:
-        stripped["message"] = "[redaction failed]"
+        stripped["message"] = message
     return cast("Event", stripped)
+
+
+_REPORT_LEVELS = frozenset({"fatal", "critical", "error", "warning", "info", "debug"})
+_REPORT_TYPES = frozenset({"check_in", "transaction"})
+_EVENT_ID = re.compile(r"[0-9a-f]{32}\Z")
+
+
+def _report_metadata(event: Event) -> dict[str, object]:
+    """Keep only SDK envelope fields with their protocol shapes or configured values.
+
+    The level and type sets mirror the SDK's Event literals. Request fields go
+    through the marked value cut elsewhere; none are copied here.
+    """
+    identifier = event.get("event_id")
+    kept: dict[str, object] = {
+        "event_id": identifier
+        if isinstance(identifier, str) and _EVENT_ID.fullmatch(identifier)
+        else uuid.uuid4().hex,
+        "platform": "python",
+        "level": event.get("level") if event.get("level") in _REPORT_LEVELS else "error",
+    }
+    raw_time: object = event.get("timestamp")
+    if isinstance(raw_time, dt.datetime):
+        moment = raw_time
+    elif isinstance(raw_time, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+        try:
+            moment = dt.datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+        except ValueError:
+            moment = dt.datetime.now(dt.UTC)
+    else:
+        moment = dt.datetime.now(dt.UTC)
+    if moment.tzinfo is None:
+        moment = dt.datetime.now(dt.UTC)
+    kept["timestamp"] = moment.astimezone(dt.UTC).isoformat().replace("+00:00", "Z")
+    kind = event.get("type")
+    if kind in _REPORT_TYPES:
+        kept["type"] = kind
+    options = sentry_sdk.get_client().options
+    for key in ("environment", "release"):
+        configured = options.get(key)
+        if configured is not None and event.get(key) == configured:
+            kept[key] = configured
+    return kept
 
 
 def _scrub_event_fields(event: Event, hint: Hint) -> Event | None:
@@ -987,6 +1061,13 @@ class JsonLineFormatter(structlog.stdlib.ProcessorFormatter):
     `_redacted_for_output` folds into the message.
     """
 
+    def format(self, record: logging.LogRecord) -> str:
+        token = _formatting_json.set(record)
+        try:
+            return super().format(record)
+        finally:
+            _formatting_json.reset(token)
+
 
 def _redacted_for_json(record: logging.LogRecord) -> logging.LogRecord:
     """A copy for a `JsonLineFormatter` handler: message and stack text
@@ -995,6 +1076,11 @@ def _redacted_for_json(record: logging.LogRecord) -> logging.LogRecord:
     _redact_record_text(out)
     if out.stack_info:
         out.stack_info = _redact_secret_text(out.stack_info)
+    if isinstance(out, _MarkedLogRecord):
+        # ProcessorFormatter assigns its final JSON to `msg` on this private
+        # copy. The factory has already cut the source record.
+        object.__setattr__(out, "__class__", logging.LogRecord)
+        object.__setattr__(out, "__dict__", dict(out.__dict__))
     return out
 
 
@@ -1015,6 +1101,163 @@ class LogRedactionFilter(logging.Filter):
 _handler_handle = logging.Handler.handle
 _handler_format = logging.Handler.format
 _installed = False
+_record_factory = logging.getLogRecordFactory()
+_formatting_json: contextvars.ContextVar[logging.LogRecord | None] = contextvars.ContextVar(
+    "content_free_formatting_json", default=None
+)
+_RECORD_CODE_FIELDS = frozenset(
+    {
+        "name",
+        "levelname",
+        "pathname",
+        "filename",
+        "module",
+        "funcName",
+        "lineno",
+        "levelno",
+        "created",
+        "msecs",
+        "relativeCreated",
+        "thread",
+        "threadName",
+        "process",
+        "processName",
+        "exc_info",
+        "exc_text",
+        "stack_info",
+        "msg",
+        "args",
+        "message",
+        "asctime",
+        "_content_free_record",
+        "error_class",
+    }
+)
+_RECORD_EXTRA_FIELDS = frozenset({"cause", "kind", "count", "backend", "model", "run_id"})
+
+
+def _safe_asctime(created: object) -> str:
+    """Use only a finite LogRecord creation time for a marked plain formatter."""
+    if (
+        not isinstance(created, (int, float))
+        or type(created) not in (int, float)
+        or not math.isfinite(created)
+        or not 0 <= created <= 253402300799
+    ):
+        return WITHHELD
+    return datetime.fromtimestamp(created, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+class _MarkedFields(dict[str, object]):
+    """`Logger.makeRecord` writes `extra` directly to `record.__dict__`."""
+
+    def __init__(self, values: dict[str, object]) -> None:
+        super().__init__()
+        for key, value in values.items():
+            super().__setitem__(key, value)
+
+    def __setitem__(self, key: str, value: object) -> None:
+        if key == "asctime":
+            super().__setitem__(key, _safe_asctime(self.get("created")))
+        elif key in {"msg", "message"}:
+            super().__setitem__(key, WITHHELD)
+        elif key == "args":
+            super().__setitem__(key, ())
+        elif key == "exc_info":
+            # ProcessorFormatter rebuilds a record with makeLogRecord. Reuse
+            # only the source record's already-cut exception, never input data.
+            source = _formatting_json.get()
+            super().__setitem__(key, source.exc_info if source is not None else None)
+        elif key in {"exc_text", "stack_info"}:
+            super().__setitem__(key, None)
+        elif key in {
+            "levelno",
+            "lineno",
+            "created",
+            "msecs",
+            "relativeCreated",
+            "thread",
+            "process",
+        }:
+            if type(value) in (int, float) and (key != "created" or key not in self):
+                super().__setitem__(key, value)
+        elif key in _RECORD_CODE_FIELDS:
+            # The factory already wrote the logger, source and level. A record
+            # reconstructed from a mapping must not replace them with mail text.
+            if key not in self:
+                super().__setitem__(key, diagnostic_value(value))
+        elif key in _RECORD_EXTRA_FIELDS:
+            super().__setitem__(key, diagnostic_value(value))
+        else:
+            super().__setitem__("withheld", WITHHELD)
+
+    def update(  # type: ignore[override]
+        self, values: Mapping[str, object] | Iterable[tuple[str, object]] = (), **kwargs: object
+    ) -> None:
+        for key, value in dict(values, **kwargs).items():
+            self[key] = value
+
+    def setdefault(self, key: str, default: object = None) -> object:
+        if key not in self:
+            self[key] = default
+        return self.get(key)
+
+
+class _MarkedLogRecord(logging.LogRecord):
+    """Keep later `extra` fields from restoring free text after the factory."""
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if self.__dict__.get("_content_free_record"):
+            if name in {"msg", "message", "asctime"}:
+                if name == "asctime":
+                    value = _safe_asctime(self.__dict__.get("created"))
+                elif _formatting_json.get() is None or not isinstance(value, str):
+                    value = WITHHELD
+            elif name == "args":
+                value = ()
+            elif name in {"exc_info", "exc_text", "stack_info"}:
+                value = None
+            elif name not in _RECORD_CODE_FIELDS:
+                value = diagnostic_value(value)
+                if name not in _RECORD_EXTRA_FIELDS:
+                    name, value = "withheld", WITHHELD
+        super().__setattr__(name, value)
+
+
+def _content_free_record_factory(*args: object, **kwargs: object) -> logging.LogRecord:
+    source = _formatting_json.get()
+    if args and args[0] is None and is_marked():
+        # makeLogRecord starts with no logger and later copies caller fields.
+        # Keep a fixed logger unless the JSON formatter supplies the real call.
+        args = (
+            source.name if source is not None else "content_free",
+            source.levelno if source is not None else args[1],
+            source.pathname if source is not None else args[2],
+            source.lineno if source is not None else args[3],
+            *args[4:],
+        )
+    record = _record_factory(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+    if not is_marked():
+        return record
+    error_class = (
+        record.exc_info[0].__name__ if record.exc_info and record.exc_info[0] is not None else None
+    )
+    record.__class__ = _MarkedLogRecord
+    record.msg = WITHHELD
+    record.args = ()
+    if error_class is not None:
+        safe_class = type(
+            error_class, (Exception,), {"__module__": "daimon.core.content_free_logs"}
+        )
+        record.exc_info = (safe_class, safe_class(WITHHELD), None)
+    else:
+        record.exc_info = None
+    record.exc_text = None
+    record.stack_info = None
+    record.error_class = error_class if error_class is not None else WITHHELD
+    record.__dict__ = _MarkedFields(record.__dict__)
+    record._content_free_record = True
+    return record
 
 
 def _redacting_format(self: logging.Handler, record: logging.LogRecord) -> str:
@@ -1131,6 +1374,7 @@ def install_log_redaction(*, formatter: logging.Formatter | None = None) -> None
     """
     global _installed
     if not _installed:
+        logging.setLogRecordFactory(_content_free_record_factory)
         logging.Handler.handle = _redacting_handle  # type: ignore[method-assign]
         logging.Handler.format = _redacting_format  # type: ignore[method-assign]
         sys.unraisablehook = _redacting_unraisablehook

@@ -133,6 +133,16 @@ class _World:
         agent = await self.client.beta.agents.create(
             name="drift-agent",
             model=_M1,
+            tools=[
+                {
+                    "type": "agent_toolset_20260401",
+                    "configs": [],
+                    "default_config": {
+                        "enabled": True,
+                        "permission_policy": {"type": "always_allow"},
+                    },
+                }
+            ],
             metadata={"daimon_tenant": str(self.tenant_id), "daimon_name": "drift-agent"},
         )
         self.ma_agent_id = agent.id
