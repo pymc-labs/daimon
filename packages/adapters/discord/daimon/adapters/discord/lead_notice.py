@@ -12,8 +12,16 @@ from daimon.adapters.discord.card import card_rows, card_view
 from daimon.core.config import DirectMessagePolicy, env_admits
 from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.lead_intake_notices import LeadNotice, SendNotice
-from daimon.core.notice_facts import fact_lines
+from daimon.core.lead_named_hold_notices import Attempt, Prepare
+from daimon.core.notice_facts import fact_lines, with_server
 from daimon.core.stores.lead_intake_notices import Outcome
+from daimon.core.stores.lead_named_holds import (
+    OUTCOME_BY_CONDITION,
+    Condition,
+)
+from daimon.core.stores.lead_named_holds import (
+    Outcome as HoldOutcome,
+)
 
 import discord
 
@@ -25,6 +33,16 @@ CanRead = Callable[[int, int, int], Awaitable[bool]]
 
 # Unknown User, Cannot send messages to this user (DMs closed or blocked).
 _UNREACHABLE = frozenset({10013, 50007})
+
+
+def _permanent_delivery_refusal(exc: discord.HTTPException) -> bool:
+    """Share the platform's final delivery failures across both notice queues."""
+    return (
+        exc.code in _UNREACHABLE
+        or exc.status == 403
+        or (exc.status == 404 and exc.code in (10003, 10004))
+        or classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member"
+    )
 
 
 def discord_lead_notifier(
@@ -63,12 +81,7 @@ def discord_lead_notifier(
             )
             return "sent"
         except discord.HTTPException as exc:
-            if (
-                exc.code in _UNREACHABLE
-                or exc.status == 403
-                or (exc.status == 404 and exc.code in (10003, 10004))  # Gone channel or server
-                or classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member"
-            ):
+            if _permanent_delivery_refusal(exc):
                 log.info("lead_intake.notice_refused", err_type=type(exc).__name__)
                 return "refused"
             log.info("lead_intake.notice_undelivered", err_type=type(exc).__name__)
@@ -78,3 +91,84 @@ def discord_lead_notifier(
             return "refused"
 
     return send
+
+
+def discord_named_hold_notifier(
+    open_dm: OpenDm,
+    is_closed: Callable[[], bool],
+    policies: Mapping[uuid.UUID, DirectMessagePolicy],
+    server_of: Callable[[str], str | None] = lambda _guild_id: None,
+) -> Prepare:
+    """Send a content-free card naming its server; a client request is not recalled."""
+
+    async def prepare(
+        tenant_id: uuid.UUID,
+        guild_id: str,
+        recipient: str,
+    ) -> Attempt | tuple[HoldOutcome, str | None]:
+        if is_closed():
+            return OUTCOME_BY_CONDITION[Condition.WORKER_STOPPING], None
+        if not env_admits(policies, tenant_id, recipient):
+            return OUTCOME_BY_CONDITION[
+                Condition.POLICY_BLOCKED
+            ], "Private message blocked by delivery policy"
+        try:
+            dm = await open_dm(int(guild_id), int(recipient))
+        except discord.HTTPException as exc:
+            if _permanent_delivery_refusal(exc):
+                return OUTCOME_BY_CONDITION[
+                    Condition.PERMANENT_FAILURE
+                ], "Discord could not deliver a private message"
+            return OUTCOME_BY_CONDITION[Condition.TEMPORARY_FAILURE], None
+        except (LookupError, ValueError):
+            return OUTCOME_BY_CONDITION[Condition.PERMANENT_FAILURE], "Recipient is unavailable"
+
+        async def attempt(
+            url: str, nonce: str, should_stop: Callable[[], bool]
+        ) -> tuple[HoldOutcome, str | None]:
+            if not env_admits(policies, tenant_id, recipient):
+                return (
+                    OUTCOME_BY_CONDITION[Condition.POLICY_BLOCKED],
+                    "Private message blocked by delivery policy",
+                )
+            try:
+                text = with_server(
+                    "A mail in the shared inbox needs you.\n"
+                    "Open it in Gmail and act on it; Daimon leaves it unread.",
+                    server_of(guild_id),
+                )
+                view = card_view(
+                    text,
+                    controls=card_rows(
+                        [
+                            discord.ui.Button[discord.ui.LayoutView](
+                                label="Open it in Gmail", url=url
+                            )
+                        ]
+                    ),
+                )
+                allowed_mentions = discord.AllowedMentions.none()
+                # This is the last synchronous step before handing the request
+                # to the client. A request already handed off is not recalled.
+                if should_stop():
+                    return OUTCOME_BY_CONDITION[Condition.WORKER_STOPPING], None
+                await dm.send(
+                    view=view,
+                    allowed_mentions=allowed_mentions,
+                    nonce=nonce,
+                )
+                return OUTCOME_BY_CONDITION[Condition.DELIVERED], None
+            except discord.HTTPException as exc:
+                if _permanent_delivery_refusal(exc):
+                    return OUTCOME_BY_CONDITION[
+                        Condition.PERMANENT_FAILURE
+                    ], "Discord could not deliver a private message"
+                return OUTCOME_BY_CONDITION[Condition.TEMPORARY_FAILURE], None
+            except discord.RateLimited:
+                return OUTCOME_BY_CONDITION[Condition.TEMPORARY_FAILURE], None
+            except (LookupError, ValueError):
+                return OUTCOME_BY_CONDITION[Condition.PERMANENT_FAILURE], "Recipient is unavailable"
+
+        return attempt
+
+    return prepare

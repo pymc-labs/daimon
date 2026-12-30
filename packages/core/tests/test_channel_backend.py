@@ -21,7 +21,7 @@ from daimon.core.channel_backend import (
 from daimon.core.config import TurnSettings
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.stores.domain import TenantRow
-from daimon.core.turn.admission import Admission
+from daimon.core.turn.admission import Admission, admission_channel_pin
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.notices import RefusalNouns, admission_refusal_text
@@ -40,7 +40,10 @@ from mux.contracts.ids import ChannelRef
 from mux.errors import InvalidConfig
 from mux.profiles.gemini import OPT_IN_MODELS
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from .sql_read_assertions import assert_read_only_selects
 
 _NOW = datetime(2026, 10, 9, tzinfo=UTC)
 
@@ -132,6 +135,53 @@ async def test_set_and_clear_write_immutable_revisions(db_session: AsyncSession)
         await set_channel_backend(
             db_session, channel, BackendConfig(backend="openai", profile="openai.nope", model="m")
         )
+
+
+@pytest.mark.parametrize(
+    "state,selection_enabled,expected_local",
+    [
+        ("off", False, None),
+        ("pinned", True, 1),
+        ("cleared", True, None),
+        ("cleared", False, 2),
+    ],
+)
+async def test_admission_channel_pin_reads_only_its_live_scope(
+    db_session: AsyncSession, state: str, selection_enabled: bool, expected_local: int | None
+) -> None:
+    tenant = await make_tenant(db_session)
+    channel = channel_ref(tenant.id, "discord", "chan-1")
+    if state != "off":
+        await set_channel_backend(db_session, channel, BackendConfig())
+    if state == "cleared":
+        await clear_channel_backend(db_session, channel)
+    await db_session.commit()
+    statements: list[str] = []
+
+    def capture(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        statements.append(statement)
+
+    bind = db_session.sync_session.get_bind()
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        revision, shared = await admission_channel_pin(
+            db_session, None if state == "off" else channel, selection_enabled=selection_enabled
+        )
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+    assert (None if revision is None else revision.local, shared) == (expected_local, False)
+    if state == "off":
+        assert statements == []
+    else:
+        assert_read_only_selects(statements)
+    assert not db_session.new and not db_session.dirty and not db_session.deleted
 
 
 def _opt_in(model: str) -> BackendConfig:

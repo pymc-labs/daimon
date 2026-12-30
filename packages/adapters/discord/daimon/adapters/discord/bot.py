@@ -77,7 +77,7 @@ from daimon.adapters.discord.gating import (
     is_plain_text_mention_candidate,
     should_process_message,
 )
-from daimon.adapters.discord.lead_notice import discord_lead_notifier
+from daimon.adapters.discord.lead_notice import discord_lead_notifier, discord_named_hold_notifier
 from daimon.adapters.discord.lifecycle import (
     DiscordTurnLifecycle,
     drain_retained_card_tasks,
@@ -203,6 +203,7 @@ from daimon.core.github_connect_delivery import run_connect_notice_poller
 from daimon.core.github_credentials import build_multifernet, decrypt_token
 from daimon.core.github_request_expiry import run_request_expiry_poller
 from daimon.core.lead_intake_notices import run_lead_notice_poller
+from daimon.core.lead_named_hold_notices import poll_interval, run_named_hold_poller
 from daimon.core.ma import ORPHAN_INTERRUPT_TIMEOUT_S, interrupt_orphaned_session
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
@@ -393,8 +394,8 @@ THREAD_OPEN_FAILED_NOTICE = "Couldn't open a thread. @mention Daimon again."
 _DRAIN_GRACE_S: float = 60.0
 _DRAIN_CLEANUP_S: float = 5.0
 _DRAIN_CARD_EDITS_S: float = 5.0
-#: Budget-limit DMs still sending at drain end. Grace 60 s + 10 + 5 + 5 stays
-#: under the worker's 90 s stop grace, so close() runs before Docker kills.
+#: Budget-limit DMs and the named-hold poller share this wait. The maximum
+#: drain is 60 + 10 + 5 + 5 = 80 s, below Docker's 90 s stop grace.
 _DRAIN_NOTICES_S: float = 10.0
 
 # Bounded concurrency for the on_ready re-seed sweep. Each tenant reconcile
@@ -1045,6 +1046,8 @@ class DaimonBot(commands.Bot):
         self._refused_guild_ids: set[int] = set()
         # Track spawned background tasks so they aren't GC'd; discard on done.
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._named_hold_poller_task: asyncio.Task[None] | None = None
+        self._named_hold_stop = asyncio.Event()
         self._output_sweeps: dict[str, asyncio.Task[None]] = {}
         self._delivery_notice_thread_ids: set[int] = set()
         # Oversize outputs stay listed; each is announced once, not every sweep.
@@ -1423,6 +1426,7 @@ class DaimonBot(commands.Bot):
             self._room_write_recovery_task.cancel()
 
     async def close(self) -> None:
+        self._named_hold_stop.set()
         self._write_cards_closed = True
         self._stop_write_card_refreshes()
         await super().close()
@@ -1439,6 +1443,7 @@ class DaimonBot(commands.Bot):
         recovery, not abandoned: see `docs/architecture.md`.
         """
         self.draining = True
+        self._named_hold_stop.set()
         self._stop_write_card_refreshes()
         # Held direct messages are answered now, inside the grace window.
         self.dispatch("drain")
@@ -1467,9 +1472,14 @@ class DaimonBot(commands.Bot):
         )
         # Before close(): it closes the HTTP session a notice still DMs through.
         notices = asyncio.ensure_future(drain_budget_notices())
-        _, late = await asyncio.wait({notices}, timeout=_DRAIN_NOTICES_S)
-        if late:
+        notice_tasks = {notices}
+        if self._named_hold_poller_task is not None:
+            notice_tasks.add(self._named_hold_poller_task)
+        _, late = await asyncio.wait(notice_tasks, timeout=_DRAIN_NOTICES_S)
+        if notices in late:
             log.warning("discord.drain_notices_timed_out", budget_s=_DRAIN_NOTICES_S)
+        if self._named_hold_poller_task in late:
+            log.warning("discord.drain_named_holds_pending", budget_s=_DRAIN_NOTICES_S)
         # Cancellation phase. Grant no further slot first, so releasing a
         # cancelled turn's slot cannot start a queued one this snapshot missed.
         # Cancelled turns leave their provider sessions recoverable: the thread
@@ -1618,6 +1628,24 @@ class DaimonBot(commands.Bot):
                             lambda guild_id: server_name(self, guild_id),
                         ),
                         should_stop=lambda: self.draining or self.is_closed(),
+                    )
+                )
+                self._named_hold_poller_task = self._spawn(
+                    run_named_hold_poller(
+                        self.runtime.sessionmaker,
+                        self.runtime.turn_deps.fernet,
+                        discord_named_hold_notifier(
+                            self.open_member_dm,
+                            self.is_closed,
+                            self.runtime.settings.direct_message_policies,
+                            lambda guild_id: server_name(self, guild_id),
+                        ),
+                        should_stop=lambda: self.draining or self.is_closed(),
+                        stop_event=self._named_hold_stop,
+                        interval_s=poll_interval(self.runtime.settings.named_hold_retry_seconds),
+                        retry_after=timedelta(
+                            seconds=self.runtime.settings.named_hold_retry_seconds
+                        ),
                     )
                 )
             if (

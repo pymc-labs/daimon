@@ -851,6 +851,26 @@ def _name_backend(revision: ConfigRevision | None) -> None:
         observation.backend = backend_label(revision)
 
 
+async def admission_channel_pin(
+    session: AsyncSession, channel: ChannelRef | None, *, selection_enabled: bool
+) -> tuple[ConfigRevision | None, bool]:
+    """Read the place's pin and sharing history as admission sees them."""
+    backend_revision, backend_ever_shared = (
+        await current_backend_and_sharing(session, channel)
+        if channel is not None
+        else (None, False)
+    )
+    if (
+        selection_enabled
+        and channel is not None
+        and backend_revision is not None
+        and await mux_state.config_origin(session, channel, backend_revision.local)
+        == "channel_clear"
+    ):
+        backend_revision = None
+    return backend_revision, backend_ever_shared
+
+
 def _refuse_managed_fallback(
     *, daimon_record: bool, revision: AgentBackendRevision | ConfigRevision | None
 ) -> None:
@@ -1465,22 +1485,11 @@ async def _admit_gates(
         # Feature-disabled turns retain the existing channel read and skip all
         # agent preference, materialization and thread-pinning work.
         channel = channel_ref(tenant_id, platform, channel_id) if deps.channel_backends else None
-        backend_revision, backend_ever_shared = (
-            await current_backend_and_sharing(session, channel)
-            if channel is not None
-            else (None, False)
+        selection_enabled = deps.backend_selection_enabled
+        backend_revision, backend_ever_shared = await admission_channel_pin(
+            session, channel, selection_enabled=selection_enabled
         )
         configured_channel = backend_revision is not None
-        selection_enabled = deps.backend_selection_enabled
-        if (
-            selection_enabled
-            and channel is not None
-            and backend_revision is not None
-            and await mux_state.config_origin(session, channel, backend_revision.local)
-            == "channel_clear"
-        ):
-            backend_revision = None
-            configured_channel = False
         backend_revision_origin: Literal["channel", "agent"] | None = (
             "channel" if configured_channel else None
         )

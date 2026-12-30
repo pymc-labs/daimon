@@ -1,5 +1,6 @@
 """Deployment operator configuration for native tenant lead intake."""
 
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID
@@ -12,6 +13,7 @@ from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import IntakeConfig, IntakePolicy, IntakeRoute
 from daimon.core.mcp_auth import read_private_credential_bytes
 from daimon.core.stores.lead_intake import IntakeStore
+from daimon.core.stores.lead_named_holds import issues as named_hold_issues
 from pydantic import TypeAdapter
 from rich.console import Console
 
@@ -173,6 +175,27 @@ def policy(
             console.print(f"Route {each.name}: channel {each.channel_id}, tags {tagged}")
 
     run_cli(run(), console=console)
+
+
+@leads_app.command("held-issues")
+def held_issues(tenant_id: UUID) -> None:
+    """Show failed private deliveries to the operator who may run leads policy."""
+    settings = load_settings()
+    console = Console(highlight=False)
+
+    async def run() -> None:
+        async with build_runtime(settings) as runtime:
+            rows = await named_hold_issues(runtime.sessionmaker, tenant_id)
+        for kind, at, person, reason in rows:
+            console.print(_held_issue_line(kind, at, person, reason))
+        if not rows:
+            console.print("No failed private deliveries.")
+
+    run_cli(run(), console=console)
+
+
+def _held_issue_line(kind: str, at: datetime, person: str, reason: str) -> str:
+    return f"{kind} | {at.isoformat()} | {person} | {reason}"
 
 
 def _route(spec: str) -> IntakeRoute:
