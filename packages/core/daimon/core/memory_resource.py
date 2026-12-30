@@ -39,7 +39,9 @@ from anthropic.types.beta.beta_managed_agents_memory_store_resource_param import
     BetaManagedAgentsMemoryStoreResourceParam,
 )
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.config import Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
+from daimon.core.features.deployment import MemoryKind, memory_creation_locked_off
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_memory_store, create_memory_store, delete_memory_store
 from daimon.core.stores import selfhosted_memory
@@ -172,20 +174,25 @@ async def _ensure_store(
     scope: Scope,
     read_binding: Callable[[AsyncSession], Awaitable[str | None]],
     insert_binding: Callable[[AsyncSession, str], Awaitable[str]],
+    kind: MemoryKind,
+    settings: Settings | None = None,
     name: str,
     description: str,
     metadata: dict[str, str],
-) -> str:
+) -> str | None:
     """The bound store id, creating the store and its binding on first use.
 
-    Warm path: one DB read, zero API calls. Cold path: one
-    memory_stores.create + race-safe insert; on a lost race the just-created
-    orphan store is deleted and the winner's id is used.
+    Warm path: one DB read, zero API calls, even while creation is locked off.
+    Cold path: a deployment lock returns no store; otherwise one create and
+    race-safe insert. On a lost race the orphan is deleted and the winner's id used.
     """
     async with session_factory() as session:
         store_id = await read_binding(session)
     if store_id is not None:
         return store_id
+
+    if memory_creation_locked_off(kind, settings):
+        return None
 
     created = await create_memory_store(
         anthropic,
@@ -271,7 +278,8 @@ async def ensure_memory_store_and_mount(
     personal_mounted: bool = False,
     shared_memory_read_only: bool = False,
     expected_memory_store_id: str | None = None,
-) -> BetaManagedAgentsMemoryStoreResourceParam:
+    settings: Settings | None = None,
+) -> BetaManagedAgentsMemoryStoreResourceParam | None:
     """Return the shared memory-store session resource, provisioning on first use.
 
     `read_only` applies to the whole conversation. `shared_memory_read_only` applies
@@ -280,6 +288,7 @@ async def ensure_memory_store_and_mount(
     and frozen at session creation, so a wording change reaches only new
     sessions and never makes a live one read as drifted.
     An expected ID requires that exact warm binding, without provisioning.
+    A locked-off cold path returns None.
     """
 
     async def read(session: AsyncSession) -> str | None:
@@ -301,6 +310,8 @@ async def ensure_memory_store_and_mount(
         scope=resource_scope(tenant_id=str(tenant_id)),
         read_binding=read,
         insert_binding=insert,
+        kind="shared",
+        settings=settings,
         name=f"daimon {agent_name} {tenant_id}",
         description=_STORE_DESCRIPTION.format(agent_name=agent_name),
         metadata={
@@ -308,6 +319,8 @@ async def ensure_memory_store_and_mount(
             MA_METADATA_KEY_AGENT: str(agent_id),
         },
     )
+    if store_id is None:
+        return None
     return memory_mount(
         store_id,
         read_only=read_only,
@@ -325,7 +338,8 @@ async def ensure_personal_memory_store_and_mount(
     account_id: uuid.UUID,
     agent_name: str,
     read_only: bool = False,
-) -> BetaManagedAgentsMemoryStoreResourceParam:
+    settings: Settings | None = None,
+) -> BetaManagedAgentsMemoryStoreResourceParam | None:
     """Return the caller's personal memory-store session resource, provisioning on first use.
 
     The store is named `personal <account id>`, so it mounts at
@@ -354,6 +368,8 @@ async def ensure_personal_memory_store_and_mount(
         scope=resource_scope(tenant_id=str(tenant_id)),
         read_binding=read,
         insert_binding=insert,
+        kind="personal",
+        settings=settings,
         name=f"personal {account_id}",
         description=_PERSONAL_STORE_DESCRIPTION.format(agent_name=agent_name),
         metadata={
@@ -362,6 +378,8 @@ async def ensure_personal_memory_store_and_mount(
             MA_METADATA_KEY_ACCOUNT: str(account_id),
         },
     )
+    if store_id is None:
+        return None
     return {
         "type": "memory_store",
         "memory_store_id": store_id,
@@ -382,7 +400,8 @@ async def ensure_channel_memory_store_and_mount(
     channel_id: str,
     agent_name: str,
     read_only: bool = False,
-) -> BetaManagedAgentsMemoryStoreResourceParam:
+    settings: Settings | None = None,
+) -> BetaManagedAgentsMemoryStoreResourceParam | None:
     """Return a held channel's memory-store session resource, provisioning on first use.
 
     The only memory a held session mounts. `channel_id` is the parent channel,
@@ -415,6 +434,8 @@ async def ensure_channel_memory_store_and_mount(
         scope=resource_scope(tenant_id=str(tenant_id)),
         read_binding=read,
         insert_binding=insert,
+        kind="channel",
+        settings=settings,
         name=f"channel {platform} {channel_id[:64]}",
         description=_CHANNEL_STORE_DESCRIPTION.format(agent_name=agent_name),
         metadata={
@@ -424,6 +445,8 @@ async def ensure_channel_memory_store_and_mount(
             MA_METADATA_KEY_CHANNEL: channel_id[:256],
         },
     )
+    if store_id is None:
+        return None
     return {
         "type": "memory_store",
         "memory_store_id": store_id,

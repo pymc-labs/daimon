@@ -63,6 +63,10 @@ AGENT_MCP_CAP: int = 20
 # The byte cap on a single key/token value entered through a private form.
 MAX_SECRET_VALUE_BYTES: Final[int] = 4096
 
+# The hosted provider drops saved runs after 55 days; leave a five-day margin
+# before closing an unresolved delete as left to its retention.
+PENDING_DELETE_RETENTION_DAYS_DEFAULT: Final[int] = 60
+
 # How many times the SDK retries a request before giving up. The SDK's own
 # default is 2, which retries a 429 twice honouring `retry-after` and then
 # raises. That is enough for a burst and not enough for a sustained overage:

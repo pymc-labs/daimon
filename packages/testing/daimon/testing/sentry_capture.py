@@ -22,8 +22,10 @@ class CapturingTransport(Transport):
     def __init__(self) -> None:
         super().__init__()
         self.payloads: list[object] = []
+        self.envelopes: list[bytes] = []
 
     def capture_envelope(self, envelope: Envelope) -> None:
+        self.envelopes.append(envelope.serialize())
         for item in envelope.items:
             self.payloads.append(
                 item.payload.json if item.payload.json is not None else item.payload.bytes

@@ -18,16 +18,17 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.discord_membership import DiscordRestMembershipResolver
-from daimon.core.mcp_auth import mint_operator_mcp_token
+from daimon.core.lead_intake_execution import WorkflowExecution
+from daimon.core.mcp_auth import mint_agent_mcp_token, mint_operator_mcp_token
 from daimon.core.membership import Membership
 from daimon.core.operator_tokens import OperatorScope
 from daimon.core.stores import away as away_store
-from daimon.testing.asgi import call_mcp_tool
+from daimon.testing.asgi import call_mcp_tool, mcp_session
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 
-from ..harness import seed_server_admin
+from ..harness import registered_account_token, seed_server_admin
 
 SECRET = "a" * 32
 
@@ -233,4 +234,41 @@ async def test_a_token_whose_person_is_no_longer_an_admin_changes_nothing(
     refused, text = await _push(app, token, "cal", [_status("1")])
 
     assert refused and "requires a server admin" in text, text
+    assert await _away(committing_sessionmaker, tenant_id, "1") == {}
+
+
+@pytest.mark.parametrize("caller", ["panel", "agent key", "action step"])
+async def test_only_a_running_action_step_or_an_operator_token_reaches_the_tool(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], app: Starlette, caller: str
+) -> None:
+    """An admin's own panel or key is never shown the tool. An Action credential
+    is, and then meets the gate that lets only its running step's tool through."""
+    async with committing_sessionmaker.begin() as session:
+        tenant_id, account_id = await seed_server_admin(session)
+    if caller == "panel":
+        token = await registered_account_token(committing_sessionmaker, account_id=account_id)
+    else:
+        step = caller == "action step"
+        async with committing_sessionmaker.begin() as session:
+            token = await mint_agent_mcp_token(
+                session,
+                account_id=account_id,
+                tenant_id=tenant_id,
+                agent_id=uuid.uuid4(),
+                label="k",
+                secret=SECRET.encode(),
+                now=NOW,
+                ttl_days=900 / 86400,  # pyright: ignore[reportArgumentType]
+                chat_execution=step,
+                surface="provider_turn" if step else None,
+                workflow_execution=WorkflowExecution(uuid.uuid4(), uuid.uuid4()) if step else None,
+                action_step=step,
+            )
+
+    listed = await mcp_session(app, token=token, method="tools/list")
+    names = {t["name"] for t in listed["result"]["tools"]}  # type: ignore[index]
+    assert ("replace_away_statuses" in names) is (caller == "action step"), names
+    refused, text = await _push(app, token, "cal", [_status("1")])
+    assert refused, text
+    assert ("Unknown tool" in text) is (caller != "action step"), text
     assert await _away(committing_sessionmaker, tenant_id, "1") == {}

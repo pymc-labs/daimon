@@ -2817,6 +2817,7 @@ async def test_start_turn_returns_the_accepted_events_boundary(
         "private_dm_id",
         "shared_memory_read_only",
         "mcp_settings",
+        "settings",
         "account_id",
         "tenant_id",
         "agent_uuid",
@@ -2843,6 +2844,7 @@ async def test_start_turn_returns_the_accepted_events_boundary(
         "legacy_memory_servers",
     }, f"the non-bundle path must keep passing its full argument set; got {sorted(call_kwargs)!r}"
     assert call_kwargs["app_session_unmapped"] is True
+    assert call_kwargs["settings"] is runtime.settings
     assert call_kwargs["personal_memory"] is False, (
         "an agent key is the agent, not a verified person: shared memory only"
     )

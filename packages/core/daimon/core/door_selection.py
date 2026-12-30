@@ -73,7 +73,7 @@ CallWhere = Literal[
 ]
 """Where a connection is used: a private chat or a room (`hosted`, `hosted_room`: with an agent
 another provider runs, which changes nothing there), a routine's run (`own_run`: a private job's,
-with its proof) or a workflow's test run, an agent step of a workflow's live run, a
+with its proof), a workflow's test run or its Action, an agent step of a workflow's live run, a
 conversation with an agent asked from an app, or a person's own app."""
 ToolFit = Literal["runs", "prepared", "in_chat", "no"]
 """`prepared`: listed, for its inputs, though only the tools that prepare a change start it.
@@ -554,6 +554,13 @@ def receiver_record_allowed(agent: BetaManagedAgentsAgent, *, provider: str) -> 
     return saved in OWNED_PROVIDERS and agent.id.startswith(
         "sh_agent_" if saved == LOOP.provider else "dm_agent_"
     )
+
+
+def record_provider(agent: BetaManagedAgentsAgent) -> str:
+    """The provider that runs a saved agent, as its record says."""
+    if not agent.id.startswith(DAIMON_ID_PREFIXES):
+        return MANAGED_AGENTS.provider
+    return str((agent.model.model_extra or {}).get("provider"))
 
 
 def relays_allow_receivers(settings: Settings, server_urls: Iterable[str]) -> bool:

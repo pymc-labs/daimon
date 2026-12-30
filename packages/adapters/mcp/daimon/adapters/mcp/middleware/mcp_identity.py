@@ -724,6 +724,10 @@ class IdentityMiddleware(Middleware):
             return await self._resolve_operator(context, call_next, identity)
         if is_admin:
             await enable_components(fastmcp_ctx, tags={"admin"})
+        if identity.action_step:
+            # The one non-operator caller of the away push: an admin's Action step. The tool
+            # checks that the person is an admin now; the credential itself never says so.
+            await enable_components(fastmcp_ctx, tags={scope_tag("away:write")})
         # Enable the caller's platform tag (deny-by-default baselines live in
         # server.py). A CLI token's platform="cli" matches no baseline tag,
         # so this enable is a no-op for CLI — the intended outcome: CLI loses

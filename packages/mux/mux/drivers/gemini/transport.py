@@ -109,6 +109,14 @@ class EnvironmentTransport(Protocol):
 
 
 @runtime_checkable
+class DeleteTransport(Protocol):
+    """The two provider objects that a cleanup scan can delete by saved id."""
+
+    async def delete_interaction(self, interaction_id: str) -> None: ...
+    async def delete_environment(self, environment_id: str) -> None: ...
+
+
+@runtime_checkable
 class SelfHostedTransport(Protocol):
     """A self-hosted environment: the provider runs the agent, a worker of ours its tools."""
 
@@ -1012,6 +1020,17 @@ class SDKTransport:
         await provider_call(
             self._raw.delete(
                 self._environment_path(environment_id),
+                cast_to=httpx.Response,
+                options={"headers": {"Api-Revision": API_REVISION}},
+            )
+        )
+
+    async def delete_interaction(self, interaction_id: str) -> None:
+        if not interaction_id or interaction_id in (".", ".."):
+            raise ValueError("a stored run id is required")
+        await provider_call(
+            self._raw.delete(
+                f"/{self._raw.api_version}/interactions/{quote(interaction_id, safe='')}",
                 cast_to=httpx.Response,
                 options={"headers": {"Api-Revision": API_REVISION}},
             )

@@ -100,7 +100,9 @@ from daimon.core.stores.turn_origins import get_session_origin
 from daimon.core.workflows import step_tools
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
-from pydantic import Field, WithJsonSchema
+from fastmcp.tools.base import ToolResult
+from fastmcp.tools.function_tool import FunctionTool
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, WithJsonSchema
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger()
@@ -917,6 +919,58 @@ def _step_draft_schema() -> dict[str, object]:
 
 #: The draft a workflow's step decides, as the model sees it: it names no mail.
 StepDraft = Annotated[Any, WithJsonSchema(_step_draft_schema())]
+StepKey = Annotated[Any, WithJsonSchema({"type": "string", "format": "uuid"})]
+MailKey = Annotated[Any, WithJsonSchema({"type": "string"})]
+OptionalStepKey = Annotated[
+    Any, WithJsonSchema({"anyOf": [{"type": "string", "format": "uuid"}, {"type": "null"}]})
+]
+OptionalMailKey = Annotated[Any, WithJsonSchema({"anyOf": [{"type": "string"}, {"type": "null"}]})]
+
+
+class _ReadSourceArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    message_id: str = ""
+    step: UUID | None = None
+    mail: str | None = None
+
+
+class _DecideArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    step: UUID
+    mail: str
+    draft: Any
+    read: str = ""
+
+
+def _mail_args[T: BaseModel](model: type[T], raw: dict[str, object]) -> T:
+    try:
+        parsed = model.model_validate(raw)
+    except ValidationError:
+        parsed = None
+    if parsed is None:
+        raise ToolError("The mail tool arguments are invalid.")
+    return parsed
+
+
+class _GuardedMailTool(FunctionTool):
+    """Validate the raw argument object once, before FastMCP's callable adapter sees it.
+
+    The published schema still comes from the original function. The adapter only
+    receives the guarded model's known fields, so its errors cannot quote an
+    unexpected key, a missing-field input object, or a malformed raw value.
+    """
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        model = {
+            "lead_intake_read_source": _ReadSourceArgs,
+            "lead_intake_decide": _DecideArgs,
+        }.get(self.name)
+        if model is None:
+            raise ToolError("The mail tool is not registered.")
+        checked = _mail_args(model, arguments)
+        return await super().run(checked.model_dump(mode="python"))
 
 
 def _step_draft(raw: object) -> object:
@@ -977,9 +1031,11 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 "mailbox_scan": await intake.service.scan(),
             }
 
-    @mcp.tool(tags={"discord"})
     async def lead_intake_read_source(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context, message_id: str = "", step: UUID | None = None, mail: str | None = None
+        ctx: Context,
+        message_id: MailKey = "",
+        step: OptionalStepKey = None,
+        mail: OptionalMailKey = None,
     ) -> VerifiedSource:
         """Read original Gmail text and attachment names and kinds for a discovered message.
 
@@ -992,6 +1048,10 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         credentials never enter the result. Does not post, archive or change CRM.
         Readers are those of the sales channel configured now.
         """
+        checked = _mail_args(
+            _ReadSourceArgs, {"message_id": message_id, "step": step, "mail": mail}
+        )
+        message_id, step, mail = checked.message_id, checked.step, checked.mail
         auth = await _auth(ctx)
         async with (
             _in_words(),
@@ -1042,9 +1102,10 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 )
             return await intake.service.read_source(message_id)
 
-    @mcp.tool(tags={"discord"})
+    mcp.add_tool(_GuardedMailTool.from_function(lead_intake_read_source, tags={"discord"}))
+
     async def lead_intake_decide(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context, step: UUID, mail: str, draft: StepDraft, read: str = ""
+        ctx: Context, step: StepKey, mail: MailKey, draft: StepDraft, read: MailKey = ""
     ) -> SubmitResult:
         """Decide the one mail a lead intake workflow's step is for, and finish the step.
 
@@ -1056,6 +1117,10 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         delivers it. This ends the step, even when the mail was decided already or can no
         longer be decided.
         """
+        checked = _mail_args(
+            _DecideArgs, {"step": step, "mail": mail, "draft": draft, "read": read}
+        )
+        step, mail, draft, read = checked.step, checked.mail, checked.draft, checked.read
         auth = await _auth(ctx)
         try:
             parsed = parse_draft(_step_draft(draft))
@@ -1109,6 +1174,8 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             # The step's end is the decision, in fixed words: never the agent's own text.
             await _end_step(runtime, auth, intake.step, decided=decision_words(record))
             return result
+
+    mcp.add_tool(_GuardedMailTool.from_function(lead_intake_decide, tags={"discord"}))
 
     @mcp.tool(tags={"discord"})
     async def lead_intake_research_subject(  # pyright: ignore[reportUnusedFunction]

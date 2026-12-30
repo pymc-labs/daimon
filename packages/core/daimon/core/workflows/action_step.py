@@ -21,7 +21,7 @@ from daimon.core.workflows.expressions import ExpressionError, render
 from daimon.core.workflows.runs import ENGINE, Park, Sessions, StepWork, key_of, maker_of
 from daimon.core.workflows.spec import ActionNode, AgentNode, WriteScope, parse_duration
 from daimon.core.workflows.step_calls import call_text
-from daimon.core.workflows.taint import NOT_CONNECTED
+from daimon.core.workflows.taint import NOT_CONNECTED, action_policy
 from daimon.core.workflows.unattended import (
     CREATED,
     WAIVED,
@@ -250,8 +250,9 @@ class ActionStepExecutor:
             said = by, "once"
         scopes = await step_scopes(self.sm, self.settings, work, node)
         waiver = waived(work)
+        policy = action_policy(node, work.catalog, self.settings.tool_safety)
         decision = decide_unattended_call(
-            self.settings.tool_safety,
+            policy,
             Call(
                 server,
                 tool,
@@ -281,8 +282,8 @@ class ActionStepExecutor:
         url = await self.tools.server_url(work, server)
         if url is None:
             return engine.Failed("fatal", NOT_CONNECTED.format(server=server))
-        again = may_run_again(self.settings.tool_safety, node)
-        reads = classify_tool(self.settings.tool_safety, server_name=server, tool_name=tool)
+        again = may_run_again(policy, node)
+        reads = classify_tool(policy, server_name=server, tool_name=tool)
         if said is None and reads != "read":
             async with self.sm() as s:
                 said = await maker_of(s, work.run), "publish"
