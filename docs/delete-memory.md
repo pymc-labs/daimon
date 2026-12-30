@@ -18,5 +18,7 @@ deletion classes. Review the counts and entries before `--apply`. Apply uses
 that file and can resume after interruption. It refuses inventories older
 than 24 hours or made with another provider key. Stores without proof of
 ownership remain for a person to review; verification fails until every
-inventoried deletion and remaining pointer row is accounted for. Use
+inventory ID is absent from the provider and every pointer row matches a
+deliberately kept entry. Verification checks rows across the deployment, so a
+one-workspace inventory can leave a nonzero result. Use
 `--all-workspaces` instead of `--workspace-id` for a deployment-wide run.

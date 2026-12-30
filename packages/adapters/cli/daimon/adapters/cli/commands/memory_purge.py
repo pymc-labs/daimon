@@ -24,10 +24,14 @@ from anthropic import APIError, NotFoundError
 from anthropic.types.beta import BetaManagedAgentsMemoryStore
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
+from daimon.core.agent_chat_requester import IDLE_STATUS
 from daimon.core.config import load_settings
 from daimon.core.errors import DaimonError
+from daimon.core.features.deployment import deployment_value
+from daimon.core.features.registry import FEATURES
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.session_ports_compat import retrieve_session_record, session_scope
+from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.agent_memory_stores import clear_memory_store_if_matches
 from daimon.core.stores.memory_purge import (
     busy_conversations,
@@ -38,6 +42,7 @@ from daimon.core.stores.memory_purge import (
     pointer_rows,
 )
 from daimon.core.workspace_move_copy import Workspace
+from pydantic import ValidationError
 from rich.console import Console
 
 MAX_INVENTORY_AGE = timedelta(hours=24)
@@ -240,6 +245,12 @@ _COUNT_COLUMNS = (
     "for_person_error",
 )
 
+_ROW_BINDING = ("kind", "tenant_id", "agent_id", "account_id", "platform", "channel_id", "store_id")
+
+
+def _binding(row: dict[str, Any]) -> tuple[Any, ...]:
+    return tuple(row[key] for key in _ROW_BINDING)
+
 
 def print_counts(console: Console, data: dict[str, Any], *, as_json: bool) -> None:
     rows = _counts(data)
@@ -261,7 +272,9 @@ def _check_file(rt: CliRuntime, data: dict[str, Any], selected: str | None) -> N
 
 async def _apply_refusals(rt: CliRuntime) -> None:
     if any(
-        rt.settings.features.get(key) != "off:locked"
+        (value := deployment_value(rt.settings, FEATURES[key])) is None
+        or value.value != "off"
+        or not value.locked
         for key in ("memory_shared", "memory_channel", "memory_personal")
     ):
         raise PurgeRefused("All three memory switches must be off and locked for this deployment.")
@@ -274,28 +287,51 @@ async def _apply_refusals(rt: CliRuntime) -> None:
     conversations = await busy_conversations(rt.sessionmaker)
     blocked = Counter[str]()
     seen: set[tuple[str, str]] = set()
-    for kind, sid, tenant_id, account_id in conversations:
+    for conversation in conversations:
+        kind = conversation.kind
+        sid = conversation.session_id
         if (kind, sid) in seen:
             continue
         seen.add((kind, sid))
+        if conversation.local_snapshot_required:
+            if conversation.effective_config is None:
+                blocked["active_unreadable"] += 1
+                continue
+            else:
+                try:
+                    snapshot = SessionSnapshot.model_validate(conversation.effective_config)
+                except ValidationError:
+                    blocked["active_unreadable"] += 1
+                    continue
+                if snapshot.memory_store_id or snapshot.personal_memory_store_id:
+                    blocked["active_with_store"] += 1
+                    continue
         try:
             record = await retrieve_session_record(
                 rt.anthropic,
                 sid,
                 scope=session_scope(
-                    tenant_id=tenant_id,
-                    account_id=account_id,
+                    tenant_id=conversation.tenant_id,
+                    account_id=conversation.account_id,
                     call_site="memory_purge:preflight",
                 ),
             )
+            if kind == "agent_chat" and record.status in (IDLE_STATUS, "terminated"):
+                continue
             resources = record.resources
             has_store = any(
                 getattr(resource, "type", None) == "memory_store" for resource in resources
             )
+        except NotFoundError:
+            if kind == "agent_chat":
+                # Its own provider session is gone, so it cannot resume.
+                continue
+            blocked[f"{kind}_unreadable"] += 1
+            continue
         except (APIError, AttributeError, ValueError, TypeError):
             blocked[f"{kind}_unreadable"] += 1
             continue
-        if has_store:
+        if has_store or kind == "agent_chat":
             blocked[f"{kind}_with_store"] += 1
     if blocked:
         raise PurgeRefused(
@@ -307,6 +343,8 @@ async def _apply_refusals(rt: CliRuntime) -> None:
                     "active_unreadable",
                     "waiting_with_store",
                     "waiting_unreadable",
+                    "agent_chat_with_store",
+                    "agent_chat_unreadable",
                 )
             )
         )
@@ -333,16 +371,20 @@ async def apply(
         current_names = [row for row in current_rows if row["store_id"] == store_id]
         if entry["state"] == "verified_gone" and not current_names:
             status, _ = await provider.fetch(store_id)
-            entry["state"] = "done" if status == "not_found" else "error"
-            failures += status != "not_found"
+            replacement = entry["kind"] != "unbound" and any(
+                all(row[key] == entry[key] for key in _ROW_BINDING[:-1]) for row in current_rows
+            )
+            entry["state"] = (
+                "error" if status != "not_found" else "row_changed" if replacement else "done"
+            )
+            failures += entry["state"] != "done"
             _save(path, data)
             continue
         if entry["class"] == "deletable_move":
             same_binding = not current_names
         else:
-            keys = ("kind", "tenant_id", "agent_id", "account_id", "platform", "channel_id")
             same_binding = len(current_names) == 1 and all(
-                current_names[0][key] == entry[key] for key in keys
+                current_names[0][key] == entry[key] for key in _ROW_BINDING[:-1]
             )
         if not same_binding:
             entry["state"] = "row_changed"
@@ -414,9 +456,17 @@ async def apply(
                         channel_id=entry["channel_id"],
                     )
                 entry["state"] = "done" if cleared else "row_changed"
+                failures += not cleared
             _save(path, data)
-    if failures:
-        raise PurgeRefused(f"{failures} stores could not be verified and were left for review.")
+    incomplete = sum(
+        entry["state"] != "done"
+        for entry in data["entries"]
+        if entry["class"] in ("deletable_row", "deletable_move", "already_gone")
+    )
+    if failures or incomplete:
+        raise PurgeRefused(
+            f"{incomplete} inventory entries remain incomplete and were left for review."
+        )
     return data
 
 
@@ -427,15 +477,14 @@ async def verify(
     data = _load(path)
     _check_file(rt, data, selected)
     provider = _Provider(rt)
-    deleted = [
-        entry
-        for entry in data["entries"]
-        if entry["state"] == "done" and entry["class"] in ("deletable_row", "deletable_move")
-    ]
+    target_classes = ("deletable_row", "deletable_move", "already_gone")
+    targets = [entry for entry in data["entries"] if entry["class"] in target_classes]
     still_found = 0
-    for entry in deleted:
+    fetch_errors = 0
+    for entry in data["entries"]:
         status, _ = await provider.fetch(entry["store_id"])
-        still_found += status != "not_found"
+        still_found += status == "found"
+        fetch_errors += status == "error"
     listed_ids = {store.id for store in await provider.list()}
     moved = await move_store_ids(rt.sessionmaker)
     own_stores, own_memories = await memory_table_counts(rt.sessionmaker)
@@ -444,20 +493,22 @@ async def verify(
         moved = {
             entry["store_id"] for entry in data["entries"] if entry["class"] == "deletable_move"
         }
-    expected_gone = {
-        entry["store_id"]
-        for entry in data["entries"]
-        if entry["class"] in ("deletable_row", "deletable_move")
-    }
-    rows = await pointer_rows(rt.sessionmaker, selected)
+    inventory_ids = {entry["store_id"] for entry in data["entries"]}
+    rows = await pointer_rows(rt.sessionmaker, None)
     allowed = {
-        entry["store_id"] for entry in data["entries"] if entry["class"].startswith("for_person")
+        _binding(entry)
+        for entry in data["entries"]
+        if entry["kind"] != "unbound" and entry["class"].startswith("for_person")
     }
-    unexpected_rows = sum(row["store_id"] not in allowed for row in rows)
+    unexpected_rows = sum(_binding(row) not in allowed for row in rows)
+    incomplete = sum(entry["state"] != "done" for entry in targets)
     result = {
-        "deleted_fetched": len(deleted),
-        "deleted_still_found": still_found,
-        "listed_target_ids": len(listed_ids & (expected_gone | moved)),
+        "inventory_fetched": len(data["entries"]),
+        "deleted_fetched": sum(entry["state"] == "done" for entry in targets),
+        "inventory_still_found": still_found,
+        "inventory_fetch_errors": fetch_errors,
+        "listed_ids_remaining": len(listed_ids & (inventory_ids | moved)),
+        "incomplete": incomplete,
         "rows_left": len(rows),
         "unexpected_rows": unexpected_rows,
         "selfhosted_stores": own_stores or 0,
@@ -465,15 +516,10 @@ async def verify(
         "erasure_jobs": erasures or 0,
         "workspace_retirements": retirements or 0,
     }
-    target_classes = ("deletable_row", "deletable_move", "already_gone")
-    incomplete = any(
-        entry["state"] not in ("done", "row_changed")
-        for entry in data["entries"]
-        if entry["class"] in target_classes
-    )
     if (
         still_found
-        or result["listed_target_ids"]
+        or fetch_errors
+        or result["listed_ids_remaining"]
         or unexpected_rows
         or own_stores
         or own_memories

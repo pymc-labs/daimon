@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from daimon.core._models import (
+    WORKFLOW_RUN_STATES,
     AgentChannelMemoryStore,
     AgentMemoryStore,
     AgentPersonalMemoryStore,
-    ErasureWork,
     SelfHostedMemory,
     SelfHostedMemoryStore,
+    SessionSettleState,
     TenantRetirement,
     ThreadSession,
     WorkflowAttempt,
@@ -20,6 +22,7 @@ from daimon.core._models import (
     WorkflowStep,
     WorkspaceMoveMap,
 )
+from daimon.core.stores.erasure_work import pending_ids as pending_erasure_ids
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -102,9 +105,11 @@ async def move_store_id_exists(sessions: async_sessionmaker[AsyncSession], store
 
 async def pending_work(sessions: async_sessionmaker[AsyncSession]) -> tuple[int, int]:
     async with sessions() as session:
-        erasures = await session.scalar(select(func.count()).select_from(ErasureWork))
+        # Acknowledged erasure rows are history. The erasure worker's own pending
+        # query excludes them and work whose account is still live.
+        erasures = len(await pending_erasure_ids(session))
         retirements = await session.scalar(select(func.count()).select_from(TenantRetirement))
-        return erasures or 0, retirements or 0
+        return erasures, retirements or 0
 
 
 async def memory_table_counts(sessions: async_sessionmaker[AsyncSession]) -> tuple[int, int]:
@@ -114,32 +119,69 @@ async def memory_table_counts(sessions: async_sessionmaker[AsyncSession]) -> tup
         return stores or 0, memories or 0
 
 
+@dataclass(frozen=True)
+class BusyConversation:
+    kind: str
+    session_id: str
+    tenant_id: uuid.UUID | None
+    account_id: uuid.UUID | None
+    effective_config: dict[str, Any] | None = None
+    local_snapshot_required: bool = False
+
+
 async def busy_conversations(
     sessions: async_sessionmaker[AsyncSession],
-) -> list[tuple[str, str, uuid.UUID, uuid.UUID | None]]:
+) -> list[BusyConversation]:
+    # The canonical workflow state set supplies both live states. An unfamiliar
+    # status is busy as well; only known queued and terminal runs are excluded.
+    live_workflow = WorkflowRun.status.in_(WORKFLOW_RUN_STATES[1:3]) | WorkflowRun.status.notin_(
+        WORKFLOW_RUN_STATES
+    )
     async with sessions() as session:
         active = (
             await session.execute(
                 select(
-                    ThreadSession.ma_session_id, ThreadSession.tenant_id, ThreadSession.account_id
+                    ThreadSession.ma_session_id,
+                    ThreadSession.tenant_id,
+                    ThreadSession.account_id,
+                    ThreadSession.effective_config,
                 ).where(ThreadSession.active_turn_started_at.is_not(None))
             )
         ).all()
         lanes = (
             await session.execute(
-                select(WorkflowLane.session_id, WorkflowLane.tenant_id)
+                select(WorkflowLane.session_id, WorkflowLane.tenant_id, WorkflowRun.status)
                 .join(WorkflowRun, WorkflowRun.id == WorkflowLane.run_id)
-                .where(WorkflowRun.status == "waiting", WorkflowLane.session_id.is_not(None))
+                .where(live_workflow, WorkflowLane.session_id.is_not(None))
             )
         ).all()
         attempts = (
             await session.execute(
-                select(WorkflowAttempt.session_id, WorkflowAttempt.tenant_id)
+                select(WorkflowAttempt.session_id, WorkflowAttempt.tenant_id, WorkflowRun.status)
                 .join(WorkflowStep, WorkflowStep.id == WorkflowAttempt.step_id)
                 .join(WorkflowRun, WorkflowRun.id == WorkflowStep.run_id)
-                .where(WorkflowRun.status == "waiting", WorkflowAttempt.session_id.is_not(None))
+                .where(live_workflow, WorkflowAttempt.session_id.is_not(None))
             )
         ).all()
-    return [("active", sid, tenant_id, account_id) for sid, tenant_id, account_id in active] + [
-        ("waiting", sid, tenant_id, None) for sid, tenant_id in (*lanes, *attempts)
-    ]
+        agent_chats = (
+            await session.scalars(
+                select(SessionSettleState.managed_session_id).where(
+                    SessionSettleState.agent_chat_grant.is_not(None)
+                    | SessionSettleState.agent_chat_sends.is_not(None)
+                    | SessionSettleState.unattended_turn_event_id.is_not(None)
+                )
+            )
+        ).all()
+    return (
+        [
+            BusyConversation("active", sid, tenant_id, account_id, config, True)
+            for sid, tenant_id, account_id, config in active
+        ]
+        + [
+            BusyConversation(
+                "waiting" if status == WORKFLOW_RUN_STATES[2] else "active", sid, tenant_id, None
+            )
+            for sid, tenant_id, status in (*lanes, *attempts)
+        ]
+        + [BusyConversation("agent_chat", sid, None, None) for sid in agent_chats]
+    )

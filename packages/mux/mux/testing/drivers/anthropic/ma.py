@@ -657,6 +657,12 @@ class FakeMemoryStoreState:
         default_factory=dict[str, list[dict[str, Any]]]
     )
     delete_failures: set[str] = field(default_factory=set[str])
+    delete_interruptions: set[str] = field(default_factory=set[str])
+    delete_calls: list[str] = field(default_factory=list[str])
+
+
+class FakeProviderInterrupted(BaseException):
+    """Synthetic process stop after a provider mutation, before the HTTP reply."""
 
 
 def _memory_store_response(
@@ -837,6 +843,7 @@ def make_fake_memory_store_handler(
         m = re.fullmatch(r"/v1/memory_stores/(?P<sid>[^/]+)", path)
         if m and method == "DELETE":
             sid = m.group("sid")
+            st.delete_calls.append(sid)
             if sid in st.delete_failures:
                 st.delete_failures.remove(sid)
                 return httpx.Response(
@@ -850,6 +857,10 @@ def make_fake_memory_store_handler(
                 return not_found_response("no such store")
             del st.stores[sid]
             st.memories.pop(sid, None)
+            if sid in st.delete_interruptions:
+                # Synthetic process interruption after the provider mutation.
+                st.delete_interruptions.remove(sid)
+                raise FakeProviderInterrupted("interrupted after provider delete")
             return httpx.Response(200, json={"id": sid, "type": "memory_store_deleted"})
 
         if m and method == "GET":

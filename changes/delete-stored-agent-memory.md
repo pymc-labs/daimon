@@ -1,1 +1,1 @@
-- **Remove stored agent memory with a checked inventory.** Operators can inventory stores and pointer rows, review the dry run, apply deletion from the saved file, and verify every deleted store. The command keeps uncertain stores and rows for review.
+- **Remove stored agent memory with a checked inventory.** Operators can inventory stores and pointer rows, review the dry run, apply deletion from the saved file, and verify every inventoried store. The command keeps uncertain stores and rows for review and reports them as unfinished.
