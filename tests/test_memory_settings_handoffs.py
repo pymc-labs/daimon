@@ -38,6 +38,7 @@ _HANDOFFS: dict[str, dict[str, tuple[int, str]]] = {
         "ensure_memory_store_and_mount": (1, "self._settings"),
     },
     "packages/core/daimon/core/memory_carry.py": {
+        "memory_creation_locked_off": (2, "settings"),
         "_to_daimon": (1, "settings"),
         "_to_anthropic": (1, "settings"),
         "selfhosted_store": (1, "settings"),

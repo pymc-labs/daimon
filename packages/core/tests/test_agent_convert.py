@@ -1168,26 +1168,44 @@ async def test_convert_between_claude_and_openai_leaves_every_memory_on_anthropi
         assert await store.read(record) in ("team", "mine")
 
 
+@pytest.mark.parametrize("failed_kind", ["shared", "personal", "channel"])
+@pytest.mark.parametrize("locked_retry", [False, True], ids=["retry-finishes", "retry-locked"])
 async def test_a_carry_that_fails_part_way_loses_nothing_and_a_rerun_finishes_it(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    failed_kind: str,
+    locked_retry: bool,
 ) -> None:
-    """An old store is retired only after its copy is read back: a failure leaves it bound
-    and readable, and the rerun (a convert rerun carries again) completes the move."""
+    """A failed retire leaves a source bound; a locked retry leaves its existing copy alone."""
     tenant = await make_tenant(db_session)
     person = (await make_account(db_session, tenant=tenant)).id
     await db_session.commit()
     client, state, seeded = await _memory_on_anthropic(
         db_session, _skill_router(tenant.id), tenant.id, person, agent="sh_agent_1"
     )
-    calls: list[str] = []
+    failed_scope = {
+        "shared": SHARED_SCOPE,
+        "personal": personal_scope(person),
+        "channel": channel_scope("discord", "c1"),
+    }[failed_kind]
+    failed_id = seeded[failed_scope]
+    failed: list[str] = []
+    settings: Settings | None = None
 
-    async def fail_once(*args: Any, **kwargs: Any) -> None:
-        calls.append(args[1])
-        if len(calls) == 1:
+    async def fail_once_archive(*args: Any, **kwargs: Any) -> None:
+        if args[1] == failed_id and not failed:
+            failed.append(args[1])
             raise RuntimeError("cut")
         await archive_memory_store(*args, **kwargs)
+
+    real_delete = memory_carry.delete_memory_store
+
+    async def fail_once_delete(*args: Any, **kwargs: Any) -> None:
+        if args[1] == failed_id and not failed:
+            failed.append(args[1])
+            raise RuntimeError("cut")
+        await real_delete(*args, **kwargs)
 
     async def carry() -> memory_carry.CarriedMemory | None:
         return await memory_carry.carry_memory(
@@ -1197,20 +1215,67 @@ async def test_a_carry_that_fails_part_way_loses_nothing_and_a_rerun_finishes_it
             old_ma_agent_id="agent_ma1",
             ma_agent_id="sh_agent_1",
             agent_name="analyst",
+            settings=settings,
         )
 
-    monkeypatch.setattr(memory_carry, "archive_memory_store", fail_once)
+    monkeypatch.setattr(memory_carry, "archive_memory_store", fail_once_archive)
+    monkeypatch.setattr(memory_carry, "delete_memory_store", fail_once_delete)
     with pytest.raises(RuntimeError, match="cut"):
         await carry()
-    failed = calls[0]
-    assert not state.stores[failed].get("archived_at"), "the store whose retire failed stays"
-    assert [m["content"] for m in state.memories[failed]] == ["room\x00"], "with its memory"
+    assert failed == [failed_id]
+    assert not state.stores[failed_id].get("archived_at"), "the store whose retire failed stays"
+    source_before = list(state.memories[failed_id])
     new = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="sh_agent_1")
+    destination = await selfhosted_store(
+        db_session_factory, tenant_id=tenant.id, agent_id=new, scope=failed_scope
+    )
+    assert destination is not None, "the failed attempt already made the destination"
+    destination_before = await _contents(destination)
     async with db_session_factory() as session:
-        bound = await bindings.list_channel_memory_stores_for_agent(
-            session, tenant_id=tenant.id, agent_id=new
+        if failed_kind == "shared":
+            bound = await bindings.get_memory_store_id(session, tenant_id=tenant.id, agent_id=new)
+        elif failed_kind == "personal":
+            bound = await bindings.get_personal_memory_store_id(
+                session, tenant_id=tenant.id, agent_id=new, account_id=person
+            )
+        else:
+            bound = await bindings.get_channel_memory_store_id(
+                session, tenant_id=tenant.id, agent_id=new, platform="discord", channel_id="c1"
+            )
+    assert bound == failed_id, "the source record stays bound so a rerun finds it"
+
+    if locked_retry:
+        settings = bare_settings()
+        settings.features.update(
+            {f"memory_{kind}": "off:locked" for kind in ("shared", "personal", "channel")}
         )
-    assert [store for *_, store in bound] == [failed], "and stays bound, so a rerun finds it"
+        carried = await carry()
+        assert carried is not None
+        assert memory_carry.memory_receipt(carried) == (
+            "Memory is off here, so the old memory was left in place."
+        )
+        assert await _contents(destination) == destination_before, "the old copy is unchanged"
+        assert not state.stores[failed_id].get("archived_at"), "the source stays live"
+        assert state.memories[failed_id] == source_before, "the source content is unchanged"
+        async with db_session_factory() as session:
+            if failed_kind == "shared":
+                still_bound = await bindings.get_memory_store_id(
+                    session, tenant_id=tenant.id, agent_id=new
+                )
+            elif failed_kind == "personal":
+                still_bound = await bindings.get_personal_memory_store_id(
+                    session, tenant_id=tenant.id, agent_id=new, account_id=person
+                )
+            else:
+                still_bound = await bindings.get_channel_memory_store_id(
+                    session,
+                    tenant_id=tenant.id,
+                    agent_id=new,
+                    platform="discord",
+                    channel_id="c1",
+                )
+        assert still_bound == failed_id, "the source record stays reachable"
+        return
 
     await carry()
 
@@ -1300,13 +1365,16 @@ async def test_a_rerun_after_the_new_record_wrote_memory_finishes_and_keeps_both
     assert seeded[personal_scope(person)] not in state.stores
 
 
+@pytest.mark.parametrize("failed_kind", ["shared", "channel"])
+@pytest.mark.parametrize("locked_retry", [False, True], ids=["retry-finishes", "retry-locked"])
 async def test_a_rerun_back_to_claude_after_the_new_agent_wrote_memory_finishes(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    failed_kind: str,
+    locked_retry: bool,
 ) -> None:
-    """To Claude: a copy fails part-way, the new Claude agent writes a path not yet copied,
-    and the rerun finishes with both versions, each once, and Daimon's stores retired."""
+    """A retry keeps the new agent's edit and leaves a locked source reachable."""
     tenant = await make_tenant(db_session)
     await db_session.commit()
     client = build_fake_anthropic(make_fake_memory_store_handler(state := FakeMemoryStoreState()))
@@ -1322,11 +1390,12 @@ async def test_a_rerun_back_to_claude_after_the_new_agent_wrote_memory_finishes(
         for path, content in memories.items():
             await store.create(path, content)
     creates: list[str] = []
-    real_create = memory_store.create_memory
+    real_create = memory_store.create_memory  # pyright: ignore[reportPrivateImportUsage]
+    settings: Settings | None = None
 
     async def fail_second(*args: Any, **kwargs: Any) -> Any:
         creates.append(args[2])
-        if len(creates) == 2:
+        if len(creates) == (1 if failed_kind == "channel" else 2):
             raise RuntimeError("cut")
         return await real_create(*args, **kwargs)
 
@@ -1338,30 +1407,107 @@ async def test_a_rerun_back_to_claude_after_the_new_agent_wrote_memory_finishes(
             old_ma_agent_id="sh_agent_1",
             ma_agent_id="agent_ma2",
             agent_name="analyst",
+            settings=settings,
         )
 
     monkeypatch.setattr(memory_store, "create_memory", fail_second)
     with pytest.raises(RuntimeError, match="cut"):
         await carry()
     async with db_session_factory() as session:
-        shared = await bindings.get_memory_store_id(session, tenant_id=tenant.id, agent_id=claude)
-    assert shared is not None, "the new agent's store exists"
-    await client.beta.memory_stores.memories.create(shared, path="/b.md", content="theirs")
-
-    await carry()
+        if failed_kind == "shared":
+            target_id = await bindings.get_memory_store_id(
+                session, tenant_id=tenant.id, agent_id=claude
+            )
+        else:
+            target_id = await bindings.get_channel_memory_store_id(
+                session, tenant_id=tenant.id, agent_id=claude, platform="discord", channel_id="c1"
+            )
+    assert target_id is not None, "the failed attempt already made the destination"
+    await client.beta.memory_stores.memories.create(
+        target_id, path="/b.md" if failed_kind == "shared" else "/new.md", content="theirs"
+    )
 
     def held(store_id: str) -> dict[str, str]:
         return {m["path"]: m["content"] for m in state.memories[store_id]}
 
-    assert held(shared) == {"/a.md": "one", "/b.md": "theirs", "/b (before the move).md": "two"}
+    if locked_retry:
+        destination_before = {store_id: held(store_id) for store_id in state.stores}
+        async with db_session_factory() as session:
+            shared_before = await bindings.get_memory_store_id(
+                session, tenant_id=tenant.id, agent_id=claude
+            )
+            channel_before = await bindings.list_channel_memory_stores_for_agent(
+                session, tenant_id=tenant.id, agent_id=claude
+            )
+            live_before = await selfhosted_memory.list_live_stores_for_agent(
+                session, tenant_id=tenant.id, agent_id=claude
+            )
+        assert any(
+            scope == (SHARED_SCOPE if failed_kind == "shared" else channel_scope("discord", "c1"))
+            for scope, _, _ in live_before
+        ), "the failed kind's source is still live"
+        source_before = {}
+        for scope, _, _ in live_before:
+            source = await selfhosted_store(
+                db_session_factory, tenant_id=tenant.id, agent_id=claude, scope=scope
+            )
+            assert source is not None
+            source_before[scope] = await _contents(source)
+        settings = bare_settings()
+        settings.features.update({"memory_shared": "off:locked", "memory_channel": "off:locked"})
+        carried = await carry()
+        assert carried is not None
+        assert memory_carry.memory_receipt(carried) == (
+            "Memory is off here, so the old memory was left in place."
+        )
+        assert {store_id: held(store_id) for store_id in state.stores} == destination_before, (
+            "the existing destinations are unchanged"
+        )
+        async with db_session_factory() as session:
+            assert (
+                await bindings.get_memory_store_id(session, tenant_id=tenant.id, agent_id=claude)
+                == shared_before
+            )
+            assert (
+                await bindings.list_channel_memory_stores_for_agent(
+                    session, tenant_id=tenant.id, agent_id=claude
+                )
+                == channel_before
+            ), "no destination binding changed"
+            live = await selfhosted_memory.list_live_stores_for_agent(
+                session, tenant_id=tenant.id, agent_id=claude
+            )
+        assert live == live_before, "the source rows remain live"
+        for scope, _, store_id in live:
+            source = await selfhosted_store(
+                db_session_factory, tenant_id=tenant.id, agent_id=claude, scope=scope
+            )
+            assert source is not None and source.id == str(store_id)
+            assert await _contents(source) == source_before[scope], (
+                "the source content remains reachable and unchanged"
+            )
+        assert set(state.stores) == set(destination_before), "no new provider store was made"
+        return
+
+    await carry()
+
     async with db_session_factory() as session:
+        shared = await bindings.get_memory_store_id(session, tenant_id=tenant.id, agent_id=claude)
         [(_, _, room)] = await bindings.list_channel_memory_stores_for_agent(
             session, tenant_id=tenant.id, agent_id=claude
         )
         assert not await selfhosted_memory.list_live_stores_for_agent(
             session, tenant_id=tenant.id, agent_id=claude
         ), "Daimon's stores are retired"
-    assert held(room) == {"/c.md": "three"}
+    assert shared is not None
+    assert held(shared) == (
+        {"/a.md": "one", "/b.md": "theirs", "/b (before the move).md": "two"}
+        if failed_kind == "shared"
+        else {"/a.md": "one", "/b.md": "two"}
+    )
+    assert held(room) == (
+        {"/c.md": "three"} if failed_kind == "shared" else {"/c.md": "three", "/new.md": "theirs"}
+    )
 
 
 async def test_a_write_to_a_daimon_store_just_before_it_is_retired_is_carried(
@@ -1485,7 +1631,7 @@ async def test_conversion_refuses_and_asks_to_retry_with_an_open_signed_approval
         )
     if status == "claimed":
         record.update(claimed_at=record["answered_at"])
-    await db_session.execute(insert(WriteProof.__table__).values(record))
+    await db_session.execute(insert(WriteProof.__table__).values(record))  # pyright: ignore[reportArgumentType]
     await db_session.commit()
     router = MARouter()
     router.add_agent_list(source)

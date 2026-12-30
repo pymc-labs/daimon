@@ -32,6 +32,7 @@ from anthropic.types.beta.beta_managed_agents_memory_store_resource_param import
 )
 from daimon.core.config import Settings
 from daimon.core.errors import UserFacingError
+from daimon.core.features.deployment import MemoryKind, memory_creation_locked_off
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_resource import (
     ensure_channel_memory_store_and_mount,
@@ -77,7 +78,7 @@ class CarriedMemory:
     beside: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
     """`(path, where the old version was put)` for each path both sides held differently."""
     creation_blocked: bool = False
-    """At least one destination had no store and could not create one."""
+    """At least one kind could not be copied because creation is locked off."""
 
     def add(self, scope: str, files: int) -> None:
         if scope == SHARED_SCOPE:
@@ -277,7 +278,20 @@ async def _to_daimon(
         sources.append((SHARED_SCOPE, None, shared, clear_shared))
     backend_scope = resource_scope(tenant_id=str(tenant_id))
     carried = CarriedMemory()
+    locked: dict[MemoryKind, bool] = {}
     for scope, account_id, store_id, clear in sources:
+        kind: MemoryKind = (
+            "shared"
+            if scope == SHARED_SCOPE
+            else "personal"
+            if account_id is not None
+            else "channel"
+        )
+        if kind not in locked:
+            locked[kind] = memory_creation_locked_off(kind, settings)
+        if locked[kind]:
+            carried.creation_blocked = True
+            continue
         source = AnthropicMemoryStore(anthropic, store_id, backend_scope)
         try:
             target = await selfhosted_store(
@@ -371,7 +385,20 @@ async def _to_anthropic(
         )
     backend_scope = resource_scope(tenant_id=str(tenant_id))
     carried = CarriedMemory()
+    locked: dict[MemoryKind, bool] = {}
     for scope, account_id, store_id in stores:
+        kind: MemoryKind = (
+            "shared"
+            if scope == SHARED_SCOPE
+            else "personal"
+            if account_id is not None
+            else "channel"
+        )
+        if kind not in locked:
+            locked[kind] = memory_creation_locked_off(kind, settings)
+        if locked[kind]:
+            carried.creation_blocked = True
+            continue
         if account_id is not None:
             try:
                 async with sessionmaker() as session, session.begin():
