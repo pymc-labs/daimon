@@ -19,6 +19,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.workflows.action_step import ActionStepExecutor
 from daimon.testing.asgi import asgi_lifespan
 from daimon.testing.factories import make_account, make_ledger_entry, make_platform_principal
+from sqlalchemy import text as sql
 
 from packages.core.tests.test_signed_evidence import OTHER, OWNER
 
@@ -121,12 +122,17 @@ async def _saved(world: World) -> dict[str, str]:
     return {user: kind.value for user, kind in found.items()}
 
 
-async def _run(flow: Any, reply: web.Response) -> list[tuple[str, str]]:
-    flow.world.wire.replies.append(reply)
+async def _run(flow: Any, *replies: web.Response) -> list[tuple[str, str]]:
+    flow.world.wire.replies.extend(replies)
     async with asgi_lifespan(flow.world.app):
         await flow.start()
-        for _ in NODES:  # a pass runs one step
+        for _ in (*NODES, *replies):  # a pass runs one step, or tries it again
             await run_once(flow.engine)
+            async with flow.world.sessions.begin() as db:  # The wait before a retry is over.
+                await db.execute(
+                    sql("UPDATE workflow_steps SET ready_at = :at WHERE status = 'ready'"),
+                    {"at": datetime.now(UTC)},
+                )
     async with flow.world.sessions() as db:
         steps = await workflow_runs.list_steps(db, flow.run_id)
     return [(s.node_id, s.status) for s in steps]
@@ -162,6 +168,8 @@ async def test_an_admins_workflow_saves_who_is_away_and_never_loses_a_list_it_co
         "a person the answer no longer holds is removed, the one set by hand is not"
     )
 
-    ran = await _run(flow, web.Response(status=500))
-    assert ("save", "succeeded") not in ran, f"a failed read saves nothing: {ran}"
+    ran = await _run(flow, web.Response(status=500), web.Response(status=500))
+    assert ran == [("a", "succeeded"), ("leave", "failed")], (
+        f"once the read has no try left the run ends there, before the save: {ran}"
+    )
     assert await _saved(world) == {ASKER: "away", BY_HAND: "away"}, "the list is as it was"
