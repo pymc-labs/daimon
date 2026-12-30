@@ -96,15 +96,26 @@ EACH = {"kind": "for_each", "items": "${{ [] }}", "next": "f"}
     [
         ({"kind": "approval", "approvers": ["owner"], "next": "f"}, False),
         ({"kind": "wait", "for": "1h", "next": "f"}, False),
-        ({"kind": "wait", "poll": POLL, "next": "f"}, True),
+        ({"kind": "wait", "poll": POLL, "next": "f"}, False),
+        ({"kind": "action", "tool": "daimon-mcp/read_window", "next": "f"}, False),
+        ({"kind": "action", "tool": "daimon-actions/company_emails", "next": "f"}, False),
         ({"kind": "code", "source": "pass", "next": "f"}, True),
         ({"kind": "workflow", "workflow": "w", "next": "f"}, True),
         (EACH | {"do": {"kind": "agent", "instructions": "x"}}, True),
         (EACH | {"do": {"kind": "post", "to": "home", "message": "x"}}, False),
         (EACH | {"do": {"kind": "approval", "approvers": ["owner"]}}, False),
+        (EACH | {"do": {"kind": "action", "tool": "daimon-mcp/read_window"}}, False),
     ],
 )
 def test_a_spec_spends_only_through_a_step_that_costs(node: dict[str, Any], spends: bool) -> None:
     nodes = {"a": node, "f": {"kind": "finish"}}
     document = {"schema": "daimon.workflow/v1", "name": "T", "start": "a", "nodes": nodes}
     assert can_spend(parse_spec(document)) is spends, node
+
+
+def test_a_step_kind_nobody_listed_as_free_counts_as_costing() -> None:
+    nodes = {"f": {"kind": "finish"}}
+    spec = parse_spec({"schema": "daimon.workflow/v1", "name": "T", "start": "f", "nodes": nodes})
+    assert not can_spend(spec), "a finish alone is free"
+    spec.nodes["f"] = spec.nodes["f"].model_copy(update={"kind": "a_kind_added_later"})
+    assert can_spend(spec), "a new kind can't skip the spend gate by being forgotten"

@@ -481,7 +481,7 @@ class LeadDraft(BaseModel):
     thread from the mail. An unknown field is ignored and named in the result.
     """
 
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
     source: LeadSource | None = Field(
         default=None, description="The mail's source; `message_id` alone is enough for Gmail."
     )
@@ -649,6 +649,8 @@ def lead_thread_title(*candidates: str | None) -> str:
 
 class SubmitResult(BaseModel):
     """What a submit did, for the agent: no mail text comes back."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     intake_id: UUID
     #: rejected (not a lead), held (a person must see it), pending, review, completed or

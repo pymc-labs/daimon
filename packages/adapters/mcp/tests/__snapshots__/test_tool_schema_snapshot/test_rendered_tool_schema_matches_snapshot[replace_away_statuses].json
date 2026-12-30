@@ -1,7 +1,8 @@
 {
   "description": [
-    "Replace every away status a feed has given this workspace, in one step. Needs an",
-    "API token with the away:write permission.",
+    "Replace every away status a feed has given this workspace, in one step. Only an",
+    "admin's workflow Action step or an API token with the away:write permission can call",
+    "it.",
     "",
     "``source`` names the feed, such as ``leave-calendar``: up to 32 lowercase letters,",
     "digits, dots, dashes or underscores, and never ``self``. Each of ``statuses`` is a",

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
+import re
 import sys
 import threading
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -17,8 +20,10 @@ from daimon.core.logging_setup import (
     clear_process_state,
     configure_log_level,
     configure_logging,
+    cut_marked_content,
     install_excepthooks,
     json_line_formatter,
+    mark_foreign_log,
     mark_shutting_down,
 )
 from daimon.core.observability import install_log_redaction, set_unraisable_logger
@@ -92,6 +97,239 @@ def test_a_short_error_field_is_left_alone(capsys: pytest.CaptureFixture[str]) -
     structlog.get_logger().warning("job.failed", error="boom")
 
     assert json.loads(capsys.readouterr().out)["error"] == "boom"
+
+
+def test_marked_structlog_and_stdlib_lines_cut_free_text(
+    stdlib_lines: tuple[logging.Logger, io.StringIO],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    marker = "PRIVATE_MAIL_MARKER_90fa3"
+    configure_log_level("INFO")
+    logger, stdlib_stream = stdlib_lines
+    with structlog.contextvars.bound_contextvars(content_free=True):
+        try:
+            raise RuntimeError(f"provider quoted {marker}")
+        except RuntimeError:
+            structlog.get_logger().exception(
+                "turn.failed", error=f"provider quoted {marker}", kind="upstream", count=2
+            )
+            logger.exception("tool quoted %s", marker)
+
+    rendered = capsys.readouterr().out + stdlib_stream.getvalue()
+    assert marker not in rendered
+    lines = [json.loads(line) for line in rendered.splitlines()]
+    assert len(lines) == 2
+    assert {line["event"] for line in lines} == {"turn.failed", "[content withheld]"}
+    assert lines[1]["logger"] == "daimon.test.stdlib_json"
+    assert lines[1]["exception"] == [
+        {"exc_type": "RuntimeError", "exc_value": "[content withheld]"}
+    ]
+    assert lines[0]["error"] == "[content withheld]"
+    assert all(str(line["timestamp"]).endswith("Z") for line in lines)
+    assert lines[0]["kind"] == "[content withheld]" and lines[0]["count"] == 2
+    assert all(marker not in json.dumps(line.get("exception")) for line in lines)
+
+
+def test_unmarked_log_processors_leave_the_original_line_untouched(
+    stdlib_lines: tuple[logging.Logger, io.StringIO],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    event = {"event": "turn.failed", "error": "ordinary words"}
+    assert cut_marked_content(None, "warning", event) is event
+    assert mark_foreign_log(None, "warning", event) is event
+    assert event == {"event": "turn.failed", "error": "ordinary words"}
+
+    configure_log_level("INFO")
+    structlog.get_logger().warning("turn.failed", error="ordinary words")
+    logger, stream = stdlib_lines
+    logger.warning("connection to %s dropped", "gateway")
+    structured = re.sub(r'"timestamp": "[^"]+"', '"timestamp": "<time>"', capsys.readouterr().out)
+    standard = re.sub(r'"timestamp": "[^"]+"', '"timestamp": "<time>"', stream.getvalue())
+    assert structured == (
+        '{"error": "ordinary words", "event": "turn.failed", "level": "warning", '
+        '"severity": "WARNING", "timestamp": "<time>"}\n'
+    )
+    assert standard == (
+        '{"event": "connection to gateway dropped", "logger": "daimon.test.stdlib_json", '
+        '"level": "warning", "severity": "WARNING", "timestamp": "<time>"}\n'
+    )
+
+
+async def test_mark_follows_a_child_task_after_its_parent_scope_exits(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    marker = "PRIVATE_MAIL_MARKER_b806d"
+    ready = asyncio.Event()
+    configure_log_level("INFO")
+
+    async def later() -> None:
+        await ready.wait()
+        structlog.get_logger().warning("turn.failed", error=marker)
+
+    with structlog.contextvars.bound_contextvars(content_free=True):
+        task = asyncio.create_task(later())
+    ready.set()
+    await task
+    assert marker not in capsys.readouterr().out
+
+
+def test_an_unlisted_marked_log_field_cannot_emit_its_text(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    marker = "PRIVATE_MAIL_MARKER_298f3"
+    configure_log_level("INFO")
+    with structlog.contextvars.bound_contextvars(content_free=True):
+        structlog.get_logger().warning("turn.unlisted", **{marker: marker})
+    line = capsys.readouterr().out
+    assert marker not in line
+    assert json.loads(line)["withheld"] == "[content withheld]"
+
+
+def test_marked_record_factory_cuts_make_log_record_and_dict_extra() -> None:
+    marker = "PRIVATE_MAIL_MARKER_49df1"
+    seen: list[dict[str, object]] = []
+
+    class Collector(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            seen.append(dict(record.__dict__))
+
+    install_log_redaction()
+    logger = logging.getLogger("daimon.test.factory")
+    handler = Collector()
+    logger.addHandler(handler)
+    try:
+        with structlog.contextvars.bound_contextvars(content_free=True):
+            logger.error("mail", extra={"__dict__": marker})
+            logger.handle(
+                logging.makeLogRecord(
+                    {
+                        "name": logger.name,
+                        "levelno": logging.ERROR,
+                        "msg": marker,
+                        "custom": marker,
+                        "created": marker,
+                        "asctime": marker,
+                    }
+                )
+            )
+    finally:
+        logger.removeHandler(handler)
+    assert len(seen) == 2
+    assert marker not in repr(seen)
+    assert all(record["msg"] == "[content withheld]" for record in seen)
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC", str(seen[1]["asctime"]))
+
+
+def test_marked_values_are_closed_shapes_even_under_trusted_field_names(
+    stdlib_lines: tuple[logging.Logger, io.StringIO],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    marker = "PRIVATE_MAIL_MARKER_298f3"
+    configure_log_level("INFO")
+    logger, stream = stdlib_lines
+    with structlog.contextvars.bound_contextvars(content_free=True):
+        structlog.get_logger().error(
+            "turn.failed",
+            causes=[{"type": "RuntimeError", "reason": marker}],
+            kind="contract.pdf",
+            backend="acme.com",
+            count=3,
+        )
+        logger.error("quoted %s", marker, extra={"cause": marker})
+    structured = json.loads(capsys.readouterr().out)
+    assert structured["causes"] == "[content withheld]"
+    assert structured["kind"] == structured["backend"] == "[content withheld]"
+    assert structured["count"] == 3
+    assert marker not in stream.getvalue()
+    assert stream.getvalue().strip()
+
+
+def test_a_plain_handler_added_after_setup_receives_a_cut_record() -> None:
+    marker = "PRIVATE_MAIL_MARKER_5d43c"
+    install_log_redaction()
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s:%(name)s:%(levelname)s:%(pathname)s:%(lineno)d:%(cause)s:%(message)s"
+        )
+    )
+    logger = logging.getLogger("daimon.test.late_handler")
+    logger.addHandler(handler)
+    logger.setLevel(logging.ERROR)
+    try:
+        with structlog.contextvars.bound_contextvars(content_free=True):
+            logger.error("provider quoted %s", marker, extra={"cause": marker})
+    finally:
+        logger.removeHandler(handler)
+    line = stream.getvalue()
+    assert marker not in line and "[content withheld]" in line
+    assert "daimon.test.late_handler:ERROR:" in line
+    assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC", line)
+    assert line.startswith(datetime.now(UTC).strftime("%Y-%m-%d"))
+    assert "test_logging_stdlib_json.py" in line
+
+
+def test_marked_record_cuts_unknown_extra_names_before_any_handler() -> None:
+    marker = "PRIVATE_MAIL_MARKER_81f7a"
+    install_log_redaction()
+    seen: list[dict[str, object]] = []
+
+    class Inspect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            seen.append(dict(record.__dict__))
+
+    logger = logging.getLogger("daimon.test.extra")
+    handler = Inspect()
+    logger.addHandler(handler)
+    logger.setLevel(logging.ERROR)
+    try:
+        with structlog.contextvars.bound_contextvars(content_free=True):
+            logger.error("quoted %s", marker, extra={marker: marker})
+    finally:
+        logger.removeHandler(handler)
+    assert seen and marker not in repr(seen)
+    assert seen[0]["withheld"] == "[content withheld]"
+
+
+def test_marked_log_site_cannot_forge_the_exception_or_foreign_logger(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    marker = "PRIVATE_MAIL_MARKER_37cf9"
+    configure_log_level("INFO")
+    with structlog.contextvars.bound_contextvars(content_free=True):
+        structlog.get_logger().error(
+            "turn.failed",
+            exception=[{"exc_type": marker, "exc_value": marker}],
+            _content_free_exception_class=marker,
+            _content_free_foreign=True,
+            _content_free_foreign_logger=marker,
+            logger=marker,
+        )
+    assert marker not in capsys.readouterr().out
+
+
+def test_a_log_site_cannot_override_the_bound_mark(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    marker = "PRIVATE_MAIL_MARKER_298f3"
+    configure_log_level("INFO")
+    with structlog.contextvars.bound_contextvars(content_free=True):
+        structlog.get_logger().warning("turn.failed", content_free=False, error=marker)
+    line = capsys.readouterr().out
+    assert marker not in line
+    assert json.loads(line)["content_free"] is True
+
+
+def test_a_marked_stdlib_event_that_looks_like_an_event_name_is_still_cut(
+    stdlib_lines: tuple[logging.Logger, io.StringIO],
+) -> None:
+    logger, stream = stdlib_lines
+    marker = "private.mail.marker"
+    with structlog.contextvars.bound_contextvars(content_free=True):
+        logger.warning(marker)
+    assert marker not in stream.getvalue()
+    assert _only_line(stream)["event"] == "[content withheld]"
 
 
 @pytest.mark.parametrize(
@@ -284,7 +522,9 @@ def test_configure_logging_renders_library_output_and_uvicorn_as_json(
         access.handlers[:] = saved_access
         access.setLevel(saved_level)
 
-    (library_line,) = capsys.readouterr().err.splitlines()
+    library_lines = capsys.readouterr().err.splitlines()
+    assert len(library_lines) == 1, repr(library_lines)
+    (library_line,) = library_lines
     library = json.loads(library_line)
     assert library["event"] == "Attempting a reconnect"
     assert library["logger"] == "discord.client"

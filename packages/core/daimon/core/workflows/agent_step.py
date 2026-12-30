@@ -32,6 +32,7 @@ from daimon.core.checkpoint_prompt import HANDOFF_FILENAME_PREFIX
 from daimon.core.config import Settings
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.turn_line import connections_line
+from daimon.core.content_free_logs import marked
 from daimon.core.defaults.loader import split_frontmatter
 from daimon.core.defaults.ma_index import download_skill_version
 from daimon.core.headless_runner import LaneFiles, StepTurn
@@ -86,7 +87,7 @@ from daimon.core.turn.unattended_capabilities import (
     ServerTool,
     StepTools,
 )
-from daimon.core.workflows import asks, engine, step_tools, waits
+from daimon.core.workflows import asks, engine, mail_step_storage, step_tools, waits
 from daimon.core.workflows.action_step import (
     RULES_CHANNEL,
     ToolClient,
@@ -133,10 +134,11 @@ from daimon.core.workflows.runs import (
     maker_of,
     maybe_changed,
     over_step_budget,
+    running_action_work,
     running_agent_node,
     running_agent_work,
 )
-from daimon.core.workflows.spec import AgentNode, OtherTools, WriteScope, parse_duration
+from daimon.core.workflows.spec import ActionNode, AgentNode, OtherTools, WriteScope, parse_duration
 from daimon.core.workflows.step_calls import (
     ASKED,
     NOT_RUN,
@@ -146,7 +148,7 @@ from daimon.core.workflows.step_calls import (
     recorded_text,
 )
 from daimon.core.workflows.step_errors import SESSION_LOST, classify_step_error
-from daimon.core.workflows.taint import SkillPin, named_tools
+from daimon.core.workflows.taint import SkillPin, named_tools, reads_company_data
 from daimon.core.workflows.unattended import (
     CREATED,
     Call,
@@ -323,6 +325,27 @@ class LaneTurn(Protocol):
         step: StepTurn,
         policy: ToolSafetyPolicy,
     ) -> LaneReply | engine.Failed: ...
+
+
+CONTENT_FREE_TURN_PATHS: Final = frozenset({"managed_agents"})
+
+
+def step_turn_path(place: StepPlace) -> str:
+    """The selected path at step start, after the current agent is admitted."""
+    if place.admitted is not None and place.admitted.native is not None:
+        return "provider_lane"
+    return "managed_agents"
+
+
+def content_free_path_refusal(content_free: bool, *, path: str) -> engine.Failed | None:
+    """A closed path gate shared by the executor and the scheduler's turn entry."""
+    if content_free and path not in CONTENT_FREE_TURN_PATHS:
+        return engine.Failed(
+            "gate",
+            mail_step_storage.PATH_UNSUPPORTED_MESSAGE,
+            mail_step_storage.PATH_UNSUPPORTED_REASON,
+        )
+    return None
 
 
 def no_result_message(node: AgentNode) -> str:
@@ -934,7 +957,7 @@ async def running_step_decider(
 
 @dataclass(frozen=True)
 class StepLimits:
-    """A running agent step, with the tool policy and the tools it has."""
+    """A running step, with the tool policy and the tools it has."""
 
     work: StepWork
     policy: ToolSafetyPolicy
@@ -970,6 +993,29 @@ async def running_step_limits(
     policy = step_policy(settings.tool_safety, node.writes, scopes, test=test, more=said)
     tools = tools_of(node, other_tools_of(work.spec, node))
     return StepLimits(work, policy, tools, frozenset() if test else approved)
+
+
+async def running_action_limits(
+    sm: Sessions,
+    settings: Settings,
+    *,
+    tenant_id: uuid.UUID,
+    run_id: uuid.UUID,
+    step_id: uuid.UUID | None,
+) -> StepLimits | None:
+    """Running Action `step_id`, limited to its own tool. None for one that reads no company
+    data: its credential never reaches a connection."""
+    async with sm() as s:
+        found = await running_action_work(
+            s, settings, tenant_id=tenant_id, run_id=run_id, step_id=step_id
+        )
+    node = None if found is None else found[0].node
+    if found is None or not isinstance(node, ActionNode):
+        return None
+    if not reads_company_data(node, found[0].catalog):
+        return None
+    only = frozenset({ServerTool(*node.tool.split("/", 1))})
+    return StepLimits(found[0], settings.tool_safety, StepTools(tool_allowlist=only))
 
 
 async def running_step_tools(
@@ -1028,7 +1074,9 @@ class _Activity:
             if plan is not None and (key := f"{block.id}:plan") not in self.seen:
                 self.seen.add(key)
                 if text := _plan_text(plan):
-                    plans.append(text)
+                    plans.append(
+                        mail_step_storage.stored(self.work.node, text, mail_step_storage.FIXED_NOTE)
+                    )
         made = [m for m in made_in(state, self.paths) if f"{m[0]}:made" not in self.seen]
         if not plans and not calls and not made:
             return
@@ -1040,8 +1088,10 @@ class _Activity:
                     tenant_id=work.run.tenant_id,
                     step_id=work.step.id,
                     call_id=call.tool_use_id,
-                    tool=f"{call.server_name or 'sandbox'}/{call.tool_name}",
-                    arguments=call_text(call.input),
+                    tool=mail_step_storage.tool(
+                        work.node, f"{call.server_name or 'sandbox'}/{call.tool_name}"
+                    ),
+                    arguments=mail_step_storage.stored(work.node, call_text(call.input), "{}"),
                     outcome=outcome,
                     approved=await self._approved(s, call, outcome),
                     now=self.clock(),
@@ -1056,7 +1106,17 @@ class _Activity:
                     now=self.clock(),
                 )
             # Kept at call time, so a later step's `created_by` rule can name them.
-            events = [NewEvent(CREATED, _key(work), {"tool": t, "ids": i}) for _, t, i in made]
+            events = [
+                NewEvent(
+                    CREATED,
+                    _key(work),
+                    {
+                        "tool": mail_step_storage.tool(work.node, t),
+                        "ids": mail_step_storage.stored(work.node, i, []),
+                    },
+                )
+                for _, t, i in made
+            ]
             await append_events(s, run_id=work.run.id, events=events, actor=ENGINE, at=self.clock())
         self.seen.update([f"{m[0]}:made" for m in made] + [key for key, _, _ in calls])
 
@@ -1109,6 +1169,14 @@ class AgentStepExecutor:
         return await connections_line(self.sm, self.settings, turn, only=only)
 
     async def __call__(self, work: StepWork) -> engine.Outcome | Park:
+        if is_decide_step(work.node):
+            # Both lane turn implementations run under this context, including their
+            # driver tasks and inline session-loss recovery.
+            with marked():
+                return await self._run(work)
+        return await self._run(work)
+
+    async def _run(self, work: StepWork) -> engine.Outcome | Park:
         node = work.node
         assert isinstance(node, AgentNode), "the agent executor runs agent nodes"
         if (held := await reviewed(self.sm, work)) is not None:
@@ -1135,6 +1203,8 @@ class AgentStepExecutor:
         place = await self.turn.admit(work)
         if isinstance(place, engine.Failed):
             return place
+        if refused := content_free_path_refusal(is_decide_step(node), path=step_turn_path(place)):
+            return refused
         skills = await self._skills(work, node)
         if isinstance(skills, engine.Failed):
             return skills
@@ -1202,6 +1272,7 @@ class AgentStepExecutor:
             decide=decide,
             workflow_run_id=work.run.id,
             workflow_step_id=work.step.id,
+            content_free=is_decide_step(node),
             on_session=on_session,
             resume=resume and asked is None,
             on_render=activity,
@@ -1398,7 +1469,12 @@ class AgentStepExecutor:
             await self._close_lane(work, lane)
             if isinstance(err, TimeoutError) and bound.expired():
                 return engine.Failed("fatal", TIMED_OUT.format(node.timeout), "step_timeout")
-            return classify_step_error(err, site="workflow.agent_step.turn")
+            failed = classify_step_error(
+                err,
+                site="workflow.agent_step.turn",
+                include_traceback=not is_decide_step(node),
+            )
+            return cast(engine.Failed, mail_step_storage.outcome(node, failed))
 
     async def _recheck(self, work: StepWork) -> engine.Failed | None:
         """Preflight again before the nudge spends, against what the run and step spent so far."""
@@ -1526,5 +1602,12 @@ class AgentStepExecutor:
     async def _event(
         self, s: AsyncSession, work: StepWork, key: str, type: str, data: dict[str, JsonValue]
     ) -> None:
+        if type == step_tools.BRIEF_SENT and "brief" in data:
+            data = {
+                **data,
+                "brief": mail_step_storage.stored(
+                    work.node, data["brief"], mail_step_storage.FIXED_BRIEF
+                ),
+            }
         events = [NewEvent(type, key, data)]
         await append_events(s, run_id=work.run.id, events=events, actor=ENGINE, at=self.clock())

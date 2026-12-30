@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from mux.contracts.completions import CompletionEffort, CompletionResult, CompletionUsage
 from mux.contracts.ids import Scope
 from mux.drivers.selfhosted import wire
-from mux.drivers.selfhosted.events import refusal
+from mux.drivers.selfhosted.events import refuse_missing_capabilities
 from mux.drivers.selfhosted.transport import DirectTransport
 from mux.errors import ProviderError
 
@@ -68,7 +68,7 @@ class SelfHostedCompletions:
             hosts=self._hosts,
         )
         if missing := wire.required_capabilities(request) - self._capabilities:
-            raise refusal((), missing)
+            raise refuse_missing_capabilities((), missing)
         answer = await self._answer(request)
         usage = answer.usage
         if answer.request_id != request.request_id or answer.state != "completed" or usage is None:

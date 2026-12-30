@@ -23,10 +23,10 @@ approved change runs as whoever approved it. Admins get these requests by privat
 once an admin [picks](messages.md) them.
 
 A run keeps its version until it ends, even after a newer one is published. Pausing the
-workflow stops new runs, and cuts a running Agent step off from company data and Daimon's tools. A
-run in progress otherwise goes on until you use **Cancel run**. It stops at its next Agent
-or Action step once its publisher leaves the team. A workflow with runs in progress can't be
-deleted.
+workflow stops new runs. It cuts a running step off from company data, and an Agent step off
+from Daimon's tools too. A run in progress otherwise goes on until you use **Cancel run**. It
+stops at its next Agent or Action step once its publisher leaves the team. A workflow with
+runs in progress can't be deleted.
 
 ## Tools a step may use
 
@@ -77,6 +77,11 @@ in a Discord channel or public thread, or with no place. List each tool in the s
 Gemini. Self-hosted agents can't use company data. A step on OpenAI needs its built-in
 tools approved, which gives it a shell, so what it reads can reach whatever that shell can.
 
+An Action can read company data too, with no agent run and no model cost. It calls one tool,
+and `steps.<id>.output.result` holds the server's answer. Set `defaults.agent`: the Action
+follows that agent's rules. It works where its run started, or with no place. It only reads,
+so a change needs an Agent step.
+
 The agent must be allowed to use connections, and the
 [room rules](outside-people.md#data-servers-in-rooms) must hold at each call. They hold for
 whoever published the step, whoever started the run. In a test run they hold for the tester
@@ -86,13 +91,13 @@ private chat would. In a test run it reads only when the tester last edited the 
 A step's output shows what it read. Everyone who can open the workflow can see it, and
 publish warns when the workflow is shared.
 
-The step changes company data only in a live run, with the tools that `writes` or `writes_to`
-allows. That stands in for the server's card. In a room, only the team may be able to read
+An Agent step changes company data only in a live run, with the tools that `writes` or
+`writes_to` allows. That stands in for the server's card. In a room, only the team may be able to read
 it. Actions that need a person, file edits and personal Google tools stay closed. A test
 run only reads. Publish again to let a step use tools added to the server since.
 
-Publish refuses a company data tool in an Action or a poll. It also refuses one off Discord
-or on a self-hosted agent, and one that admins turned off.
+Publish refuses a company data tool in a poll, and one that changes data in an Action. It
+also refuses one off Discord or on a self-hosted agent, and one that admins turned off.
 
 In one try, a step cannot send the same change twice, unless the first one certainly
 changed nothing. If the answer is lost or unclear, the step is told the change may have
