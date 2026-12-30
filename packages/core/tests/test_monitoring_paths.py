@@ -36,6 +36,7 @@ from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.turn import run
 from daimon.testing.factories import make_account, make_tenant
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -408,6 +409,12 @@ async def test_a_message_run_twice_keeps_one_question_under_its_platform_id(
     assert sorted((row.kind, row.turn_ref) for row in rows) == [("answer", ref), ("question", ref)]
 
 
+async def _queued_now(sm: async_sessionmaker[AsyncSession]) -> datetime:
+    """When work queued now is recorded: on the database's clock, as the question was."""
+    async with sm() as session:
+        return (await session.execute(select(func.clock_timestamp()))).scalar_one()
+
+
 async def test_queued_work_keeps_its_answer_with_the_question_it_carries_on(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -429,7 +436,7 @@ async def test_queued_work_keeps_its_answer_with_the_question_it_carries_on(
             platform="teams",
             conversation="thread-1",
             account_id=account_id,
-            queued_at=datetime.now(UTC),
+            queued_at=await _queued_now(sm),
         )
 
     assert await carried(account.id) == "m1"
@@ -488,7 +495,7 @@ async def test_a_continuation_is_kept_only_while_its_agent_is_monitored(
             platform="teams",
             conversation="thread-1",
             account_id=account.id,
-            queued_at=datetime.now(UTC),
+            queued_at=await _queued_now(sm),
         )
 
     assert await carried() == "m1", "the question was not carried while monitored"
@@ -540,7 +547,7 @@ async def test_a_continuation_is_not_linked_to_a_question_kept_before_monitoring
             platform="teams",
             conversation="thread-1",
             account_id=account.id,
-            queued_at=datetime.now(UTC),
+            queued_at=await _queued_now(sm),
         )
 
     assert await carried() is None, "linked to a question kept before monitoring resumed"

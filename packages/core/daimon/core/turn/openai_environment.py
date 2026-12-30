@@ -171,7 +171,7 @@ def _provider_scope(tenant_id: str) -> Scope:
     )
 
 
-def _pending() -> AdmissionDenied:
+def _refuse_pending_setup() -> AdmissionDenied:
     return AdmissionDenied(reason="provider_setup_pending")
 
 
@@ -233,10 +233,10 @@ async def tenant_environment(
                 continue
         else:  # "failed": never written by this module; treat as unusable
             log.warning("openai_environment.unusable", tenant_id=tenant_id, status=status)
-            raise _pending()
+            raise _refuse_pending_setup()
         if now() >= give_up:
             log.info("openai_environment.still_pending", tenant_id=tenant_id, status=status)
-            raise _pending()
+            raise _refuse_pending_setup()
         await sleep(_POLL_S)
         record = await _reread(store, scope, key)
 
@@ -244,14 +244,14 @@ async def tenant_environment(
 async def _reread(store: StateStore, scope: Scope, key: str) -> OperationRecord:
     record = await store.get_operation(scope, key)
     if record is None:  # begun above; an operation is never deleted
-        raise _pending()
+        raise _refuse_pending_setup()
     return record
 
 
 def _recorded_id(record: OperationRecord) -> str:
     environment_id = record.result.get("environment_id")
     if not isinstance(environment_id, str) or not environment_id:
-        raise _pending()
+        raise _refuse_pending_setup()
     return environment_id
 
 
@@ -291,7 +291,7 @@ async def _create(
             error_class=type(error).__name__,
             causes=backend_refusal_causes(error),
         )
-        raise _pending() from error
+        raise _refuse_pending_setup() from error
     try:
         settled = await store.advance_operation(
             scope,
@@ -313,7 +313,7 @@ async def _create(
                 tenant_id=tenant_id,
                 unused=created.ref.id,
             )
-            raise _pending() from None
+            raise _refuse_pending_setup() from None
     # The recorded id, which is this one unless the operation was already settled.
     environment_id = _recorded_id(settled)
     log.info(
