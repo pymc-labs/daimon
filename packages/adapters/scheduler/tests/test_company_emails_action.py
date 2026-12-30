@@ -6,7 +6,6 @@ from __future__ import annotations
 from typing import Any, cast
 
 from daimon.adapters.scheduler.daimon_actions import DaimonActionsClient, daimon_action_handlers
-from daimon.core._models import AccountExternalId
 from daimon.core.admin_steps import NOT_ADMIN, UNCHECKED
 from daimon.core.company_emails import NOBODY_LINKED, company_email_handlers
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
@@ -55,16 +54,17 @@ def test_the_scheduler_runs_every_listed_action_and_company_emails_needs_no_keys
 async def _world(db_session: AsyncSession, *, linked: bool = True) -> tuple[World, DiscordTeam]:
     team = await make_discord_team(db_session)
     if linked:
-        db_session.add(
-            AccountExternalId(
-                tenant_id=team.tenant.id,
-                account_id=team.owner.account_id,
-                kind=external_ids.EMAIL,
-                value="owner@example.com",
-                how=external_ids.IMPORTED,
+        await external_ids.link(
+            db_session,
+            tenant_id=team.tenant.id,
+            account_id=team.owner.account_id,
+            tie=external_ids.ExternalId(
+                external_ids.EMAIL,
+                "owner@example.com",
+                external_ids.IMPORTED,
                 platform="discord",
                 platform_user_id=OWNER,
-            )
+            ),
         )
         await external_ids.hold(
             db_session,
