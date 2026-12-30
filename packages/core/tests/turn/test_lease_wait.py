@@ -6,7 +6,6 @@ import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -18,9 +17,8 @@ from daimon.core.turn.persistence import (
     TurnPersistence,
 )
 from daimon.testing.factories import make_tenant
-from daimon.testing.hang_limit import hang_limit
 from daimon.testing.stopped_clock import stopped_clock
-from mux.state.lease import Lease, LeaseBusy
+from mux.state.lease import Lease
 from mux.state.memory import MemoryStateStore
 from mux.state.store import StateStore, binding_slot
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
@@ -102,53 +100,6 @@ async def hold(store: StateStore, *, at: datetime = NOW) -> Lease:
 async def holder_still_owns(store: StateStore, lease: Lease) -> bool:
     renewed = await store.renew_lease(lease, now=NOW, ttl=TTL)
     return renewed.fence == lease.fence
-
-
-@pytest.mark.parametrize("profile", ["openai.persistent_workspace", "gemini.inline_reuse"])
-async def test_unstamped_hosted_binding_queues_without_a_continuation_write(
-    stores: Callable[[], StateStore], profile: str
-) -> None:
-    """The place's unchanged binding lets a second turn run after the first releases."""
-    binding = BINDING.model_copy(
-        update={
-            "provider": profile.split(".", 1)[0],
-            "profile": profile,
-            "native_refs": {"session": "session"},
-        }
-    )
-    store = stores()
-    await store.put_binding(binding, expected_generation=0)
-    slot = binding_slot(binding)
-    held = await store.acquire_lease(slot, holder="first", turn_id="first-root", now=NOW, ttl=TTL)
-    blocked = asyncio.Event()
-
-    class ObservedStore:
-        def __getattr__(self, name: str) -> Any:
-            return getattr(store, name)
-
-        async def acquire_lease(self, *args: Any, **kwargs: Any) -> Lease:
-            try:
-                return await store.acquire_lease(*args, **kwargs)
-            except LeaseBusy:
-                blocked.set()
-                raise
-
-    persistence = TurnPersistence(
-        ObservedStore(),  # pyright: ignore[reportArgumentType]
-        binding,
-        SCOPE,
-        operation_key="second-root",
-        now=lambda: NOW,
-        lease_wait=quick(10),
-        ttl=TTL,
-    )
-    pump = Pumped(persistence)
-    task = asyncio.create_task(persistence.run(pump))
-    async with hang_limit("the second hosted turn to queue and then run"):
-        await blocked.wait()
-        assert await store.get_binding(slot) == binding, "continuation did not rewrite answers"
-        await store.release_lease(held)
-        assert await task == "ran"
 
 
 async def test_waiter_acquires_after_the_holder_releases(

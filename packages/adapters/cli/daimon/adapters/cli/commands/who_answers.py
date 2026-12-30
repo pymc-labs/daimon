@@ -124,6 +124,18 @@ async def inspect_answer(
             if user is not None and mode != "off"
             else None
         )
+        requester_org = await requester_standing(
+            session,
+            tenant_id=tenant_id,
+            user_id=user or "role-preview",
+            channel_id=room,
+            is_dm=kind == "dm",
+            event_role_ids=roles if user is None and roles else None,
+            resolver=membership_resolver,
+            known=standing_person if not foreign else None,
+            roles_read=standing_roles,
+            mode=mode,
+        )
         answer_roles = (
             roles if user is None and roles else standing_roles[0] if standing_roles else None
         )
@@ -153,17 +165,14 @@ async def inspect_answer(
                 evidence = "From a live membership check. "
             else:
                 evidence = "No stored record for this person: membership is not known. "
-        verified_membership = True if user is None and roles else None
-        requester_org = await requester_standing(
-            session,
-            tenant_id=tenant_id,
-            user_id=user or "role-preview",
-            channel_id=room,
-            is_dm=kind == "dm",
-            event_role_ids=roles if user is None and roles else None,
-            resolver=membership_resolver,
-            known=standing_person,
-            mode=mode,
+        stored_dm_preview = kind == "dm" and user is not None and membership_resolver is None
+        preview_role_ids = roles if user is None else ()
+        if stored_dm_preview:
+            preview_role_ids = mirrored_roles or ()
+        verified_membership = (
+            True
+            if (user is None and roles) or (stored_dm_preview and mirrored_roles is not None)
+            else None
         )
         client = requester_is_client(requester_org, foreign=foreign)
         subject = build_subject(
@@ -171,10 +180,12 @@ async def inspect_answer(
             client=client,
             # A role preview is a hypothetical member, never a live identity.
             platform_user_id=user or ("role-preview" if roles else None),
-            role_ids=roles if user is None else (),
+            role_ids=preview_role_ids,
             verified_membership=verified_membership,
         )
-        if user is not None and (kind == "dm" or policy.invoker_role_ids or membership_resolver):
+        if user is not None and (
+            membership_resolver is not None or (kind != "dm" and policy.invoker_role_ids)
+        ):
             subject, platform_admin = await resolve_subject_authority(
                 sessions,
                 membership_resolver,
@@ -219,7 +230,9 @@ async def inspect_answer(
                 raise AdmissionDenied(reason=membership_refusal(subject))
             require_turn_start(policy, subject, turn_place, hold)
         except AdmissionDenied as exc:
-            live_check = " A live check decides." if kind == "dm" and user is not None else ""
+            live_check = (
+                " A live check decides at send time." if kind == "dm" and user is not None else ""
+            )
             return f"{evidence}Turn refused: {exc.reason}.{live_check}"
         web_settings = await get_settings(session, tenant_id=tenant_id) if kind == "web" else None
         if (
@@ -290,7 +303,8 @@ async def inspect_answer(
                     existing_dm = "Existing DM: access refused."
                 else:
                     existing_dm = f'Existing DM: agent "{binding.responder_name}" answers.'
-            return f"{evidence}{new_dm} {existing_dm}"
+            live_check = " A live check decides at send time." if stored_dm_preview else ""
+            return f"{evidence}{new_dm} {existing_dm}{live_check}"
         answer = await answering(
             session,
             tenant_id=tenant_id,

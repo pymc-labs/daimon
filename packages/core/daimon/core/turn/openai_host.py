@@ -690,21 +690,19 @@ async def _prepare_with_runtime(
         space_binding=request.space_binding,
     )
     now_origin = Origin(agent=current.agent.id, space=request.space_binding)
-    must_start_fresh = bool(
-        binding is not None
-        and request.continuity.room_answer
-        and not request.continuity.permits(binding, source, now_origin)
-    )
     answer_notice = request.continuity.changed_agent(source, now_origin)
     decision = (
         None
         if binding is None
-        else ReplaceSession(reasons=("agent_identity",) if answer_notice else ())
-        if must_start_fresh
-        else binding_decision(
-            recorded_facts(binding, source=source),
-            desired,
-            reuse_existing=request.reuse_existing and request.transfer is None,
+        else request.continuity.select_replacement(
+            binding_decision(
+                recorded_facts(binding, source=source),
+                desired,
+                reuse_existing=request.reuse_existing and request.transfer is None,
+            ),
+            binding,
+            source,
+            now_origin,
         )
     )
     native: Session | None = None

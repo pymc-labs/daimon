@@ -5,7 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from daimon.core.scope import AnswerSource
-from daimon.core.session_compat import space_binding_changed
+from daimon.core.session_compat import (
+    CompatibilityDecision,
+    ReplaceSession,
+    ReuseAsIs,
+    space_binding_changed,
+)
 from daimon.core.who_answers import Origin, may_carry
 from mux.contracts.resources import ProviderBinding
 from mux.profiles import CONVERSATION_ONLY, INLINE_REUSE, PERSISTENT_WORKSPACE
@@ -38,3 +43,18 @@ class ContinuityDecision:
             and source.agent is not None
             and source.agent != now.agent
         )
+
+    def select_replacement(
+        self,
+        base: CompatibilityDecision,
+        binding: ProviderBinding,
+        source: Origin | None,
+        now: Origin,
+    ) -> CompatibilityDecision:
+        """Keep the host's compatibility reasons when continuity requires a fresh session."""
+        if not self.room_answer or self.permits(binding, source, now):
+            return base
+        reasons = () if isinstance(base, ReuseAsIs) else base.reasons
+        if self.changed_agent(source, now) and "agent_identity" not in reasons:
+            reasons = (*reasons, "agent_identity")
+        return ReplaceSession(reasons=reasons)

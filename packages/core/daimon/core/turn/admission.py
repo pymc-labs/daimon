@@ -1263,7 +1263,7 @@ async def _admit_gates(
                 resolver=deps.membership_resolver,
                 mode=mode,
                 # The same sources, already read; a helper's standing is its asker's.
-                known=person,
+                known=person if helper is None and not foreign else None,
                 roles_read=requester_roles,
             )
             if standing_roles is None and requester_roles:

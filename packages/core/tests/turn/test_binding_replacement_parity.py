@@ -96,6 +96,26 @@ def test_one_continuity_decision_covers_recorded_and_unstamped_hosted_work(
     assert private.permits(binding, Origin(None, None), now)
 
 
+def test_fresh_room_replacement_keeps_all_main_reasons() -> None:
+    binding = ProviderBinding(
+        id="prior",
+        thread=THREAD,
+        provider="openai",
+        profile="openai.persistent_workspace",
+        native_refs={"session": "prior", "space_binding": "north"},
+        generation=1,
+        config_revision=1,
+    )
+    base = ReplaceSession(reasons=("space_binding", "model"))
+    decision = ContinuityDecision("place", True)
+    assert (
+        decision.select_replacement(
+            base, binding, Origin(None, "north"), Origin("agent-a", "south")
+        )
+        == base
+    )
+
+
 @pytest.mark.parametrize("responder", ["agent-1", "agent-2", None])
 async def test_live_first_provider_binding_uses_its_session_row_before_any_file_read(
     db_session_factory, responder: str | None

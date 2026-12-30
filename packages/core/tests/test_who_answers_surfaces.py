@@ -17,6 +17,7 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.answering import answering, current_answer_name
+from daimon.core.stores.identity import get_or_create_platform_principal, mark_principal_foreign
 from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.turn.admission import StandingRequest, admit
 from daimon.core.turn_hold import RequesterOrg
@@ -493,6 +494,12 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
         role_ids=(role,),
         now=datetime.now(UTC),
     )
+    foreign_principal = await get_or_create_platform_principal(
+        db_session, tenant_id=tenant.id, platform="discord", external_id="foreign-without-record"
+    )
+    await mark_principal_foreign(
+        db_session, principal_id=foreign_principal.id, home_id="another-workspace"
+    )
     await db_session.commit()
     router = MARouter()
     agents = [
@@ -573,7 +580,7 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
 
     async def fetched(tenant_id, workspace_id, user_id):
         assert (tenant_id, workspace_id) == (tenant.id, tenant.external_id)
-        assert user_id in {"fresh-outside-user", "fetched-outside-user"}
+        assert user_id in {"fresh-outside-user", "fetched-outside-user", "foreign-without-record"}
         return Membership(is_member=True, role_ids=(role,))
 
     fetched_roles = await admit(
@@ -605,6 +612,20 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
     assert fetched_without_event.agent.name == "space-agent", (
         "the standing's fresh fetch supplies the answer when no event roles were given"
     )
+    foreign_without_record = await admit(
+        replace(deps, membership_resolver=CachedMembershipResolver(fetched)),
+        event_role_ids=None,
+        tenant_id=tenant.id,
+        platform="discord",
+        external_user_id="foreign-without-record",
+        channel_id=room,
+        thread_id="730000000000000008",
+        now=datetime.now(UTC),
+        requester_org=RequesterOrg.OUTSIDER,
+        standing=StandingRequest(None),
+        origin="chat",
+    )
+    assert foreign_without_record.agent.name == "space-agent"
     removed_role = await admit(
         deps,
         event_role_ids=(),

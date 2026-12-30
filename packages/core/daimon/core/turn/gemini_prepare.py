@@ -393,40 +393,38 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         return replacement.binding, replacement.continuity
 
     now_origin = Origin(agent=admission.agent.id, space=request.space_binding)
-    must_start_fresh = bool(
-        prior is not None
-        and request.continuity.room_answer
-        and not request.continuity.permits(prior, source, now_origin)
-    )
     answer_notice = request.continuity.changed_agent(source, now_origin)
     decision = (
         None
         if prior is None
-        else ReplaceSession(reasons=("agent_identity",) if answer_notice else ())
-        if must_start_fresh
-        else binding_decision(
-            replace(
-                recorded_facts(prior, source=source),
-                environment=prior.native_refs.get(SETUP_REF, ""),
-            ),
-            # Gemini records no model or scope ref: those follow config_revision. Its plan
-            # is the skills it loads, so a changed set replaces it.
-            BindingFacts(
-                profile=PROFILE,
-                provider=INLINE_REUSE.provider,
-                config_revision=config.local,
-                agent=(
-                    deployment.native_agent.ref.id
-                    if deployment.native_agent is not None
-                    else prior.native_refs.get("agent", "")
+        else request.continuity.select_replacement(
+            binding_decision(
+                replace(
+                    recorded_facts(prior, source=source),
+                    environment=prior.native_refs.get(SETUP_REF, ""),
                 ),
-                account_scope="",
-                model="",
-                plan_digest=loadable,
-                environment=setup,
-                space_binding=request.space_binding,
+                # Gemini records no model or scope ref: those follow config_revision. Its plan
+                # is the skills it loads, so a changed set replaces it.
+                BindingFacts(
+                    profile=PROFILE,
+                    provider=INLINE_REUSE.provider,
+                    config_revision=config.local,
+                    agent=(
+                        deployment.native_agent.ref.id
+                        if deployment.native_agent is not None
+                        else prior.native_refs.get("agent", "")
+                    ),
+                    account_scope="",
+                    model="",
+                    plan_digest=loadable,
+                    environment=setup,
+                    space_binding=request.space_binding,
+                ),
+                reuse_existing=request.reuse_existing and request.transfer is None,
             ),
-            reuse_existing=request.reuse_existing and request.transfer is None,
+            prior,
+            source,
+            now_origin,
         )
     )
     continuity = CONTINUED

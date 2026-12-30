@@ -505,16 +505,7 @@ async def is_thread_turn_refused(
             names = (config.agent_name, *agent_pin_names(agent.name, agent.metadata))
     return not authorize(
         policy,
-        subject=(
-            Subject(
-                platform_user_id=caller_id,
-                role_ids=tuple(person.role_ids or ()),
-                verified_membership=person.role_ids is not None,
-                client=person.internal is False,
-            )
-            if person is not None
-            else Subject()
-        ),
+        subject=Subject(),
         action=Action.RUN_AGENT,
         agent=AgentRef.of(*names),
         place=replace(

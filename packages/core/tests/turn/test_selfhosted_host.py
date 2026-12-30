@@ -46,6 +46,7 @@ from mux.state.memory import MemoryStateStore
 from mux.state.store import StateStore
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 
+from ._room_grant import with_room_grant
 from .conformance_support import ACCOUNT, TENANT, admission
 from .test_provider_dispatch import SCOPE
 
@@ -642,8 +643,50 @@ async def test_a_reply_stopped_at_its_spend_limit_says_so(composed):
     assert told == ["notified"], "the agent hears it too"
 
 
-async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(composed):
+async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(
+    composed, monkeypatch: pytest.MonkeyPatch
+):
+    from daimon.core._models import SelfHostedEnvironmentRecord
+    from daimon.core.stores import selfhosted_catalog
+    from daimon.core.stores.domain import SelfHostedSetupRow
+
+    monkeypatch.setenv("DAIMON_FEATURES__SELFHOSTED_HARNESS", "on")
     request, _, store, _ = composed
+    async with request.deps.sessionmaker.begin() as db:
+        db.add(
+            SelfHostedEnvironmentRecord(
+                id="native-environment",
+                tenant_id=TENANT,
+                name="test",
+                spec={},
+                created_at=datetime.now(UTC),
+                updated_at=datetime.now(UTC),
+                archived_at=None,
+            )
+        )
+        await db.flush()
+        await selfhosted_catalog.upsert_setup(
+            db,
+            SelfHostedSetupRow(
+                tenant_id=TENANT,
+                environment_id="native-environment",
+                agent_id="native-agent",
+                harness_origin="https://harness",
+                auth_ref="DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST",
+                default_model="gpt-6-luna",
+            ),
+        )
+    request = replace(
+        request,
+        admission=with_room_grant(
+            request.admission,
+            tenant_id=TENANT,
+            channel_id=BASE.channel.channel_id,
+            thread_id="thread",
+        ),
+        continuity_decision=None,
+    )
+    assert request.continuity.room_answer
     north = replace(request, space_binding="north")
     unlabelled = await prepare_selfhosted(request)
     first = await prepare_selfhosted(north)
@@ -661,6 +704,7 @@ async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(
     south = await prepare_selfhosted(replace(request, space_binding="south"))
     assert south.session_ref != first.session_ref
     assert south.continuity.clean_start
+    assert south.continuity.applied == ("space_binding",)
     assert not south.continuity.files
     recorded = await store.get_binding(slot)
     assert recorded is not None and recorded.native_refs.get("space_binding") == "south"

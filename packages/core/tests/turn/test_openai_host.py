@@ -39,6 +39,8 @@ from mux.state.operations import request_digest
 from openai import AsyncOpenAI
 from structlog.testing import capture_logs
 
+from ._observed_store import ObservedStore
+from ._room_grant import with_room_grant
 from .test_provider_dispatch import (
     ACCOUNT,
     PROFILE,
@@ -538,9 +540,21 @@ async def test_native_preparation_binding_and_reuse(composed):
 @pytest.mark.parametrize("final_space", ["south", ""])
 @pytest.mark.parametrize("reuse_existing", [True, False])
 async def test_openai_adopts_room_space_without_losing_its_session(
-    composed, final_space, reuse_existing
+    composed, final_space, reuse_existing, monkeypatch: pytest.MonkeyPatch
 ):
+    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "offline")
     request, _, store, _, _ = composed
+    request = replace(
+        request,
+        admission=with_room_grant(
+            request.admission,
+            tenant_id=TENANT,
+            channel_id=REVISION.channel.channel_id,
+            thread_id="thread",
+        ),
+        continuity_decision=None,
+    )
+    assert request.continuity.room_answer
     before = await prepare_openai(request)
     after = await prepare_openai(replace(request, space_binding="north"))
     assert after.reused and after.session_ref == before.session_ref
@@ -564,6 +578,53 @@ async def test_openai_adopts_room_space_without_losing_its_session(
     assert moved.continuity.user_prefix == ""
     assert moved.continuity.transfer_kind is None
     assert moved.continuity.clean_start
+    if reuse_existing:
+        assert moved.continuity.applied == ("space_binding",)
+
+
+async def test_openai_place_continuation_prepares_without_a_write_or_lease(composed):
+    from daimon.testing.hang_limit import hang_limit
+
+    request, wire, store, _, _ = composed
+    await prepare_openai(request)
+    slot = Slot(
+        thread=ThreadRef(channel=REVISION.channel, thread_id="thread"),
+        account_id=SCOPE.account_id,
+    )
+    stamped = await store.get_binding(slot)
+    assert stamped is not None
+    unstamped = stamped.model_copy(
+        update={
+            "native_refs": {k: v for k, v in stamped.native_refs.items() if k != "answers"},
+            "generation": stamped.generation + 1,
+        }
+    )
+    await store.put_binding(unstamped, expected_generation=stamped.generation)
+    held = await store.acquire_lease(
+        slot, holder="first", turn_id="first-root", now=datetime.now(UTC), ttl=timedelta(minutes=5)
+    )
+    observed = ObservedStore(store)
+    second_request = replace(
+        request,
+        deps=replace(request.deps, state_store=observed),  # pyright: ignore[reportArgumentType]
+        continuity_decision=ContinuityDecision("place", True),
+    )
+    second = await prepare_openai(second_request)
+    assert second.reused and observed.binding_writes == observed.lease_attempts == 0
+    assert await store.get_binding(slot) == unstamped
+    sends_before = len(
+        [r for r in wire.requests if r.method == "POST" and r.url.path.endswith("/events")]
+    )
+    task = asyncio.create_task(run_host_turn(second_request, second, "queued question"))
+    async with hang_limit("the prepared room turn to queue behind its predecessor"):
+        await observed.blocked.wait()
+        await store.release_lease(held)
+        await task
+    sends_after = len(
+        [r for r in wire.requests if r.method == "POST" and r.url.path.endswith("/events")]
+    )
+    assert sends_after == sends_before + 1
+    assert await store.get_binding(slot) == unstamped
 
 
 @pytest.mark.parametrize("recorded", ["another-agent", None], ids=["changed", "pre-change"])

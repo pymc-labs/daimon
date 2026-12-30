@@ -161,12 +161,7 @@ async def _pick_of(interaction: BotInteraction, place: _Place, *, admin: bool) -
             external_id=str(interaction.user.id),
         )
         await session.commit()
-    subject = build_subject(
-        is_admin=admin,
-        platform_user_id=str(interaction.user.id),
-        role_ids=role_ids_from_event or (),
-        verified_membership=True if role_ids_from_event is not None else None,
-    )
+    subject = build_subject(is_admin=admin, platform_user_id=str(interaction.user.id))
     actor = channel_backend.BackendActor(
         tenant_id=tenant_id, account_id=principal.account_id, subject=subject
     )

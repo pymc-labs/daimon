@@ -192,7 +192,7 @@ def test_user_and_role_cannot_be_combined() -> None:
             True,
             None,
             "guest",
-            "Turn refused: membership_unavailable.",
+            'Row 1: agent "space-agent" answers.',
         ),
     ],
 )
@@ -380,7 +380,7 @@ async def test_preview_agrees_with_admission_turn_start_table(
         "For a member with these roles. "
         if user is None and roles
         else "From a live membership check. "
-        if resolver == "guest" and user is not None and user != "foreign-unmirrored"
+        if resolver == "guest" and user is not None
         else "A real DM asks Discord at that moment; this is the stored record. "
         if user is not None and kind == "dm"
         else "From the stored member record. "
@@ -388,7 +388,7 @@ async def test_preview_agrees_with_admission_turn_start_table(
         else "No stored record for this person: membership is not known. "
     )
     live_check = (
-        " A live check decides."
+        " A live check decides at send time."
         if kind == "dm" and user is not None and admission_decision.startswith("Turn refused")
         else ""
     )
@@ -541,14 +541,23 @@ async def test_missing_configured_web_agent_does_not_fall_through_to_the_workspa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("locked", [True, False])
+@pytest.mark.parametrize("live_resolver", [True, False])
 async def test_dm_preview_uses_the_new_chooser_and_preserves_an_existing_binding(
-    schema_sessionmaker, db_nullpool_engine, db_preflight, locked: bool
+    schema_sessionmaker, db_nullpool_engine, db_preflight, locked: bool, live_resolver: bool
 ) -> None:
     sessions = schema_sessionmaker
     async with sessions.begin() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id="dm-preview")
         principal = await get_or_create_platform_principal(
             session, tenant_id=tenant.id, platform="discord", external_id="member"
+        )
+        await upsert_member(
+            session,
+            tenant_id=tenant.id,
+            platform_user_id="member",
+            is_admin=False,
+            role_ids=(),
+            now=datetime.now(UTC),
         )
         await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
         await dm_store.add_rule(
@@ -613,12 +622,14 @@ async def test_dm_preview_uses_the_new_chooser_and_preserves_an_existing_binding
             room=None,
             user="member",
             roles=(),
-            membership_resolver=CachedMembershipResolver(membership),
+            membership_resolver=CachedMembershipResolver(membership) if live_resolver else None,
         )
     assert 'New DM: agent "beta" answers.' in result
     assert (
         "Existing DM: access refused." if locked else 'Existing DM: agent "alpha" answers.'
     ) in result
+    if not live_resolver:
+        assert "A live check decides at send time." in result
 
 
 @pytest.mark.asyncio

@@ -59,6 +59,8 @@ from mux.testing.drivers.gemini.fake import MemoryStorage
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ._observed_store import ObservedStore
+from ._room_grant import with_room_grant
 from .test_gemini_codec import TrackedTransport, interaction
 
 TENANT, ACCOUNT = uuid.UUID(int=12001), uuid.UUID(int=12002)
@@ -272,19 +274,68 @@ async def test_unstamped_gemini_binding_keeps_the_places_continuation(host: Host
     assert await store.get_binding(slot) == unstamped
 
 
+async def test_gemini_place_continuation_prepares_without_a_write_or_lease(host: Host) -> None:
+    from daimon.testing.hang_limit import hang_limit
+
+    await prepare(host)
+    store = host.journal.state_store
+    slot = Slot(thread=ThreadRef(channel=CHANNEL, thread_id="thread"), account_id=str(ACCOUNT))
+    stamped = await store.get_binding(slot)
+    assert stamped is not None
+    unstamped = stamped.model_copy(
+        update={
+            "native_refs": {k: v for k, v in stamped.native_refs.items() if k != "answers"},
+            "generation": stamped.generation + 1,
+        }
+    )
+    await store.put_binding(unstamped, expected_generation=stamped.generation)
+    held = await store.acquire_lease(
+        slot, holder="first", turn_id="first-root", now=datetime.now(UTC), ttl=timedelta(minutes=5)
+    )
+    observed = ObservedStore(store)
+    runtime = host.deps.turn_runtimes[PROFILE]
+    journal = replace(host.journal, state_store=observed)  # pyright: ignore[reportArgumentType]
+    queued_host = replace(
+        host,
+        deps=replace(
+            host.deps,
+            state_store=observed,  # pyright: ignore[reportArgumentType]
+            turn_runtimes={PROFILE: replace(runtime, journal=journal)},
+        ),
+        journal=journal,
+    )
+    second = await prepare_room(queued_host, answer_source="place")
+    assert second.reused and observed.binding_writes == observed.lease_attempts == 0
+    assert await store.get_binding(slot) == unstamped
+    host.transport.responses.append(interaction("queued"))
+    sends_before = len(host.transport.requests)
+    task = asyncio.create_task(_turn(queued_host, second, "queued"))
+    async with hang_limit("the prepared room turn to queue behind its predecessor"):
+        await observed.blocked.wait()
+        await store.release_lease(held)
+        await task
+    assert len(host.transport.requests) == sends_before + 1
+    assert await store.get_binding(slot) == unstamped
+
+
 @pytest.mark.parametrize("final_space", ["south", ""])
 @pytest.mark.parametrize("reuse_existing", [True, False])
 async def test_gemini_adopts_room_space_without_losing_its_session(
-    host: Host, final_space: str, reuse_existing: bool
+    host: Host, final_space: str, reuse_existing: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline")
+    room_admission = with_room_grant(
+        host.admission, tenant_id=TENANT, channel_id=CHANNEL.channel_id, thread_id="thread"
+    )
+
     async def with_space(space: str | None, *, reuse: bool = True) -> PreparedTurn:
         def now() -> datetime:
             return datetime.now(UTC)
 
         request = ProviderPreparationRequest(
             host.deps,
-            host.admission,
-            admitted_session_scope(host.admission, tenant_id=TENANT, session_id="preparation"),
+            room_admission,
+            admitted_session_scope(room_admission, tenant_id=TENANT, session_id="preparation"),
             TENANT,
             "slack",
             "user",
@@ -297,6 +348,7 @@ async def test_gemini_adopts_room_space_without_losing_its_session(
             now,
             space_binding=space,
         )
+        assert request.continuity.room_answer
         return await gemini_prepare.prepare_gemini_turn(request)
 
     before = await with_space(None)
@@ -316,6 +368,8 @@ async def test_gemini_adopts_room_space_without_losing_its_session(
     assert moved.continuity.user_prefix == ""
     assert moved.continuity.transfer_kind is None
     assert moved.continuity.clean_start
+    if reuse_existing:
+        assert moved.continuity.applied == ("space_binding",)
     from mux.state.store import released_successor
 
     await host.journal.state_store.put_binding(
