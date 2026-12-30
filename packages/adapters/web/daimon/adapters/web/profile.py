@@ -64,11 +64,6 @@ class AgentRef(BaseModel):
     name: str
 
 
-class MemoryOut(BaseModel):
-    agent: AgentRef
-    files: list[str]
-
-
 class ConnectionOut(BaseModel):
     """A saved account. `key` is a connection's id for `connection`, signed out at
     `DELETE /api/integrations/connections/{id}/sign-in`."""
@@ -100,7 +95,6 @@ class KeyOut(BaseModel):
 
 class ProfileOut(BaseModel):
     name: str
-    memory: list[MemoryOut]
     connections: list[ConnectionOut]
     sign_ins: list[SignInOut]
     chat_accounts: list[ChatAccountOut]
@@ -234,20 +228,8 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
     async def read(caller: Caller) -> ProfileOut:  # pyright: ignore[reportUnusedFunction]
         person = caller.person
         names = await agent_names(caller)
-        found = runtime.anthropic or (runtime.turns.deps.anthropic if runtime.turns else None)
         async with runtime.sessionmaker() as db:
             subject = await acting(db, caller)
-            memory = (
-                await profile.list_personal_memory(
-                    db,
-                    found,
-                    subject=subject,
-                    tenant_id=person.tenant_id,
-                    account_id=person.account_id,
-                )
-                if found is not None
-                else []
-            )
             accounts = await profile.list_connections(
                 db, subject=subject, tenant_id=person.tenant_id, account_id=person.account_id
             )
@@ -282,7 +264,6 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
                 )
         return ProfileOut(
             name=person.display_name,
-            memory=[MemoryOut(agent=ref(names, m.agent_id), files=list(m.paths)) for m in memory],
             connections=[
                 *(ConnectionOut(kind=c.kind, label=c.label, key="") for c in accounts),
                 *(ConnectionOut(kind="connection", label=c.name, key=str(c.id)) for c in signed_in),

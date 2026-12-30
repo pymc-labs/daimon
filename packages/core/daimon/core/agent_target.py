@@ -128,7 +128,6 @@ VIEW_ONLY_READERS = frozenset(
         ("coding_keys.py", "list_agent_coding_keys"),
         ("coding_key_connect.py", "connect_status"),
         ("agent_google.py", "get_binding"),
-        ("agent_knowledge.py", "list_stores"),
     }
 )
 

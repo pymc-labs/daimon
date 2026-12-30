@@ -1,4 +1,4 @@
-"""The `memory mine` / `memory forget-mine` logic shared by Discord, Slack and Teams."""
+"""The `memory forget-mine` logic shared by Discord, Slack and Teams."""
 
 from __future__ import annotations
 
@@ -22,11 +22,11 @@ from mux.testing.drivers.anthropic.ma import (
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        (None, MemoryRequest("shared_list")),
-        ("", MemoryRequest("shared_list")),
-        ("/notes/a.md", MemoryRequest("shared_show", "/notes/a.md")),
-        ("mine", MemoryRequest("mine_list")),
-        ("MINE /style.md", MemoryRequest("mine_show", "/style.md")),
+        (None, MemoryRequest("invalid")),
+        ("", MemoryRequest("invalid")),
+        ("/notes/a.md", MemoryRequest("invalid")),
+        ("mine", MemoryRequest("invalid")),
+        ("MINE /style.md", MemoryRequest("invalid")),
         ("forget-mine", MemoryRequest("forget_ask")),
         ("forget-mine abc123", MemoryRequest("forget_confirm", "abc123")),
     ],
@@ -38,9 +38,9 @@ def test_parse_memory_args(text: str | None, expected: MemoryRequest) -> None:
 @pytest.mark.parametrize(
     ("text", "strict"),
     [
-        ("/notes/a.md", True),
-        ("mine", True),
-        ("mine /a.md", True),
+        ("/notes/a.md", False),
+        ("mine", False),
+        ("mine /a.md", False),
         ("mine is the best agent", False),
         ("forget-mine", True),
         ("forget-mine abc123", True),
@@ -50,6 +50,13 @@ def test_parse_memory_args(text: str | None, expected: MemoryRequest) -> None:
 )
 def test_strict_args_tell_a_command_from_prose(text: str, strict: bool) -> None:
     assert is_strict_memory_args(text) is strict
+
+
+def test_memory_command_accepts_only_forgetting() -> None:
+    assert parse_memory_args("forget-mine") == MemoryRequest("forget_ask")
+    assert parse_memory_args("forget-mine abc123") == MemoryRequest("forget_confirm", "abc123")
+    for text in (None, "", "mine", "mine /notes.md", "/notes.md"):
+        assert parse_memory_args(text).kind == "invalid"
 
 
 async def _store(client: AsyncAnthropic, files: dict[str, str]) -> str:
@@ -109,18 +116,15 @@ async def test_a_code_goes_stale_when_the_memory_changes() -> None:
     assert len(state.memories[mine]) == 2
 
 
-async def test_list_and_show_read_the_given_store() -> None:
+async def test_forget_preview_contains_no_paths_or_content() -> None:
     state = FakeMemoryStoreState()
     client = build_fake_anthropic(make_fake_memory_store_handler(state))
     mine = await _store(client, {"/style.md": "tabs"})
 
-    listed = await _reply(client, mine, MemoryRequest("mine_list"))
-    shown = await _reply(client, mine, MemoryRequest("mine_show", "/style.md"))
-    none = await _reply(client, None, MemoryRequest("mine_list"))
-
-    assert listed.paths == ("/style.md",)
-    assert shown.content == "tabs"
-    assert none.title == "You have no personal memory with daimon."
+    preview = await _reply(client, mine, MemoryRequest("forget_ask"))
+    assert "/style.md" not in str(preview) and "tabs" not in str(preview)
+    assert "all of your notes" in preview.title
+    assert len(state.memories[mine]) == 1
 
 
 async def test_forget_deletes_only_the_previewed_memories_and_keeps_new_ones() -> None:

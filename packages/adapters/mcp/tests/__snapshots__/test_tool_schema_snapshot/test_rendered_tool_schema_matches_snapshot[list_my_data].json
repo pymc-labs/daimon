@@ -1,7 +1,6 @@
 {
   "description": [
-    "List what is held for you: connected accounts and sign-ins, and personal memory per",
-    "agent. Ids feed remove_my_data."
+    "List your connected accounts and sign-ins. Connection ids feed remove_my_data."
   ],
   "parameters": {
     "additionalProperties": false,

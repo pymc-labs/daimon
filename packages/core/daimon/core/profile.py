@@ -49,45 +49,6 @@ def _own_data(subject: Subject) -> None:
         raise ProfileRefused("An agent key can't manage a person's data.")
 
 
-@dataclass(frozen=True, slots=True)
-class PersonalMemory:
-    """One agent's personal memory for the person: its files, by path."""
-
-    agent_id: uuid.UUID
-    paths: tuple[str, ...]
-
-
-async def list_personal_memory(
-    session: AsyncSession,
-    client: AsyncAnthropic,
-    *,
-    subject: Subject,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-) -> list[PersonalMemory]:
-    """The person's personal memory with each agent that holds any, files listed."""
-    _own_data(subject)
-    scope = resource_scope(tenant_id=str(tenant_id), account_id=str(account_id))
-    stores = await agent_memory_stores.list_live_personal_memory_stores(
-        session, tenant_id=tenant_id, account_id=account_id
-    )
-    paths: dict[uuid.UUID, list[str]] = {}
-    for agent_id, store_id in stores:
-        try:
-            records = await AnthropicMemoryStore(client, store_id, scope).records()
-        except anthropic.NotFoundError:
-            continue  # the store is gone, so is the memory
-        paths.setdefault(agent_id, []).extend(r.path for r in records)
-    for agent_id, daimon_id in await selfhosted_memory.list_live_personal_stores(
-        session, tenant_id=tenant_id, account_id=account_id
-    ):
-        rows = await selfhosted_memory.list_memories(
-            session, tenant_id=tenant_id, store_id=daimon_id
-        )
-        paths.setdefault(agent_id, []).extend(path for _, path, _ in rows)
-    return [PersonalMemory(agent_id, tuple(sorted(p))) for agent_id, p in paths.items() if p]
-
-
 async def forget_personal_memory(
     session: AsyncSession,
     client: AsyncAnthropic,

@@ -194,8 +194,6 @@ On an agent's canvas, its owners and admins also see:
   tool has connected or that the prompt expired, with New prompt for a fresh one.
   The prompt names the agent only by a `daimon-` server key. The Token option
   makes a key by hand, shown once. Either way the key lists its tool.
-- **Knowledge**: the agent's shared memory to read. Admins also read each
-  channel's memory.
 - **People**: owners and co-owners. Admins change them.
 - **Tools**: admins set the agent's own tool rules, including for Daimon's own
   tools and for routines. They need tool safety and `agent_rules` on, except

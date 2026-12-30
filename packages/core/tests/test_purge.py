@@ -2901,20 +2901,32 @@ async def test_account_erasure_deletes_the_persons_own_memory_stores_and_retries
         insert_memory_store,
         insert_personal_memory_store,
     )
+    from mux.testing.drivers.anthropic.ma import (
+        FakeMemoryStoreState,
+        make_fake_memory_store_handler,
+    )
 
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await make_cli_principal(db_session, os_user="cli-personal", tenant=tenant, account=account)
     agent_id = uuid.uuid4()
+    memory_state = FakeMemoryStoreState()
+    memory_handler = make_fake_memory_store_handler(memory_state)
+    seed = build_fake_anthropic(memory_handler)
+    shared = await seed.beta.memory_stores.create(name="shared")
+    personal = await seed.beta.memory_stores.create(name="personal")
+    await seed.beta.memory_stores.memories.create(
+        personal.id, path="/notes.md", content="erase this note"
+    )
     await insert_memory_store(
-        db_session, tenant_id=tenant.id, agent_id=agent_id, memory_store_id="memstore_shared"
+        db_session, tenant_id=tenant.id, agent_id=agent_id, memory_store_id=shared.id
     )
     await insert_personal_memory_store(
         db_session,
         tenant_id=tenant.id,
         agent_id=agent_id,
         account_id=account.id,
-        memory_store_id="memstore_personal",
+        memory_store_id=personal.id,
     )
     await db_session.commit()
 
@@ -2927,7 +2939,7 @@ async def test_account_erasure_deletes_the_persons_own_memory_stores_and_retries
                 503, json={"type": "error", "error": {"type": "overloaded_error"}}
             )
         deleted_stores.append(match.group(1))
-        return httpx.Response(200, json={"id": match.group(1), "type": "memory_store_deleted"})
+        return memory_handler(request)
 
     router = MARouter()
     router.add("GET", r"/v1/vaults", lambda request, match: list_response([]))
@@ -2946,13 +2958,14 @@ async def test_account_erasure_deletes_the_persons_own_memory_stores_and_retries
             await get_personal_memory_store_id(
                 session, tenant_id=tenant.id, agent_id=agent_id, account_id=account.id
             )
-            == "memstore_personal"
+            == personal.id
         )
 
     upstream_available = True
     await sweep_privacy_session_deletes(client, db_session_factory)
 
-    assert deleted_stores == ["memstore_personal"], "the shared store is never touched"
+    assert deleted_stores == [personal.id], "the shared store is never touched"
+    assert personal.id not in memory_state.stores and shared.id in memory_state.stores
     async with db_session_factory() as session:
         assert (
             await get_personal_memory_store_id(
@@ -2961,8 +2974,7 @@ async def test_account_erasure_deletes_the_persons_own_memory_stores_and_retries
             is None
         )
         assert (
-            await get_memory_store_id(session, tenant_id=tenant.id, agent_id=agent_id)
-            == "memstore_shared"
+            await get_memory_store_id(session, tenant_id=tenant.id, agent_id=agent_id) == shared.id
         )
 
 

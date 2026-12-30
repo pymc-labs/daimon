@@ -53,7 +53,7 @@ CommandHandler = Callable[[CommandContext], Awaitable[None]]
 
 def parse_command(text: str, names: Mapping[str, CommandHandler]) -> tuple[str, str] | None:
     """`(name, args)` for a bare command word or `memory` with its arguments
-    (`memory /<path>`, `memory mine`, `memory forget-mine <code>`); other prose is a turn.
+    (`memory forget-mine` and its confirmation code); other prose is a turn.
 
     A leading `/` is accepted: a Teams slash command may arrive with it."""
     word, _, args = text.strip().partition(" ")

@@ -21,7 +21,6 @@ vi.mock("@/lib/api", async (importOriginal) => ({
 const daimon = { id: "ag_daimon", name: "Daimon" }
 const data: Profile = {
   name: "user-1",
-  memory: [{ agent: daimon, files: ["/style.md"] }],
   connections: [{ kind: "connection", label: "Ticket tracker", key: "cn_tickets" }],
   sign_ins: [{ id: "i1", provider: "microsoft", label: "maya@fernhill.example" }],
   chat_accounts: [],
@@ -79,6 +78,7 @@ function view({
 } = {}) {
   vi.mocked(api.get).mockImplementation(async (path: string) => {
     if (path === "/api/profile") return { ...data, name } as never
+    if (path === "/api/agents") return [daimon] as never
     if (path === "/api/me") {
       const id = readWorkspace()
       return {
@@ -127,15 +127,20 @@ const confirmation = () => screen.findByRole("textbox", { name: "Type user-1 to 
 beforeEach(() => {
   vi.clearAllMocks()
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
+  Element.prototype.hasPointerCapture = () => false
+  Element.prototype.scrollIntoView = () => {}
   vi.stubGlobal("location", { ...location, assign: vi.fn() })
 })
 
 afterEach(() => vi.unstubAllGlobals())
 
 describe("Profile", () => {
-  it("lists what is held and forgets an agent's memory after a confirm", async () => {
+  it("forgets an agent's notes without listing stored paths", async () => {
     view()
-    await userEvent.click(await screen.findByRole("button", { name: "Forget Daimon" }))
+    expect(screen.queryByText("/style.md")).toBeNull()
+    await userEvent.click(await screen.findByRole("combobox", { name: "Agent" }))
+    await userEvent.click(await screen.findByRole("option", { name: "Daimon" }))
+    await userEvent.click(await screen.findByRole("button", { name: "Forget" }))
     await userEvent.click(await screen.findByRole("button", { name: "Forget" }))
     expect(api.post).toHaveBeenCalledWith("/api/profile/memory/ag_daimon/forget")
   })

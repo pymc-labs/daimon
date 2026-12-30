@@ -12,12 +12,10 @@ from daimon.core.authz import Subject
 from daimon.core.coding_keys import list_my_coding_keys, revoke_my_coding_key
 from daimon.core.memory_store import selfhosted_store
 from daimon.core.profile import (
-    PersonalMemory,
     ProfileRefused,
     disconnect_token,
     forget_personal_memory,
     list_connections,
-    list_personal_memory,
 )
 from daimon.core.stores.agent_memory_stores import insert_personal_memory_store
 from daimon.core.stores.mcp_tokens import create_mcp_token_row
@@ -38,7 +36,7 @@ NOW = dt.datetime(2026, 11, 3, 12, 0, tzinfo=dt.UTC)
 ME = Subject()
 
 
-async def test_memory_lists_per_agent_and_forget_clears_only_that_agent(
+async def test_forget_clears_only_that_agents_memory(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session, platform="discord")
@@ -59,11 +57,6 @@ async def test_memory_lists_per_agent_and_forget_clears_only_that_agent(
         )
         stores.append(store.id)
 
-    listed = await list_personal_memory(
-        db_session, client, subject=ME, tenant_id=tenant.id, account_id=me.id
-    )
-    assert {m.agent_id for m in listed} == set(agents), "each agent with memory lists"
-
     removed = await forget_personal_memory(
         db_session, client, subject=ME, tenant_id=tenant.id, account_id=me.id, agent_id=agents[0]
     )
@@ -72,10 +65,10 @@ async def test_memory_lists_per_agent_and_forget_clears_only_that_agent(
     assert len(state.memories[stores[1]]) == 1, "the other agent's memory is untouched"
 
 
-async def test_self_hosted_personal_memory_lists_and_forgets_with_no_anthropic_call(
+async def test_self_hosted_personal_memory_forgets_with_no_anthropic_call(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    """A self-hosted agent's personal memory is in the person's list and forgets the same way."""
+    """A self-hosted agent's personal memory forgets the same way."""
     tenant = await make_tenant(db_session, platform="discord")
     me = await make_account(db_session, tenant=tenant)
     await db_session.commit()
@@ -91,10 +84,6 @@ async def test_self_hosted_personal_memory_lists_and_forgets_with_no_anthropic_c
     assert store is not None and await store.create("/a.md", "x"), "seeded"
     no_anthropic = cast(AsyncAnthropic, object())  # any call would fail
 
-    listed = await list_personal_memory(
-        db_session, no_anthropic, subject=ME, tenant_id=tenant.id, account_id=me.id
-    )
-    assert listed == [PersonalMemory(agent, ("/a.md",))], "listed with its agent"
     removed = await forget_personal_memory(
         db_session, no_anthropic, subject=ME, tenant_id=tenant.id, account_id=me.id, agent_id=agent
     )
@@ -119,7 +108,7 @@ async def test_forgetting_with_an_agent_the_person_has_no_memory_with_refuses(
         )
 
 
-async def test_a_memory_store_the_provider_no_longer_has_lists_and_forgets_as_none(
+async def test_a_memory_store_the_provider_no_longer_has_refuses_forgetting(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session, platform="discord")
@@ -133,10 +122,6 @@ async def test_a_memory_store_the_provider_no_longer_has_lists_and_forgets_as_no
         account_id=me.id,
         memory_store_id="memstore_gone",
     )
-    listed = await list_personal_memory(
-        db_session, client, subject=ME, tenant_id=tenant.id, account_id=me.id
-    )
-    assert listed == [], "a deleted store holds no memory"
     with pytest.raises(ProfileRefused):
         await forget_personal_memory(
             db_session, client, subject=ME, tenant_id=tenant.id, account_id=me.id, agent_id=agent

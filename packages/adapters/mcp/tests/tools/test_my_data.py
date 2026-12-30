@@ -69,8 +69,36 @@ async def test_disconnect_when_nothing_connected_then_tool_error(monkeypatch):
 async def test_a_person_ends_their_own_sign_in_to_a_connection(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ):
+    from daimon.core.stores.agent_memory_stores import insert_personal_memory_store
+    from mux.testing.drivers.anthropic.ma import (
+        FakeMemoryStoreState,
+        build_fake_anthropic,
+        make_fake_memory_store_handler,
+    )
+
     tenant = await make_tenant(db_session, platform="discord")
     me, other = [await make_account(db_session, tenant=tenant) for _ in range(2)]
+    memory_state = FakeMemoryStoreState()
+    memory_handler = make_fake_memory_store_handler(memory_state)
+    opened: list[str] = []
+
+    def handler(request):
+        if request.method == "GET" and request.url.path.startswith("/v1/memory_stores/"):
+            opened.append(str(request.url))
+        return memory_handler(request)
+
+    memory_client = build_fake_anthropic(handler)
+    personal = await memory_client.beta.memory_stores.create(name="personal")
+    await memory_client.beta.memory_stores.memories.create(
+        personal.id, path="/private.md", content="never show this"
+    )
+    await insert_personal_memory_store(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=uuid.uuid4(),
+        account_id=me.id,
+        memory_store_id=personal.id,
+    )
     conn = await connections.create_connection(
         db_session, tenant_id=tenant.id, key="docs", name="Docs", url="https://docs.example.com/mcp",
         sign_in="person", signed_server=None, added_by=None,
@@ -84,10 +112,15 @@ async def test_a_person_ends_their_own_sign_in_to_a_connection(
             resource=None, expires_at=None, refresh_owner="daimon", now=datetime.now(UTC),
         )  # fmt: skip
     await db_session.commit()
-    runtime = cast(McpRuntime, SimpleNamespace(session_factory=db_session_factory, client=object()))
+    runtime = cast(
+        McpRuntime, SimpleNamespace(session_factory=db_session_factory, client=memory_client)
+    )
     auth = dataclasses.replace(make_auth(admin=False), tenant_id=tenant.id, account_id=me.id)
 
-    listed = (await tool._list_impl(runtime, auth)).connections
+    result = await tool._list_impl(runtime, auth)
+    assert not hasattr(result, "memory"), "stored notes are never part of the list"
+    assert opened == [], "listing personal data does not open the memory store"
+    listed = result.connections
     with pytest.raises(ToolError):
         await tool._disconnect_impl(runtime, auth, kind="connection", key="docs")
     out = await tool._disconnect_impl(runtime, auth, kind="connection", key=listed[0].key)

@@ -1,12 +1,7 @@
-"""`/memory` slash command — the channel agent's shared memory, and your own.
+"""`/memory forget-mine` clears the invoking member's own notes.
 
-`/memory` and `/memory path:<path>` show the shared memory read-only.
-`/memory path:mine`, `path:mine <path>` and `path:forget-mine [code]` act on
-the invoking member's own personal memory only (`daimon.core.memory_view`):
-it is resolved from their account, and no argument can name anyone else.
-
-PEP-563 deferred evaluation breaks discord.py 2.x slash-param introspection,
-so this module does NOT enable annotations futures (same as billing.py).
+PEP-563 deferred evaluation breaks discord.py slash-param introspection,
+so this module does not enable annotations futures.
 """
 
 from typing import cast
@@ -23,19 +18,14 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
-from daimon.core.memory_store import MemoryStore, keeps_daimon_memory
+from daimon.core.memory_store import keeps_daimon_memory
 from daimon.core.memory_view import (
     ChannelAgent,
-    PersonalMemoryReply,
-    get_memory_content,
     get_own_personal_memory_store,
-    get_shared_memory_store,
     held_place,
-    list_memory_paths,
     parse_memory_args,
     personal_memory_reply,
 )
-from daimon.core.mux_backend import resource_scope
 from daimon.core.platform_words import DESCRIPTIONS
 from daimon.core.rule_views import is_memory_hidden
 from daimon.core.scope import ScopeContext
@@ -133,152 +123,47 @@ async def _resolve_agent(
     )
 
 
-async def _resolve_store(
-    runtime: DiscordRuntime, interaction: BotInteraction
-) -> tuple[str, MemoryStore] | None:
-    """Resolve (agent_name, shown store) for the invoking channel, or None.
-
-    The agent-wide store, or in a held place the channel's own.
-    """
-    agent = await _resolve_agent(runtime, interaction)
-    if agent is None:
-        return None
-    store = await get_shared_memory_store(
-        runtime.sessionmaker,
-        runtime.anthropic,
-        agent,
-        scope=resource_scope(tenant_id=str(agent.tenant_id)),
-    )
-    return None if store is None else (agent.agent_name, store)
-
-
-def _personal_text(reply: PersonalMemoryReply) -> str:
-    if reply.content is not None:
-        return _fenced(f"**`{reply.title}`**", reply.content, _DISCORD_LIMIT)
-    parts = [f"**{reply.title}**"]
-    if reply.paths:
-        parts.append("\n".join(f"- `{p}`" for p in reply.paths))
-    if reply.hint:
-        parts.append(f"`{reply.hint}`")
-    return _truncate("\n\n".join(parts))
-
-
-def _truncate(text: str) -> str:
-    if len(text) <= _DISCORD_LIMIT:
-        return text
-    return text[: _DISCORD_LIMIT - 20] + "\n… (truncated)"
-
-
-def _fenced(header: str, content: str, limit: int) -> str:
-    """Wrap content in a closed code fence, truncating content to fit limit.
-
-    Truncating the CONTENT before wrapping (rather than truncating the fully
-    wrapped string) guarantees the closing ``` fence is always present — a
-    naive `_truncate(header + fence + content + fence)` can slice mid-fence
-    and leave an unclosed code block that corrupts rendering. Backtick runs
-    inside the content get a zero-width space so an embedded ``` can't close
-    the wrapping fence early.
-    """
-    content = content.replace("```", "`​``")
-    overhead = len(header) + len("\n```\n\n```")
-    budget = limit - overhead
-    if len(content) > budget:
-        content = content[: budget - 16] + "\n… (truncated)"
-    return f"{header}\n```\n{content}\n```"
-
-
 @app_commands.guild_only()
 class MemoryCog(commands.Cog):
-    """Read-only view of the channel agent's persistent memory."""
+    """Erase the invoking person's own notes with this agent."""
 
     def __init__(self, bot: commands.Bot) -> None:
         super().__init__()
         self.bot: commands.Bot = bot
 
-    @app_commands.command(
-        name="memory",
-        description=DESCRIPTIONS["memory"],
-    )
-    @app_commands.describe(
-        path=(
-            "A file to show (omit to list all). `mine` for your own memory, "
-            "`forget-mine` to clear it"
-        )
-    )
+    memory = app_commands.Group(name="memory", description=DESCRIPTIONS["memory"])
+
+    @memory.command(name="forget-mine", description="Clear all your notes with this agent")
+    @app_commands.describe(code="Confirmation code from the first request")
     @require_registered_guild
-    async def memory(self, interaction: BotInteraction, path: str | None = None) -> None:
+    async def forget_mine(self, interaction: BotInteraction, code: str | None = None) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         rid = generate_request_id()
         try:
             runtime = _get_runtime(interaction)
             assert interaction.guild_id is not None, "guild_only ensures guild context"
-            request = parse_memory_args(path)
-            if request.kind not in ("shared_list", "shared_show"):
-                agent = await _resolve_agent(runtime, interaction)
-                if agent is None:
-                    await interaction.followup.send(view=notice_card(_EMPTY), ephemeral=True)
-                    return
-                reply = await personal_memory_reply(
-                    # Always the invoker's own: nothing in `path` selects an account.
-                    await get_own_personal_memory_store(
-                        runtime.sessionmaker, runtime.anthropic, agent
-                    ),
-                    agent_name=agent.agent_name,
-                    request=request,
-                    command="/memory path:",
-                    held=agent.hold is not None,
-                )
-                # Memory itself is plain text; Daimon's own words are a card.
-                text = _personal_text(reply)
-                if reply.content is not None or reply.paths:
-                    await interaction.followup.send(
-                        text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
-                    )
-                else:
-                    await interaction.followup.send(
-                        view=notice_card(text),
-                        ephemeral=True,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                return
-            resolved = await _resolve_store(runtime, interaction)
-            if resolved is None:
-                await interaction.followup.send(view=notice_card(_EMPTY), ephemeral=True)
-                return
-            agent_name, store = resolved
-            if path is None:
-                paths = await list_memory_paths(store)
-                if not paths:
-                    await interaction.followup.send(view=notice_card(_EMPTY), ephemeral=True)
-                    return
-                body = "\n".join(f"- `{p}`" for p in paths)
+            agent = await _resolve_agent(runtime, interaction)
+            if agent is None:
                 await interaction.followup.send(
-                    _truncate(f"**{agent_name}'s memory** ({len(paths)} files)\n{body}"),
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
+                    view=notice_card("No agent is available here."), ephemeral=True
                 )
                 return
-            content = await get_memory_content(store, path)
-            if content is None:
-                await interaction.followup.send(
-                    view=notice_card(
-                        f"No memory file called `{path}`.\n\nRun `/memory` to see them all."
-                    ),
-                    ephemeral=True,
-                )
-                return
-            await interaction.followup.send(
-                _fenced(f"**`{path}`**", content, _DISCORD_LIMIT),
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
+            request = parse_memory_args("forget-mine" + (f" {code}" if code else ""))
+            reply = await personal_memory_reply(
+                await get_own_personal_memory_store(runtime.sessionmaker, runtime.anthropic, agent),
+                agent_name=agent.agent_name,
+                request=request,
+                command="/memory",
+                held=agent.hold is not None,
             )
+            message = "\n\n".join(x for x in (reply.title, reply.hint) if x)
+            await interaction.followup.send(view=notice_card(message), ephemeral=True)
         except (DaimonError, anthropic.APIError, discord.HTTPException, SQLAlchemyError) as exc:
             log.warning(
                 "memory.handler.failed", rid=rid, error=str(exc), causes=backend_refusal_causes(exc)
             )
             await interaction.followup.send(
-                view=notice_card(render_error(exc, request_id=rid)),
-                ephemeral=True,
+                view=notice_card(render_error(exc, request_id=rid)), ephemeral=True
             )
 
 

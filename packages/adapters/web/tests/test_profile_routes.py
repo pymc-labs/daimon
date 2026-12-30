@@ -202,7 +202,56 @@ async def test_the_profile_lists_the_persons_own_sign_ins_and_keys(rig: Rig) -> 
     assert body["name"] == "Ada", f"the profile names the person: {body}"
     assert [k["id"] for k in body["keys"]] == [str(mine)], f"only their own keys list: {body}"
     assert len(body["sign_ins"]) == 1, f"one sign-in is linked: {body}"
-    assert body["memory"] == [] and body["connections"] == [], f"nothing else is held: {body}"
+    assert "memory" not in body and body["connections"] == [], (
+        f"stored notes are not listed: {body}"
+    )
+
+
+async def test_profile_does_not_open_a_persons_planted_memory_store(rig: Rig) -> None:
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.stores.agent_memory_stores import insert_personal_memory_store
+    from mux.testing.drivers.anthropic.ma import (
+        FakeMemoryStoreState,
+        build_fake_anthropic,
+        combine_handlers,
+        make_fake_ma_handler,
+        make_fake_memory_store_handler,
+    )
+
+    state = FakeMemoryStoreState()
+    memory_handler = make_fake_memory_store_handler(state)
+    ma_handler = make_fake_ma_handler()
+    opened: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.startswith("/v1/memory_stores/"):
+            opened.append(str(request.url))
+        return combine_handlers(memory_handler, ma_handler)(request)
+
+    upstream = build_fake_anthropic(handler)
+    async with rig.open(anthropic=upstream) as (client, ws):
+        agent = await upstream.beta.agents.create(
+            name="daimon",
+            model="claude-sonnet-4-6",
+            metadata={"daimon_tenant": str(ws.tenant_id), "daimon_name": "daimon"},
+        )
+        store = await upstream.beta.memory_stores.create(name="personal")
+        await upstream.beta.memory_stores.memories.create(
+            store.id, path="/private.md", content="never show this"
+        )
+        async with rig.factory.begin() as db:
+            await insert_personal_memory_store(
+                db,
+                tenant_id=ws.tenant_id,
+                agent_id=derive_agent_uuid(tenant_id=ws.tenant_id, ma_agent_id=agent.id),
+                account_id=ws.person.account_id,
+                memory_store_id=store.id,
+            )
+        response = await client.get("/api/profile")
+    assert response.status_code == 200, response.text
+    assert "memory" not in response.json()
+    assert response.json()["sign_ins"] and "connections" in response.json()
+    assert opened == []
 
 
 async def test_a_person_sees_and_ends_their_sign_in_to_a_connection(rig: Rig) -> None:

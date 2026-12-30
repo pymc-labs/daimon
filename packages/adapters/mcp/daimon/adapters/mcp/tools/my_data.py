@@ -34,15 +34,8 @@ class MyConnection:
 
 
 @dataclass(frozen=True)
-class MyMemory:
-    agent_id: str
-    files: list[str]
-
-
-@dataclass(frozen=True)
 class MyData:
     connections: list[MyConnection]
-    memory: list[MyMemory]
 
 
 @dataclass(frozen=True)
@@ -76,13 +69,6 @@ async def _list_impl(runtime: McpRuntime, auth: AuthIdentity) -> MyData:
                 session, subject=subject, tenant_id=auth.tenant_id, account_id=auth.account_id
             )
             signed_in = await sign_in.held(session, _person(auth))
-            memory = await profile.list_personal_memory(
-                session,
-                runtime.client,
-                subject=subject,
-                tenant_id=auth.tenant_id,
-                account_id=auth.account_id,
-            )
     except DaimonError as err:
         raise ToolError(str(err)) from err
     return MyData(
@@ -90,7 +76,6 @@ async def _list_impl(runtime: McpRuntime, auth: AuthIdentity) -> MyData:
             *(MyConnection(c.kind, c.label, "") for c in connections),
             *(MyConnection("connection", c.name, str(c.id)) for c in signed_in),
         ],
-        memory=[MyMemory(str(m.agent_id), list(m.paths)) for m in memory],
     )
 
 
@@ -153,8 +138,7 @@ async def _disconnect_impl(
 def register_my_data_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool
     async def list_my_data(ctx: Context) -> MyData:  # pyright: ignore[reportUnusedFunction]
-        """List what is held for you: connected accounts and sign-ins, and personal memory per
-        agent. Ids feed remove_my_data."""
+        """List your connected accounts and sign-ins. Connection ids feed remove_my_data."""
         return await _list_impl(runtime, await _auth(ctx))
 
     @mcp.tool
@@ -165,7 +149,7 @@ def register_my_data_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         agent_id: str = "",
         key: str = "",
     ) -> MyDataChange:
-        """Remove your own, by ids from list_my_data or list_coding_keys: memory (agent_id), a
+        """Remove your own data: all your notes with an agent (agent_id), a
         connected account (its kind, as listed), a sign-in to a connection (key) or a
         coding_key (key; an admin adds agent_id for another person's)."""
         auth = await _auth(ctx)
