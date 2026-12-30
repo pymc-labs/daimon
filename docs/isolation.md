@@ -135,21 +135,16 @@ where open to it, the seven for [connections](connections.md), with the usual ca
 Setting or removing the mark ends the agent's open conversations: a follow-up is
 refused as an agent change.
 
-People manage their own store in chat:
+People can clear their own stored notes in chat:
 
 | Command | Effect |
 | --- | --- |
-| `/memory` (Discord, Slack), `memory` (Teams) | show the shared store, read-only |
-| `/memory mine` | list your personal store; `mine /<path>` shows one file |
-| `/memory forget-mine` | preview deletion and a six-character code |
-| `/memory forget-mine <code>` | delete every memory in your store |
+| `/memory forget-mine` (Discord, Slack), `memory forget-mine` (Teams) | get a code to confirm clearing all your notes with the agent here |
+| `/memory forget-mine <code>` | clear those notes if they have not changed |
 
-In a place held for outside members or a shared channel, `/memory` shows the
-channel's own store, and `mine` and `forget-mine` touch nothing. A store that
-changed since the preview needs a new code, and newer memories are kept. Nobody
-can see or clear anyone else's store. Deleted memories keep their
-MA version history for 30 days. Deleting an agent archives its stores, and
-account deletion deletes every personal store, archived ones included.
+A place held for outside members or a shared channel does not use personal notes.
+A store that changed since the confirmation needs a new code. Deleting your account
+also deletes your personal stores.
 
 Memory written before personal stores existed may still hold personal facts.
 `daimon memory personal-report` lists, per agent, how many shared entries look
@@ -216,9 +211,9 @@ agent other people use needs an admin.
 A channel with `readers: own`, or limited readers, changes only from inside it.
 This holds for admins too. The channel's own agent follows the same rule. The
 rule covers permissions, prompt, tools and connections, budget, skills,
-environments, feature switches including memory, and coding keys. It also covers
-the agent's memory text. The panel in the channel and the chat tool in the
-channel count as inside. The hub, a DM, an agent key, a resumed turn
+environments, feature switches including memory, and coding keys. The panel in
+the channel and the chat tool in the channel count as inside. The hub, a DM,
+an agent key, a resumed turn
 and a routine do not. The operator CLI is the recovery path.
 
 <!-- knowledge: web -->

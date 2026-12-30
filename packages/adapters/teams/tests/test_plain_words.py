@@ -15,9 +15,8 @@ def test_feedback_memory_and_wizard_errors() -> None:
     assert feedback.THANKS_VOTE == "Thanks."
     assert feedback.THANKS_TEXT == "Thanks for the feedback."
     assert feedback.NEEDS_ONE == "Pick a reason or write a few words."
-    assert memory.KEPT_INSIDE == (
-        "This channel's rules keep its agent's memory out of this chat.\n\n"
-        "Ask the agent in that channel."
+    assert memory.VIEWS_GONE == (
+        "Memory views are gone. Use `memory forget-mine` to clear all your notes with this agent."
     )
     assert wizard._STALE == "This form just changed.\n\nCheck it and try again."  # pyright: ignore[reportPrivateUsage]
 

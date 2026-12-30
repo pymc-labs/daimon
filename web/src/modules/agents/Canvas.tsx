@@ -4,7 +4,7 @@ import {
   Background, BackgroundVariant, BaseEdge, type Edge, type EdgeProps, getViewportForBounds, Handle, type InternalNode, type Node, Position, ReactFlow, useEdgesState,
   useInternalNode, useNodesState, useReactFlow, useStore,
 } from "@xyflow/react"
-import { Blocks, Brain, Cable, ChevronDown, ChevronUp, Cpu, KeyRound, Maximize, Minus, Plug, Plus, ScrollText, Sparkles, Users, Wrench } from "lucide-react"
+import { Blocks, Cable, ChevronDown, ChevronUp, Cpu, KeyRound, Maximize, Minus, Plug, Plus, ScrollText, Sparkles, Users, Wrench } from "lucide-react"
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react"
 
 import { BrandIcon } from "@/components/brand"
@@ -14,7 +14,7 @@ import { useTheme } from "@/lib/theme-context"
 import { cn } from "@/lib/utils"
 import { pressProps } from "@/lib/filters"
 import { useFeatures, useFeatureSchema } from "@/modules/features/api"
-import { useAgentKeys, useCodingKeys, useKnowledge } from "./setup/api"
+import { useAgentKeys, useCodingKeys } from "./setup/api"
 import { GithubFacts } from "./setup/GithubPanel"
 import { Dot, Locked, Pill, PlaceIcon, RuleChip } from "./bits"
 import { bounds, depLine, layoutNarrow, layoutRing, spine, spoke, type Box, type Group, type Pt, type Size } from "./layout"
@@ -299,17 +299,6 @@ function KeysNode() {
   )
 }
 
-function KnowledgeNode() {
-  const { agent } = useCanvas()
-  const k = useKnowledge(agent.id, agent.can_view_details)
-  const n = k.data ? Number(k.data.shared) + k.data.channels.length : undefined
-  return (
-    <Card id="knowledge" icon={<Brain />} title="Knowledge" count={n}>
-      <div className="p-3 text-xs text-faint">{k.data ? (n ? `${k.data.shared ? "Shared" : ""}${k.data.shared && k.data.channels.length ? ", " : ""}${k.data.channels.length ? `${k.data.channels.length} in channels` : ""}` : "Nothing yet") : ""}</div>
-    </Card>
-  )
-}
-
 function CodingNode() {
   const { agent } = useCanvas()
   const keys = useCodingKeys(agent.id, agent.can_view_details)
@@ -367,7 +356,7 @@ function PlatformNode({ id }: { id: string }) {
 
 const NODE_TYPES = {
   agent: AgentNode, instructions: InstructionsNode, model: ModelNode, places: PlacesNode,
-  skills: SkillsNode, tools: ToolsNode, people: PeopleNode, keys: KeysNode, coding: CodingNode, knowledge: KnowledgeNode, github: GithubNode, connections: ConnectionsNode, mcp: ({ id }: { id: string }) => <McpNode id={id} />,
+  skills: SkillsNode, tools: ToolsNode, people: PeopleNode, keys: KeysNode, coding: CodingNode, github: GithubNode, connections: ConnectionsNode, mcp: ({ id }: { id: string }) => <McpNode id={id} />,
   platform: ({ id }: { id: string }) => <PlatformNode id={id} />,
 }
 
@@ -418,7 +407,7 @@ const EDGE_TYPES = { line: LineEdge }
 /** The agent's brief and its abilities; keys, coding keys and GitHub are setup, for those who see it. */
 const lanes = (agent: Agent) => ({
   left: ["instructions", "model", "places", "people"],
-  right: ["skills", "tools", ...(agent.can_view_details ? ["knowledge", "keys", "coding", "github"] : [])],
+  right: ["skills", "tools", ...(agent.can_view_details ? ["keys", "coding", "github"] : [])],
 })
 /** The ring, clockwise from the top: abilities top right with skills nearest the connections they call, connections below, the brief top left. */
 const groups = (agent: Agent, conns: string[]): Group[] => {

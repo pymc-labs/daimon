@@ -96,10 +96,14 @@ See [Defaults](defaults.md#skills), [GitHub](github.md) and
 
 ## Memory
 
-Memory is what an agent keeps between conversations. **Shared** memory belongs to
-the agent, and everyone who talks to it can read it. **Personal** memory belongs to one
-person and agent, and only that person's sessions mount it. A restricted channel
-keeps **channel** memory of its own.
+Stored notes are not shown in chat or personal-data tools. You can clear your
+own notes with an agent using `forget-mine` in chat. Deleting your account
+removes your personal notes.
+
+<!-- knowledge: web -->
+The web app does not show stored notes. You can clear your own notes using
+Forget on your profile.
+<!-- /knowledge -->
 
 **Repository memory** holds notes about a GitHub repo that every agent working on
 it shares. See [Isolation](isolation.md#agent-memory) and
