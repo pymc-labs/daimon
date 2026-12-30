@@ -123,9 +123,9 @@ From then on, invite people and grant roles under **Admin** > **People**.
 
 ## Your profile
 
-Everyone signed in opens **Profile** from the user menu. It lists what each
-agent remembers about you, with **Forget**, your sign-ins (Discord, Slack, Microsoft)
-and the accounts connected to you (Microsoft 365 and tool servers), each with a disconnect. Disconnecting
+Everyone signed in opens **Profile** from the user menu. It lets you clear all
+your notes with an agent, and lists your sign-ins (Discord, Slack, Microsoft)
+and connected accounts (Microsoft 365 and tool servers). Disconnecting
 deletes what Daimon holds; it does not revoke the grant at the other service.
 It also lists your coding keys, which you can revoke.
 

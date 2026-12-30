@@ -65,7 +65,7 @@ async def load_target(deps: AgentEditDeps, *, actor: AgentActor, ma_agent_id: st
         )
     async with deps.session_factory() as session:
         policy = await load_access_policy(session, tenant_id=actor.tenant_id)
-    # A private channel's own agent changes, and shows its memory, only inside the channel.
+    # A private channel's own agent changes only inside the channel.
     # Only an admin is held to it: an owner's own view of the agent stays as it was.
     sealed = (
         sealed_outside(

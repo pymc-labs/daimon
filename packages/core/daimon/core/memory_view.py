@@ -288,8 +288,7 @@ async def personal_memory_reply(
             hint=f"Run {command} {FORGET_MINE} to clear them.",
             error=True,
         )
-    # Listed once: a forget confirmation is checked against, and deletes only,
-    # exactly this snapshot.
+    # Read one snapshot: confirmation deletes only these unchanged records.
     records = await store.records()
     code = forget_code(store.id, records)
     if not records:
@@ -312,16 +311,16 @@ async def personal_memory_reply(
     title = f"Deleted {_files(deleted)} from your personal memory with {agent_name}."
     if kept:
         title += (
-            f" Kept {_files(kept)} written or changed since you were shown the list; "
+            f" Kept {_files(kept)} written or changed since you asked to clear them; "
             f"run {command} {FORGET_MINE} again to clear them too."
         )
     return PersonalMemoryReply(title)
 
 
 async def delete_memory_records(store: MemoryStore, records: list[MemoryRecord]) -> int:
-    """Delete exactly `records`, each only while its content is still what was listed.
+    """Delete exactly `records`, each only while its content still matches the snapshot.
 
-    Never lists again: a memory written after `records` were listed is not in
+    Never adds later records: a memory written after the snapshot is not in
     them and stays. One whose content changed since stays too. The store and
     its binding stay. Returns how many were deleted.
     """

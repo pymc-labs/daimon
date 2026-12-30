@@ -9,6 +9,7 @@ from typing import cast
 import pytest
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import my_data as tool
+from daimon.adapters.mcp.tools.agents import AgentInfo
 from daimon.core.stores import connections, connector_tokens
 from daimon.testing.factories import make_account, make_tenant
 from fastmcp.exceptions import ToolError
@@ -28,33 +29,74 @@ def card_confirmed(monkeypatch):
 
 
 @pytest.mark.parametrize("extra", [{"foreign_home_id": "other-org"}, {"agent_id": uuid.uuid4()}])
-async def test_forget_when_not_a_person_then_refused(extra, monkeypatch):
-    called = []
-
-    async def fake(*_a, **_k):
-        called.append(1)
-        return 1
-
-    monkeypatch.setattr(tool.profile, "forget_personal_memory", fake)
+async def test_forget_when_not_a_person_then_refused(extra):
     with pytest.raises(ToolError):
         await tool._forget_impl(fake_runtime(), make_auth(**extra), str(uuid.uuid4()))
-    assert not called, "a refused caller must not reach the core call"
 
 
-async def test_forget_when_person_then_scoped_to_their_account(monkeypatch):
-    seen = {}
-
-    async def fake(_session, _client, **kwargs):
-        seen.update(kwargs)
-        return 3
-
-    monkeypatch.setattr(tool.profile, "forget_personal_memory", fake)
-    auth, agent = make_auth(admin=False), uuid.uuid4()
-    out = await tool._forget_impl(fake_runtime(), auth, str(agent))
-    assert (out.action, out.removed) == ("forgot_memory", 3), "the count of removed files is data"
-    assert seen["account_id"] == auth.account_id and seen["agent_id"] == agent, (
-        "the call is scoped to the caller's own account"
+@pytest.mark.parametrize("id_kind", ["listed", "derived"], ids=["agent listing id", "old UUID"])
+async def test_forget_uses_an_obtainable_agent_id_and_clears_only_the_callers_store(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], id_kind: str
+):
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.stores.agent_memory_stores import (
+        get_personal_memory_store_id,
+        insert_personal_memory_store,
     )
+    from mux.testing.drivers.anthropic.ma import (
+        FakeMemoryStoreState,
+        build_fake_anthropic,
+        combine_handlers,
+        make_fake_ma_handler,
+        make_fake_memory_store_handler,
+    )
+
+    tenant = await make_tenant(db_session, platform="discord")
+    me, other = [await make_account(db_session, tenant=tenant) for _ in range(2)]
+    client = build_fake_anthropic(
+        combine_handlers(
+            make_fake_memory_store_handler(FakeMemoryStoreState()), make_fake_ma_handler()
+        )
+    )
+    agent = await client.beta.agents.create(
+        name="helper",
+        model="claude-sonnet-4-6",
+        metadata={"daimon_tenant": str(tenant.id), "daimon_name": "helper"},
+    )
+    agent_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.id)
+    stores = []
+    for account, path in ((me, "/mine.md"), (other, "/theirs.md")):
+        store = await client.beta.memory_stores.create(name="personal")
+        await client.beta.memory_stores.memories.create(store.id, path=path, content="private")
+        await insert_personal_memory_store(
+            db_session,
+            tenant_id=tenant.id,
+            agent_id=agent_uuid,
+            account_id=account.id,
+            memory_store_id=store.id,
+        )
+        stores.append(store)
+    await db_session.commit()
+    runtime = cast(McpRuntime, SimpleNamespace(session_factory=db_session_factory, client=client))
+    auth = dataclasses.replace(make_auth(admin=False), tenant_id=tenant.id, account_id=me.id)
+
+    listed_id = AgentInfo.from_ma(agent).id
+    assert listed_id.startswith("agent_"), "the agent listing returns provider-style ids"
+    out = await tool._forget_impl(
+        runtime, auth, listed_id if id_kind == "listed" else str(agent_uuid)
+    )
+
+    assert out == tool.MyDataChange("forgot_memory", 1)
+    for store, expected in zip(stores, ([], ["/theirs.md"]), strict=True):
+        records = await client.beta.memory_stores.memories.list(store.id, path_prefix="/")
+        assert [item.path async for item in records] == expected
+    async with db_session_factory() as session:
+        assert (
+            await get_personal_memory_store_id(
+                session, tenant_id=tenant.id, agent_id=agent_uuid, account_id=me.id
+            )
+            == stores[0].id
+        )
 
 
 async def test_disconnect_when_nothing_connected_then_tool_error(monkeypatch):

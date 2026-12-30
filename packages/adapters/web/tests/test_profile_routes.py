@@ -202,14 +202,24 @@ async def test_the_profile_lists_the_persons_own_sign_ins_and_keys(rig: Rig) -> 
     assert body["name"] == "Ada", f"the profile names the person: {body}"
     assert [k["id"] for k in body["keys"]] == [str(mine)], f"only their own keys list: {body}"
     assert len(body["sign_ins"]) == 1, f"one sign-in is linked: {body}"
-    assert "memory" not in body and body["connections"] == [], (
+    assert body["memory"] == [] and body["connections"] == [], (
         f"stored notes are not listed: {body}"
     )
 
 
-async def test_profile_does_not_open_a_persons_planted_memory_store(rig: Rig) -> None:
+@pytest.mark.parametrize(
+    ("visitor", "agents_off"),
+    [(False, False), (True, False), (False, True)],
+    ids=["member", "visitor", "agents module off"],
+)
+async def test_profile_names_a_real_agent_and_forgets_its_planted_store(
+    rig: Rig, visitor: bool, agents_off: bool
+) -> None:
     from daimon.core.ma_identity import derive_agent_uuid
-    from daimon.core.stores.agent_memory_stores import insert_personal_memory_store
+    from daimon.core.stores.agent_memory_stores import (
+        get_personal_memory_store_id,
+        insert_personal_memory_store,
+    )
     from mux.testing.drivers.anthropic.ma import (
         FakeMemoryStoreState,
         build_fake_anthropic,
@@ -229,7 +239,18 @@ async def test_profile_does_not_open_a_persons_planted_memory_store(rig: Rig) ->
         return combine_handlers(memory_handler, ma_handler)(request)
 
     upstream = build_fake_anthropic(handler)
-    async with rig.open(anthropic=upstream) as (client, ws):
+    async with rig.open(visitor=visitor, anthropic=upstream) as (client, ws):
+        if agents_off:
+            async with rig.factory.begin() as db:
+                await set_feature_value(
+                    db,
+                    tenant_id=ws.tenant_id,
+                    target=FeatureTarget("workspace"),
+                    key="web.agents",
+                    value="off",
+                    set_by=None,
+                    surface="web",
+                )
         agent = await upstream.beta.agents.create(
             name="daimon",
             model="claude-sonnet-4-6",
@@ -239,19 +260,36 @@ async def test_profile_does_not_open_a_persons_planted_memory_store(rig: Rig) ->
         await upstream.beta.memory_stores.memories.create(
             store.id, path="/private.md", content="never show this"
         )
+        agent_id = derive_agent_uuid(tenant_id=ws.tenant_id, ma_agent_id=agent.id)
         async with rig.factory.begin() as db:
             await insert_personal_memory_store(
                 db,
                 tenant_id=ws.tenant_id,
-                agent_id=derive_agent_uuid(tenant_id=ws.tenant_id, ma_agent_id=agent.id),
+                agent_id=agent_id,
                 account_id=ws.person.account_id,
                 memory_store_id=store.id,
             )
         response = await client.get("/api/profile")
-    assert response.status_code == 200, response.text
-    assert "memory" not in response.json()
-    assert response.json()["sign_ins"] and "connections" in response.json()
-    assert opened == []
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["agents"] == [{"id": str(agent_id), "name": "daimon"}]
+        assert body["memory"] == []
+        assert body["sign_ins"] and "connections" in body
+        assert opened == [], "the selector must not open the planted store"
+        if visitor or agents_off:
+            assert (await client.get("/api/agents")).status_code == 403
+        gone = await client.post(f"/api/profile/memory/{body['agents'][0]['id']}/forget")
+        assert gone.status_code == 200, gone.text
+        assert gone.json() == {"removed": 1}
+        records = await upstream.beta.memory_stores.memories.list(store.id, path_prefix="/")
+        assert [item.path async for item in records] == []
+        async with rig.factory() as db:
+            assert (
+                await get_personal_memory_store_id(
+                    db, tenant_id=ws.tenant_id, agent_id=agent_id, account_id=ws.person.account_id
+                )
+                == store.id
+            )
 
 
 async def test_a_person_sees_and_ends_their_sign_in_to_a_connection(rig: Rig) -> None:

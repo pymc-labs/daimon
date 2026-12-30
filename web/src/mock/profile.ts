@@ -12,11 +12,13 @@ const ago = (h: number) => new Date(Date.now() - h * 3_600_000).toISOString()
 const ahead = (d: number) => new Date(Date.now() + d * 86_400_000).toISOString()
 const GONE = () => HttpResponse.json({ detail: "That isn't here any more." }, { status: 404 })
 
-const daimon = { id: "ag_default", name: "Daimon" }
-const mmm = { id: "ag_mmm", name: "MMM Analyst" }
+const daimon = { id: "00000000-0000-0000-0000-000000000003", name: "Daimon" }
+const mmm = { id: "00000000-0000-0000-0000-000000000004", name: "MMM Analyst" }
 
 const state: Profile = {
   name: "",
+  agents: [daimon, mmm],
+  memory: [],
   connections: [
     { kind: "microsoft", label: "Microsoft 365", key: "" },
   ],

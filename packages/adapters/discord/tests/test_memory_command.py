@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
 
+import discord
+import httpx
 from daimon.adapters.discord.commands.memory import VIEWS_GONE, MemoryCog
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
@@ -12,6 +14,7 @@ from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.stores.agent_memory_stores import insert_memory_store
 from daimon.testing.factories import make_tenant
 from daimon.testing.settings_mock import bare_settings
+from discord.ext import commands
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
@@ -34,7 +37,9 @@ def _interaction(runtime: DiscordRuntime) -> MagicMock:
     return interaction
 
 
-async def _setup(db_session, db_session_factory, *, seed: dict[str, str]):
+async def _setup(
+    db_session, db_session_factory, *, seed: dict[str, str], opened: list[str] | None = None
+):
     """Create tenant + MA agent + channel-resolvable config + bound store."""
     # make_tenant derives tenant_id from (platform, workspace_id) itself — it
     # doesn't take an id= override — so passing the same workspace_id the
@@ -44,9 +49,18 @@ async def _setup(db_session, db_session_factory, *, seed: dict[str, str]):
     tenant = await make_tenant(db_session, workspace_id=str(GUILD_ID))
     assert tenant.id == tenant_id
     mem_state = FakeMemoryStoreState()
-    client = build_fake_anthropic(
-        combine_handlers(make_fake_memory_store_handler(mem_state), make_fake_ma_handler())
-    )
+    upstream = combine_handlers(make_fake_memory_store_handler(mem_state), make_fake_ma_handler())
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if (
+            opened is not None
+            and request.method == "GET"
+            and request.url.path.startswith("/v1/memory_stores/")
+        ):
+            opened.append(str(request.url))
+        return upstream(request)
+
+    client = build_fake_anthropic(handler)
     agent = await client.beta.agents.create(
         name="daimon",
         model="claude-sonnet-4-6",
@@ -124,6 +138,13 @@ async def test_only_forgetting_is_available_and_old_forms_explain_the_change(
     db_session, db_session_factory
 ) -> None:
     assert MemoryCog.memory.name == "memory"
+    assert MemoryCog.memory.guild_only is True
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.none())
+    await bot.add_cog(MemoryCog(bot))
+    registered = bot.tree.get_command("memory")
+    assert registered is not None
+    assert registered.to_dict(bot.tree)["dm_permission"] is False
+    await bot.close()
     runtime = await _setup(db_session, db_session_factory, seed={"/team.md": "shared secret"})
     for path in (None, "mine", "/team.md", "mine /team.md"):
         assert await _say(runtime, user_id=777, path=path) == VIEWS_GONE

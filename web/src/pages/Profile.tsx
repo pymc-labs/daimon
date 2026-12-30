@@ -10,7 +10,6 @@ import { QueryState } from "@/components/QueryState"
 import { Page } from "@/components/shell/Page"
 import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { useAgents } from "@/modules/agents/api"
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -26,6 +25,8 @@ import { reset } from "@/modules/chat/turns"
 type AgentRef = { id: string; name: string }
 export type Profile = {
   name: string
+  agents?: AgentRef[]
+  memory: []
   connections: { kind: "microsoft" | "slack" | "connection"; label: string; key: string }[]
   sign_ins: { id: string; provider: string; label: string }[]
   chat_accounts: { platform: string; name: string | null }[]
@@ -90,7 +91,6 @@ const Row = ({ children }: { children: React.ReactNode }) => <div className="fle
 function Body({ d }: { d: Profile }) {
   const qc = useQueryClient()
   const confirm = useConfirm()
-  const agents = useAgents()
   const [forgetAgent, setForgetAgent] = useState("")
   const done = (msg: string) => { void qc.invalidateQueries({ queryKey: KEY }); toast(msg) }
   const forget = useMutation({
@@ -123,10 +123,10 @@ function Body({ d }: { d: Profile }) {
           <span className="min-w-0 flex-1">Clear all your notes with an agent</span>
           <Select value={forgetAgent} onValueChange={setForgetAgent}>
             <SelectTrigger aria-label="Agent"><SelectValue placeholder="Choose agent" /></SelectTrigger>
-            <SelectContent><SelectGroup>{agents.data?.map((a) => <SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>)}</SelectGroup></SelectContent>
+            <SelectContent><SelectGroup>{d.agents?.map((a) => <SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>)}</SelectGroup></SelectContent>
           </Select>
           <Button variant="ghost" size="sm" disabled={!forgetAgent || forget.isPending} onClick={async () => {
-            const agent = agents.data?.find((a) => a.id === forgetAgent)
+            const agent = d.agents?.find((a) => a.id === forgetAgent)
             if (agent && await confirm({ title: `Forget all your notes with ${agent.name}?`, body: "All of your notes with this agent are deleted.", action: "Forget", destructive: true })) forget.mutate(agent.id)
           }}>Forget</Button>
         </Row>

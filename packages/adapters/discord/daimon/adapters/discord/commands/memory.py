@@ -132,6 +132,7 @@ class MemoryCog(commands.Cog):
         self.bot: commands.Bot = bot
 
     @app_commands.command(name="memory", description=DESCRIPTIONS["memory"])
+    @app_commands.guild_only()
     @app_commands.describe(path="Use forget-mine to clear all your notes with this agent")
     @require_registered_guild
     async def memory(self, interaction: BotInteraction, path: str | None = None) -> None:

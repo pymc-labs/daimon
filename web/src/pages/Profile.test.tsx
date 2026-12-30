@@ -18,9 +18,11 @@ vi.mock("@/lib/api", async (importOriginal) => ({
   api: { get: vi.fn(), post: vi.fn(), del: vi.fn() },
 }))
 
-const daimon = { id: "ag_daimon", name: "Daimon" }
+const daimon = { id: "00000000-0000-0000-0000-000000000003", name: "Daimon" }
 const data: Profile = {
   name: "user-1",
+  agents: [daimon],
+  memory: [],
   connections: [{ kind: "connection", label: "Ticket tracker", key: "cn_tickets" }],
   sign_ins: [{ id: "i1", provider: "microsoft", label: "maya@fernhill.example" }],
   chat_accounts: [],
@@ -70,15 +72,16 @@ function view({
   readWorkspace = () => "workspace-1",
   workspaceNames = ["North", "South"],
   name = "user-1",
+  profile = {},
 }: {
   readPreview?: () => Partial<DeletePreview> | Promise<Partial<DeletePreview>>
   readWorkspace?: () => string
   workspaceNames?: readonly [string, string]
   name?: string
+  profile?: Partial<Profile>
 } = {}) {
   vi.mocked(api.get).mockImplementation(async (path: string) => {
-    if (path === "/api/profile") return { ...data, name } as never
-    if (path === "/api/agents") return [daimon] as never
+    if (path === "/api/profile") return { ...data, name, ...profile } as never
     if (path === "/api/me") {
       const id = readWorkspace()
       return {
@@ -135,6 +138,12 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals())
 
 describe("Profile", () => {
+  it("keeps deletion available while an older server has no agent selector field", async () => {
+    view({ profile: { agents: undefined } })
+    expect(await screen.findByRole("button", { name: "Delete my data" })).toBeVisible()
+    expect(screen.getByRole("button", { name: "Forget" })).toBeDisabled()
+  })
+
   it("forgets an agent's notes without listing stored paths", async () => {
     view()
     expect(screen.queryByText("/style.md")).toBeNull()
@@ -142,7 +151,8 @@ describe("Profile", () => {
     await userEvent.click(await screen.findByRole("option", { name: "Daimon" }))
     await userEvent.click(await screen.findByRole("button", { name: "Forget" }))
     await userEvent.click(await screen.findByRole("button", { name: "Forget" }))
-    expect(api.post).toHaveBeenCalledWith("/api/profile/memory/ag_daimon/forget")
+    expect(api.post).toHaveBeenCalledWith(`/api/profile/memory/${daimon.id}/forget`)
+    expect(api.get).not.toHaveBeenCalledWith("/api/agents")
   })
 
   it("disconnects a connected account but never the one signed in with", async () => {

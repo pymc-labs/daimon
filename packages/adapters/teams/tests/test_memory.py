@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 
 import pytest
 from anthropic import AsyncAnthropic
@@ -75,12 +76,15 @@ async def _replies(
     async with running_service(
         build_teams_runtime(db_factory, anthropic=anthropic), fake
     ) as service:
+        start = len(fake.activity_requests)
         for n, text in enumerate(texts):
-            await post_activity(service, make_message_activity(text=text, activity_id=f"a-{n}"))
+            await post_activity(
+                service, make_message_activity(text=text, activity_id=f"a-{start + n}")
+            )
             async with asyncio.timeout(10):
-                while len(fake.activity_requests) == n:
+                while len(fake.activity_requests) == start + n:
                     await asyncio.sleep(0.01)
-    return [json.dumps(r.body, ensure_ascii=False) for r in fake.activity_requests]
+    return [json.dumps(r.body, ensure_ascii=False) for r in fake.activity_requests[start:]]
 
 
 async def _seed_personal(
@@ -132,18 +136,7 @@ async def test_memory_only_forgets_the_senders_notes_without_showing_them(
         aad_object_id=OTHER_AAD_OBJECT_ID,
         files={"/other.md": "someone else"},
     )
-    from daimon.core.memory_store import AnthropicMemoryStore
-    from daimon.core.memory_view import MemoryRequest, personal_memory_reply
-
-    prepared = await personal_memory_reply(
-        AnthropicMemoryStore(anthropic, mine),
-        agent_name="daimon",
-        request=MemoryRequest("forget_ask"),
-        command="memory",
-    )
-    assert prepared.hint is not None
-    code = prepared.hint.split()[-1]
-    invalid, old_mine, old_path, preview, done = await _replies(
+    invalid, old_mine, old_path, preview = await _replies(
         db_session_factory,
         teams_api_fake,
         anthropic,
@@ -152,15 +145,22 @@ async def test_memory_only_forgets_the_senders_notes_without_showing_them(
             "memory mine",
             "memory /team.md",
             "memory forget-mine",
-            f"memory forget-mine {code}",
         ],
+    )
+    code = re.search(r"memory forget-mine ([0-9a-f]{6})", preview)
+    assert code is not None
+    (done,) = await _replies(
+        db_session_factory,
+        teams_api_fake,
+        anthropic,
+        [f"memory forget-mine {code.group(1)}"],
     )
     for answer in (invalid, old_mine, old_path):
         assert "Memory views are gone." in answer and "forget-mine" in answer
     for answer in (invalid, preview):
         assert "/team.md" not in answer and "shared secret" not in answer
         assert "/style.md" not in answer and "private secret" not in answer
-    assert code in preview
+    assert code.group(1) in preview
     assert "Deleted 1 file" in done
     assert "/style.md" not in done and "private secret" not in done
     remaining = [

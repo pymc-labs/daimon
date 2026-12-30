@@ -95,6 +95,9 @@ class KeyOut(BaseModel):
 
 class ProfileOut(BaseModel):
     name: str
+    agents: list[AgentRef]
+    # Remove after the next release, when the previous browser bundle is unsupported.
+    memory: list[object] = Field(default_factory=list[object])
     connections: list[ConnectionOut]
     sign_ins: list[SignInOut]
     chat_accounts: list[ChatAccountOut]
@@ -264,6 +267,7 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
                 )
         return ProfileOut(
             name=person.display_name,
+            agents=[ref(names, agent_id) for agent_id in sorted(names)],
             connections=[
                 *(ConnectionOut(kind=c.kind, label=c.label, key="") for c in accounts),
                 *(ConnectionOut(kind="connection", label=c.name, key=str(c.id)) for c in signed_in),
