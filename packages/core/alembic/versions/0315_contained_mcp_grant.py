@@ -20,7 +20,8 @@ def upgrade() -> None:
     op.create_check_constraint(
         "ck_mcp_tokens_contained",
         "mcp_tokens",
-        "contained IS NULL OR (kind = 'agent' AND surface = 'provider_turn')",
+        "contained IS NULL OR (kind = 'agent' AND surface IS NOT NULL "
+        "AND surface = 'provider_turn')",
     )
 
 

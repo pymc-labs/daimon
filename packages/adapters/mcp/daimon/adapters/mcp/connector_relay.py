@@ -29,7 +29,7 @@ from daimon.adapters.mcp.auth.verifier import (
     TOKEN_LABEL_CLAIM,
     DaimonJWTVerifier,
 )
-from daimon.adapters.mcp.contained_access import admits_claims
+from daimon.adapters.mcp.contained_access import admits_claims, visible_claims
 from daimon.adapters.mcp.door_relay import (
     SessionRequest,
     log_hosted_refusal,
@@ -1037,21 +1037,30 @@ class ConnectorRelay:
                 assert turn is not None and turn.token_jti is not None
                 assert turn.expires_at is not None and isinstance(asker, str)
                 assert served is not None and saved is not None and self._signed_door is not None
-                named_tool = params.get("name") if method == "tools/call" else None
-                if not await admits_claims(
-                    self._sessionmaker,
-                    self._settings,
-                    claims,
-                    server=key,
-                    tool=(named_tool if isinstance(named_tool, str) else "")
-                    if method == "tools/call"
-                    else None,
-                ):
-                    return _hosted_refusal(key, request_id, method, "contained_unavailable")
                 if run is not None:
                     return await self._session_request(
                         key, run, claims, message, raw_body, saved_agent=saved
                     )
+                named_tool = params.get("name") if method == "tools/call" else None
+                visible = (
+                    await visible_claims(self._sessionmaker, self._settings, claims, server=key)
+                    if method == "tools/list"
+                    else None
+                )
+                if (
+                    not visible
+                    if method == "tools/list" and CONTAINED_CLAIM in claims
+                    else not await admits_claims(
+                        self._sessionmaker,
+                        self._settings,
+                        claims,
+                        server=key,
+                        tool=(named_tool if isinstance(named_tool, str) else "")
+                        if method == "tools/call"
+                        else None,
+                    )
+                ):
+                    return _hosted_refusal(key, request_id, method, "contained_unavailable")
                 hosted = HostedCredential(
                     turn.tenant_id,
                     turn.account_id,
@@ -1062,9 +1071,10 @@ class ConnectorRelay:
                     asker,
                     connection,
                 )
-                return await self._signed_door(
+                response = await self._signed_door(
                     SessionRequest(hosted, *served, message, saved_agent=saved, ready_by=ready_by)
                 )
+                return self._filter_hosted_list(request_id, response, visible)
             message_text = (
                 REFUSE_UNVERIFIED_STEP_PLACE
                 if run is not None and run.workflow_execution is not None
@@ -1079,7 +1089,7 @@ class ConnectorRelay:
             return Response(status_code=403 if origin is None else 404)
         assert turn is not None
         named_tool = params.get("name") if method == "tools/call" else None
-        if not await admits_claims(
+        if method != "tools/list" and not await admits_claims(
             self._sessionmaker,
             self._settings,
             claims,
@@ -1297,7 +1307,12 @@ class ConnectorRelay:
         request_id, method = message["id"], str(message["method"])
         params = message.get("params")
         named_tool = params.get("name") if isinstance(params, dict) else None
-        if not await admits_claims(
+        visible = (
+            await visible_claims(self._sessionmaker, self._settings, claims, server=key)
+            if method == "tools/list"
+            else None
+        )
+        if method != "tools/list" and not await admits_claims(
             self._sessionmaker,
             self._settings,
             claims,
@@ -1345,18 +1360,7 @@ class ConnectorRelay:
                             credential, *served, message, raw_body, saved_agent=saved_agent
                         )
                     )
-                    if CONTAINED_CLAIM not in claims or method != "tools/list":
-                        return response
-                    body = _rpc_body(response)
-                    if "error" in body:
-                        return response
-                    result = body.get("result")
-                    listed = result.get("tools") if isinstance(result, dict) else None
-                    if not isinstance(listed, list):
-                        return _error(request_id, -32001, REFUSED_TEXT)
-                    tools = tuple(item for item in listed if isinstance(item, dict))
-                    filtered = await self._contained_list(claims, key, tools)
-                    return _reply(request_id, {"tools": cast(JsonValue, list(filtered))})
+                    return self._filter_hosted_list(request_id, response, visible)
             if method == "tools/call":
                 note("refused", "other_workspace")
                 return receiver_tool_error(request_id, REFUSED_TEXT)
@@ -1441,18 +1445,32 @@ class ConnectorRelay:
     ) -> Tools:
         if CONTAINED_CLAIM not in claims:
             return tools
-        allowed: list[dict[str, JsonValue]] = []
-        for item in tools:
-            name = item.get("name")
-            if isinstance(name, str) and await admits_claims(
-                self._sessionmaker,
-                self._settings,
-                claims,
-                server=server,
-                tool=name,
-            ):
-                allowed.append(item)
-        return tuple(allowed)
+        visible = await visible_claims(self._sessionmaker, self._settings, claims, server=server)
+        return tuple(item for item in tools if visible is not None and item.get("name") in visible)
+
+    @staticmethod
+    def _filter_hosted_list(
+        request_id: JsonValue, response: Response, visible: frozenset[str] | None
+    ) -> Response:
+        if visible is None:
+            return response
+        body = _rpc_body(response)
+        if "error" in body:
+            return response
+        result = body.get("result")
+        listed = result.get("tools") if isinstance(result, dict) else None
+        if not isinstance(listed, list):
+            return _error(request_id, -32001, REFUSED_TEXT)
+        return _reply(
+            request_id,
+            {
+                "tools": [
+                    item
+                    for item in listed
+                    if isinstance(item, dict) and item.get("name") in visible
+                ]
+            },
+        )
 
     async def _find(
         self, turn: RelayTurn, connector: Connector, reach: _Reach, name: str

@@ -983,7 +983,7 @@ def applicable_skills(
         mounts |= {bodies[sid].rsplit("/", 1)[-1] for sid in held if sid in bodies}
     picked: list[BetaManagedAgentsCustomSkill] = []
     for row in rows:
-        if row.owner_agent_name is not None and row.owner_agent_name not in agent_names:
+        if not channel_pin_applies(row, agent_names=agent_names):
             continue
         if row.skill_id in held or row.name in mounts:
             continue
@@ -993,6 +993,11 @@ def applicable_skills(
             BetaManagedAgentsCustomSkill(type="custom", skill_id=row.skill_id, version=row.version)
         )
     return tuple(picked)
+
+
+def channel_pin_applies(row: ChannelSkillRow, *, agent_names: tuple[str | None, ...]) -> bool:
+    """The owner filter used by live channel skill preparation and contained reads."""
+    return row.owner_agent_name is None or row.owner_agent_name in agent_names
 
 
 async def turn_channel_skills(

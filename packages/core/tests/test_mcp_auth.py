@@ -839,6 +839,24 @@ async def test_contained_claim_is_provider_only_and_rejects_host_builtins(
     assert reminted_claims[CONTAINED_CLAIM] == claims[CONTAINED_CLAIM]
     reminted_row = await get_mcp_token(db_session, jti=uuid.UUID(reminted_claims["jti"]))
     assert reminted_row is not None and reminted_row.contained == row.contained
+    from daimon.core.turn_hold import TurnHold
+
+    held = await mint_agent_mcp_token(
+        db_session,
+        **{**arguments, "platform": None, "channel_id": None},
+        hold=TurnHold("discord", "room-2", False),
+    )
+    held_claims = pyjwt.decode(held, b"s" * 32, algorithms=["HS256"], options=_NO_EXP)
+    held_row = await get_mcp_token(db_session, jti=uuid.UUID(held_claims["jti"]))
+    assert held_row is not None
+    assert held_row.channel_id == "room-2"
+    parsed_held = ContainedClaim(
+        contained.kind,
+        held_claims[CONTAINED_CLAIM]["digest"],
+        contained.id,
+    )
+    assert parsed_held.digest != contained.digest
+    assert verified_grant(parsed_held, held_row) is not None
     assert registered_agent_claims_match(row, claims, now=now, chat_execution=True)
     assert not registered_agent_claims_match(
         row,

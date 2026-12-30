@@ -28,7 +28,12 @@ from daimon.core.stores.contained_run import (
     record_definition,
     watch_row,
 )
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, operator_denied_key
+from daimon.core.tool_safety import (
+    DAIMON_SERVER_NAME,
+    ResolvedAgentToolRule,
+    ToolCall,
+    operator_denied_key,
+)
 from mux.contracts.resources import AgentSpec, MCPConnection
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -91,6 +96,7 @@ class ContainedRun:
     definition_skills: tuple[tuple[str, str], ...] = ()
     consent_servers: tuple[str, ...] = ()
     connection_servers: tuple[str, ...] = ()
+    agent_name: str | None = None
 
     def __post_init__(self) -> None:
         names = [name for name, _ in self.servers]
@@ -162,6 +168,7 @@ class ContainedRun:
             connection_servers=tuple(
                 name for name in self.connection_servers if name in kept_names
             ),
+            agent_name=target.name,
         )
 
 
@@ -179,6 +186,7 @@ class ContainedGrant:
     definition_skills: tuple[tuple[str, str], ...] = ()
     consent_servers: tuple[str, ...] = ()
     connection_servers: tuple[str, ...] = ()
+    agent_name: str | None = None
     binding: RunIdentity | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -205,6 +213,7 @@ class ContainedGrant:
         return {
             "kind": self.kind,
             "agent_id": self.agent_id,
+            "agent_name": self.agent_name,
             "own_url": self.own_url,
             "definition_urls": [list(pair) for pair in sorted(self.definition_urls)],
             "definition_skills": [list(pin) for pin in sorted(self.definition_skills)],
@@ -252,6 +261,7 @@ class ContainedGrant:
         if set(row) != {
             "kind",
             "agent_id",
+            "agent_name",
             "own_url",
             "definition_urls",
             "definition_skills",
@@ -288,6 +298,7 @@ class ContainedGrant:
         try:
             kind = row["kind"]
             agent_id = row["agent_id"]
+            agent_name = row["agent_name"]
             own_url = row["own_url"]
             own, builtins = strings(row["daimon_tools"]), strings(row["builtins"])
             skills, servers = pairs(row["skills"]), pairs(row["servers"])
@@ -300,6 +311,7 @@ class ContainedGrant:
                 not isinstance(kind, str)
                 or not kind
                 or not isinstance(agent_id, str)
+                or (agent_name is not None and not isinstance(agent_name, str))
                 or (own_url is not None and not isinstance(own_url, str))
             ):
                 return None
@@ -338,6 +350,7 @@ class ContainedGrant:
                 definition_skills,
                 consent_servers,
                 connection_servers,
+                agent_name,
             )
             if grant.to_record() != row:
                 return None
@@ -451,8 +464,10 @@ async def _watch_authority(
     session: AsyncSession, settings: Settings | None, run: RunIdentity, session_id: str | None
 ) -> bool:
     del settings
+    from daimon.core.continuity.watch_turn import watch_delivery_place
     from daimon.core.errors import WatchFeatureUnreadable
-    from daimon.core.stores.watches import watch_runs
+    from daimon.core.stores.turn_origins import get_session_origin
+    from daimon.core.stores.watches import live_conversation, watch_runs
 
     wake = await watch_row(session, tenant_id=run.tenant_id, watch_id=run.id)
     if wake is None:
@@ -460,7 +475,6 @@ async def _watch_authority(
     if (
         run.platform is None
         or wake.platform != run.platform
-        or wake.parent_channel_id != run.channel_id
         or wake.target_ma_agent_id != run.agent_id
         or wake.requester_account_id != run.account_id
     ):
@@ -472,13 +486,46 @@ async def _watch_authority(
     if active is None:
         return False
     if session_id is None:
-        return True
-    expected = (
-        active.watch.session_id
-        if active.watch.delivery == "thread"
-        else active.firing.delivery_session_id
+        return run.channel_id == wake.parent_channel_id
+    if run.channel_id is None:
+        return False
+    origin = await get_session_origin(
+        session,
+        tenant_id=run.tenant_id,
+        account_id=run.account_id,
+        platform=run.platform,
+        chat_session_id=session_id,
+        now=datetime.now(UTC),
     )
-    return expected is not None and expected == session_id
+    if (
+        origin is None
+        or origin.attended
+        or origin.responder_ma_agent_id != run.agent_id
+        or origin.thread_id != run.channel_id
+    ):
+        return False
+    live = await live_conversation(
+        session,
+        tenant_id=run.tenant_id,
+        platform=run.platform,
+        channel_id=origin.parent_channel_id,
+        thread_id=run.channel_id,
+        account_id=run.account_id,
+        agent_id=run.agent_id,
+    )
+    return (
+        live is not None
+        and live.session_id == session_id
+        and (live.selfhosted or live.chat_session_id == origin.chat_session_id)
+        and watch_delivery_place(
+            wake,
+            active.watch,
+            active.firing,
+            origin,
+            session_id=session_id,
+            thread_id=run.channel_id,
+        )
+    )
 
 
 def _private_policy(
@@ -555,6 +602,9 @@ async def _row_allows(
     source: ContainedRun | ContainedGrant,
     server: str,
     tool: str,
+    *,
+    require_consent: bool = False,
+    require_connection: bool = False,
 ) -> bool:
     if settings is None:
         return False
@@ -573,27 +623,48 @@ async def _row_allows(
         agent_id=run.agent_id,
         platform=run.platform,
         channel_id=run.channel_id,
-        require_consent=server in source.consent_servers,
-        require_connection=server in source.connection_servers,
+        require_consent=require_consent,
+        require_connection=require_connection,
     ):
         return False
     if safety.enabled and safety.agent_rules:
         from daimon.core.stores.agent_tool_rules import get_for_call
+        from daimon.core.turn.approvals import channel_for_tool_rules, resolve_bound_rule
 
-        url = (
-            str(settings.mcp.public_url)
-            if server == DAIMON_SERVER_NAME and settings.mcp.public_url is not None
-            else dict(source.servers).get(server)
+        async def read_key(
+            key: str, url: str, channel: str | None
+        ) -> tuple[ResolvedAgentToolRule | None, tuple[None, ...]]:
+            found = await get_for_call(
+                session,
+                tenant_id=run.tenant_id,
+                agent_id=run.agent_id,
+                tool_key=key,
+                server_url=url,
+                channel_id=channel,
+            )
+            return found, ()
+
+        urls = dict(source.servers)
+        if source.own_url is not None:
+            urls[DAIMON_SERVER_NAME] = source.own_url
+        also = dict(source.definition_urls)
+        if source.own_url is not None:
+            also[DAIMON_SERVER_NAME] = source.own_url
+        channel = (
+            channel_for_tool_rules(
+                platform=run.platform,
+                channel_id=run.channel_id,
+                private_dm_id=run.channel_id if run.channel_id.startswith("dm:") else None,
+            )
+            if run.platform is not None and run.channel_id is not None
+            else None
         )
-        if url is None:
-            return False
-        rule = await get_for_call(
-            session,
-            tenant_id=run.tenant_id,
-            agent_id=run.agent_id,
-            tool_key=f"{server}/{tool}",
-            server_url=url,
-            channel_id=run.channel_id,
+        rule, _ = await resolve_bound_rule(
+            ToolCall(tool_use_id="contained", server_name=server, tool_name=tool),
+            read_key,
+            server_urls=urls,
+            also_urls=also,
+            channel_id=channel,
         )
         if rule is not None and rule.rule != "allow":
             return False
@@ -631,8 +702,8 @@ async def ceiling(
         agent_pins = set(source.definition_skills)
         by_name: dict[str, MCPConnection] = {}
         if isinstance(definition, AgentSpec):
+            from daimon.core.connector_relay import relay_url
             from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
-            from daimon.core.mcp_identity import relay_url
 
             if (definition.metadata or {}).get(MA_METADATA_KEY_ISOLATED) == "true":
                 own &= ISOLATED_AGENT_TOOLS
@@ -648,8 +719,10 @@ async def ceiling(
                 and url == str(relay_url(str(settings.mcp.public_url), name))
             )
             agent_pins = {(skill.id, skill.version) for skill in definition.skills or ()}
+        from daimon.core.channel_skills import channel_pin_applies
         from daimon.core.stores.channel_skills import list_channel_skills
 
+        agent_name = definition.name if isinstance(definition, AgentSpec) else source.agent_name
         channel_pins = (
             {
                 (pin.skill_id, pin.version)
@@ -659,6 +732,7 @@ async def ceiling(
                     platform=run.platform,
                     channel_id=run.channel_id,
                 )
+                if channel_pin_applies(pin, agent_names=(agent_name,))
             }
             if run.platform is not None and run.channel_id is not None
             else set[tuple[str, str]]()
@@ -712,7 +786,16 @@ async def ceiling(
                     )
             live_reads: set[str] = set()
             for tool in allowed:
-                if await _row_allows(session, settings, run, source, name, tool):
+                if await _row_allows(
+                    session,
+                    settings,
+                    run,
+                    source,
+                    name,
+                    tool,
+                    require_consent=name in consent_servers,
+                    require_connection=name in connection_servers,
+                ):
                     live_reads.add(tool)
             allowed = frozenset(live_reads)
             if allowed:
@@ -730,6 +813,7 @@ async def ceiling(
             tuple(pin for pin in current_skills if pin in agent_pins),
             tuple(name for name in consent_servers if name in dict(reads)),
             tuple(name for name in connection_servers if name in dict(reads)),
+            agent_name,
         )
     except (SQLAlchemyError, ValueError):
         return None

@@ -253,6 +253,7 @@ def token_row_refusal(
             row.channel_id is not None
             and not vault_chat
             and not provider_held
+            and row.contained is None
             and identity.role is not Role.ADMIN
         ):
             return "admin_required"
@@ -540,7 +541,8 @@ class DaimonJWTVerifier(JWTVerifier):
                 grant = verified_grant(claim, row)
                 if grant is None:
                     return reject("contained_binding_mismatch", access.claims)
-                access.claims[CONTAINED_GRANT_KEY] = grant.to_record()
+                # Keep the verified row binding intact across middleware and tools.
+                access.claims[CONTAINED_GRANT_KEY] = grant
             if row.eval_item_id is not None:
                 access.claims[EVAL_ITEM_CLAIM] = str(row.eval_item_id)
             if row.kind == "operator":

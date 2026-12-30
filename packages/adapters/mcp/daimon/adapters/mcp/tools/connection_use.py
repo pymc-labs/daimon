@@ -78,7 +78,17 @@ class _Approved(Connection):
 
     async def _listed(self) -> list[Offered] | NeedsSignIn | Refused:
         listed = await Connection._listed(self)
-        if not self.proof_missing or not isinstance(listed, list):
+        if not isinstance(listed, list):
+            return listed
+        from daimon.adapters.mcp.contained_access import visible_identity
+
+        server = self.reach.connection.signed_server or self.reach.connection.key
+        visible = await visible_identity(
+            self.runtime.session_factory, self.runtime.settings, self.auth, server=server
+        )
+        if visible is not None:
+            listed = [tool for tool in listed if tool.name in visible]
+        if not self.proof_missing:
             return listed
         return [
             tool

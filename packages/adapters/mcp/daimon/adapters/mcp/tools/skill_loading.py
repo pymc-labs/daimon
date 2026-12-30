@@ -13,7 +13,7 @@ import re
 from datetime import UTC, datetime
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.adapters.mcp.contained_access import admits_skill_identity
+from daimon.adapters.mcp.contained_access import visible_skills_identity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import list_running_origins
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
@@ -68,6 +68,9 @@ def _scope(auth: AuthIdentity) -> Scope:
 
 async def _skills(runtime: McpRuntime, auth: AuthIdentity) -> tuple[LoadableSkill, ...]:
     held = (await session_skills(runtime, auth)).skills
+    visible = await visible_skills_identity(runtime.session_factory, runtime.settings, auth)
+    if visible is not None:
+        held = tuple(pin for pin in held if pin in visible)
     if not held:
         raise ToolError(_NONE)
     return await fetch_loadable_skills(runtime.client, _scope(auth), held)
@@ -162,15 +165,11 @@ def register_skill_loading_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """
         auth = await _auth(ctx)
         held = await session_skills(runtime, auth)
-        skill = await _find(runtime, auth, name, held.skills)
-        if not await admits_skill_identity(
-            runtime.session_factory,
-            runtime.settings,
-            auth,
-            skill_id=skill.skill_id,
-            version=skill.version,
-        ):
-            raise ToolError("This run can no longer load that skill.")
+        visible = await visible_skills_identity(runtime.session_factory, runtime.settings, auth)
+        pins = (
+            held.skills if visible is None else tuple(pin for pin in held.skills if pin in visible)
+        )
+        skill = await _find(runtime, auth, name, pins)
         try:
             files = await fetch_skill_files(runtime.client, _scope(auth), skill)
         except SkillUnreadable as exc:

@@ -5,7 +5,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from daimon.core._models import Connection, SelfHostedAgentRecord
+from daimon.core._models import AgentToolRuleRecord, Connection, SelfHostedAgentRecord
+from daimon.core.connector_relay import relay_url
 from daimon.core.contained_run import (
     KEPT_ELSEWHERE,
     AgentIdentity,
@@ -14,6 +15,7 @@ from daimon.core.contained_run import (
     ContainedRun,
     RunIdentity,
     _contains,  # pyright: ignore[reportPrivateUsage]
+    _row_allows,  # pyright: ignore[reportPrivateUsage]
     admits,
     authority,
     ceiling,
@@ -21,20 +23,20 @@ from daimon.core.contained_run import (
     definition_now,
     parse_contained_claim,
 )
-from daimon.core.mcp_identity import relay_url
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores import connection_consents
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.connections import create_connection
 from daimon.core.stores.routines import get_routine
-from daimon.core.tool_safety import DAIMON_SERVER_NAME
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolSafetyPolicy
+from daimon.core.turn.approvals import agent_rule_lookup
 from daimon.testing.builders import new_routine, new_routine_execution, set_routine_private
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.shared_helpers import door_settings
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
 from sqlalchemy import delete
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 def test_grant_digest_covers_every_capability() -> None:
@@ -68,6 +70,7 @@ def test_grant_digest_covers_every_capability() -> None:
         connector_reads=grant.connector_reads,
         definition_urls=grant.definition_urls,
     ).digest(binding)
+
     assert grant.digest(binding) != ContainedGrant(
         kind=grant.kind,
         daimon_tools=grant.daimon_tools,
@@ -114,6 +117,83 @@ def test_grant_digest_covers_every_capability() -> None:
         grant.connector_reads,
         definition_urls=(("records", "https://different.example.test/mcp"),),
     ).digest(binding)
+
+
+@pytest.mark.parametrize("rule", ["allow", "ask", "deny"])
+@pytest.mark.parametrize(
+    "site,server,tool,key",
+    [
+        ("relay", "records", "summary", "records/summary"),
+        ("upstream", "records", "summary", "records/summary"),
+        ("wildcard", DAIMON_SERVER_NAME, "now", f"{DAIMON_SERVER_NAME}/*"),
+        (
+            "old_name",
+            DAIMON_SERVER_NAME,
+            "compute_list_files",
+            f"{DAIMON_SERVER_NAME}/fly_list_files",
+        ),
+    ],
+)
+async def test_contained_rule_answer_matches_live_bound_lookup(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    site: str,
+    server: str,
+    tool: str,
+    key: str,
+    rule: str,
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    settings = door_settings("records").model_copy(
+        update={"tool_safety": ToolSafetyPolicy(enabled=True, agent_rules=True)}
+    )
+    own = str(settings.mcp.public_url)
+    relay = relay_url(own, "records")
+    upstream = "https://records.example.test/mcp"
+    url = {"relay": relay, "upstream": upstream, "wildcard": own, "old_name": own}[site]
+    db_session.add(
+        AgentToolRuleRecord(
+            tenant_id=tenant.id,
+            agent_id="agent_one",
+            space_id=None,
+            agent_name="one",
+            tool_key=key,
+            channel_id=None,
+            server_url=url,
+            rule=rule,
+            scope="chat_and_routines",
+            revision=1,
+            set_by="admin",
+            set_at=datetime.now(UTC),
+        )
+    )
+    await db_session.flush()
+    run = RunIdentity(
+        "private_job", uuid.uuid4(), tenant.id, account.id, "agent_one", "dm:scope", tenant.platform
+    )
+    source = ContainedRun(
+        run.kind,
+        frozenset({"now", "compute_list_files"}),
+        frozenset(),
+        (),
+        (("records", relay),),
+        (("records", frozenset({"summary"})),),
+        run.agent_id,
+        own,
+        (("records", upstream),),
+    )
+    live = agent_rule_lookup(
+        db_session_factory,
+        tenant_id=tenant.id,
+        agent_id=run.agent_id,
+        server_urls={DAIMON_SERVER_NAME: own, "records": relay},
+        also_urls={DAIMON_SERVER_NAME: own, "records": upstream},
+    )
+    live_rule = await live(ToolCall(tool_use_id="comparison", server_name=server, tool_name=tool))
+    assert await _row_allows(db_session, settings, run, source, server, tool) == (
+        live_rule is None or live_rule.rule == "allow"
+    )
 
 
 async def test_definition_now_uses_the_exact_record_id_and_never_falls_back(

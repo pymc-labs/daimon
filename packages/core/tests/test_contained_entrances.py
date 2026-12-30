@@ -24,6 +24,7 @@ from daimon.core._models import (
     SelfHostedAgentRecord,
 )
 from daimon.core.config import McpIdentitySettings
+from daimon.core.connector_relay import relay_url
 from daimon.core.contained_run import (
     ContainedClaim,
     ContainedGrant,
@@ -33,7 +34,6 @@ from daimon.core.contained_run import (
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_agent_mcp_token
-from daimon.core.mcp_identity import relay_url
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores.channel_skills import add_channel_skill
 from daimon.core.stores.connections import create_connection
@@ -56,10 +56,10 @@ _MCP = Path(__file__).parents[2] / "adapters/mcp/daimon/adapters/mcp"
 def test_every_entrance_reaches_the_shared_check() -> None:
     seams = (
         ("middleware/capability_gate.py", "on_call_tool", "admits_identity"),
-        ("middleware/capability_gate.py", "on_list_tools", "admits_identity"),
+        ("middleware/capability_gate.py", "on_list_tools", "visible_identity"),
         ("tools/connection_use.py", "call", "admits_identity"),
         ("connector_relay.py", "_handle_message", "admits_claims"),
-        ("connector_relay.py", "_session_request", "admits_claims"),
+        ("connector_relay.py", "_session_request", "visible_claims"),
     )
     for path, method, check in seams:
         tree = ast.parse((_MCP / path).read_text())
@@ -83,7 +83,7 @@ def test_every_entrance_reaches_the_shared_check() -> None:
     assert any(
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
-        and node.func.id == "admits_skill_identity"
+        and node.func.id == "visible_skills_identity"
         for node in ast.walk(load)
     )
 

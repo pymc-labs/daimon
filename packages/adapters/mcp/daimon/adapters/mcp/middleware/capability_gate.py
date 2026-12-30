@@ -571,17 +571,15 @@ class CapabilityGateMiddleware(Middleware):
         if not isinstance(auth, AuthIdentity):
             return tools
         if auth.contained_claim is not None:
-            tools = [
-                tool
-                for tool in tools
-                if await admits_identity(
-                    self._runtime.session_factory,
-                    self._runtime.settings,
-                    auth,
-                    server=DAIMON_SERVER_NAME,
-                    tool=tool.name,
-                )
-            ]
+            from daimon.adapters.mcp.contained_access import visible_identity
+
+            visible = await visible_identity(
+                self._runtime.session_factory,
+                self._runtime.settings,
+                auth,
+                server=DAIMON_SERVER_NAME,
+            )
+            tools = [tool for tool in tools if visible is not None and tool.name in visible]
         private = False
         if auth.routine_id is not None:
             from daimon.adapters.mcp.tools._call_place import routine_privacy

@@ -185,6 +185,9 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
             return await super().transform_tools(tools)
         if auth.action_step:
             return [tool for tool in tools if tool.name in ACTION_STEP_TOOLS]
+        if auth.contained_claim is not None:
+            # The visibility gate already narrowed this complete list to the run's grant.
+            return tools
         if (private := await self._private_names(auth)) is not None:
             return await self._enabled_by_name(tools, private)
         if auth.isolated:

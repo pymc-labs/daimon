@@ -5,14 +5,14 @@ from __future__ import annotations
 import uuid
 
 from daimon.core._models import (
-    Connection,
     ConnectionApproval,
-    ConnectionConsent,
     ConnectionTool,
     LeadIntakeExecution,
     SelfHostedAgentRecord,
     TaskContinuation,
 )
+from daimon.core.stores.connection_consents import ConsentKey, held
+from daimon.core.stores.connections import list_connections
 from daimon.core.stores.domain import TaskContinuationRow
 from mux.contracts.resources import AgentSpec
 from sqlalchemy import select
@@ -70,14 +70,11 @@ async def connector_allows(
     require_consent: bool,
     require_connection: bool,
 ) -> bool:
-    connections = (
-        await session.scalars(
-            select(Connection).where(
-                Connection.tenant_id == tenant_id,
-                (Connection.key == server) | (Connection.signed_server == server),
-            )
-        )
-    ).all()
+    connections = [
+        row
+        for row in await list_connections(session, tenant_id=tenant_id)
+        if row.key == server or row.signed_server == server
+    ]
     if len(connections) > 1:
         return False
     if not connections:
@@ -119,18 +116,9 @@ async def _has_consent(
 ) -> bool:
     if platform is None or channel_id is None:
         return False
-    return (
-        await session.scalar(
-            select(ConnectionConsent.id).where(
-                ConnectionConsent.tenant_id == tenant_id,
-                ConnectionConsent.account_id == account_id,
-                ConnectionConsent.agent_id == agent_id,
-                ConnectionConsent.connection_id == connection_id,
-                ConnectionConsent.platform == platform,
-                ConnectionConsent.place_id == channel_id,
-            )
-        )
-        is not None
+    return connection_id in await held(
+        session,
+        ConsentKey(tenant_id, account_id, agent_id, platform, channel_id),
     )
 
 
@@ -144,18 +132,17 @@ async def consent_for_server(
     platform: str | None,
     channel_id: str | None,
 ) -> bool:
-    connection = await session.scalar(
-        select(Connection).where(
-            Connection.tenant_id == tenant_id,
-            (Connection.key == server) | (Connection.signed_server == server),
-        )
-    )
-    return connection is not None and await _has_consent(
+    connections = [
+        row
+        for row in await list_connections(session, tenant_id=tenant_id)
+        if row.key == server or row.signed_server == server
+    ]
+    return len(connections) == 1 and await _has_consent(
         session,
         tenant_id=tenant_id,
         account_id=account_id,
         agent_id=agent_id,
-        connection_id=connection.id,
+        connection_id=connections[0].id,
         platform=platform,
         channel_id=channel_id,
     )
@@ -164,12 +151,9 @@ async def consent_for_server(
 async def connection_for_server(
     session: AsyncSession, *, tenant_id: uuid.UUID, server: str
 ) -> bool:
-    return (
-        await session.scalar(
-            select(Connection.id).where(
-                Connection.tenant_id == tenant_id,
-                (Connection.key == server) | (Connection.signed_server == server),
-            )
-        )
-        is not None
-    )
+    connections = [
+        row
+        for row in await list_connections(session, tenant_id=tenant_id)
+        if row.key == server or row.signed_server == server
+    ]
+    return len(connections) == 1

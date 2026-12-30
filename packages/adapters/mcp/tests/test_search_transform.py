@@ -8,6 +8,7 @@ allows, so a gated tool reached that way would run without a card.
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -24,6 +25,7 @@ from daimon.adapters.mcp.search_transform import (
     RunningStep,
 )
 from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
+from daimon.core.contained_run import ContainedClaim, ContainedGrant, RunIdentity
 from daimon.core.lead_intake_execution import DECIDE_STEP_TOOLS
 from daimon.core.stores.domain import Role
 from daimon.core.turn.unattended_capabilities import ServerTool, StepTools
@@ -180,6 +182,21 @@ async def test_an_allowlist_naming_the_proxies_keeps_them() -> None:
 
 async def test_an_agent_without_an_allowlist_keeps_the_search_collapse() -> None:
     assert await _listed(_chat_agent(None)) == {"search_tools", "call_tool", *_GATED}
+
+
+async def test_a_contained_run_keeps_its_named_tools_for_the_visibility_gate() -> None:
+    identity = _chat_agent(None)
+    grant = ContainedGrant("private_job", frozenset({"list_agents"}), frozenset(), (), (), ())
+    run = RunIdentity(
+        "private_job", uuid.uuid4(), identity.tenant_id, identity.account_id, "agent_one"
+    )
+    claim = ContainedClaim.of(grant, run)
+    assert await _listed(replace(identity, contained_claim=claim)) == {
+        *_GATED,
+        *WORKFLOW_STEP_TOOLS,
+        *_OTHERS,
+        *_DECIDE_NAMES,
+    }
 
 
 async def test_a_workflow_step_lists_its_step_tools_by_name_beside_the_search_collapse() -> None:

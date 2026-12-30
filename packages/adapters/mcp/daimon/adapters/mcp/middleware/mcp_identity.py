@@ -26,7 +26,6 @@ import functools
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, TypedDict, cast
 from weakref import WeakSet
@@ -65,7 +64,7 @@ from daimon.core.admin_authority import AuthorityCache, resolve_authority
 from daimon.core.anthropic_guard import AnthropicDisabled, without_anthropic
 from daimon.core.channel_backend import is_selfhosted_channel
 from daimon.core.config import Settings
-from daimon.core.contained_run import ContainedGrant, RunIdentity, parse_contained_claim
+from daimon.core.contained_run import ContainedGrant, parse_contained_claim
 from daimon.core.host_memory import HOST_MEMORY_TAG, HOST_MEMORY_TOOLS
 from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG
 from daimon.core.mcp_auth import (
@@ -519,9 +518,10 @@ class IdentityMiddleware(Middleware):
                 raise AuthorizationError("malformed routine start kind")
             if CONTAINED_CLAIM in _token.claims and (
                 parse_contained_claim(_token.claims[CONTAINED_CLAIM]) is None
-                or (verified := ContainedGrant.from_record(_token.claims.get(CONTAINED_GRANT_KEY)))
-                is None
-                or not verified.agent_id
+                or not isinstance(
+                    verified := _token.claims.get(CONTAINED_GRANT_KEY), ContainedGrant
+                )
+                or verified.binding is None
             ):
                 raise AuthorizationError("malformed contained binding")
 
@@ -617,21 +617,8 @@ class IdentityMiddleware(Middleware):
         contained_claim = (
             parse_contained_claim(_token.claims.get(CONTAINED_CLAIM)) if _token else None
         )
-        contained_grant = (
-            ContainedGrant.from_record(_token.claims.get(CONTAINED_GRANT_KEY)) if _token else None
-        )
-        if contained_claim is not None and contained_grant is not None and _token is not None:
-            contained_grant = replace(
-                contained_grant,
-                binding=RunIdentity(
-                    contained_claim.kind,
-                    contained_claim.id,
-                    tenant_id,
-                    account_id,
-                    contained_grant.agent_id,
-                    raw_bound_channel if isinstance(raw_bound_channel, str) else None,
-                ),
-            )
+        raw_grant = _token.claims.get(CONTAINED_GRANT_KEY) if _token else None
+        contained_grant = raw_grant if isinstance(raw_grant, ContainedGrant) else None
         identity = AuthIdentity(
             routine_id=signed_uuid("routine_id"),
             routine_started_private=(
