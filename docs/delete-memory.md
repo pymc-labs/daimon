@@ -1,9 +1,9 @@
 # Delete stored agent memory
 
 This operation cannot be undone. Start with one workspace. Turn off and lock
-shared, channel and personal memory on every service. Deploy the separate rule
-that makes locked switches override a conversation's saved settings before
-deleting stores; it prevents an old chat from creating a replacement store.
+shared, channel and personal memory on every service. Confirm every service
+runs a build where a locked switch overrides what a conversation recorded;
+this prevents an old chat from creating a replacement store.
 Finish erasure and workspace retirement work. Stop agent conversion and deletion
 while the run proceeds.
 

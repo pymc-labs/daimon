@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
+import httpx
 import pytest
 from daimon.adapters.cli.commands.memory_purge import (
     PurgeRefused,
@@ -43,6 +44,7 @@ from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     FakeProviderInterrupted,
     build_fake_anthropic,
+    build_no_retry_anthropic,
     make_fake_memory_store_handler,
 )
 from pydantic import SecretStr
@@ -269,6 +271,32 @@ async def test_inventory_and_apply_one_workspace(
 
     with pytest.raises(PurgeRefused, match='"inventory_still_found": 3'):
         await verify(rt, path, workspace_id=tenant, all_workspaces=False)
+
+
+async def test_inventory_without_key_makes_no_provider_call(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    rt = _runtime(db_session_factory, FakeMemoryStoreState())
+    rt.settings.anthropic.api_key = None
+
+    def reject_call(_request: httpx.Request) -> httpx.Response:
+        raise AssertionError("inventory called the provider without a key")
+
+    rt.anthropic = build_fake_anthropic(reject_call)
+    with pytest.raises(PurgeRefused, match="provider key is required"):
+        await inventory(rt, tmp_path / "missing-key.json", workspace_id=None, all_workspaces=True)
+
+
+async def test_provider_workspace_markup_is_printed_literally(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    rt, state, _, _, ids = await _plant(db_session, db_session_factory)
+    marker = "[/bold]provider-workspace"
+    state.stores[ids["provider_only"]]["metadata"]["daimon_tenant"] = marker
+    data = await inventory(rt, tmp_path / "markup.json", workspace_id=None, all_workspaces=True)
+    console = Console(record=True, width=300)
+    print_counts(console, data, as_json=False)
+    assert marker in console.export_text()
 
 
 async def test_apply_all_keeps_provider_only_stores_even_with_known_workspace_metadata(
@@ -546,7 +574,7 @@ async def test_provider_failure_resumes_from_file(
         await apply(rt, path, workspace_id=tenant, all_workspaces=False)
     checkpoint = json.loads(path.read_text())
     checkpoint_states = {entry["store_id"]: entry["state"] for entry in checkpoint["entries"]}
-    assert checkpoint_states[ids["room"]] == "error"
+    assert checkpoint_states[ids["room"]] == "pending"
     assert {
         store_id for store_id, entry_state in checkpoint_states.items() if entry_state == "done"
     } == {ids["agent"], ids["personal"], ids["moved"], "memstore_missing"}
@@ -656,7 +684,6 @@ async def test_verify_rechecks_already_gone_and_full_pointer_bindings(
 
 
 async def test_provider_listing_reads_archived_and_all_pages() -> None:
-    import httpx
     from daimon.core.workspace_move_copy import Workspace
 
     state = FakeMemoryStoreState()
@@ -858,6 +885,14 @@ async def test_restart_after_each_delete_boundary_preserves_replacement(
         with pytest.raises(PurgeRefused, match="left for review"):
             await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
     else:
+        # Model a transient response after the SDK's own retry budget is spent.
+        rt.anthropic = build_no_retry_anthropic(make_fake_memory_store_handler(state))
+        state.fetch_failures.add(store.id)
+        with pytest.raises(PurgeRefused, match="left for review"):
+            await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+        assert json.loads(path.read_text())["entries"][0]["state"] == (
+            "pending" if boundary == "after_delete" else "verified_gone"
+        )
         await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
     assert state.delete_calls.count(store.id) == 1
     async with rt.sessionmaker() as session:
@@ -875,6 +910,48 @@ async def test_restart_after_each_delete_boundary_preserves_replacement(
     else:
         proof = await verify(rt, path, workspace_id=tenant.id, all_workspaces=False)
         assert proof["incomplete"] == proof["unexpected_rows"] == 0
+
+
+async def test_unknown_post_delete_fetch_keeps_the_pending_checkpoint(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    tenant = await make_tenant(db_session, workspace_id="post-delete-read")
+    state = FakeMemoryStoreState()
+    rt = _runtime(db_session_factory, state)
+    store = await rt.anthropic.beta.memory_stores.create(
+        name="post-delete", metadata={"daimon_tenant": str(tenant.id)}
+    )
+    db_session.add(
+        AgentMemoryStore(tenant_id=tenant.id, agent_id=uuid.uuid4(), memory_store_id=store.id)
+    )
+    await db_session.commit()
+    path = tmp_path / "post-delete.json"
+    await inventory(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    handler = make_fake_memory_store_handler(state)
+    reads = 0
+
+    def fail_second_fetch(request: httpx.Request) -> httpx.Response:
+        nonlocal reads
+        if request.method == "GET" and request.url.path == f"/v1/memory_stores/{store.id}":
+            reads += 1
+            if reads == 2:
+                return httpx.Response(
+                    503,
+                    json={"type": "error", "error": {"type": "api_error", "message": "transient"}},
+                )
+        return handler(request)
+
+    rt.anthropic = build_no_retry_anthropic(fail_second_fetch)
+    with pytest.raises(PurgeRefused, match="left for review"):
+        await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    assert json.loads(path.read_text())["entries"][0]["state"] == "pending"
+    assert store.id not in state.stores
+    assert state.delete_calls.count(store.id) == 1
+    await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    assert state.delete_calls.count(store.id) == 1
+    assert json.loads(path.read_text())["entries"][0]["state"] == "done"
+    proof = await verify(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    assert proof["incomplete"] == proof["rows_left"] == 0
 
 
 async def test_conditional_clear_miss_is_an_apply_failure(

@@ -152,12 +152,29 @@ def _delete_refused_in_use(error: APIError) -> bool:
     return getattr(error, "status_code", None) in (400, 409) and "in use" in str(error).lower()
 
 
+_KNOWN_ENTRY_STATES = frozenset({"verified_gone", "done", "row_changed", "changed", "in_use"})
+
+
+def _record_entry_state(entry: dict[str, Any], observation: str | None) -> None:
+    """Advance a saved checkpoint only on an observation with a known outcome.
+
+    A failed provider read or ambiguous mutation is unknown, represented by
+    None. It must leave an earlier proof such as verified_gone intact.
+    """
+    if observation is None:
+        return
+    if observation not in _KNOWN_ENTRY_STATES:
+        raise ValueError(f"Unknown memory purge state: {observation}")
+    entry["state"] = observation
+
+
 async def inventory(
     rt: CliRuntime, path: Path, *, workspace_id: uuid.UUID | None, all_workspaces: bool
 ) -> dict[str, Any]:
     selected = _selected(workspace_id, all_workspaces)
     if path.exists():
         raise PurgeRefused("The inventory file already exists; choose a new path.")
+    fingerprint = _key_fingerprint(rt)
     provider = _Provider(rt)
     all_rows = await pointer_rows(rt.sessionmaker, None)
     rows = [row for row in all_rows if selected is None or row["tenant_id"] == selected]
@@ -214,7 +231,7 @@ async def inventory(
     data: dict[str, Any] = {
         "version": 1,
         "created_at": datetime.now(UTC).isoformat(),
-        "key_fingerprint": _key_fingerprint(rt),
+        "key_fingerprint": fingerprint,
         "provider_workspace": None,
         "selected_workspace": selected,
         "listed_ids": sorted(listed_ids),
@@ -268,10 +285,10 @@ def print_counts(console: Console, data: dict[str, Any], *, as_json: bool) -> No
         console.print_json(data={"stores": rows, "in_use": {"label": "known kinds only", **known}})
         return
     columns = ("workspace_id", "kind", *_COUNT_COLUMNS)
-    console.print("  ".join(columns))
+    console.print("  ".join(columns), markup=False)
     for row in rows:
-        console.print("  ".join(str(row.get(column, 0)) for column in columns))
-    console.print("In use (known kinds only): " + json.dumps(known, sort_keys=True))
+        console.print("  ".join(str(row.get(column, 0)) for column in columns), markup=False)
+    console.print("In use (known kinds only): " + json.dumps(known, sort_keys=True), markup=False)
 
 
 def _check_file(rt: CliRuntime, data: dict[str, Any], selected: str | None) -> None:
@@ -318,12 +335,17 @@ async def apply(
         current_names = [row for row in current_rows if row["store_id"] == store_id]
         if entry["state"] == "verified_gone" and not current_names:
             status, _ = await provider.fetch(store_id)
+            if status == "error":
+                failures += 1
+                _save(path, data)
+                continue
             replacement = entry["kind"] != "unbound" and any(
                 all(row[key] == entry[key] for key in _ROW_BINDING[:-1]) for row in current_rows
             )
-            entry["state"] = (
-                "error" if status != "not_found" else "row_changed" if replacement else "done"
-            )
+            if status == "found":
+                _record_entry_state(entry, "changed")
+            elif status == "not_found":
+                _record_entry_state(entry, "row_changed" if replacement else "done")
             failures += entry["state"] != "done"
             _save(path, data)
             continue
@@ -334,40 +356,43 @@ async def apply(
                 current_names[0][key] == entry[key] for key in _ROW_BINDING[:-1]
             )
         if not same_binding:
-            entry["state"] = "row_changed"
+            _record_entry_state(entry, "row_changed")
             failures += 1
             _save(path, data)
             continue
         status, found = await provider.fetch(store_id)
+        if status == "error":
+            failures += 1
+            _save(path, data)
+            continue
         if entry["class"] == "already_gone":
-            if status != "not_found":
-                entry["state"] = "changed" if status == "found" else "error"
+            if status == "found":
+                _record_entry_state(entry, "changed")
                 failures += 1
-            else:
-                entry["state"] = "verified_gone"
+            elif status == "not_found":
+                _record_entry_state(entry, "verified_gone")
         elif entry["state"] == "verified_gone":
             # A prior run verified deletion and saved the checkpoint. Recheck
             # before touching the database, including after an interruption.
             if status != "not_found":
-                entry["state"] = "changed" if status == "found" else "error"
+                _record_entry_state(entry, "changed" if status == "found" else None)
                 failures += 1
         elif status == "not_found":
             # A delete may have landed just before an interrupted process or
             # an ambiguous response. This same key fetched it at inventory.
-            entry["state"] = "verified_gone"
+            _record_entry_state(entry, "verified_gone")
         elif status != "found" or found is None:
-            entry["state"] = "error"
             failures += 1
         elif _metadata_workspace(found) != entry["provider_workspace"] or (
             entry["class"] == "deletable_row" and _metadata_workspace(found) != entry["tenant_id"]
         ):
-            entry["state"] = "changed"
+            _record_entry_state(entry, "changed")
             failures += 1
         else:
             if entry["class"] == "deletable_move":
                 still_moved = await move_store_id_exists(rt.sessionmaker, store_id)
                 if not still_moved:
-                    entry["state"] = "changed"
+                    _record_entry_state(entry, "changed")
                     failures += 1
                     _save(path, data)
                     continue
@@ -376,20 +401,23 @@ async def apply(
             except APIError as exc:
                 # Ambiguous mutation: fetch again on the next run. Never clear
                 # its pointer based on an error, even when the request may have landed.
-                entry["state"] = "in_use" if _delete_refused_in_use(exc) else "error"
+                _record_entry_state(entry, "in_use" if _delete_refused_in_use(exc) else None)
                 failures += 1
                 _save(path, data)
                 continue
             status, _ = await provider.fetch(store_id)
+            if status == "error":
+                failures += 1
+                _save(path, data)
+                continue
             if status != "not_found":
-                entry["state"] = "error"
                 failures += 1
             else:
-                entry["state"] = "verified_gone"
+                _record_entry_state(entry, "verified_gone")
         _save(path, data)
         if entry["state"] == "verified_gone":
             if entry["class"] == "deletable_move":
-                entry["state"] = "done"
+                _record_entry_state(entry, "done")
             else:
                 async with rt.sessionmaker.begin() as session:
                     cleared = await clear_memory_store_if_matches(
@@ -402,7 +430,7 @@ async def apply(
                         platform=entry["platform"],
                         channel_id=entry["channel_id"],
                     )
-                entry["state"] = "done" if cleared else "row_changed"
+                _record_entry_state(entry, "done" if cleared else "row_changed")
                 failures += not cleared
             _save(path, data)
     incomplete = sum(

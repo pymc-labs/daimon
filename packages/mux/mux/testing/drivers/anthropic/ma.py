@@ -657,6 +657,7 @@ class FakeMemoryStoreState:
         default_factory=dict[str, list[dict[str, Any]]]
     )
     delete_failures: set[str] = field(default_factory=set[str])
+    fetch_failures: set[str] = field(default_factory=set[str])
     delete_in_use: set[str] = field(default_factory=set[str])
     delete_interruptions: set[str] = field(default_factory=set[str])
     delete_calls: list[str] = field(default_factory=list[str])
@@ -878,6 +879,18 @@ def make_fake_memory_store_handler(
 
         if m and method == "GET":
             sid = m.group("sid")
+            if sid in st.fetch_failures:
+                st.fetch_failures.remove(sid)
+                return httpx.Response(
+                    503,
+                    json={
+                        "type": "error",
+                        "error": {
+                            "type": "api_error",
+                            "message": "simulated transient fetch failure",
+                        },
+                    },
+                )
             store = st.stores.get(sid)
             if store is None:
                 return not_found_response("no such store")
