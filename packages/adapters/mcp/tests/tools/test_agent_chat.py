@@ -149,6 +149,15 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp
 
+from packages.core.tests.child_thread_support import (
+    CHILD_MODEL,
+    FANOUT,
+    LEAD_MODEL,
+    FanoutMA,
+    coordinator_session,
+    model_calls,
+    recorded,
+)
 from packages.core.tests.test_config import _personal_receiver, _personal_registration_settings
 
 from ..harness import QuietFeed, auth_identity, production_identity_middleware
@@ -3578,6 +3587,36 @@ async def test_get_turn_cost_returns_a_real_zero_when_priced_model_has_no_events
     assert result == {"cost_usd": "0", "event_count": 0}, (
         f"a priced model with no events yet must return a real zero, not None; got {result!r}"
     )
+
+
+async def test_get_turn_cost_counts_the_copies_claude_ran_each_at_its_own_model() -> None:
+    """The recorded fan-out: six calls of the lead, three of each copy. The first turn's call of
+    a copy the turn used again is not this turn's."""
+    session = coordinator_session(
+        metadata={"daimon_agent_chat": "true", MA_METADATA_KEY_ACCOUNT: str(_ACCOUNT_ID)}
+    )
+    ma = FanoutMA(session)
+    copies = [e for events in ma.state.thread_events.values() for e in model_calls(events)]
+    first_thread = next(iter(ma.state.thread_events.values()))
+    first_thread.insert(
+        0, {**copies[0], "id": "evt_earlier", "processed_at": "2026-10-31T12:00:00Z"}
+    )
+    auth = _auth(derive_agent_uuid(tenant_id=_TENANT_ID, ma_agent_id=str(session.agent.id)))
+
+    result = await _get_turn_cost_impl(
+        _runtime(ma.client), auth, FANOUT, "2026-10-31T12:33:00Z", "sevt_boundary"
+    )
+
+    def listed(events: list[dict[str, Any]], model: str) -> Decimal:
+        calls = [BetaManagedAgentsSpanModelRequestEndEvent.model_validate(e) for e in events]
+        prices = MODEL_PRICING[model]
+        return sum(
+            (debit_amount(cost_of(c.model_usage, prices), markup=Decimal(1)) for c in calls),
+            Decimal(0),
+        )
+
+    total = listed(model_calls(recorded("fanout")), LEAD_MODEL) + listed(copies, CHILD_MODEL)
+    assert result == {"cost_usd": str(total), "event_count": 12}, "the lead's and the copies'"
 
 
 async def test_get_turn_cost_rejects_a_sibling_agents_session_and_lists_no_events() -> None:

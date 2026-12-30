@@ -191,7 +191,7 @@ from daimon.core.turn.reducers import refusal_error
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.turn.unattended_capabilities import capability_policy
 from daimon.core.turn.web_search_sources import claude_searches, sources_prefix
-from daimon.core.usage_sweep import settle_finished_turn
+from daimon.core.usage_sweep import child_threads_spend, settle_finished_turn
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
@@ -1508,13 +1508,14 @@ async def _get_turn_cost_impl(
     ``turn_started_at`` and folds each into
     ``Decimal(str(cost_of(event.model_usage, pricing))).quantize(Decimal("0.000001"))``,
     summed. The boundary event itself (``turn_event_id``) is never folded in,
-    even if it were ever echoed back by this filtered listing.
+    even if it were ever echoed back by this filtered listing. The calls of copies and
+    subagents Claude ran since then are in their own threads: added at each thread's model.
 
     Returns ``{"cost_usd": <str(Decimal) or None>, "event_count": <int>}``.
     ``cost_usd`` is serialised as a string, never a float — a float
     round-trip is exactly the drift ``debit_amount``'s ``Decimal(str(...))``
     conversion exists to avoid. ``cost_usd`` is ``None`` (NOT zero) when the
-    session's model has no pricing row: a zero would falsely claim the turn
+    session's model, or a copy's, has no pricing row: a zero would falsely claim the turn
     was free. A turn with pricing but no model-request events yet returns a
     real zero cost, distinguishable from the unpriced ``None`` case.
 
@@ -1566,8 +1567,20 @@ async def _get_turn_cost_impl(
             break
         page = cursor.next_page
 
+    priced = pricing is not None
+    if session.agent.multiagent is not None:
+        since = _provider_chat.when(turn_started_at)
+        if since is None:
+            raise ToolError(_provider_chat.BAD_START)
+        for spend in await child_threads_spend(
+            runtime.client, handle, since, scope=mcp_scope(auth)
+        ):
+            event_count += len(spend.calls)
+            priced = priced and spend.calls_usd is not None
+            total += spend.calls_usd or 0
+
     return {
-        "cost_usd": str(total) if pricing is not None else None,
+        "cost_usd": str(total) if priced else None,
         "event_count": event_count,
     }
 

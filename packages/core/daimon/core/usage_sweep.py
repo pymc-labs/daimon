@@ -207,6 +207,17 @@ class _ThreadUsage:
     """Where its events leave it: `waiting` is for the answer to a tool call."""
 
 
+@dataclass(frozen=True)
+class ChildThreadSpend:
+    """What a child thread used since some moment, at its own model."""
+
+    calls: tuple[BetaManagedAgentsSpanModelRequestEndEvent, ...]
+    searches: tuple[WebSearchCall, ...]
+    calls_usd: Decimal | None
+    """The calls at list price; None while one has no price."""
+    running: bool
+
+
 class _ChildThreads:
     """A session's child threads: the copies and subagents Claude runs inside it."""
 
@@ -256,6 +267,21 @@ class _ChildThreads:
             elif event.type == "session.thread_status_terminated":
                 state = "ended"
         return _ThreadUsage(tuple(calls), tuple(searches), state)
+
+    async def spend(
+        self, thread: BetaManagedAgentsSessionThread, since: datetime
+    ) -> ChildThreadSpend:
+        usage = await self.usage(thread.id)
+        calls = tuple(e for e in usage.calls if e.processed_at >= since)
+        pricing = MODEL_PRICING.get(model_choice_id(thread.agent.model))
+        costs = [cost_of(e.model_usage, pricing) for e in calls]
+        usd = sum((debit_amount(c, markup=Decimal(1)) for c in costs), Decimal(0))
+        return ChildThreadSpend(
+            calls=calls,
+            searches=tuple(e for e in usage.searches if e.processed_at >= since),
+            calls_usd=None if None in costs else usd,
+            running=usage.state == "running",
+        )
 
     async def make_room(self, children: Sequence[BetaManagedAgentsSessionThread]) -> None:
         """Archive the longest unused children above `_KEPT_THREADS`, for good: the agent can no
@@ -338,6 +364,19 @@ async def _bill_child_threads(
     return not running
 
 
+async def child_threads_spend(
+    anthropic: AsyncAnthropic, session_id: str, since: datetime, *, scope: Scope
+) -> list[ChildThreadSpend]:
+    """What each child thread of a session used since then, a running one's so far."""
+    threads = _ChildThreads(anthropic, session_id, scope=scope)
+    active = [
+        thread
+        for thread in await threads.children()
+        if thread.updated_at >= since or thread.status not in ("idle", "terminated")
+    ]
+    return list(await asyncio.gather(*(threads.spend(thread, since) for thread in active)))
+
+
 async def note_child_costs(
     anthropic: AsyncAnthropic,
     session_id: str,
@@ -360,7 +399,8 @@ async def note_child_costs(
 
     async def read(thread: BetaManagedAgentsSessionThread) -> None:
         try:
-            usage = await threads.usage(thread.id)
+            # Its earlier calls were an earlier turn's.
+            spend = await threads.spend(thread, seen[thread.id].since)
         except (_anthropic.APIError, ProviderError) as error:
             log.warning(
                 "turn.child_cost_unread",
@@ -369,18 +409,15 @@ async def note_child_costs(
                 causes=backend_refusal_causes(error),
             )
             return
-        if usage.state == "running":
+        if spend.running:
             return  # a turn cut off by its time limit: it is still spending
-        # Its earlier calls were an earlier turn's.
-        since = seen[thread.id].since
-        calls = [e for e in usage.calls if e.processed_at >= since]
-        searches = [e for e in usage.searches if e.processed_at >= since]
-        pricing = MODEL_PRICING.get(model_choice_id(thread.agent.model))
-        costs = [cost_of(e.model_usage, pricing) for e in calls]
-        known = sum((debit_amount(c, markup=Decimal(1)) for c in costs), Decimal(0))
+        usd = spend.calls_usd
         observation.side_costs[thread.id] = SideCost(
-            None if None in costs else known + AGENT_WEB_SEARCH_USD * len(searches),
-            tuple({"session_id": session_id, "event_id": e.id} for e in (*calls, *searches)),
+            None if usd is None else usd + AGENT_WEB_SEARCH_USD * len(spend.searches),
+            tuple(
+                {"session_id": session_id, "event_id": e.id}
+                for e in (*spend.calls, *spend.searches)
+            ),
         )
 
     try:

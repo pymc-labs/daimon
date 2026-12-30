@@ -299,12 +299,12 @@ def page_of(
     types: list[str] | None = None,
 ) -> Page[SessionEventOut]:
     """One page of `events`, filtered as the Managed Agents listing is; `page` is an offset."""
-    since = _when(created_at_gte) if created_at_gte is not None else None
+    since = when(created_at_gte) if created_at_gte is not None else None
     kept = [
         e
         for e in events
         if (types is None or e.type in types)
-        and (since is None or (_when((e.model_extra or {}).get("created_at")) or since) >= since)
+        and (since is None or (when((e.model_extra or {}).get("created_at")) or since) >= since)
     ]
     if order == "desc":
         kept.reverse()
@@ -315,7 +315,7 @@ def page_of(
     )
 
 
-def _when(value: object) -> datetime | None:
+def when(value: object) -> datetime | None:
     if not isinstance(value, str):
         return None
     try:
@@ -357,7 +357,7 @@ async def turn_cost(
     conversation's turns started at or after `turn_started_at`, a running one's so far, from
     the conversation's own record (`conversations.cost_since`), and their model requests,
     one usage report each in the journal."""
-    since = row.turn_started_at if turn_event_id == row.turn_id else _when(turn_started_at)
+    since = row.turn_started_at if turn_event_id == row.turn_id else when(turn_started_at)
     if since is None:
         raise ToolError(BAD_START)
     cost = conversations.cost_since(row.turn_costs, since)
@@ -397,13 +397,13 @@ async def thread_cost(
     """As Claude sums a session's model requests since `turn_started_at`, for a chat thread,
     which keeps no record of its own: those the journal first reported then or later, at
     their usage rows' cost; refused (`UNRECORDED`) while one has no row."""
-    since = _when(turn_started_at)
+    since = when(turn_started_at)
     if since is None:
         raise ToolError(BAD_START)
     first: dict[str, datetime] = {}
     for event in await journal(runtime, session_id):
         extra = event.model_extra or {}
-        at, request = _when(extra.get("created_at")), extra.get("observation_id")
+        at, request = when(extra.get("created_at")), extra.get("observation_id")
         if event.type == "usage.observed" and isinstance(request, str) and at is not None:
             first.setdefault(request, at)
     requests = sorted(request for request, at in first.items() if at >= since)
