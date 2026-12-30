@@ -11,6 +11,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Mapping
 from functools import cache
+from typing import Literal
 
 import structlog
 from daimon.core.config import (
@@ -32,6 +33,8 @@ from daimon.core.features.resolver import TierValue
 from daimon.core.scope_cascade import CascadeMode
 
 log = structlog.get_logger(__name__)
+
+type MemoryKind = Literal["shared", "personal", "channel"]
 
 
 @cache
@@ -163,3 +166,9 @@ def deployment_value(settings: Settings | None, spec: FeatureSpec) -> TierValue 
     if mode is CascadeMode.DISABLED:
         return TierValue("deployment", "off", True)
     return TierValue("deployment", mode.value)
+
+
+def memory_creation_locked_off(kind: MemoryKind) -> bool:
+    """Whether the deployment forbids making a new store of this kind."""
+    setting = deployment_value(None, FEATURES[f"memory_{kind}"])
+    return setting is not None and setting.value == "off" and setting.locked

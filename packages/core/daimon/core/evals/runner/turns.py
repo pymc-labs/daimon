@@ -594,6 +594,8 @@ class EvalTurns:
             deps.anthropic, deps.sessionmaker, tenant_id=item.tenant_id, agent_name=item.name,
             agent_id=derive_agent_uuid(tenant_id=item.tenant_id, ma_agent_id=item.agent_id),
         )  # fmt: skip
+        if mount is None:
+            return
         scope = resource_scope(tenant_id=str(item.tenant_id))
         for entry in memory:
             await create_memory(deps.anthropic, mount["memory_store_id"], entry.path,

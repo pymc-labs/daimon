@@ -1246,18 +1246,18 @@ async def create_session(
                 # everyone there, so nothing agent-wide or personal can leak in.
                 if identity.channel_memory:
                     try:
-                        resources.append(
-                            await ensure_channel_memory_store_and_mount(
-                                anthropic,
-                                session_factory,
-                                tenant_id=tenant_id,
-                                agent_id=agent_uuid,
-                                platform=memory_hold.platform,
-                                channel_id=memory_hold.channel_id,
-                                agent_name=resource_agent.name,
-                                read_only=memory_read_only,
-                            )
+                        channel_mount = await ensure_channel_memory_store_and_mount(
+                            anthropic,
+                            session_factory,
+                            tenant_id=tenant_id,
+                            agent_id=agent_uuid,
+                            platform=memory_hold.platform,
+                            channel_id=memory_hold.channel_id,
+                            agent_name=resource_agent.name,
+                            read_only=memory_read_only,
                         )
+                        if channel_mount is not None:
+                            resources.append(channel_mount)
                     except (anthropic_pkg.APIError, StoreError) as exc:
                         _log.warning(
                             "memory_store.channel_mount_failed",
@@ -1302,7 +1302,8 @@ async def create_session(
                             shared_memory_read_only=shared_memory_read_only,
                             expected_memory_store_id=None,
                         )
-                        resources.append(memory_resource)
+                        if memory_resource is not None:
+                            resources.append(memory_resource)
                     except (anthropic_pkg.APIError, StoreError) as exc:
                         _log.warning(
                             "memory_store.mount_failed",

@@ -43,6 +43,7 @@ from daimon.core.memory_store import (
     MemoryStore,
     SelfHostedMemoryStore,
     keeps_daimon_memory,
+    selfhosted_store,
 )
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import (
@@ -74,6 +75,8 @@ class CarriedMemory:
     channels: int = 0
     beside: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
     """`(path, where the old version was put)` for each path both sides held differently."""
+    creation_blocked: bool = False
+    """At least one destination had no store and could not create one."""
 
     def add(self, scope: str, files: int) -> None:
         if scope == SHARED_SCOPE:
@@ -100,6 +103,8 @@ def memory_receipt(carried: CarriedMemory) -> str:
         channels = "1 channel" if carried.channels == 1 else f"{carried.channels} channels"
         parts.append(f"memory of {channels} ({_files(carried.channel)})")
     line = f"Memory copied: {', '.join(parts)}." if parts else "No memory to copy."
+    if carried.creation_blocked:
+        line += " Memory is off here, so the old memory was left in place."
     return " ".join(
         [line]
         + [
@@ -260,13 +265,15 @@ async def _to_daimon(
     for scope, account_id, store_id, clear in sources:
         source = AnthropicMemoryStore(anthropic, store_id, backend_scope)
         try:
-            async with sessionmaker() as session, session.begin():
-                target = await selfhosted_memory.ensure_store(
-                    session, scope=scope, account_id=account_id, **keys
-                )
+            target = await selfhosted_store(
+                sessionmaker, scope=scope, account_id=account_id, create=True, capped=False, **keys
+            )
+            if target is None:
+                carried.creation_blocked = True
+                continue
             await _copy_store(
                 source,
-                SelfHostedMemoryStore(sessionmaker, tenant_id, target, account_id, capped=False),
+                target,
                 scope,
                 carried,
                 partial(
@@ -358,6 +365,9 @@ async def _to_anthropic(
             scope=scope,
             account_id=account_id,
         )
+        if mount is None:
+            carried.creation_blocked = True
+            continue
         await _copy_store(
             SelfHostedMemoryStore(sessionmaker, tenant_id, store_id),
             AnthropicMemoryStore(anthropic, mount["memory_store_id"], backend_scope),
@@ -377,7 +387,7 @@ async def _anthropic_mount(
     agent_name: str,
     scope: str,
     account_id: uuid.UUID | None,
-) -> BetaManagedAgentsMemoryStoreResourceParam:
+) -> BetaManagedAgentsMemoryStoreResourceParam | None:
     if scope == SHARED_SCOPE:
         return await ensure_memory_store_and_mount(
             anthropic, sessionmaker, tenant_id=tenant_id, agent_id=agent_id, agent_name=agent_name

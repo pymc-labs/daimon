@@ -27,6 +27,7 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.defaults.owned import create_owned_record, owned_scope
 from daimon.core.errors import UserFacingError
+from daimon.core.features.deployment import env_features
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_store import keeps_daimon_memory, selfhosted_store
 from daimon.core.memory_view import (
@@ -1026,6 +1027,90 @@ async def test_convert_to_and_from_self_hosted_carries_every_memory_and_names_it
         )
         is None
     ), "Daimon's copy is retired"
+
+
+@pytest.mark.parametrize("kind", ["shared", "personal", "channel"])
+async def test_convert_to_self_hosted_locked_memory_keeps_source_and_makes_no_target(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    kind: str,
+) -> None:
+    tenant_id, person = await _selfhosted_tenant(db_session)
+    client, state, seeded = await _memory_on_anthropic(
+        db_session, _skill_router(tenant_id), tenant_id, person
+    )
+    monkeypatch.setenv(f"DAIMON_FEATURES__MEMORY_{kind.upper()}", "off:locked")
+    env_features.cache_clear()
+    request.addfinalizer(env_features.cache_clear)
+    _downloads(monkeypatch)
+    moved = await _to(client, db_session_factory, tenant_id, person, LOOP.provider)
+    assert moved.memory is not None and moved.memory.creation_blocked
+    assert "old memory was left in place" in agent_convert.move_receipt(moved)[0]
+    scope = {
+        "shared": SHARED_SCOPE,
+        "personal": personal_scope(person),
+        "channel": channel_scope("discord", "c1"),
+    }[kind]
+    new = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=moved.agent.id)
+    assert (
+        await selfhosted_store(db_session_factory, tenant_id=tenant_id, agent_id=new, scope=scope)
+        is None
+    )
+    assert seeded[scope] in state.stores and not state.stores[seeded[scope]]["archived_at"]
+    async with db_session_factory() as session:
+        if kind == "shared":
+            found = await bindings.get_memory_store_id(session, tenant_id=tenant_id, agent_id=new)
+        elif kind == "personal":
+            found = await bindings.get_personal_memory_store_id(
+                session, tenant_id=tenant_id, agent_id=new, account_id=person
+            )
+        else:
+            found = await bindings.get_channel_memory_store_id(
+                session, tenant_id=tenant_id, agent_id=new, platform="discord", channel_id="c1"
+            )
+    assert found == seeded[scope]
+
+
+async def test_convert_to_provider_locked_memory_keeps_self_hosted_source(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    claude = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_ma2")
+    old = await selfhosted_store(
+        db_session_factory, tenant_id=tenant.id, agent_id=claude, scope=SHARED_SCOPE, create=True
+    )
+    assert old is not None
+    await old.create("/a.md", "one")
+    state = FakeMemoryStoreState()
+    client = build_fake_anthropic(make_fake_memory_store_handler(state))
+    monkeypatch.setenv("DAIMON_FEATURES__MEMORY_SHARED", "off:locked")
+    env_features.cache_clear()
+    request.addfinalizer(env_features.cache_clear)
+    carried = await memory_carry.carry_memory(
+        client,
+        db_session_factory,
+        tenant_id=tenant.id,
+        old_ma_agent_id="sh_agent_1",
+        ma_agent_id="agent_ma2",
+        agent_name="analyst",
+    )
+    assert carried is not None and carried.creation_blocked
+    assert "old memory was left in place" in memory_carry.memory_receipt(carried)
+    assert state.stores == {}, "no provider store created"
+    assert await old.records(), "the source remains live"
+    async with db_session_factory() as session:
+        assert (
+            await selfhosted_memory.get_store_id(
+                session, tenant_id=tenant.id, agent_id=claude, scope=SHARED_SCOPE
+            )
+            is not None
+        )
 
 
 async def test_convert_between_claude_and_openai_leaves_every_memory_on_anthropic(

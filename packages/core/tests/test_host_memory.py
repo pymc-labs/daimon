@@ -14,6 +14,7 @@ from daimon.core.anthropic_guard import (
     anthropic_disabled,
     without_anthropic,
 )
+from daimon.core.features.deployment import env_features
 from daimon.core.host_memory import (
     HostMemory,
     HostMemoryError,
@@ -193,6 +194,74 @@ async def test_host_memory_when_daimon_record_then_daimons_own_store_and_no_anth
     assert not await store.delete(record), "so is a delete"
     await memory.delete("/notes/a.md")
     assert await store.records() == [], "deleted from the agent's own store"
+
+
+@pytest.mark.parametrize("kind", ["shared", "personal", "channel"])
+@pytest.mark.parametrize("daimon_memory", [False, True], ids=["provider", "self-hosted"])
+async def test_host_memory_locked_off_returns_plain_refusal_without_creating_a_store(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    kind: StoreKind,
+    daimon_memory: bool,
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    monkeypatch.setenv(f"DAIMON_FEATURES__MEMORY_{kind.upper()}", "off:locked")
+    env_features.cache_clear()
+    request.addfinalizer(env_features.cache_clear)
+    place = _place(tenant.id, hold=_hold() if kind == "channel" else None,
+                   daimon_memory=daimon_memory)  # fmt: skip
+
+    def refuse(request):
+        raise AssertionError(f"locked memory must not call the provider: {request.url}")
+
+    memory = HostMemory(
+        None if daimon_memory else build_fake_anthropic(refuse),
+        db_session_factory,
+        place,
+        kind,
+    )
+    with pytest.raises(HostMemoryError, match="Memory is off here"):
+        await memory.create("/note.md", "note")
+    scope = {
+        "shared": SHARED_SCOPE,
+        "personal": personal_scope(place.account_id),
+        "channel": channel_scope("discord", "c1"),
+    }[kind]
+    assert (
+        await selfhosted_store(
+            db_session_factory, tenant_id=tenant.id, agent_id=place.agent_id, scope=scope
+        )
+        is None
+    )
+    if kind == "shared":
+        assert (
+            await get_memory_store_id(db_session, tenant_id=tenant.id, agent_id=place.agent_id)
+            is None
+        )
+    elif kind == "personal":
+        assert (
+            await get_personal_memory_store_id(
+                db_session,
+                tenant_id=tenant.id,
+                agent_id=place.agent_id,
+                account_id=place.account_id,
+            )
+            is None
+        )
+    else:
+        assert (
+            await get_channel_memory_store_id(
+                db_session,
+                tenant_id=tenant.id,
+                agent_id=place.agent_id,
+                platform="discord",
+                channel_id="c1",
+            )
+            is None
+        )
 
 
 async def test_host_memory_when_claude_record_answers_self_hosted_then_its_anthropic_store(

@@ -1,1 +1,1 @@
-- **Deleted memory stays deleted.** With memory locked off for everyone, Daimon creates no new store after the old one is deleted.
+- **No new memory stores under a lock.** While a deployment locks memory off, messages, agent conversions and evals create no new store and continue without one.

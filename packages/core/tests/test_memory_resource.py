@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import anthropic
 import httpx
@@ -24,6 +26,7 @@ from daimon.core.memory_resource import (
     ensure_memory_store_and_mount,
     ensure_personal_memory_store_and_mount,
 )
+from daimon.core.memory_store import selfhosted_store
 from daimon.core.mux_backend import resource_scope
 from daimon.core.stores.agent_memory_stores import (
     get_memory_store_id,
@@ -124,7 +127,7 @@ async def test_warm_path_makes_no_api_calls(
         agent_id=agent_id,
         agent_name="daimon",
     )
-    assert mount["memory_store_id"] == "memstore_X"
+    assert mount is not None and mount["memory_store_id"] == "memstore_X"
 
 
 async def test_cold_path_locked_off_returns_no_store_without_a_provider_call(
@@ -166,7 +169,7 @@ async def test_cold_path_locked_off_returns_no_store_without_a_provider_call(
         scope=resource_scope(tenant_id=str(tenant.id)),
         read_binding=read,
         insert_binding=insert,
-        feature_key="memory_shared",
+        kind="shared",
         name="daimon",
         description="shared",
         metadata={},
@@ -175,6 +178,90 @@ async def test_cold_path_locked_off_returns_no_store_without_a_provider_call(
     assert creates == []
     assert state.stores == {}
     assert await get_memory_store_id(db_session, tenant_id=tenant.id, agent_id=agent_id) is None
+
+
+@pytest.mark.parametrize("kind", ["shared", "personal", "channel"])
+async def test_selfhosted_cold_path_locked_off_returns_none_and_warm_path_still_reads(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    kind: str,
+) -> None:
+    from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, personal_scope
+
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    agent_id = uuid.uuid4()
+    account_id = uuid.uuid4()
+    scope = {
+        "shared": SHARED_SCOPE,
+        "personal": personal_scope(account_id),
+        "channel": channel_scope("discord", "c1"),
+    }[kind]
+    warm = await selfhosted_store(
+        db_session_factory,
+        tenant_id=tenant.id,
+        agent_id=agent_id,
+        scope=scope,
+        account_id=account_id if kind == "personal" else None,
+        create=True,
+    )
+    assert warm is not None
+    monkeypatch.setenv(f"DAIMON_FEATURES__MEMORY_{kind.upper()}", "off:locked")
+    env_features.cache_clear()
+    request.addfinalizer(env_features.cache_clear)
+    assert (
+        await selfhosted_store(
+            db_session_factory,
+            tenant_id=tenant.id,
+            agent_id=uuid.uuid4(),
+            scope=scope,
+            account_id=account_id if kind == "personal" else None,
+            create=True,
+        )
+        is None
+    )
+    found = await selfhosted_store(
+        db_session_factory,
+        tenant_id=tenant.id,
+        agent_id=agent_id,
+        scope=scope,
+        create=True,
+    )
+    assert found is not None and found.id == warm.id
+    monkeypatch.setenv(f"DAIMON_FEATURES__MEMORY_{kind.upper()}", "off")
+    env_features.cache_clear()
+    assert (
+        await selfhosted_store(
+            db_session_factory,
+            tenant_id=tenant.id,
+            agent_id=uuid.uuid4(),
+            scope=scope,
+            account_id=account_id if kind == "personal" else None,
+            create=True,
+        )
+        is not None
+    ), "an unlocked deployment value keeps the existing creation behavior"
+
+
+def test_store_layer_creator_has_one_caller() -> None:
+    root = Path(__file__).resolve().parents[1] / "daimon" / "core"
+    callers: list[str] = []
+    for path in root.rglob("*.py"):
+        if path.name == "selfhosted_memory.py":
+            continue
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "selfhosted_memory"
+                and node.func.attr == "ensure_store"
+            ):
+                callers.append(f"{path.relative_to(root)}:{node.lineno}")
+    assert len(callers) == 1 and callers[0].startswith("memory_store.py:"), callers
 
 
 async def test_lost_race_deletes_orphan_store(

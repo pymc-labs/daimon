@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
@@ -65,11 +66,14 @@ from daimon.core.evals.service import (
 )
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.evals.world.relay import TargetRelay
+from daimon.core.features.deployment import env_features
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.host_calls import WAKE_SEED
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.output_delivery import DeliverableFile
 from daimon.core.stores import eval_world, host_call_cards, identity, usage_events
 from daimon.core.stores import evals as store
+from daimon.core.stores.agent_memory_stores import get_memory_store_id
 from daimon.core.turn.state import ContentBlock, TextBlock, ToolUseBlock, TurnState
 from daimon.testing import eval_target
 from daimon.testing.builders import plain_turn_deps
@@ -446,6 +450,47 @@ def _mcp_service(world: FakeWorld) -> McpService:
 
     return McpService("https://mcp.example.com/mcp", b"secret", transport=httpx.MockTransport(
         handle), resolve=resolve)  # fmt: skip
+
+
+async def test_eval_memory_seed_locked_off_continues_without_a_store(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    monkeypatch.setenv("DAIMON_FEATURES__MEMORY_SHARED", "off:locked")
+    env_features.cache_clear()
+    request.addfinalizer(env_features.cache_clear)
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"locked eval memory must not call the provider: {request.url}")
+
+    anthropic = build_fake_anthropic(refuse)
+    deps = plain_turn_deps(anthropic, db_session_factory, defaults_root=tmp_path)
+    world, pods = FakeWorld(db_session_factory, None, tmp_path), FakePods()
+    settings = PodSettings(runtime=pods, image="sandbox@sha256:0", ca=fixture_ca(),
+                           world_url="http://world", environment_id="env_eval",
+                           executor_config={"KEY": "k"})  # fmt: skip
+    turns = EvalTurns(deps, world, settings)
+    item = SimpleNamespace(
+        tenant_id=tenant.id,
+        name="eval",
+        agent_id="agent_ma1",
+        case=eval_case({}, agent_context={"memory": [{"path": "/note.md", "content": "x"}]}),
+    )
+    await turns._seed_memory(cast("Any", item))  # pyright: ignore[reportPrivateUsage]
+    async with db_session_factory() as session:
+        assert (
+            await get_memory_store_id(
+                session,
+                tenant_id=tenant.id,
+                agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_ma1"),
+            )
+            is None
+        )
 
 
 async def test_production_port_when_item_runs_then_fork_pod_turn_and_files_reach_the_chat(

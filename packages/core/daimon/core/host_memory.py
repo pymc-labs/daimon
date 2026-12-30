@@ -204,7 +204,8 @@ class HostMemory:
                 create=True,
                 account_id=place.account_id if self._kind == "personal" else None,
             )
-            assert store is not None  # created
+            if store is None:
+                raise HostMemoryError("Memory is off here.")
             return store
         if self._anthropic is None or not anthropic_configured(self._anthropic):
             raise HostMemoryError(ANTHROPIC_MEMORY_UNAVAILABLE)
@@ -237,6 +238,8 @@ class HostMemory:
                 agent_name=place.agent_name,
                 read_only=place.read_only,
             )
+        if mount is None:
+            raise HostMemoryError("Memory is off here.")
         return AnthropicMemoryStore(
             self._anthropic,
             mount["memory_store_id"],
