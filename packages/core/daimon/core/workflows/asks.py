@@ -15,12 +15,18 @@ import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Final, Literal, cast
 
 from daimon.core.delivery import note_words
 from daimon.core.notice_facts import fact_lines, moment
-from daimon.core.stores import workflow_deliveries, workflow_runs, workflow_waits, workflows
+from daimon.core.stores import (
+    workflow_deliveries,
+    workflow_runs,
+    workflow_triggers,
+    workflow_waits,
+    workflows,
+)
 from daimon.core.stores.workflow_deliveries import DeliveryKind, DeliveryRow
 from daimon.core.stores.workflow_run_events import NewEvent, append_events
 from daimon.core.stores.workflow_runs import RunRow
@@ -398,9 +404,12 @@ async def tell_owner_undelivered(
     session: AsyncSession, row: DeliveryRow, note: str | None, *, now: datetime
 ) -> None:
     """An ask or a Finish's result that did not go: tell the owner, once per wait for an ask;
-    the inbox still lists an ask. The notice goes to the home channel, or to the owner by
-    DM when the home channel is where the post failed."""
+    the inbox still lists an ask. For results of runs chat messages started, which may come
+    each minute, once a day per workflow and reason; for a reaction, never. The notice goes to
+    the home channel, or to the owner by DM when the home channel is where the post failed."""
     if row.kind not in ("ask", "finish") or row.run_id is None or note in _QUIET:
+        return
+    if row.target.get("kind") == "react":
         return
     ask = row.kind == "ask"
     if ask and row.wait_id is None:
@@ -437,6 +446,12 @@ async def tell_owner_undelivered(
     run = await workflow_runs.get_run(session, row.run_id)
     if run is None or (not ask and run.mode != "live"):
         return
+    topic = f"undelivered:{note}"
+    daily = not ask and run.trigger_kind == "message"
+    if daily and await workflow_triggers.notice_sent_since(
+        session, workflow_id=workflow.id, topic=topic, since=now - timedelta(days=1)
+    ):
+        return
     # Lazy: the notices module reads the run's views, which reach this one.
     from daimon.core.workflows.notices import chat_platform
 
@@ -457,7 +472,8 @@ async def tell_owner_undelivered(
         files=[],
         speaker=workflow.owner_account_id,
         wait_id=row.wait_id if ask else None,
-        extra={"title": f"{workflow.name}{' ' if ask else ': '}{title}"},
+        extra={"title": f"{workflow.name}{' ' if ask else ': '}{title}"}
+        | ({"topic": topic} if daily else {}),
     )
 
 

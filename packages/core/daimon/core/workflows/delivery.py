@@ -105,6 +105,7 @@ from daimon.core.workflows.spec import (
     Deliver,
     FinishNode,
     MentionTrigger,
+    MessageTrigger,
     PostNode,
     Spec,
     private_steps,
@@ -128,6 +129,7 @@ __all__ = [
     "files_after_post",
     "is_direct",
     "load_files",
+    "place_refusal",
     "origin_target",
     "post_refusal",
     "post_text",
@@ -243,6 +245,19 @@ def origin_target(
         return target_for(channel, **live)
     under = str(thread).rsplit(":", 1)[-1]
     return target_for(f"{channel}{_TEAMS_THREAD if platform == 'teams' else ':'}{under}", **live)
+
+
+def _reaction_target(run: RunRow) -> dict[str, Any] | None:
+    """The message a live run started from, to react on: in its thread when it is in one, which
+    on Discord is a channel. None when no person's Discord message started it: started from a
+    card, a run's `origin` is that card."""
+    origin = run.origin or {}
+    if run.mode != "live" or run.trigger_kind not in ("mention", "message"):
+        return None
+    if origin.get("platform") != "discord" or not origin.get("message"):
+        return None
+    channel = str(origin.get("thread") or origin.get("channel") or "")
+    return {"kind": "react", "channel_id": channel, "message_id": str(origin["message"])}
 
 
 def _titled(target: dict[str, Any], title: str | None) -> dict[str, Any]:
@@ -368,6 +383,23 @@ async def queue_deliver(
     """Render a Finish's or post step's `deliver` and queue it; the message is `fallback`
     unless it names one. `step_key` keys the post's send-time warnings to its step, so a
     private post's are hidden as its files are. Raises `ExpressionError`."""
+    if deliver.react is not None:
+        # The emoji is the post's text, so an empty one settles as any empty post does.
+        emoji = _text(render(deliver.react, context, now=now)).strip()
+        on = _reaction_target(run)
+        return await queue_post(
+            session,
+            run=run,
+            workflow=workflow,
+            kind=kind,
+            targets=[on or {"kind": "react"}],
+            text=emoji,
+            files=[],
+            status="pending" if emoji and on else "skipped",
+            note=None if emoji and on else NOTHING_TO_POST,
+            speaker=run.run_as_account_id,
+            step_id=step_id,
+        )
     home, owner = _home(spec, workflow.home_channel_id), workflow.owner_account_id
     reach = Reach(
         tuple(spec.destinations or ()),
@@ -608,7 +640,8 @@ class WorkflowPost:
     link: str | None
     #: A DM's recipient on the platform; `channel_id` is then the target's `via`, or "".
     dm_to: str | None = None
-    #: A reminder or an ask's update goes to this earlier post (`reply`, `edit` targets).
+    #: A reminder or an ask's update goes to this earlier post (`reply`, `edit` targets); a
+    #: reaction goes on this message (`react`).
     message_id: str | None = None
     #: Under the channel, the thread with this exact title (`titled_thread`).
     title: str | None = None
@@ -633,6 +666,10 @@ class WorkflowPost:
         """The agent a Post goes out as, where agent identity is on (`resolve_post_identity`)."""
         agent = self.row.payload.get("as_agent")
         return agent if isinstance(agent, str) and self.dm_to is None else None
+
+    @property
+    def reaction(self) -> bool:
+        return self.row.target.get("kind") == "react"
 
     @property
     def placed(self) -> bool:
@@ -837,8 +874,9 @@ def _literal_places(spec: Spec) -> tuple[list[str], bool]:
 
 
 def _mention_channels(spec: Spec) -> list[str]:
-    """The channels a mention trigger listens in, which Daimon must be able to read."""
-    triggers = [t for t in spec.triggers or [] if isinstance(t, MentionTrigger)]
+    """The channels a mention or message trigger listens in, which Daimon must be able to
+    read."""
+    triggers = [t for t in spec.triggers or [] if isinstance(t, MentionTrigger | MessageTrigger)]
     found = [c for t in triggers for c in t.channels or []]
     return list(dict.fromkeys(found))
 
@@ -921,7 +959,7 @@ async def destination_problems(
             # The routine resolvers' words, said of the workflow.
             words = answer.replace("a routine", "the workflow").replace(" Nothing was saved.", "")
             if mention:
-                found.warnings.append(f"Mentions in {place} may not reach Daimon: {words}")
+                found.warnings.append(f"Messages in {place} may not reach Daimon: {words}")
             else:
                 found.errors.append(f"{place}: {words}")
     return found
@@ -1077,9 +1115,11 @@ async def place_refusal(
     place_id: str,
     parent_channel_id: str | None = None,
     category_id: str | None = None,
+    posts: bool = True,
 ) -> str | None:
     """Why a workflow may not post in this place, or None: the place's audience under its
-    gate, and the tenant's posting rule on the workflow surface."""
+    gate, and the tenant's posting rule on the workflow surface. A reaction (`posts=False`)
+    writes nothing, so only the audience holds it."""
     try:
         audience = await gate.audience(place_id, parent_channel_id)
     except Exception:  # named boundary: an unreadable audience refuses the post
@@ -1097,7 +1137,7 @@ async def place_refusal(
     )
     if decision.reason == "audience_contained":
         return "audience_contained"
-    if not decision:
+    if posts and not decision:
         return "protected_channel"
     return None
 

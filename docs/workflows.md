@@ -27,6 +27,7 @@ Runs already started stop at their next step without spending.
 | Webhook triggers | `workflow_webhooks` | On |
 | Code steps | `workflow_code` | On |
 | Mention triggers | `workflow_mentions` | On |
+| Message triggers | `workflow_messages` | On |
 | Poll triggers and waits | `workflow_polls` | On |
 | Scoped writes | `workflow_scoped_writes` | On |
 | Run budget | `workflow_run_budget` | $5 |
@@ -93,14 +94,14 @@ published; else just that step fails.
 
 ## Triggers
 
-A workflow starts by hand, on a schedule, from a webhook, from a chat mention,
+A workflow starts by hand, on a schedule, from a webhook, from a chat mention or message,
 when a tool's data changes, or when another workflow finishes. Another workflow
 can also call it as a step, which takes its output and the files its Finish posts.
 [Advanced workflows](workflows-advanced.md) covers
-mentions, polls and schedules.
+mentions, messages, polls and schedules.
 
 A schedule fires each slot once. A missed slot is skipped, unless the trigger
-catches up with one run. While a workflow needs an owner, its schedules and mentions
+catches up with one run. While a workflow needs an owner, its schedules, mentions and messages
 are skipped. A schedule that takes on its workflow's time zone keeps its wall-clock
 time, never fires a day twice or skips it, and the owner is told.
 

@@ -17,6 +17,7 @@ import asyncio
 import errno
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final, Literal
@@ -24,6 +25,7 @@ from typing import TYPE_CHECKING, Final, Literal
 import httpx
 import structlog
 from daimon.core.ops_events import OpsEvent, report_ops_event
+from daimon.core.pg_listen import listen
 from daimon.core.routine_files import (
     PREFIX,
     RoutineFile,
@@ -112,6 +114,7 @@ NOTE_WORDS: Final[dict[str, str]] = {
     "destination_invalid": "the place to post is not a valid channel id",
     "restricted_source": "the workflow was made in a channel whose content stays there",
     "tenant_archived": "this team is archived",
+    "unknown_emoji": "that is not an emoji Daimon can react with",
     "bot_missing_permissions": "Daimon is not allowed to post or make threads there",
     "bot_not_in_channel": "Daimon is not in that channel",
     "channel_archived": "that channel is archived",
@@ -530,7 +533,8 @@ async def run_poller(
     interval_s: float = DELIVERY_POLL_INTERVAL_S,
     owner_dm: OwnerDm | None = None,
 ) -> None:
-    """Poll until `should_stop`, one `poll_once` per interval; run cards on their own beat.
+    """Poll until `should_stop`: at once when a workflow post is queued (NOTIFY) or a round
+    was full, else every `interval_s`; run cards on their own beat.
     With `owner_dm`, also send the failure notices waiting for this platform's routine owners."""
     from daimon.core.owner_notices import poll_owner_notices_once  # a cycle at import time
 
@@ -540,20 +544,31 @@ async def run_poller(
         if post.run_cards is None
         else asyncio.create_task(_follow(post.run_cards, platform, should_stop))
     )
+    queued = asyncio.Event()
+    listener = (
+        None
+        if post.workflow is None
+        else asyncio.create_task(listen(sessionmaker, {workflow_deliveries.POSTS_CHANNEL: queued}))
+    )
     try:
         while not should_stop():
+            queued.clear()
             try:
-                await poll_once(sessionmaker, platform=platform, post=post, owner=owner)
+                posted = await poll_once(sessionmaker, platform=platform, post=post, owner=owner)
                 if owner_dm is not None:
                     await poll_owner_notices_once(sessionmaker, platform=platform, send=owner_dm)
             except Exception:
                 log.exception("routine.delivery_poll_failed", platform=platform)
-            await asyncio.sleep(interval_s)
+                posted = 0
+            if posted < _DELIVERY_BATCH_SIZE:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(queued.wait(), interval_s)
     finally:
-        if cards is not None:
-            cards.cancel()
-            # Its query must let go of the connection before shutdown closes the engine.
-            await asyncio.gather(cards, return_exceptions=True)
+        running = [task for task in (cards, listener) if task is not None]
+        for task in running:
+            task.cancel()
+        # Their queries must let go of the connections before shutdown closes the engine.
+        await asyncio.gather(*running, return_exceptions=True)
 
 
 async def _follow(

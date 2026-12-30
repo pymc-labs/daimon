@@ -94,6 +94,8 @@ input defaults keeps the earlier publisher and their approvals.
 ## Posts, triggers and time
 
 A `post` step and `finish.deliver` take `to`, `thread`, `also`, `mention` and `message`.
+`react` replaces `message` with an emoji or template on the message that started the run:
+`to: origin` alone, Discord only, with a `mention` or `message` trigger.
 `to` is `home`, `owner`, `run_as`, `origin`, an id or a template. A templated `to` must
 be one of the spec's `destinations`, a thread under a listed channel, the run's `origin` or a
 thread this run opened, and `destinations` hold fixed ids. A templated person in `to` or `also`
@@ -102,10 +104,13 @@ creates the thread with that exact title. People in `review`, `also` and `mentio
 `person:<account id>` or `person:discord|slack|teams:<user id>`; unlinked ids are left out,
 and an approval left with too few people fails (`tolerate_failures` keeps a For each going).
 
-Triggers also include `mention` (`channels` or `match`) and `poll` (`agent`, a read
-`tool`, `every`, `key`, and `items`). A wait can `poll` too. A schedule takes a cron with
-`every_weeks` and an `anchor`, or one `at` time. A duration like `2bd` counts business
-days in waits and approvals only.
+Triggers also include `mention` (`channels` or `match`), `message` and `poll` (`agent`, a read
+`tool`, `every`, `key`, and `items`). A `message` trigger is Discord only, fires on each new
+message a person writes and takes `channels`, `match` or both. Its `message` has `text`, `author`,
+`files`, `link` and `mentions`, each with `id` and `away` (`away`, `limited` or null). A workflow
+that runs no agent, code, tool or other workflow costs nothing. A wait can `poll` too. A schedule
+takes a cron with `every_weeks` and an `anchor`, or one `at` time. A duration like `2bd` counts
+business days in waits and approvals only.
 
 ## State, scopes and boards
 

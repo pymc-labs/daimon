@@ -181,6 +181,7 @@ _NARROWED: dict[str, str] = {
     "workflow_webhooks": "a server admin's choice, checked when a webhook call arrives",
     "workflow_code": "a server admin's choice, checked when a code step starts",
     "workflow_mentions": "a server admin's choice, checked when a mention arrives",
+    "workflow_messages": "a server admin's choice, checked when a message arrives",
     "workflow_polls": "a server admin's choice, checked when a poll is due",
     "workflow_scoped_writes": "a server admin's choice, checked when a step writes",
     "workflow_run_budget": "checked when a run starts, from its workspace",

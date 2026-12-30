@@ -17,6 +17,7 @@ from daimon.core._models import (
     GitHubAccountAccess,
     GitHubAppInstallation,
     GitHubRouterSession,
+    Tenant,
     TenantGitHubRepo,
     ThreadSession,
 )
@@ -29,6 +30,7 @@ from daimon.core.stores.github_installation_coverage import (
 )
 from daimon.core.stores.github_person_identity import GitHubIdentity
 from daimon.core.stores.github_person_identity import resolve as resolve_identity
+from daimon.core.stores.github_user_access import is_public
 from daimon.core.stores.github_user_access import load as load_person_access
 from daimon.core.stores.security_audit import append_event
 from pydantic import BaseModel, ConfigDict
@@ -390,6 +392,25 @@ async def warm_answer_candidates(
     return agents, oldest
 
 
+async def installation_tenants(
+    session: AsyncSession, *, installation_ids: set[int]
+) -> set[uuid.UUID]:
+    """Workspaces with repositories on these installation-wide rate limits."""
+    if not installation_ids:
+        return set()
+    return set(
+        await session.scalars(
+            select(TenantGitHubRepo.tenant_id)
+            .join(Tenant, Tenant.id == TenantGitHubRepo.tenant_id)
+            .where(
+                TenantGitHubRepo.installation_id.in_(installation_ids),
+                Tenant.retired_at.is_(None),
+            )
+            .distinct()
+        )
+    )
+
+
 async def warm_session_candidates(
     session: AsyncSession, *, tenant_id: uuid.UUID, since: datetime, now: datetime
 ) -> tuple[
@@ -562,7 +583,7 @@ async def request_repositories(
         fact_fresh = fact is not None and fact.fresh_until > now and fact.checked_at >= oldest
         if not fact_fresh:
             settled = False
-        public = fact_fresh and fact is not None and fact.visibility == "public"
+        public = fact_fresh and fact is not None and is_public(fact.visibility)
         answer = answers.get((asker, repo.repo_id)) if isinstance(asker, uuid.UUID) else None
         answer_fresh = (
             answer is not None and answer.fresh_until > now and answer.checked_at >= oldest

@@ -54,9 +54,11 @@ from daimon.core.workflows.spec import (
     FinishNode,
     ForEachNode,
     MentionTrigger,
+    MessageTrigger,
     Spec,
     WaitNode,
     WebhookTrigger,
+    can_spend,
     node_hash,
     slug,
 )
@@ -160,6 +162,10 @@ def uses_mentions(spec: Spec) -> bool:
     return any(t.kind == "mention" for t in spec.triggers or [])
 
 
+def uses_messages(spec: Spec) -> bool:
+    return any(t.kind == "message" for t in spec.triggers or [])
+
+
 def uses_webhooks(spec: Spec) -> bool:
     return any(isinstance(t, WebhookTrigger) for t in spec.triggers or [])
 
@@ -172,7 +178,9 @@ def uses_scoped_writes(spec: Spec) -> bool:
 
 #: The features a run needs, checked at its start and each step. Webhooks are checked where
 #: a delivery arrives and scoped writes at the call, so neither refuses a whole run.
-RUN_FEATURES: Final = frozenset({"workflows_off", "code_off", "polls_off", "mentions_off"})
+RUN_FEATURES: Final = frozenset(
+    {"workflows_off", "code_off", "polls_off", "mentions_off", "messages_off"}
+)
 
 
 def feature_refusals(features: WorkflowFeatures, spec: Spec) -> list[Refusal]:
@@ -183,6 +191,7 @@ def feature_refusals(features: WorkflowFeatures, spec: Spec) -> list[Refusal]:
         (features.code or not has_code(spec), "code_off", "Code steps are off"),
         (features.polls or not uses_polls(spec), "polls_off", "Polls are off"),
         (features.mentions or not uses_mentions(spec), "mentions_off", "Mention triggers are off"),
+        (features.messages or not uses_messages(spec), "messages_off", "Message triggers are off"),
         (features.webhooks or not uses_webhooks(spec), "webhooks_off", "Webhook triggers are off"),
         (
             features.scoped_writes or not uses_scoped_writes(spec),
@@ -253,7 +262,8 @@ async def check(
 ) -> Refusal | Cleared:
     """The first rule that stops this run or step. Steps pass the run's budget and spend, and
     `node_id`: only that step's features, provider, channels and grants are checked. Publish
-    checks a called workflow with `spend=False`: the gate decides each run, not a version."""
+    checks a called workflow with `spend=False`: the gate decides each run, not a version. A
+    spec that can't spend never meets the gate."""
     scoped = place if node_id is None else replace(place, spec=node_only(place.spec, node_id))
     async with sm() as session:
         tenant = await tenants.get_tenant(session, place.tenant_id)
@@ -298,7 +308,7 @@ async def check(
             await spend_block(
                 session, settings, tenant.id, tenant.platform, channel, account_id, now=now
             )
-            if spend
+            if spend and can_spend(place.spec)
             else None
         )
         return Cleared(default) if block is None else block
@@ -408,10 +418,15 @@ def _step_refusal(
 async def origin_warnings(
     session: AsyncSession, settings: Settings, place: Place, platform: str
 ) -> list[Refusal]:
-    """A step `at: origin` runs where its run started; a mention channel on another provider
+    """A step `at: origin` runs where its run started; a trigger's channel on another provider
     than home runs it there, under that provider's rules, which publish checked only at home."""
     triggers = place.spec.triggers or []
-    channels = [c for t in triggers if isinstance(t, MentionTrigger) for c in t.channels or []]
+    channels = [
+        c
+        for t in triggers
+        if isinstance(t, MentionTrigger | MessageTrigger)
+        for c in t.channels or []
+    ]
     home = place.workflow.home_channel_id
     found: list[Refusal] = []
     for node_id, node in place.spec.nodes.items():
