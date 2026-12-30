@@ -4519,6 +4519,19 @@ class Settings(BaseSettings):
             "Configure DAIMON_DIRECT_MESSAGE_POLICIES as a JSON object."
         ),
     )
+    named_hold_retry_seconds: int = Field(
+        default=60,
+        ge=1,
+        description=(
+            "Seconds between held-mail delivery attempts. Each claim spends one of five "
+            "attempts before any outside call; the count never goes down. Stopping or dying "
+            "before the send still uses one. A stopped worker releases its claim for immediate "
+            "retry, or stale recovery does if release is lost. Five unconfirmed claims end "
+            "refused and listed; a final refusal is listed at once. Held mail stays unread; "
+            "the person sees a notice or its failure. "
+            "Configure DAIMON_NAMED_HOLD_RETRY_SECONDS."
+        ),
+    )
     table_rendering: dict[uuid.UUID, bool] = Field(
         default_factory=dict[uuid.UUID, bool],
         description=(
