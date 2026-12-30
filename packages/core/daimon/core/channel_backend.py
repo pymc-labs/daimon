@@ -2349,10 +2349,23 @@ type TurnBackendValidator = Callable[
 ]
 
 
+def _turn_backend_identity(
+    channel: ChannelRef, agent: BackendAgent | None
+) -> tuple[uuid.UUID, BackendAgent]:
+    """Require a concrete agent in the channel's tenant before any selection read."""
+    if not isinstance(agent, BackendAgent):
+        raise AgentBackendRefused("agent_identity_required")
+    tenant_id = uuid.UUID(channel.tenant_id)
+    if agent.tenant_id != tenant_id:
+        raise AgentBackendRefused("tenant_mismatch")
+    return tenant_id, agent
+
+
 @dataclass(frozen=True)
 class TurnBackendDecision:
     """The read-only choice before an effective revision is recorded."""
 
+    channel: ChannelRef
     revision: ConfigRevision | None
     selection: ResolvedBackend | None
     ever_shared: bool
@@ -2366,13 +2379,13 @@ class TurnBackendDecision:
 async def decide_turn_backend(
     session: AsyncSession,
     channel: ChannelRef,
-    agent: BackendAgent,
+    agent: BackendAgent | None,
     *,
-    tenant_id: uuid.UUID,
     validate_origin: TurnBackendValidator | None = None,
     thread: ThreadBackend | None = None,
 ) -> TurnBackendDecision:
     """Read the channel, conversation and agent choices without locking or writing."""
+    tenant_id, agent = _turn_backend_identity(channel, agent)
     override, ever_shared = await current_backend_and_sharing(session, channel)
     setting: AgentBackendRevision | None = None
     setting = await agent_backends.current(session, tenant_id, agent.agent_id)
@@ -2381,17 +2394,17 @@ async def decide_turn_backend(
         and await mux_state.config_origin(session, channel, override.local) != "channel_clear"
     ):
         require_pin_meets_agent(override, setting)
-        return TurnBackendDecision(override, None, ever_shared, "channel")
+        return TurnBackendDecision(channel, override, None, ever_shared, "channel")
     stored_origin, thread_id = "agent", None
     if thread is not None:
         if thread.consent is None:
-            return TurnBackendDecision(None, None, ever_shared, "default")
+            return TurnBackendDecision(channel, None, None, ever_shared, "default")
         if (thread.consent.tenant_id, thread.consent.agent_id) != (tenant_id, agent.agent_id):
             raise AgentBackendRefused("tenant_mismatch")
         setting, stored_origin, thread_id = thread.consent, "thread", thread.thread_id
     agent_choice = revision_selection(setting)
     if agent_choice is None:
-        return TurnBackendDecision(None, None, ever_shared, "default")
+        return TurnBackendDecision(channel, None, None, ever_shared, "default")
     selection = agent_choice
     # A switch runs a target built from the agent's source each turn, so the turn's
     # check needs the revision; settings on Claude and a record born on its provider don't.
@@ -2418,7 +2431,15 @@ async def decide_turn_backend(
         ConfigRevision.create(channel, 1, selection),
     )
     return TurnBackendDecision(
-        None, selection, ever_shared, "agent", stored_origin, thread_id, linked, validate_origin
+        channel,
+        None,
+        selection,
+        ever_shared,
+        "agent",
+        stored_origin,
+        thread_id,
+        linked,
+        validate_origin,
     )
 
 
@@ -2430,6 +2451,8 @@ async def record_turn_backend(
     retained_revision: int | None = None,
 ) -> tuple[ConfigRevision | None, bool, Literal["channel", "agent", "default"]]:
     """Find or write the immutable revision for a previously decided selection."""
+    if decision.channel != channel:
+        raise AgentBackendRefused("channel_mismatch")
     if decision.selection is None:
         return decision.revision, decision.ever_shared, decision.source
     selection = decision.selection
@@ -2513,17 +2536,12 @@ async def resolve_turn_backend(
             "agent" if origin in ("agent", "thread") else "channel"
         )
         return retained, retained.thread_mode == "shared", source
-    if not isinstance(agent, BackendAgent):
-        raise AgentBackendRefused("agent_identity_required")
-    tenant_id = uuid.UUID(channel.tenant_id)
-    if agent.tenant_id != tenant_id:
-        raise AgentBackendRefused("tenant_mismatch")
+    tenant_id, agent = _turn_backend_identity(channel, agent)
     await policy_store.lock_policy_writes_shared(session, tenant_id=tenant_id)
     decision = await decide_turn_backend(
         session,
         channel,
         agent,
-        tenant_id=tenant_id,
         validate_origin=validate_origin,
         thread=thread,
     )

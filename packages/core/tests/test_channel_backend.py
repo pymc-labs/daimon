@@ -43,6 +43,8 @@ from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from .sql_read_assertions import assert_read_only_selects
+
 _NOW = datetime(2026, 10, 9, tzinfo=UTC)
 
 # The resolved configuration of a channel nobody configured. If this changes,
@@ -175,11 +177,10 @@ async def test_admission_channel_pin_reads_only_its_live_scope(
     finally:
         event.remove(bind, "before_cursor_execute", capture)
     assert (None if revision is None else revision.local, shared) == (expected_local, False)
-    assert (
-        statements == []
-        if state == "off"
-        else all(statement.lstrip().upper().startswith("SELECT") for statement in statements)
-    )
+    if state == "off":
+        assert statements == []
+    else:
+        assert_read_only_selects(statements)
     assert not db_session.new and not db_session.dirty and not db_session.deleted
 
 

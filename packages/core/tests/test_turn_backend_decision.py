@@ -13,17 +13,20 @@ from daimon.core.channel_backend import (
     TurnBackendDecision,
     channel_ref,
     decide_turn_backend,
+    record_turn_backend,
     resolve_turn_backend,
     set_channel_backend,
 )
 from daimon.core.stores.agent_backends import revision_view
 from daimon.core.stores.domain import AgentBackendRevision, BackendAgent
 from daimon.testing.factories import make_tenant
-from mux.contracts.config import BackendConfig
-from mux.contracts.ids import Provider
+from mux.contracts.config import BackendConfig, resolve_default
+from mux.contracts.ids import ChannelRef, Provider
 from sqlalchemy import event
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from .sql_read_assertions import assert_read_only_selects
 
 
 def _revision(
@@ -69,6 +72,52 @@ def _capture(session: AsyncSession) -> tuple[list[str], Engine | Connection, Sql
     return statements, bind, listener
 
 
+async def test_direct_decision_refuses_invalid_identity_before_any_read() -> None:
+    class NoDatabase:
+        def __getattr__(self, _name: str) -> object:
+            raise AssertionError("identity refusal accessed a database")
+
+    tenant_id = uuid.uuid4()
+    other_tenant_id = uuid.uuid4()
+    channel = ChannelRef(tenant_id=str(tenant_id), platform="discord", channel_id="identity")
+    agent = BackendAgent(
+        tenant_id=tenant_id,
+        agent_id=uuid.uuid4(),
+        name="helper",
+        configuration_digest="scoped",
+    )
+    foreign = agent.model_copy(update={"tenant_id": other_tenant_id})
+    foreign_channel = ChannelRef(
+        tenant_id=str(other_tenant_id), platform="discord", channel_id="identity"
+    )
+    for candidate_channel, candidate_agent, expected in (
+        (channel, "helper", "agent_identity_required"),
+        (channel, foreign, "tenant_mismatch"),
+        (foreign_channel, agent, "tenant_mismatch"),
+    ):
+        with pytest.raises(AgentBackendRefused) as raised:
+            await decide_turn_backend(NoDatabase(), candidate_channel, candidate_agent)
+        assert raised.value.reason == expected
+
+
+async def test_record_refuses_a_decision_for_another_channel_before_any_read() -> None:
+    class NoDatabase:
+        def __getattr__(self, _name: str) -> object:
+            raise AssertionError("channel refusal accessed a database")
+
+    tenant_id = uuid.uuid4()
+    channel = ChannelRef(tenant_id=str(tenant_id), platform="discord", channel_id="first")
+    other = ChannelRef(tenant_id=str(tenant_id), platform="discord", channel_id="second")
+    decision = TurnBackendDecision(channel, None, resolve_default(None), False, "agent")
+    with pytest.raises(AgentBackendRefused, match="channel mismatch"):
+        await record_turn_backend(NoDatabase(), other, decision)
+
+
+def test_read_only_sql_assertion_rejects_key_share() -> None:
+    with pytest.raises(AssertionError, match="FOR KEY SHARE"):
+        assert_read_only_selects(["SELECT channel_id FROM channel_config_revision FOR KEY SHARE"])
+
+
 @pytest.mark.parametrize(
     "state", ["default", "pin", "agent", "conversation", "source_refusal", "provider_refusal"]
 )
@@ -101,23 +150,15 @@ async def test_decide_reads_without_dirtying_or_locking_its_session(
         async with revision_view(db_session, shown):
             if state in ("source_refusal", "provider_refusal"):
                 with pytest.raises(AgentBackendRefused) as raised:
-                    await decide_turn_backend(
-                        db_session, channel, agent, tenant_id=tenant.id, thread=thread
-                    )
+                    await decide_turn_backend(db_session, channel, agent, thread=thread)
                 assert raised.value.reason == (
                     "source_unavailable" if state == "source_refusal" else "provider_not_configured"
                 )
             else:
-                decision = await decide_turn_backend(
-                    db_session, channel, agent, tenant_id=tenant.id, thread=thread
-                )
+                decision = await decide_turn_backend(db_session, channel, agent, thread=thread)
     finally:
         event.remove(bind, "before_cursor_execute", listener)
-    assert statements
-    assert all(statement.lstrip().upper().startswith("SELECT") for statement in statements)
-    assert not any(
-        "pg_advisory" in statement or "FOR UPDATE" in statement for statement in statements
-    )
+    assert_read_only_selects(statements)
     assert not db_session.new and not db_session.dirty and not db_session.deleted
     if state in ("source_refusal", "provider_refusal"):
         return
