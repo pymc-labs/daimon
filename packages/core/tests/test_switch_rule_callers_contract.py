@@ -1162,6 +1162,16 @@ _EXTRA_RULES = {
         "packages/core/daimon/core/headless_runner.py",
         "run_turn_impl._assemble_session",
     ): ProviderRule("runtime", "raises", "current turn or delivery state"),
+    (
+        "packages/core/daimon/core/headless_runner.py",
+        "run_turn_impl._continued_session",
+    ): ProviderRule(
+        "unchanged",
+        "raises",
+        "deployment-state: checks a saved deciding session's mail-only skills, server and tools; "
+        "the switch rewrites neither that session nor the deployment URL, and a provider-lane "
+        "choice is stopped before this runner",
+    ),
     ("packages/core/daimon/core/turn/admission.py", "require_run_agent"): ProviderRule(
         "runtime", "raises", "current turn permission, session, or spend state"
     ),
@@ -1348,6 +1358,7 @@ _SITE_COUNTS = {
     ("packages/core/daimon/core/door_comparison.py", "require_room_reader"): (2, 0),
     ("packages/core/daimon/core/door_private.py", "private_reader_grant"): (1, 0),
     ("packages/core/daimon/core/headless_runner.py", "run_turn_impl._assemble_session"): (1, 0),
+    ("packages/core/daimon/core/headless_runner.py", "run_turn_impl._continued_session"): (1, 0),
     ("packages/core/daimon/core/model_hosts.py", "hold_model"): (1, 0),
     ("packages/core/daimon/core/mux_backend.py", "turn_backend"): (1, 0),
     ("packages/core/daimon/core/neutral_resources.py", "NeutralResourceHost.__init__"): (3, 0),
@@ -2419,9 +2430,6 @@ packages/core/daimon/core/channel_backend.py|backend_refusal_causes|AdmissionDen
 packages/core/daimon/core/channel_backend.py|backend_refusal_causes|BackendUnsupported|Dict|1|existing refusal class to cause mapping
 packages/core/daimon/core/channel_backend.py|backend_refusal_causes|UnsupportedCapability|Dict|1|existing refusal class to cause mapping
 packages/core/daimon/core/turn/output.py|_refuse_repeated_output|AdmissionDenied|indirect call|1|existing assign then return refusal builder
-packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._run_turn_observed_guarded|AdmissionDenied|Tuple|1|existing tuple expands the shared refusal types before testing the admission refusal
-packages/core/daimon/core/door_issue.py|issue_approval|AdmissionDenied|Tuple|1|existing caught-error tuple expands shared write refusals
-packages/core/daimon/core/door_send.py|claim_write|AdmissionDenied|Tuple|1|existing tuple expands shared write refusals before testing the admission refusal
 """
 
 
