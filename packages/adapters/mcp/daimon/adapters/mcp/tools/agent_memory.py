@@ -170,7 +170,12 @@ async def open_host_memory(
         if features.on("memory_personal") and not (place.shared_thread or routine_posts):
             read_only_message += " Use personal memory for durable details about this person."
     return HostMemory(
-        runtime.client, runtime.session_factory, place, kind, read_only_message=read_only_message
+        runtime.client,
+        runtime.session_factory,
+        place,
+        kind,
+        read_only_message=read_only_message,
+        settings=runtime.settings,
     )
 
 

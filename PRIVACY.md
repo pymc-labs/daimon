@@ -170,8 +170,8 @@ had archived. Daimon tells you what it is still deleting, and tries again if tha
 fails. That includes your conversations stored at OpenAI, which Daimon keeps
 trying to delete until OpenAI no longer has them. If an OpenAI key is no longer
 set, they wait for the operator to set it again.
-Google offers no delete for stored Gemini conversations, so Google keeps them
-for its own retention period.
+Daimon does not yet delete your conversations stored at Google, so Google keeps
+them for its own retention period.
 
 Deletion removes your stored name, your private conversations with the
 routing records behind them, the records admins can read for a monitored
@@ -180,8 +180,9 @@ personal agent memory. It removes your links to a company email, a GitHub
 account and other accounts. In the same workspace, it also removes the same
 link where it waits for a chat ID that has no Daimon account yet. It clears your
 account and platform-user identifiers from security logs and your link to promo
-redemptions. You can read your
-personal memory with `/memory mine` and clear it with `/memory forget-mine`.
+redemptions. Stored notes are not shown in chat, the web app or personal-data
+tools. You can clear your own notes with `forget-mine` in chat or the forget
+action on your profile. Deleting your account removes them too.
 
 ## What stays after deletion
 
@@ -191,7 +192,7 @@ personal memory with `/memory mine` and clear it with `/memory forget-mine`.
 - **Shared conversations.** Messages you wrote in a thread other people still
   use, and the requests you made there. The panel counts them before you
   confirm.
-- **Shared agents.** Their memory may mention you. Records they own stay, with
+- **Shared agents.** Their notes may mention you. Records they own stay, with
   the link to your account cleared.
 - **Anthropic.** Uploaded skill files stay. Conversations stay if Anthropic
   keeps refusing to delete them; the operator can remove them.

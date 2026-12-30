@@ -14,6 +14,7 @@ from daimon.core._models import (
     ProviderBindingSlot,
     UsageObservation,
 )
+from daimon.core.db import allow_provider_transaction_idle
 from mux.contracts.resources import ProviderBinding as BindingContract
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import (
@@ -114,6 +115,7 @@ def _of(owner: Owner) -> tuple[ColumnElement[bool], ...]:
 async def single_runner(sessions: async_sessionmaker[AsyncSession]) -> AsyncIterator[bool]:
     """True while this caller is the one sweep runner (a transaction advisory lock)."""
     async with sessions() as db, db.begin():
+        await allow_provider_transaction_idle(db)
         yield bool(
             await db.scalar(
                 text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"),

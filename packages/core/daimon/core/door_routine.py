@@ -75,6 +75,7 @@ from daimon.core.door_selection import (
     hosted_saved_agent_allowed,
     operator_permits_door_read,
     private_write_permitted,
+    record_provider,
     relays_allow_receivers,
     run_may_read,
     saved_agent_matches,
@@ -98,6 +99,7 @@ from daimon.core.place_decision import Operation
 from daimon.core.private_job_words import SHARED_JOB_HINT
 from daimon.core.provider_routine import routine_scope_thread
 from daimon.core.routine_approval import proven_private_run, revision_now
+from daimon.core.routine_hold import routine_hold
 from daimon.core.routine_provider import live_turn_ends
 from daimon.core.rule_views import routine_destination_channel
 from daimon.core.session_ports_compat import retrieve_session_record
@@ -802,9 +804,10 @@ async def _decide_unattended_room(
 ) -> PrivateReadDecision:
     """A routine's read in the room it reports to, or a workflow step's read or approved write
     in the room it works in, or in the private place of the person it runs as if it works
-    nowhere: one set of checks for all, and only a step may write. A step's call
-    comes only through the server's connection, as does a routine's off Claude, where the relay
-    read their agent's record, `saved`."""
+    nowhere: one set of checks for all, and only an agent step may write. A step's call
+    comes only through the server's connection, as does a routine's off Claude. The relay read
+    the agent's record, `saved`, for a turn off Claude and for an Action, which has no session
+    to read it from."""
     claim = credential.routine_execution
     unverified = (
         REFUSE_UNVERIFIED_STEP_PLACE if claim is None else REFUSE_UNVERIFIED_ROUTINE_DESTINATION
@@ -829,7 +832,8 @@ async def _decide_unattended_room(
     ):
         raise ReadRefused("access")
     # A test run's change is refused below, in its own words.
-    if tool_fit(declaration.door, tool_name, "run" if step is None else "step") != "runs":
+    where = "run" if step is None or credential.action_step else "step"
+    if tool_fit(declaration.door, tool_name, where) != "runs":
         raise ReadRefused("access", None if step is None else REFUSE_STEP_TOOL)
     write = dict(declaration.door.tools).get(tool_name) != "read"
     (workspace,) = declaration.workspaces
@@ -845,10 +849,11 @@ async def _decide_unattended_room(
         account_id=str(credential.account_id),
         authorization_id="unattended-room",
     )
-    if hosted and saved is None:
+    recorded = hosted or credential.action_step
+    if recorded and saved is None:
         raise ReadRefused("access", unverified)
     try:
-        if hosted:
+        if recorded:
             assert saved is not None
             agent = cast(BetaManagedAgentsAgent, saved)
             agent_id = agent.id
@@ -859,7 +864,7 @@ async def _decide_unattended_room(
             if routine is not None:
                 agent_id = routine.agent_id
             else:
-                assert step is not None
+                assert step is not None and step.session_id is not None
                 session = await retrieve_session_record(provider, step.session_id, scope=scope_of)
                 agent_id = session.agent.id
             agent = await retrieve_agent(provider, agent_id, scope=scope_of, records=None)
@@ -873,6 +878,8 @@ async def _decide_unattended_room(
         raise ReadRefused("unavailable") from None
     except ValueError:
         raise ReadRefused("invalid") from None
+    # An Action has no turn: the record says who runs its agent. A self-hosted one is refused.
+    provider_name = record_provider(agent) if credential.action_step else credential.provider
     allowed = (
         hosted_saved_agent_allowed(
             settings,
@@ -881,16 +888,15 @@ async def _decide_unattended_room(
             credential_agent_id=credential.agent_id,
             record_agent_id=agent_id,
             record_agent_name=agent.name,
-            provider=credential.provider,
+            provider=provider_name,
         )
-        if hosted
+        if provider_name != MANAGED_AGENTS.provider
         else derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id) == credential.agent_id
         and saved_agent_matches(
             agent,
             tenant_id=tenant_id,
             ma_agent_id=agent_id,
             agent_name=agent.name,
-            provider=credential.provider,
         )
         and relays_allow_receivers(settings, (server.url for server in agent.mcp_servers))
     )
@@ -935,6 +941,15 @@ async def _decide_unattended_room(
         placed = at_live_place(step.subject, live)
         if placed != step.subject:
             live, room_id, thread_id = await observe(placed)
+        if credential.action_step:
+            # An agent step's credential carries its place's hold and stops above. An Action's
+            # carries none, so its hold is read here.
+            async with sessions() as db:
+                hold = await routine_hold(
+                    db, placed, platform=platform, owner_user_id=placed.created_by_user_id
+                )
+            if hold is not None:
+                raise ReadRefused("access", unverified)
     operation = Operation(agent_id, registration.name, registration.local_url, tool=tool_name)
 
     def require_owner(

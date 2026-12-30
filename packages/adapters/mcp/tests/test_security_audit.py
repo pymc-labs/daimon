@@ -1,14 +1,23 @@
 import asyncio
 import uuid
+from threading import Event, Thread
 
 import pytest
-from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
+from daimon.adapters.mcp.middleware.mcp_identity import (
+    IdentityMiddleware,
+    drain_identity_writers,
+)
 from daimon.core.operation_policy import TargetFacts, decide_operation
 from daimon.core.stores.security_audit import list_events
+from daimon.testing import db as db_fixtures
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server import create_proxy
 from fastmcp.tools.base import ToolResult
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .harness import auth_identity
 
@@ -25,6 +34,150 @@ async def drain(server):
             await middleware.drain_audit()
 
 
+@pytest.mark.parametrize("construction", ["plain", "proxy", "rebound"])
+async def test_database_drain_waits_for_identity_writer_from_any_server(
+    pooled_sessionmaker, construction: str
+) -> None:
+    tenant, account = uuid.uuid4(), uuid.uuid4()
+    await seed_identity(pooled_sessionmaker, tenant, account)
+
+    if construction == "proxy":
+        upstream = FastMCP("upstream")
+
+        @upstream.tool
+        async def probe() -> str:  # pyright: ignore[reportUnusedFunction]
+            return "ok"
+
+        server = create_proxy(upstream)
+    elif construction == "rebound":
+        Server = FastMCP
+        server = Server("rebound")
+    else:
+        server = FastMCP("plain")
+
+    if construction != "proxy":
+
+        @server.tool
+        async def probe() -> str:  # pyright: ignore[reportUnusedFunction]
+            return "ok"
+
+    async def subject(_ctx):
+        return str(account)
+
+    async def tenant_claim(_ctx):
+        return str(tenant)
+
+    async def absent(_ctx):
+        return None
+
+    async def role(_ctx):
+        return "user"
+
+    middleware = IdentityMiddleware(
+        subject_resolver=subject,
+        tenant_resolver=tenant_claim,
+        role_resolver=role,
+        agent_id_resolver=absent,
+        is_admin_resolver=absent,
+        internal_resolver=absent,
+        sessionmaker=pooled_sessionmaker,
+    )
+    middleware._audit_timeout = 10  # pyright: ignore[reportPrivateUsage]
+    server.add_middleware(middleware)
+    assert db_fixtures._drain_identity_writers in db_fixtures._PACKAGE_DRAINS  # pyright: ignore[reportPrivateUsage]
+
+    engine = pooled_sessionmaker.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    writer_checked_out = asyncio.Event()
+
+    def on_checkout(_connection: object, _record: object, _proxy: object) -> None:
+        task = asyncio.current_task()
+        if task is not None and task.get_name() == "security-audit-write":
+            writer_checked_out.set()
+
+    event.listen(engine.sync_engine, "checkout", on_checkout)
+    teardown: asyncio.Task[None] | None = None
+    try:
+        async with Client(server) as client:
+            async with pooled_sessionmaker() as lock_session, lock_session.begin():
+                await lock_session.execute(
+                    text("LOCK TABLE security_audit_events IN ACCESS EXCLUSIVE MODE")
+                )
+                writer_checked_out.clear()
+                result = await client.call_tool("probe", {})
+                assert result.data == "ok"
+                await writer_checked_out.wait()
+                assert middleware._audit_tasks  # pyright: ignore[reportPrivateUsage]
+                teardown = asyncio.create_task(db_fixtures._drain_background_tasks())  # pyright: ignore[reportPrivateUsage]
+                marker = asyncio.Event()
+                asyncio.get_running_loop().call_soon(marker.set)
+                await marker.wait()
+                assert not teardown.done(), "database teardown must await the middleware writer"
+            await teardown
+    finally:
+        event.remove(engine.sync_engine, "checkout", on_checkout)
+        if teardown is not None and not teardown.done():
+            await teardown
+        await middleware.drain_audit()
+
+    assert not middleware._audit_tasks  # pyright: ignore[reportPrivateUsage]
+    async with pooled_sessionmaker() as session:
+        rows = await list_events(session, tenant_id=tenant)
+    assert any(row.tool_name == "probe" for row in rows)
+
+
+async def test_identity_writer_drain_skips_tasks_on_another_loop(committing_sessionmaker) -> None:
+    started = Event()
+    release = Event()
+    finished = Event()
+    errors: list[BaseException] = []
+
+    async def absent(_ctx):
+        return None
+
+    async def on_other_loop() -> None:
+        middleware = IdentityMiddleware(
+            subject_resolver=absent,
+            tenant_resolver=absent,
+            role_resolver=absent,
+            agent_id_resolver=absent,
+            is_admin_resolver=absent,
+            internal_resolver=absent,
+            sessionmaker=committing_sessionmaker,
+        )
+
+        async def write() -> None:
+            started.set()
+            await asyncio.to_thread(release.wait)
+            finished.set()
+
+        middleware._queue_monitoring("tool", write)  # pyright: ignore[reportPrivateUsage]
+        await asyncio.to_thread(release.wait)
+        await middleware.drain_audit()
+
+    def run_other_loop() -> None:
+        try:
+            asyncio.run(on_other_loop())
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = Thread(target=run_other_loop)
+    thread.start()
+    try:
+        await asyncio.to_thread(started.wait)
+        drain = asyncio.create_task(drain_identity_writers())
+        marker = asyncio.Event()
+        asyncio.get_running_loop().call_soon(marker.set)
+        await marker.wait()
+        assert drain.done(), "the session loop must not wait on another loop's writer"
+        await drain
+        assert not finished.is_set()
+    finally:
+        release.set()
+        await asyncio.to_thread(thread.join)
+    assert not errors
+
+
 def make_audited_server(sessionmaker, tenant, account):
     async def subject(_ctx):
         return str(account)
@@ -38,7 +191,7 @@ def make_audited_server(sessionmaker, tenant, account):
     async def role(_ctx):
         return "user"
 
-    mcp = FastMCP("audit-test")
+    mcp = MCPTestServer("audit-test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=subject,
@@ -74,7 +227,6 @@ async def test_allowed_and_denied_calls_write_exactly_one_metadata_event(committ
         await client.call_tool("attempt", {"deny": False, "secret": "NEVER_SAVE_THIS"})
         with pytest.raises(Exception, match="sensitive error"):
             await client.call_tool("attempt", {"deny": True, "secret": "NEVER_SAVE_THIS"})
-    await drain(server)
     async with sessionmaker() as session:
         rows = await list_events(session, tenant_id=tenant)
         listings = [row for row in rows if row.tool_name == "tools/list"]
@@ -123,7 +275,7 @@ async def test_http_claims_and_hidden_tool_denial_are_audited(committing_session
     tenant, account, agent = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     await seed_identity(committing_sessionmaker, tenant, account)
     token = "audit-test-credential"
-    mcp = FastMCP(
+    mcp = MCPTestServer(
         "claim-audit",
         auth=StaticTokenVerifier(
             tokens={

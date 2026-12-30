@@ -10,7 +10,7 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import anthropic as anthropic_pkg
 import httpx
@@ -48,7 +48,7 @@ from daimon.core.caller_resources import (
     CALLER_VAULT_PREFIX,
 )
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.config import GithubAppSettings, McpSettings
+from daimon.core.config import GithubAppSettings, McpSettings, Settings
 from daimon.core.credential_env import (
     ENV_REQUIREMENT_PREFIX,
     KEY_FILE_UNSPECIFIED,
@@ -93,11 +93,17 @@ from daimon.core.github_app_session import (
     revoke_app_access,
 )
 from daimon.core.github_key_policy import legacy_delivery_github_name
+from daimon.core.lead_intake_execution import DECIDE_STEP_TOOLS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_hold import hold_key
 from daimon.core.mcp_identity import DmRoutineRelay, RelayBinding, SessionKind, identity_relay_urls
 from daimon.core.mcp_personal_servers import visible_mcp_servers, visible_tools
-from daimon.core.mcp_server_url import github_router_url, same_mcp_url, session_mcp_url
+from daimon.core.mcp_server_url import (
+    github_router_url,
+    is_session_mcp_url,
+    same_mcp_url,
+    session_mcp_url,
+)
 from daimon.core.mcp_vault import (
     GITHUB_COPILOT_MCP_URL,
     add_github_router_credential,
@@ -147,7 +153,7 @@ from daimon.core.stores.github_access import (
 )
 from daimon.core.stores.github_issued_tokens import register_app_session_vault
 from daimon.core.thread_models import sent_effort
-from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
 from daimon.core.turn_hold import TurnHold
 from mux.contracts.ids import Scope
 from mux.contracts.resources import ResourceBinding, WorkspaceSource
@@ -721,12 +727,37 @@ async def _channel_skill_name(
     return next((row.name for row in rows if row.tenant_id == tenant_id), None)
 
 
+def mail_deciding_session_restricted(
+    session: BetaManagedAgentsSession, *, public_url: str | None
+) -> bool:
+    """A saved deciding session may resume only with its closed mail tool surface."""
+    agent = session.agent
+    if public_url is None or agent.skills or len(agent.mcp_servers) != 1 or len(agent.tools) != 1:
+        return False
+    server = agent.mcp_servers[0]
+    if server.name != DAIMON_SERVER_NAME:
+        return False
+    if not (same_mcp_url(server.url, public_url) or is_session_mcp_url(server.url, public_url)):
+        return False
+    tool = agent.tools[0].model_dump(mode="json")
+    if tool.get("type") != "mcp_toolset" or tool.get("mcp_server_name") != DAIMON_SERVER_NAME:
+        return False
+    default = cast(dict[str, Any], tool.get("default_config") or {})
+    if default.get("enabled") is not False:
+        return False
+    configs = cast(list[dict[str, Any]], tool.get("configs") or [])
+    return len(configs) == len(DECIDE_STEP_TOOLS) and {
+        config.get("name") for config in configs if config.get("enabled") is True
+    } == {name.split("/", 1)[1] for name in DECIDE_STEP_TOOLS}
+
+
 async def create_session(
     anthropic: AsyncAnthropic,
     *,
     agent: BetaManagedAgentsAgent,
     environment: BetaEnvironment,
     mcp_settings: McpSettings | None = None,
+    settings: Settings | None = None,
     account_id: uuid.UUID | None = None,
     tenant_id: uuid.UUID | None = None,
     agent_uuid: uuid.UUID | None = None,
@@ -754,6 +785,7 @@ async def create_session(
     confirmed_tools: frozenset[str] = frozenset(),
     daimon_rule_tools: frozenset[str] = frozenset(),
     toolset: SessionToolset = DEFAULT_TOOLSET,
+    mail_deciding: bool = False,
     slack_turn_context_id: uuid.UUID | None = None,
     hold: TurnHold | None = None,
     memory_hold: TurnHold | None = None,
@@ -1246,18 +1278,19 @@ async def create_session(
                 # everyone there, so nothing agent-wide or personal can leak in.
                 if identity.channel_memory:
                     try:
-                        resources.append(
-                            await ensure_channel_memory_store_and_mount(
-                                anthropic,
-                                session_factory,
-                                tenant_id=tenant_id,
-                                agent_id=agent_uuid,
-                                platform=memory_hold.platform,
-                                channel_id=memory_hold.channel_id,
-                                agent_name=resource_agent.name,
-                                read_only=memory_read_only,
-                            )
+                        channel_mount = await ensure_channel_memory_store_and_mount(
+                            anthropic,
+                            session_factory,
+                            tenant_id=tenant_id,
+                            agent_id=agent_uuid,
+                            platform=memory_hold.platform,
+                            channel_id=memory_hold.channel_id,
+                            agent_name=resource_agent.name,
+                            read_only=memory_read_only,
+                            settings=settings,
                         )
+                        if channel_mount is not None:
+                            resources.append(channel_mount)
                     except (anthropic_pkg.APIError, StoreError) as exc:
                         _log.warning(
                             "memory_store.channel_mount_failed",
@@ -1279,6 +1312,7 @@ async def create_session(
                             account_id=account_id,
                             agent_name=agent.name,
                             read_only=memory_read_only,
+                            settings=settings,
                         )
                     except (anthropic_pkg.APIError, StoreError) as exc:
                         _log.warning(
@@ -1301,8 +1335,10 @@ async def create_session(
                             personal_mounted=personal_mount is not None,
                             shared_memory_read_only=shared_memory_read_only,
                             expected_memory_store_id=None,
+                            settings=settings,
                         )
-                        resources.append(memory_resource)
+                        if memory_resource is not None:
+                            resources.append(memory_resource)
                     except (anthropic_pkg.APIError, StoreError) as exc:
                         _log.warning(
                             "memory_store.mount_failed",
@@ -1387,7 +1423,8 @@ async def create_session(
         gated = list(tools) != list(visible_tools(agent, hidden))
         servers_changed = list(servers) != list(visible_mcp_servers(agent, hidden))
         if (
-            hidden
+            mail_deciding
+            or hidden
             or gated
             or servers_changed
             or reserved_healed
@@ -1412,6 +1449,38 @@ async def create_session(
                     cast(Tool, tool.model_dump(mode="json", exclude_none=True)) for tool in tools
                 ],
             }
+            if mail_deciding:
+                # Replace the agent's servers, tools and skills for this session.
+                # Credentials and resources mounted by create_session remain present.
+                overrides["mcp_servers"] = [
+                    server
+                    for server in overrides["mcp_servers"]
+                    if server["name"] == DAIMON_SERVER_NAME
+                ]
+                overrides["tools"] = [
+                    cast(
+                        Tool,
+                        {
+                            "type": "mcp_toolset",
+                            "mcp_server_name": DAIMON_SERVER_NAME,
+                            "default_config": {
+                                "enabled": False,
+                                "permission_policy": {"type": "always_allow"},
+                            },
+                            "configs": [
+                                {
+                                    "name": name.split("/", 1)[1],
+                                    "enabled": True,
+                                    "permission_policy": {"type": "always_allow"},
+                                }
+                                for name in sorted(DECIDE_STEP_TOOLS)
+                            ],
+                        },
+                    )
+                ]
+                # The brief carries the step's instructions inline. A skill needs
+                # the provider read tool, which this closed toolset does not offer.
+                overrides["skills"] = []
             carried = (
                 None if model_override is None else sent_effort(agent, model_override, model_effort)
             )
@@ -1433,7 +1502,9 @@ async def create_session(
                 )
             if system_override is not None:
                 overrides["system"] = system_override
-            if channel_skills or identity.own_skills(agent.skills) is not None:
+            if not mail_deciding and (
+                channel_skills or identity.own_skills(agent.skills) is not None
+            ):
                 # A full replacement too: the agent's own at the versions it pins.
                 overrides["skills"] = [
                     cast(BetaManagedAgentsSkillParams, skill.model_dump(mode="json"))

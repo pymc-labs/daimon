@@ -101,7 +101,9 @@ MUX_CAPABILITY = {"workers": "multiagent"}
 REPLAY_WINDOW = 1_000
 
 
-def refusal(parts: Iterable[wire.Part], missing: Iterable[str]) -> UnsupportedCapability:
+def refuse_missing_capabilities(
+    parts: Iterable[wire.Part], missing: Iterable[str]
+) -> UnsupportedCapability:
     """Refuse a request the live harness cannot take, naming the mux capability where one exists."""
     video = any(isinstance(p, wire.FilePart) and p.media_type.startswith("video/") for p in parts)
     names = {
@@ -611,7 +613,7 @@ class SelfHostedEvents:
             input=self._parts(message, await self._can(session, turn_id), capabilities),
         )
         if missing := wire.required_capabilities(body) - capabilities:
-            raise refusal(body.input, missing)
+            raise refuse_missing_capabilities(body.input, missing)
         receipt = SendReceipt(
             operation_id=key, status="outcome_unknown", input_ids=(input_id,), turn_id=turn_id
         )
@@ -794,7 +796,7 @@ class SelfHostedEvents:
                 "invalid_request", retryable=False, native_code="invalid_turn_options"
             ) from None
         if missing := wire.required_capabilities(request) - capabilities:
-            raise refusal(request.input, missing)
+            raise refuse_missing_capabilities(request.input, missing)
         return request
 
     async def send(
