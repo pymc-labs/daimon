@@ -20,6 +20,7 @@ from daimon.core.session_compat import ChangeReason, ReplaceSession, resolve_spa
 from daimon.core.shared_threads import shared_owner
 from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.stores.agent_notices import record_agent_notices
+from daimon.core.stores.selfhosted_answering import ANSWERS_REF
 from daimon.core.turn.admission import reauthorize
 from daimon.core.turn.agent_notices import DELIVERY_UNKNOWN_NOTICE
 from daimon.core.turn.carry_over import carry_on_adoption, replaced_session
@@ -346,6 +347,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                 "legacy_account_id": None if shared is not None else scope.account_id,
                 "native_refs": {
                     **session.binding.native_refs,
+                    ANSWERS_REF: admission.agent.id,
                     **({ERA_REF: era} if era else {}),
                     **({SETUP_REF: setup} if setup else {}),
                     **({"plan_digest": loadable} if loadable else {}),
@@ -487,7 +489,12 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             session_ref = session.ref
     if prior is not None and binding is prior:
         binding = await adopt_space_binding(
-            store, slot, binding, request.space_binding, now=request.now()
+            store,
+            slot,
+            binding,
+            request.space_binding,
+            now=request.now(),
+            answering_agent=admission.agent.id,
         )
     current = await reauthorize(request.deps, admission)
     if (

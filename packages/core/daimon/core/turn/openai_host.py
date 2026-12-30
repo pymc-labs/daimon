@@ -29,6 +29,7 @@ from daimon.core.session_compat import ReplaceSession, resolve_space_label
 from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
+from daimon.core.stores.selfhosted_answering import ANSWERS_REF
 from daimon.core.turn.admission import reauthorize
 from daimon.core.turn.carry_over import (
     carry_on_adoption,
@@ -634,6 +635,7 @@ async def _prepare_with_runtime(
             native_refs={
                 **native.binding.native_refs,
                 "agent": spec.agent.id,
+                ANSWERS_REF: request.admission.agent.id,
                 "account_scope": runtime.account_scope_id,
                 "model": revision.model or "",
                 "plan_digest": plan_digest,
@@ -807,7 +809,12 @@ async def _prepare_with_runtime(
         backend = driver(runtime, revision, request.scope, binding)
     if reused:
         binding = await adopt_space_binding(
-            store, slot, binding, request.space_binding, now=request.now()
+            store,
+            slot,
+            binding,
+            request.space_binding,
+            now=request.now(),
+            answering_agent=request.admission.agent.id,
         )
         backend = driver(runtime, revision, request.scope, binding)
     assert native is not None and backend is not None

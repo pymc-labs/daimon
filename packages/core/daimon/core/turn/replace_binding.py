@@ -46,6 +46,7 @@ from daimon.core.session_compat import (
 )
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.domain import TransferKind
+from daimon.core.stores.selfhosted_answering import ANSWERS_REF
 from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.persistence import TurnPersistence
 from daimon.core.turn.prepare import ContinuityOutcome
@@ -279,23 +280,31 @@ async def adopt_space_binding(
     space: str | None,
     *,
     now: datetime,
+    answering_agent: str | None = None,
 ) -> ProviderBinding:
-    """Stamp an old provider binding in place, keeping its native session and work."""
-    if space is None or binding.native_refs.get("space_binding") is not None:
+    """Stamp missing binding facts in place, keeping its native session and work."""
+    space_missing = space is not None and binding.native_refs.get("space_binding") is None
+    answer_missing = answering_agent is not None and binding.native_refs.get(ANSWERS_REF) is None
+    if not space_missing and not answer_missing:
         return binding
-    async with hold_slot(store, slot, now):
+    async with hold_slot(store, slot, now) as lease:
         current = await store.get_binding(slot)
         if current != binding:
             raise _busy(now, "binding_changed")
         adopted = binding.model_copy(
             update={
                 "generation": binding.generation + 1,
-                "native_refs": {**binding.native_refs, "space_binding": space},
+                "native_refs": {
+                    **binding.native_refs,
+                    **({"space_binding": space} if space_missing else {}),
+                    **({ANSWERS_REF: answering_agent} if answer_missing else {}),
+                },
             }
         )
         try:
+            await store.renew_lease(lease, now=datetime.now(UTC), ttl=REPLACEMENT_LEASE_TTL)
             return await store.put_binding(adopted, expected_generation=binding.generation)
-        except BindingConflict as error:
+        except (BindingConflict, StaleFence) as error:
             raise _busy(now, "binding_changed") from error
 
 

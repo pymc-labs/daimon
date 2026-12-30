@@ -186,8 +186,59 @@ async def test_explicit_registered_preparation_reuses_authorized_persisted_bindi
         )
     )
     assert binding is not None and binding.native_refs["session"] == first.ma_session_id
+    assert binding.native_refs["answers"] == host.admission.agent.id
     assert binding.profile == PROFILE and binding.legacy_account_id == str(ACCOUNT)
     assert not host.transport.requests and not host.ancillary.requests
+
+
+@pytest.mark.parametrize("initial_space,space", [(None, None), (None, "north"), ("north", "north")])
+async def test_gemini_continuation_stamps_an_old_binding(
+    host: Host, initial_space: str | None, space: str | None
+) -> None:
+    now = datetime.now(UTC)
+
+    def request_for(label: str | None) -> ProviderPreparationRequest:
+        return ProviderPreparationRequest(
+            host.deps,
+            host.admission,
+            admitted_session_scope(host.admission, tenant_id=TENANT, session_id="preparation"),
+            TENANT,
+            "slack",
+            "user",
+            "thread",
+            ACCOUNT,
+            True,
+            DEFAULT_MA_CAPABILITIES,
+            None,
+            now + timedelta(seconds=30),
+            lambda: datetime.now(UTC),
+            space_binding=label,
+        )
+
+    first = await gemini_prepare.prepare_gemini_turn(request_for(initial_space))
+    slot = Slot(thread=ThreadRef(channel=CHANNEL, thread_id="thread"), account_id=str(ACCOUNT))
+    binding = await host.journal.state_store.get_binding(slot)
+    assert binding is not None
+    old = binding.model_copy(
+        update={
+            "generation": binding.generation + 1,
+            "native_refs": {
+                key: value for key, value in binding.native_refs.items() if key != "answers"
+            },
+        }
+    )
+    await host.journal.state_store.put_binding(old, expected_generation=binding.generation)
+    continued = await gemini_prepare.prepare_gemini_turn(request_for(space))
+    stamped = await host.journal.state_store.get_binding(slot)
+    assert stamped is not None and continued.reused
+    assert continued.session_ref == first.session_ref
+    assert continued.continuity == first.continuity
+    assert stamped.generation == old.generation + 1
+    assert dict(stamped.native_refs) == {
+        **dict(old.native_refs),
+        **({"space_binding": space} if space is not None else {}),
+        "answers": host.admission.agent.id,
+    }
 
 
 @pytest.mark.parametrize("final_space", ["south", ""])
@@ -223,6 +274,7 @@ async def test_gemini_adopts_room_space_without_losing_its_session(
     slot = Slot(thread=ThreadRef(channel=CHANNEL, thread_id="thread"), account_id=str(ACCOUNT))
     binding = await host.journal.state_store.get_binding(slot)
     assert binding is not None and binding.native_refs["space_binding"] == "north"
+    assert binding.native_refs["answers"] == host.admission.agent.id
     stale = await with_space(None)
     assert stale.session_ref == before.session_ref
     stale_binding = await host.journal.state_store.get_binding(slot)
@@ -231,6 +283,7 @@ async def test_gemini_adopts_room_space_without_losing_its_session(
     changed = await host.journal.state_store.get_binding(slot)
     assert changed is not None and changed.generation == binding.generation + 1
     assert changed.native_refs["space_binding"] == final_space
+    assert changed.native_refs["answers"] == host.admission.agent.id
     assert moved.continuity.user_prefix == ""
     assert moved.continuity.transfer_kind is None
     assert moved.continuity.crossed_space
@@ -335,6 +388,7 @@ async def test_fresh_preparation_creates_empty_slot_then_replaces_binding(host: 
     assert (replaced.id, replaced.generation) == (retained.id, retained.generation + 1)
     assert second.session_ref != first.session_ref
     assert second.continuity.state in {"replaced", "replaced_after_loss"}
+    assert replaced.native_refs["answers"] == host.admission.agent.id
     assert "summar" not in second.continuity.user_prefix
 
 

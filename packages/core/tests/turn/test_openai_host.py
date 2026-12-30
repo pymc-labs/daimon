@@ -530,7 +530,40 @@ async def test_native_preparation_binding_and_reuse(composed):
     )
     assert binding.native_refs["session"] == SESSION_ID
     assert binding.native_refs["agent"] == "native-agent"
+    assert binding.native_refs["answers"] == request.admission.agent.id
     assert binding.native_refs["model"] == "gpt-6-luna"
+    assert len([r for r in wire.requests if r.method == "POST"]) == 1
+
+
+@pytest.mark.parametrize("initial_space,space", [(None, None), (None, "north"), ("north", "north")])
+async def test_openai_continuation_stamps_an_old_binding(composed, initial_space, space):
+    request, wire, store, _, _ = composed
+    first = await prepare_openai(replace(request, space_binding=initial_space))
+    slot = Slot(
+        thread=ThreadRef(channel=REVISION.channel, thread_id="thread"), account_id=SCOPE.account_id
+    )
+    binding = await store.get_binding(slot)
+    assert binding is not None
+    old = binding.model_copy(
+        update={
+            "generation": binding.generation + 1,
+            "native_refs": {
+                key: value for key, value in binding.native_refs.items() if key != "answers"
+            },
+        }
+    )
+    await store.put_binding(old, expected_generation=binding.generation)
+    continued = await prepare_openai(replace(request, space_binding=space))
+    stamped = await store.get_binding(slot)
+    assert stamped is not None and continued.reused
+    assert continued.session_ref == first.session_ref
+    assert continued.continuity == first.continuity
+    assert stamped.generation == old.generation + 1
+    assert dict(stamped.native_refs) == {
+        **dict(old.native_refs),
+        **({"space_binding": space} if space is not None else {}),
+        "answers": request.admission.agent.id,
+    }
     assert len([r for r in wire.requests if r.method == "POST"]) == 1
 
 
@@ -549,6 +582,7 @@ async def test_openai_adopts_room_space_without_losing_its_session(
     )
     binding = await store.get_binding(slot)
     assert binding is not None and binding.native_refs["space_binding"] == "north"
+    assert binding.native_refs["answers"] == request.admission.agent.id
     stale = await prepare_openai(request)
     assert stale.session_ref == before.session_ref
     stale_binding = await store.get_binding(slot)
@@ -560,6 +594,7 @@ async def test_openai_adopts_room_space_without_losing_its_session(
     assert not moved.reused and south is not None
     assert south.generation == binding.generation + 1
     assert south.native_refs["space_binding"] == final_space
+    assert south.native_refs["answers"] == request.admission.agent.id
     assert moved.continuity.user_prefix == ""
     assert moved.continuity.transfer_kind is None
     assert moved.continuity.crossed_space
@@ -2023,7 +2058,19 @@ async def test_prechange_binding_reuses_native_session_without_replacement(prech
     prepared = await prepare_openai(application)
     assert prepared.reused and prepared.session_ref.id == SESSION_ID
     retained = await store.get_binding(slot)
-    assert retained == binding and retained.native_refs["plan_digest"] == digest
+    assert retained is not None
+    assert retained.generation == binding.generation + 1
+    assert dict(retained.native_refs) == {
+        **dict(binding.native_refs),
+        "answers": application.admission.agent.id,
+    }
+    assert (
+        retained.model_copy(
+            update={"generation": binding.generation, "native_refs": binding.native_refs}
+        )
+        == binding
+    )
+    assert retained.native_refs["plan_digest"] == digest
     assert not any(request.method == "POST" for request in wire.requests)
     assert all(request.method == "GET" for request in wire.requests)
 
