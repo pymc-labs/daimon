@@ -332,9 +332,10 @@ async def test_parallel_asks_cannot_pass_the_cap_and_never_share_a_lane(
     assert lanes.count(None) == 5, "the rest were refused"
 
 
-async def test_stopping_a_conversation_ends_its_running_and_queued_asks_only(
+async def test_stopping_a_conversation_ends_its_queued_asks_and_marks_its_running_one(
     db_session: AsyncSession,
 ) -> None:
+    """The desk ends the running one, once its turn has stopped."""
     origin = await _origin(db_session)
     copy = await _ask(db_session, origin, "agent_lead", 0, lane_kind="self")
     queued = await _ask(db_session, origin, "agent_lead", 1, lane=copy.lane)
@@ -347,16 +348,21 @@ async def test_stopping_a_conversation_ends_its_running_and_queued_asks_only(
         db_session, ask_id=saved.id, status="done", reply="ok", now=datetime.now(UTC)
     )
 
-    await helper_asks.stop_open_asks(
-        db_session, origin_id=origin.id, now=datetime.now(UTC), conversation=copy.conversation
-    )
+    async def stop(conversation: str) -> uuid.UUID | None:
+        return await helper_asks.request_stop(
+            db_session, origin_id=origin.id, conversation=conversation, now=datetime.now(UTC)
+        )
 
+    assert await stop(copy.conversation) == copy.id
     states = {
-        s.id: s.status for s in await helper_asks.list_states(db_session, origin_id=origin.id)
+        s.id: (s.status, s.stop_requested)
+        for s in await helper_asks.list_states(db_session, origin_id=origin.id)
     }
     assert states == {
-        copy.id: "stopped",
-        queued.id: "stopped",
-        other_copy.id: "queued",
-        saved.id: "done",
+        copy.id: ("running", True),
+        queued.id: ("stopped", False),
+        other_copy.id: ("queued", False),
+        saved.id: ("done", False),
     }
+    assert await stop(other_copy.conversation) == other_copy.id
+    assert await stop("agent_a") is None, "nothing of it was open"

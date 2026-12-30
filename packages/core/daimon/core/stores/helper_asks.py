@@ -118,6 +118,7 @@ async def list_states(session: AsyncSession, *, origin_id: uuid.UUID) -> list[He
             HelperAsk.lane,
             HelperAsk.title,
             HelperAsk.status,
+            HelperAsk.stop_requested,
             HelperAsk.created_at,
         )
         .where(HelperAsk.origin_id == origin_id)
@@ -190,21 +191,43 @@ async def finish_ask(
     )
 
 
-async def stop_open_asks(
-    session: AsyncSession,
-    *,
-    origin_id: uuid.UUID,
-    now: datetime,
-    conversation: str | None = None,
-) -> None:
-    """End the asks still open for this turn, or only those of one conversation. The desk
-    sees a running ask's row close and stops its turn."""
-    query = update(HelperAsk).where(HelperAsk.origin_id == origin_id, HelperAsk.status.in_(OPEN))
-    if conversation is not None:
-        query = query.where(
-            func.coalesce(HelperAsk.lane, HelperAsk.helper_agent_id) == conversation
+async def request_stop(
+    session: AsyncSession, *, origin_id: uuid.UUID, conversation: str, now: datetime
+) -> uuid.UUID | None:
+    """Stop a conversation: its queued asks end here, and its running one once the desk has
+    stopped its turn, with what it had written. The ask that was stopped: the running one, or
+    the oldest queued one; None when none was open."""
+    mine = (
+        HelperAsk.origin_id == origin_id,
+        func.coalesce(HelperAsk.lane, HelperAsk.helper_agent_id) == conversation,
+    )
+    # Queued first: one claimed meanwhile is running by the second statement.
+    queued = await session.execute(
+        update(HelperAsk)
+        .where(*mine, HelperAsk.status == "queued")
+        .values(
+            status="stopped",
+            reply=HelperAsk.helper_name + " was stopped before it started.",
+            finished_at=now,
         )
-    await session.execute(query.values(status="stopped", finished_at=now))
+        .returning(HelperAsk.created_at, HelperAsk.id)
+    )
+    running = await session.scalar(
+        update(HelperAsk)
+        .where(*mine, HelperAsk.status == "running")
+        .values(stop_requested=True)
+        .returning(HelperAsk.id)
+    )
+    return running or min((tuple(row) for row in queued), default=(now, None))[1]
+
+
+async def stop_open_asks(session: AsyncSession, *, origin_id: uuid.UUID, now: datetime) -> None:
+    """End the asks still open when their turn ends."""
+    await session.execute(
+        update(HelperAsk)
+        .where(HelperAsk.origin_id == origin_id, HelperAsk.status.in_(OPEN))
+        .values(status="stopped", finished_at=now)
+    )
 
 
 async def get_ask_by_files_token(

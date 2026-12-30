@@ -3,8 +3,9 @@
 `helper_folder_files` holds the folder's files until the turn's origin goes, and
 `turn_origins.helper_folder_token` is the capability in its links; `helper_folder_blocked`
 says the asking agent's own sandbox can't reach it. `helper_asks` gains the
-helper's own conversation (`lane`), its job in a few words (`title`) and, for a temporary
-helper, how the asking agent set it up (`setup`).
+helper's own conversation (`lane`), its job in a few words (`title`), for a temporary
+helper how the asking agent set it up (`setup`), and `stop_requested`, set while a running
+ask is being stopped.
 
 The `child-threads-cutoff` row of `usage_reconcile_progress` records when Claude's own copies
 and subagents began to be billed, so no automatic settle bills what they used before, as
@@ -40,6 +41,10 @@ def upgrade() -> None:
     op.add_column("helper_asks", sa.Column("lane", sa.Text(), nullable=True))
     op.add_column("helper_asks", sa.Column("title", sa.Text(), nullable=True))
     op.add_column("helper_asks", sa.Column("setup", postgresql.JSONB(), nullable=True))
+    op.add_column(
+        "helper_asks",
+        sa.Column("stop_requested", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+    )
     op.create_table(
         "helper_folder_files",
         sa.Column("origin_id", _UUID, nullable=False),
@@ -72,6 +77,7 @@ def downgrade() -> None:
         "DELETE FROM usage_reconcile_progress WHERE managed_session_id = 'child-threads-cutoff'"
     )
     op.drop_table("helper_folder_files")
+    op.drop_column("helper_asks", "stop_requested")
     op.drop_column("helper_asks", "setup")
     op.drop_column("helper_asks", "title")
     op.drop_column("helper_asks", "lane")

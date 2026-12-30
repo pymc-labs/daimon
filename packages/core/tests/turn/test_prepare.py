@@ -54,6 +54,7 @@ from daimon.core.turn import prepare as prepare_mod
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import SessionBusyError
+from daimon.core.turn.outcomes import TurnObservation, note_threads
 from daimon.core.turn.prepare import ContinuityOutcome, PreparedTurn, bind_session
 from daimon.testing.builders import new_thread_session, plain_turn_deps
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -72,6 +73,8 @@ from daimon.testing.factories import (  # isort: skip
     make_tenant,
     make_thread_session,
 )
+
+from ..child_thread_support import FANOUT, FIRST, recorded, session_events
 
 _bind_session = partial(
     bind_session, platform="discord", external_user_id="user-1", reuse_existing=True
@@ -265,6 +268,49 @@ async def test_bind_session_reuses_live_row_when_reuse_existing_true_and_row_exi
     assert prepared.ma_session_id == "sess_existing", "must return the row's ma_session_id"
     assert prepared.mapping_id == row.id, "must return the row's id as mapping_id"
     assert prepared.watermark == "msg-99", "must return the row's watermark_message_id"
+
+
+async def test_a_copy_is_named_when_the_turn_never_reads_its_lead_start(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """The lead's own event comes before the turn's message, where a replay begins."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await _make_snapshotted_thread_session(
+        db_session,
+        tenant=tenant,
+        account=account,
+        thread_id="thread-1",
+        ma_session_id=FANOUT,
+        ma_agent_id="ag_1",
+    )
+    await db_session.commit()
+    observation = TurnObservation(db_session_factory, tenant.id, "discord")
+    lead = ma_agent(id="ag_1", tenant_id=tenant.id)
+    env = ma_environment(id="env_1", tenant_id=tenant.id)
+    admission = _admission(account_id=account.id, agent=lead, env=env)
+    await _bind_session(
+        _deps(sessionmaker=db_session_factory, router=MARouter()),
+        dataclasses.replace(admission, observation=observation),
+        tenant_id=tenant.id,
+        thread_id="thread-1",
+        session_account_id=account.id,
+    )
+
+    events = recorded("fanout")
+    # Up to the copies' work, which the lead ends its turn to wait for.
+    replayed = events[2:16]
+    assert replayed[0]["type"] == "user.message"
+    for event in replayed:
+        for name in ("agent_name", "to_agent_name"):
+            if name in event and FIRST in event.values():
+                event[name] = lead.name
+    with observation.activate():
+        note_threads(session_events(replayed))
+    assert [line.name for line in observation.workers.values()] == [
+        "Copy",
+        "subagents-spike-helper",
+    ]
 
 
 @pytest.mark.parametrize("seal_id", [None, "vault"], ids=["open", "sealed"])

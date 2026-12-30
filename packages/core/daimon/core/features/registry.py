@@ -1534,8 +1534,9 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment", "workspace", "agent", "channel"),
         binds="turn",
         doc=(
-            "Agents may ask temporary helpers, on any model you may pick. They use only the tools "
-            f"the agent has, and are not saved. Up to ${TURN_BUDGET_USD} a message."
+            "Agents may ask other agents, or start a temporary helper on any model you may pick. "
+            "It gets no tool its agent lacks and is not saved. Temporary helpers share "
+            f"${TURN_BUDGET_USD} a message."
         ),
         platforms=EVERY_PLATFORM,
         authority=_ADMIN_NOT_OWNER,

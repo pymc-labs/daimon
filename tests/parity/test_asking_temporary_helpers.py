@@ -630,6 +630,43 @@ async def test_a_helper_asked_again_goes_on_even_after_it_was_stopped(team: Team
     assert "WAIT" in claude.prompts[0] and "Go on" in claude.prompts[1]
 
 
+@pytest.mark.parametrize("grace", [15, 0], ids=["at-once", "waited-for"])
+async def test_a_stopped_helper_hands_over_what_it_had_written(
+    team: Team, monkeypatch: pytest.MonkeyPatch, grace: int
+) -> None:
+    """From `stop_helper`, or from `wait_for_helpers` when stopping takes longer. All of a long
+    one is in the folder."""
+    monkeypatch.setattr(tool, "STOP_GRACE_S", grace)
+    texts = {"SHORT": "Half done.", "LONG": "word " * helpers.MAX_REPLY_CHARS}
+    Script(team.moves.claude, {key: [_said(said), _spent(1)] for key, said in texts.items()})
+    head = "Helper was stopped before it finished.\n\nWhat it had written so far, unfinished:\n"
+
+    async with _asking(team) as turn:
+
+        async def stopped(word: str) -> Any:
+            before = len(turn.card.side_costs)
+            ask = await turn.ask("new", word, title=word, wait=False)
+
+            async def heard() -> bool:
+                costs = list(turn.card.side_costs.values())[before:]
+                return any(cost.refs for cost in costs)
+
+            assert await eventually(heard), "what it spent comes after what it wrote"
+            answer = await turn.stop(ask)
+            if not grace:
+                assert answer.status == "running"
+                [answer] = await turn.wait(ask)
+            assert answer.status == "stopped"
+            return answer
+
+        assert (await stopped("SHORT")).reply == f"{head}Half done."
+        long = await stopped("LONG")
+        assert long.reply.startswith(head) and "LONG/reply.md" in long.reply
+        async with team.moves.e2e.sessionmaker() as db:
+            kept = await helper_folder.read_file(db, origin_id=turn.origin.id, path="LONG/reply.md")
+        assert kept == f"{head}{texts['LONG'].strip()}".encode()
+
+
 @pytest.fixture
 def ended_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ending a helper's session is tried once, not again as time passes."""
@@ -965,6 +1002,55 @@ async def test_a_helper_that_leads_copies_of_itself_is_held_by_claudes_own_limit
         assert (refused.status, refused.reply) == ("failed", BUDGET_SPENT)
 
 
+async def test_helpers_that_lead_copies_of_themselves_share_the_limit_as_they_run(
+    team: Team, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claude tells the turn nothing of a copy's cost until the turn is over; its session does."""
+    monkeypatch.setattr(host_spend_cap, "POLL_INTERVAL_S", 0.01)
+    claude, script = team.moves.claude, Script(team.moves.claude, {"WORK": []})
+    _leads_itself(team)
+    await _credit(team, 100)
+
+    async def start(turn: Turn, *helpers: str) -> list[Any]:
+        asks = [await turn.ask(helper, "WORK", wait=False) for helper in helpers]
+
+        async def working() -> bool:
+            return len(script.waiting) == len(asks)
+
+        assert await eventually(working)
+        return asks
+
+    def spend(cents: int) -> None:
+        for session in script.waiting:
+            cost = claude.sessions[session]["usage"]["list_cost"]
+            cost["amount"] = str(int(cost["amount"]) + cents)
+
+    async with _asking(team) as turn:
+        asks = await start(turn, "new", "new", "new")
+        spend(400)
+        answers = await turn.wait(*asks)
+        assert [(a.status, a.reply) for a in answers] == [("stopped", BUDGET_SPENT)] * 3
+
+    async with _asking(team) as turn:
+        # $3 the turn tells too at its end, $1 of it its own; then $2 more on the same session.
+        helper = "new"
+        for dollars in (3, 2):
+            [ask] = await start(turn, helper)
+            helper = ask.ask_id
+            [session] = script.waiting
+            spend(dollars * 100)
+            own = {**_spent(2_000_000), "id": f"evt_own_{dollars}"}  # $1
+            script._emit(session, [own])  # pyright: ignore[reportPrivateUsage]
+            script.copy_worked(session, (dollars - 1) * 2_000_000)
+            script.finish(session)
+            assert (await turn.wait(ask))[0].status == "done"
+        await start(turn, "new")
+        [session] = script.waiting
+        left = claude.sessions[session]["budget"]["max_list_cost"]["amount"]
+        assert left == "500", "the $5 spent counts once"
+        script.finish(session)
+
+
 async def test_a_helpers_copies_read_only_after_its_turn_count_for_the_turn_that_asked(
     team: Team,
 ) -> None:
@@ -1227,6 +1313,30 @@ async def test_a_helper_whose_session_is_replaced_partway_pays_for_both(
                 script.finish(session)
         [waited] = await turn.wait(waiting)
         assert (waited.status, waited.reply) == other
+
+
+async def test_a_replaced_session_of_a_helper_that_leads_copies_is_the_one_counted(
+    team: Team, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(host_spend_cap, "POLL_INTERVAL_S", 0.01)
+    claude = team.moves.claude
+    script = Script(claude, {"WRITE": _held_call("daimon-mcp", GATED)})
+    lost = _lose_once(claude)
+    _leads_itself(team)
+
+    async def approve(_: ConfirmationPrompt) -> ConfirmationAnswer:
+        script.steps["WRITE"] = []  # Started over, it works on without asking.
+        return "approved"
+
+    async def started_over() -> bool:
+        return "sess_2" in script.waiting
+
+    async with _asking(team, confirm=approve) as turn:
+        ask = await turn.ask("new", "WRITE", tools=["daimon-mcp"], wait=False)
+        assert await eventually(started_over) and lost == ["sess_1"]
+        claude.sessions["sess_2"]["usage"]["list_cost"]["amount"] = "1100"
+        [answer] = await turn.wait(ask)
+        assert (answer.status, answer.reply) == ("stopped", BUDGET_SPENT)
 
 
 def _limited(team: Team, *hosts: str, servers: bool) -> None:

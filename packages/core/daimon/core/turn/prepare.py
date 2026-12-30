@@ -1206,6 +1206,8 @@ async def bind_session(
     observation.thread_id = thread_id
     observation.account_id = admission.account_id
     observation.agent_id = admission.agent.id
+    # A replay begins after the event that names the lead; one that is read corrects this.
+    observation.child_threads.lead_name = admission.agent.name
     observation.is_dm = admission.private_dm_id is not None
     try:
         with observation.activate():

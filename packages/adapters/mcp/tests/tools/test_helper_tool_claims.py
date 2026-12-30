@@ -49,6 +49,7 @@ CLAIMS: dict[str, str] = {
     "share one folder for this message": f"{_ASK}::test_the_list_gives_this_turns_asks_and_the_folder_commands",
     "list their paths in `files`": f"{_ASK}::test_files_in_the_folder_are_shown_to_a_helper_and_handles_are_copied_in",
     "A handle id from `create_file_upload_url`": f"{_ASK}::test_files_in_the_folder_are_shown_to_a_helper_and_handles_are_copied_in",
+    "copied in once, under its name, numbered": f"{_ASK}::test_an_uploaded_file_is_put_in_the_folder_once_under_a_name_of_its_own",
     "comes back in the answer's `files`": f"{_ASK}::test_an_answer_lists_only_what_its_own_helper_put_in_the_folder",
     "Helpers and the folder end with your turn": f"{_DESK}::test_a_helper_still_running_when_its_turn_ends_is_stopped",
     "A helper's name or agent id": f"{_ASK}::test_a_helper_asked_again_by_ask_id_keeps_its_conversation_and_checks",
@@ -67,13 +68,15 @@ CLAIMS: dict[str, str] = {
     "True to return as soon as one": f"{_ASK}::test_waiting_for_the_first_returns_when_one_is_over",
     # stop_helper
     "Stop a helper": f"{_ASK}::test_a_helper_is_stopped_with_the_rest_of_its_conversation",
+    "holds what it had written so far": f"{_TEMPORARY}::test_a_stopped_helper_hands_over_what_it_had_written",
     "to go on in the same conversation": f"{_TEMPORARY}::test_a_helper_asked_again_goes_on_even_after_it_was_stopped",
     "The ask_id from ask_helper": f"{_ASK}::test_a_turn_reads_only_its_own_asks",
     # the setting's text
+    "Agents may ask other agents": f"{_ASK}::test_new_is_offered_exactly_where_other_agents_may_be_asked",
     "on any model you may pick": f"{_TEMPORARY}::test_another_models_answer_leaves_no_agent_and_no_model_behind",
-    "use only the tools the agent has": f"{_TEMPORARY}::test_a_tool_the_agent_lacks_and_a_provider_that_is_down_stop_only_that_helper",
-    "are not saved": f"{_TEMPORARY}::test_another_models_answer_leaves_no_agent_and_no_model_behind",
-    "Up to $": f"{_TEMPORARY}::test_the_spending_limit_stops_temporary_helpers_and_no_saved_agent",
+    "gets no tool its agent lacks": f"{_TEMPORARY}::test_a_tool_the_agent_lacks_and_a_provider_that_is_down_stop_only_that_helper",
+    "is not saved": f"{_TEMPORARY}::test_another_models_answer_leaves_no_agent_and_no_model_behind",
+    "Temporary helpers share $": f"{_TEMPORARY}::test_the_spending_limit_stops_temporary_helpers_and_no_saved_agent",
 }
 
 #: Sentences that tell the agent what to do or when; no behaviour to prove.

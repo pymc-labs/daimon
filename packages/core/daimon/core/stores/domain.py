@@ -1507,6 +1507,7 @@ class HelperAskRow(BaseModel):
     setup: HelperSetup | None = None
     message: str
     status: HelperAskStatus
+    stop_requested: bool = False
     reply: str | None
     created_at: datetime
     finished_at: datetime | None
@@ -1531,6 +1532,7 @@ class HelperAskState(BaseModel):
     lane: str | None = None
     title: str | None = None
     status: HelperAskStatus
+    stop_requested: bool = False
     created_at: datetime
 
     @property

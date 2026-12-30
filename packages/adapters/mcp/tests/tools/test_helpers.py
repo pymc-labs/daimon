@@ -521,9 +521,13 @@ async def test_a_helpers_turn_cannot_change_the_conversation(
 
 
 async def _landed(
-    sessionmaker: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, *, of_person: bool = False
+    sessionmaker: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    *,
+    of_person: bool = False,
+    data: bytes = b"a,b",
 ) -> str:
-    """A file the asking agent uploaded with create_file_upload_url; its handle id.
+    """The file `data.csv` the asking agent uploaded with create_file_upload_url; its handle id.
 
     With `of_person`, a web person's own upload instead."""
     now = datetime.now(UTC)
@@ -542,7 +546,7 @@ async def _landed(
             content_type="text/csv",
             now=now,
         )
-        await store_upload_content(session, upload_token=token, data=b"a,b", now=now)
+        await store_upload_content(session, upload_token=token, data=data, now=now)
     return row.id
 
 
@@ -753,6 +757,46 @@ async def test_files_in_the_folder_are_shown_to_a_helper_and_handles_are_copied_
         await _ask(runtime, auth, origin, "argon", files=["nope.png"])
 
 
+async def test_an_uploaded_file_is_put_in_the_folder_once_under_a_name_of_its_own(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    sm = committing_sessionmaker
+    world, auth, origin = await _setup(db_session, sm, folder=True)
+    runtime, access = world.runtime(URL), helper_folder.FolderAccess(origin.id, auth.tenant_id)
+    ours = await _landed(sm, auth.tenant_id)
+    same = await _landed(sm, auth.tenant_id)
+    other = await _landed(sm, auth.tenant_id, data=b"other")
+
+    async def shown(*files: str) -> list[tuple[str, int]]:
+        started = await _ask(runtime, auth, origin, "argon", files=list(files))
+        [ask] = await _asks(sm, auth, origin, started)
+        return [(f.id, f.size) for f in ask.files]
+
+    async def held() -> dict[str, bytes | None]:
+        async with sm() as session:
+            return {
+                f.path: await helper_folder.read_file(session, origin_id=origin.id, path=f.path)
+                for f in await helper_folder.list_files(session, origin_id=origin.id)
+            }
+
+    assert await shown(ours, other, same) == [("data.csv", 3), ("data-2.csv", 5)]
+    assert await shown("data.csv", ours) == [("data.csv", 3)], "one file named twice is one"
+
+    await _put(sm, auth, origin, "data.csv", b"a,b,edited")
+    await _put(sm, auth, origin, "data-2.csv", b"other, edited")
+    assert await shown(ours, other) == [("data.csv", 10), ("data-2.csv", 13)]
+    edited = {"data.csv": b"a,b,edited", "data-2.csv": b"other, edited"}
+    assert await held() == edited, "asking again must not put the upload over an edit"
+
+    async with sm.begin() as session:
+        await helper_folder.delete_file(
+            session, access=access, path="data.csv", now=datetime.now(UTC)
+        )
+    assert await shown(other) == [("data-2.csv", 13)], "its own name is still where it is"
+    assert await shown(ours) == [("data.csv", 3)], "a deleted file is written again"
+    assert await held() == {**edited, "data.csv": b"a,b"}
+
+
 async def test_a_title_is_one_line_cut_at_sixty_characters(
     db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -917,13 +961,51 @@ async def test_a_helper_is_stopped_with_the_rest_of_its_conversation(
         runtime, auth, origin_context_id=str(origin.id), ask_id=one.ask_id
     )
 
-    assert stopped.status == "stopped"
+    assert (stopped.ask_id, stopped.status) == (one.ask_id, "stopped"), "it returns at once"
+    assert stopped.reply == "argon was stopped before it started."
     first, second, third = await _asks(committing_sessionmaker, auth, origin, one, queued, other)
     assert (first.status, second.status, third.status) == ("stopped", "stopped", "queued")
     with pytest.raises(ToolError, match="No ask with that id"):
         await tool._stop_helper_impl(  # pyright: ignore[reportPrivateUsage]
             runtime, auth, origin_context_id=str(origin.id), ask_id=str(uuid.uuid4())
         )
+
+
+async def test_stopping_a_helper_by_an_earlier_ask_answers_with_the_one_that_was_running(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tool, "STOP_GRACE_S", 0)
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    runtime = world.runtime(URL)
+
+    async def running() -> HelperAnswer:
+        ask = await _ask(runtime, auth, origin, "argon")
+        async with committing_sessionmaker.begin() as session:
+            await helper_asks.claim_queued(
+                session, origin_id=origin.id, skip_conversations=(), limit=1
+            )
+        return ask
+
+    async def stop(ask: HelperAnswer) -> tuple[str, str]:
+        answer = await tool._stop_helper_impl(  # pyright: ignore[reportPrivateUsage]
+            runtime, auth, origin_context_id=str(origin.id), ask_id=ask.ask_id
+        )
+        return answer.ask_id, answer.status
+
+    earlier = await running()
+    async with committing_sessionmaker.begin() as session:
+        await helper_asks.finish_ask(
+            session,
+            ask_id=uuid.UUID(earlier.ask_id),
+            status="done",
+            reply="ok",
+            now=datetime.now(UTC),
+        )
+    assert await stop(earlier) == (earlier.ask_id, "done"), "nothing was open"
+    later = await running()
+    assert await stop(earlier) == (later.ask_id, "running"), "no desk has stopped it yet"
 
 
 async def test_the_list_gives_this_turns_asks_and_the_folder_commands(

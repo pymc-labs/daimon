@@ -34,10 +34,11 @@ from daimon.core.turn.host_spend_cap import priced_cents
 from daimon.core.turn.state import TurnState, UsageTotals
 from daimon.core.usage_totals import ProviderUsageTotals
 from mux.contracts.config import DEFAULT_BACKEND
-from mux.contracts.ids import Provider, Revision
+from mux.contracts.ids import Provider, Revision, Scope
 from mux.profiles.selfhosted import LOOP
 
 if TYPE_CHECKING:
+    from anthropic.types.beta import BetaManagedAgentsSession
     from daimon.core.turn.admission import Admission
     from daimon.core.turn.deps import TurnDeps
     from daimon.core.turn.prepare import PreparedTurn
@@ -81,32 +82,49 @@ class HelperPrice:
         return costs
 
 
-async def allow_what_is_left(deps: TurnDeps, prepared: PreparedTurn) -> None:
-    """Give a session on Claude that is asked again what is left now (`session_money`). It
-    started with a limit, and may be at its last."""
+def _scope(admission: Admission, session_id: str) -> Scope:
     from daimon.core.turn.prepare import admitted_session_scope
 
-    admission, session_id = prepared.admission, prepared.ma_session_id
-    money = session_money(admission)
-    if money is None or not prepared.reused:
-        return
     assert admission.grant is not None, "an admitted turn keeps its grant"
-    scope = admitted_session_scope(
+    return admitted_session_scope(
         admission, tenant_id=admission.grant.tenant_id, session_id=session_id
     )
-    session = await retrieve_session_record(deps.anthropic, session_id, scope=scope)
-    if getattr(session, "budget", None) is None:
-        return  # Started before its agent led copies, so it has none.
-    # What it cost so far, in cents at list price. The SDK has no field for it yet.
-    cents = cast(dict[str, str], session.usage.to_dict()["list_cost"])["amount"]
-    await update_session_record(
-        deps.anthropic,
-        session_id,
-        scope=scope,
-        agent_id=session.agent.id,
-        revision=Revision(local=session.agent.version),
-        budget=session_budget(Decimal(cents) / 100 + money),
+
+
+async def session_cost(
+    deps: TurnDeps, admission: Admission, session_id: str
+) -> tuple[Decimal, BetaManagedAgentsSession]:
+    """What a session on Claude cost so far at list price, in US dollars, with every copy of
+    itself its agent leads; and the session."""
+    session = await retrieve_session_record(
+        deps.anthropic, session_id, scope=_scope(admission, session_id)
     )
+    # In cents. The SDK has no field for it yet.
+    cents = cast(dict[str, str], session.usage.to_dict()["list_cost"])["amount"]
+    return Decimal(cents) / 100, session
+
+
+async def allow_what_is_left(deps: TurnDeps, prepared: PreparedTurn) -> Decimal | None:
+    """Give a session on Claude that is asked again what is left now (`session_money`). It
+    started with a limit, and may be at its last. What it had cost before this ask; None when
+    its agent leads no copies, so that its own usage tells all it costs."""
+    admission, session_id = prepared.admission, prepared.ma_session_id
+    money = session_money(admission)
+    if money is None:
+        return None
+    if not prepared.reused:
+        return Decimal(0)
+    before, session = await session_cost(deps, admission, session_id)
+    if getattr(session, "budget", None) is not None:  # None: it began before its agent led any.
+        await update_session_record(
+            deps.anthropic,
+            session_id,
+            scope=_scope(admission, session_id),
+            agent_id=session.agent.id,
+            revision=Revision(local=session.agent.version),
+            budget=session_budget(before + money),
+        )
+    return before
 
 
 async def helper_price(

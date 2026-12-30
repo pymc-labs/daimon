@@ -146,7 +146,7 @@ async def test_a_stopped_helper_is_cancelled_and_frees_its_place(
             return "done", "ok"
         await cancel.wait()
         cancelled.append(ask.message)
-        return "stopped", "stopped"
+        raise RuntimeError("cut off")  # Told to stop, it is stopped however its turn ended.
 
     for number in range(MAX_RUNNING):
         await _ask(sm, origin, f"slow{number}", agent=f"ag_{number}")
@@ -160,8 +160,8 @@ async def test_a_stopped_helper_is_cancelled_and_frees_its_place(
             {"slow0": "running", "slow1": "running", "slow2": "running", "quick": "queued"},
         )
         async with sm.begin() as session:
-            await helper_asks.stop_open_asks(
-                session, origin_id=origin.id, now=datetime.now(UTC), conversation="ag_0"
+            await helper_asks.request_stop(
+                session, origin_id=origin.id, conversation="ag_0", now=datetime.now(UTC)
             )
         await _until(
             sm,

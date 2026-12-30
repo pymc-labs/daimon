@@ -71,6 +71,7 @@ from daimon.core.helper_folder import (
     FOLDER_FULL_BLOCKED,
     clean_path,
     folder_commands,
+    numbered_paths,
     one_file,
 )
 from daimon.core.helper_mounts import Mounted, mount_files, needs_mounts, reaches_daimon
@@ -82,6 +83,7 @@ from daimon.core.helper_spend import (
     HelperPrice,
     allow_what_is_left,
     helper_price,
+    session_cost,
 )
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.media.filenames import sanitize_title
@@ -130,9 +132,11 @@ from daimon.core.thread_model_switch import (
     pick_helper_model,
 )
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
+from daimon.core.turn import host_spend_cap
 from daimon.core.turn.admission import Admission, AdmitRequest, HelperCall
 from daimon.core.turn.ceiling import HELPER_MARGIN_S, helper_deadline, turn_deadline
 from daimon.core.turn.deps import TurnDeps
+from daimon.core.turn.driver import cancel_and_drain
 from daimon.core.turn.errors import AdmissionDenied, MissingTurnConfigError
 from daimon.core.turn.helper_sessions import end_later
 from daimon.core.turn.host_spend_cap import SpendLimitPassed
@@ -530,10 +534,10 @@ class _Desk:
                 count_helper_cost(self.observation, str(state.id), turn, status=state.status)
 
     async def _follow(self, states: list[HelperAskState]) -> None:
-        """Stop the helpers whose asks were stopped, and close an ask no task is serving."""
+        """Stop the helpers that were told to, and close an ask no task is serving."""
         by_id = {state.id: state for state in states}
         for key, ask_id in self.current.items():
-            if (state := by_id.get(ask_id)) is not None and state.status == "stopped":
+            if (state := by_id.get(ask_id)) is not None and state.stop_requested:
                 for event in self.stops.get(key, []):
                     event.set()
         serving = set(self.current.values())
@@ -608,13 +612,15 @@ class _Desk:
                 await self._keep_model(ask, ask.setup.model)
             async with self._provider_context(ask):
                 status, reply = await (self.runner or self._run)(ask, cancel, ask.lane)
-            if status == "stopped" and self.shares_budget(ask.conversation):
-                reply = self.budget.refusal() or reply
         # A helper's turn is a named boundary: whatever stops it is the asking
         # agent's to hear about, and must never end the asking turn.
         except Exception as error:
             log.warning("helpers.ask_failed", err_type=type(error).__name__, exc_info=error)
             status, reply = "failed", refusal_words(error, ask.helper_name)
+            if cancel.is_set():  # It was told to stop, however its turn ended.
+                status, reply = "stopped", _stopped(ask)
+        if status == "stopped" and self.shares_budget(ask.conversation):
+            reply = self.budget.refusal() or reply
         written = self.unfinished.pop(ask.id, "")
         if written and status != "done":
             reply += f"\n\nWhat it had written so far, unfinished:\n{written}"
@@ -790,10 +796,7 @@ class _Desk:
             if (await asyncio.to_thread(hashlib.sha256, file.content)).hexdigest() in held:
                 return
             # Some providers give whole paths, others only names: two files may share one.
-            path, stem, number = f"{directory}/{name}", PurePosixPath(name).stem, 2
-            while path in used:
-                path = f"{directory}/{stem}-{number}{PurePosixPath(name).suffix}"
-                number += 1
+            path = next(p for p in numbered_paths(f"{directory}/{name}") if p not in used)
             if clean_path(path) is None:
                 left.append(name)
                 return
@@ -898,30 +901,37 @@ class _Desk:
                 # Its cost could not be counted toward the budget: it never starts.
                 raise HelperRefused(UNPRICED)
         runs: list[_Quiet] = []
+        leads: dict[str, _Quiet] = {}
 
         def tally(run: _Quiet, ended: bool, *, final: bool = False) -> None:
             if price is None:
                 return
-            self.count(ask.conversation, run, price.cost(run.seen, ended=final), ended=ended)
+            cost = price.cost(run.seen, ended=final)
             # The copies its provider ran for it, which its own usage leaves out.
-            sides = [side.usd for side in observation.side_costs.values()]
-            copies = sum((usd for usd in sides if usd is not None), Decimal(0))
+            sides = [side.usd for key, side in observation.side_costs.items() if led_by(key) is run]
+            cost += sum((usd for usd in sides if usd is not None), Decimal(0))
             if final and None in sides:
-                copies += UNREPORTED_USD
-            self.count(ask.conversation, observation.id, copies, ended=ended)
+                cost += UNREPORTED_USD
+            self.count(ask.conversation, run, cost, ended=ended)
+
+        def led_by(copy: str) -> _Quiet:
+            """The run a copy worked for: the one that ran when it was first seen."""
+            return leads.setdefault(copy, runs[-1])
 
         def counted() -> _Quiet:
+            for copy in observation.side_costs if runs else ():
+                led_by(copy)
             runs.append(_Quiet(tally))
             return runs[-1]
 
-        def heard(usd: Decimal) -> None:
+        def heard(usd: Decimal, run: _Quiet | None = None) -> None:
             """Its cost as it runs, which some providers leave out of its state until it is
             over. This may be all it cost, so the helper that passes the limit stops the
             others, and itself only once it costs more: then it still runs."""
             if self.budget.refusal() is not None:
                 for event in self.stops[ask.conversation]:
                     event.set()
-            self.count(ask.conversation, runs[-1], usd, ended=True)
+            self.count(ask.conversation, run or runs[-1], usd, ended=True)
 
         if price is not None:
             observation.on_spend = heard
@@ -946,7 +956,23 @@ class _Desk:
         )
         if ask.lane is not None:
             self.lanes[call.thread_key] = prepared
-        await allow_what_is_left(deps, prepared)
+        before = await allow_what_is_left(deps, prepared)
+
+        async def follow_cost(before: Decimal) -> None:
+            """Claude tells what the copies it leads cost only once the turn is over. Its
+            session, which may be replaced partway, tells what all of them cost so far."""
+            while True:
+                await asyncio.sleep(host_spend_cap.POLL_INTERVAL_S)
+                session_id = observation.session_id or prepared.ma_session_id
+                try:
+                    usd, _ = await session_cost(deps, admission, session_id)
+                except Exception as error:
+                    log.warning(
+                        "helpers.cost_unread", err_type=type(error).__name__, exc_info=error
+                    )
+                    continue
+                first = session_id == prepared.ma_session_id
+                heard(usd - before if first else usd, runs[0 if first else -1])
 
         async def mount(session_id: str) -> Mounted | None:
             if folder is None or not needs_mounts(deps, admission, tenant_id=request.tenant_id):
@@ -1029,6 +1055,11 @@ class _Desk:
             def label() -> AskedBy | None:
                 return self.labels.get(ask.conversation)
 
+            following = (
+                [asyncio.create_task(follow_cost(before), name="helpers.follow_cost")]
+                if price is not None and before is not None
+                else []
+            )
             try:
                 outcome = await run_prepared_turn(
                     deps,
@@ -1059,8 +1090,9 @@ class _Desk:
                 for run in runs:
                     tally(run, True, final=True)
                     self.unfinished[ask.id] = run.written() or self.unfinished.get(ask.id, "")
+                await cancel_and_drain(*following)
         if cancel.is_set():
-            return "stopped", f"{ask.helper_name} was stopped before it finished."
+            return "stopped", _stopped(ask)
         stop = outcome.state.stop_reason
         if stop is not None and str(stop.type) == "budget_reached":
             return "failed", BUDGET_SPENT
@@ -1074,6 +1106,10 @@ class _Desk:
         # First, so that cutting a long reply never drops it.
         notes = (await self._collect(ask, outputs)).strip()
         return "done", f"{notes}\n\n{reply}" if notes else reply
+
+
+def _stopped(ask: HelperAskRow) -> str:
+    return f"{ask.helper_name} was stopped before it finished."
 
 
 def helper_lines(states: Sequence[HelperAskState], self_id: str | None) -> dict[str, HelperLine]:
