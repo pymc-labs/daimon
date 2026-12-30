@@ -1,17 +1,38 @@
 """Retention of idle Gemini conversations: the decision table and one real sweep."""
 
+import asyncio
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
-from daimon.core._models import GeminiRecord, ProviderBinding, ProviderBindingSlot, UsageObservation
+from daimon.core._models import (
+    GeminiPendingDelete,
+    GeminiRecord,
+    OpsEvent,
+    ProviderBinding,
+    ProviderBindingSlot,
+    UsageObservation,
+)
+from daimon.core.ops_events import drain_ops_events
+from daimon.core.stores import gemini_pending_deletes as pending_store
+from daimon.core.stores.tenants import set_provision_status
 from daimon.core.turn import gemini_retention
-from daimon.core.turn.gemini_retention import Facts, prune_idle_records, retention, stubbed
+from daimon.core.turn.gemini_retention import (
+    Facts,
+    prune_idle_records,
+    retention,
+    retry_pending_deletes,
+    stubbed,
+)
 from daimon.core.turn.gemini_state import PostgresGeminiStorage
-from mux.errors import ContinuityLost
-from mux.testing.drivers.gemini.fake import MemoryStorage
+from daimon.core.turn.runtime_defaults import template_rows
+from mux.drivers.clients import key_digest
+from mux.errors import ContinuityLost, ProviderError
+from mux.testing.drivers.gemini.fake import FakeTransport, MemoryStorage
 from sqlalchemy import delete, func, select, update
+from structlog.testing import capture_logs
 
 from .test_gemini_postgres_state import (  # noqa: F401  # fixture
     _gemini_session,  # pyright: ignore[reportPrivateUsage]  # shared driver setup
@@ -21,6 +42,617 @@ from .test_gemini_postgres_state import (  # noqa: F401  # fixture
 NOW = datetime(2026, 11, 19, tzinfo=UTC)
 WINDOW = timedelta(days=30)
 IDLE = NOW - timedelta(days=31)
+
+
+async def _queue(
+    sessions,
+    scope,
+    id_,
+    *,
+    kind="interaction",
+    attempts=0,
+    due=NOW,
+    project="daimon-deployment",
+    stored_key="offline-fixture",
+    created=NOW,
+):
+    async with sessions.begin() as db:
+        db.add(
+            GeminiPendingDelete(
+                tenant_id=UUID(scope.tenant_id),
+                account_id=UUID(scope.account_id),
+                project=project,
+                kind=kind,
+                provider_id=id_,
+                key_digest=key_digest(stored_key),
+                created_at=created,
+                attempts=attempts,
+                next_attempt_at=due,
+            )
+        )
+
+
+async def _pending(sessions):
+    async with sessions() as db:
+        return list(
+            await db.scalars(select(GeminiPendingDelete).order_by(GeminiPendingDelete.provider_id))
+        )
+
+
+def _manifest_row(
+    scope, *, project="daimon-deployment", key="DAIMON_CHANNEL_GEMINI_KEY", account="*"
+):
+    row = next(
+        row for row in template_rows(scope.tenant_id) if row.get("profile") == "gemini.inline_reuse"
+    )
+    return {**row, "project": project, "api_key_env": key, "account_id": account}
+
+
+async def test_a_due_stored_run_is_deleted_and_removed(postgres_state, monkeypatch):  # noqa: F811
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    await _queue(sessions, scope, "run-one")
+    fake = FakeTransport()
+    fake.saved["run-one"] = {"id": "run-one"}
+    assert await prune_idle_records(
+        sessions, now=NOW, window=WINDOW, transport_factory=lambda _: fake
+    ) == {"pending_deleted": 1}
+    assert fake.deleted_interactions == ["run-one"]
+    assert await _pending(sessions) == []
+
+
+async def test_a_row_not_yet_due_is_not_touched(postgres_state, monkeypatch):  # noqa: F811
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    await _queue(sessions, scope, "later", due=NOW + timedelta(minutes=1))
+    fake = FakeTransport()
+    fake.saved["later"] = {"id": "later"}
+    assert await retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake) == {}
+    assert fake.deleted_interactions == []
+    assert (await _pending(sessions))[0].attempts == 0
+
+
+async def test_an_archived_workspace_still_finishes_a_pending_delete(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+):
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    await _queue(sessions, scope, "run-one")
+    await set_provision_status(sessions, tenant_id=UUID(scope.tenant_id), archive=True)
+    fake = FakeTransport()
+    fake.saved["run-one"] = {"id": "run-one"}
+    assert await retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake) == {
+        "pending_deleted": 1
+    }
+    assert fake.deleted_interactions == ["run-one"] and await _pending(sessions) == []
+
+
+async def test_already_gone_on_the_owners_transport_counts_as_done(postgres_state, monkeypatch):  # noqa: F811
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    await _queue(sessions, scope, "gone")
+    fake = FakeTransport()
+    assert await retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake) == {
+        "pending_deleted": 1
+    }
+    assert fake.deleted_interactions == ["gone"]
+    assert await _pending(sessions) == []
+
+
+async def test_a_404_from_another_project_is_not_done(postgres_state, monkeypatch, tmp_path):  # noqa: F811
+    sessions, scope, _, _ = postgres_state
+    await _queue(sessions, scope, "run-one")
+    rows = [
+        row for row in template_rows(scope.tenant_id) if row.get("profile") == "gemini.inline_reuse"
+    ]
+    manifest = tmp_path / "provider-runtime.json"
+    manifest.write_text(json.dumps([{**rows[0], "project": "another-project"}]))
+    monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(manifest))
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "other-project-key")
+    called: list[str] = []
+    fake = FakeTransport()  # A call to this project's transport would answer 404.
+
+    def open_(key):
+        called.append(key)
+        return fake
+
+    assert await retry_pending_deletes(sessions, now=NOW, transport_factory=open_) == {
+        "pending_waiting": 1
+    }
+    assert called == [] and fake.deleted_interactions == []
+    assert (await _pending(sessions))[0].attempts == 1
+
+
+async def test_a_success_through_a_key_named_in_another_tenants_project_finishes(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+    tmp_path,
+):
+    sessions, scope, _, foreign = postgres_state
+    await _queue(sessions, scope, "run-one")
+    manifest = tmp_path / "provider-runtime.json"
+    manifest.write_text(
+        json.dumps(
+            [
+                _manifest_row(scope),
+                _manifest_row(foreign, project="another-project"),
+            ]
+        )
+    )
+    monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(manifest))
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "shared-key")
+    called: list[str] = []
+    fake = FakeTransport()
+    fake.saved["run-one"] = {"id": "run-one"}
+
+    def open_(key):
+        called.append(key)
+        return fake
+
+    assert await retry_pending_deletes(sessions, now=NOW, transport_factory=open_) == {
+        "pending_deleted": 1
+    }
+    assert called == ["shared-key"] and await _pending(sessions) == []
+
+
+async def test_a_404_through_a_changed_default_key_leaves_the_row(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+    tmp_path,
+):
+    sessions, scope, _, foreign = postgres_state
+    await _queue(sessions, scope, "run-one")
+    manifest = tmp_path / "provider-runtime.json"
+    manifest.write_text(json.dumps([_manifest_row(foreign, project="another-project")]))
+    monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(manifest))
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "default-key")
+    called: list[str] = []
+    fake = FakeTransport()
+
+    def open_(key):
+        called.append(key)
+        return fake
+
+    assert await retry_pending_deletes(sessions, now=NOW, transport_factory=open_) == {
+        "pending_waiting": 1
+    }
+    assert called == ["default-key"] and (await _pending(sessions))[0].attempts == 1
+    await drain_ops_events()
+
+
+async def test_a_404_while_opening_a_transport_does_not_finish_the_row(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+):
+    sessions, scope, _, _ = postgres_state
+    await _queue(sessions, scope, "run-one")
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+
+    def open_(_key):
+        raise ProviderError("not_found", retryable=False)
+
+    assert await retry_pending_deletes(sessions, now=NOW, transport_factory=open_) == {
+        "pending_waiting": 1
+    }
+    assert (await _pending(sessions))[0].attempts == 1
+
+
+async def test_missing_project_credentials_make_no_call(postgres_state, monkeypatch):  # noqa: F811
+    sessions, scope, _, _ = postgres_state
+    await _queue(sessions, scope, "run-one")
+    monkeypatch.delenv("DAIMON_CHANNEL_GEMINI_KEY", raising=False)
+    called: list[str] = []
+
+    def open_(key):
+        called.append(key)
+        raise AssertionError("the missing key opened a transport")
+
+    assert await retry_pending_deletes(sessions, now=NOW, transport_factory=open_) == {
+        "pending_waiting": 1
+    }
+    assert called == []
+    row = (await _pending(sessions))[0]
+    assert row.attempts == 1 and row.next_attempt_at == NOW + timedelta(hours=1)
+
+
+async def test_a_rotated_key_for_the_same_project_retries_the_saved_id(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+):
+    sessions, scope, _, _ = postgres_state
+    await _queue(sessions, scope, "run-one")
+    monkeypatch.delenv("DAIMON_CHANNEL_GEMINI_KEY", raising=False)
+    assert await retry_pending_deletes(sessions, now=NOW) == {"pending_waiting": 1}
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "rotated-key")
+    fake = FakeTransport()
+    fake.saved["run-one"] = {"id": "run-one"}
+
+    def open_(key):
+        assert key == "rotated-key"
+        return fake
+
+    assert await retry_pending_deletes(
+        sessions, now=NOW + timedelta(hours=1), transport_factory=open_
+    ) == {"pending_deleted": 1}
+    assert fake.deleted_interactions == ["run-one"] and await _pending(sessions) == []
+
+
+async def test_enqueue_saves_the_storing_keys_digest(postgres_state):  # noqa: F811
+    sessions, scope, _, _ = postgres_state
+    async with sessions.begin() as db:
+        pending_store.enqueue(
+            db,
+            owner=(UUID(scope.tenant_id), UUID(scope.account_id), "daimon-deployment"),
+            kind="interaction",
+            provider_id="run-one",
+            key_digest=key_digest("created-key"),
+        )
+    (row,) = await _pending(sessions)
+    assert row.key_digest == key_digest("created-key") and row.created_at is not None
+
+
+async def test_changed_key_404s_wait_in_one_issue_with_the_count(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+):
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "current-key")
+    for number in range(12):
+        await _queue(sessions, scope, f"run-{number}", stored_key="storing-key")
+    fake = FakeTransport()
+    with capture_logs() as logs:
+        assert await retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake) == {
+            "pending_waiting": 12
+        }
+    await drain_ops_events()
+    async with sessions() as db:
+        events = list(
+            await db.scalars(select(OpsEvent).where(OpsEvent.code == "provider.delete_key_changed"))
+        )
+    assert len(events) == 1
+    assert events[0].count == 12 and events[0].subject_key == "daimon-deployment:interaction"
+    assert all(row.attempts == 1 for row in await _pending(sessions))
+    assert next(log for log in logs if log.get("event") == "provider.delete_key_changed")["causes"]
+
+
+async def test_aged_delete_is_closed_as_left_not_done(postgres_state, monkeypatch):  # noqa: F811
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.delenv("DAIMON_CHANNEL_GEMINI_KEY", raising=False)
+    await _queue(sessions, scope, "run-one", created=NOW - timedelta(days=61))
+    fake = FakeTransport()
+    assert await retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake) == {
+        "pending_left_to_retention": 1
+    }
+    (row,) = await _pending(sessions)
+    assert row.left_to_retention_at == NOW and row.attempts == 0
+    assert await retry_pending_deletes(sessions, now=NOW + timedelta(days=1)) == {}
+    assert fake.deleted_interactions == []
+
+
+async def test_delete_pass_budget_leaves_later_rows_for_the_next_sweep(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+):
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    await _queue(sessions, scope, "first", due=NOW - timedelta(minutes=1))
+    await _queue(sessions, scope, "second")
+    fake = FakeTransport()
+    fake.saved.update({"first": {"id": "first"}, "second": {"id": "second"}})
+    ticks = iter((0.0, 0.0, 2.0))
+    assert await prune_idle_records(
+        sessions,
+        now=NOW,
+        window=WINDOW,
+        transport_factory=lambda _: fake,
+        pass_budget_s=1.0,
+        clock=lambda: next(ticks),
+    ) == {"pending_deleted": 1, "pending_budget_exhausted": 1}
+    assert fake.deleted_interactions == ["first"]
+    assert [(row.provider_id, row.attempts) for row in await _pending(sessions)] == [("second", 0)]
+
+
+async def test_a_bad_credential_reference_waits_while_another_owner_runs(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+    tmp_path,
+):
+    sessions, scope, other, _ = postgres_state
+    await _queue(sessions, scope, "bad", due=NOW - timedelta(minutes=1))
+    await _queue(sessions, other, "good")
+    manifest = tmp_path / "provider-runtime.json"
+    manifest.write_text(
+        json.dumps(
+            [
+                _manifest_row(scope, key="GEMINI_API_KEY", account=scope.account_id),
+                _manifest_row(other, account=other.account_id),
+            ]
+        )
+    )
+    monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(manifest))
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "good-key")
+    fake = FakeTransport()
+    fake.saved["good"] = {"id": "good"}
+    assert await prune_idle_records(
+        sessions, now=NOW, window=WINDOW, transport_factory=lambda _: fake
+    ) == {"pending_waiting": 1, "pending_deleted": 1}
+    assert fake.deleted_interactions == ["good"]
+    assert [(row.provider_id, row.attempts) for row in await _pending(sessions)] == [("bad", 1)]
+
+
+async def test_a_bad_entry_for_another_project_does_not_block_this_owner(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+    tmp_path,
+):
+    sessions, scope, _, _ = postgres_state
+    await _queue(sessions, scope, "run-one")
+    manifest = tmp_path / "provider-runtime.json"
+    manifest.write_text(
+        json.dumps(
+            [
+                _manifest_row(scope),
+                _manifest_row(scope, project="another-project", key="GEMINI_API_KEY"),
+            ]
+        )
+    )
+    monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(manifest))
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    fake = FakeTransport()
+    fake.saved["run-one"] = {"id": "run-one"}
+    assert await retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake) == {
+        "pending_deleted": 1
+    }
+    assert fake.deleted_interactions == ["run-one"]
+
+
+async def test_an_unanswered_delete_expires_and_the_next_row_runs(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+):
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    await _queue(sessions, scope, "hung", due=NOW - timedelta(minutes=1))
+    await _queue(sessions, scope, "good")
+    never = asyncio.Event()
+
+    class HungTransport(FakeTransport):
+        async def delete_interaction(self, interaction_id):
+            if interaction_id == "hung":
+                await never.wait()
+            else:
+                await super().delete_interaction(interaction_id)
+
+    fake = HungTransport()
+    fake.saved["good"] = {"id": "good"}
+    assert await prune_idle_records(
+        sessions,
+        now=NOW,
+        window=WINDOW,
+        transport_factory=lambda _: fake,
+        delete_deadline_s=0.001,
+    ) == {"pending_waiting": 1, "pending_deleted": 1}
+    assert fake.deleted_interactions == ["good"]
+    assert [(row.provider_id, row.attempts) for row in await _pending(sessions)] == [("hung", 1)]
+
+
+@pytest.mark.parametrize(("category", "status"), [("auth", "401"), ("permission", "403")])
+async def test_refused_delete_reports_an_ops_event_and_backs_off(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+    category,
+    status,
+):
+    sessions, scope, _, _ = postgres_state
+    await _queue(sessions, scope, "run-one")
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    fake = FakeTransport()
+    fake.delete_errors[("interaction", "run-one")] = [ProviderError(category, retryable=False)]
+    with capture_logs() as logs:
+        assert await retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake) == {
+            "pending_waiting": 1
+        }
+    await drain_ops_events()
+    assert any(
+        log.get("event") == "provider.delete_refused_row" and log.get("status") == status
+        for log in logs
+    )
+    async with sessions() as db:
+        event = (
+            await db.scalars(select(OpsEvent).where(OpsEvent.code == "provider.delete_refused"))
+        ).one()
+    assert event.reason == status and event.count == 1
+    row = (await _pending(sessions))[0]
+    assert row.attempts == 1 and row.next_attempt_at == NOW + timedelta(hours=1)
+
+
+async def test_refusals_for_an_owner_without_an_account_coalesce_without_object_ids(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+):
+    sessions, scope, _, _ = postgres_state
+    missing = scope.model_copy(update={"account_id": str(uuid4())})
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    count = 300
+    async with sessions.begin() as db:
+        db.add_all(
+            [
+                GeminiPendingDelete(
+                    tenant_id=UUID(missing.tenant_id),
+                    account_id=UUID(missing.account_id),
+                    project="daimon-deployment",
+                    kind="interaction",
+                    provider_id=f"run-{number}",
+                    key_digest=key_digest("offline-fixture"),
+                    created_at=NOW,
+                    attempts=0,
+                    next_attempt_at=NOW,
+                )
+                for number in range(count)
+            ]
+        )
+    fake = FakeTransport()
+    for number in range(count):
+        fake.delete_errors[("interaction", f"run-{number}")] = [
+            ProviderError("permission", retryable=False)
+        ]
+    with capture_logs() as logs:
+        assert await retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake) == {
+            "pending_waiting": count
+        }
+    await drain_ops_events()
+    async with sessions() as db:
+        events = list(
+            await db.scalars(select(OpsEvent).where(OpsEvent.code == "provider.delete_refused"))
+        )
+    assert len(events) == 1
+    assert events[0].count == count and events[0].account_id is None
+    assert events[0].subject_key == "daimon-deployment:interaction"
+    assert sum(log.get("event") == "provider.delete_refused_row" for log in logs) == count
+
+
+async def test_a_failing_row_backs_off_and_the_next_one_runs(postgres_state, monkeypatch):  # noqa: F811
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    await _queue(sessions, scope, "failed", due=NOW - timedelta(minutes=1))
+    await _queue(sessions, scope, "works")
+    fake = FakeTransport()
+    fake.delete_errors[("interaction", "failed")] = [ProviderError("upstream", retryable=True)]
+    fake.saved["works"] = {"id": "works"}
+    assert await retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake) == {
+        "pending_waiting": 1,
+        "pending_deleted": 1,
+    }
+    assert fake.deleted_interactions == ["failed", "works"]
+    row = (await _pending(sessions))[0]
+    assert row.provider_id == "failed" and row.attempts == 1
+
+
+@pytest.mark.parametrize(("attempts", "hours"), [(0, 1), (1, 2), (5, 24), (10, 24)])
+async def test_pending_delete_backoff_uses_the_old_attempt_count(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+    attempts,
+    hours,
+):
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.delenv("DAIMON_CHANNEL_GEMINI_KEY", raising=False)
+    await _queue(sessions, scope, "run-one", attempts=attempts)
+    assert await retry_pending_deletes(sessions, now=NOW) == {"pending_waiting": 1}
+    row = (await _pending(sessions))[0]
+    assert row.attempts == attempts + 1 and row.next_attempt_at == NOW + timedelta(hours=hours)
+
+
+async def test_an_environment_waits_until_exclusivity_can_be_proven(postgres_state, monkeypatch):  # noqa: F811
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    await _queue(sessions, scope, "environment-one", kind="environment")
+    fake = FakeTransport()
+    fake.environment_files["environment-one"] = {}
+    assert await retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake) == {
+        "pending_waiting": 1
+    }
+    assert fake.deleted_environments == []
+    row = (await _pending(sessions))[0]
+    assert row.attempts == 1 and row.next_attempt_at == NOW + timedelta(hours=1)
+
+
+async def test_a_due_environment_never_precedes_its_stored_runs(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+):
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    await _queue(
+        sessions, scope, "environment-one", kind="environment", due=NOW - timedelta(hours=2)
+    )
+    await _queue(sessions, scope, "run-one", due=NOW - timedelta(hours=1))
+    fake = FakeTransport()
+    fake.environment_files["environment-one"] = {}
+    fake.saved["run-one"] = {"id": "run-one"}
+    assert await retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake) == {
+        "pending_waiting": 1,
+        "pending_deleted": 1,
+    }
+    assert fake.deleted_interactions == ["run-one"]
+    assert fake.deleted_environments == []
+    assert [row.kind for row in await _pending(sessions)] == ["environment"]
+
+
+async def test_oldest_first_and_only_the_first_500_due_rows(postgres_state, monkeypatch):  # noqa: F811
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    fake = FakeTransport()
+    async with sessions.begin() as db:
+        db.add_all(
+            [
+                GeminiPendingDelete(
+                    tenant_id=UUID(scope.tenant_id),
+                    account_id=UUID(scope.account_id),
+                    project="daimon-deployment",
+                    kind="interaction",
+                    provider_id=f"run-{number:03}",
+                    key_digest=key_digest("offline-fixture"),
+                    created_at=NOW,
+                    attempts=0,
+                    next_attempt_at=NOW - timedelta(seconds=number),
+                )
+                for number in range(501)
+            ]
+        )
+    fake.saved.update({f"run-{number:03}": {"id": f"run-{number:03}"} for number in range(501)})
+    assert await retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake) == {
+        "pending_deleted": 500
+    }
+    assert fake.deleted_interactions[0] == "run-500" and fake.deleted_interactions[-1] == "run-001"
+    assert [(row.provider_id, row.attempts) for row in await _pending(sessions)] == [("run-000", 0)]
+
+
+async def test_stored_runs_precede_waiting_environments_with_the_same_due_time(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+):
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    async with sessions.begin() as db:
+        db.add_all(
+            [
+                GeminiPendingDelete(
+                    tenant_id=UUID(scope.tenant_id),
+                    account_id=UUID(scope.account_id),
+                    project="daimon-deployment",
+                    kind="environment",
+                    provider_id=f"env-{number:03}",
+                    key_digest=key_digest("offline-fixture"),
+                    created_at=NOW,
+                    attempts=0,
+                    next_attempt_at=NOW,
+                )
+                for number in range(500)
+            ]
+        )
+        db.add(
+            GeminiPendingDelete(
+                tenant_id=UUID(scope.tenant_id),
+                account_id=UUID(scope.account_id),
+                project="daimon-deployment",
+                kind="interaction",
+                provider_id="run-one",
+                key_digest=key_digest("offline-fixture"),
+                created_at=NOW,
+                attempts=0,
+                next_attempt_at=NOW,
+            )
+        )
+    fake = FakeTransport()
+    fake.saved["run-one"] = {"id": "run-one"}
+    assert await retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake) == {
+        "pending_waiting": 499,
+        "pending_deleted": 1,
+    }
+    assert fake.deleted_interactions == ["run-one"]
+    assert len(await _pending(sessions)) == 500
 
 
 @pytest.mark.parametrize(

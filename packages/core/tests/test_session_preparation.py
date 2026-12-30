@@ -173,6 +173,22 @@ def _agent(
     )
 
 
+def _agent_with_read() -> BetaManagedAgentsAgent:
+    return ma_agent(
+        id=_AGENT_ID,
+        name="daimon",
+        model=_MODEL,
+        tools=[
+            {
+                "type": "agent_toolset_20260401",
+                "configs": [],
+                "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+            }
+        ],
+        created_at=_NOW,
+    )
+
+
 def _admission(
     *,
     account: AccountRow,
@@ -1596,12 +1612,15 @@ async def test_a_channels_skills_are_added_at_create_and_read_as_current_on_the_
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     transport = _Transport()
+    _register(transport.state, _agent_with_read())
     deps = _deps(db_session_factory, transport)
     extra = (
         BetaManagedAgentsAnthropicSkill(type="anthropic", skill_id="docx", version="latest"),
         BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_team", version="v7"),
     )
-    with_skill = replace(_admission(account=account), channel_skills=extra)
+    with_skill = replace(
+        _admission(account=account, agent=_agent_with_read()), channel_skills=extra
+    )
 
     first = await _prepare(deps, with_skill, tenant=tenant, account=account)
     assert isinstance(first, PreparedTurn)
@@ -1616,7 +1635,9 @@ async def test_a_channels_skills_are_added_at_create_and_read_as_current_on_the_
     assert second.ma_session_id == first.ma_session_id, "the channel's skills are not drift"
     assert transport.creates == 1
 
-    third = await _prepare(deps, _admission(account=account), tenant=tenant, account=account)
+    third = await _prepare(
+        deps, _admission(account=account, agent=_agent_with_read()), tenant=tenant, account=account
+    )
     assert isinstance(third, PreparedTurn)
     assert third.ma_session_id != first.ma_session_id, "a removed channel skill leaves the session"
     assert transport.state.sessions[third.ma_session_id].agent.skills == []
@@ -1738,9 +1759,10 @@ async def test_identity_features_keep_a_live_session_and_apply_on_new(
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     transport = _Transport()
+    _register(transport.state, _agent_with_read())
     deps = _deps(db_session_factory, transport)
     extra = (BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_team", version="v7"),)
-    on = replace(_admission(account=account), channel_skills=extra)
+    on = replace(_admission(account=account, agent=_agent_with_read()), channel_skills=extra)
     off = _with_features(on, channel_skills="off")
 
     first = await _prepare(deps, on, tenant=tenant, account=account)
@@ -2339,12 +2361,13 @@ async def test_a_refused_platform_skill_is_left_out_without_a_message_or_a_repla
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     transport = _Transport()
+    _register(transport.state, _agent_with_read())
     transport.refuse_skill = "docx"
     deps = _deps(db_session_factory, transport)
     team = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_team", version="v7")
     docx = BetaManagedAgentsAnthropicSkill(type="anthropic", skill_id="docx", version="latest")
     admission = replace(
-        _admission(account=account),
+        _admission(account=account, agent=_agent_with_read()),
         channel_skills=(docx, team),
         platform_skill_ids=frozenset({"docx"}),
     )
