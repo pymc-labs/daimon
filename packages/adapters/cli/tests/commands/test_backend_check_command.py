@@ -22,6 +22,8 @@ from daimon.core.backend_check import (
     check_blocks,
     target_rows,
 )
+from daimon.core.channel_backend import NO_CAPTURE, BackendAgent, make_backend_service
+from daimon.core.config import TurnSettings
 from daimon.core.db import read_only_session_factory
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores import workflows
@@ -70,6 +72,34 @@ async def test_read_only_factory_rejects_writes(db_preflight: DatabasePreflight)
         await engine.dispose()
 
 
+async def test_backend_preview_uses_the_check_read_only_factory(
+    db_preflight: DatabasePreflight,
+) -> None:
+    engine = create_async_engine(db_preflight.url, poolclass=NullPool)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with sessions.begin() as session:
+            tenant = await make_tenant(session)
+        agent = BackendAgent(
+            tenant_id=tenant.id,
+            agent_id=uuid.uuid4(),
+            name="Research",
+            configuration_digest="read-only-preview",
+        )
+        readonly = read_only_session_factory(sessions)
+        service = make_backend_service(
+            readonly,
+            TurnSettings(channel_backends=True, agent_backends=True),
+            capture_source=NO_CAPTURE,
+        )
+        async with readonly() as session:
+            assert await session.scalar(text("SELECT 1")) == 1
+            preview = await service.preview(agent, "anthropic")
+        assert preview.target_backend == "anthropic"
+    finally:
+        await engine.dispose()
+
+
 def test_check_command_uses_only_read_only_sessions() -> None:
     source = inspect.getsource(agents_backend_check_command)
     assert source.count("rt.sessionmaker") == 1
@@ -77,8 +107,14 @@ def test_check_command_uses_only_read_only_sessions() -> None:
     assert "load_backend_agent(" in source and "readonly," in source
     assert "find_agent_or_builtin(" in source and "records=readonly" in source
     assert "capture_source=channel_backend.NO_CAPTURE" in source
+    assert "await service.preview(agent, target, model)" in source
     assert "planned = await service.plan_revision(" in source
+    assert source.index("await service.preview(agent, target, model)") < source.index(
+        "planned = await service.plan_revision("
+    )
     assert "target_refusal=refusal" in source
+    assert "service.enabled" not in source
+    assert "feature_disabled" not in source
     assert "async with revision_view(session, planned):" in source
     assert "signed_pairs_for_agent(" in source and "session=session" in source
     assert "async with readonly() as session" in source

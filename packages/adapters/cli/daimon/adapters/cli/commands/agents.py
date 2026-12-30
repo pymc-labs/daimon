@@ -1193,17 +1193,15 @@ def agents_backend_check_command(
                 current = await current_backend_revision(session, tenant_id, agent.agent_id)
                 planned = None
                 refusal = None
-                if not service.enabled:
-                    refusal = "feature_disabled"
-                else:
-                    expected_revision = current.local if current else 0
-                    operation = "set"
-                    try:
-                        planned = await service.plan_revision(
-                            session, agent, target, expected_revision, operation, model=model
-                        )
-                    except channel_backend.AgentBackendRefused as error:
-                        refusal = error.reason
+                expected_revision = current.local if current else 0
+                operation = "set"
+                try:
+                    await service.preview(agent, target, model)
+                    planned = await service.plan_revision(
+                        session, agent, target, expected_revision, operation, model=model
+                    )
+                except channel_backend.AgentBackendRefused as error:
+                    refusal = error.reason
                 signed_pairs = ()
                 signed_error = None
                 if target != DEFAULT_BACKEND:
