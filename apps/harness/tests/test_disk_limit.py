@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
+from daimon.testing.eventually import eventually
 from daimon.testing.hang_limit import hang_limit
 from daimon_harness import runtime as runtime_module
 from daimon_harness.disk_exec import ENTRY_MIN, count, written
@@ -234,27 +235,53 @@ def test_the_count_sees_through_modes_and_counts_a_hard_link_once(tmp_path: Path
 async def test_a_setup_is_stopped_by_the_disk_watch_and_files_over_the_limit_are_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    connected = asyncio.Event()
+    holds = 0
+    process_group: int | None = None
+
     async def hold(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal holds
+        holds += 1
+        connected.set()
         await reader.read()  # the clone waits on its proxy until it is stopped
         writer.close()
 
-    async def watch(self: TurnContext, start: float, limit: int, _: int | None = None) -> str:
-        await asyncio.sleep(0.2)
+    async def watch(self: TurnContext, start: float, limit: int, pid: int | None = None) -> str:
+        nonlocal process_group
+        process_group = pid
+        try:
+            await asyncio.wait_for(connected.wait(), 10)  # sleep-ok: bound a missing proxy
+        except TimeoutError:
+            pytest.fail("the clone did not reach its proxy before the disk watch stopped it")
         return "Over."
 
     server = await asyncio.start_server(hold, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     monkeypatch.setenv("HARNESS_TOOL_ENV", json.dumps({"HTTPS_PROXY": f"http://127.0.0.1:{port}"}))
-    monkeypatch.setattr(TurnContext, "watch_disk", watch)
     runtime = context(tmp_path)
     clone = {
         "files": [],
         "repositories": [{"url": "https://example.invalid/o/r", "path": "o/r", "ref": None}],
     }
     async with server:
-        with pytest.raises(HarnessError, match=r"^Workspace setup was stopped\. Over\.$"):
-            await setup(runtime, clone, SetupReply)
+        with monkeypatch.context() as setup_watch:
+            setup_watch.setattr(TurnContext, "watch_disk", watch)
+            with pytest.raises(HarnessError, match=r"^Workspace setup was stopped\. Over\.$"):
+                await setup(runtime, clone, SetupReply)
     assert not runtime.process_groups
+    assert holds == 1, "the clone reached the proxy and was stopped while it waited"
+    assert process_group is not None
+
+    async def group_gone() -> bool:
+        try:
+            os.killpg(process_group, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    assert await eventually(group_gone, seconds=10), (
+        "the stopped clone's process group was not reaped"
+    )
     await runtime.bash("head -c 2M /dev/zero > big")
     monkeypatch.setenv("HARNESS_DISK_MB", "1")
     upload = {"files": [["a.txt", base64.b64encode(b"a").decode()]]}
