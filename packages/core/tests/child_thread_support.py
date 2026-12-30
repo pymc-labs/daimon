@@ -125,5 +125,15 @@ def session_events(events: list[dict[str, Any]]) -> list[SessionEvent]:
     return [cast(SessionEvent, construct_type(type_=SessionEvent, value=e)) for e in events]
 
 
+def web_search(use_id: str, *, failed: bool = False) -> list[dict[str, Any]]:
+    """A search's use and its result, in the shape of the one tool call a child recorded."""
+    events = _listed("thread_events_t6H2eC")
+    use, result = (e for e in events if e["type"] in ("agent.tool_use", "agent.tool_result"))
+    return [
+        {**use, "id": use_id, "name": "web_search"},
+        {**result, "id": f"{use_id}_result", "tool_use_id": use_id, "is_error": failed},
+    ]
+
+
 def model_calls(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [e for e in events if e["type"] == "span.model_request_end"]

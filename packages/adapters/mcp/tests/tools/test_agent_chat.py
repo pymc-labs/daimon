@@ -91,7 +91,7 @@ from daimon.core.model_presets import OPUS, OPUS_FAST
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import create_owned_agent
 from daimon.core.outside_access import KEEP_GITHUB
-from daimon.core.pricing import MODEL_PRICING, UsageTokens, cost_of
+from daimon.core.pricing import AGENT_WEB_SEARCH_USD, MODEL_PRICING, UsageTokens, cost_of
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ResolvedConfig
 from daimon.core.stores import (
     agent_backends,
@@ -157,6 +157,7 @@ from packages.core.tests.child_thread_support import (
     coordinator_session,
     model_calls,
     recorded,
+    web_search,
 )
 from packages.core.tests.test_config import _personal_receiver, _personal_registration_settings
 
@@ -3590,8 +3591,8 @@ async def test_get_turn_cost_returns_a_real_zero_when_priced_model_has_no_events
 
 
 async def test_get_turn_cost_counts_the_copies_claude_ran_each_at_its_own_model() -> None:
-    """The recorded fan-out: six calls of the lead, three of each copy. The first turn's call of
-    a copy the turn used again is not this turn's."""
+    """The recorded fan-out: six calls of the lead, three of each copy, and a web search by the
+    lead and by a copy. The first turn's call of a copy the turn used again is not this turn's."""
     session = coordinator_session(
         metadata={"daimon_agent_chat": "true", MA_METADATA_KEY_ACCOUNT: str(_ACCOUNT_ID)}
     )
@@ -3601,6 +3602,8 @@ async def test_get_turn_cost_counts_the_copies_claude_ran_each_at_its_own_model(
     first_thread.insert(
         0, {**copies[0], "id": "evt_earlier", "processed_at": "2026-10-31T12:00:00Z"}
     )
+    first_thread += web_search("evt_copy_searched")
+    ma.state.events[FANOUT] += web_search("evt_searched") + web_search("evt_lost", failed=True)
     auth = _auth(derive_agent_uuid(tenant_id=_TENANT_ID, ma_agent_id=str(session.agent.id)))
 
     result = await _get_turn_cost_impl(
@@ -3616,6 +3619,7 @@ async def test_get_turn_cost_counts_the_copies_claude_ran_each_at_its_own_model(
         )
 
     total = listed(model_calls(recorded("fanout")), LEAD_MODEL) + listed(copies, CHILD_MODEL)
+    total += 2 * AGENT_WEB_SEARCH_USD  # a failed search is free
     assert result == {"cost_usd": str(total), "event_count": 12}, "the lead's and the copies'"
 
 

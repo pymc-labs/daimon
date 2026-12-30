@@ -126,6 +126,7 @@ _PAGE_SIZE = 100
 _CALLS = "span.model_request_end"
 # A Claude search is a `web_search` use and its result; neither span counts it.
 _SEARCHES = ("agent.tool_use", "agent.tool_result")
+BILLED_EVENTS: tuple[str, ...] = (_CALLS, *_SEARCHES)
 # The drain settles a whole session: a larger bound than a caller's path.
 DRAIN_MAX_PAGES = 100
 # An unnamed request this young may belong to a send still in flight.
@@ -213,8 +214,8 @@ class ChildThreadSpend:
 
     calls: tuple[BetaManagedAgentsSpanModelRequestEndEvent, ...]
     searches: tuple[WebSearchCall, ...]
-    calls_usd: Decimal | None
-    """The calls at list price; None while one has no price."""
+    usd: Decimal | None
+    """Both at list price; None while a call has no price."""
     running: bool
 
 
@@ -273,13 +274,17 @@ class _ChildThreads:
     ) -> ChildThreadSpend:
         usage = await self.usage(thread.id)
         calls = tuple(e for e in usage.calls if e.processed_at >= since)
+        searches = tuple(e for e in usage.searches if e.processed_at >= since)
         pricing = MODEL_PRICING.get(model_choice_id(thread.agent.model))
         costs = [cost_of(e.model_usage, pricing) for e in calls]
-        usd = sum((debit_amount(c, markup=Decimal(1)) for c in costs), Decimal(0))
+        usd = sum(
+            (debit_amount(c, markup=Decimal(1)) for c in costs),
+            AGENT_WEB_SEARCH_USD * len(searches),
+        )
         return ChildThreadSpend(
             calls=calls,
-            searches=tuple(e for e in usage.searches if e.processed_at >= since),
-            calls_usd=None if None in costs else usd,
+            searches=searches,
+            usd=None if None in costs else usd,
             running=usage.state == "running",
         )
 
@@ -411,9 +416,8 @@ async def note_child_costs(
             return
         if spend.running:
             return  # a turn cut off by its time limit: it is still spending
-        usd = spend.calls_usd
         observation.side_costs[thread.id] = SideCost(
-            None if usd is None else usd + AGENT_WEB_SEARCH_USD * len(spend.searches),
+            spend.usd,
             tuple(
                 {"session_id": session_id, "event_id": e.id}
                 for e in (*spend.calls, *spend.searches)
@@ -559,7 +563,7 @@ async def settle_session(
             async with sessionmaker() as s:
                 cutoff = await session_settle_state.backlog_cutoff(s)
                 search_floor = await session_settle_state.web_search_cutoff(s)
-            types = [_CALLS] if backlog or streamed else [_CALLS, *_SEARCHES]
+            types = [_CALLS] if backlog or streamed else list(BILLED_EVENTS)
             query = EventQuery(order="desc", limit=_PAGE_SIZE, types=types)
             # Unset fields mean SDK omit; never turn them into explicit nulls.
             if cutoff is not None and not backlog:

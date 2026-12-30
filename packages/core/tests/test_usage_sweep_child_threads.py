@@ -17,7 +17,7 @@ import pytest
 from anthropic.types.beta.sessions import BetaManagedAgentsSpanModelRequestEndEvent
 from daimon.core._models import SessionSettleState, TenantLedger, UsageEvent
 from daimon.core.defaults.metadata import MA_METADATA_KEY_BILLING_EXEMPT, MA_METADATA_KEY_TENANT
-from daimon.core.pricing import MODEL_PRICING, cost_of
+from daimon.core.pricing import AGENT_WEB_SEARCH_USD, MODEL_PRICING, cost_of
 from daimon.core.stores import session_settle_state
 from daimon.core.tenant_balance import debit_amount
 from daimon.core.turn.outcomes import (
@@ -51,6 +51,7 @@ from .child_thread_support import (
     model_calls,
     recorded,
     session_events,
+    web_search,
 )
 
 MARKUP = Decimal("1.1")
@@ -138,6 +139,21 @@ async def test_the_sweep_alone_bills_the_children_from_the_sessions_roster(
     await settle_stamped_session(ma.client, db_session_factory, session, markup=MARKUP)
 
     assert await _ledger(db_session_factory) == _expected(ma), "lead and children are billed"
+
+
+async def test_a_childs_web_search_is_billed_and_a_failed_one_is_not(
+    db_session: AsyncSession, db_session_factory: Sessionmaker
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    ma = FanoutMA()
+    ma.state.thread_events[FIRST] += web_search("evt_found") + web_search("evt_lost", failed=True)
+    record = _recorder(db_session_factory, tenant.id, ma)
+
+    await settle_session(ma.client, db_session_factory, FANOUT, record=record, child_threads=True)
+
+    searched = {f"turn:{FANOUT}:evt_found": -AGENT_WEB_SEARCH_USD * MARKUP}
+    assert await _ledger(db_session_factory) == _expected(ma) | searched
 
 
 async def test_a_session_without_child_threads_makes_no_thread_call(
@@ -308,6 +324,7 @@ async def test_the_turn_knows_what_its_children_cost_at_list_price(
     earlier = {**model_calls(ma.state.thread_events[FIRST])[0], "id": "evt_earlier"}
     earlier["processed_at"] = "2026-10-31T12:00:00Z"
     ma.state.thread_events[FIRST].insert(0, earlier)
+    ma.state.thread_events[FIRST] += web_search("evt_found")
 
     await note_child_costs(ma.client, FANOUT, observation, scope=LEG_SCOPE, budget_s=0)
     assert observation.side_costs == {FIRST: SideCost(None), SECOND: SideCost(None)}, (
@@ -318,8 +335,9 @@ async def test_the_turn_knows_what_its_children_cost_at_list_price(
     await note_child_costs(ma.client, FANOUT, observation, scope=LEG_SCOPE)
 
     calls = [e for e in model_calls(ma.state.thread_events[FIRST]) if e["id"] != "evt_earlier"]
-    cost = -sum(_debits(calls, CHILD_MODEL, Decimal(1)).values())
-    refs = tuple({"session_id": FANOUT, "event_id": e["id"]} for e in calls)
+    cost = AGENT_WEB_SEARCH_USD - sum(_debits(calls, CHILD_MODEL, Decimal(1)).values())
+    ids = [*(e["id"] for e in calls), "evt_found"]
+    refs = tuple({"session_id": FANOUT, "event_id": event_id} for event_id in ids)
     assert observation.side_costs == {FIRST: SideCost(cost, refs), SECOND: SideCost(None)}, (
         "one thread's failed read hides only its own cost"
     )

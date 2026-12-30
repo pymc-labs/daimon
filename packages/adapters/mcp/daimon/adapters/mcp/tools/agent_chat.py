@@ -163,7 +163,7 @@ from daimon.core.mux_compat import retrieve_agent, retrieve_agent_version
 from daimon.core.outside_access import KEEP_GITHUB, GithubAccess
 from daimon.core.outside_place import place_github
 from daimon.core.permissions import agent_permissions, channel_permissions, memory_writable
-from daimon.core.pricing import MODEL_PRICING, cost_of
+from daimon.core.pricing import AGENT_WEB_SEARCH_USD, MODEL_PRICING, cost_of
 from daimon.core.scope import ScopeContext
 from daimon.core.session_mutation import session_mutation_fence
 from daimon.core.session_ports_compat import archive_session_record
@@ -191,7 +191,8 @@ from daimon.core.turn.reducers import refusal_error
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.turn.unattended_capabilities import capability_policy
 from daimon.core.turn.web_search_sources import claude_searches, sources_prefix
-from daimon.core.usage_sweep import child_threads_spend, settle_finished_turn
+from daimon.core.usage_recording import web_search_call
+from daimon.core.usage_sweep import BILLED_EVENTS, child_threads_spend, settle_finished_turn
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
@@ -1507,9 +1508,10 @@ async def _get_turn_cost_impl(
     or ``continue_turn``. Pages ``span.model_request_end`` events at or after
     ``turn_started_at`` and folds each into
     ``Decimal(str(cost_of(event.model_usage, pricing))).quantize(Decimal("0.000001"))``,
-    summed. The boundary event itself (``turn_event_id``) is never folded in,
-    even if it were ever echoed back by this filtered listing. The calls of copies and
-    subagents Claude ran since then are in their own threads: added at each thread's model.
+    summed, with the web searches since then. The boundary event itself (``turn_event_id``)
+    is never folded in, even if it were ever echoed back by this filtered listing. What
+    copies and subagents Claude ran since then used is in their own threads: added at each
+    thread's model. ``event_count`` counts the model requests.
 
     Returns ``{"cost_usd": <str(Decimal) or None>, "event_count": <int>}``.
     ``cost_usd`` is serialised as a string, never a float — a float
@@ -1539,11 +1541,12 @@ async def _get_turn_cost_impl(
 
     total = Decimal("0")
     event_count = 0
+    searched: set[str] = set()
     page: str | None = None
     for _ in range(_MAX_EVENT_PAGES):
         list_kwargs: dict[str, Any] = {
             "created_at_gte": turn_started_at,
-            "types": ["span.model_request_end"],
+            "types": list(BILLED_EVENTS),
             "order": "asc",
         }
         if page is not None:
@@ -1554,6 +1557,8 @@ async def _get_turn_cost_impl(
         for event in cursor.data:
             if event.id == turn_event_id:
                 continue
+            if web_search_call(event, searched) is not None:
+                total += AGENT_WEB_SEARCH_USD
             if event.type != "span.model_request_end":
                 continue
             event_count += 1
@@ -1576,8 +1581,8 @@ async def _get_turn_cost_impl(
             runtime.client, handle, since, scope=mcp_scope(auth)
         ):
             event_count += len(spend.calls)
-            priced = priced and spend.calls_usd is not None
-            total += spend.calls_usd or 0
+            priced = priced and spend.usd is not None
+            total += spend.usd or 0
 
     return {
         "cost_usd": str(total) if priced else None,
@@ -2856,7 +2861,8 @@ def register_agent_chat_tools(
         turn_started_at: str,
         turn_event_id: str,
     ) -> dict[str, object]:
-        """Return a turn's raw provider cost, before markup.
+        """Return a turn's raw provider cost, before markup, with its searches and the copies
+        of itself it ran.
 
         Pass the ``turn_started_at``/``turn_event_id`` returned by
         ``start_turn`` or ``continue_turn``. It sums the turns started since
@@ -2865,7 +2871,7 @@ def register_agent_chat_tools(
         not on every poll. Returns ``{"cost_usd": "<decimal string>" | None,
         "event_count": <int>}``, with ``"estimated": true`` when part of it
         is an estimate of a request not measured yet. ``cost_usd`` is
-        ``None`` when the session's model has no pricing row (never zero —
+        ``None`` when a model it used has no pricing row (never zero —
         zero would falsely claim the turn was free). This figure is NOT expected
         to equal the team ledger's debit for the same turn: the ledger applies
         ``settings.billing.markup`` on top of it.

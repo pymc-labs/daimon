@@ -693,7 +693,7 @@ async def test_public_turn_cost_keeps_decimal_fold_filters_and_explicit_page_loo
         await before.beta.sessions.retrieve("session")
         query: dict[str, Any] = {
             "created_at_gte": started,
-            "types": ["span.model_request_end"],
+            "types": ["span.model_request_end", "agent.tool_use", "agent.tool_result"],
             "order": "asc",
         }
         await before.beta.sessions.events.list("session", **query)
