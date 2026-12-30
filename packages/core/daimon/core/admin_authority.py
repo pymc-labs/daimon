@@ -118,15 +118,18 @@ class AuthorityCache:
             del self._in_flight[key]
 
 
-async def resolve_authority(
+async def attested_authority(
     sessionmaker: async_sessionmaker[AsyncSession],
     settings: Settings,
     *,
     tenant_id: uuid.UUID,
     platform_user_id: str,
     cache: AuthorityCache | None = None,
-) -> AdminAuthority:
-    """Attest the selected registered tenant's user; unsupported/unknown fails closed."""
+) -> AdminAuthority | None:
+    """Attest the selected registered tenant's user; unsupported/unknown fails closed.
+
+    None when the platform could not answer, so a caller that may try again can tell that
+    from a refusal."""
     async with sessionmaker() as session:
         tenant = await get_tenant(session, tenant_id)
     if tenant is None or tenant.archived_at is not None or not platform_user_id:
@@ -144,7 +147,7 @@ async def resolve_authority(
     except Exception:
         # This is an authorization boundary: malformed responses, unavailable
         # credentials and platform outages must never become admin evidence.
-        return AdminAuthority()
+        return None
     if attestation is None:
         return AdminAuthority()
     async with sessionmaker() as session:
@@ -161,6 +164,25 @@ async def resolve_authority(
         daimon_admin=admin,
         role_ids=attestation.role_ids,
     )
+
+
+async def resolve_authority(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    *,
+    tenant_id: uuid.UUID,
+    platform_user_id: str,
+    cache: AuthorityCache | None = None,
+) -> AdminAuthority:
+    """`attested_authority`, with no authority where the platform could not answer."""
+    found = await attested_authority(
+        sessionmaker,
+        settings,
+        tenant_id=tenant_id,
+        platform_user_id=platform_user_id,
+        cache=cache,
+    )
+    return AdminAuthority() if found is None else found
 
 
 async def _attest(

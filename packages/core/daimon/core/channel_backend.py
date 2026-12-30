@@ -165,17 +165,27 @@ async def agent_native_provider(
     Looked up by the saved id, then by name, since a routine's saved id can predate
     a recreate; a friendly name only ever refuses here, it never authorizes.
     """
+    provider, _ = await agent_native_choice(
+        session, tenant_id=tenant_id, agent_id=agent_id, agent_name=agent_name
+    )
+    return provider
+
+
+async def agent_native_choice(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str, agent_name: str
+) -> tuple[Provider | None, AgentBackendRevision | None]:
+    """Return the provider and its saved row, if the ID lookup found that row."""
     preference = await agent_backends.current(
         session, tenant_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
     )
     if preference is not None:
-        return preference.backend if preference.backend != DEFAULT_BACKEND else None
+        return (preference.backend if preference.backend != DEFAULT_BACKEND else None), preference
     for provider in PROVIDERS:
         if provider != DEFAULT_BACKEND and await agent_backends.has_backend_preference_by_name(
             session, tenant_id=tenant_id, agent_name=agent_name, backend=provider
         ):
-            return provider
-    return None
+            return provider, None
+    return None, None
 
 
 @dataclass(frozen=True)
