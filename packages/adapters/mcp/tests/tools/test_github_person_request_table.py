@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
+import asyncpg
 import pytest
 from daimon.adapters.mcp.tools.github_request_delivery import _discord_card, _slack_blocks
 from daimon.adapters.mcp.tools.github_requests import (
@@ -351,7 +352,7 @@ async def test_on_request_table_through_tool(
             required_ability="write",
             remaining_work="Continue the task",
         )
-    assert result.status == expected_status
+    assert result.status == ("no_admin" if waits_for == "admin" and not admin else expected_status)
     if case in ("no_tie", "broken"):
         assert (
             result.message
@@ -363,8 +364,8 @@ async def test_on_request_table_through_tool(
         )
     if case == "refused":
         assert "doesn't have the access" in result.message
-    if case in ("missing", "ungranted", "uncovered", "unknown") and not admin:
-        assert result.message == "I've asked an admin."
+    if waits_for == "admin" and not admin:
+        assert "No admin can see this channel" in result.message
     async with committing_sessionmaker() as session:
         rows = await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
         if prior_id is not None:
@@ -644,16 +645,16 @@ async def test_current_limit_and_own_answer_win_after_reach_was_started(
     )
     engine = committing_sessionmaker.kw["bind"]
     waiting = asyncio.Event()
-    epoch_key = f"github-person:{tenant.id}:{agent_id}"
+    grant_key = f"github-tenant-grants:{tenant.id}"
 
-    def saw_epoch_lock(
+    def saw_grants_lock(
         connection: object,
         cursor: object,
         statement: str,
         parameters: object,
         *args: object,
     ) -> None:
-        if "pg_advisory_xact_lock" in statement and epoch_key in str(parameters):
+        if "pg_advisory_xact_lock" in statement and grant_key in str(parameters):
             waiting.set()
 
     async with discord_turn_origin(
@@ -662,9 +663,10 @@ async def test_current_limit_and_own_answer_win_after_reach_was_started(
         async with committing_sessionmaker.begin() as holder:
             await holder.execute(
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-                {"key": epoch_key},
+                {"key": grant_key},
             )
-            event.listen(engine.sync_engine, "before_cursor_execute", saw_epoch_lock)
+            writer_pid = int(await holder.scalar(text("SELECT pg_backend_pid()")))
+            event.listen(engine.sync_engine, "before_cursor_execute", saw_grants_lock)
             try:
                 running = asyncio.create_task(
                     request_github_access_impl(
@@ -676,8 +678,23 @@ async def test_current_limit_and_own_answer_win_after_reach_was_started(
                         remaining_work="Continue the task",
                     )
                 )
-                async with hang_limit("request to reach the epoch lock"):
+                async with hang_limit("request to wait on the grants lock"):
                     await waiting.wait()
+                    watcher = await asyncpg.connect(
+                        dsn=engine.url.set(drivername="postgresql").render_as_string(
+                            hide_password=False
+                        )
+                    )
+                    try:
+                        while not await watcher.fetchval(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE "
+                            "$1::integer = ANY(pg_blocking_pids(pid)) AND "
+                            "query LIKE '%pg_advisory_xact_lock%')",
+                            writer_pid,
+                        ):
+                            assert not running.done()
+                    finally:
+                        await watcher.close()
                 if changed == "workspace_limit":
                     await holder.execute(
                         text(
@@ -703,9 +720,9 @@ async def test_current_limit_and_own_answer_win_after_reach_was_started(
                         {"tenant_id": tenant.id, "account_id": account.id},
                     )
             finally:
-                event.remove(engine.sync_engine, "before_cursor_execute", saw_epoch_lock)
+                event.remove(engine.sync_engine, "before_cursor_execute", saw_grants_lock)
         result = await running
-    assert result.status == expected_status
+    assert result.status == ("no_admin" if expected_wait == "admin" else expected_status)
     async with committing_sessionmaker() as session:
         rows = await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
     if expected_wait is None:
@@ -900,3 +917,115 @@ async def test_decision_snapshot_never_mixes_states_or_old_identity(
         async with committing_sessionmaker() as session:
             rows = await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
         assert all(row.waits_for is None for row in rows)
+
+
+async def test_two_first_person_requests_wait_then_share_one_row(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """The second tool call sees the first insertion after the grants lock releases."""
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        account = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, tenant=tenant, account=account, platform="discord", external_id="person"
+        )
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+    engine = committing_sessionmaker.kw["bind"]
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    second_pid: asyncio.Future[int] = loop.create_future()
+    lock_calls = 0
+
+    class PausedGrantSession(AsyncSession):
+        async def execute(  # type: ignore[override]
+            self, statement: Any, params: Any = None, **kwargs: Any
+        ) -> Any:
+            nonlocal lock_calls
+            key = params.get("key") if isinstance(params, dict) else None
+            if key == f"github-tenant-grants:{tenant.id}" and lock_calls < 2:
+                lock_calls += 1
+                if lock_calls == 2:
+                    second_pid.set_result(
+                        int(await super().scalar(text("SELECT pg_backend_pid()")))
+                    )
+                result = await super().execute(statement, params, **kwargs)
+                if lock_calls == 1:
+                    entered.set()
+                    await release.wait()
+                return result
+            return await super().execute(statement, params, **kwargs)
+
+    sessions = async_sessionmaker(engine, class_=PausedGrantSession, expire_on_commit=False)
+    runtime = SimpleNamespace(session_factory=sessions, settings=_settings(), fernet=None)
+    auth = auth_identity(
+        account.id,
+        tenant.id,
+        role=Role.USER,
+        platform="discord",
+        platform_user_id="person",
+        external_id=tenant.external_id,
+        chat_session_id="test-session",
+    )
+    async with discord_turn_origin(
+        committing_sessionmaker, tenant, account, responder_ma_agent_id="agent"
+    ) as origin:
+
+        async def ask() -> Any:
+            return await request_github_access_impl(
+                runtime,  # type: ignore[arg-type]
+                auth,
+                origin_context_id=str(origin.id),
+                repo_name="sample/repo",
+                required_ability="write",
+                remaining_work="Continue the task",
+            )
+
+        first = asyncio.create_task(ask())
+        second: asyncio.Task[Any] | None = None
+        try:
+            async with hang_limit("first request to hold the grants lock"):
+                gate = asyncio.create_task(entered.wait())
+                try:
+                    done, _ = await asyncio.wait({gate, first}, return_when=asyncio.FIRST_COMPLETED)
+                    if first in done:
+                        raise AssertionError(f"first request ended before the lock: {await first}")
+                finally:
+                    gate.cancel()
+                    await asyncio.gather(gate, return_exceptions=True)
+            second = asyncio.create_task(ask())
+            watcher = await asyncpg.connect(
+                dsn=engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+            )
+            try:
+                async with hang_limit("second request to wait for the first grants lock"):
+                    pid = await second_pid
+                    while not await watcher.fetchval(
+                        "SELECT cardinality(pg_blocking_pids($1::integer)) > 0", pid
+                    ):
+                        assert not second.done()
+            finally:
+                await watcher.close()
+            release.set()
+            answers = await asyncio.gather(first, second)
+        finally:
+            release.set()
+            first.cancel()
+            if second is not None:
+                second.cancel()
+            await asyncio.gather(
+                first, *(() if second is None else (second,)), return_exceptions=True
+            )
+    assert all(answer.status == "waiting" for answer in answers)
+    async with committing_sessionmaker() as session:
+        rows = await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
+    assert len(rows) == 1
+    assert {answer.request_id for answer in answers} == {rows[0].id}

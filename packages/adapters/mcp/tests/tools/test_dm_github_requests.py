@@ -35,11 +35,17 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import github_access, github_app_installations
 from daimon.core.stores.domain import FeatureTarget, TurnOriginRow
 from daimon.core.stores.feature_values import set_feature_value
-from daimon.core.stores.github_access_requests import list_asker_requests, lookup_request
+from daimon.core.stores.github_access_requests import (
+    list_asker_requests,
+    lookup_request,
+    request_access,
+)
 from daimon.core.stores.github_links import save_verified_link
 from daimon.core.stores.github_person_identity import pair
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
+from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import (
+    make_account,
     make_broken_github_sign_in,
     make_github_account_access,
     make_github_repo_facts,
@@ -163,6 +169,137 @@ async def person_mode(dm: Dm) -> None:
             session, tenant_id=dm.auth.tenant_id, target=FeatureTarget("workspace"),
             key="github_user_access", value="on", set_by=None, surface="cli",
         )  # fmt: skip
+
+
+async def _on_admin_wait(dm: Dm, *, room: bool = False) -> None:
+    await person_mode(dm)
+    await link(dm)
+    if room:
+        async with dm.runtime.session_factory.begin() as session:
+            await session.execute(
+                text("UPDATE turn_origins SET thread_id = '555' WHERE id = :id"),
+                {"id": dm.origin.id},
+            )
+
+
+async def _room_with_visible_admin(dm: Dm, chat: Any) -> None:
+    await _on_admin_wait(dm, room=True)
+    chat.type = 11
+    chat.guild_roles = [
+        {
+            "id": "111",
+            "name": "@everyone",
+            "permissions": "1024",
+            "position": 0,
+            "color": 0,
+            "hoist": False,
+            "managed": False,
+            "mentionable": False,
+            "flags": 0,
+        }
+    ]
+    async with dm.runtime.session_factory.begin() as session:
+        tenant = await get_tenant(session, dm.auth.tenant_id)
+        assert tenant is not None
+        admin_account = await make_account(session, tenant=tenant)
+        await session.execute(
+            text("UPDATE accounts SET role = 'admin' WHERE id = :id"), {"id": admin_account.id}
+        )
+        await make_platform_principal(
+            session, platform="discord", external_id="88", tenant=tenant,
+            account=admin_account,
+        )  # fmt: skip
+
+
+@pytest.mark.parametrize("room", [False, True])
+async def test_on_admin_wait_without_a_notified_admin_uses_its_card_words(
+    person_dm: Dm, room: bool
+) -> None:
+    dm = person_dm
+    await _on_admin_wait(dm, room=room)
+    result = await dm.ask()
+    assert result.status == "no_admin"
+    assert "I've asked an admin" not in result.message
+    assert ("No admin can see" if room else "I haven't asked an admin") in result.message
+
+
+async def test_on_room_admin_mention_cap_does_not_claim_an_admin_was_asked(
+    person_dm: Dm, chat: Any
+) -> None:
+    dm = person_dm
+    await _room_with_visible_admin(dm, chat)
+    async with dm.runtime.session_factory.begin() as session:
+        tenant = await get_tenant(session, dm.auth.tenant_id)
+        assert tenant is not None
+        for number in range(3):
+            prior_asker = await make_account(session, tenant=tenant)
+            prior = await request_access(
+                session, tenant_id=dm.auth.tenant_id, requester_account_id=prior_asker.id,
+                requester_platform_user_id=str(100 + number), platform="discord",
+                parent_channel_id=dm.origin.parent_channel_id, thread_id="555",
+                agent_id=uuid.uuid4(), ma_agent_id=f"prior-{number}", agent_name="Helper",
+                repo_name=f"acme/prior-{number}", requested_work="Continue task", is_admin=False,
+            )  # fmt: skip
+            await session.execute(
+                text("UPDATE github_access_requests SET admin_notified_at = now() WHERE id = :id"),
+                {"id": prior.id},
+            )
+    result = await dm.ask()
+    assert result.status == "no_admin"
+    assert "I've asked an admin" not in result.message
+    assert "recent" in result.message.lower() or "already" in result.message.lower()
+
+
+async def test_on_room_failed_admin_card_does_not_claim_an_admin_was_asked(
+    person_dm: Dm, chat: Any
+) -> None:
+    dm = person_dm
+    await _room_with_visible_admin(dm, chat)
+    chat.fail_posts = 1
+    result = await dm.ask()
+    assert chat.fail_posts == 0
+    assert result.status == "no_admin"
+    assert result.message == "No admin is available. Ask an admin to run /github."
+
+
+@pytest.mark.parametrize("room", [False, True])
+async def test_on_admin_gets_approval_card_and_failed_post_fallback(
+    person_dm: Dm, chat: Any, room: bool
+) -> None:
+    dm = person_dm
+    await _on_admin_wait(dm, room=room)
+    admin(dm)
+    first = await dm.ask()
+    assert first.status == "waiting"
+    if room:
+        assert "couldn't show you the GitHub card" in first.message
+    else:
+        assert first.message == "" and "Connect and add" in json.dumps(dm.cards)
+    chat.member = 10007
+    second = await dm.ask("acme/other")
+    assert "couldn't show you the GitHub card" in second.message
+
+
+async def test_on_dm_admin_wait_daily_cap_and_confirmation_reask(person_dm: Dm) -> None:
+    dm = person_dm
+    await _on_admin_wait(dm)
+    for number in range(3):
+        await dm.ask(f"acme/repo-{number}")
+    assert (
+        await dm.ask()
+    ).message == "That is all your GitHub requests for today. No admin was asked."
+
+    async with dm.runtime.session_factory.begin() as session:
+        await session.execute(
+            text(
+                "UPDATE github_access_requests SET status = 'waiting_github' WHERE thread_id = :thread AND status = 'open'"
+            ),
+            {"thread": dm.origin.thread_id},
+        )
+    cards = dict(dm.cards)
+    result = await dm.ask("acme/repo-2")
+    assert result.message == "The card here still waits for you to confirm on GitHub."
+    assert dm.cards == cards
 
 
 @pytest.mark.parametrize(

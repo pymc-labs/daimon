@@ -7,54 +7,35 @@ import uuid
 
 import asyncpg
 import pytest
-from daimon.core._models import Account, GitHubAccessRequest, Tenant
-from daimon.core.features.staged import github_person_mode
+from daimon.core._models import Account, Tenant
 from daimon.core.github_panel import safe_github_error
 from daimon.core.github_request_decisions import RETRY_TEXT, approve_connected
+from daimon.core.stores import github_access, github_app_installations
 from daimon.core.stores.domain import FeatureTarget
-from daimon.core.stores.feature_values import lock_tenant, set_feature_value
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access_requests import (
     get_request,
-    ready_and_continue,
     request_access,
 )
+from daimon.core.stores.github_linked_request_outcomes import commit_linked_request
 from daimon.core.stores.github_lock_order import acquire_github_locks
+from daimon.core.stores.github_person_identity import pair, resolve
 from daimon.core.stores.task_continuations import get_continuation
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
 from daimon.testing.hang_limit import hang_limit
-from sqlalchemy import select, text, update
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy import text, update
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 
 @pytest.mark.asyncio
-async def test_sign_in_off_selection_cannot_close_admin_wait_after_switch_goes_on(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
+async def test_sign_in_decides_after_the_grant_writer_commits(
+    db_committing_engine: AsyncEngine, db_clean: None
 ) -> None:
-    async with committing_sessionmaker.begin() as session:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions.begin() as session:
         tenant = await make_tenant(session, platform="discord")
-        account = await make_account(session, tenant=tenant)
+        asker = await make_account(session, tenant=tenant)
         agent_id = uuid.uuid4()
-        request = await request_access(
-            session,
-            tenant_id=tenant.id,
-            requester_account_id=account.id,
-            requester_platform_user_id="person",
-            platform="discord",
-            parent_channel_id="room",
-            thread_id="thread",
-            agent_id=agent_id,
-            ma_agent_id="agent",
-            agent_name="Helper",
-            repo_name="sample/repo",
-            requested_work="Continue the task",
-            required_ability="write",
-            is_admin=False,
-        )
-    # This first transaction is the sign-in's selection, before it prepares access.
-    async with committing_sessionmaker() as session:
-        assert await github_person_mode(session, tenant.id, agent_id) == "off"
-    # The switch changes while the sign-in is still preparing its continuation.
-    async with committing_sessionmaker.begin() as session:
         await set_feature_value(
             session,
             tenant_id=tenant.id,
@@ -64,69 +45,90 @@ async def test_sign_in_off_selection_cannot_close_admin_wait_after_switch_goes_o
             set_by=None,
             surface="cli",
         )
-    async with committing_sessionmaker.begin() as session:
-        assert not await ready_and_continue(
+        await pair(
             session,
             tenant_id=tenant.id,
-            request_id=request.id,
-            allowed_modes=frozenset(("off", "shadow")),
+            account_id=asker.id,
+            platform=None,
+            platform_user_id=None,
+            github_user_id=42,
+            login="person",
+            made_by=asker.id,
         )
-    async with committing_sessionmaker() as session:
-        current = await get_request(session, tenant_id=tenant.id, request_id=request.id)
-        assert current is not None and current.status == "open"
-        assert await get_continuation(session, idempotency_key=request.id) is None
-
-
-@pytest.mark.asyncio
-async def test_sign_in_request_row_does_not_wait_for_confirmation_workspace_row(
-    db_committing_engine: AsyncEngine,
-    db_clean: None,
-) -> None:
-    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-
-    async with sessions.begin() as session:
-        tenant = await make_tenant(session, platform="discord")
-        account = await make_account(session, tenant=tenant)
+        await github_app_installations.upsert(
+            session, installation_id=7001, account_login="sample", repo_full_names=["sample/repo"]
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=7001,
+            full_name="sample/repo",
+            installation_id=7001,
+        )
         request = await request_access(
             session,
             tenant_id=tenant.id,
-            requester_account_id=account.id,
+            requester_account_id=asker.id,
             requester_platform_user_id="person",
             platform="discord",
             parent_channel_id="room",
             thread_id="thread",
-            agent_id=uuid.uuid4(),
+            agent_id=agent_id,
             ma_agent_id="agent",
             agent_name="Helper",
             repo_name="sample/repo",
-            requested_work="Continue the task",
-            required_ability="write",
+            requested_work="Continue task",
             is_admin=False,
+            waits_for="person",
         )
-
-    async def sign_in() -> None:
-        async with sessions.begin() as session:
-            await session.execute(text("SET LOCAL lock_timeout = '2s'"))
-            locked = await acquire_github_locks(
-                session,
-                tenant_id=tenant.id,
-                request_query=select(GitHubAccessRequest).where(
-                    GitHubAccessRequest.id == request.id
-                ),
+        identity = await resolve(session, account_id=asker.id)
+    assert identity is not None
+    watcher = await asyncpg.connect(
+        dsn=db_committing_engine.url.set(drivername="postgresql").render_as_string(
+            hide_password=False
+        )
+    )
+    running: asyncio.Task[str] | None = None
+    try:
+        async with sessions.begin() as writer:
+            await acquire_github_locks(writer, tenant_id=tenant.id, workspace="share", grants=True)
+            writer_pid = int(await writer.scalar(text("SELECT pg_backend_pid()")))
+            running = asyncio.create_task(
+                commit_linked_request(
+                    sessions,
+                    tenant_id=tenant.id,
+                    account_id=asker.id,
+                    request=request,
+                    linked_identity=identity,
+                )
             )
-            assert len(locked.requests) == 1
-
-    async with sessions.begin() as confirmation:
-        await lock_tenant(confirmation, tenant.id)
-        sign_in_task = asyncio.create_task(sign_in())
-        try:
-            async with hang_limit("sign-in request lock without a workspace lock"):
-                await sign_in_task
-            assert await confirmation.get(GitHubAccessRequest, request.id, with_for_update=True)
-        except BaseException:
-            sign_in_task.cancel()
-            await asyncio.gather(sign_in_task, return_exceptions=True)
-            raise
+            async with hang_limit("sign-in to wait for the grant writer"):
+                while not await watcher.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE "
+                    "$1::integer = ANY(pg_blocking_pids(pid)) AND "
+                    "query LIKE '%pg_advisory_xact_lock%')",
+                    writer_pid,
+                ):
+                    assert not running.done()
+            await github_access.stage_grant(
+                writer,
+                tenant_id=tenant.id,
+                agent_id=agent_id,
+                repo_id=7001,
+                baseline_access="none",
+                ceiling_access="write",
+                granted_by_account_id=None,
+            )
+        assert await running == "checking", "the newly granted repo has no held person answer"
+    finally:
+        await watcher.close()
+        if running is not None:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+    async with sessions() as session:
+        saved = await get_request(session, tenant_id=tenant.id, request_id=request.id)
+        assert saved is not None and saved.status == "open"
+        assert await get_continuation(session, idempotency_key=request.id) is None
 
 
 @pytest.mark.asyncio

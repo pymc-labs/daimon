@@ -23,6 +23,7 @@ from daimon.core.stores.github_access import (
     read_person_request_facts_in_session,
 )
 from daimon.core.stores.github_access_requests import (
+    AccessRequest,
     grant_wake_key,
     is_person_wait,
     ready_and_continue,
@@ -125,7 +126,9 @@ async def _go_on_with_grant(session: AsyncSession, request: GitHubAccessRequest)
         )
 
 
-async def go_on_with_granted_dms(session: AsyncSession) -> int:
+async def go_on_with_granted_dms(
+    session: AsyncSession, *, needs_fetch: list[AccessRequest] | None = None
+) -> int:
     """Go on with each request in a direct message whose repo an admin has added since.
 
     No admin is asked there, so none answers its card: they add the repo in the server. This
@@ -190,6 +193,16 @@ async def go_on_with_granted_dms(session: AsyncSession) -> int:
                     grant_ceiling=facts.grant.ceiling_access if facts.grant else "write",
                     own_level=facts.own_level,
                 )
+                if outcome == "person_wait" and facts.person == "unsettled":
+                    if needs_fetch is not None:
+                        needs_fetch.append(AccessRequest.model_validate(request))
+                    continue
+                if outcome in ("refused", "limit"):
+                    request.status = "cancelled"
+                    request.updated_at = datetime.now(UTC)
+                    request.dm_settled_outcome = outcome
+                    count += 1
+                    continue
                 if outcome != "ready":
                     continue
             request.approved_by_account_id = by

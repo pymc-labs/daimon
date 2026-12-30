@@ -16,7 +16,7 @@ from daimon.core.stores.github_access import (
 from daimon.core.stores.github_access_requests import AccessRequest, ready_and_continue
 from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.github_person_identity import GitHubIdentity
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 LinkedOutcome = Literal["resumed", "checking", "no_access", "ask_again", "gone"]
@@ -32,7 +32,6 @@ async def commit_linked_request(
 ) -> LinkedOutcome:
     """Return one committed outcome after reading all decision facts under the locks."""
     async with sessionmaker.begin() as session:
-        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
         await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
         locked = await acquire_github_locks(
             session,
@@ -45,8 +44,7 @@ async def commit_linked_request(
         row = locked.requests[0] if locked.requests else None
         if row is None or row.status not in ("open", "waiting_github"):
             return "gone"
-        # This transaction reads the decision facts in one repeatable snapshot
-        # and holds the switch and grants through its commit.
+        # The grants and workspace locks hold the decision facts through commit.
         if row.waits_for == "person":
             facts = await read_person_request_facts_in_session(
                 session,

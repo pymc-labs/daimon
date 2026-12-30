@@ -9,12 +9,14 @@ from typing import Any
 from daimon.adapters.discord.agent_setup.github_card_ui import github_card
 from daimon.adapters.discord.agent_setup.github_connect_card import connect_card
 from daimon.adapters.discord.card import card_edit, card_rows, card_view, notice_card
-from daimon.adapters.discord.checks import is_member_guild_admin
+from daimon.adapters.discord.checks import PressRefused, card_presser, is_member_guild_admin
+from daimon.adapters.discord.names import server_name
 from daimon.adapters.discord.press import tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.access_policy import DM_SCOPE_PREFIX, real_thread_id
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
+from daimon.core.dm_access import private_chat_over
 from daimon.core.github_connect_cards import CONNECT_GITHUB_EMOJI, resolve_connect_card
 from daimon.core.github_panel import safe_github_error, sync_connect_admin
 from daimon.core.github_request_decisions import (
@@ -28,6 +30,7 @@ from daimon.core.github_request_decisions import (
 )
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.operation_policy import TargetFacts, decide_operation
+from daimon.core.stores.direct_messages import get_conversation
 from daimon.core.stores.github_access import list_authorized_repos
 from daimon.core.stores.github_access_requests import (
     PERSON_WAIT_ERROR,
@@ -41,7 +44,10 @@ from daimon.core.stores.github_access_requests import (
 from daimon.core.stores.github_app_installations import get as get_app_installation
 from daimon.core.stores.github_installation_coverage import installation_covers_repo
 from daimon.core.stores.github_personal_links import mint_link
-from daimon.core.stores.identity import find_platform_principal
+from daimon.core.stores.identity import (
+    find_platform_principal,
+    list_platform_principals_for_account,
+)
 from daimon.core.stores.tenants import get_tenant
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -163,25 +169,76 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
             account_id = uuid.UUID(custom_id.removeprefix("github_person_link:"))
         except ValueError:
             account_id = None
-        if account_id is None or interaction.guild_id is None:
+        if account_id is None:
             await interaction.response.send_message(
                 view=notice_card("This link is unavailable."), ephemeral=True
             )
             return True
-        tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(interaction.guild_id))
+        tenant_id = (
+            derive_tenant_uuid(platform="discord", workspace_id=str(interaction.guild_id))
+            if interaction.guild_id is not None
+            else None
+        )
         async with runtime.sessionmaker() as session:
-            principal = await find_platform_principal(
-                session,
-                tenant_id=tenant_id,
-                platform="discord",
-                external_id=str(interaction.user.id),
+            if tenant_id is None:
+                principals = await list_platform_principals_for_account(
+                    session, account_id=account_id
+                )
+                bound = [
+                    row
+                    for row in principals
+                    if row.platform == "discord" and row.external_id == str(interaction.user.id)
+                ]
+                if len(bound) == 1:
+                    tenant_id = bound[0].tenant_id
+            principal = (
+                await find_platform_principal(
+                    session,
+                    tenant_id=tenant_id,
+                    platform="discord",
+                    external_id=str(interaction.user.id),
+                )
+                if tenant_id is not None
+                else None
             )
         root = runtime.settings.mcp.app_root_url
-        if principal is None or principal.account_id != account_id or root is None:
+        if (
+            tenant_id is None
+            or principal is None
+            or principal.account_id != account_id
+            or root is None
+        ):
             await interaction.response.send_message(
                 view=notice_card("This link is unavailable."), ephemeral=True
             )
             return True
+        if interaction.guild_id is None:
+            try:
+                await card_presser(interaction, runtime, tenant_id)
+            except PressRefused as refused:
+                await tell_presser(interaction, str(refused))
+                return True
+            async with runtime.sessionmaker() as session:
+                conversation = await get_conversation(
+                    session,
+                    platform="discord",
+                    route_key=str(interaction.channel_id),
+                    external_user_id=str(interaction.user.id),
+                )
+                over = (
+                    "This private chat is over. Ask again in your direct message."
+                    if conversation is None or conversation.account_id != account_id
+                    else await private_chat_over(
+                        session,
+                        tenant_id=tenant_id,
+                        account_id=account_id,
+                        platform="discord",
+                        scope_id=conversation.scope_id,
+                    )
+                )
+            if over is not None:
+                await tell_presser(interaction, over)
+                return True
         async with runtime.sessionmaker.begin() as session:
             url = await mint_link(
                 session,
@@ -191,6 +248,25 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
                 platform_user_id=str(interaction.user.id),
                 root_url=str(root),
             )
+        if interaction.guild_id is None:
+            async with runtime.sessionmaker() as session:
+                tenant = await get_tenant(session, tenant_id)
+            name = server_name(interaction.client, tenant.external_id) if tenant else None
+            await tell_presser(
+                interaction,
+                f"Server: {name or 'your server'}\nLink GitHub.",
+                card=github_card(
+                    "Link GitHub.",
+                    controls=card_rows(
+                        [
+                            discord.ui.Button(
+                                label="Link GitHub", style=discord.ButtonStyle.link, url=url
+                            )
+                        ]
+                    ),
+                ),
+            )
+            return True
         await interaction.response.send_message(
             view=github_card(
                 "Link GitHub.",

@@ -13,6 +13,7 @@ from daimon.adapters.mcp.tools.discord._client import rest_client
 from daimon.adapters.mcp.tools.slack._client import slack_web_client
 from daimon.core.access_policy import DM_SCOPE_PREFIX, real_channel_id, real_thread_id
 from daimon.core.authz import Place
+from daimon.core.github_person_decisions import settled_card_text
 from daimon.core.github_request_cards import RequestCard, dm_card_parts, slack_mrkdwn_escape
 from daimon.core.outbound.mentions import untag
 from daimon.core.outbound.opt_out import opt_out_names, tag_opt_outs
@@ -93,7 +94,7 @@ def _discord_card(
 def person_denial_card() -> RequestCard:
     """The known denial, with no repository name or saved request."""
     return RequestCard(
-        "This GitHub account doesn't have access to what this request needs.",
+        settled_card_text("refused"),
         "Use another GitHub account",
         (),
     )

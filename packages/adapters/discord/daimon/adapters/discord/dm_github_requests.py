@@ -25,6 +25,7 @@ from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.dm_access import private_chat_over
 from daimon.core.github_connect_cards import resolve_connect_card
 from daimon.core.github_panel import safe_github_error, sync_connect_admin
+from daimon.core.github_person_decisions import settled_card_text
 from daimon.core.github_request_cards import dm_card_parts, requester_card
 from daimon.core.github_request_decisions import (
     ConnectOrigin,
@@ -49,7 +50,7 @@ from daimon.core.stores.tenants import get_tenant
 
 import discord
 
-__all__ = ["press_in_dm", "show_connected", "show_expired", "show_ready"]
+__all__ = ["press_in_dm", "show_connected", "show_expired", "show_ready", "show_settled"]
 
 EXPIRED: Final = "Stopped waiting for GitHub access. Ask again any time."
 _OVER: Final = "This request is over. Ask again any time."
@@ -243,6 +244,36 @@ async def show_expired(
             await message.edit(**card_edit(view), allowed_mentions=_NONE)
     except (discord.NotFound, discord.Forbidden):
         pass  # The card is gone, and nothing else is posted for it.
+    except discord.HTTPException:
+        return False
+    return True
+
+
+async def show_settled(
+    client: discord.Client, runtime: DiscordRuntime, request: AccessRequest
+) -> bool:
+    """Replace a DM's admin-step card with the committed personal outcome."""
+    message, server = await _posted(client, runtime, request)
+    if message is None or request.dm_settled_outcome is None:
+        return message is None
+    text = settled_card_text("refused" if request.dm_settled_outcome == "refused" else "limit")
+    buttons = (
+        (
+            Button(
+                label="Use another GitHub account",
+                custom_id=f"github_person_link:{request.requester_account_id}",
+            ),
+        )
+        if request.dm_settled_outcome == "refused"
+        else ()
+    )
+    try:
+        await message.edit(
+            **card_edit(_card(request, text, server=server, buttons=buttons)),
+            allowed_mentions=_NONE,
+        )
+    except (discord.NotFound, discord.Forbidden):
+        return True
     except discord.HTTPException:
         return False
     return True

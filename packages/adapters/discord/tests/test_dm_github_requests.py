@@ -10,23 +10,30 @@ import json
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock
 
 import discord
 import pytest
 from cryptography.fernet import Fernet, MultiFernet
+from daimon.adapters.discord.agent_setup.github_card_ui import github_card
 from daimon.adapters.discord.agent_setup.github_requests import handle_request_card
 from daimon.adapters.discord.card import card_rows, card_view
+from daimon.adapters.discord.dm_github_requests import show_settled
 from daimon.core.config import CryptoSettings, GithubAppSettings
 from daimon.core.discord_card import component_text
 from daimon.core.github_connect_delivery import poll_once
-from daimon.core.github_request_expiry import poll_expired_requests_once
+from daimon.core.github_request_expiry import (
+    poll_expired_requests_once,
+    poll_settled_dm_requests_once,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import Membership
 from daimon.core.stores import github_access, github_app_installations
 from daimon.core.stores.accounts import set_role
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import FeatureTarget, Role
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access_requests import (
     AccessRequest,
     lookup_request,
@@ -40,8 +47,13 @@ from daimon.core.stores.github_request_actions import (
     go_on_with_granted_dms,
 )
 from daimon.testing.connect_contract import AGENT, ANSWER
-from daimon.testing.factories import make_tenant, make_tenant_github_repo
-from pydantic import SecretStr
+from daimon.testing.factories import (
+    make_github_account_access,
+    make_github_repo_facts,
+    make_tenant,
+    make_tenant_github_repo,
+)
+from pydantic import HttpUrl, SecretStr
 from sqlalchemy import text
 
 from .test_own_dm_cards import (
@@ -59,6 +71,30 @@ from .test_own_dm_cards import (
 from .test_own_dm_cards import dm as dm
 
 SITE = "acme/site"
+
+
+@pytest.mark.parametrize("presser", [MAYA, OTHER])
+async def test_personal_denial_recovery_button_in_direct_message(dm: Dm, presser: int) -> None:
+    settings = dm.bot.runtime.settings
+    dm.bot.runtime = replace(
+        dm.bot.runtime,
+        settings=settings.model_copy(
+            update={
+                "mcp": settings.mcp.model_copy(update={"app_root_url": HttpUrl("https://mcp.test")})
+            }
+        ),
+    )
+    view = github_card("Use another GitHub account.")
+    interaction = dm.interaction(presser, view)
+    interaction.data = {"custom_id": f"github_person_link:{dm.chat.account_id}"}
+    assert await handle_request_card(interaction, dm.bot.runtime)
+    shown = "\n".join(dm.edits)
+    if presser == MAYA:
+        assert "Server: Acme" in shown and "Link GitHub" in shown
+    else:
+        assert "Link GitHub" not in shown
+
+
 ADDED = "✓ Added. helper is continuing."
 READY = "✓ GitHub access is ready. helper is continuing."
 STOPPED = "Stopped waiting for GitHub access. Ask again any time."
@@ -330,6 +366,101 @@ async def test_a_member_whose_repo_an_admin_added_in_the_server_goes_on(dm: Dm) 
         assert await go_on_with_granted_dms(session) == 0, "and only once"
     assert await chat.goes_on() == [ANSWER]
     assert READY in chat.text and not chat.buttons and not chat.posted, chat.text
+
+
+@pytest.mark.parametrize(
+    ("own_level", "limit", "outcome", "word", "button"),
+    [
+        ("read", "write", "refused", "doesn't have access", "Use another GitHub account"),
+        ("write", "read", "limit", "team's limit", None),
+    ],
+)
+async def test_granted_dm_settles_person_outcome_on_its_card(
+    dm: Dm, own_level: str, limit: str, outcome: str, word: str, button: str | None
+) -> None:
+    chat = await ask(dm, admin=False)
+    await connect(dm, SITE)
+    async with dm.sessions.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=dm.tenant_id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        now = datetime.now(UTC)
+        await make_github_repo_facts(session, tenant_id=dm.tenant_id, repo_id=701, checked_at=now)
+        await make_github_account_access(
+            session,
+            tenant_id=dm.tenant_id,
+            account_id=chat.request.requester_account_id,
+            repo_id=701,
+            level=own_level,
+            checked_at=now,
+            github_user_id=2211,
+        )
+        if limit == "read":
+            await session.execute(
+                text("UPDATE tenant_github_repos SET max_access = 'read' WHERE repo_id = 701")
+            )
+        await github_access.stage_grant(
+            session,
+            tenant_id=dm.tenant_id,
+            agent_id=chat.request.agent_id,
+            repo_id=701,
+            baseline_access="none",
+            ceiling_access="write",
+            granted_by_account_id=dm.rooms.chats["admin"].account_id,
+        )
+    async with dm.sessions.begin() as session:
+        assert await go_on_with_granted_dms(session) == 1
+    saved = await chat.saved()
+    assert saved.status == "cancelled" and saved.dm_settled_outcome == outcome
+    assert (
+        await poll_settled_dm_requests_once(
+            dm.sessions,
+            platform="discord",
+            post=lambda request: show_settled(dm.bot, dm.bot.runtime, request),
+        )
+        == 1
+    )
+    assert word in chat.text and "Server: Acme" in chat.text
+    assert (button in chat.buttons) if button else not chat.buttons
+    assert "Cancel request" not in chat.buttons
+    assert not chat.posted
+
+
+async def test_granted_dm_without_a_held_person_answer_starts_a_fetch(dm: Dm) -> None:
+    chat = await ask(dm, admin=False)
+    original_card = (chat.text, dict(chat.buttons))
+    await connect(dm, SITE)
+    async with dm.sessions.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=dm.tenant_id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        await github_access.stage_grant(
+            session,
+            tenant_id=dm.tenant_id,
+            agent_id=chat.request.agent_id,
+            repo_id=701,
+            baseline_access="none",
+            ceiling_access="write",
+            granted_by_account_id=dm.rooms.chats["admin"].account_id,
+        )
+    needs_fetch: list[AccessRequest] = []
+    async with dm.sessions.begin() as session:
+        assert await go_on_with_granted_dms(session, needs_fetch=needs_fetch) == 0
+    assert [row.id for row in needs_fetch] == [chat.request.id]
+    assert (await chat.saved()).status == "open"
+    assert (chat.text, chat.buttons) == original_card
 
 
 async def test_linking_an_account_opens_from_the_card_and_the_link_can_be_renewed(dm: Dm) -> None:

@@ -100,10 +100,6 @@ class _PausedContinuationSession:
 
     async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
         sql = str(statement)
-        if self.pauses.pause_at == "before_snapshot" and sql.startswith(
-            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
-        ):
-            await self.pauses.pause()
         if (
             self.pauses.pause_at == "before_grants"
             and args
@@ -149,7 +145,7 @@ class _PausedContinuationSessions:
                 await self.pause()
 
 
-_EARLY_PAUSES = ("before_snapshot", "before_grants", "before_workspace", "during_workspace")
+_EARLY_PAUSES = ("before_grants", "before_workspace", "during_workspace")
 _LOCKED_PAUSES = ("before_request", "before_mode", "before_commit")
 _OFF_ONLY_PAUSES = ("before_repo_read", "before_continuation")
 _SIGN_IN_RACES = [("none", True, "before_workspace", None)] + [

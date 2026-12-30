@@ -1426,13 +1426,7 @@ class GitHubConnectFlow:
                     transaction_requester is None or transaction_requester.role is not Role.ADMIN
                 ):
                     return _error("Ask an admin to turn this on.", 403)
-                workspace_lock = (
-                    "no_key_update"
-                    if follow_id is not None
-                    else "share"
-                    if repos or working_choice != "keep"
-                    else "key_share"
-                )
+                workspace_lock = "no_key_update" if follow_id is not None else "share"
                 await acquire_github_locks(
                     session,
                     tenant_id=invitation.tenant_id,

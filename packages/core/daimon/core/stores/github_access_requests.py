@@ -34,7 +34,6 @@ _ACTIVE = ("open", "waiting_github")
 _REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 _LIFETIME = timedelta(days=7)
 PERSON_WAIT_ERROR = "This request isn't waiting for an admin."
-ContinueOutcome = Literal["ready", "mode_changed", "not_ready"]
 
 
 async def lock_request_mode(
@@ -92,6 +91,8 @@ class AccessRequest(BaseModel):
     admin_card_message_id: str | None = None
     resumed_at: datetime | None
     expiry_notice_sent_at: datetime | None = None
+    dm_settled_outcome: str | None = None
+    dm_settled_delivered_at: datetime | None = None
 
 
 class RequestDelivery(BaseModel):
@@ -534,43 +535,9 @@ async def ready_and_continue(
     tenant_id: uuid.UUID,
     request_id: uuid.UUID,
     now: datetime | None = None,
-    allowed_modes: frozenset[Literal["off", "shadow", "on"]] | None = None,
 ) -> bool:
     """Close one pending request and enqueue its remaining work atomically."""
-    return (
-        await ready_and_continue_outcome(
-            session,
-            tenant_id=tenant_id,
-            request_id=request_id,
-            now=now,
-            allowed_modes=allowed_modes,
-        )
-        == "ready"
-    )
-
-
-async def ready_and_continue_outcome(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    request_id: uuid.UUID,
-    now: datetime | None = None,
-    allowed_modes: frozenset[Literal["off", "shadow", "on"]] | None = None,
-) -> ContinueOutcome:
-    """Report the committed effect, including a switch that refused this continuation."""
     current = now or datetime.now(UTC)
-    current_mode = None
-    if allowed_modes is not None:
-        await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
-        agent_id = await session.scalar(
-            select(GitHubAccessRequest.agent_id).where(
-                GitHubAccessRequest.id == request_id,
-                GitHubAccessRequest.tenant_id == tenant_id,
-            )
-        )
-        if agent_id is None:
-            return "not_ready"
-        current_mode = await lock_request_mode(session, tenant_id=tenant_id, agent_id=agent_id)
     locked = await acquire_github_locks(
         session,
         tenant_id=tenant_id,
@@ -578,13 +545,11 @@ async def ready_and_continue_outcome(
     )
     row = locked.requests[0] if locked.requests else None
     if row is None or row.tenant_id != tenant_id or row.status not in _ACTIVE:
-        return "not_ready"
+        return False
     if row.expires_at <= current:
         row.status = "expired"
         row.updated_at = current
-        return "not_ready"
-    if allowed_modes is not None and current_mode not in allowed_modes:
-        return "mode_changed"
+        return False
     row.status = "ready"
     row.updated_at = current
     if row.requested_work:
@@ -604,7 +569,46 @@ async def ready_and_continue_outcome(
             requested_work=row.requested_work,
             available_at=current,
         )
-    return "ready"
+    return True
+
+
+async def pending_dm_settlements(session: AsyncSession, *, platform: str) -> list[uuid.UUID]:
+    """Workspaces with a committed DM outcome whose card still needs an update."""
+    rows = await session.scalars(
+        select(GitHubAccessRequest.tenant_id)
+        .where(
+            GitHubAccessRequest.platform == platform,
+            GitHubAccessRequest.dm_settled_outcome.is_not(None),
+            GitHubAccessRequest.dm_settled_delivered_at.is_(None),
+        )
+        .distinct()
+        .order_by(GitHubAccessRequest.tenant_id)
+    )
+    return list(rows)
+
+
+async def claim_dm_settlement(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str
+) -> AccessRequest | None:
+    """Claim one card update by request ID, without the grants or workspace lock."""
+    locked = await acquire_github_locks(
+        session,
+        tenant_id=tenant_id,
+        request_query=select(GitHubAccessRequest).where(
+            GitHubAccessRequest.tenant_id == tenant_id,
+            GitHubAccessRequest.platform == platform,
+            GitHubAccessRequest.dm_settled_outcome.is_not(None),
+            GitHubAccessRequest.dm_settled_delivered_at.is_(None),
+        ),
+        request_skip_locked=True,
+    )
+    return AccessRequest.model_validate(locked.requests[0]) if locked.requests else None
+
+
+async def mark_dm_settlement_delivered(session: AsyncSession, *, request_id: uuid.UUID) -> None:
+    row = await session.get(GitHubAccessRequest, request_id)
+    if row is not None:
+        row.dm_settled_delivered_at = datetime.now(UTC)
 
 
 async def claim_due_expiry_group(

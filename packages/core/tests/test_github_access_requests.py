@@ -1284,8 +1284,10 @@ async def test_dm_grant_scheduler_uses_the_person_decision_when_on(
         db_session, tenant_id=tenant.id, agent_id=agent_id, repo_id=7001,
         baseline_access="none", ceiling_access="write", granted_by_account_id=admin.id,
     )  # fmt: skip
-    assert await go_on_with_granted_dms(db_session) == int(continues)
+    assert await go_on_with_granted_dms(db_session) == 1
     saved = await get_request(db_session, tenant_id=tenant.id, request_id=request.id)
     assert saved is not None and (saved.status == "ready") == continues
+    assert saved.status == ("ready" if continues else "cancelled")
+    assert saved.dm_settled_outcome == (None if continues else "refused")
     continuation = await get_continuation(db_session, idempotency_key=request.id)
     assert (continuation is not None) == continues

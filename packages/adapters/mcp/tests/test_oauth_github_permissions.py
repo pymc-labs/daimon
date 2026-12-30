@@ -166,13 +166,14 @@ async def _editor(
     *,
     platform: Literal["discord", "slack"] = "discord",
     requester: Literal["admin", "owner", "co_owner", "member"] = "admin",
+    workspace_id: str = "perm-workspace",
 ) -> AsyncIterator[_Editor]:
     monkeypatch.setattr(github_connect_flow, "attest_native_admin", AsyncMock(return_value=True))
     tenant_id, account_id = uuid.uuid4(), uuid.uuid4()
     agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="ag_editor")
     async with sessionmaker.begin() as session:
         tenant = await make_tenant(
-            session, id=tenant_id, workspace_id="perm-workspace", platform=platform
+            session, id=tenant_id, workspace_id=workspace_id, platform=platform
         )
         account = await make_account(session, tenant=tenant, id=account_id)
         if requester == "admin":
@@ -210,6 +211,8 @@ async def _editor(
             return httpx.Response(204)
         if path == "/user":
             return httpx.Response(200, json={"id": 17})
+        if path.startswith("/user/memberships/orgs/"):
+            return httpx.Response(200, json={"state": "active", "role": "admin"})
         if path == "/user/installations":
             return paged(
                 request,
@@ -875,6 +878,31 @@ async def test_agent_editor_save_records_outer_then_workspace_lock(
             LockEvent(f"github-tenant-grants:{editor.tenant_id}", "exclusive", "wait"),
             LockEvent(f"tenants:{editor.tenant_id}", "SHARE", "wait"),
         ]
+
+
+@pytest.mark.asyncio
+async def test_remove_only_editor_save_never_strengthens_its_workspace_lock(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
+    async with _editor(committing_sessionmaker, monkeypatch, [org]) as editor:
+        adding, _ = await editor.page()
+        assert (await editor.save(adding, repo="101")).status_code == 200
+        removing, _page = await editor.page()
+        engine = editor.sessionmaker.kw["bind"]
+        assert isinstance(engine, AsyncEngine)
+        with SqlRecorder(engine) as removal:
+            removed = await editor.save(removing, remove="101")
+        assert removed.status_code == 200
+        workspace_locks = [
+            lock
+            for lock in _locks(removal.events)
+            if lock.resource == f"tenants:{editor.tenant_id}"
+        ]
+        assert workspace_locks[0].strength == "SHARE"
+        assert all(lock.strength in ("SHARE", "KEY SHARE") for lock in workspace_locks)
+        assert await editor.grants() == {}
 
 
 @pytest.mark.asyncio

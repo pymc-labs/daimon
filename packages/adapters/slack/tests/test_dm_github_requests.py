@@ -20,7 +20,10 @@ from daimon.adapters.slack.credential_submissions import run_env_credential_subm
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.continuity.wakes import enqueue_wake
 from daimon.core.credential_requests import mint_request_token
-from daimon.core.github_request_expiry import poll_expired_requests_once
+from daimon.core.github_request_expiry import (
+    poll_expired_requests_once,
+    poll_settled_dm_requests_once,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import github_app_installations
 from daimon.core.stores.credential_requests import create_credential_request
@@ -156,6 +159,63 @@ async def test_what_happens_to_a_request_reaches_the_requesters_direct_message(
         text="Declined.", can_cancel=False,
     )  # fmt: skip
     assert any("Declined." in said for said in reached(scene, "D_MEMBER"))
+
+
+@pytest.mark.parametrize(
+    ("outcome", "word", "button"),
+    [
+        ("refused", "doesn't have access", "Use another GitHub account"),
+        ("limit", "team's limit", None),
+    ],
+)
+async def test_committed_person_outcome_reaches_private_card(
+    scene: Scene, outcome: str, word: str, button: str | None
+) -> None:
+    chat = await _Private.of(scene)
+    request = await ask(chat, "member")
+    async with scene.runtime.sessionmaker.begin() as session:
+        await session.execute(
+            text(
+                "UPDATE github_access_requests SET status = 'cancelled', "
+                "dm_settled_outcome = :outcome WHERE id = :id"
+            ),
+            {"outcome": outcome, "id": request.id},
+        )
+
+    async def unavailable(_request: AccessRequest) -> bool:
+        return False
+
+    assert (
+        await poll_settled_dm_requests_once(
+            scene.runtime.sessionmaker, platform="slack", post=unavailable
+        )
+        == 0
+    )
+    async with scene.runtime.sessionmaker() as session:
+        pending = await lookup_request(session, request_id=request.id)
+    assert pending is not None and pending.status == "cancelled"
+    assert pending.dm_settled_delivered_at is None
+    assert (
+        await poll_settled_dm_requests_once(
+            scene.runtime.sessionmaker, platform="slack", post=chat.app._post_github_dm_settlement
+        )
+        == 1
+    )
+    async with scene.runtime.sessionmaker() as session:
+        saved = await lookup_request(session, request_id=request.id)
+    assert saved is not None and saved.status == "cancelled"
+    assert saved.dm_settled_outcome == outcome and saved.dm_settled_delivered_at is not None
+    blocks = str(private_posts(scene)[-1]["blocks"])
+    said = reached(scene, "D_MEMBER")
+    assert any(word in line and "Repo: acme/site" in line for line in said)
+    assert (button in blocks) if button else "Use another GitHub account" not in blocks
+    assert "Cancel request" not in blocks
+    assert (
+        await poll_settled_dm_requests_once(
+            scene.runtime.sessionmaker, platform="slack", post=chat.app._post_github_dm_settlement
+        )
+        == 0
+    )
 
 
 async def test_a_request_of_a_replaced_conversation_can_only_be_cancelled(scene: Scene) -> None:

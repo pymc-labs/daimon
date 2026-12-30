@@ -20,14 +20,39 @@ from daimon.core.stores.credential_requests import expire_unclicked_credential_r
 from daimon.core.stores.domain import CredentialRequestRow
 from daimon.core.stores.github_access_requests import (
     AccessRequest,
+    claim_dm_settlement,
     claim_due_expiry_group,
+    mark_dm_settlement_delivered,
     mark_expiry_notice_sent,
+    pending_dm_settlements,
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 PostExpiry = Callable[[AccessRequest], Awaitable[bool]]
+PostSettlement = Callable[[AccessRequest], Awaitable[bool]]
 RetireForm = Callable[[CredentialRequestRow], Awaitable[None]]
 _log = structlog.get_logger(__name__)
+
+
+async def poll_settled_dm_requests_once(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    platform: Literal["discord", "slack"],
+    post: PostSettlement,
+) -> int:
+    """Deliver committed outcomes on their card, retrying a failed post next pass."""
+    async with sessionmaker() as session:
+        tenants = await pending_dm_settlements(session, platform=platform)
+    delivered = 0
+    for tenant_id in tenants:
+        async with sessionmaker.begin() as session:
+            request = await claim_dm_settlement(session, tenant_id=tenant_id, platform=platform)
+            if request is None:
+                continue
+            if await _posted(post, request):
+                await mark_dm_settlement_delivered(session, request_id=request.id)
+                delivered += 1
+    return delivered
 
 
 async def poll_expired_requests_once(
@@ -35,6 +60,7 @@ async def poll_expired_requests_once(
     *,
     platform: Literal["discord", "slack"],
     post: PostExpiry,
+    settle_dm: PostSettlement | None = None,
     now: datetime | None = None,
     limit: int = 20,
 ) -> int:
@@ -102,6 +128,7 @@ async def run_request_expiry_poller(
     should_stop: Callable[[], bool],
     retire_form: RetireForm | None = None,
     retire_sign_ins: Callable[[], Awaitable[object]] | None = None,
+    settle_dm: PostSettlement | None = None,
     interval_s: float = 60.0,
 ) -> None:
     """`retire_sign_ins` draws the connection cards whose sign-in link ran out unused."""
@@ -110,6 +137,11 @@ async def run_request_expiry_poller(
             await poll_expired_requests_once(sessionmaker, platform=platform, post=post)
         except Exception:
             _log.exception("github_request.expiry_poll_failed", platform=platform)
+        if settle_dm is not None:
+            try:
+                await poll_settled_dm_requests_once(sessionmaker, platform=platform, post=settle_dm)
+            except Exception:
+                _log.exception("github_request.dm_settlement_failed", platform=platform)
         if retire_form is not None:
             try:
                 await retire_expired_forms_once(sessionmaker, platform=platform, retire=retire_form)

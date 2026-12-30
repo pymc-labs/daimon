@@ -4095,6 +4095,8 @@ class GitHubAccessRequest(Base):
     admin_card_message_id: Mapped[str | None]
     resumed_at: Mapped[datetime | None]
     expiry_notice_sent_at: Mapped[datetime | None]
+    dm_settled_outcome: Mapped[str | None]
+    dm_settled_delivered_at: Mapped[datetime | None]
 
 
 class GitHubGrantProposal(Base):

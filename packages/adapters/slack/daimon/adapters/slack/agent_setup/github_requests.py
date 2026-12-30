@@ -167,15 +167,16 @@ async def update_requester_card(
     text: str,
     can_cancel: bool,
     link_url: str | None = None,
+    link_label: str = "Get a new link",
     skip_account_id: uuid.UUID | None = None,
-) -> None:
+) -> bool:
     """Post an updated ephemeral requester card at the original conversation."""
     async with runtime.sessionmaker() as session:
         request = await lookup_request(session, request_id=request_id)
         if request is None or request.tenant_id != tenant_id:
-            return
+            return False
         if request.requester_account_id == skip_account_id:
-            return
+            return False
         delivery = await get_delivery(
             session,
             tenant_id=tenant_id,
@@ -183,7 +184,7 @@ async def update_requester_card(
             recipient_account_id=request.requester_account_id,
         )
     if delivery is None:
-        return
+        return False
     try:
         buttons: list[dict[str, Any]] = []
         if can_cancel or link_url:
@@ -193,7 +194,7 @@ async def update_requester_card(
                         "type": "button",
                         "action_id": "github_personal__open",
                         "url": link_url,
-                        "text": {"type": "plain_text", "text": "Get a new link"},
+                        "text": {"type": "plain_text", "text": link_label},
                     }
                 )
             if can_cancel:
@@ -226,8 +227,9 @@ async def update_requester_card(
                     recipient_account_id=request.requester_account_id,
                     message_id=message_id,
                 )
+        return True
     except SlackApiError:
-        return
+        return False
 
 
 async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:

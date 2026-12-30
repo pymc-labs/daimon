@@ -89,6 +89,8 @@ class _Discord:
     edited: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     #: Whether Discord names the server the card is from.
     names: bool = True
+    guild_roles: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    fail_posts: int = 0
 
     async def handler(self, route: discord.http.Route, kwargs: dict[str, Any]) -> object:
         if route.path == "/guilds/{guild_id}":
@@ -98,7 +100,8 @@ class _Discord:
                 "id": _GUILD,
                 "name": "Acme",
                 "owner_id": "1",
-                "roles": [],
+                "roles": self.guild_roles,
+                "channels": [],
                 "emojis": [],
                 "features": [],
             }
@@ -115,10 +118,39 @@ class _Discord:
                 "flags": 0,
             }
         if route.path == "/channels/{channel_id}":
+            if str(getattr(route, "channel_id", "")) == "444":
+                return {
+                    "id": "444",
+                    "type": 0,
+                    "guild_id": _GUILD,
+                    "name": "requests",
+                    "position": 0,
+                    "permission_overwrites": [],
+                    "parent_id": None,
+                }
+            if self.type == 11:
+                return {
+                    "id": _DM,
+                    "parent_id": "444",
+                    "owner_id": "1",
+                    "name": "request",
+                    "type": 11,
+                    "message_count": 0,
+                    "member_count": 2,
+                    "thread_metadata": {
+                        "archived": False,
+                        "auto_archive_duration": 1440,
+                        "archive_timestamp": "2026-01-01T00:00:00+00:00",
+                    },
+                    "guild_id": _GUILD,
+                }
             if self.type != 1:
                 return {"id": _DM, "type": 0, "guild_id": _GUILD, "name": "general", "position": 0}
             return {"id": _DM, "type": 1, "recipients": [_person(self.recipient)]}
         if route.path.startswith("/channels/{channel_id}/messages"):
+            if route.method == "POST" and self.fail_posts:
+                self.fail_posts -= 1
+                raise discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "blocked")
             (self.posted if route.method == "POST" else self.edited).append(kwargs["json"])
             return {
                 "id": "9101",

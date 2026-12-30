@@ -6,6 +6,8 @@ cover those waits. Agent rename and conversion bulk updates are main's named
 exceptions; delete cascades are not recorded here.
 """
 
+# pyright: reportPrivateUsage=false
+
 from __future__ import annotations
 
 import re
@@ -16,12 +18,28 @@ from datetime import UTC, datetime, timedelta
 from itertools import combinations
 from typing import Any
 
+import httpx
 import pytest
-from daimon.core._models import Account, Base
+from cryptography.fernet import Fernet
+from daimon.adapters.mcp.webhooks import _handle_installation
+from daimon.core._models import Account, AgentGitHubGrant, AgentGitHubGrantDraft, Base
+from daimon.core.agent_convert import _move_rows
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
-from daimon.core.features.service import FeatureActor, change_feature
+from daimon.core.features.service import FeatureActor, change_feature, sync_agent_features
 from daimon.core.features.snapshot import FeaturePlace
-from daimon.core.stores import github_access, github_app_installations, github_connect
+from daimon.core.github_app_session import AppSessionAccess, AppToken, finish_app_delivery
+from daimon.core.github_credentials import build_multifernet
+from daimon.core.github_request_expiry import (
+    poll_expired_requests_once,
+    poll_settled_dm_requests_once,
+)
+from daimon.core.stores import (
+    github_access,
+    github_app_installations,
+    github_connect,
+    github_issued_tokens,
+)
+from daimon.core.stores.agent_rename import rename_agent_references
 from daimon.core.stores.github_access_requests import (
     cancel_request,
     claim_due_expiry_group,
@@ -34,6 +52,7 @@ from daimon.core.stores.github_access_requests import (
     set_status,
 )
 from daimon.core.stores.github_linked_request_outcomes import commit_linked_request
+from daimon.core.stores.github_panel_grants import activate_grants
 from daimon.core.stores.github_removal_notices import confirm_removal
 from daimon.core.stores.github_request_actions import (
     approve_connected_request,
@@ -45,6 +64,14 @@ from pydantic import PostgresDsn
 from sqlalchemy import event, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from packages.adapters.mcp.tests.test_oauth_github_personal_saved_requests import (
+    test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait as exercise_sign_in_callback,
+)
+from packages.adapters.mcp.tests.tools.test_dm_github_requests import Dm
+from packages.adapters.mcp.tests.tools.test_dm_github_requests import chat as chat
+from packages.adapters.mcp.tests.tools.test_dm_github_requests import person_dm as person_dm
+from packages.core.tests.test_github_follow_org import TWO, _org
 
 
 @dataclass(frozen=True)
@@ -189,6 +216,272 @@ def _inverted(left: list[LockEvent], right: list[LockEvent]) -> bool:
         ):
             return True
     return False
+
+
+@pytest.mark.asyncio
+async def test_real_conversion_and_rename_record_their_bulk_write_boundaries(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        asker = await make_account(session, tenant=tenant)
+        await request_access(
+            session, tenant_id=tenant.id, requester_account_id=asker.id,
+            requester_platform_user_id="person", platform="discord",
+            parent_channel_id="room", thread_id="recording-rename",
+            agent_id=uuid.uuid4(), ma_agent_id="old-agent", agent_name="Helper",
+            repo_name="sample/repo", requested_work="Continue task", is_admin=False,
+        )  # fmt: skip
+    engine = committing_sessionmaker.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    with SqlRecorder(engine) as conversion:
+        await _move_rows(
+            committing_sessionmaker,
+            tenant_id=tenant.id,
+            name="Helper",
+            old_id="old-agent",
+            new_id="new-agent",
+        )
+    with SqlRecorder(engine) as rename:
+        async with committing_sessionmaker.begin() as session:
+            await rename_agent_references(session, tenant_id=tenant.id, old="Helper", new="Writer")
+    for trace in (conversion.events, rename.events):
+        assert trace[0] == LockEvent("transaction", "begin", "boundary")
+        assert trace[-1] == LockEvent("transaction", "commit", "boundary")
+        assert any(event.effect == "write" for event in trace)
+    assert not any(
+        event.resource.startswith("github-tenant-grants:")
+        for event in _locks(conversion.events + rename.events)
+    )
+
+
+@pytest.mark.asyncio
+async def test_real_agent_settings_sync_records_its_workspace_write(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+    engine = committing_sessionmaker.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    with SqlRecorder(engine) as recorder:
+        await sync_agent_features(
+            committing_sessionmaker,
+            tenant_id=tenant.id,
+            agent_id="Helper",
+            values={"github_follow_org": "on"},
+        )
+    assert any(
+        lock.resource.startswith("tenants:") and lock.effect == "write" for lock in recorder.events
+    )
+    assert not any(
+        lock.resource.startswith("github-tenant-grants:") for lock in _locks(recorder.events)
+    )
+
+
+@pytest.mark.asyncio
+async def test_real_sign_in_callback_records_its_transaction_locks(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = committing_sessionmaker.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    with SqlRecorder(engine) as recorder:
+        await exercise_sign_in_callback(
+            committing_sessionmaker,
+            db_committing_engine,
+            monkeypatch,
+            mode_change="none",
+            stored_access=True,
+            pause_at="before_workspace",
+            wait_kind=None,
+        )
+    locks = _locks(recorder.events)
+    assert any(lock.resource.startswith("github-person:") for lock in locks), locks
+    assert any(lock.resource.startswith("github-tenant-grants:") for lock in locks)
+    assert any(lock.resource.startswith("github_access_requests:") for lock in locks)
+
+
+@pytest.mark.asyncio
+async def test_real_installation_webhook_records_only_its_outside_locks(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        await github_app_installations.upsert(
+            session, installation_id=9079, account_login="sample",
+            repo_full_names=["sample/webhook"],
+        )  # fmt: skip
+        await make_tenant_github_repo(
+            session, tenant_id=tenant.id, repo_id=7009,
+            full_name="sample/webhook", installation_id=9079,
+        )  # fmt: skip
+    engine = committing_sessionmaker.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    with SqlRecorder(engine) as recorder:
+        response = await _handle_installation(
+            sessionmaker=committing_sessionmaker,
+            payload={"action": "deleted", "installation": {"id": 9079}},
+            delivery_id="record-webhook",
+        )
+    assert response.status_code == 200
+    locks = _locks(recorder.events)
+    assert any(lock.resource == "github-installation-reconciliation:9079" for lock in locks)
+    assert all(not lock.resource.startswith("github-tenant-grants:") for lock in locks)
+    assert all(
+        not lock.resource.startswith("tenants:") or lock.strength == "KEY SHARE" for lock in locks
+    )
+
+
+@pytest.mark.asyncio
+async def test_real_token_delivery_records_its_outside_lock_order(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        account = await make_account(session, tenant=tenant)
+        account_row = await session.get(Account, account.id)
+        assert account_row is not None
+        account_row.role = "admin"
+        agent_id = uuid.uuid4()
+        await make_tenant_github_repo(
+            session, tenant_id=tenant.id, repo_id=7008,
+            full_name="sample/token", installation_id=9078,
+        )  # fmt: skip
+        await github_app_installations.upsert_github_app(
+            session, installation_id=9078, account_id=9078,
+            account_login="sample", account_type="Organization",
+            repository_selection="selected", suspended_at=None,
+        )  # fmt: skip
+        session.add(
+            AgentGitHubGrant(
+                tenant_id=tenant.id,
+                agent_id=agent_id,
+                repo_id=7008,
+                baseline_access="write",
+                ceiling_access="write",
+                mount_path=None,
+                is_working_repo=True,
+                granted_by_account_id=account.id,
+            )
+        )
+        issued = await github_issued_tokens.create_pending(
+            session, tenant_id=tenant.id, agent_id=agent_id, session_id="pending:record",
+            installation_id=9078, repo_ids=[7008], permissions={"contents": "write"},
+            grant_versions={"grant:7008": 1, "authorization:7008": 1},
+            expires_at=datetime.now(UTC) + timedelta(minutes=55),
+            requester_account_id=account.id, github_user_id=17, link_generation=1,
+        )  # fmt: skip
+        await github_issued_tokens.store_token(
+            session,
+            token_id=issued.token_id,
+            token="token",
+            fernet=build_multifernet((Fernet.generate_key().decode(),)),
+        )
+    access = AppSessionAccess(
+        (),
+        (AppToken(issued.token_id, "token", 9078, (7008,), "write", "GH_TOKEN_I9078_0"),),
+        "token",
+    )
+    engine = committing_sessionmaker.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    with SqlRecorder(engine) as recorder:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: httpx.Response(204))
+        ) as client:
+            await finish_app_delivery(
+                committing_sessionmaker,
+                client,
+                access=access,
+                provisional_session_id="pending:record",
+                session_id="live:record",
+                grant_guard=(tenant.id, agent_id),
+            )
+    locks = _locks(recorder.events)
+    assert not any(lock.resource.startswith("github-tenant-grants:") for lock in locks)
+    assert any(lock.resource.startswith("github-agent-grants:") for lock in locks)
+
+
+@pytest.mark.asyncio
+async def test_real_follow_org_reconciliation_records_its_first_workspace_locks(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    org = await _org(committing_sessionmaker)
+    engine = committing_sessionmaker.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    with SqlRecorder(engine) as recorder:
+        assert await org.refresh(TWO) == 1
+    locks = _locks(recorder.events)
+    outer = LockEvent(f"github-tenant-grants:{org.one.tenant_id}", "exclusive", "wait")
+    assert any(
+        locks[index : index + 2]
+        == [outer, LockEvent(f"tenants:{org.one.tenant_id}", "SHARE", "wait")]
+        for index in range(len(locks) - 1)
+    ), locks
+
+
+@pytest.mark.asyncio
+async def test_real_request_tool_records_its_commit_locks(person_dm: Dm) -> None:
+    engine = person_dm.runtime.session_factory.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    with SqlRecorder(engine) as recorder:
+        result = await person_dm.ask()
+    assert result.request_id is not None
+    locks = _locks(recorder.events)
+    outer = LockEvent(f"github-tenant-grants:{person_dm.auth.tenant_id}", "exclusive", "wait")
+    assert any(
+        locks[index : index + 2]
+        == [outer, LockEvent(f"tenants:{person_dm.auth.tenant_id}", "SHARE", "wait")]
+        for index in range(len(locks) - 1)
+    ), locks
+
+
+@pytest.mark.asyncio
+async def test_pending_panel_approval_records_two_repository_locks_in_order(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        await github_app_installations.upsert(
+            session, installation_id=9077, account_login="sample",
+            repo_full_names=["sample/first", "sample/second"],
+        )  # fmt: skip
+        agent_id = uuid.uuid4()
+        for repo_id, name in ((7004, "sample/first"), (7003, "sample/second")):
+            await make_tenant_github_repo(
+                session, tenant_id=tenant.id, repo_id=repo_id,
+                full_name=name, installation_id=9077,
+            )  # fmt: skip
+            session.add(
+                AgentGitHubGrantDraft(
+                    tenant_id=tenant.id,
+                    agent_id=agent_id,
+                    repo_id=repo_id,
+                    operation="upsert",
+                    baseline_access="write",
+                    ceiling_access="write",
+                    is_working_repo=False,
+                )
+            )
+    engine = committing_sessionmaker.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    with SqlRecorder(engine) as recorder:
+        async with committing_sessionmaker.begin() as session:
+            await session.execute(text("SET LOCAL lock_timeout = '2s'"))
+            assert await activate_grants(
+                session,
+                tenant_id=tenant.id,
+                agent_id=agent_id,
+                account_id=None,
+                agent_name="Helper",
+            )
+    locks = _locks(recorder.events)
+    assert locks[:2] == [
+        LockEvent(f"github-tenant-grants:{tenant.id}", "exclusive", "wait"),
+        LockEvent(f"tenants:{tenant.id}", "SHARE", "wait"),
+    ]
+    repos = [lock.resource for lock in locks if lock.resource.startswith("github-repo-grants:")]
+    assert repos[:2] == sorted(set(repos)) and len(set(repos)) == 2
 
 
 @pytest.mark.asyncio
@@ -501,6 +794,69 @@ async def test_outside_request_actions_record_no_outer_or_workspace_lock(
 
 
 @pytest.mark.asyncio
+async def test_real_expiry_poller_records_its_outside_request_lock(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        asker = await make_account(session, tenant=tenant)
+        request = await request_access(
+            session, tenant_id=tenant.id, requester_account_id=asker.id,
+            requester_platform_user_id="person", platform="discord",
+            parent_channel_id="room", thread_id="recording-expiry",
+            agent_id=uuid.uuid4(), ma_agent_id="agent", agent_name="Helper",
+            repo_name="sample/repo", requested_work="Continue task", is_admin=False,
+        )  # fmt: skip
+
+    async def posted(_request: object) -> bool:
+        return True
+
+    engine = committing_sessionmaker.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    with SqlRecorder(engine) as recorder:
+        assert (
+            await poll_expired_requests_once(
+                committing_sessionmaker,
+                platform="discord",
+                post=posted,
+                now=request.expires_at + timedelta(seconds=1),
+            )
+            == 1
+        )
+    locks = _locks(recorder.events)
+    assert any(item.resource.startswith("github_access_requests:") for item in locks)
+    assert not any(item.resource.startswith("github-tenant-grants:") for item in locks)
+    assert not any(item.resource.startswith("tenants:") for item in locks)
+
+    async with committing_sessionmaker.begin() as session:
+        settled = await request_access(
+            session, tenant_id=tenant.id, requester_account_id=asker.id,
+            requester_platform_user_id="person", platform="discord",
+            parent_channel_id="room", thread_id="dm:recording-settled",
+            agent_id=uuid.uuid4(), ma_agent_id="settled-agent", agent_name="Helper",
+            repo_name="sample/repo", requested_work="Continue task", is_admin=False,
+        )  # fmt: skip
+        await session.execute(
+            text(
+                "UPDATE github_access_requests SET status = 'cancelled', "
+                "dm_settled_outcome = 'refused' WHERE id = :id"
+            ),
+            {"id": settled.id},
+        )
+    with SqlRecorder(engine) as settlement:
+        assert (
+            await poll_settled_dm_requests_once(
+                committing_sessionmaker, platform="discord", post=posted
+            )
+            == 1
+        )
+    locks = _locks(settlement.events)
+    assert any(item.resource.startswith("github_access_requests:") for item in locks)
+    assert not any(item.resource.startswith("github-tenant-grants:") for item in locks)
+    assert not any(item.resource.startswith("tenants:") for item in locks)
+
+
+@pytest.mark.asyncio
 async def test_real_settings_write_records_a_strong_workspace_lock(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -585,3 +941,49 @@ async def test_server_wide_invitation_save_records_the_strong_first_workspace_as
         LockEvent(f"github-tenant-grants:{tenant.id}", "exclusive", "wait"),
         LockEvent(f"tenants:{tenant.id}", "SHARE", "wait"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_real_agent_editor_saves_record_first_lock_and_no_upgrade(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Reuse the editor's HTTP/vendor stand-in so these are the real save entry points.
+    from packages.adapters.mcp.tests.test_oauth_github_permissions import (
+        WRITE_INSTALLATION,
+        _editor,
+        _Org,
+    )
+
+    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
+    async with _editor(committing_sessionmaker, monkeypatch, [org]) as editor:
+        engine = committing_sessionmaker.kw["bind"]
+        assert isinstance(engine, AsyncEngine)
+        hidden, _ = await editor.page()
+        with SqlRecorder(engine) as adding:
+            assert (await editor.save(hidden, repo="101")).status_code == 200
+        removing, _ = await editor.page()
+        with SqlRecorder(engine) as removal:
+            assert (await editor.save(removing, remove="101")).status_code == 200
+    outer = LockEvent(f"github-tenant-grants:{editor.tenant_id}", "exclusive", "wait")
+    for trace in (adding.events, removal.events):
+        locks = _locks(trace)
+        assert locks[:2] == [outer, LockEvent(f"tenants:{editor.tenant_id}", "SHARE", "wait")]
+        assert all(
+            item.strength in ("SHARE", "KEY SHARE")
+            for item in locks
+            if item.resource == f"tenants:{editor.tenant_id}"
+        )
+
+    async with _editor(
+        committing_sessionmaker, monkeypatch, [org], workspace_id="perm-follow"
+    ) as following:
+        hidden, _ = await following.page()
+        with SqlRecorder(engine) as follow:
+            assert (
+                await following.save(hidden, repo="101", access="write", follow_org="77")
+            ).status_code == 200
+        assert _locks(follow.events)[:2] == [
+            LockEvent(f"github-tenant-grants:{following.tenant_id}", "exclusive", "wait"),
+            LockEvent(f"tenants:{following.tenant_id}", "NO KEY UPDATE", "wait"),
+        ]

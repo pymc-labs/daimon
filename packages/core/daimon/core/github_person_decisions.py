@@ -9,6 +9,16 @@ Level = Literal["none", "read", "write"]
 RequestOutcome = Literal["person_wait", "ready", "admin_wait", "limit", "refused"]
 
 
+def settled_card_text(outcome: Literal["limit", "refused"]) -> str:
+    """The card words for a settled request the person's access cannot continue."""
+    if outcome == "refused":
+        return "This GitHub account doesn't have access to what this request needs."
+    return (
+        "This team allows you to read that repository, but not change it. "
+        "Ask an admin to change the team's limit."
+    )
+
+
 def decide_request(
     *,
     person: PersonState,
