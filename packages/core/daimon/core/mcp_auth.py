@@ -480,10 +480,13 @@ class SessionCredential:
     the room have let it through, so nothing has to be attached to the session."""
     by_rule: bool = False
     """An admin gave the tool full access, so the change needs no press on a card."""
+    action_step: bool = False
+    """A workflow's running Action holds it for one call (`ACTION_STEP_CLAIM`): it has no
+    session, and `workflow_execution` names the step itself, not a lane's grant."""
 
     @property
     def unattended(self) -> bool:
-        """A routine or a workflow's agent step made this session, not a person's turn."""
+        """A routine or a workflow's step made this call, not a person's turn."""
         return self.routine_execution is not None or self.workflow_execution is not None
 
 
@@ -848,7 +851,7 @@ async def mint_agent_mcp_token(
     `HOST_BUILTINS_CLAIM`: an unattended turn may use host built-ins only with it.
     ``workflow_execution`` signs an agent step's run and lane grant as MA's chat
     credential does, so the server and relay apply that step's decider and claims;
-    ``action_step`` marks its execution as an Action step's own-tool call
+    ``action_step`` marks its execution as an Action step's one call
     (`ACTION_STEP_CLAIM`). ``isolated`` signs `ISOLATED_CLAIM`: an isolated agent's turn.
     ``routine_fire`` signs the routine and the execution of the fire the turn runs in, as
     MA's chat credential does, so the server knows a routine's run for one. Nothing else may
@@ -1012,8 +1015,9 @@ HOST_BUILTINS_CLAIM = "host_builtins"
 #: An isolated agent's credential: of Daimon's tools the server lists and runs only those
 #: that use connections, and the agent's own memory (`SessionToolset.isolated_tools`).
 ISOLATED_CLAIM = "daimon_isolated"
-#: An Action step's own-tool call (`workflows.tool_client`): its `execution_id` is the step,
-#: it may call only that step's tool, and it has no admin standing.
+#: An Action step's one call to Daimon's server (`workflows.tool_client`): its `execution_id`
+#: is the step, it may call only that step's tool, one of Daimon's own or a read of company
+#: data through `use_tool`, and it has no admin standing.
 ACTION_STEP_CLAIM = "workflow_action_step"
 #: The routine's kind when this run began, signed on its provider credential.
 ROUTINE_STARTED_PRIVATE_CLAIM = "routine_started_private"

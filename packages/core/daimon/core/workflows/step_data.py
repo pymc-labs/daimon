@@ -1,7 +1,7 @@
-"""The agent step a data server call comes from, and whether it may make a change.
+"""The workflow step a data server call comes from, and whether it may make a change.
 
 A lane's grant outlives its steps, so a credential proves nothing by itself: the step running
-in the lane now is read again for every call.
+in the lane now is read again for every call. An Action's one-call credential names its step.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.turn.unattended_capabilities import ServerTool
+from daimon.core.workflows.access import who_of
 from daimon.core.workflows.action_step import created_so_far, exposed, step_scopes, waived
 from daimon.core.workflows.agent_step import tools_of
 from daimon.core.workflows.lanes import agent_of
@@ -35,10 +36,11 @@ from daimon.core.workflows.runs import (
     StepWork,
     key_of,
     lane_of,
+    running_action_work,
     running_agent_work,
 )
-from daimon.core.workflows.spec import AgentNode
-from daimon.core.workflows.taint import data_tools
+from daimon.core.workflows.spec import ActionNode, AgentNode
+from daimon.core.workflows.taint import data_tools, reads_company_data
 from daimon.core.workflows.unattended import Call, decide_unattended_call, write_rule
 from daimon.core.workflows.waits import Yeses, yeses
 from daimon_door import strict_json
@@ -49,12 +51,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 @dataclass(frozen=True)
 class RunningStep:
-    """One attempt of an agent step, running in the lane its credential names."""
+    """One attempt of the step its credential names: an agent step running in its lane, or an
+    Action that reads company data, which has no session."""
 
     work: StepWork
-    node: AgentNode
+    node: AgentNode | ActionNode
     attempt_id: uuid.UUID
-    session_id: str
+    session_id: str | None
     subject: Subject
     expires_at: datetime
     #: Who wrote its instructions: who published the version, or last saved the draft a test
@@ -80,8 +83,11 @@ class RunningStep:
         return StepChange(run.id, step.id, key_of(step), self.attempt_id, tool, digest)
 
     def lists(self, server: str, tool: str, arguments: Mapping[str, JsonValue]) -> bool:
-        """Whether the step's own `tools` list this one, and it was published with it, or its
-        publisher allowed this call while it ran."""
+        """Whether this is the Action's own tool, or the agent step's own `tools` list it, and
+        it was published with it, or its publisher allowed this call while it ran."""
+        if isinstance(self.node, ActionNode):
+            own = self.node.tool == f"{server}/{tool}"
+            return own and published_with(self.work, server, tool)
         if self.yeses.of(f"{server}/{tool}", arguments) is not None:
             return True
         listed = tools_of(self.node).tool_allowlist or frozenset()
@@ -93,7 +99,8 @@ def published_with(work: StepWork, server: str, tool: str) -> bool:
     A test run keeps no such list, and only reads."""
     if work.run.mode != "live":
         return True
-    agent = agent_of(work.spec, work.node) if isinstance(work.node, AgentNode) else None
+    node = work.node
+    agent = agent_of(work.spec, node) if isinstance(node, AgentNode | ActionNode) else None
     agents = work.catalog.agents if work.catalog is not None else {}
     return f"{server}/{tool}" in agents.get(agent or "", frozenset())
 
@@ -101,11 +108,13 @@ def published_with(work: StepWork, server: str, tool: str) -> bool:
 async def running_step(
     db: AsyncSession, settings: Settings, credential: SessionCredential
 ) -> RunningStep | None:
-    """None when the credential names no step running now under an active grant, or its
-    workflow is paused or gone (`bound_step`)."""
+    """None when the credential names no step running now, under an active grant for an agent
+    step, or its workflow is paused or gone (`bound_step`)."""
     if credential.workflow_execution is None:
         return None
     tenant_id, (run_id, execution_id) = credential.tenant_id, credential.workflow_execution
+    if credential.action_step:
+        return await _running_action(db, settings, credential, run_id, execution_id)
     expires_at = await workflow_execution_expiry(db, tenant_id, run_id, execution_id)
     bound = await bound_step(db, tenant_id=tenant_id, run_id=run_id, execution_id=execution_id)
     found = await running_agent_work(
@@ -135,6 +144,34 @@ async def running_step(
         author_id,
         await yeses(db, work.step.id),
     )
+
+
+async def _running_action(
+    db: AsyncSession,
+    settings: Settings,
+    credential: SessionCredential,
+    run_id: uuid.UUID,
+    step_id: uuid.UUID,
+) -> RunningStep | None:
+    """The running Action a one-call credential was made for, if it reads company data."""
+    tenant_id = credential.tenant_id
+    bound = await bound_step(
+        db, tenant_id=tenant_id, run_id=run_id, execution_id=step_id, action=True
+    )
+    found = await running_action_work(
+        db, settings, tenant_id=tenant_id, run_id=run_id, step_id=step_id
+    )
+    if bound is None or found is None:
+        return None
+    work, attempt_id = found
+    node = work.node
+    if not isinstance(node, ActionNode) or not reads_company_data(node, work.catalog):
+        return None
+    if await who_of(db, tenant_id, credential.account_id) is None:  # Suspended since it began.
+        return None
+    author, author_id = await _author(db, tenant_id, work.run, bound.workflow)
+    ends = credential.expires_at
+    return RunningStep(work, node, attempt_id, None, bound.subject, ends, author, author_id)
 
 
 async def _author(
@@ -193,7 +230,10 @@ async def step_may_write(
     none of its names, whatever the operator's `effects` call it, and a test run changes
     nothing."""
     key = f"{server}/{tool}"
-    if step.test or data_tools(step.work.catalog).get(key) != "write":
+    node = step.node
+    if not isinstance(node, AgentNode) or step.test:
+        return False
+    if data_tools(step.work.catalog).get(key) != "write":
         return False
     place, args = step.work.place, strict_json(arguments)
     if place is None or not isinstance(args, dict):
@@ -202,7 +242,7 @@ async def step_may_write(
     cleared = await check(sessions, settings, place, now=now, node_id=node_id, spend=False)
     if not isinstance(cleared, Cleared):
         return False
-    work, node = step.work, step.node
+    work = step.work
     if step.yeses.of(key, args) is not None:
         return True
     policy = settings.tool_safety
