@@ -1067,10 +1067,13 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
     spent_before: int,
     stopping: bool,
 ) -> None:
-    sessions, tenant, fernet, _store, _source = await _held(
+    sessions, tenant, fernet, store, source = await _held(
         db_nullpool_engine, "hold-sibling-lock", ("8", "9")
     )
+    normal_lock_timeout = hold_data.PURGE_LOCK_TIMEOUT
+    normal_attempts = hold_data.PURGE_ATTEMPTS
     monkeypatch.setattr(hold_data, "PURGE_LOCK_TIMEOUT", "10ms")
+    monkeypatch.setattr(hold_data, "PURGE_ATTEMPTS", 500)
     now = datetime.now(UTC)
     async with sessions() as session, session.begin():
         row = await session.scalar(select(LeadNamedHold).with_for_update())
@@ -1093,7 +1096,12 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
     stop = [False]
     sends: list[str] = []
     claimed: list[tuple[int, str]] = []
+    entered_after_lock: list[str] = []
     locker = sessions()
+
+    def server_of(guild_id: str) -> None:
+        # The adapter calls this only after enter_send has committed.
+        entered_after_lock.append(guild_id)
 
     async def open_dm(_guild: int, _user: int) -> Any:
         await locker.begin()
@@ -1110,7 +1118,7 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
 
         return Channel()
 
-    notifier = discord_named_hold_notifier(open_dm, lambda: False, {})
+    notifier = discord_named_hold_notifier(open_dm, lambda: False, {}, server_of=server_of)
     with structlog.testing.capture_logs() as logs:
         worker = asyncio.create_task(
             poll_named_holds_once(
@@ -1135,7 +1143,10 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
         finally:
             await locker.rollback()
             await locker.close()
+    monkeypatch.setattr(hold_data, "PURGE_LOCK_TIMEOUT", normal_lock_timeout)
+    monkeypatch.setattr(hold_data, "PURGE_ATTEMPTS", normal_attempts)
     assert len(claimed) == 1
+    assert entered_after_lock == ["1"]
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
         assert row is not None
@@ -1148,6 +1159,16 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
         if stopping and spent_before == 0:
             assert delivery["at"] == datetime.fromtimestamp(0, UTC).isoformat()
     assert sends == ([] if stopping else [claimed[0][1]])
+    if stopping and spent_before == 0:
+        reclaimed = await claim(
+            sessions,
+            tenant.id,
+            cast(IntakeStore, store).digest_of(source),
+            "8",
+            now,
+            timedelta(hours=1),
+        )
+        assert reclaimed is not None and reclaimed.nonce == claimed[0][1]
     if spent_before == 4:
         assert [reason for _, _, _, reason in await issues(sessions, tenant.id)] == [
             "Private message did not arrive after five tries"
@@ -1211,7 +1232,11 @@ async def test_stopping_release_lock_wait_keeps_claim_spent(
     release_after_first_retry: bool,
 ) -> None:
     sessions, tenant, fernet, store, source = await _held(db_nullpool_engine, "hold-stop-lock")
+    normal_lock_timeout = hold_data.PURGE_LOCK_TIMEOUT
+    normal_attempts = hold_data.PURGE_ATTEMPTS
     monkeypatch.setattr(hold_data, "PURGE_LOCK_TIMEOUT", "10ms")
+    if release_after_first_retry:
+        monkeypatch.setattr(hold_data, "PURGE_ATTEMPTS", 500)
     now = datetime.now(UTC)
     previous = {
         "state": "retry",
@@ -1262,6 +1287,8 @@ async def test_stopping_release_lock_wait_keeps_claim_spent(
         finally:
             await locker.rollback()
             await locker.close()
+    monkeypatch.setattr(hold_data, "PURGE_LOCK_TIMEOUT", normal_lock_timeout)
+    monkeypatch.setattr(hold_data, "PURGE_ATTEMPTS", normal_attempts)
     assert any(entry["event"] == "lead_named_hold.settle_lock_retry" for entry in logs)
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
@@ -1291,6 +1318,8 @@ async def test_failed_release_before_entry_recovers_with_spent_attempt(
     db_nullpool_engine: AsyncEngine, db_clean: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sessions, tenant, fernet, store, source = await _held(db_nullpool_engine, "hold-mark-giveback")
+    normal_lock_timeout = hold_data.PURGE_LOCK_TIMEOUT
+    normal_retry_pause = hold_data.LOCK_RETRY_S
     monkeypatch.setattr(hold_data, "PURGE_LOCK_TIMEOUT", "10ms")
     monkeypatch.setattr(hold_data, "LOCK_RETRY_S", 0.0)
     now = datetime.now(UTC)
@@ -1315,6 +1344,8 @@ async def test_failed_release_before_entry_recovers_with_spent_attempt(
     finally:
         await locker.rollback()
         await locker.close()
+    monkeypatch.setattr(hold_data, "PURGE_LOCK_TIMEOUT", normal_lock_timeout)
+    monkeypatch.setattr(hold_data, "LOCK_RETRY_S", normal_retry_pause)
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
         assert row is not None

@@ -740,7 +740,7 @@ async def test_named_hold_drain_wait_bound_leaves_claim_owner_to_finish(
 
 
 async def test_idle_named_hold_poller_wakes_without_spending_notice_drain_budget(
-    db_nullpool_engine: AsyncEngine, db_clean: None, monkeypatch: pytest.MonkeyPatch
+    db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
     import structlog.testing
     from cryptography.fernet import Fernet
@@ -760,7 +760,6 @@ async def test_idle_named_hold_poller_wakes_without_spending_notice_drain_budget
     bot = make_bot(_make_runtime())
     stop = ObservedStop()
     bot._named_hold_stop = stop  # pyright: ignore[reportPrivateUsage]
-    monkeypatch.setattr(bot_module, "_DRAIN_NOTICES_S", 0.01)
     sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     fernet = build_multifernet((Fernet.generate_key().decode(),))
 
@@ -777,12 +776,19 @@ async def test_idle_named_hold_poller_wakes_without_spending_notice_drain_budget
             interval_s=3600,
         )
     )  # pyright: ignore[reportPrivateUsage]
-    async with hang_limit("named hold poller reaches its idle wait"):
-        await stop.waiting.wait()
-        with structlog.testing.capture_logs() as logs:
-            await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]
-    assert bot._named_hold_poller_task.done()  # pyright: ignore[reportPrivateUsage]
-    assert not any(entry["event"] == "discord.drain_named_holds_pending" for entry in logs)
+    try:
+        async with hang_limit("named hold poller reaches its idle wait"):
+            await stop.waiting.wait()
+            with structlog.testing.capture_logs() as logs:
+                await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]
+        assert bot._named_hold_poller_task.done()  # pyright: ignore[reportPrivateUsage]
+        assert not any(entry["event"] == "discord.drain_named_holds_pending" for entry in logs)
+    finally:
+        # A broken idle poller must not strand the test after its assertion fails.
+        if not bot._named_hold_poller_task.done():  # pyright: ignore[reportPrivateUsage]
+            bot._named_hold_poller_task.cancel()  # pyright: ignore[reportPrivateUsage]
+            with contextlib.suppress(asyncio.CancelledError):
+                await bot._named_hold_poller_task  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize("connection_raises", [False, True])
