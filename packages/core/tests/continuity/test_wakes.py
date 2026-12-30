@@ -407,12 +407,10 @@ async def test_skip_thread_wakes_settles_every_due_wake_in_the_thread(
         requester_account_id=due.requester_account_id,
     )
 
-    assert (
-        await skip_thread_wakes(
-            db_session_factory, thread=thread, reason="thread_unavailable", now=_NOW
-        )
-        == 1
+    [skipped] = await skip_thread_wakes(
+        db_session_factory, thread=thread, reason="thread_unavailable", now=_NOW
     )
+    assert skipped.idempotency_key == due.idempotency_key
     assert (
         await _read(db_session_factory, due.idempotency_key)
     ).skip_reason == "thread_unavailable"

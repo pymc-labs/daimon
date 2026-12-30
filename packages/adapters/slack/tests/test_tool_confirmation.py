@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -37,6 +38,7 @@ from daimon.testing.coordination import (
     ApprovalRace,
     check_rule_shutdown,
 )
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.slack_notices import shown_text
 from slack_sdk.web.async_client import AsyncWebClient
 
@@ -62,6 +64,7 @@ def _client() -> MagicMock:
     client.chat_postMessage = AsyncMock(return_value={"ts": "1700.1"})
     client.chat_update = AsyncMock()
     client.chat_postEphemeral = AsyncMock()
+    client.chat_delete = AsyncMock()
     return client
 
 
@@ -127,6 +130,19 @@ async def test_the_requesters_approve_answers_approved_and_edits_the_card() -> N
         other_waiting.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await other_waiting
+
+
+async def test_a_card_in_a_direct_message_names_nobody() -> None:
+    for channel, named in (("C1", True), ("D1", False)):
+        cards, client = SlackConfirmationCards(), _client()
+        waiting, approve_id = await _post(cards, client, channel=channel)
+        posted = json.dumps(client.chat_postMessage.await_args.kwargs["attachments"])
+        assert ("<@U1>" in posted) is named, "only a shared room says who may answer"
+        await cards.handle_click(_click(approve_id, "U1"))
+        async with hang_limit("the answer"):
+            await waiting
+        updated = json.dumps(client.chat_update.await_args.kwargs["attachments"])
+        assert ("<@U1>" in updated) is named, "or who answered"
 
 
 @pytest.mark.parametrize("choice", ["details", "always"])
@@ -1086,6 +1102,8 @@ async def test_a_card_still_open_posts_one_reminder_in_its_thread(monkeypatch) -
             ),
         }
     ], "the mention stays in text so it notifies; the words ride a neutral card"
+    await lifecycle.drain_card_edits(1)
+    client.chat_delete.assert_awaited_once_with(channel="C1", ts="1700.1")
 
 
 @pytest.mark.parametrize(("where", "inside"), [("C_SEAL", True), ("D1", False)])

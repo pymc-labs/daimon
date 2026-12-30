@@ -36,7 +36,7 @@ from daimon.core.features.resolver import (
 )
 from daimon.core.memory_store import keeps_daimon_memory
 from daimon.core.stores.domain import FeatureValueRow
-from daimon.core.stores.feature_values import feature_revision, place_values
+from daimon.core.stores.feature_values import feature_revision, keyed_values, place_values
 from daimon.core.stores.support import get_support_setup
 from daimon.core.stores.support_rows import SupportSetup
 from daimon.core.support import SupportPlace
@@ -605,6 +605,29 @@ async def feature_in(
     spec = FEATURES[key]
     support = await support_setup(session, settings, place, (spec,))
     return resolve_one(spec, settings, place, rows, support=support)
+
+
+async def feature_by_agent(
+    session: AsyncSession,
+    settings: Settings | None,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    key: str,
+    agent_ids: Collection[str],
+) -> dict[str, ResolvedFeature]:
+    """`feature_in` at each of these agents of a workspace, from one read."""
+    spec = FEATURES[key]
+    rows = await keyed_values(
+        session, tenant_id=tenant_id, key=key, agent_ids=agent_ids, routine_ids=()
+    )
+    found: dict[str, ResolvedFeature] = {}
+    for agent_id in agent_ids:
+        place = FeaturePlace(tenant_id, platform, agent_id=agent_id)
+        support = await support_setup(session, settings, place, (spec,))
+        own = [row for row in rows if row.tier != "agent" or row.agent_id == agent_id]
+        found[agent_id] = resolve_one(spec, settings, place, own, support=support)
+    return found
 
 
 async def feature_in_or_none(

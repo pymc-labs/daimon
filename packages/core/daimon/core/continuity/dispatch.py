@@ -11,7 +11,7 @@ Notices go out only where the access policy lets the agent post.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -125,7 +125,7 @@ async def dispatch_pending_continuations(
     settle_before_notice: bool = True,
     run_decision: RunDecision | None = None,
     notify_missing_seed: bool = True,
-    only: ContinuationReason | None = None,
+    only: Collection[ContinuationReason] | None = None,
 ) -> None:
     """Claim and settle every continuation or due wake this thread may run now, oldest first.
 
@@ -199,7 +199,7 @@ async def dispatch_pending_continuations(
         now=now(),
     )
     for row in rows:
-        if only is not None and row.reason != only:
+        if only is not None and row.reason not in only:
             continue
         async with (
             independent_wake_provider_context(),

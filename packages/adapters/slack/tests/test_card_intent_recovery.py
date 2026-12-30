@@ -9,6 +9,7 @@ from typing import Any
 
 import aiohttp
 import pytest
+import yarl
 from aioresponses import CallbackResult
 from cryptography.fernet import Fernet
 from daimon.adapters.slack import boot_sweep
@@ -29,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from .harness import build_slack_runtime
 
 _REPLIES = re.compile(r"https://slack\.com/api/conversations\.replies.*")
+_HISTORY = re.compile(r"https://slack\.com/api/conversations\.history.*")
 _UPDATE_URL = "https://slack.com/api/chat.update"
 _TEAM_ID = "T_CARD_RECOVERY"
 _THREAD_ID = "1000000000.000001"
@@ -205,6 +207,28 @@ async def test_duplicate_matches_are_all_edited_before_intent_retirement(
         f"{intent.created_at.timestamp() + 0.1:.6f}",
         f"{intent.created_at.timestamp() + 0.2:.6f}",
     ]
+    assert await _remaining_intents(db_session_factory) == []
+
+
+async def test_a_private_chats_card_is_found_among_its_messages(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """It has no thread to read."""
+    intent = await _create_intent(db_session_factory, thread_id="dm:1b4e", channel_id="D_TEST")
+    clock = _Clock(intent.created_at + dt.timedelta(seconds=1))
+    runtime = build_slack_runtime(Fernet.generate_key().decode(), db_session_factory)
+    card = f"{intent.created_at.timestamp() + 0.1:.6f}"
+    mock = fake_slack_web_client.mock
+    mock.clear()
+    mock.get(_HISTORY, payload=_page([_message(card, intent.id.hex)]))
+    mock.post(_UPDATE_URL, payload={"ok": True, "ts": card, "channel": "D_TEST"})
+
+    await _run_recovery(runtime, [intent], fake_slack_web_client, monkeypatch, clock)
+
+    [edited] = mock.requests[("POST", yarl.URL(_UPDATE_URL))]
+    assert (edited.kwargs["json"]["channel"], edited.kwargs["json"]["ts"]) == ("D_TEST", card)
     assert await _remaining_intents(db_session_factory) == []
 
 

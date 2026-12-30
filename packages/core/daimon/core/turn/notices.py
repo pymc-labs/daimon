@@ -25,7 +25,7 @@ from daimon.core.turn.errors import (
 from daimon.core.turn.host_spend_cap import SpendLimitPassed
 from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.turn.status_lines import format_duration
-from daimon.core.turn.termination import TerminationReason
+from daimon.core.turn.termination import STOPPED_ENDS, TerminationReason
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.drivers.selfhosted.wire import (
     ACTION_NOT_PENDING,
@@ -277,7 +277,7 @@ _REFUSALS: dict[AdmissionDenialReason, _Copy] = {
         "Daimon can't accept your request here.", "Ask an admin to add you."
     ),
     "membership_unavailable": _Copy(
-        "Server membership is temporarily unavailable.", "Try again in a minute."
+        "I couldn't check your access just now.", "Try again in a minute."
     ),
     "runs_elsewhere": _COPY[TerminationReason.ADMISSION_AGENT_PINNED_ELSEWHERE],
     "own_agents_only": _COPY[TerminationReason.ADMISSION_CHANNEL_ISOLATED],
@@ -495,6 +495,10 @@ _DM_REFUSALS: dict[AdmissionDenialReason, _Copy] = {
     "writers_none": _Copy(
         "Daimon can't reply in this channel.", "Ask somewhere else, or ask an admin."
     ),
+    # A chat that /dm-me moved here still spends its channel's budget.
+    "channel_budget_exceeded": _Copy(
+        "The channel budget for this conversation is used up.", "An admin can raise it."
+    ),
 }
 
 
@@ -621,13 +625,6 @@ class TerminationNotice:
         return "\n\n".join(lines)
 
 
-_STOPPED_ENDS = frozenset(
-    {
-        TerminationReason.INTERRUPTED,
-        TerminationReason.INTERRUPT_TIMEOUT,
-        TerminationReason.RECOVERY_CANCELLED,
-    }
-)
 _NOT_STARTED_PREFIXES = ("admission_", "missing_config", "resolver_miss", "session_")
 _STARTED_SESSION_ENDS = frozenset({TerminationReason.SESSION_TERMINATED})
 
@@ -637,7 +634,7 @@ def ended_label(reason: TerminationReason, elapsed_seconds: float) -> str:
     if reason.value.startswith(_NOT_STARTED_PREFIXES) and reason not in _STARTED_SESSION_ENDS:
         return "Not started"
     took = format_duration(elapsed_seconds)
-    if reason in _STOPPED_ENDS:
+    if reason in STOPPED_ENDS:
         return f"Stopped after {took}"
     if reason is TerminationReason.CEILING:
         return f"Timed out after {took}"

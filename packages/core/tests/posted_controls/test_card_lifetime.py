@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt, prompt_for_tool_call
@@ -21,6 +22,7 @@ from daimon.core.posted_controls.lifecycle import (
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
 from daimon.core.turn.approvals import CARD_TURN_MARGIN, card_timeout, interactive_decider
 from daimon.core.turn.ceiling import TURN_CEILING_S, current_turn_deadline
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.stopped_clock import stopped_clock
 from pydantic import ValidationError
 
@@ -115,6 +117,64 @@ async def test_a_card_still_open_pings_its_requester_once(monkeypatch):
 
 async def _retire(_card: _Card, _state: str) -> None:
     return None
+
+
+@pytest.mark.parametrize("ending", ["answered", "expired", "cancelled"])
+@pytest.mark.parametrize("wait", ["token", "local"])
+async def test_a_reminder_is_deleted_once_its_card_has_ended(monkeypatch, wait, ending):
+    monkeypatch.setattr(lifecycle, "REMIND_AFTER_S", 0.02)
+    monkeypatch.setattr(lifecycle, "REMIND_MIN_LEFT_S", 0.02)
+    prompt = _prompt(0.3 if ending == "expired" else 30)
+    reminded, deleted, tokens = asyncio.Event(), [], []
+
+    async def remind():
+        reminded.set()
+        return lambda: asyncio.sleep(0, deleted.append("reminder"))
+
+    async def post(token: str) -> _Card:
+        tokens.append(token)
+        return _Card(prompt)
+
+    async def retired(_state: str) -> None:
+        return None
+
+    controls = PostedConfirmations[_Card]()
+    future = asyncio.get_running_loop().create_future()
+    if wait == "token":
+        asking = controls.confirm(prompt, post=post, retire=_retire, remind=remind)
+    else:
+        asking = wait_local_confirmation(
+            prompt, future, stop=lambda: None, retire=retired, remind=remind
+        )
+    waiting = asyncio.create_task(asking)
+    async with hang_limit("the reminder and the end of its card"):
+        await reminded.wait()
+        assert deleted == [], "it stays while the card still waits"
+        if ending == "answered" and wait == "token":
+            assert controls.claim(tokens[0], "U1", "denied") is None
+        elif ending == "answered":
+            future.set_result("denied")
+        elif ending == "cancelled":
+            waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        await lifecycle.drain_card_edits(5)
+    assert deleted == ["reminder"]
+
+
+async def test_a_reminder_that_cannot_be_deleted_changes_nothing(monkeypatch):
+    monkeypatch.setattr(lifecycle, "REMIND_AFTER_S", 0.02)
+    monkeypatch.setattr(lifecycle, "REMIND_MIN_LEFT_S", 0.02)
+
+    async def remind():
+        return AsyncMock(side_effect=ConnectionError("the platform refused"))
+
+    prompt = _prompt(0.2)
+    controls = PostedConfirmations[_Card]()
+    answer = await controls.confirm(
+        prompt, post=lambda _: asyncio.sleep(0, _Card(prompt)), retire=_retire, remind=remind
+    )
+    assert answer == "expired"
+    assert await lifecycle.drain_card_edits(5) == 0
 
 
 async def test_a_press_while_the_card_is_being_posted_waits_for_the_post_and_counts_once():

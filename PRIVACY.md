@@ -150,13 +150,14 @@ rule on that bucket to match their retention.
 
 ## Your rights via `/privacy`
 
-On Discord, run `/privacy` in a server where your account is linked. On Slack,
-run `/privacy`. On Teams, send `privacy`; the bot replies in your private chat.
+On Discord, run `/privacy` in a server where your account is linked, or in a
+direct message with the bot, which lists every such server. On Slack, run
+`/privacy`. On Teams, send `privacy`; the bot replies in your private chat.
 You can:
 
 - **View** who stores what about you: Daimon, Anthropic and any other provider
   an admin turned on, and whether admins monitor agents in that workspace.
-- **Export** a summary, on Slack and Teams. Discord has no export.
+- **Export** a summary.
 - **Delete** your account and its linked personal records.
 
 Deletion covers every server, workspace and organisation linked to your

@@ -8,9 +8,7 @@ from the credential button: it is what stops a future reader from "completing"
 this by adding a bot-process handler. Nothing here creates a request row, a
 minted token, an expiry, or a dynamic item, and nothing should.
 
-Reuses `_send_message_impl`'s exact require/resolve/permission-check order
-(`tools/discord/_send.py`) rather than re-implementing any of it, so posting
-this button carries the same channel-visibility discipline as `send_message`.
+Where it may go is `_card_place`'s to say.
 
 Imports the install-URL builder from `daimon.core.github_app_auth` — that is
 the single place the URL is constructed. This module defines no URL template
@@ -22,29 +20,20 @@ from __future__ import annotations
 import discord
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools.discord._card_place import card_place
 from daimon.adapters.mcp.tools.discord._client import (
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
     _require_discord_identity,  # pyright: ignore[reportPrivateUsage]
-    _require_guild_channel,  # pyright: ignore[reportPrivateUsage]
-    _require_guild_id,  # pyright: ignore[reportPrivateUsage]
-    _resolve_channel,  # pyright: ignore[reportPrivateUsage]
-    _resolve_member,  # pyright: ignore[reportPrivateUsage]
     rest_client,  # pyright: ignore[reportPrivateUsage]
 )
-from daimon.adapters.mcp.tools.discord._visibility import (
-    _check_send_permission,  # pyright: ignore[reportPrivateUsage]
-    _check_thread_view,  # pyright: ignore[reportPrivateUsage]
-    _ensure_thread_parent_cached,  # pyright: ignore[reportPrivateUsage]
-    _require_discord_channel_writable,  # pyright: ignore[reportPrivateUsage]
-)
 from daimon.core.github_app_auth import build_app_install_url
+from daimon.core.notice_facts import fact_lines
 from daimon.core.outbound.opt_out import untag_opted_out
-from fastmcp.exceptions import ToolError
 
 
-def _build_message_body(*, requester_platform_user_id: str, purpose: str) -> str:
+def _build_message_body(*, who: str, purpose: str) -> str:
     return (
-        f"<@{requester_platform_user_id}> wants to reach a private GitHub repository "
+        f"{who} to reach a private GitHub repository "
         f"({purpose}) — installing the GitHub App grants read access to the "
         "repositories you choose, so skill sync and repo cloning can reach them "
         "without anyone pasting a token.\n"
@@ -62,37 +51,32 @@ async def _post_app_install_button_impl(  # pyright: ignore[reportUnusedFunction
 ) -> str:
     """Post the App install link as a Discord link button. Returns the sent message id."""
     requester_id = _require_discord_identity(auth)
-    guild_id = _require_guild_id(auth)
     bot_token = _require_bot_token(runtime)
 
     url = build_app_install_url(slug)
     button: discord.ui.Button[discord.ui.View] = discord.ui.Button(
         style=discord.ButtonStyle.link,
+        label="Install GitHub App",
         url=url,
     )
     view: discord.ui.View = discord.ui.View(timeout=None)
     view.add_item(button)
 
     async with rest_client(bot_token) as c:
-        _, member = await _resolve_member(c, guild_id, requester_id)
-        raw_channel = await _resolve_channel(c, channel_id)
-        channel = _require_guild_channel(raw_channel, guild_id)
-        if isinstance(channel, discord.Thread):
-            # Thread.permissions_for needs the parent in the guild cache;
-            # the per-call REST client starts with an empty one.
-            await _ensure_thread_parent_cached(channel)
-            await _check_thread_view(c, channel, member, requester_id)
-        _check_send_permission(channel, member)
-        await _require_discord_channel_writable(runtime, auth, channel)
-        if not isinstance(channel, discord.abc.Messageable):
-            raise ToolError("channel does not support sending messages")
-        content = _build_message_body(requester_platform_user_id=requester_id, purpose=purpose)
+        place = await card_place(c, runtime, auth, channel_id=channel_id)
+        if place.dm_server is not None:
+            said = _build_message_body(who="You want", purpose=purpose)
+            server = fact_lines(("Server", discord.utils.escape_markdown(place.dm_server)))
+            return str((await place.send(content=f"{said}\n-# {server}", view=view)).id)
         # Someone who asked never to be tagged is named, not pinged.
         content = await untag_opted_out(
-            runtime.session_factory, tenant_id=auth.tenant_id, platform="discord", text=content
+            runtime.session_factory,
+            tenant_id=auth.tenant_id,
+            platform="discord",
+            text=_build_message_body(who=f"<@{requester_id}> wants", purpose=purpose),
         )
         ping = f"<@{requester_id}>" in content
-        sent = await channel.send(
+        sent = await place.send(
             content=content,
             view=view,
             allowed_mentions=discord.AllowedMentions(

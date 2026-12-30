@@ -1,8 +1,9 @@
-"""The "Search models" button and its one-field form, shared by every Discord model select.
+"""The search button and its one-field form, shared by every Discord model select and the
+agent picker of a direct message.
 
 A select holds 25 options; a self-hosted workspace may offer hundreds. Past the limit a
 select carries this button: the person types part of a name, and the select then lists the
-first 25 matches (`daimon.core.model_switch.ModelPicker.limited`).
+first 25 matches (`daimon.core.model_switch.ModelPicker.limited` for models).
 """
 
 from __future__ import annotations
@@ -13,18 +14,24 @@ from typing import Any
 import discord
 
 SEARCH_LABEL = "Search models"
+SEARCH_FIELD = "Part of a model's name"
 
 
-class ModelSearchModal(discord.ui.Modal):
+class SearchModal(discord.ui.Modal):
     """One field; an empty search brings the whole list back."""
 
     def __init__(
-        self, query: str, on_search: Callable[[discord.Interaction[Any], str], Awaitable[None]]
+        self,
+        query: str,
+        on_search: Callable[[discord.Interaction[Any], str], Awaitable[None]],
+        *,
+        title: str = SEARCH_LABEL,
+        field: str = SEARCH_FIELD,
     ) -> None:
-        super().__init__(title=SEARCH_LABEL)
+        super().__init__(title=title)
         self._on_search = on_search
-        self.query: discord.ui.TextInput[ModelSearchModal] = discord.ui.TextInput(
-            label="Part of a model's name",
+        self.query: discord.ui.TextInput[SearchModal] = discord.ui.TextInput(
+            label=field,
             default=query or None,
             required=False,
             max_length=100,
@@ -36,15 +43,23 @@ class ModelSearchModal(discord.ui.Modal):
 
 
 def search_button(
-    query: str, on_search: Callable[[discord.Interaction[Any], str], Awaitable[None]]
+    query: str,
+    on_search: Callable[[discord.Interaction[Any], str], Awaitable[None]],
+    *,
+    label: str = SEARCH_LABEL,
+    title: str = SEARCH_LABEL,
+    field: str = SEARCH_FIELD,
+    custom_id: str | None = None,
 ) -> discord.ui.Button[Any]:
     """The button that opens the form, with the last search in it."""
     button: discord.ui.Button[Any] = discord.ui.Button(
-        label=SEARCH_LABEL, style=discord.ButtonStyle.secondary
+        label=label, style=discord.ButtonStyle.secondary, custom_id=custom_id
     )
 
     async def opened(interaction: discord.Interaction[Any]) -> None:
-        await interaction.response.send_modal(ModelSearchModal(query, on_search))
+        await interaction.response.send_modal(
+            SearchModal(query, on_search, title=title, field=field)
+        )
 
     button.callback = opened  # type: ignore[method-assign]  # per-instance callback
     return button

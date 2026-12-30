@@ -92,6 +92,21 @@ def _copy(text):
     return " ".join(text.replace("**", "").split())
 
 
+def _response():
+    """What a press can call; it is answered once, after which the message is edited."""
+    answered = []
+
+    async def answer(*args, **kwargs):
+        answered.append(True)
+
+    return SimpleNamespace(
+        is_done=lambda: bool(answered),
+        defer=AsyncMock(side_effect=answer),
+        send_message=AsyncMock(side_effect=answer),
+        edit_message=AsyncMock(side_effect=answer),
+    )
+
+
 def _old_view(text, controls=()):
     """A card as it was posted when one text held the request, the warning and the outcome."""
     view = discord.ui.LayoutView(timeout=None)
@@ -117,7 +132,7 @@ class DiscordTransport:
         self.before_send = None
         self.before_edit = None
         self.before_delete = None
-        self.message = SimpleNamespace(id=44, edit=self.edit)
+        self.message = SimpleNamespace(id=44, edit=self.edit, content="")
 
     async def send(self, *, view, allowed_mentions):
         assert allowed_mentions.to_dict()["parse"] == []
@@ -140,7 +155,7 @@ class DiscordTransport:
                 raise discord.HTTPException(SimpleNamespace(status=403, reason="Forbidden"), None)
             del self.visible[message_id]
 
-        self.message = SimpleNamespace(id=message_id, edit=edit, delete=delete)
+        self.message = SimpleNamespace(id=message_id, edit=edit, delete=delete, content="")
         return self.message
 
     async def edit(self, *, view, allowed_mentions):
@@ -170,10 +185,10 @@ class DiscordTransport:
             type=discord.InteractionType.component,
             guild_id=self.guild.id,
             channel_id=self.id if thread is None else thread,
-            message=self.message if message is None else SimpleNamespace(id=message),
+            message=self.message if message is None else SimpleNamespace(id=message, content=""),
             user=SimpleNamespace(id=user),
             data={"custom_id": button.custom_id, "component_type": 2},
-            response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+            response=_response(),
         )
 
 
@@ -189,14 +204,17 @@ class PrivateTransport(DiscordTransport, discord.DMChannel):
         self.recipients = []
 
     def click(self, button, *, user=55, guild=None, channel=33, message=None):
+        pressed = self.message if message is None else SimpleNamespace(id=message, content="")
         return SimpleNamespace(
             type=discord.InteractionType.component,
             guild_id=guild,
             channel_id=channel,
-            message=self.message if message is None else SimpleNamespace(id=message),
+            message=pressed,
             user=SimpleNamespace(id=user),
             data={"custom_id": button.custom_id, "component_type": 2},
-            response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+            response=_response(),
+            original_response=AsyncMock(return_value=pressed),
+            edit_original_response=AsyncMock(),
         )
 
 
@@ -1629,6 +1647,16 @@ async def test_terminal_notice_uses_the_stored_outcome(card_case, state):
         assert "Nothing changed." not in text
 
 
+@pytest.mark.parametrize("card_case", ["private", None], indirect=True)
+async def test_an_unanswered_card_says_so_in_a_private_chat_only(card_case):
+    _, issued, server = card_case
+    row = issued.row.model_copy(update={"status": "expired", "finished_at": at(2)})
+    notice = _stored_notice(row, server)
+    private = row.evidence.source.private
+    assert (notice.lead == "Not answered in time.") is private
+    assert (notice.lead == "Expired") is not private
+
+
 async def _start_card_lease(card: RunningCard, *, ttl: int) -> Lease:
     row = card.issued.row
     source = row.evidence.source
@@ -2118,8 +2146,11 @@ async def test_private_card_is_answered_from_its_own_channel(card_case, answer_i
             ({"guild": 11}, ended),
         ]:
             click = await card.press(enabled[0], **route)
-            refusal = click.response.send_message.await_args.kwargs
-            assert refusal["ephemeral"] is True and expected in _text(refusal["view"])
+            if "guild" in route:
+                refusal = click.response.send_message.await_args.kwargs
+                assert refusal["ephemeral"] is True and expected in _text(refusal["view"])
+            else:  # in a private chat the refusal is a line on the pressed message
+                assert expected in click.edit_original_response.await_args.kwargs["content"]
             assert (await card.stored()).status == "pending"
         click = await card.press(enabled[answer_index])
         click.response.defer.assert_awaited_once()
@@ -2165,9 +2196,8 @@ async def test_startup_closes_an_open_private_card(card_case):
     assert "This request has ended." in _text(view) and not _buttons(view)
     click = card.transport.click(_buttons(active)[0])
     assert await restarted.handle_press(click)
-    assert "This request has ended. Ask again." in _text(
-        click.response.send_message.await_args.kwargs["view"]
-    )
+    edit = click.edit_original_response.await_args.kwargs
+    assert "This request has ended. Ask again." in edit["content"] and edit["view"] is None
     assert (await card.stored()).status == "pending"
 
 

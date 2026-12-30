@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from daimon.core.notice_facts import fact_lines
 from daimon.core.stores.github_access_requests import AccessRequest
 
 
@@ -14,6 +15,39 @@ class RequestCard:
     primary: str | None
     secondary: tuple[str, ...] = ()
     names_repos: bool = False
+
+
+def dm_card_parts(text: str, *, server: str | None, repo_names: list[str]) -> tuple[str, str]:
+    """A card's title and body in its asker's own direct message, which say the server and the
+    repo it is about: its one reader asked for that repo."""
+    title, _, detail = text.partition("\n")
+    repos = ", ".join(repo_names)
+    facts = fact_lines(("Server", server), ("Repo", None if repos in text else repos))
+    return title, "\n\n".join(part for part in (facts, detail) if part)
+
+
+def admin_step(request: AccessRequest) -> str:
+    """What an asker in a direct message, where no admin is asked, can ask one to do."""
+    where = (
+        "of this server to run /github connect there"
+        if request.platform == "discord"
+        else "to run /github"
+    )
+    return (
+        f"Ask an admin {where} and add {', '.join(request.repo_names)} to {request.agent_name}. "
+        f"{request.agent_name} goes on here by itself once it is added."
+    )
+
+
+def dm_admin_step_card(request: AccessRequest, *, own_access: bool) -> RequestCard:
+    """The same words whether or not the server has the repo, which its asker may not learn."""
+    own = "\nYour own GitHub account needs access to the repo too." if own_access else ""
+    return RequestCard(
+        f"{request.agent_name} can't use this repo for you yet.\n"
+        f"No admin was asked. {admin_step(request)}{own}",
+        None,
+        ("Cancel request",),
+    )
 
 
 def slack_mrkdwn_escape(value: str) -> str:
@@ -29,8 +63,10 @@ def requester_card(
     needs_more_ability: bool = False,
     ability: Literal["read", "write"],
     admin_status: Literal["unseen", "recent", "unavailable"] | None = None,
+    in_dm: bool = False,
 ) -> RequestCard:
-    """A name is shown only after a caller proved it is connected here."""
+    """A name is shown only after a caller proved it is connected here, or in the asker's own
+    direct message."""
     if request.status == "waiting_github":
         return RequestCard("Waiting for GitHub confirmation.", None, ("Cancel request",))
     if not asker_is_admin:
@@ -58,7 +94,8 @@ def requester_card(
             None,
             ("Cancel request",),
         )
-    name = ", ".join(connected_names) if connected_names else "a repo that isn't connected yet"
+    shown = connected_names or (tuple(request.repo_names) if in_dm else ())
+    name = ", ".join(shown) if shown else "a repo that isn't connected yet"
     if needs_more_ability and connected_names:
         title = f"Let {request.agent_name} open issues and pull requests in {name}?"
         action = "Allow"

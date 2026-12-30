@@ -70,6 +70,27 @@ async def test_a_card_with_a_button_reaches_one_person_or_is_refused() -> None:
     )
 
 
+async def test_a_lead_notice_names_the_server_it_is_about() -> None:
+    dm = MagicMock(send=AsyncMock())
+
+    async def open_dm(guild: int, user: int) -> MagicMock:
+        return dm
+
+    async def can_read(guild: int, channel: int, user: int) -> bool:
+        return True
+
+    send = discord_lead_notifier(
+        open_dm, can_read, lambda: False, {}, server_of=lambda guild_id: "Acme"
+    )
+    assert await send(_notice(), "400") == "sent"
+    shown = "\n".join(component_text(dm.send.await_args.kwargs["view"].to_components()))
+    assert "Server: Acme" in shown and shown.index("Server: Acme") < shown.index("A notice from")
+    quiet = discord_lead_notifier(open_dm, can_read, lambda: False, {})
+    assert await quiet(_notice(), "400") == "sent"
+    shown = "\n".join(component_text(dm.send.await_args.kwargs["view"].to_components()))
+    assert "Server:" not in shown, "an unreadable server name is left out"
+
+
 @pytest.mark.parametrize("stage", ["read", "open"])
 @pytest.mark.parametrize(
     ("payload", "outcome"),

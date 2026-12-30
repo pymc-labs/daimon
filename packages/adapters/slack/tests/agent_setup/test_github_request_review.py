@@ -172,6 +172,8 @@ async def test_review_requires_card_ts_and_live_admin(monkeypatch: pytest.Monkey
         id=request_id,
         tenant_id=tenant_id,
         parent_channel_id="C1",
+        thread_id="123.0",
+        requester_account_id=uuid.uuid4(),
         admin_card_message_id="123.456",
         status="open",
         agent_name="Helper",

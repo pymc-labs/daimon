@@ -11,7 +11,7 @@ the same way on every path. Unknown groups fail closed.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -23,7 +23,7 @@ from daimon.core.anthropic_guard import anthropic_configured, anthropic_disabled
 from daimon.core.authz import Action, AgentRef, Place, Subject, Surface, authorize, build_agent_ref
 from daimon.core.channel_audience import channel_has_outsiders, requester_standing
 from daimon.core.config import Settings, env_admits
-from daimon.core.defaults.ma_index import list_agents_by_tenant
+from daimon.core.defaults.ma_index import list_agents_by_tenant, list_agents_by_tenants
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_READER_OF
 from daimon.core.dm_routing import (
     Candidate,
@@ -36,9 +36,10 @@ from daimon.core.dm_routing import (
     resolve,
     routed,
 )
-from daimon.core.features.snapshot import FeaturePlace, feature_in
+from daimon.core.features.snapshot import feature_by_agent
 from daimon.core.membership import MembershipResolver
 from daimon.core.native_admins import GroupLookupFailed, GroupMembers
+from daimon.core.notice_facts import fact_lines
 from daimon.core.permissions import dm_source_limited
 from daimon.core.stores import dm_access as store
 from daimon.core.stores.access_policy import load_access_policy
@@ -71,7 +72,7 @@ SEALED_SINCE_MESSAGE = (
     "This DM was closed because its channel no longer lets its conversation move to a DM."
     "\n\nKeep working in that channel."
 )
-_CHAT_OVER = "This private conversation is over, so nothing was done.\n\nAsk Daimon again."
+CHAT_OVER = "This private conversation is over, so nothing was done.\n\nAsk Daimon again."
 
 
 @dataclass(frozen=True)
@@ -102,14 +103,44 @@ def dm_agent_of(agent: BetaManagedAgentsAgent, config_name: str | None = None) -
     )
 
 
+class DmAgentListing:
+    """The DM agents of several workspaces, from one listing made when first asked for.
+
+    Anthropic lists the whole organisation's agents every time, so a path that asks about
+    each of a person's workspaces passes one of these instead of listing once for each."""
+
+    def __init__(self, tenant_ids: Collection[uuid.UUID], anthropic: AsyncAnthropic | None) -> None:
+        self._tenant_ids = tenant_ids
+        self._anthropic = anthropic
+        self._hosted: dict[uuid.UUID, list[BetaManagedAgentsAgent]] | None = None
+
+    async def agents_of(self, session: AsyncSession, tenant_id: uuid.UUID) -> list[DmAgent]:
+        if self._hosted is None:
+            self._hosted = (
+                await list_agents_by_tenants(self._anthropic, tenant_ids=self._tenant_ids)
+                if anthropic_configured(self._anthropic)
+                else {}
+            )
+        return dm_agents_of(
+            [
+                *self._hosted.get(tenant_id, []),
+                *await list_live_agent_facts(session, tenant_id=tenant_id),
+            ]
+        )
+
+
 async def list_dm_agents(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
     anthropic: AsyncAnthropic | None,
     records: async_sessionmaker[AsyncSession],
+    listing: DmAgentListing | None = None,
 ) -> list[DmAgent]:
-    """The workspace's own agents by name; published report readers are never DM agents."""
+    """The workspace's own agents by name; published report readers are never DM agents.
+    `listing` when the caller asks about several workspaces."""
+    if listing is not None:
+        return await listing.agents_of(session, tenant_id)
     agents = (
         await list_live_agent_facts(session, tenant_id=tenant_id)
         if anthropic_disabled() and not anthropic_configured(anthropic)
@@ -124,6 +155,7 @@ async def list_routable_dm_agents(
     tenant_id: uuid.UUID,
     anthropic: AsyncAnthropic | None,
     records: async_sessionmaker[AsyncSession],
+    listing: DmAgentListing | None = None,
 ) -> list[DmAgent]:
     """`list_dm_agents`, but not asked for a workspace that is unrouted with no default.
 
@@ -133,7 +165,9 @@ async def list_routable_dm_agents(
     routing = await load_routing(session, tenant_id=tenant_id)
     if not routed(routing.grants, routing.rules) and routing.default is None:
         return []
-    return await list_dm_agents(session, tenant_id=tenant_id, anthropic=anthropic, records=records)
+    return await list_dm_agents(
+        session, tenant_id=tenant_id, anthropic=anthropic, records=records, listing=listing
+    )
 
 
 def dm_agents_of(agents: Iterable[BetaManagedAgentsAgent]) -> list[DmAgent]:
@@ -253,19 +287,14 @@ async def load_routing(session: AsyncSession, *, tenant_id: uuid.UUID) -> DmRout
     return DmRouting(grants, rules, await get_dm_agent_name(session, tenant_id=tenant_id))
 
 
-async def _candidate(
-    session: AsyncSession,
-    settings: Settings | None,
+def _candidate(
     policy: TenantAccessPolicy,
-    *,
-    tenant_id: uuid.UUID,
-    platform: str,
     agent: DmAgent,
     subject: Subject,
+    *,
+    dm_on: bool,
     admin_exempt: bool,
 ) -> Candidate:
-    place = FeaturePlace(tenant_id, platform, agent_id=agent.ma_agent_id)
-    dm_on = (await feature_in(session, settings, place, "direct_messages")).on
     if not dm_on:
         return Candidate(agent.name, False, False)
     # An agent's pins and isolation apply to a DM without an admin exemption, except on a
@@ -327,15 +356,20 @@ async def decide_dm(
         if account_id is None
         else await store.get_pick(session, tenant_id=tenant_id, account_id=account_id)
     )
+    taking = await feature_by_agent(
+        session,
+        settings,
+        tenant_id=tenant_id,
+        platform=platform,
+        key="direct_messages",
+        agent_ids={agent.ma_agent_id for agent in agents},
+    )
     candidates = [
-        await _candidate(
-            session,
-            settings,
+        _candidate(
             policy,
-            tenant_id=tenant_id,
-            platform=platform,
-            agent=agent,
-            subject=subject,
+            agent,
+            subject,
+            dm_on=taking[agent.ma_agent_id].on,
             admin_exempt=admin_exempt,
         )
         for agent in agents
@@ -348,6 +382,14 @@ async def decide_dm(
         default=routing.default,
         pick=None if picked is None else picked.agent_name,
     )
+
+
+def sealed_since(conversation: DirectMessageRow, server: str | None = None) -> str:
+    """The notice that this DM closed, with the channel to go back to and, where a person may
+    be in several, its server."""
+    channel = conversation.source_channel_id
+    where = fact_lines(("Channel", f"<#{channel}>" if channel else None), ("Server", server))
+    return f"{SEALED_SINCE_MESSAGE}\n\n{where}" if where else SEALED_SINCE_MESSAGE
 
 
 def source_is_sealed(policy: TenantAccessPolicy, conversation: DirectMessageRow) -> bool:
@@ -384,9 +426,9 @@ async def private_chat_over(
         session, tenant_id=tenant_id, account_id=account_id, scope_id=scope_id
     )
     if conversation is None:
-        return _CHAT_OVER
+        return CHAT_OVER
     policy = await load_access_policy(session, tenant_id=tenant_id)
-    return SEALED_SINCE_MESSAGE if source_is_sealed(policy, conversation) else None
+    return sealed_since(conversation) if source_is_sealed(policy, conversation) else None
 
 
 def tenant_ready(tenant: TenantRow | None, *, platform: str | None = None) -> bool:
@@ -404,6 +446,39 @@ def dm_agent_subject(subject: Subject, *, cold_dm: bool, unattended: bool) -> Su
     return replace(subject, is_admin=False) if cold_dm or unattended else subject
 
 
+async def _claim_refusal(
+    session: AsyncSession, conversation: DirectMessageRow, *, stopped: bool
+) -> str | None:
+    """Why a reply of this conversation may no longer go out, by who holds the DM now.
+
+    A finished reply outlives its conversation: it still goes to the account it was written
+    for after the person started another one. A reply under way, or one they stopped, ends
+    when it is replaced. With no conversation left, the old one was sealed or deleted.
+    """
+    current = await get_conversation(
+        session,
+        platform=conversation.platform,
+        route_key=conversation.route_key,
+        external_user_id=conversation.external_user_id,
+    )
+    if current is None:
+        return "delivery_access_revoked"
+    if conversation.claimed_at is None and not stopped:
+        principal = await find_platform_principal(
+            session,
+            tenant_id=conversation.tenant_id,
+            platform=conversation.platform,
+            external_id=conversation.external_user_id,
+        )
+        same = principal is not None and principal.account_id == conversation.account_id
+        return None if same else "delivery_access_revoked"
+    if current.scope_id != conversation.scope_id or current.account_id != conversation.account_id:
+        return "delivery_access_revoked"
+    if conversation.claimed_at is not None and current.claimed_at != conversation.claimed_at:
+        return "claim_superseded"
+    return None
+
+
 async def private_chat_refusal(
     session: AsyncSession,
     settings: Settings | None,
@@ -417,33 +492,22 @@ async def private_chat_refusal(
     unattended: bool,
     ma_agent_id: str | None = None,
     check_claim: bool = False,
+    stopped: bool = False,
 ) -> str | None:
     """Read whether this conversation can still reach its answering agent.
 
-    Delivery checks its claim before the policy and resolves the conversation's binding.
-    Approval already has a proved conversation and an exact agent id. Resolved roles describe
-    what the membership lookup found, even when delivery has to use admitted roles for policy.
+    Delivery checks its claim (`_claim_refusal`) before the policy and resolves the
+    conversation's binding. Approval already has a proved conversation and an exact agent id.
+    Resolved roles describe what the membership lookup found, even when delivery has to use
+    admitted roles for policy.
     """
     tenant_id = conversation.tenant_id
     tenant = await get_tenant(session, tenant_id)
     enabled = await dm_enabled(session, tenant_id=tenant_id)
     if not enabled or not tenant_ready(tenant) or subject.verified_membership is False:
         return "delivery_access_revoked"
-    if check_claim:
-        current = await get_conversation(
-            session,
-            platform=conversation.platform,
-            route_key=conversation.route_key,
-            external_user_id=conversation.external_user_id,
-        )
-        if (
-            current is None
-            or current.scope_id != conversation.scope_id
-            or current.account_id != conversation.account_id
-        ):
-            return "delivery_access_revoked"
-        if conversation.claimed_at is not None and current.claimed_at != conversation.claimed_at:
-            return "claim_superseded"
+    if check_claim and (held := await _claim_refusal(session, conversation, stopped=stopped)):
+        return held
     if not authorize(policy, subject=subject, action=Action.START_TURN):
         return "delivery_access_revoked"
     if (
