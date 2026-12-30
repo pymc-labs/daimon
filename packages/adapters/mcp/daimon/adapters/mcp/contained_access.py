@@ -12,6 +12,7 @@ from daimon.core.contained_run import (
     ContainedGrant,
     admits,
     authority,
+    ceiling_now,
     contained_tool_policy,
     parse_contained_claim,
     verified_grant,
@@ -114,4 +115,31 @@ async def admits_claims(
         return False
 
 
-__all__ = ["admits_claims", "admits_identity"]
+async def admits_skill_identity(
+    sessions: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    identity: AuthIdentity,
+    *,
+    skill_id: str,
+    version: str,
+) -> bool:
+    """A load needs both its frozen pin and a pin still held at the run's place."""
+    if identity.contained_claim is None:
+        return True
+    grant = identity.contained_grant
+    pin = (skill_id, version)
+    if grant is None or grant.binding is None or pin not in grant.skills:
+        return False
+    try:
+        async with sessions() as session:
+            if not await authority(
+                session, settings, grant.binding, session_id=identity.chat_session_id
+            ):
+                return False
+            current = await ceiling_now(session, settings, grant)
+            return current is not None and pin in current.skills
+    except SQLAlchemyError:
+        return False
+
+
+__all__ = ["admits_claims", "admits_identity", "admits_skill_identity"]

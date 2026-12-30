@@ -222,10 +222,12 @@ async def test_a_permanent_watch_is_claimed_and_fires(permanent_watch):
             queued.tenant_id,
             queued.requester_account_id,
             queued.target_ma_agent_id,
+            channel_id=queued.parent_channel_id,
             platform=queued.platform,
         )
         assert await authority(db, None, run)
         assert not await authority(db, None, replace(run, platform="another-platform"))
+        assert not await authority(db, None, replace(run, channel_id="another-place"))
         assert not await authority(db, None, run, session_id="another-session")
 
 

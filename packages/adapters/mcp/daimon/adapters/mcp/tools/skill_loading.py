@@ -13,6 +13,7 @@ import re
 from datetime import UTC, datetime
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.contained_access import admits_skill_identity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import list_running_origins
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
@@ -162,6 +163,14 @@ def register_skill_loading_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         auth = await _auth(ctx)
         held = await session_skills(runtime, auth)
         skill = await _find(runtime, auth, name, held.skills)
+        if not await admits_skill_identity(
+            runtime.session_factory,
+            runtime.settings,
+            auth,
+            skill_id=skill.skill_id,
+            version=skill.version,
+        ):
+            raise ToolError("This run can no longer load that skill.")
         try:
             files = await fetch_skill_files(runtime.client, _scope(auth), skill)
         except SkillUnreadable as exc:

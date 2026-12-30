@@ -48,6 +48,7 @@ from daimon.core.authz import (
 from daimon.core.contained_run import (
     ContainedClaim,
     ContainedGrant,
+    RunIdentity,
     contained_tool_policy,
     parse_contained_claim,
 )
@@ -894,13 +895,24 @@ async def mint_agent_mcp_token(
     if contained_grant is not None and not contained_tool_policy(contained_grant):
         raise ValueError("an empty contained grant has no credential")
     contained_record = None if contained_grant is None else contained_grant.to_record()
-    contained_claim = (
+    contained_run = (
         None
         if contained_grant is None or contained_id is None
-        else ContainedClaim.of(contained_grant, contained_id)
+        else RunIdentity(
+            contained_grant.kind,
+            contained_id,
+            tenant_id,
+            account_id,
+            contained_grant.agent_id,
+            channel_id,
+            platform,
+        )
     )
-    if contained_grant is not None:
-        contained_grant.digest()  # Enforce the serialized size before inserting a row.
+    contained_claim = (
+        None
+        if contained_grant is None or contained_run is None
+        else ContainedClaim.of(contained_grant, contained_run)
+    )
     max_ttl_s = (
         PROVIDER_TURN_TOKEN_MAX_TTL_S if surface == "provider_turn" else PINNED_CHAT_TOKEN_MAX_TTL_S
     )

@@ -115,6 +115,10 @@ ALLOWED: dict[str, tuple[str, ...]] = {
         MCP + "tools/skill_uploads.py",
         MCP + "watch_polling.py",
     ),
+    "bounds a contained grant by the prepared target and current local definition": (
+        CORE + "contained_run.py",
+        CORE + "stores/contained_run.py",
+    ),
 }
 
 

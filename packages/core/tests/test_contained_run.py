@@ -1,10 +1,11 @@
 import ast
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from daimon.core._models import SelfHostedAgentRecord
+from daimon.core._models import Connection, SelfHostedAgentRecord
 from daimon.core.contained_run import (
     KEPT_ELSEWHERE,
     AgentIdentity,
@@ -13,6 +14,7 @@ from daimon.core.contained_run import (
     ContainedRun,
     RunIdentity,
     _contains,  # pyright: ignore[reportPrivateUsage]
+    admits,
     authority,
     ceiling,
     contained_tool_policy,
@@ -21,13 +23,17 @@ from daimon.core.contained_run import (
 )
 from daimon.core.mcp_identity import relay_url
 from daimon.core.routine_approval import revision_now
+from daimon.core.stores import connection_consents
+from daimon.core.stores.connection_consents import ConsentKey
+from daimon.core.stores.connections import create_connection
 from daimon.core.stores.routines import get_routine
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.testing.builders import new_routine, new_routine_execution, set_routine_private
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.shared_helpers import door_settings
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -41,80 +47,73 @@ def test_grant_digest_covers_every_capability() -> None:
         connector_reads=(("records", frozenset({"read"})),),
         definition_urls=(("records", "https://records.example.test/mcp"),),
     )
+    binding = RunIdentity(grant.kind, uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), grant.agent_id)
+    for changed in (
+        replace(binding, kind="another_kind"),
+        replace(binding, id=uuid.uuid4()),
+        replace(binding, agent_id="another_agent"),
+        replace(binding, tenant_id=uuid.uuid4()),
+        replace(binding, account_id=uuid.uuid4()),
+        replace(binding, platform="discord"),
+        replace(binding, channel_id="room-2"),
+    ):
+        assert grant.digest(binding) != grant.digest(changed)
 
-    assert (
-        grant.digest()
-        != ContainedGrant(
-            kind="private_job",
-            daimon_tools=frozenset({"now", "convert"}),
-            builtins=frozenset(),
-            skills=(),
-            servers=grant.servers,
-            connector_reads=grant.connector_reads,
-            definition_urls=grant.definition_urls,
-        ).digest()
-    )
-    assert (
-        grant.digest()
-        != ContainedGrant(
-            kind=grant.kind,
-            daimon_tools=grant.daimon_tools,
-            builtins=frozenset({"read"}),
-            skills=(),
-            servers=grant.servers,
-            connector_reads=grant.connector_reads,
-            definition_urls=grant.definition_urls,
-        ).digest()
-    )
-    assert (
-        grant.digest()
-        != ContainedGrant(
-            kind=grant.kind,
-            daimon_tools=grant.daimon_tools,
-            builtins=grant.builtins,
-            skills=(("guide", "v1"),),
-            servers=grant.servers,
-            connector_reads=grant.connector_reads,
-            definition_urls=grant.definition_urls,
-        ).digest()
-    )
-    assert (
-        grant.digest()
-        != ContainedGrant(
-            kind=grant.kind,
-            daimon_tools=grant.daimon_tools,
-            builtins=grant.builtins,
-            skills=(),
-            servers=(("records", "https://elsewhere.test/relay/records"),),
-            connector_reads=grant.connector_reads,
-            definition_urls=grant.definition_urls,
-        ).digest()
-    )
-    assert (
-        grant.digest()
-        != ContainedGrant(
-            grant.kind,
-            grant.daimon_tools,
-            grant.builtins,
-            grant.skills,
-            grant.servers,
-            grant.connector_reads,
-            "another_agent",
-            definition_urls=grant.definition_urls,
-        ).digest()
-    )
-    assert (
-        grant.digest()
-        != ContainedGrant(
-            grant.kind,
-            grant.daimon_tools,
-            grant.builtins,
-            grant.skills,
-            grant.servers,
-            grant.connector_reads,
-            definition_urls=(("records", "https://different.example.test/mcp"),),
-        ).digest()
-    )
+    assert grant.digest(binding) != ContainedGrant(
+        kind="private_job",
+        daimon_tools=frozenset({"now", "convert"}),
+        builtins=frozenset(),
+        skills=(),
+        servers=grant.servers,
+        connector_reads=grant.connector_reads,
+        definition_urls=grant.definition_urls,
+    ).digest(binding)
+    assert grant.digest(binding) != ContainedGrant(
+        kind=grant.kind,
+        daimon_tools=grant.daimon_tools,
+        builtins=frozenset({"read"}),
+        skills=(),
+        servers=grant.servers,
+        connector_reads=grant.connector_reads,
+        definition_urls=grant.definition_urls,
+    ).digest(binding)
+    assert grant.digest(binding) != ContainedGrant(
+        kind=grant.kind,
+        daimon_tools=grant.daimon_tools,
+        builtins=grant.builtins,
+        skills=(("guide", "v1"),),
+        servers=grant.servers,
+        connector_reads=grant.connector_reads,
+        definition_urls=grant.definition_urls,
+    ).digest(binding)
+    assert grant.digest(binding) != ContainedGrant(
+        kind=grant.kind,
+        daimon_tools=grant.daimon_tools,
+        builtins=grant.builtins,
+        skills=(),
+        servers=(("records", "https://elsewhere.test/relay/records"),),
+        connector_reads=grant.connector_reads,
+        definition_urls=grant.definition_urls,
+    ).digest(binding)
+    assert grant.digest(binding) != ContainedGrant(
+        grant.kind,
+        grant.daimon_tools,
+        grant.builtins,
+        grant.skills,
+        grant.servers,
+        grant.connector_reads,
+        "another_agent",
+        definition_urls=grant.definition_urls,
+    ).digest(binding)
+    assert grant.digest(binding) != ContainedGrant(
+        grant.kind,
+        grant.daimon_tools,
+        grant.builtins,
+        grant.skills,
+        grant.servers,
+        grant.connector_reads,
+        definition_urls=(("records", "https://different.example.test/mcp"),),
+    ).digest(binding)
 
 
 async def test_definition_now_uses_the_exact_record_id_and_never_falls_back(
@@ -222,11 +221,80 @@ async def test_a_watch_read_switched_off_after_preparation_is_refused(
     assert after is not None and not _contains(after, "records", "get_summary")
 
 
+async def test_a_removed_place_consent_narrows_a_prepared_read(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    settings = door_settings("records")
+    relay = str(relay_url(str(settings.mcp.public_url), "records"))
+    source_url = "https://records.example.test/mcp"
+    connection = await create_connection(
+        db_session,
+        tenant_id=tenant.id,
+        key="records",
+        name="Records",
+        url=source_url,
+        sign_in="signed",
+        signed_server="records",
+        added_by=account.id,
+        preapproved=True,
+    )
+    run = RunIdentity(
+        "watch_report",
+        uuid.uuid4(),
+        tenant.id,
+        account.id,
+        "agent_exact",
+        "channel-1",
+        tenant.platform,
+    )
+    key = ConsentKey(tenant.id, account.id, run.agent_id, tenant.platform, "channel-1")
+    await connection_consents.allow(db_session, key, connection.id)
+    source = ContainedRun(
+        run.kind,
+        frozenset(),
+        frozenset(),
+        (),
+        (("records", relay),),
+        (("records", frozenset({"get_summary"})),),
+        run.agent_id,
+        definition_urls=(("records", source_url),),
+    )
+    prepared = await ceiling(db_session, settings, run, source)
+    assert prepared is not None and prepared.consent_servers == ("records",)
+    assert prepared.connection_servers == ("records",)
+    target = AgentSpec(
+        name="exact",
+        model=ModelRef(provider="selfhosted", id="model"),
+        mcp_servers=(
+            MCPConnection(
+                name="records", url=relay, tool_policy={"allowed_tools": ["get_summary"]}
+            ),
+        ),
+    )
+    grant = replace(prepared.granted(target), binding=run)
+    assert await admits(db_session, settings, grant, "records", "get_summary")
+    await connection_consents.end_for_connection(db_session, connection_id=connection.id)
+    assert not await admits(db_session, settings, grant, "records", "get_summary")
+    await connection_consents.allow(
+        db_session,
+        replace(key, place_id="channel-2"),
+        connection.id,
+    )
+    assert not await admits(db_session, settings, grant, "records", "get_summary")
+    await connection_consents.allow(db_session, key, connection.id)
+    assert await admits(db_session, settings, grant, "records", "get_summary")
+    await db_session.execute(delete(Connection).where(Connection.id == connection.id))
+    assert not await admits(db_session, settings, grant, "records", "get_summary")
+
+
 async def test_private_authority_rechecks_the_fire_without_its_session_proof(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform=tenant.platform, external_id="42", tenant=tenant, account=account
+    )
     routine = await new_routine(
         db_session,
         tenant,
@@ -244,8 +312,12 @@ async def test_private_authority_rechecks_the_fire_without_its_session_proof(
         revision=await revision_now(db_session, live),
         expires_at=datetime.now(UTC) + timedelta(minutes=5),
     )
-    run = RunIdentity("private_job", execution, tenant.id, account.id, "agent_one")
+    run = RunIdentity(
+        "private_job", execution, tenant.id, account.id, "agent_one", "dm:private", tenant.platform
+    )
     assert await authority(db_session, None, run)
+    assert not await authority(db_session, None, replace(run, account_id=uuid.uuid4()))
+    assert not await authority(db_session, None, replace(run, channel_id="not-a-dm"))
     await set_routine_private(db_session, routine.id, private=False)
     assert not await authority(db_session, None, run)
 
@@ -303,7 +375,10 @@ def test_server_without_a_live_read_is_not_sent() -> None:
 def test_contained_claim_keeps_an_unknown_kind_and_refuses_malformed_shapes() -> None:
     run = ContainedRun("future_step", frozenset({"now"}), frozenset(), (), ())
     grant = ContainedGrant(run.kind, run.daimon_tools, run.builtins, run.skills, run.servers, ())
-    claim = ContainedClaim.of(grant, uuid.uuid4())
+    claim = ContainedClaim.of(
+        grant,
+        RunIdentity(grant.kind, uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), grant.agent_id),
+    )
     assert parse_contained_claim(claim.as_dict()) == claim
     assert parse_contained_claim({**claim.as_dict(), "other": "value"}) is None
     assert parse_contained_claim({**claim.as_dict(), "digest": "wrong"}) is None
@@ -353,6 +428,9 @@ def test_granted_only_removes() -> None:
         connector_reads=(("records", frozenset({"read", "write"})),),
         own_url="https://example.test/mcp",
         definition_urls=(("records", "https://records.example.test/mcp"),),
+        definition_skills=(("guide", "v1"),),
+        consent_servers=("records",),
+        connection_servers=("records",),
     )
     target = AgentSpec(
         name="worker",
@@ -379,6 +457,9 @@ def test_granted_only_removes() -> None:
     assert grant.daimon_tools == frozenset({"now"})
     assert grant.builtins == frozenset({"search"})
     assert grant.skills == (("guide", "v1"),)
+    assert grant.definition_skills == (("guide", "v1"),)
+    assert grant.consent_servers == ("records",)
+    assert grant.connection_servers == ("records",)
     assert grant.connector_reads == (("records", frozenset({"read"})),)
     assert contained_tool_policy(grant) == {DAIMON_SERVER_NAME: ["now"], "records": ["read"]}
     assert target.mcp_servers is not None
@@ -408,6 +489,7 @@ def test_grant_digest_includes_reads_and_oversize_refuses() -> None:
         (("records", frozenset({"read"})),),
         definition_urls=(("records", "https://records.example.test/mcp"),),
     )
+    binding = RunIdentity(grant.kind, uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), grant.agent_id)
     other = ContainedGrant(
         grant.kind,
         grant.daimon_tools,
@@ -417,9 +499,9 @@ def test_grant_digest_includes_reads_and_oversize_refuses() -> None:
         (("records", frozenset({"other_read"})),),
         definition_urls=grant.definition_urls,
     )
-    assert grant.digest() != other.digest()
+    assert grant.digest(binding) != other.digest(binding)
     assert ContainedGrant.from_record(grant.to_record()) == grant
     assert ContainedGrant.from_record({**grant.to_record(), "extra": True}) is None
     oversized = ContainedGrant(grant.kind, frozenset({"x" * 65536}), frozenset(), (), (), ())
     with pytest.raises(ValueError, match="size limit"):
-        oversized.digest()
+        oversized.digest(binding)

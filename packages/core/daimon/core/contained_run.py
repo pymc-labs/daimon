@@ -21,12 +21,14 @@ from daimon.core.capability_tools import ISOLATED_AGENT_TOOLS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.agent_daimon_tools import get_enabled_daimon_tools
 from daimon.core.stores.contained_run import (
+    connection_for_server,
     connector_allows,
+    consent_for_server,
     private_fire_routine_id,
     record_definition,
     watch_row,
 )
-from daimon.core.tool_safety import DAIMON_SERVER_NAME
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, operator_denied_key
 from mux.contracts.resources import AgentSpec, MCPConnection
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -86,6 +88,9 @@ class ContainedRun:
     agent_id: str = ""
     own_url: str | None = None
     definition_urls: tuple[tuple[str, str], ...] = ()
+    definition_skills: tuple[tuple[str, str], ...] = ()
+    consent_servers: tuple[str, ...] = ()
+    connection_servers: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         names = [name for name, _ in self.servers]
@@ -98,6 +103,11 @@ class ContainedRun:
             or len(self.definition_urls) != len({name for name, _ in self.definition_urls})
             or any(name not in names for name, _ in self.definition_urls)
             or any(name not in dict(self.definition_urls) for name, _ in self.connector_reads)
+            or any(pin not in self.skills for pin in self.definition_skills)
+            or len(self.consent_servers) != len(set(self.consent_servers))
+            or any(name not in names for name in self.consent_servers)
+            or len(self.connection_servers) != len(set(self.connection_servers))
+            or any(name not in names for name in self.connection_servers)
         ):
             raise ValueError("invalid contained run policy")
 
@@ -131,6 +141,7 @@ class ContainedRun:
         reads = tuple((name, tools) for name, tools in reads if tools)
         kept_names = {name for name, _ in reads}
         target_skills = {(skill.id, skill.version) for skill in target.skills or ()}
+        granted_skills = tuple(pin for pin in self.skills if pin in target_skills)
         target_builtins = {
             tool.name
             for tool in target.tools or ()
@@ -140,12 +151,17 @@ class ContainedRun:
             kind=self.kind,
             daimon_tools=own,
             builtins=self.builtins & target_builtins,
-            skills=tuple(pin for pin in self.skills if pin in target_skills),
+            skills=granted_skills,
             servers=tuple(pair for pair in self.servers if pair[0] in kept_names),
             connector_reads=reads,
             agent_id=self.agent_id,
             own_url=self.own_url,
             definition_urls=tuple(pair for pair in self.definition_urls if pair[0] in kept_names),
+            definition_skills=tuple(pin for pin in self.definition_skills if pin in granted_skills),
+            consent_servers=tuple(name for name in self.consent_servers if name in kept_names),
+            connection_servers=tuple(
+                name for name in self.connection_servers if name in kept_names
+            ),
         )
 
 
@@ -160,6 +176,9 @@ class ContainedGrant:
     agent_id: str = ""
     own_url: str | None = None
     definition_urls: tuple[tuple[str, str], ...] = ()
+    definition_skills: tuple[tuple[str, str], ...] = ()
+    consent_servers: tuple[str, ...] = ()
+    connection_servers: tuple[str, ...] = ()
     binding: RunIdentity | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -174,6 +193,11 @@ class ContainedGrant:
             or len(self.definition_urls) != len({name for name, _ in self.definition_urls})
             or any(name not in names for name, _ in self.definition_urls)
             or any(name not in dict(self.definition_urls) for name in read_names)
+            or any(pin not in self.skills for pin in self.definition_skills)
+            or len(self.consent_servers) != len(set(self.consent_servers))
+            or any(name not in names for name in self.consent_servers)
+            or len(self.connection_servers) != len(set(self.connection_servers))
+            or any(name not in names for name in self.connection_servers)
         ):
             raise ValueError("invalid contained grant")
 
@@ -183,6 +207,9 @@ class ContainedGrant:
             "agent_id": self.agent_id,
             "own_url": self.own_url,
             "definition_urls": [list(pair) for pair in sorted(self.definition_urls)],
+            "definition_skills": [list(pin) for pin in sorted(self.definition_skills)],
+            "consent_servers": sorted(self.consent_servers),
+            "connection_servers": sorted(self.connection_servers),
             "daimon_tools": sorted(self.daimon_tools),
             "builtins": sorted(self.builtins),
             "skills": [list(pin) for pin in sorted(self.skills)],
@@ -198,8 +225,23 @@ class ContainedGrant:
             raise ValueError("contained grant exceeds size limit")
         return encoded
 
-    def digest(self) -> str:
-        return hashlib.sha256(self._encoded()).hexdigest()
+    def digest(self, run: RunIdentity) -> str:
+        """Bind every allowance to the run and its credential's own place."""
+        self._encoded()
+        payload = {
+            "grant": self.to_record(),
+            "run": {
+                "kind": run.kind,
+                "id": str(run.id),
+                "tenant_id": str(run.tenant_id),
+                "account_id": str(run.account_id),
+                "agent_id": run.agent_id,
+                "platform": run.platform,
+                "channel_id": run.channel_id,
+            },
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        return hashlib.sha256(encoded).hexdigest()
 
     @classmethod
     def from_record(cls, value: object) -> ContainedGrant | None:
@@ -212,6 +254,9 @@ class ContainedGrant:
             "agent_id",
             "own_url",
             "definition_urls",
+            "definition_skills",
+            "consent_servers",
+            "connection_servers",
             "daimon_tools",
             "builtins",
             "skills",
@@ -247,6 +292,9 @@ class ContainedGrant:
             own, builtins = strings(row["daimon_tools"]), strings(row["builtins"])
             skills, servers = pairs(row["skills"]), pairs(row["servers"])
             definition_urls = pairs(row["definition_urls"])
+            definition_skills = pairs(row["definition_skills"])
+            consent_servers = strings(row["consent_servers"])
+            connection_servers = strings(row["connection_servers"])
             raw_reads = row["connector_reads"]
             if (
                 not isinstance(kind, str)
@@ -261,6 +309,9 @@ class ContainedGrant:
                 or skills is None
                 or servers is None
                 or definition_urls is None
+                or definition_skills is None
+                or consent_servers is None
+                or connection_servers is None
             ):
                 return None
             if not isinstance(raw_reads, list):
@@ -284,6 +335,9 @@ class ContainedGrant:
                 agent_id,
                 own_url,
                 definition_urls,
+                definition_skills,
+                consent_servers,
+                connection_servers,
             )
             if grant.to_record() != row:
                 return None
@@ -300,8 +354,8 @@ class ContainedClaim:
     id: uuid.UUID
 
     @classmethod
-    def of(cls, grant: ContainedGrant, run_id: uuid.UUID) -> ContainedClaim:
-        return cls(grant.kind, grant.digest(), run_id)
+    def of(cls, grant: ContainedGrant, run: RunIdentity) -> ContainedClaim:
+        return cls(grant.kind, grant.digest(run), run.id)
 
     def as_dict(self) -> dict[str, str | bool]:
         return {"kind": self.kind, "digest": self.digest, "id": str(self.id)}
@@ -330,7 +384,7 @@ def verified_grant(claim: ContainedClaim, row: McpTokenRow) -> ContainedGrant | 
     if row.kind != "agent" or row.surface != "provider_turn":
         return None
     grant = ContainedGrant.from_record(row.contained)
-    if grant is None or (grant.kind, grant.digest()) != (claim.kind, claim.digest):
+    if grant is None:
         return None
     if (
         row.agent_id is None
@@ -339,18 +393,18 @@ def verified_grant(claim: ContainedClaim, row: McpTokenRow) -> ContainedGrant | 
         != row.agent_id
     ):
         return None
-    return replace(
-        grant,
-        binding=RunIdentity(
-            claim.kind,
-            claim.id,
-            row.tenant_id,
-            row.account_id,
-            grant.agent_id,
-            row.channel_id,
-            row.platform,
-        ),
+    run = RunIdentity(
+        claim.kind,
+        claim.id,
+        row.tenant_id,
+        row.account_id,
+        grant.agent_id,
+        row.channel_id,
+        row.platform,
     )
+    if (grant.kind, grant.digest(run)) != (claim.kind, claim.digest):
+        return None
+    return replace(grant, binding=run)
 
 
 async def _private_authority(
@@ -358,14 +412,36 @@ async def _private_authority(
 ) -> bool:
     del session_id
     from daimon.core.routine_approval import private_run_authority
+    from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
+    from daimon.core.stores.identity import find_platform_principal
     from daimon.core.stores.routines import get_routine
+    from daimon.core.stores.tenants import get_tenant
 
     routine_id = await private_fire_routine_id(session, tenant_id=run.tenant_id, fire_id=run.id)
     if routine_id is None:
         return False
     routine = await get_routine(session, routine_id, tenant_id=run.tenant_id)
+    tenant = await get_tenant(session, run.tenant_id)
+    owner = (
+        await find_platform_principal(
+            session,
+            tenant_id=run.tenant_id,
+            platform=run.platform,
+            external_id=routine.created_by_user_id,
+        )
+        if routine is not None
+        and routine.created_by_user_id is not None
+        and run.platform is not None
+        else None
+    )
     return (
         routine is not None
+        and tenant is not None
+        and tenant.platform == run.platform
+        and run.channel_id is not None
+        and run.channel_id.startswith(DM_SCOPE_PREFIX)
+        and owner is not None
+        and owner.account_id == run.account_id
         and routine.agent_id == run.agent_id
         and await private_run_authority(session, settings, routine, run.id)
     )
@@ -384,6 +460,7 @@ async def _watch_authority(
     if (
         run.platform is None
         or wake.platform != run.platform
+        or wake.parent_channel_id != run.channel_id
         or wake.target_ma_agent_id != run.agent_id
         or wake.requester_account_id != run.account_id
     ):
@@ -482,9 +559,9 @@ async def _row_allows(
     if settings is None:
         return False
     safety = settings.tool_safety
-    if (server == DAIMON_SERVER_NAME or safety.enabled) and (
-        server in safety.denied or f"{server}/{tool}" in safety.denied
-    ):
+    if (server == DAIMON_SERVER_NAME or safety.enabled) and operator_denied_key(
+        safety, server_name=server, tool_name=tool, own=server == DAIMON_SERVER_NAME
+    ) is not None:
         return False
     if server != DAIMON_SERVER_NAME and not await connector_allows(
         session,
@@ -493,6 +570,11 @@ async def _row_allows(
         server=server,
         tool=tool,
         prepared_url=dict(source.definition_urls).get(server),
+        agent_id=run.agent_id,
+        platform=run.platform,
+        channel_id=run.channel_id,
+        require_consent=server in source.consent_servers,
+        require_connection=server in source.connection_servers,
     ):
         return False
     if safety.enabled and safety.agent_rules:
@@ -546,7 +628,7 @@ async def ceiling(
         if settings is None or str(settings.mcp.public_url) != source.own_url:
             own = frozenset[str]()
         current_servers = source.servers
-        current_skills = source.skills
+        agent_pins = set(source.definition_skills)
         by_name: dict[str, MCPConnection] = {}
         if isinstance(definition, AgentSpec):
             from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
@@ -565,11 +647,25 @@ async def ceiling(
                 and settings.mcp.public_url is not None
                 and url == str(relay_url(str(settings.mcp.public_url), name))
             )
-            current_skills = tuple(
-                pin
-                for pin in source.skills
-                if pin in {(skill.id, skill.version) for skill in definition.skills or ()}
-            )
+            agent_pins = {(skill.id, skill.version) for skill in definition.skills or ()}
+        from daimon.core.stores.channel_skills import list_channel_skills
+
+        channel_pins = (
+            {
+                (pin.skill_id, pin.version)
+                for pin in await list_channel_skills(
+                    session,
+                    tenant_id=run.tenant_id,
+                    platform=run.platform,
+                    channel_id=run.channel_id,
+                )
+            }
+            if run.platform is not None and run.channel_id is not None
+            else set[tuple[str, str]]()
+        )
+        current_skills = tuple(
+            pin for pin in source.skills if pin in agent_pins or pin in channel_pins
+        )
         live_own: set[str] = set()
         for tool in own & source.daimon_tools:
             if await _row_allows(session, settings, run, source, DAIMON_SERVER_NAME, tool):
@@ -577,6 +673,22 @@ async def ceiling(
         own = frozenset(live_own)
         reads: list[tuple[str, frozenset[str]]] = []
         current = dict(current_servers)
+        consent_servers = set(source.consent_servers)
+        connection_servers = set(source.connection_servers)
+        if not isinstance(source, ContainedGrant):
+            for name in current:
+                if await connection_for_server(session, tenant_id=run.tenant_id, server=name):
+                    connection_servers.add(name)
+                if await consent_for_server(
+                    session,
+                    tenant_id=run.tenant_id,
+                    account_id=run.account_id,
+                    agent_id=run.agent_id,
+                    server=name,
+                    platform=run.platform,
+                    channel_id=run.channel_id,
+                ):
+                    consent_servers.add(name)
         for name, frozen in source.connector_reads:
             if name not in current:
                 continue
@@ -615,6 +727,9 @@ async def ceiling(
             run.agent_id,
             source.own_url,
             tuple(pair for pair in source.definition_urls if pair[0] in dict(reads)),
+            tuple(pin for pin in current_skills if pin in agent_pins),
+            tuple(name for name in consent_servers if name in dict(reads)),
+            tuple(name for name in connection_servers if name in dict(reads)),
         )
     except (SQLAlchemyError, ValueError):
         return None

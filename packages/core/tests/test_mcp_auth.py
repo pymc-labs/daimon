@@ -23,7 +23,13 @@ import jwt as pyjwt
 import pytest
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import AgentRef, build_subject, origin_ids
-from daimon.core.contained_run import ContainedClaim, ContainedGrant, ContainedRun
+from daimon.core.contained_run import (
+    ContainedClaim,
+    ContainedGrant,
+    ContainedRun,
+    RunIdentity,
+    verified_grant,
+)
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
@@ -750,7 +756,12 @@ async def test_contained_claim_is_provider_only_and_rejects_host_builtins(
         run.agent_id,
         "https://example.test/mcp",
     )
-    contained = ContainedClaim.of(grant, uuid.uuid4())
+    contained = ContainedClaim.of(
+        grant,
+        RunIdentity(
+            grant.kind, uuid.uuid4(), tenant_id, account_id, grant.agent_id, "room-1", "discord"
+        ),
+    )
     arguments = dict(
         account_id=account_id,
         tenant_id=tenant_id,
@@ -761,6 +772,8 @@ async def test_contained_claim_is_provider_only_and_rejects_host_builtins(
         ttl_days=120 / 86400,
         chat_execution=True,
         surface="provider_turn",
+        platform="discord",
+        channel_id="room-1",
         contained_grant=grant,
         contained_id=contained.id,
     )
@@ -770,6 +783,17 @@ async def test_contained_claim_is_provider_only_and_rejects_host_builtins(
     row = await get_mcp_token(db_session, jti=uuid.UUID(claims["jti"]))
     assert row is not None
     assert row.contained == grant.to_record()
+    assert verified_grant(contained, row) is not None
+    for changed in (
+        {"account_id": uuid.uuid4()},
+        {"platform": "slack"},
+        {"channel_id": "room-2"},
+        {"tenant_id": uuid.uuid4()},
+    ):
+        assert verified_grant(contained, row.model_copy(update=changed)) is None
+    assert (
+        verified_grant(ContainedClaim(contained.kind, contained.digest, uuid.uuid4()), row) is None
+    )
     reminted = await mint_agent_mcp_token(db_session, **arguments)
     reminted_claims = pyjwt.decode(reminted, b"s" * 32, algorithms=["HS256"], options=_NO_EXP)
     assert reminted_claims["jti"] != claims["jti"]
