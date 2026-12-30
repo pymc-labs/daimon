@@ -49,6 +49,7 @@ def _message(
     guild: int | None = GUILD,
     channel: Any = None,
     webhook_id: int | None = None,
+    kind: discord.MessageType = discord.MessageType.default,
 ) -> Any:
     return SimpleNamespace(
         author=author or _user(AUTHOR),
@@ -56,6 +57,7 @@ def _message(
         guild=None if guild is None else SimpleNamespace(id=guild),
         channel=channel or SimpleNamespace(id=ROOM),
         webhook_id=webhook_id,
+        type=kind,
         add_reaction=AsyncMock(),
     )
 
@@ -140,13 +142,24 @@ def test_away_beats_limited_and_nobody_gets_nothing() -> None:
         _message(_user(ALICE), guild=None),
         _message(_user(ALICE), author=_user(AUTHOR, bot=True)),
         _message(_user(ALICE), webhook_id=77),
+        _message(_user(ALICE), kind=discord.MessageType.pins_add),
         _message(),
         _message(_user(AUTHOR)),
         _message(_user(CAROL, bot=True)),
         _message(_user(AUTHOR), _user(CAROL, bot=True)),
         _message(_user(ALICE), author=_user(BOT_SELF, bot=True)),
     ],
-    ids=["dm", "bot author", "webhook", "no mention", "self", "bot", "self and bot", "own post"],
+    ids=[
+        "dm",
+        "bot author",
+        "webhook",
+        "system",
+        "no mention",
+        "self",
+        "bot",
+        "self and bot",
+        "own post",
+    ],
 )
 async def test_a_message_with_nobody_to_check_does_no_io(
     message: Any, no_database: MagicMock

@@ -10,17 +10,18 @@ from typing import Any, cast
 import pytest
 from daimon.adapters.scheduler import main
 from daimon.adapters.scheduler import workflows as loops_module
-from daimon.adapters.scheduler.workflows import WorkflowEngine, run_once
+from daimon.adapters.scheduler.workflows import WorkflowEngine, loops, run_once
 from daimon.adapters.scheduler.workflows.loops import polls_step, steps_step
 from daimon.core.config import AnthropicSettings, DatabaseSettings, DiscordSettings, Settings
-from daimon.core.stores import tenants, workflow_runs, workflow_waits, workflows
+from daimon.core.stores import tenants, workflow_runs, workflow_triggers, workflow_waits, workflows
 from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.workflows import endings, engine, gate, polls, runs
 from daimon.core.workflows.ledger import verify
 from daimon.core.workflows.preflight import Refusal
+from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_account, make_tenant
 from pydantic import BaseModel, JsonValue, PostgresDsn, SecretStr, ValidationError
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 11, 20, 12, tzinfo=UTC)
@@ -329,6 +330,101 @@ async def test_a_workspace_at_its_cap_does_not_hold_up_another_workspaces_steps(
     await steps_step(loops)
     await loops.drain()
     assert seen == [other], f"workspace B's step runs past A's backlog: {seen}"
+
+
+async def test_a_wake_that_arrives_during_a_step_is_kept_for_the_next_round(
+    db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first starts round waits on a workflow row lock; a second event and its NOTIFY
+    land meanwhile. With every timer set far out, only the kept wake starts the second run."""
+    sm, settings, _ = await _started(db_session, db_committing_engine)
+    tenant = await make_tenant(db_session)
+    owner = await make_account(db_session, tenant=tenant)
+    await tenants.set_funding_mode(db_session, tenant_id=tenant.id, funding_mode="operator_funded")
+    spec = {
+        "schema": "daimon.workflow/v1",
+        "name": "H",
+        "start": "f",
+        "nodes": {"f": {"kind": "finish", "output": "done"}},
+        "triggers": [{"id": "hook", "kind": "webhook", "verify": "bearer"}],
+    }
+    flow = await workflows.create_workflow(
+        db_session, tenant_id=tenant.id, owner_account_id=owner.id, name="H", spec=spec
+    )
+    await workflows.publish_version(
+        db_session, tenant_id=tenant.id, workflow_id=flow.id, spec=spec, spec_hash="h",
+        source="web", published_by=owner.id, now=NOW,
+    )  # fmt: skip
+    await db_session.commit()
+    async with sm() as session:
+        trigger = await workflow_triggers.find_trigger(
+            session, tenant_id=tenant.id, workflow_id=flow.id, key="hook"
+        )
+    assert trigger is not None, "publishing made the trigger"
+
+    async def record() -> None:
+        async with sm.begin() as session:
+            await workflow_triggers.record_event(
+                session, trigger=trigger, status="accepted", received_at=NOW, verified=True,
+                inputs={},
+            )  # fmt: skip
+
+    async def runs_started() -> int:
+        async with sm() as session:
+            return (
+                await session.scalar(
+                    text("SELECT count(*) FROM workflow_runs WHERE trigger_kind = 'webhook'")
+                )
+                or 0
+            )
+
+    monkeypatch.setattr(loops, "INTERVALS_S", {name: 3600.0 for name in loops.INTERVALS_S})
+    await record()
+    stop = asyncio.Event()
+    looping = WorkflowEngine(sm, settings, {}, owner="w1", clock=lambda: NOW)
+    task: asyncio.Task[None] | None = None
+    try:
+        async with sm.begin() as holder:
+            await workflows.get_workflow(
+                holder, tenant_id=tenant.id, workflow_id=flow.id, lock=True
+            )
+            holder_pid = await holder.scalar(text("SELECT pg_backend_pid()"))
+            task = asyncio.create_task(
+                loops.run_loops(looping, stop_event=stop, db=db_committing_engine)
+            )
+
+            async def waiting() -> bool:
+                async with sm() as session:  # a new transaction, so a new backend shows
+                    return bool(
+                        await session.scalar(
+                            text(
+                                "SELECT count(*) FROM pg_stat_activity"
+                                " WHERE :pid = ANY(pg_blocking_pids(pid))"
+                            ),
+                            {"pid": holder_pid},
+                        )
+                    )
+
+            assert await eventually(waiting), "the first round holds its event and waits"
+            await record()
+
+            async def woken() -> bool:
+                async with sm.begin() as session:  # until the listener is on the channel
+                    await session.execute(select(func.pg_notify(runs.START_CHANNEL, "message")))
+                return looping.wake["starts"].is_set()
+
+            assert await eventually(woken), "the NOTIFY reaches the starts loop mid-step"
+
+        async def both() -> bool:
+            return await runs_started() == 2
+
+        assert await eventually(both), "the second event starts a run without another timer"
+    finally:
+        stop.set()
+        if task is not None:
+            await task
 
 
 async def test_workflow_loops_when_they_end_on_an_error_then_start_again(

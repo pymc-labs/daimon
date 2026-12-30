@@ -104,6 +104,23 @@ def _finish(deliver: dict[str, Any]) -> dict[str, JsonValue]:
     return {"nodes.done": {"kind": "finish", "deliver": {"to": "run_as", **deliver}}}
 
 
+_SEEN: dict[str, JsonValue] = {
+    "id": "m",
+    "kind": "message",
+    "match": "message.mentions.exists(p, p.away != null)",
+    "inputs": {"q": "x"},
+}
+
+
+#: Compares every two people a message tags, so its cost grows with their square.
+_PAIRS = "message.mentions.all(a, message.mentions.exists(b, a.id == b.id))"
+
+
+def _react(**extra: JsonValue) -> dict[str, JsonValue]:
+    deliver: dict[str, JsonValue] = {"to": "origin", "react": "🐢", **extra}
+    return {"nodes.done": {"kind": "finish", "deliver": deliver}}
+
+
 def _asked(post: dict[str, Any], **ask: JsonValue) -> dict[str, JsonValue]:
     """A For each asks each item's person by DM, then a Finish posts with `post`."""
     return {"nodes.a": _ask_each(**ask), **_finish(post)}
@@ -551,10 +568,62 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
     (
         "M72 a run that may spend the trigger's daily limit",
         {
+            "nodes.a": {"kind": "code", "source": "pass", "next": "done"},
             "limits": {"budget_usd": 5},
             "triggers": [{"id": "w", "kind": "webhook", "spend_cap_usd": 3, "inputs": {"q": "1"}}],
         },
         {"warning:spend_cap"},
+    ),
+    (
+        "a message trigger with neither channels nor a match",
+        {"triggers": [{"id": "m", "kind": "message", "inputs": {"q": "x"}}]},
+        {"error:message_shape"},
+    ),
+    (
+        "a message trigger whose match reads a field that is not there",
+        {"triggers": [_SEEN | {"match": "message.mention.exists(p, p.away != null)"}]},
+        {"warning:message_sample"},
+    ),
+    (
+        "a message trigger whose match costs too much on many tags",
+        {"triggers": [_SEEN | {"match": _PAIRS}]},
+        {"warning:message_sample"},
+    ),
+    (
+        "a message trigger whose inputs fail on a message without tags",
+        {
+            "triggers": [
+                {
+                    "id": "m",
+                    "kind": "message",
+                    "channels": ["1"],
+                    "inputs": {"q": "${{ message.mentions[0].id }}"},
+                }
+            ]
+        },
+        {"warning:message_sample"},
+    ),
+    (
+        "a message trigger whose inputs are of another type",
+        {"triggers": [_SEEN | {"inputs": {"q": "${{ size(message.mentions) }}"}}]},
+        {"warning:message_sample"},
+    ),
+    (
+        "a message trigger whose match fails only on a message without tags",
+        {"triggers": [_SEEN | {"match": "message.mentions[0].away == 'away'"}]},
+        set[str](),
+    ),
+    ("a reaction to a chat message", {"triggers": [_SEEN], **_react()}, set[str]()),
+    (
+        "a reaction with more than the reaction",
+        {"triggers": [_SEEN], **_react(message="Hi")},
+        {"error:react_shape"},
+    ),
+    (
+        "a reaction with no message to go on",
+        {"triggers": [{"id": "s", "kind": "schedule", "cron": "0 9 * * *", "with": {"q": "x"}}]}
+        | _react(),
+        {"error:react_no_message"},
     ),
     ("M78 no reject route", _ask(routes={"approve": "done"}), {"warning:no_reject_route"}),
     (
@@ -1014,6 +1083,7 @@ _FORM: JsonValue = {f"f{i}": {"type": "string"} for i in range(6)}
         (_asked(_NAMED, approvers=["editors"]), None, set[str]()),
         (_asked(_NAMED, approvers=None), None, {"warning:owner_only_approval"}),
         (_finish({"files": ["${{ inputs.q }}"] * 11}), None, {"warning:too_many_files"}),
+        ({"triggers": [_SEEN], **_react()}, "slack", {"error:platform_limit"}),
     ],
 )
 def test_l8_platform_limits_and_templated_targets(

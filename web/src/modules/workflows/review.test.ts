@@ -48,6 +48,16 @@ describe("reviewDiff", () => {
     expect(at("send")).toMatchObject({ "Post to": "Owner", "Post as": "Sales Desk" })
   })
 
+  it("words a reaction on a post and on a finish", () => {
+    const s = clone(live)
+    s.nodes.react = { kind: "post", to: "origin", react: "🐢" }
+    s.nodes.done = { kind: "finish", deliver: { to: "origin", react: "🏖️" } }
+    const r = reviewDiff(live, s)
+    const at = (id: string) => Object.fromEntries(r.nodes.find((n) => n.id === id)!.changes.map((c) => [c.label, c.to]))
+    expect(at("react")).toMatchObject({ Reaction: "🐢" })
+    expect(at("done")).toMatchObject({ Reaction: "🏖️" })
+  })
+
   it("words a rule per write tool, who answers and where", () => {
     const s = clone(live)
     s.nodes.research = { ...s.nodes.research!, writes: { "gmail/send_message": "allow", "*": "ask" }, review: ["owner"], ask_in: "thread" }

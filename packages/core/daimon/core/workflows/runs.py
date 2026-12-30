@@ -2164,6 +2164,10 @@ async def settle_from_post(
             outcome = engine.Succeeded(output, summary="Posted")
         elif post.note == delivery.NOTHING_TO_POST:
             outcome = engine.Succeeded({"status": "skipped"}, summary="Nothing to post")
+        elif post.target.get("kind") == "react":
+            # A reaction that did not go fails no run; the delivery's own event says why.
+            why = delivery_loop.not_posted(post.note)
+            outcome = engine.Succeeded({"status": "skipped"}, summary=why)
         else:
             why = delivery_loop.not_posted(post.note)
             # Nothing of it landed: the step's retry may send it again.
