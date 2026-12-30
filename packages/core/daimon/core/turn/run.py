@@ -490,6 +490,11 @@ def _finalizer_done(task: asyncio.Future[None]) -> None:
         log.warning("turn.finalize_failed", error=type(error).__name__)
 
 
+def _on_claude(admission: Admission) -> bool:
+    revision = admission.backend_revision
+    return revision is None or revision.profile == "anthropic.managed_agents"
+
+
 async def _settle(
     deps: TurnDeps, *, session_id: str, scope: Scope, record: UsageRecorder, roster: bool = False
 ) -> None:
@@ -530,14 +535,23 @@ async def _settle(
             managed_session_id=session_id,
             causes=backend_refusal_causes(error),
         )
-    if seen.by_id and seen.turn_event_id is not None and not settled:
-        try:
-            async with deps.sessionmaker() as s, s.begin():
-                await request_unfinished_settle(
-                    s, managed_session_id=session_id, turn_event_id=seen.turn_event_id
-                )
-        except SQLAlchemyError:
-            log.exception("billing.settle_request_failed", managed_session_id=session_id)
+    finally:
+        # Also when it was cut off: a helper that didn't stop in time is.
+        if seen.by_id and not settled:
+            await _settle_later(deps, session_id=session_id)
+
+
+async def _settle_later(deps: TurnDeps, *, session_id: str) -> None:
+    """Leave what this turn still owes on `session_id` to the sweep."""
+    observation = current_outcome.get()
+    turn = None if observation is None else observation.child_threads.turn_event_id
+    if turn is None:
+        return  # its message never arrived
+    try:
+        async with deps.sessionmaker() as s, s.begin():
+            await request_unfinished_settle(s, managed_session_id=session_id, turn_event_id=turn)
+    except SQLAlchemyError:
+        log.exception("billing.settle_request_failed", managed_session_id=session_id)
 
 
 __all__ = ["RunOutcome", "run_prepared_turn"]
@@ -4257,13 +4271,17 @@ async def run_prepared_turn_impl(
     deadline_token = current_turn_deadline.set(effective_deadline)
     try:
         outcome = await _run_within_ceiling()
+    except BaseException:
+        # Cut off, as in `_settle`: a helper's session may have no next turn to settle this one.
+        if _on_claude(active_admission_cell[0]):
+            await _settle_later(deps, session_id=active_session_id_cell[0])
+        raise
     finally:
         current_turn_deadline.reset(deadline_token)
     # Turn end: anything this session billed nowhere -- calls MA made while no
     # worker was streaming it (an earlier turn whose worker died), while no
     # stream generation was attached, or before a ceiling cut the turn off.
     active_admission = active_admission_cell[0]
-    revision = active_admission.backend_revision
     persistence = active_persistence_cell[0]
     # Leave usage to the holder's stream and end-of-turn settlement if we never took the lease.
     ended_before_lease = (
@@ -4271,9 +4289,7 @@ async def run_prepared_turn_impl(
         if persistence is None
         else not persistence.lease_acquired
     )
-    if not ended_before_lease and (
-        revision is None or revision.profile == "anthropic.managed_agents"
-    ):
+    if not ended_before_lease and _on_claude(active_admission):
         await _settle(
             deps,
             session_id=active_session_id_cell[0],
