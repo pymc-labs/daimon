@@ -71,7 +71,7 @@ class SelfHostedSessions:
             raise ScopeViolation("session", "session creation is not authorized")
         self._c.check(scope, spec.agent, "agent")
         if spec.environment is None:
-            raise self._c.unsupported("selfhosted_environment_required")
+            raise self._c.missing_capability_error("selfhosted_environment_required")
         self._c.check(scope, spec.environment, "environment")
         if (
             initial is not None
@@ -80,7 +80,7 @@ class SelfHostedSessions:
             or spec.skills
             or spec.state_mode != "continue"
         ):
-            raise self._c.unsupported("session_create_options")
+            raise self._c.missing_capability_error("session_create_options")
         digest = request_digest(spec.model_dump(mode="json"))
         identity = (scope.tenant_id, scope.account_id, scope.principal_id, key)
         previous = self._creates.get(identity)
@@ -177,7 +177,7 @@ class SelfHostedSessions:
     async def list(
         self, scope: Scope, *, filters: SessionFilter, page: PageRequest
     ) -> Page[Session]:
-        raise self._c.unsupported("session_listing")
+        raise self._c.missing_capability_error("session_listing")
 
     async def plan_update(self, scope: Scope, ref: ResourceRef, desired: SessionSpec) -> UpdatePlan:
         """Plan an agent edit for the same session: `reuse`, `in_place` or `refuse`.
@@ -255,7 +255,9 @@ class SelfHostedSessions:
         if expected != plan.expected_revision:
             raise OperationConflict(key)
         if plan.action not in ("reuse", "in_place") or plan.losses or plan.unmet:
-            raise self._c.unsupported(plan.unmet[0] if plan.unmet else "session_update_plan")
+            raise self._c.missing_capability_error(
+                plan.unmet[0] if plan.unmet else "session_update_plan"
+            )
         receipt = UpdateReceipt(
             operation_id=key, status="processed", applies="next_turn", session=plan.session
         )
@@ -294,11 +296,11 @@ class SelfHostedSessions:
 
     async def archive(self, scope: Scope, ref: ResourceRef, *, key: str) -> Operation:
         self._c.binding(scope, ref)
-        raise self._c.unsupported("session_archive")
+        raise self._c.missing_capability_error("session_archive")
 
     async def delete(self, scope: Scope, ref: ResourceRef, *, key: str) -> DeletionReceipt:
         self._c.binding(scope, ref)
-        raise self._c.unsupported("session_delete")
+        raise self._c.missing_capability_error("session_delete")
 
     @staticmethod
     def _workspace_path(ref: ResourceRef) -> str:
@@ -313,7 +315,7 @@ class SelfHostedSessions:
         """The session's working files, on a harness that lists them."""
         events = self._events()
         if "workspace" not in await events.capabilities(ref):
-            raise self._c.unsupported("workspace_export_import")
+            raise self._c.missing_capability_error("workspace_export_import")
         raw = await self._c.transport.request(
             "GET",
             self._workspace_path(ref),

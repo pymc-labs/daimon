@@ -217,7 +217,7 @@ class OpenAIEvents:
     ) -> SendReceipt:
         self._c.check(scope, session, "session")
         if expected_turn is not None:
-            raise self._c.unsupported("expected_turn")
+            raise self._c.missing_capability_error("expected_turn")
         if not events:
             raise ProviderError("invalid_request", retryable=False, native_code="empty_input")
         if any(isinstance(e, UserMessage) and e.mode == "new_turn" for e in events):
@@ -225,7 +225,7 @@ class OpenAIEvents:
             await self._sessions.refresh_mcp(scope, session, key=key + ":mcp-rotate")
         current = await self._sessions.retrieve(scope, session)
         if current.state == "terminated":
-            raise self._c.unsupported("session_not_accepting_input")
+            raise self._c.missing_capability_error("session_not_accepting_input")
         raw: Object = {
             "status": "in_progress" if current.state == "running" else current.state,
             "active_root_turn": current.active_root_turn,
@@ -260,7 +260,7 @@ class OpenAIEvents:
     ) -> AsyncIterator[Event]:
         self._c.check(scope, session, "session")
         if after is not None:
-            raise self._c.unsupported("native_event_replay")
+            raise self._c.missing_capability_error("native_event_replay")
         source = await self._c.transport.open_stream(
             f"/agents/sessions/{segment(session.id)}/events"
         )
@@ -503,7 +503,7 @@ class OpenAIEvents:
             ):
                 status = "already_stopped"
             else:
-                raise self._c.unsupported("cancel_target")
+                raise self._c.missing_capability_error("cancel_target")
         else:
             wiped = _wiped(self._sessions, scope, session)
             try:
@@ -580,7 +580,7 @@ class OpenAIEvents:
         self._c.check(scope, session, "session")
         current = await self._sessions.retrieve(scope, session)
         if current.active_root_turn != active_turn:
-            raise self._c.unsupported("steer_target")
+            raise self._c.missing_capability_error("steer_target")
         return await self.send(
             scope, session, (message.model_copy(update={"mode": "steer"}),), key=key
         )

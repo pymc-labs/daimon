@@ -114,7 +114,7 @@ class Context:
         if not scope.is_platform and metadata.get("mux_tenant", scope.tenant_id) != scope.tenant_id:
             raise ScopeViolation(text(raw["id"]), "foreign tenant record")
 
-    def unsupported(self, capability: str) -> UnsupportedCapability:
+    def missing_capability_error(self, capability: str) -> UnsupportedCapability:
         return UnsupportedCapability((capability,), self.profile_id)
 
     async def call(
