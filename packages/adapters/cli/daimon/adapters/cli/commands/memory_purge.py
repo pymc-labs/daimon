@@ -321,7 +321,7 @@ def _load(path: Path) -> dict[str, Any]:
         if rule.action in ("new", "retry", "finish") and not _entry_in_scope(data, entry):
             raise PurgeRefused("An actionable inventory entry is outside the selected workspace.")
         if (entry["kind"] == "unbound") != (
-            entry["class"]
+            rule.entry_class
             in ("deletable_move", "for_person_unbound", "for_person_move_outside_selection")
         ):
             raise PurgeRefused(
@@ -333,13 +333,6 @@ def _load(path: Path) -> dict[str, Any]:
                 raise PurgeRefused(
                     "The inventory file has invalid row IDs; "
                     + _OPERATOR_INSTRUCTIONS["new_inventory"]
-                )
-            if (
-                entry["class"] == "deletable_row"
-                and entry["provider_workspace"] != entry["tenant_id"]
-            ):
-                raise PurgeRefused(
-                    "The inventory file is incomplete; " + _OPERATOR_INSTRUCTIONS["new_inventory"]
                 )
             if entry["kind"] == "personal" and not _uuid_string(entry["account_id"]):
                 raise PurgeRefused(
@@ -356,6 +349,14 @@ def _load(path: Path) -> dict[str, Any]:
         ):
             raise PurgeRefused(
                 "The inventory file is incomplete; " + _OPERATOR_INSTRUCTIONS["new_inventory"]
+            )
+        if (
+            rule.entry_class in _PROVIDER_TARGETS
+            and entry["provider_workspace"] != entry["tenant_id"]
+        ):
+            raise PurgeRefused(
+                "The inventory has conflicting store ownership; "
+                + _OPERATOR_INSTRUCTIONS["new_inventory"]
             )
     for raw_entry in data["selfhosted_entries"]:
         entry = cast(dict[str, Any], raw_entry)
@@ -410,9 +411,13 @@ class _Provider:
         A request already sent is not rechecked.
         """
         await self._pace()
-        await _may_mutate_now(rt, data, entry)
+        status, found = await self.fetch(store_id)
+        if status != "found" or found is None:
+            raise PurgeRefused("The provider store could not be rechecked; no delete was sent.")
+        owner = _metadata_workspace(found)
+        await _may_mutate_now(rt, data, entry, fetched_owner=owner, require_fetched_owner=True)
         stage_unknown()
-        await _may_mutate_now(rt, data, entry)
+        await _may_mutate_now(rt, data, entry, fetched_owner=owner, require_fetched_owner=True)
         _DELETE_SENT.set(True)
         await self.delete_workspace.delete_memory_store(store_id)
 
@@ -437,6 +442,7 @@ def _delete_refused_in_use(error: APIError) -> bool:
 
 
 class _SavedRule(NamedTuple):
+    entry_class: str
     action: str
     finished: bool
     column: str
@@ -445,183 +451,201 @@ class _SavedRule(NamedTuple):
     instruction: str | None
     age_instruction: str | None
     may_delete: bool
+    may_finish_without_preconditions: bool
 
 
-def _build_state_table() -> dict[tuple[str, str, bool], _SavedRule]:
-    """The only declaration of legal persisted entry states and their meaning."""
-    table: dict[tuple[str, str, bool], _SavedRule] = {}
+_StateKey = tuple[str, str, bool]
+_TransitionKey = tuple[_StateKey, str]
+_PROVIDER_TARGETS = ("deletable_row", "deletable_move")
+_PERSON_CLASSES = (
+    "for_person_metadata",
+    "for_person_not_found",
+    "for_person_unbound",
+    "for_person_move_outside_selection",
+    "for_person_duplicate",
+    "for_person_error",
+)
+_INITIAL_STATES: dict[str, _StateKey] = {
+    **{entry_class: (entry_class, "pending", False) for entry_class in _PROVIDER_TARGETS},
+    "already_gone": ("already_gone", "pending", False),
+    **{entry_class: (entry_class, "pending", False) for entry_class in _PERSON_CLASSES},
+    "selfhosted": ("selfhosted", "pending", False),
+}
 
-    def add(
+
+def _build_transitions() -> dict[_TransitionKey, _StateKey]:
+    """One declaration of what each observation does to a saved entry."""
+    transitions: dict[_TransitionKey, _StateKey] = {}
+
+    def edge(
         classes: tuple[str, ...],
-        state: str,
+        source: str,
         flags: tuple[bool, ...],
-        action: str,
-        finished: bool,
-        column: str,
-        instruction: str | None,
-        age_instruction: str | None,
-        may_delete: bool,
-        unknown_delete: bool = False,
+        event: str,
+        target: str,
+        checked: bool,
     ) -> None:
         for entry_class in classes:
-            for checked in flags:
-                table[(entry_class, state, checked)] = _SavedRule(
-                    action,
-                    finished,
-                    column,
+            for old_checked in flags:
+                transitions[((entry_class, source, old_checked), event)] = (
+                    entry_class,
+                    target,
                     checked,
-                    unknown_delete or (state == "delete_sent_unknown" and not checked),
-                    instruction,
-                    age_instruction,
-                    may_delete,
                 )
 
-    targets = ("deletable_row", "deletable_move")
-    add(targets, "pending", (False,), "new", False, "not_started", "retry", "fresh", True)
-    add(
+    targets = _PROVIDER_TARGETS
+    for source in ("pending", "in_use", "retry_present"):
+        edge(targets, source, (False,), "stage", "delete_sent_unknown", False)
+        edge(targets, source, (False,), "gone_finished", "done", False)
+        edge(targets, source, (False,), "changed_present", "changed", False)
+        edge(targets, source, (False,), "row_changed_unseen", "row_changed", False)
+        edge(targets, source, (False,), "row_changed_present", "row_changed", False)
+    edge(targets, "delete_sent_unknown", (False,), "accepted", "delete_sent_unknown", True)
+    edge(targets, "delete_sent_unknown", (False,), "refused_in_use", "in_use", False)
+    edge(targets, "delete_sent_unknown", (False,), "present", "retry_present", False)
+    edge(targets, "delete_sent_unknown", (False,), "gone_finished", "done_after_unknown", False)
+    edge(targets, "delete_sent_unknown", (False,), "changed_present", "changed", False)
+    edge(
         targets,
         "delete_sent_unknown",
-        (False, True),
-        "retry",
-        False,
-        "delete_sent_unknown",
-        "retry",
-        "fresh",
-        True,
-    )
-    add(targets, "in_use", (False, True), "retry", False, "in_use", "retry", "fresh", True)
-    add(
-        targets,
-        "verified_gone",
         (False,),
-        "finish",
-        False,
-        "pending_finish",
-        "retry",
-        "fresh",
+        "row_changed_unseen",
+        "row_changed_after_unknown",
         False,
     )
-    add(
-        targets,
-        "verified_gone",
-        (True,),
-        "finish",
-        False,
-        "pending_finish",
-        "retry",
-        "retry",
-        False,
-    )
-    add(targets, "done", (False,), "none", True, "already_gone_resolved", None, None, False)
-    add(targets, "done", (True,), "none", True, "deleted_confirmed", None, None, False)
-    for state in ("changed", "row_changed"):
-        add(targets, state, (False, True), "person", False, "review", "review", "review", False)
-    for state in ("changed_after_unknown", "row_changed_after_unknown"):
-        add(
-            targets,
-            state,
-            (False,),
-            "person",
-            False,
-            "review",
-            "review",
-            "review",
-            False,
-            unknown_delete=True,
-        )
-    add(
-        targets,
-        "done_after_unknown",
-        (False,),
-        "none",
-        True,
-        "already_gone_resolved",
-        None,
-        None,
-        False,
-        unknown_delete=True,
-    )
+    edge(targets, "delete_sent_unknown", (False,), "row_changed_present", "row_changed", False)
+    edge(targets, "delete_sent_unknown", (True,), "present", "retry_present", False)
+    edge(targets, "delete_sent_unknown", (True,), "gone_verified", "verified_gone", True)
+    edge(targets, "delete_sent_unknown", (True,), "gone_finished", "done", True)
+    edge(targets, "delete_sent_unknown", (True,), "changed_present", "changed", False)
+    edge(targets, "delete_sent_unknown", (True,), "row_changed_unseen", "row_changed", True)
+    edge(targets, "delete_sent_unknown", (True,), "row_changed_present", "row_changed", False)
+    edge(targets, "verified_gone", (True,), "gone_finished", "done", True)
+    edge(targets, "verified_gone", (True,), "changed_present", "changed", False)
+    edge(targets, "verified_gone", (True,), "row_changed_unseen", "row_changed", True)
+    edge(targets, "verified_gone", (True,), "row_changed_present", "row_changed", False)
 
     gone = ("already_gone",)
-    add(gone, "pending", (False,), "finish", False, "not_started", "retry", "fresh", False)
-    add(gone, "done", (False,), "none", True, "already_gone_resolved", None, None, False)
-    for state in ("changed", "row_changed"):
-        add(gone, state, (False,), "person", False, "review", "review", "review", False)
-
-    for entry_class in (
-        "for_person_metadata",
-        "for_person_not_found",
-        "for_person_unbound",
-        "for_person_move_outside_selection",
-        "for_person_duplicate",
-        "for_person_error",
-    ):
-        add((entry_class,), "pending", (False,), "person", True, "review", None, None, False)
+    edge(gone, "pending", (False,), "gone_finished", "done", False)
+    edge(gone, "pending", (False,), "changed_present", "changed", False)
+    edge(gone, "pending", (False,), "row_changed_unseen", "row_changed", False)
+    edge(gone, "pending", (False,), "row_changed_present", "row_changed", False)
 
     own = ("selfhosted",)
-    add(own, "pending", (False,), "new", False, "not_started", "retry", "fresh", True)
-    add(
-        own,
-        "delete_sent_unknown",
-        (False,),
-        "retry",
-        False,
-        "delete_sent_unknown",
-        "retry",
-        "fresh",
-        True,
-    )
-    add(own, "done", (False,), "none", True, "already_gone_resolved", None, None, False)
-    add(own, "done", (True,), "none", True, "deleted_confirmed", None, None, False)
-    add(own, "changed", (False, True), "person", False, "review", "review", "review", False)
-    add(
-        own,
-        "changed_after_unknown",
-        (False,),
-        "person",
-        False,
-        "review",
-        "review",
-        "review",
-        False,
-        unknown_delete=True,
-    )
-    add(
-        own,
-        "done_after_unknown",
-        (False,),
-        "none",
-        True,
-        "already_gone_resolved",
-        None,
-        None,
-        False,
-        unknown_delete=True,
-    )
-    return table
+    edge(own, "pending", (False,), "stage", "delete_sent_unknown", False)
+    edge(own, "pending", (False,), "gone_finished", "done", False)
+    edge(own, "pending", (False,), "changed_present", "changed", False)
+    edge(own, "delete_sent_unknown", (False,), "stage", "delete_sent_unknown", False)
+    edge(own, "delete_sent_unknown", (False,), "deleted", "done", True)
+    edge(own, "delete_sent_unknown", (False,), "gone_finished", "done_after_unknown", False)
+    edge(own, "delete_sent_unknown", (False,), "changed_present", "changed", False)
+    return transitions
 
 
-_STATE_TABLE = _build_state_table()
-_TARGET_CLASSES = frozenset(
-    entry_class
-    for (entry_class, _, _), rule in _STATE_TABLE.items()
-    if entry_class != "selfhosted" and rule.action != "person"
-)
-_INVENTORY_CLASSES = frozenset(
-    entry_class for entry_class, _, _ in _STATE_TABLE if entry_class != "selfhosted"
-)
+_TRANSITIONS = _build_transitions()
+
+
+def _reachable_states() -> frozenset[_StateKey]:
+    reached = set(_INITIAL_STATES.values())
+    frontier = list(reached)
+    while frontier:
+        current = frontier.pop()
+        for (source, _event), target in _TRANSITIONS.items():
+            if source == current and target not in reached:
+                reached.add(target)
+                frontier.append(target)
+    assert all(source in reached for source, _event in _TRANSITIONS)
+    return frozenset(reached)
+
+
+_REACHABLE_STATES = _reachable_states()
+
+
+def _meaning(key: _StateKey) -> _SavedRule:
+    """Derive operator meaning from reachable phase and accepted-delete fact."""
+    entry_class, phase, checked = key
+    if entry_class in _PERSON_CLASSES or phase in (
+        "changed",
+        "row_changed",
+        "row_changed_after_unknown",
+    ):
+        action, column = "person", "review"
+    elif phase in ("done", "done_after_unknown"):
+        action, column = "none", "deleted_confirmed" if checked else "already_gone_resolved"
+    elif phase == "verified_gone" or entry_class == "already_gone":
+        action, column = "finish", "pending_finish" if phase == "verified_gone" else "not_started"
+    elif phase == "pending":
+        action, column = "new", "not_started"
+    else:
+        action = "retry"
+        column = {
+            "delete_sent_unknown": "delete_sent_unknown",
+            "in_use": "in_use",
+            "retry_present": "retry_present",
+        }[phase]
+    finished = action == "none"
+    unknown = not checked and phase in (
+        "delete_sent_unknown",
+        "row_changed_after_unknown",
+    )
+    instruction = None if finished else "review" if action == "person" else "retry"
+    age_instruction = (
+        None if finished else "review" if action == "person" else ("retry" if checked else "fresh")
+    )
+    return _SavedRule(
+        entry_class,
+        action,
+        finished,
+        column,
+        checked,
+        unknown,
+        instruction,
+        age_instruction,
+        action in ("new", "retry"),
+        checked,
+    )
+
+
+_STATE_TABLE = {key: _meaning(key) for key in _REACHABLE_STATES}
+_TARGET_CLASSES = frozenset((*_PROVIDER_TARGETS, "already_gone"))
+_INVENTORY_CLASSES = frozenset(_INITIAL_STATES) - {"selfhosted"}
 _KNOWN_ENTRY_STATES = frozenset(state for _, state, _ in _STATE_TABLE)
 
 
+def _entry_key(entry: dict[str, Any], *, own: bool = False) -> _StateKey:
+    """The only reader of persisted phase, class and checked-delete fields."""
+    return (
+        "selfhosted" if own else entry["class"],
+        entry["state"],
+        entry["checked_own_delete"] if own else entry["checked_provider_delete"],
+    )
+
+
 def _state_rule(entry: dict[str, Any], *, own: bool = False) -> _SavedRule:
-    entry_class = "selfhosted" if own else entry["class"]
-    checked = entry["checked_own_delete"] if own else entry["checked_provider_delete"]
     try:
-        return _STATE_TABLE[(entry_class, entry["state"], checked)]
+        return _STATE_TABLE[_entry_key(entry, own=own)]
     except (KeyError, TypeError) as exc:
         raise PurgeRefused(
             "The inventory has an invalid saved entry; " + _OPERATOR_INSTRUCTIONS["new_inventory"]
         ) from exc
+
+
+def _transition(entry: dict[str, Any], event: str, *, own: bool = False) -> None:
+    """Advance only by a declared observation; fetch errors leave the entry untouched."""
+    source = _entry_key(entry, own=own)
+    try:
+        _state_rule(entry, own=own)
+        target = _TRANSITIONS[(source, event)]
+    except (KeyError, PurgeRefused) as exc:
+        raise ValueError("Invalid memory purge transition") from exc
+    entry["state"] = target[1]
+    entry["checked_own_delete" if own else "checked_provider_delete"] = target[2]
+
+
+def _restore_entry(entry: dict[str, Any], key: _StateKey, *, own: bool = False) -> None:
+    """Restore an unsent request after a failed staging save or precondition."""
+    entry["state"] = key[1]
+    entry["checked_own_delete" if own else "checked_provider_delete"] = key[2]
 
 
 def _entry_in_scope(data: dict[str, Any], entry: dict[str, Any]) -> bool:
@@ -636,53 +660,21 @@ def _require_entry_scope(data: dict[str, Any], entry: dict[str, Any]) -> None:
         raise PurgeRefused("An actionable inventory entry is outside the selected workspace.")
 
 
-def _write_state(
-    entry: dict[str, Any],
-    observation: str | None,
-    *,
-    own: bool = False,
-    checked_delete: bool | None = None,
-) -> None:
-    """An errored provider observation never overwrites a known checkpoint."""
-    if observation is None:
-        return
-    previous = _state_rule(entry, own=own)
-    if previous.action in ("none", "person"):
-        raise ValueError("A finished or review entry cannot change state")
-    if (
-        entry["state"] == "delete_sent_unknown"
-        and not (
-            checked_delete
-            if checked_delete is not None
-            else entry["checked_own_delete"]
-            if own
-            else entry["checked_provider_delete"]
-        )
-        and observation in (("changed", "done") if own else ("changed", "row_changed", "done"))
-    ):
-        observation += "_after_unknown"
-    checked_field = "checked_own_delete" if own else "checked_provider_delete"
-    candidate = dict(entry, state=observation)
-    if checked_delete is not None:
-        candidate[checked_field] = checked_delete
-    try:
-        next_rule = _state_rule(candidate, own=own)
-    except PurgeRefused as exc:
-        raise ValueError("Invalid memory purge state transition") from exc
-    if next_rule.action == "new":
-        raise ValueError("Memory purge state cannot move backward")
-    entry["state"] = observation
-    if checked_delete is not None:
-        entry[checked_field] = checked_delete
+def _review_in_scope(data: dict[str, Any], entry: dict[str, Any], rule: _SavedRule) -> bool:
+    if rule.entry_class == "for_person_move_outside_selection":
+        return False
+    if entry["tenant_id"] is None:
+        return data["selected_workspace"] is None
+    return _entry_in_scope(data, entry)
 
 
 def _stage_unknown_delete(path: Path, data: dict[str, Any], entry: dict[str, Any]) -> None:
-    previous_state = entry["state"]
-    _write_state(entry, "delete_sent_unknown")
+    previous = _entry_key(entry)
+    _transition(entry, "stage")
     try:
         _save(path, data)
     except PurgeRefused:
-        entry["state"] = previous_state
+        _restore_entry(entry, previous)
         raise
 
 
@@ -780,9 +772,12 @@ def _counts(data: dict[str, Any]) -> list[dict[str, Any]]:
         group = groups[(workspace, entry["kind"])]
         if entry["kind"] != "unbound":
             group["rows"] += 1
-        group[entry["class"]] += 1
         rule = _state_rule(entry)
+        group[rule.entry_class] += 1
         group[rule.column] += 1
+        group["out_of_scope_review"] += rule.action == "person" and not _review_in_scope(
+            data, entry, rule
+        )
         group["deleted_by_command"] += rule.known_deleted
         group["unknown_delete"] += rule.unknown_delete
     groups[("TOTAL", "TOTAL")] = sum(groups.values(), Counter[str]())
@@ -810,8 +805,10 @@ _COUNT_COLUMNS = (
     "unknown_delete",
     "delete_sent_unknown",
     "review",
+    "out_of_scope_review",
     "already_gone_resolved",
     "in_use",
+    "retry_present",
 )
 
 
@@ -825,11 +822,17 @@ def _binding(row: dict[str, Any]) -> tuple[Any, ...]:
 def _selfhosted_counts(data: dict[str, Any]) -> list[dict[str, Any]]:
     groups: dict[str, Counter[str]] = defaultdict(Counter)
     for entry in data["selfhosted_entries"]:
-        group = groups[entry["tenant_id"]]
+        workspace = (
+            entry["tenant_id"] if entry["tenant_id"] in data["local_workspace_ids"] else "unknown"
+        )
+        group = groups[workspace]
         group["stores"] += 1
         group["files"] += len(entry["file_ids"])
         rule = _state_rule(entry, own=True)
         group[rule.column] += 1
+        group["out_of_scope_review"] += rule.action == "person" and not _review_in_scope(
+            data, entry, rule
+        )
         group["deleted_by_command"] += rule.known_deleted
         group["unknown_delete"] += rule.unknown_delete
     selected = data["selected_workspace"]
@@ -854,8 +857,10 @@ _PROGRESS_COLUMNS = (
     "unknown_delete",
     "delete_sent_unknown",
     "review",
+    "out_of_scope_review",
     "already_gone_resolved",
     "in_use",
+    "retry_present",
 )
 
 
@@ -932,6 +937,9 @@ async def _may_mutate_now(
     *,
     checked_delete: bool = False,
     session: AsyncSession | None = None,
+    fetched_owner: str | None = None,
+    require_fetched_owner: bool = False,
+    own: bool = False,
 ) -> None:
     """The last scope and precondition check before one destructive statement.
 
@@ -939,6 +947,12 @@ async def _may_mutate_now(
     delete may finish its pointer without another precondition check.
     """
     _require_entry_scope(data, entry)
+    rule = _state_rule(entry, own=own)
+    if rule.entry_class in _PROVIDER_TARGETS and (
+        entry["provider_workspace"] != entry["tenant_id"]
+        or (require_fetched_owner and fetched_owner != entry["tenant_id"])
+    ):
+        raise PurgeRefused("The provider store owner differs from the selected workspace.")
     if not checked_delete:
         await _may_delete_now(rt, data, session=session)
 
@@ -967,24 +981,24 @@ async def _clear_pointer_now(
 async def _delete_own_entry_now(
     rt: CliRuntime, path: Path, data: dict[str, Any], entry: dict[str, Any]
 ) -> tuple[str, bool]:
-    await _may_mutate_now(rt, data, entry)
-    previous_state = entry["state"]
+    await _may_mutate_now(rt, data, entry, own=True)
+    previous = _entry_key(entry, own=True)
     delete_staged = False
     delete_started = False
 
     def stage_delete() -> None:
         nonlocal delete_staged
-        _write_state(entry, "delete_sent_unknown", own=True)
+        _transition(entry, "stage", own=True)
         try:
             _save(path, data)
         except PurgeRefused:
-            entry["state"] = previous_state
+            _restore_entry(entry, previous, own=True)
             raise
         delete_staged = True
 
     async def before_delete(session: AsyncSession) -> None:
         nonlocal delete_started
-        await _may_mutate_now(rt, data, entry, session=session)
+        await _may_mutate_now(rt, data, entry, session=session, own=True)
         delete_started = True
         _DELETE_SENT.set(True)
 
@@ -999,7 +1013,7 @@ async def _delete_own_entry_now(
         )
     except PurgeRefused:
         if delete_staged and not delete_started:
-            entry["state"] = previous_state
+            _restore_entry(entry, previous, own=True)
             _save(path, data)
         raise
     return state, delete_started and state == "done"
@@ -1025,26 +1039,39 @@ async def apply(
             _DELETE_SENT.reset(token)
 
 
+async def _remaining_in_scope(rt: CliRuntime, data: dict[str, Any], provider: _Provider) -> int:
+    """Final live check: a completed file cannot hide a new in-scope store."""
+    selected = data["selected_workspace"]
+    rows = await pointer_rows(rt.sessionmaker, selected)
+    own_stores, _ = await memory_table_counts(rt.sessionmaker, selected)
+    moved = await move_store_ids(rt.sessionmaker)
+    listed = await provider.list()
+    local = set(data["local_workspace_ids"])
+    visible = sum(
+        _metadata_workspace(store) == selected
+        if selected is not None
+        else _metadata_workspace(store) in local
+        or store.id in moved
+        or _metadata_workspace(store) is None
+        for store in listed
+    )
+    return len(rows) + (own_stores or 0) + visible
+
+
 async def _apply_run(
     rt: CliRuntime, path: Path, *, workspace_id: uuid.UUID | None, all_workspaces: bool
 ) -> dict[str, Any]:
     selected = _selected(workspace_id, all_workspaces)
     data = _load(path)
     _check_file(rt, data, selected)
-    targets = [entry for entry in data["entries"] if entry["class"] in _TARGET_CLASSES]
-    actions = [(_state_rule(entry), entry) for entry in targets]
-    own_entries = data["selfhosted_entries"]
-    delete_refusal: _PreconditionRefused | None = None
     provider = _Provider(rt)
-    failures = 0
-    for action, entry in actions:
-        if action.action in ("none", "person"):
+    delete_refusal: _PreconditionRefused | None = None
+    failed_observations = 0
+    for entry in data["entries"]:
+        rule = _state_rule(entry)
+        if rule.entry_class not in _TARGET_CLASSES or rule.action in ("none", "person"):
             continue
-        # This is a separate durable fact: an old verified_gone state, or one
-        # inferred from a missing provider store, never earns the exemption.
-        checked_delete = entry["checked_provider_delete"]
-        if delete_refusal is not None and not checked_delete:
-            failures += 1
+        if delete_refusal is not None and not rule.may_finish_without_preconditions:
             continue
         store_id = entry["store_id"]
         current_rows = await pointer_rows(rt.sessionmaker, None)
@@ -1052,164 +1079,177 @@ async def _apply_run(
         if entry["kind"] != "unbound" and not current_names:
             status, _ = await provider.fetch(store_id)
             if status == "error":
-                failures += 1
+                failed_observations += 1
                 continue
-            replacement = entry["kind"] != "unbound" and any(
+            replacement = any(
                 all(row[key] == entry[key] for key in _ROW_BINDING[:-1]) for row in current_rows
             )
             if replacement:
-                _write_state(entry, "row_changed")
+                _transition(
+                    entry, "row_changed_present" if status == "found" else "row_changed_unseen"
+                )
             elif status == "found":
-                _write_state(entry, "changed")
+                _transition(entry, "changed_present")
             else:
-                if not checked_delete:
-                    try:
-                        await _may_mutate_now(rt, data, entry)
-                    except _PreconditionRefused as exc:
-                        delete_refusal = exc
-                        failures += 1
-                        continue
-                _write_state(entry, "done")
-            failures += not _state_rule(entry).finished
+                try:
+                    await _may_mutate_now(
+                        rt,
+                        data,
+                        entry,
+                        checked_delete=_state_rule(entry).may_finish_without_preconditions,
+                    )
+                except _PreconditionRefused as exc:
+                    delete_refusal = exc
+                    continue
+                _transition(entry, "gone_finished")
             _save(path, data)
             continue
-        if entry["class"] == "deletable_move":
-            same_binding = not current_names
-        else:
-            same_binding = len(current_names) == 1 and all(
-                current_names[0][key] == entry[key] for key in _ROW_BINDING[:-1]
-            )
+        same_binding = (
+            not current_names
+            if rule.entry_class == "deletable_move"
+            else len(current_names) == 1
+            and all(current_names[0][key] == entry[key] for key in _ROW_BINDING[:-1])
+        )
         if not same_binding:
-            _write_state(entry, "row_changed")
-            failures += 1
+            _transition(entry, "row_changed_unseen")
             _save(path, data)
             continue
         status, found = await provider.fetch(store_id)
         if status == "error":
-            failures += 1
+            failed_observations += 1
             continue
         should_finish = False
-        if action.action == "finish":
+        if rule.action == "finish":
             if status == "found":
-                _write_state(entry, "changed")
-                failures += 1
+                _transition(entry, "changed_present")
                 _save(path, data)
             else:
                 should_finish = True
         elif status == "not_found":
-            # A missing store alone does not prove that this command checked
-            # a delete. Keep the saved entry untouched if the clear is refused.
             should_finish = True
         elif status != "found" or found is None:
-            failures += 1
+            failed_observations += 1
         elif _metadata_workspace(found) != entry["provider_workspace"] or (
-            entry["class"] == "deletable_row" and _metadata_workspace(found) != entry["tenant_id"]
+            rule.entry_class in _PROVIDER_TARGETS
+            and _metadata_workspace(found) != entry["tenant_id"]
         ):
-            _write_state(entry, "changed")
-            failures += 1
+            _transition(entry, "changed_present")
             _save(path, data)
         else:
-            if entry["class"] == "deletable_move":
-                still_moved = await move_store_id_exists(rt.sessionmaker, store_id)
-                if not still_moved:
-                    _write_state(entry, "changed")
-                    failures += 1
-                    _save(path, data)
-                    continue
-            previous_state = entry["state"]
+            if rule.entry_class == "deletable_move" and not await move_store_id_exists(
+                rt.sessionmaker, store_id
+            ):
+                _transition(entry, "changed_present")
+                _save(path, data)
+                continue
+            if rule.column == "delete_sent_unknown":
+                # Seeing the store alive contradicts the earlier accepted-delete
+                # or unclear-outcome fact. Save that observation before a new try.
+                _transition(entry, "present")
+                _save(path, data)
+            if delete_refusal is not None:
+                continue
+            previous = _entry_key(entry)
             staged = False
+
+            def stage_unknown(item: dict[str, Any] = entry) -> None:
+                nonlocal staged
+                _stage_unknown_delete(path, data, item)
+                staged = True
+
             try:
-
-                def stage_unknown(item: dict[str, Any] = entry) -> None:
-                    nonlocal staged
-                    _stage_unknown_delete(path, data, item)
-                    staged = True
-
                 await provider.delete(
-                    store_id,
-                    rt=rt,
-                    data=data,
-                    entry=entry,
-                    stage_unknown=stage_unknown,
+                    store_id, rt=rt, data=data, entry=entry, stage_unknown=stage_unknown
                 )
             except _PreconditionRefused as exc:
                 if staged:
-                    entry["state"] = previous_state
+                    _restore_entry(entry, previous)
                     _save(path, data)
                 delete_refusal = exc
-                failures += 1
                 continue
             except APIError as exc:
-                # A sent request has an unknown outcome until a fresh fetch.
-                # It never earns the checked-delete exemption.
                 if _delete_refused_in_use(exc):
-                    _write_state(entry, "in_use")
+                    _transition(entry, "refused_in_use")
                     _save(path, data)
-                else:
-                    _save(path, data)
-                failures += 1
+                # Otherwise the sent request remains saved with unknown outcome.
                 continue
-            _write_state(entry, entry["state"], checked_delete=True)
+            _transition(entry, "accepted")
             _save(path, data)
-            checked_delete = True
             status, _ = await provider.fetch(store_id)
-            if status == "error" or status != "not_found":
-                failures += 1
+            if status == "error":
+                failed_observations += 1
                 continue
-            _write_state(entry, "verified_gone")
+            if status == "found":
+                _transition(entry, "present")
+                _save(path, data)
+                failed_observations += 1
+                continue
+            _transition(entry, "gone_verified")
             _save(path, data)
             should_finish = True
         if not should_finish:
             continue
-        if entry["class"] == "deletable_move":
-            if not checked_delete:
-                try:
-                    await _may_mutate_now(rt, data, entry)
-                except _PreconditionRefused as exc:
-                    delete_refusal = exc
-                    failures += 1
-                    continue
-            _write_state(entry, "done")
+        exempt = _state_rule(entry).may_finish_without_preconditions
+        if rule.entry_class == "deletable_move":
+            try:
+                await _may_mutate_now(rt, data, entry, checked_delete=exempt)
+            except _PreconditionRefused as exc:
+                delete_refusal = exc
+                continue
+            _transition(entry, "gone_finished")
             _save(path, data)
             continue
         try:
-            cleared = await _clear_pointer_now(rt, data, entry, checked_delete=checked_delete)
+            cleared = await _clear_pointer_now(rt, data, entry, checked_delete=exempt)
         except _PreconditionRefused as exc:
             delete_refusal = exc
-            failures += 1
             continue
-        _write_state(entry, "done" if cleared else "row_changed")
-        failures += not cleared
+        _transition(entry, "gone_finished" if cleared else "row_changed_unseen")
         _save(path, data)
-    for entry in own_entries:
-        if _state_rule(entry, own=True).action not in ("new", "retry"):
-            continue
-        if delete_refusal is not None:
-            failures += 1
+    for entry in data["selfhosted_entries"]:
+        rule = _state_rule(entry, own=True)
+        if rule.action not in ("new", "retry") or delete_refusal is not None:
             continue
         try:
             state, checked = await _delete_own_entry_now(rt, path, data, entry)
-            _write_state(entry, state, own=True, checked_delete=checked)
+            event = (
+                "deleted" if checked else "gone_finished" if state == "done" else "changed_present"
+            )
+            _transition(entry, event, own=True)
         except _PreconditionRefused as exc:
             delete_refusal = exc
-            failures += 1
             continue
-        failures += not _state_rule(entry, own=True).finished
         _save(path, data)
-    rules = [
-        *(_state_rule(entry) for entry in data["entries"]),
-        *(_state_rule(entry, own=True) for entry in own_entries),
+    all_entries = [
+        *((entry, _state_rule(entry)) for entry in data["entries"]),
+        *((entry, _state_rule(entry, own=True)) for entry in data["selfhosted_entries"]),
     ]
-    incomplete = sum(not rule.finished for rule in rules)
-    if failures or incomplete:
-        in_use = sum(rule.column == "in_use" for rule in rules)
-        review_count = sum(rule.column == "review" for rule in rules)
+    relevant = [
+        rule
+        for entry, rule in all_entries
+        if rule.action != "person" or _review_in_scope(data, entry, rule)
+    ]
+    incomplete = sum(not rule.finished for rule in relevant)
+    review_count = sum(rule.action == "person" for rule in relevant)
+    outside_review = sum(
+        rule.action == "person" and not _review_in_scope(data, entry, rule)
+        for entry, rule in all_entries
+    )
+    remaining = (
+        await _remaining_in_scope(rt, data, provider)
+        if not incomplete and not failed_observations
+        else 0
+    )
+    if incomplete or failed_observations or delete_refusal is not None or remaining:
+        in_use = sum(rule.column == "in_use" for rule in relevant)
         age_refusal = delete_refusal is not None and delete_refusal.kind == "age"
         instruction_keys = {
             rule.age_instruction if age_refusal else rule.instruction
-            for rule in rules
+            for rule in relevant
             if not rule.finished
         }
+        if review_count or remaining:
+            instruction_keys.add("review")
         instructions = [
             _OPERATOR_INSTRUCTIONS[key]
             for key in ("review", "fresh", "retry")
@@ -1217,7 +1257,8 @@ async def _apply_run(
         ]
         raise PurgeRefused(
             f"{incomplete} inventory entries remain incomplete ({in_use} in use) "
-            f"and {review_count} need a person. {' '.join(instructions)}"
+            f"and {review_count + remaining} need a person. {outside_review} out of scope. "
+            f"{' '.join(instructions)}"
             + (f" Deletion refused: {delete_refusal}" if delete_refusal is not None else "")
         )
     return data
@@ -1230,18 +1271,21 @@ async def verify(
     data = _load(path)
     _check_file(rt, data, selected)
     provider = _Provider(rt)
-    targets = [entry for entry in data["entries"] if entry["class"] in _TARGET_CLASSES]
+    targets = [
+        entry for entry in data["entries"] if _state_rule(entry).entry_class in _TARGET_CLASSES
+    ]
     still_found = 0
     fetch_errors = 0
     deleted_fetched = 0
     already_gone_fetched = 0
     for entry in data["entries"]:
+        rule = _state_rule(entry)
         status, _ = await provider.fetch(entry["store_id"])
         still_found += status == "found"
         fetch_errors += status == "error"
         if status == "not_found":
-            deleted_fetched += entry["class"] in ("deletable_row", "deletable_move")
-            already_gone_fetched += entry["class"] == "already_gone"
+            deleted_fetched += rule.entry_class in _PROVIDER_TARGETS
+            already_gone_fetched += rule.entry_class == "already_gone"
     listed = await provider.list()
     listed_ids = {store.id for store in listed}
     all_moved = await move_store_ids(rt.sessionmaker)
@@ -1251,7 +1295,11 @@ async def verify(
     moved = (
         all_moved
         if selected is None
-        else {entry["store_id"] for entry in data["entries"] if entry["class"] == "deletable_move"}
+        else {
+            entry["store_id"]
+            for entry in data["entries"]
+            if _state_rule(entry).entry_class == "deletable_move"
+        }
     )
     inventory_ids = {entry["store_id"] for entry in data["entries"]}
     fresh = [store for store in listed if store.id not in inventory_ids]
@@ -1272,16 +1320,26 @@ async def verify(
     )
     rows = await pointer_rows(rt.sessionmaker, None)
     deliberately_kept = {
-        _binding(entry): entry["class"]
+        _binding(entry): _state_rule(entry).entry_class
         for entry in data["entries"]
-        if entry["kind"] != "unbound" and entry["class"].startswith("for_person")
+        if entry["kind"] != "unbound"
+        and _state_rule(entry).action == "person"
+        and _state_rule(entry).entry_class in _PERSON_CLASSES
     }
     remaining_by_class = Counter(deliberately_kept.get(_binding(row), "unexpected") for row in rows)
     unexpected_rows = remaining_by_class["unexpected"]
     selfhosted_incomplete = sum(
-        not _state_rule(entry, own=True).finished for entry in data["selfhosted_entries"]
+        not _state_rule(entry, own=True).finished
+        and _review_in_scope(data, entry, _state_rule(entry, own=True))
+        for entry in data["selfhosted_entries"]
     )
-    incomplete = sum(not _state_rule(entry).finished for entry in targets) + selfhosted_incomplete
+    incomplete = (
+        sum(
+            not _state_rule(entry).finished and _review_in_scope(data, entry, _state_rule(entry))
+            for entry in targets
+        )
+        + selfhosted_incomplete
+    )
     result = {
         "inventory_fetched": len(data["entries"]),
         "deleted_fetched": deleted_fetched,

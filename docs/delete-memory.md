@@ -36,9 +36,11 @@ Each workspace and kind retains its original inventory counts, then shows how
 many entries are not started, waiting to finish a confirmed disappearance,
 confirmed deleted, sent with an unknown outcome, kept for review, or in use.
 It also counts stores this command deleted and delete requests whose outcome
-remains unknown, including entries later kept for review. Own-memory rows
-show the same progress. The known conversation-kind count never blocks
-deletion. Review the counts before `--apply`.
+remains unknown. A live store found after a prior delete cancels that delete's
+confirmed status. An in-scope entry kept for review leaves apply incomplete;
+out-of-scope review entries have their own count. Own-memory rows show the same
+progress. The known conversation-kind count never blocks deletion. Review the
+counts before `--apply`.
 
 Apply can resume from the file after interruption. It deletes Daimon's own memory
 files before their store rows in the selected workspaces. File errors produce a
@@ -59,9 +61,9 @@ It cannot recheck a request already sent.
 If a check fails part-way, completed entries stay done and later deletions stop.
 Rerun the saved file after restoring the preconditions; an expired file needs a
 fresh inventory. Only an entry whose provider delete this command made after
-passing the check can finish without these preconditions. A
-different provider key is refused. Stores without ownership proof remain for a
-person to review.
+passing the check can finish without these preconditions. If the store is found
+alive again, it needs the checks before another delete. A different provider key
+is refused. Stores without ownership proof remain for a person to review.
 
 Verification fails while any inventoried store or pointer row remains,
 including rows left for a person. It checks rows across the deployment, so a
