@@ -2,6 +2,8 @@
 
 Limits: a function passed as a value, a name looked up by string, and a refusal
 class taken from a variable or a caught error's type are outside this scan.
+A module-level builder reached through an object other than its imported module
+(for example, an instance or a table) is a function passed as a value.
 """
 
 from __future__ import annotations
@@ -748,16 +750,26 @@ _ADDED_RULES = {
         "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py",
         "DirectMessageCog._turn",
     ): ProviderRule(
-        "unrelated", "raises", "current membership lookup", dynamic_reasons="membership_unavailable"
+        "runtime",
+        "raises",
+        "current DM access and membership",
+        dynamic_reasons="membership_unavailable",
+        site_groups=(
+            SiteGroup("continuing turn access", "runtime", 2),
+            SiteGroup("membership unavailable", "unrelated", 1, 1),
+        ),
     ),
     (
-        "packages/adapters/discord/daimon/adapters/discord/connection_forms.py",
-        "_presser",
+        "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py",
+        "DirectMessageCog._deliver_files.still_theirs",
+    ): ProviderRule("runtime", "raises", "current DM recipient policy and delivery access"),
+    (
+        "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py",
+        "DirectMessageCog.go_on",
     ): ProviderRule(
-        "unrelated",
+        "unchanged",
         "raises",
-        "current membership lookup",
-        dynamic_reasons="membership_unavailable or invoker_not_allowed",
+        "stored-records: compares the current DM scope with the queued conversation scope",
     ),
     (
         "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
@@ -895,13 +907,13 @@ _ADDED_RULES = {
     ("packages/mux/mux/contracts/profile.py", "Profile.offered_extension"): ProviderRule(
         "runtime", "raises", "requested extension and version for this turn"
     ),
-    (DRIVERS + "openai/_common.py", "Context.unsupported"): ProviderRule(
+    (DRIVERS + "openai/_common.py", "Context.missing_capability_error"): ProviderRule(
         "driver",
         "raises",
         "none; capability named by driver caller; preview uses the capability gate",
         driver_gate=("packages/mux/mux/contracts/admission.py", "admit"),
     ),
-    (DRIVERS + "selfhosted/context.py", "Context.unsupported"): ProviderRule(
+    (DRIVERS + "selfhosted/context.py", "Context.missing_capability_error"): ProviderRule(
         "driver",
         "raises",
         "none; capability named by driver caller; preview uses the capability gate",
@@ -1111,7 +1123,11 @@ _EXTRA_RULES = {
     (
         "packages/core/daimon/core/continuity/private_chats.py",
         "dispatch_private_continuations.run",
-    ): ProviderRule("runtime", "raises", "current turn or delivery state"),
+    ): ProviderRule(
+        "unchanged",
+        "raises",
+        "stored-records: checks the private conversation and saved continuation reason",
+    ),
     ("packages/core/daimon/core/continuity/watch_turn.py", "pause_for_lost_access"): ProviderRule(
         "runtime", "raises", "current watch owner, delivery, or turn state"
     ),
@@ -1193,7 +1209,7 @@ _EXTRA_RULES = {
     ),
 }
 
-PROVIDER_RULES: dict[tuple[str, str], ProviderRule] = {
+_UNCOUNTED_RULES: dict[tuple[str, str], ProviderRule] = {
     **{(CORE + path, name): rule for (path, name), rule in _CORE_RULES.items()},
     **{(DRIVERS + path, name): rule for (path, name), rule in _DRIVER_RULES.items()},
     **{(PROFILES + path, name): rule for (path, name), rule in _PROFILE_RULES.items()},
@@ -1230,12 +1246,19 @@ _SITE_COUNTS = {
     (
         "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py",
         "DirectMessageCog._turn",
-    ): (1, 1),
+    ): (3, 1),
+    (
+        "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py",
+        "DirectMessageCog._deliver_files.still_theirs",
+    ): (2, 0),
+    (
+        "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py",
+        "DirectMessageCog.go_on",
+    ): (1, 0),
     (
         "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py",
         "DirectMessageCog._turn_card.build.still_allowed",
     ): (2, 0),
-    ("packages/adapters/discord/daimon/adapters/discord/connection_forms.py", "_presser"): (1, 1),
     ("packages/adapters/discord/daimon/adapters/discord/timer_delivery.py", "_deliver"): (2, 0),
     (
         "packages/adapters/discord/daimon/adapters/discord/timer_delivery.py",
@@ -1299,7 +1322,7 @@ _SITE_COUNTS = {
     (
         "packages/core/daimon/core/continuity/private_chats.py",
         "dispatch_private_continuations.run",
-    ): (1, 0),
+    ): (2, 0),
     ("packages/core/daimon/core/continuity/watch_turn.py", "pause_for_lost_access"): (1, 0),
     ("packages/core/daimon/core/continuity/watch_turn.py", "require_watch_send"): (3, 0),
     ("packages/core/daimon/core/continuity/watch_turn.py", "validate_watch_snapshot"): (2, 0),
@@ -1593,12 +1616,12 @@ _SITE_COUNTS = {
     ("packages/mux/mux/drivers/gemini/mcp_auth.py", "refuse"): (1, 0),
     ("packages/mux/mux/drivers/openai/__init__.py", "OpenAIDriver._required"): (1, 0),
     ("packages/mux/mux/drivers/openai/__init__.py", "OpenAIDriver.extension"): (2, 0),
-    ("packages/mux/mux/drivers/openai/_common.py", "Context.unsupported"): (1, 0),
+    ("packages/mux/mux/drivers/openai/_common.py", "Context.missing_capability_error"): (1, 0),
     ("packages/mux/mux/drivers/openai/actions.py", "content"): (1, 0),
     ("packages/mux/mux/drivers/openai/actions.py", "translate"): (5, 0),
     ("packages/mux/mux/drivers/selfhosted/__init__.py", "SelfHostedDriver.extension"): (1, 0),
     ("packages/mux/mux/drivers/selfhosted/__init__.py", "SelfHostedDriver.skills"): (1, 0),
-    ("packages/mux/mux/drivers/selfhosted/context.py", "Context.unsupported"): (1, 0),
+    ("packages/mux/mux/drivers/selfhosted/context.py", "Context.missing_capability_error"): (1, 0),
     ("packages/mux/mux/drivers/selfhosted/events.py", "agent_tool_policy"): (5, 0),
     ("packages/mux/mux/drivers/selfhosted/events.py", "refusal"): (1, 0),
 }
@@ -1610,7 +1633,7 @@ PROVIDER_RULES = {
     )
     if key in _SITE_COUNTS and not rule.site_groups
     else rule
-    for key, rule in PROVIDER_RULES.items()
+    for key, rule in _UNCOUNTED_RULES.items()
 }
 
 
@@ -1696,6 +1719,28 @@ def _driver_package(path: str) -> str | None:
     return match.group(1) if match else None
 
 
+def _module_name(path: str) -> str:
+    parts = Path(path).with_suffix("").parts
+    if parts[0] == "packages":
+        start = 3 if parts[1] == "adapters" else 2
+    elif "src" in parts:
+        start = parts.index("src") + 1
+    else:
+        start = 0
+    module = parts[start:]
+    return ".".join(module[:-1] if module[-1] == "__init__" else module)
+
+
+def _from_module(path: str, node: ast.ImportFrom) -> str:
+    if not node.level:
+        return node.module or ""
+    current = _module_name(path).split(".")
+    package = current if Path(path).stem == "__init__" else current[:-1]
+    base = package[: len(package) - node.level + 1]
+    suffix = node.module.split(".") if node.module else []
+    return ".".join([*base, *suffix])
+
+
 REFUSAL_CLASSES = frozenset({"AdmissionDenied", "BackendUnsupported", "UnsupportedCapability"})
 
 
@@ -1714,10 +1759,13 @@ class ClosedScan:
     functions: dict[tuple[str, str], ast.FunctionDef | ast.AsyncFunctionDef]
     sites: list[RefusalSite]
     other_forms: Counter[tuple[str, str, str, str]]
+    form_lines: dict[tuple[str, str, str, str], list[int]]
     builders: set[tuple[str, str]]
     driver_builder_calls: int
     calls: list[RuleCall]
     fixed_violations: list[FormUse]
+    method_name_violations: list[FormUse]
+    method_attribute_counts: Counter[str]
 
 
 def _tree_locations(
@@ -1782,6 +1830,60 @@ def _closed_scan(root: Path = ROOT) -> ClosedScan:
                 exempt.update(ast.walk(annotation))
         trees.append((path, tree, parents, scopes, exempt))
 
+    function_parents: dict[tuple[str, str], ast.AST | None] = {}
+    for path, tree, parents, scopes, _ in trees:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                function_parents[path, scopes[node]] = parents.get(node)
+
+    imported_names: dict[str, set[str]] = defaultdict(set)
+    imported_modules: dict[str, set[str]] = defaultdict(set)
+    imports: list[tuple[str, str, ast.Import | ast.ImportFrom, str]] = []
+    for path, tree, _, scopes, _ in trees:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                module = _from_module(path, node)
+                imports.append((path, scopes[node], node, module))
+                for alias in node.names:
+                    if alias.name != "*":
+                        imported_names[path].add(alias.name)
+                        imported_modules[path].add(f"{module}.{alias.name}")
+            elif isinstance(node, ast.Import):
+                imports.append((path, scopes[node], node, ""))
+                for alias in node.names:
+                    imported_names[path].add(alias.name.split(".", 1)[0])
+                    imported_modules[path].add(alias.name)
+
+    def builder_scope(
+        current: set[tuple[str, str]],
+    ) -> tuple[set[str], dict[str, set[str]], dict[str, set[str]]]:
+        methods = {
+            name.rsplit(".", 1)[-1]
+            for path, name in current
+            if isinstance(function_parents.get((path, name)), ast.ClassDef)
+        }
+        modules: dict[str, set[str]] = defaultdict(set)
+        local_names: dict[str, set[str]] = defaultdict(set)
+        for path, name in current:
+            local_names[path].add(name.rsplit(".", 1)[-1])
+            if "." not in name:
+                modules[name].add(_module_name(path))
+        return methods, modules, local_names
+
+    def builder_name_counts(
+        path: str,
+        node: ast.AST,
+        name: str,
+        methods: set[str],
+        modules: dict[str, set[str]],
+        local_names: dict[str, set[str]],
+    ) -> bool:
+        if isinstance(node, ast.Name):
+            return name in local_names[path] or name in imported_names[path]
+        if isinstance(node, ast.Attribute):
+            return name in methods or bool(modules.get(name, set()) & imported_modules[path])
+        return False
+
     for key in SWITCH_EXPORTS:
         if key in functions:
             candidates.setdefault(key, set()).add("export")
@@ -1811,10 +1913,14 @@ def _closed_scan(root: Path = ROOT) -> ClosedScan:
     builders.update(_ASSIGNED_RETURN_BUILDERS & functions.keys())
     while True:
         names = {name.rsplit(".", 1)[-1] for _, name in builders}
+        methods, modules, local_names = builder_scope(builders)
         added = {
             (path, scopes[call])
             for path, call, parents, scopes in calls
             if _last_identifier(call.func) in names
+            and builder_name_counts(
+                path, call.func, _last_identifier(call.func) or "", methods, modules, local_names
+            )
             and isinstance(parent := parents.get(call), ast.Return)
             and parent.value is call
         } - builders
@@ -1823,6 +1929,25 @@ def _closed_scan(root: Path = ROOT) -> ClosedScan:
         builders.update(added)
 
     builder_names = {name.rsplit(".", 1)[-1] for _, name in builders}
+    methods, modules, local_names = builder_scope(builders)
+    method_name_violations: list[FormUse] = []
+    method_attribute_counts: Counter[str] = Counter()
+    for path, tree, parents, scopes, _ in trees:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in methods:
+                if (path, scopes[node]) not in builders:
+                    method_name_violations.append(
+                        FormUse(path, scopes[node], node.name, "unrelated method name", node.lineno)
+                    )
+            elif isinstance(node, ast.Attribute) and node.attr in methods:
+                method_attribute_counts[node.attr] += 1
+                parent = parents.get(node)
+                if not isinstance(parent, ast.Call) or parent.func is not node:
+                    method_name_violations.append(
+                        FormUse(
+                            path, scopes[node], node.attr, "unrelated attribute form", node.lineno
+                        )
+                    )
     driver_names = {
         name.rsplit(".", 1)[-1] for path, name in builders if _driver_package(path) is not None
     }
@@ -1837,18 +1962,29 @@ def _closed_scan(root: Path = ROOT) -> ClosedScan:
     interesting = REFUSAL_CLASSES | builder_names
     sites: list[RefusalSite] = []
     forms: Counter[tuple[str, str, str, str]] = Counter()
+    form_lines: dict[tuple[str, str, str, str], list[int]] = defaultdict(list)
+
+    def record_form(path: str, function: str, name: str, form: str, line: int) -> None:
+        key = path, function, name, form
+        forms[key] += 1
+        form_lines[key].append(line)
+
     driver_calls = 0
     for path, tree, parents, scopes, exempt in trees:
         for node in ast.walk(tree):
             if isinstance(node, ast.alias):
                 name = node.name.rsplit(".", 1)[-1]
                 if name in interesting and node.asname not in {None, name}:
-                    forms[path, scopes[node], name, "alias"] += 1
+                    record_form(path, scopes[node], name, "alias", node.lineno)
                 continue
             if not isinstance(node, (ast.Name, ast.Attribute)):
                 continue
             name = _last_identifier(node)
             if name not in interesting or node in exempt:
+                continue
+            if name not in REFUSAL_CLASSES and not builder_name_counts(
+                path, node, name or "", methods, modules, local_names
+            ):
                 continue
             function = scopes[node]
             parent = parents.get(node)
@@ -1870,7 +2006,7 @@ def _closed_scan(root: Path = ROOT) -> ClosedScan:
                     driver_calls += 1
                     continue
                 if name in driver_names:
-                    forms[path, function, name, "driver builder outside package"] += 1
+                    record_form(path, function, name, "driver builder outside package", node.lineno)
                     continue
                 if direct_raise or direct_return:
                     if name not in REFUSAL_CLASSES:
@@ -1881,9 +2017,31 @@ def _closed_scan(root: Path = ROOT) -> ClosedScan:
                         )
                         candidates.setdefault((path, function), set()).add("refusal")
                 else:
-                    forms[path, function, name, "indirect call"] += 1
+                    record_form(path, function, name, "indirect call", node.lineno)
             else:
-                forms[path, function, name, type(parent).__name__ if parent else "module"] += 1
+                record_form(
+                    path, function, name, type(parent).__name__ if parent else "module", node.lineno
+                )
+    defining_modules = {module for choices in modules.values() for module in choices}
+    for path, function, node, module in imports:
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*" and module in defining_modules:
+                    record_form(
+                        path, function, module, "star import of builder module", node.lineno
+                    )
+                elif alias.asname and f"{module}.{alias.name}" in defining_modules:
+                    record_form(
+                        path,
+                        function,
+                        f"{module}.{alias.name}",
+                        "builder module alias",
+                        node.lineno,
+                    )
+        else:
+            for alias in node.names:
+                if alias.asname and alias.name in defining_modules:
+                    record_form(path, function, alias.name, "builder module alias", node.lineno)
     fixed_names = {
         name.rsplit(".", 1)[-1] for (_, name), row in PROVIDER_RULES.items() if row.fixed_calls
     }
@@ -1914,10 +2072,13 @@ def _closed_scan(root: Path = ROOT) -> ClosedScan:
         functions,
         sites,
         forms,
+        form_lines,
         builders,
         driver_calls,
         recorded_calls,
         fixed_violations,
+        method_name_violations,
+        method_attribute_counts,
     )
 
 
@@ -1935,752 +2096,18 @@ _ASSIGNED_RETURN_BUILDERS = {(CORE + "turn/output.py", "_again")}
 
 
 _KNOWN_OTHER_FORMS_TEXT = """\
-apps/harness/src/daimon_harness/completions.py|read_answer|refusal|BoolOp|2|same name, other thing
-apps/harness/src/daimon_harness/completions.py|read_answer|refusal|Tuple|2|same name, other thing
-apps/harness/src/daimon_harness/relay.py|ModelRelay.relay|refusal|Assign|1|same name, other thing
-apps/harness/src/daimon_harness/relay.py|ModelRelay.relay|refusal|For|1|same name, other thing
-packages/adapters/cli/daimon/adapters/cli/agent_chat.py|create_conversation|refusal|driver builder outside package|1|same name, other thing
-packages/adapters/cli/daimon/adapters/cli/commands/config.py|_refuse_breaking_home|refusal|Assign|2|same name, other thing
-packages/adapters/cli/daimon/adapters/cli/commands/config.py|_refuse_breaking_home|refusal|Call|1|same name, other thing
-packages/adapters/cli/daimon/adapters/cli/commands/config.py|_refuse_breaking_home|refusal|Compare|1|same name, other thing
-packages/adapters/cli/daimon/adapters/cli/commands/mcp_erasure.py|register_erasure_commands.identity_erasure_pending_command|_pending|indirect call|1|same name, other thing
-packages/adapters/cli/daimon/adapters/cli/commands/mcp_registration.py|_load_deployment_settings|refusal|FormattedValue|1|same name, other thing
-packages/adapters/cli/daimon/adapters/cli/commands/mcp_registration.py|_load_deployment_settings|refusal|NamedExpr|1|same name, other thing
-packages/adapters/cli/daimon/adapters/cli/commands/mcp_registration.py|read_reviewed|refusal|Call|1|same name, other thing
-packages/adapters/cli/daimon/adapters/cli/commands/mcp_registration.py|read_reviewed|refusal|NamedExpr|1|same name, other thing
-packages/adapters/cli/daimon/adapters/cli/commands/skills.py|add_skill.recheck|refusal|Assign|1|same name, other thing
-packages/adapters/cli/daimon/adapters/cli/commands/skills.py|add_skill.recheck|refusal|Compare|1|same name, other thing
-packages/adapters/cli/daimon/adapters/cli/commands/skills.py|add_skill.recheck|refusal|FormattedValue|1|same name, other thing
-packages/adapters/cli/daimon/adapters/cli/commands/spaces.py|spaces_apply|refusal|Assign|1|same name, other thing
-packages/adapters/cli/daimon/adapters/cli/commands/spaces.py|spaces_apply|refusal|Compare|1|same name, other thing
-packages/adapters/cli/daimon/adapters/cli/commands/spaces.py|spaces_apply|refusal|FormattedValue|1|same name, other thing
-packages/adapters/cli/daimon/adapters/cli/run/chat.py|run_conversation|refusal|driver builder outside package|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/admission_events.py|AdmissionInvalidations.__init__|_pending|AnnAssign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/admission_events.py|AdmissionInvalidations._run|_pending|Subscript|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/admission_events.py|AdmissionInvalidations.invalidate|_pending|Attribute|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/admission_events.py|AdmissionInvalidations.invalidate|_pending|Subscript|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/add_skill.py|AddSkillModal.on_submit|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/add_skill.py|AddSkillModal.on_submit|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/add_skill.py|AddSkillModal.on_submit|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/add_skill.py|SkillPreviewView._on_add|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/add_skill.py|SkillPreviewView._on_add.recheck|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/add_skill.py|SkillPreviewView._on_add.recheck|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/add_skill.py|SkillPreviewView._on_add.recheck|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/add_skill.py|_AddRefused.__init__|refusal|Assign|2|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/add_skill.py|_AddRefused.__init__|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/details_view.py|DetailsView.__init__|refusal|Assign|2|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/details_view.py|DetailsView.__init__|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/details_view.py|DetailsView.__init__|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/details_view.py|DetailsView._details_view|refusal|keyword|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/details_view.py|DetailsView._on_add_skill|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/details_view.py|DetailsView._on_add_skill|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/details_view.py|DetailsView._on_add_skill|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/details_view.py|DetailsView._on_host_select|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/details_view.py|DetailsView._on_host_select|refusal|Attribute|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/details_view.py|DetailsView._on_host_select|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/details_view.py|DetailsView._on_host_select|refusal|keyword|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/details_view.py|DetailsView._refusal_container|refusal|Attribute|3|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/agent_setup/github_requests.py|handle_request_card|refusal|driver builder outside package|5|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/audience_shadow.py|ShadowFold.__init__|_pending|AnnAssign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/audience_shadow.py|ShadowFold._drain|_pending|Attribute|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/audience_shadow.py|ShadowFold.published|_pending|Attribute|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/bot.py|DaimonBot.__init__|_pending|AnnAssign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/bot.py|DaimonBot._archive_when_idle|_pending|Attribute|2|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/bot.py|DaimonBot._participation_fire|_pending|Attribute|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/bot.py|DaimonBot._release_and_clear|_pending|Attribute|2|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/bot.py|DaimonBot._thread_queue|_pending|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/bot.py|end_card_refused_by_the_room|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/bot.py|end_card_refused_by_the_room|refusal|Attribute|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/bot.py|end_card_refused_by_the_room|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/bot.py|end_card_refused_by_the_room|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/bot.py|end_card_refused_by_the_room|refusal|IfExp|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/bot.py|stopped_for_outsiders|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/bot.py|stopped_for_outsiders|refusal|Attribute|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/bot.py|stopped_for_outsiders|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/bot.py|stopped_for_outsiders|refusal|IfExp|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|DirectMessageCog.__init__|_pending|AnnAssign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|DirectMessageCog._access|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|DirectMessageCog._access|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|DirectMessageCog._access|refusal|keyword|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|DirectMessageCog._offer|_pending|Subscript|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|DirectMessageCog._offer.choose|_pending|Attribute|2|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|DirectMessageCog._offer.choose|_pending|Subscript|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|DirectMessageCog._offer.expire|_pending|Attribute|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|DirectMessageCog._offer.expire|_pending|Subscript|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|DirectMessageCog._offer.tell_failure|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|DirectMessageCog._open_pick|_pending|Attribute|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|DirectMessageCog._turn|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|DirectMessageCog._turn|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|DirectMessageCog._turn|refusal|keyword|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|DirectMessageCog.cog_unload|_pending|Attribute|2|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|_PendingSelection|refusal|AnnAssign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|_PendingSelection.drop_notice|refusal|FormattedValue|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py|_PendingSelection.drop_notice|refusal|IfExp|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/share_secret.py|ShareSecretCog.share_secret|refusal|Assign|3|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/share_secret.py|ShareSecretCog.share_secret|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/share_secret.py|ShareSecretCog.share_secret|refusal|NamedExpr|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/share_secret.py|confirm|refusal|Assign|2|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/share_secret.py|confirm|refusal|BoolOp|2|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/share_secret.py|confirm|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/share_secret.py|confirm|refusal|IfExp|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/share_secret.py|reveal|refusal|Assign|2|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/share_secret.py|reveal|refusal|BoolOp|2|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/share_secret.py|reveal|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/share_secret.py|reveal|refusal|IfExp|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/share_secret.py|share|refusal|NamedExpr|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/share_secret.py|share|refusal|Tuple|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/workflows.py|WorkflowsCog.workflows|refusal|BoolOp|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/commands/workflows.py|WorkflowsCog.workflows|refusal|Tuple|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/confirm_click.py|_ClickAdapter.create_interaction_response|_post|indirect call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/confirm_click.py|_ClickAdapter.execute_webhook|_post|indirect call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/confirm_click.py|start_confirm_click_server|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/confirm_click.py|start_confirm_click_server|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/confirm_click.py|start_confirm_click_server|refusal|keyword|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/credential_modals.py|RepoBindModal.on_submit|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/credential_modals.py|SkillRepoModal.on_submit|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/credential_origin.py|refuse_if_pinned_elsewhere|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/credential_origin.py|refuse_if_pinned_elsewhere|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/credential_origin.py|refuse_if_pinned_elsewhere|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/file_edit_card.py|FileEditCards._run|_post|indirect call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/github_connect_button.py|GitHubConnectButton._reveal|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/github_connect_button.py|GitHubConnectButton._reveal|refusal|Call|2|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/github_connect_button.py|GitHubConnectButton._reveal|refusal|Compare|2|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/github_connect_button.py|_ClickerCheck|refusal|AnnAssign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/lifecycle.py|DiscordTurnLifecycle._edit_progress|refusal|Attribute|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/lifecycle.py|DiscordTurnLifecycle.on_render|refusal|Attribute|3|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/posted_controls/edit.py|edit_posted_card|refusal|keyword|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/private_answer.py|press_private_answer|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/private_answer.py|press_private_answer|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/private_answer.py|press_private_answer|refusal|Subscript|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/private_answer.py|press_private_answer|refusal|keyword|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/provider_actions.py|ProviderActionView.settle|refusal|Assign|4|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/provider_actions.py|ProviderActionView.settle|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/provider_actions.py|ProviderActionView.settle|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/room_write_approval.py|RoomWriteApprovals._show_notice|refusal|Compare|2|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/room_write_approval.py|RoomWriteApprovals._show_notice|refusal|IfExp|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/room_write_approval.py|RoomWriteApprovals.wait_for_answer|refusal|AnnAssign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/room_write_approval.py|RoomWriteApprovals.wait_for_answer|refusal|Assign|5|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/room_write_approval.py|RoomWriteApprovals.wait_for_answer|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/room_write_approval.py|RoomWriteApprovals.wait_for_answer.recheck_before_send|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/room_write_approval.py|RoomWriteApprovals.wait_for_answer.show_current|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/room_write_approval.py|RoomWriteApprovals.wait_for_answer.show_current|refusal|Return|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/room_write_approval.py|RoomWriteApprovals.wait_for_answer.show_current.show_settlement|refusal|keyword|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/room_write_approval.py|_confirmed_refusal|refusal|Return|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/routine_delivery.py|make_discord_poster|_post|Return|1|existing indirect builder use
-packages/adapters/discord/daimon/adapters/discord/routine_delivery.py|make_discord_poster._dm_fallback|creator_still_cleared|indirect call|1|existing indirect builder use
-packages/adapters/discord/daimon/adapters/discord/routine_delivery.py|make_discord_poster._post|creator_still_cleared|indirect call|4|existing indirect builder use
-packages/adapters/discord/daimon/adapters/discord/routine_delivery.py|make_discord_poster._post|refusal|driver builder outside package|2|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/routine_delivery.py|make_discord_poster._post.fallback_guard|creator_still_cleared|indirect call|1|existing indirect builder use
-packages/adapters/discord/daimon/adapters/discord/routine_delivery.py|make_discord_poster.attach.may_post|creator_still_cleared|indirect call|1|existing indirect builder use
-packages/adapters/discord/daimon/adapters/discord/routine_delivery.py|make_discord_poster.creator_still_cleared|refusal|driver builder outside package|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/routines_panel/panel.py|_DestinationPicker.callback|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/routines_panel/panel.py|_DestinationPicker.callback|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/routines_panel/panel.py|_DestinationPicker.callback|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/routines_panel/panel.py|_MoveButton.callback|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/routines_panel/panel.py|_MoveButton.callback|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/routines_panel/panel.py|_MoveButton.callback|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/routines_panel/panel.py|_PauseButton.callback|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/routines_panel/panel.py|_PauseButton.callback|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/routines_panel/panel.py|_PauseButton.callback|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/tool_confirmation.py|_ConfirmationView._on_always|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/tool_confirmation.py|_ConfirmationView._on_always|refusal|NamedExpr|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/tool_confirmation.py|_ConfirmationView._settle|refusal|Assign|2|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/tool_confirmation.py|_ConfirmationView._settle|refusal|Attribute|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/tool_confirmation.py|_ConfirmationView._settle|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/tool_confirmation.py|_ConfirmationView._settle|refusal|Compare|2|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/tool_confirmation.py|_ConfirmationView.authorize|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/tool_confirmation.py|_ConfirmationView.authorize|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/tool_confirmation.py|_ConfirmationView.authorize|refusal|Return|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/tool_confirmation.py|discord_confirmation_hook._qa_auto_approve|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/tool_confirmation.py|discord_confirmation_hook._qa_auto_approve|refusal|Compare|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/tool_confirmation.py|discord_confirmation_hook._qa_auto_approve|refusal|FormattedValue|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/watch_delivery.py|deliver_dm_report|_pause|indirect call|1|existing indirect builder use
-packages/adapters/discord/daimon/adapters/discord/watch_delivery.py|deliver_dm_report.guild_id|_pause|indirect call|2|existing indirect builder use
-packages/adapters/discord/daimon/adapters/discord/workflow_cards.py|_open|refusal|Assign|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/workflow_cards.py|_open|refusal|Call|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/workflow_cards.py|_open|refusal|If|1|same name, other thing
-packages/adapters/discord/daimon/adapters/discord/workflow_delivery.py|make_discord_workflow_poster|_post|Return|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/auth/verifier.py|DaimonJWTVerifier._verify|refusal|Assign|2|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/auth/verifier.py|DaimonJWTVerifier._verify|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/auth/verifier.py|DaimonJWTVerifier._verify|refusal|Compare|2|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/auth/verifier.py|DaimonJWTVerifier._verify|refusal|keyword|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/connection_tools.py|Connection|refusal|AnnAssign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/connection_tools.py|Connection._require|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/connector_relay.py|ConnectorRelay._handle_message|refusal|Assign|2|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/connector_relay.py|ConnectorRelay._handle_message|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/connector_relay.py|ConnectorRelay._handle_message|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/connector_relay.py|ConnectorRelay.answer|unsupported|NamedExpr|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/connector_relay.py|ConnectorRelay.answer|unsupported|Return|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/door_relay.py|build_door_handler.handle_door_request|refusal|Attribute|8|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/door_relay.py|build_door_handler.list_for_session|refusal|Assign|3|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/door_relay.py|build_door_handler.list_for_session|refusal|BoolOp|2|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/door_relay.py|build_door_handler.list_for_session|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/door_relay.py|build_door_handler.list_for_session|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/door_relay.py|build_door_handler.list_for_session|refusal|Tuple|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/github_router.py|_audit|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/github_router.py|_audit|refusal|Attribute|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/github_router.py|_audit|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/github_router.py|_audit|refusal|IfExp|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/github_router.py|_error|refusal|Attribute|2|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/middleware/capability_gate.py|CapabilityGateMiddleware._off_here|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/middleware/capability_gate.py|CapabilityGateMiddleware._off_here|refusal|comprehension|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/middleware/capability_gate.py|CapabilityGateMiddleware.on_call_tool|refusal|NamedExpr|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/middleware/capability_gate.py|CapabilityGateMiddleware.on_call_tool|refusal|Subscript|2|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/middleware/capability_gate.py|_after_company_data|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/middleware/capability_gate.py|_after_company_data|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/middleware/capability_gate.py|_after_company_data|refusal|IfExp|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/middleware/capability_gate.py|capability_refusal|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/middleware/capability_gate.py|capability_refusal|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/middleware/capability_gate.py|capability_refusal|refusal|Subscript|2|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/middleware/host_call_gate.py|HostCallGate.ask|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/middleware/host_call_gate.py|HostCallGate.ask|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/middleware/mcp_identity.py|IdentityMiddleware._resolve_held|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/middleware/mcp_identity.py|IdentityMiddleware._resolve_held|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/middleware/mcp_identity.py|IdentityMiddleware._resolve_held|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/oauth_mcp.py|build_oauth_mcp_routes._draw|refusal|keyword|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/oauth_mcp.py|build_oauth_mcp_routes._settle|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/oauth_mcp.py|build_oauth_mcp_routes._settle|refusal|keyword|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/personal_decision.py|_admit|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/personal_decision.py|_admit|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/search_transform.py|AgentChatAwareBM25SearchTransform._make_call_tool.call_tool|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/search_transform.py|AgentChatAwareBM25SearchTransform._make_call_tool.call_tool|refusal|NamedExpr|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/server.py|create_mcp_app|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_agent_chat_safety.py|_answer.decide|refusal|NamedExpr|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_agent_chat_safety.py|_answer.decide|refusal|keyword|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_agent_chat_safety.py|resume_paused|_pause|indirect call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_agent_chat_safety.py|turn_status|_pause|indirect call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_channel_policy.py|_raise_refusal|refusal|Compare|4|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_channel_policy.py|require_agent_creatable|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_channel_policy.py|require_agent_creatable|refusal|Compare|3|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_channel_policy.py|require_channel_writable|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_channel_policy.py|require_channel_writable|refusal|Attribute|2|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_channel_policy.py|require_dm_recipient_allowed|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_channel_policy.py|require_dm_recipient_allowed|refusal|Attribute|2|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_channel_policy.py|require_identity_changeable|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_channel_policy.py|require_identity_changeable|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_channel_policy.py|require_publishable|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_channel_policy.py|require_publishable|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_channel_policy.py|require_publishable|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_rule_view.py|refuse|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/_rule_view.py|refuse|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py|_archive_agent_impl|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py|_archive_agent_impl|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py|_archive_agent_impl|refusal|FormattedValue|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py|_reject_unknown_model|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py|_reject_unknown_model|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py|_reject_unknown_model|refusal|FormattedValue|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py|_require_agent_editor|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py|_require_agent_editor|refusal|Compare|2|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py|_start_on_backend|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py|_start_on_backend|refusal|Attribute|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py|_update_agent_impl|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py|_update_agent_impl|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py|_update_agent_impl|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/artifacts.py|_check_sources|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/artifacts.py|_check_sources|refusal|Raise|2|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/artifacts.py|publish_impl|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/artifacts.py|publish_impl|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/connection_forms.py|add_connection_impl|_post|indirect call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/connection_forms.py|set_connection_key_impl|_post|indirect call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/connection_forms.py|set_connection_key_impl|refusal|Attribute|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/connection_forms.py|set_connection_key_impl|refusal|NamedExpr|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/connection_forms.py|sign_in_to_connection_impl|_post|indirect call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/connections.py|list_agent_shares_impl|refusal|keyword|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/connections.py|list_connection_calls_impl|refusal|Attribute|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/connections.py|list_connection_calls_impl|refusal|NamedExpr|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/discord/_credential_button.py|edit_card_state|refusal|keyword|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/discord/_visibility.py|_check_create_thread_permission|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/discord/_visibility.py|_check_create_thread_permission|refusal|NamedExpr|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/discord/_visibility.py|_check_send_permission|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/discord/_visibility.py|_check_send_permission|refusal|NamedExpr|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/environments.py|_archive_environment_impl|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/environments.py|_archive_environment_impl|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/environments.py|_archive_environment_impl|refusal|FormattedValue|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/environments.py|_reject_managed_environment|refusal|FormattedValue|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/operator_token_renew.py|_renew|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/operator_token_renew.py|_renew|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/operator_token_renew.py|_renew|refusal|FormattedValue|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/own_tidy.py|_refuse_part|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/own_tidy.py|_refuse_part|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/own_tidy.py|_refuse_part|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/promo_codes.py|RedeemPromoCodeResult|refusal|AnnAssign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/promo_issuing.py|_create_promo_code_impl|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/promo_issuing.py|_create_promo_code_impl|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/promo_issuing.py|_create_promo_code_impl|refusal|FormattedValue|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/publish.py|publish_for|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/publish.py|publish_for|refusal|NamedExpr|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/schedules.py|_part_off|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/schedules.py|_part_off|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/schedules.py|_part_off|refusal|Tuple|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/scope_settings.py|_change_setting_impl|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/scope_settings.py|_change_setting_impl|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/scope_settings.py|_change_setting_impl|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/secret_shares.py|share_secret_with_impl|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/secret_shares.py|share_secret_with_impl|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/secret_shares.py|share_secret_with_impl|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/self_edit.py|_require_member_may_remove|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/self_edit.py|_require_member_may_remove|refusal|Raise|2|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/setup_target.py|require_unsealed_agent|refusal|Assign|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/setup_target.py|require_unsealed_agent|refusal|Compare|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/setup_target.py|require_unsealed_agent|refusal|FormattedValue|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/slack/_credential_button.py|edit_card_state_for_tenant|refusal|keyword|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/task_continuity.py|_hand_off_task_impl|refusal|Attribute|2|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/task_continuity.py|_hand_off_task_impl|refusal|Call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/task_continuity.py|_refusal_text|refusal|Attribute|12|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/task_continuity.py|_refusal_text|refusal|Call|3|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/teams/_read.py|_teams_list_threads_impl|_post|indirect call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/teams/_read.py|_teams_read_channel_impl|_post|indirect call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/teams/_send.py|edit_teams_card_state|refusal|keyword|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/workflows.py|_decide_publish_request_impl|_post|indirect call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/workflows.py|_post_draft|_post|indirect call|1|same name, other thing
-packages/adapters/mcp/daimon/adapters/mcp/tools/workflows.py|_run_workflow_impl|_post|indirect call|2|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/agent_policy.py|refuse_unless_pin_allows|refusal|Assign|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/agent_policy.py|refuse_unless_pin_allows|refusal|Compare|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/agent_policy.py|refuse_unless_pin_allows|refusal|keyword|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/agent_setup/actions.py|_dispatch_panel_action|refusal|Assign|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/agent_setup/actions.py|_dispatch_panel_action|refusal|keyword|2|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/agent_setup/actions.py|_model_action|refusal|Assign|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/agent_setup/actions.py|_model_action|refusal|Call|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/agent_setup/actions.py|_model_action|refusal|Compare|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/agent_setup/actions.py|_model_action.refuse|refusal|Attribute|3|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/agent_setup/github_requests.py|handle_action|refusal|driver builder outside package|5|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/app.py|SlackApp.__init__|_pending|AnnAssign|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/app.py|SlackApp._orchestrate|_pending|Attribute|2|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/app.py|SlackApp._thread_queue|_pending|Call|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/app.py|SlackApp.dispatch_continuations_in_thread|_pending|Attribute|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/credential_forms.py|refusal_text|refusal|keyword|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/credential_requests.py|handle_credential_request_click|refusal|AnnAssign|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/credential_requests.py|handle_credential_request_click|refusal|Assign|7|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/credential_requests.py|handle_credential_request_click|refusal|BoolOp|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/credential_requests.py|handle_credential_request_click|refusal|Compare|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/credential_submissions.py|run_repo_bind_credential_submission|refusal|keyword|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/credential_submissions.py|run_skill_repo_credential_submission|refusal|keyword|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/direct_messages.py|handle_dm_agent_pick|refusal|Assign|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/direct_messages.py|handle_dm_agent_pick|refusal|Call|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/direct_messages.py|handle_dm_command|refusal|Assign|3|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/direct_messages.py|handle_dm_command|refusal|Call|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/direct_messages.py|handle_dm_command|refusal|IfExp|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/memory.py|handle_memory_command|_post|indirect call|2|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/posted_controls.py|edit_posted_card|refusal|keyword|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/provider_actions.py|SlackProviderActions.handle_click|refusal|Assign|4|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/provider_actions.py|SlackProviderActions.handle_click|refusal|Call|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/provider_actions.py|SlackProviderActions.handle_click|refusal|Compare|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/routine_delivery.py|make_slack_poster|_post|Return|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/routine_delivery.py|make_slack_poster._post|refusal|Assign|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/routine_delivery.py|make_slack_poster._post|refusal|Call|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/routine_delivery.py|make_slack_poster._post|refusal|Compare|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/routine_delivery.py|make_slack_poster._post|refusal|keyword|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/routines_panel/actions.py|handle_routine_action|refusal|Assign|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/routines_panel/actions.py|handle_routine_action|refusal|Call|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/routines_panel/actions.py|handle_routine_action|refusal|Compare|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/support_escalation.py|_picked_menu|refusal|Assign|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/support_escalation.py|_picked_menu|refusal|Compare|2|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/support_escalation.py|_picked_menu|refusal|Tuple|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/support_menu_form.py|read_menu_form|refusal|Assign|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/support_menu_form.py|read_menu_form|refusal|Dict|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/tool_confirmation.py|SlackConfirmationCards._handle_always|refusal|Call|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/tool_confirmation.py|SlackConfirmationCards._handle_always|refusal|NamedExpr|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/tool_confirmation.py|SlackConfirmationCards.handle_click|refusal|Assign|2|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/tool_confirmation.py|SlackConfirmationCards.handle_click|refusal|Attribute|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/tool_confirmation.py|SlackConfirmationCards.handle_click|refusal|Call|2|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/tool_confirmation.py|SlackConfirmationCards.handle_click|refusal|Compare|2|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/tool_confirmation.py|SlackConfirmationCards.handle_click|refusal|NamedExpr|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/watch_access.py|require_watch_post_access|pause_for_lost_access|indirect call|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/workflow_cards.py|handle_workflow_click|refusal|Assign|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/workflow_cards.py|handle_workflow_click|refusal|Call|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/workflow_cards.py|handle_workflow_click|refusal|If|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/workflow_delivery.py|make_slack_workflow_poster|_post|Return|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/workflow_delivery.py|make_slack_workflow_poster._post|refusal|driver builder outside package|1|same name, other thing
-packages/adapters/slack/daimon/adapters/slack/workflow_delivery.py|make_slack_workflow_poster._post.may_post|refusal|driver builder outside package|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/add_skill.py|SkillAddRefused.__init__|refusal|Assign|2|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/add_skill.py|SkillAddRefused.__init__|refusal|Call|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/add_skill.py|add_previewed_skill.recheck|refusal|Assign|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/add_skill.py|add_previewed_skill.recheck|refusal|Call|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/add_skill.py|add_previewed_skill.recheck|refusal|Compare|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp.__init__|_pending|AnnAssign|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._answer_burst|_pending|Attribute|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._holding|_pending|Attribute|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._refuse|refusal|Attribute|3|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._require_watch_owner|pause_for_lost_access|indirect call|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._run_turn_observed_guarded|refusal|Assign|2|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._run_turn_observed_guarded|refusal|Call|2|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._run_turn_observed_guarded|refusal|Compare|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._run_turns.compose|_pending|Attribute|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._run_turns.run|_pending|Attribute|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._thread_queue|_pending|Call|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp.dispatch_after_input.drain|_pending|Attribute|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/credential_requests.py|TeamsCredentialRequests._checked|refusal|driver builder outside package|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/credential_requests.py|TeamsCredentialRequests._edit|refusal|keyword|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/deployment_admins.py|with_admin_team|refusal|FormattedValue|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/deployment_admins.py|with_admin_team|refusal|Return|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/participation.py|TeamsParticipation.__init__|_pending|AnnAssign|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/participation.py|TeamsParticipation.cancel|_pending|Attribute|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/participation.py|TeamsParticipation.cancel_all|_pending|Call|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/participation.py|TeamsParticipation.judge|_pending|Attribute|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/participation.py|TeamsParticipation.observe|_pending|Attribute|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/personal_chat.py|TeamsDmPick._on_action|refusal|Assign|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/personal_chat.py|TeamsDmPick._on_action|refusal|Call|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/routines_panel.py|RoutinesPanel._start_move.move|refusal|Assign|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/routines_panel.py|RoutinesPanel._start_move.move|refusal|keyword|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/setup_panel.py|SetupPanel._model_op|refusal|Assign|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/setup_panel.py|SetupPanel._model_op|refusal|Attribute|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/setup_panel.py|SetupPanel._model_op|refusal|Call|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/setup_panel.py|SetupPanel._model_op|refusal|Compare|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/setup_panel.py|SetupPanel._model_op.refused|refusal|Attribute|2|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/setup_panel.py|SetupPanel._skill_open|refusal|Call|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/setup_panel.py|SetupPanel._skill_open|refusal|NamedExpr|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/setup_panel.py|SetupPanel._skill_submit|refusal|Call|2|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/setup_panel.py|SetupPanel._skill_submit|refusal|NamedExpr|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/support.py|SupportCommand._ask_open|refusal|driver builder outside package|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/support.py|SupportCommand._escalate|refusal|Return|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/support.py|SupportCommand._escalate|refusal|Tuple|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/support.py|SupportCommand._escalate.allowed_at_place|refusal|Assign|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/support.py|SupportCommand.command|refusal|driver builder outside package|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/tool_confirmation.py|TeamsConfirmationCards._on_always|refusal|Call|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/tool_confirmation.py|TeamsConfirmationCards._on_always|refusal|NamedExpr|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/tool_confirmation.py|TeamsConfirmationCards.on_action|refusal|Assign|2|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/tool_confirmation.py|TeamsConfirmationCards.on_action|refusal|Attribute|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/tool_confirmation.py|TeamsConfirmationCards.on_action|refusal|Call|2|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/tool_confirmation.py|TeamsConfirmationCards.on_action|refusal|Compare|2|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/tool_confirmation.py|TeamsConfirmationCards.on_action|refusal|NamedExpr|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/wizard.py|TeamsWizards._on_action|refusal|Assign|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/wizard.py|TeamsWizards._on_action|refusal|BoolOp|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/wizard.py|TeamsWizards._on_action|refusal|Compare|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/workflow_delivery.py|make_teams_workflow_poster.post|refusal|driver builder outside package|1|same name, other thing
-packages/adapters/teams/daimon/adapters/teams/workflow_delivery.py|make_teams_workflow_poster.send_files.may_post|refusal|driver builder outside package|1|same name, other thing
-packages/adapters/web/daimon/adapters/web/agents.py|agents_router.create|refusal|Assign|1|same name, other thing
-packages/adapters/web/daimon/adapters/web/agents.py|agents_router.create|refusal|Compare|1|same name, other thing
-packages/adapters/web/daimon/adapters/web/agents.py|agents_router.create|refusal|keyword|1|same name, other thing
-packages/adapters/web/daimon/adapters/web/cards.py|WebCards.answer|refusal|NamedExpr|2|same name, other thing
-packages/adapters/web/daimon/adapters/web/cards.py|WebCards.answer|refusal|Return|2|same name, other thing
-packages/adapters/web/daimon/adapters/web/chat.py|chat_router.answer|refusal|Assign|1|same name, other thing
-packages/adapters/web/daimon/adapters/web/chat.py|chat_router.answer|refusal|Compare|1|same name, other thing
-packages/adapters/web/daimon/adapters/web/chat.py|chat_router.answer|refusal|keyword|1|same name, other thing
-packages/adapters/web/daimon/adapters/web/connections.py|AgentShares|refusal|AnnAssign|1|same name, other thing
-packages/adapters/web/daimon/adapters/web/connections.py|connections_router.agent_shares|refusal|keyword|1|same name, other thing
-packages/adapters/web/daimon/adapters/web/credential_cards.py|WebCredentialCards._save|refusal|Call|1|same name, other thing
-packages/adapters/web/daimon/adapters/web/model_preview.py|ModelPreview|refusal|AnnAssign|1|same name, other thing
-packages/adapters/web/daimon/adapters/web/model_preview.py|refused_doc|refusal|Attribute|2|same name, other thing
-packages/adapters/web/daimon/adapters/web/security.py|SecurityMiddleware.__call__|refusal|Assign|1|same name, other thing
-packages/adapters/web/daimon/adapters/web/security.py|SecurityMiddleware.__call__|refusal|Compare|1|same name, other thing
-packages/adapters/web/daimon/adapters/web/security.py|SecurityMiddleware.__call__|refusal|Dict|2|same name, other thing
-packages/adapters/web/daimon/adapters/web/turns.py||AdmissionDenied|Tuple|1|existing indirect refusal-class use
-packages/adapters/web/daimon/adapters/web/turns.py|WebTurns._admitted|AdmissionDenied|indirect call|2|existing indirect refusal-class use
-packages/core/daimon/core/agent_admin.py|archive|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/agent_admin.py|archive|refusal|Call|1|same name, other thing
-packages/core/daimon/core/agent_admin.py|archive|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/agent_changes.py|_write|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/agent_changes.py|_write|refusal|Call|1|same name, other thing
-packages/core/daimon/core/agent_changes.py|_write|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/agent_changes.py|_write|unsupported|driver builder outside package|1|same name, other thing
-packages/core/daimon/core/agent_editing.py|check_places|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/agent_editing.py|check_places|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/agent_editing.py|check_places|refusal|FormattedValue|1|same name, other thing
-packages/core/daimon/core/agent_editing.py|update_agent|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/agent_editing.py|update_agent|refusal|Call|1|same name, other thing
-packages/core/daimon/core/agent_editing.py|update_agent|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/agent_editing.py|write_agent_patch._apply|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/agent_editing.py|write_agent_patch._apply|refusal|Call|1|same name, other thing
-packages/core/daimon/core/agent_editing.py|write_agent_patch._apply|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/agent_pins.py|FormPinRefused.__init__|refusal|Assign|2|same name, other thing
-packages/core/daimon/core/agent_pins.py|FormPinRefused.__init__|refusal|Call|1|same name, other thing
-packages/core/daimon/core/agent_pins.py|consume_form_unless_pinned|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/agent_pins.py|consume_form_unless_pinned|refusal|Call|1|same name, other thing
-packages/core/daimon/core/agent_pins.py|consume_form_unless_pinned|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/authz.py|_decide|refusal|Assign|2|same name, other thing
-packages/core/daimon/core/authz.py|_decide|refusal|Call|2|same name, other thing
-packages/core/daimon/core/authz.py|_decide|refusal|Compare|4|same name, other thing
-packages/core/daimon/core/broker/providers/gcloud.py|GcloudTokenProvider.mint_token|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/broker/providers/gcloud.py|GcloudTokenProvider.mint_token|refusal|Call|1|same name, other thing
-packages/core/daimon/core/broker/providers/gcloud.py|GcloudTokenProvider.mint_token|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/channel_backend.py|backend_refusal_causes|AdmissionDenied|Dict|1|existing indirect refusal-class use
-packages/core/daimon/core/channel_backend.py|backend_refusal_causes|BackendUnsupported|Dict|1|existing indirect refusal-class use
-packages/core/daimon/core/channel_backend.py|backend_refusal_causes|UnsupportedCapability|Dict|1|existing indirect refusal-class use
-packages/core/daimon/core/channel_changes.py|clear_default_agent|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/channel_changes.py|clear_default_agent|refusal|Call|1|same name, other thing
-packages/core/daimon/core/channel_changes.py|clear_default_agent|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/channel_changes.py|set_default_agent|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/channel_changes.py|set_default_agent|refusal|Call|1|same name, other thing
-packages/core/daimon/core/channel_changes.py|set_default_agent|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/channel_copies.py|archive_channel_copy|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/channel_copies.py|archive_channel_copy|refusal|Call|1|same name, other thing
-packages/core/daimon/core/channel_copies.py|archive_channel_copy|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/channel_rules.py|_ChannelAgent|refusal|AnnAssign|1|same name, other thing
-packages/core/daimon/core/channel_rules.py|_channel_agent|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/channel_rules.py|_channel_agent|refusal|Call|1|same name, other thing
-packages/core/daimon/core/channel_rules.py|_write_rule|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/channel_rules.py|set_agent_rule|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/channel_rules.py|set_agent_rule|refusal|Call|1|same name, other thing
-packages/core/daimon/core/channel_rules.py|set_agent_rule|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/channel_rules.py|set_channel_rule|refusal|Call|1|same name, other thing
-packages/core/daimon/core/channel_rules.py|set_channel_rule|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/channel_rules.py|set_channel_rule.finish_copy|refusal|Call|1|same name, other thing
-packages/core/daimon/core/channel_rules.py|set_channel_rule.finish_copy|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/channel_settings.py|set_workspace_default_agent|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/channel_settings.py|set_workspace_default_agent|refusal|Call|1|same name, other thing
-packages/core/daimon/core/channel_settings.py|set_workspace_default_agent|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/channel_skills.py|choose_channel_skill|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/channel_skills.py|choose_channel_skill|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/channel_skills.py|choose_channel_skill|refusal|Return|1|same name, other thing
-packages/core/daimon/core/config.py|_identity_server_item|refusal|Call|1|same name, other thing
-packages/core/daimon/core/config.py|_identity_server_item|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/confirmation.py|PendingConfirmations.__init__|_pending|AnnAssign|1|same name, other thing
-packages/core/daimon/core/confirmation.py|PendingConfirmations.discard|_pending|Attribute|1|same name, other thing
-packages/core/daimon/core/confirmation.py|PendingConfirmations.open|_pending|Subscript|1|same name, other thing
-packages/core/daimon/core/confirmation.py|PendingConfirmations.resolve|_pending|Attribute|1|same name, other thing
-packages/core/daimon/core/connections/calls.py|http_stop|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/connections/calls.py|http_stop|refusal|Call|1|same name, other thing
-packages/core/daimon/core/connections/calls.py|http_stop|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/connections/connect.py|_still|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/connections/connect.py|_still|refusal|Attribute|2|same name, other thing
-packages/core/daimon/core/connections/connect.py|_still|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/connections/connect.py|_still|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/connections/connect.py|add_alone|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/connections/connect.py|add_alone|refusal|Return|1|same name, other thing
-packages/core/daimon/core/connections/connect.py|propose|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/connections/connect.py|propose|refusal|Return|1|same name, other thing
-packages/core/daimon/core/connections/connect.py|sign_in_card|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/connections/connect.py|sign_in_card|refusal|Return|1|same name, other thing
-packages/core/daimon/core/connections/keys.py|set_key|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/connections/keys.py|set_key|refusal|Return|1|same name, other thing
-packages/core/daimon/core/connections/manage.py|add|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/connections/manage.py|add|refusal|Return|1|same name, other thing
-packages/core/daimon/core/connections/manage.py|create|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/connections/manage.py|create|refusal|Return|1|same name, other thing
-packages/core/daimon/core/connections/manage.py|remove|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/connections/manage.py|remove|refusal|Return|1|same name, other thing
-packages/core/daimon/core/connections/manage.py|set_only_in|refusal|Assign|3|same name, other thing
-packages/core/daimon/core/connections/manage.py|set_only_in|refusal|Compare|5|same name, other thing
-packages/core/daimon/core/connections/manage.py|set_only_in|refusal|IfExp|1|same name, other thing
-packages/core/daimon/core/connections/manage.py|set_only_in|refusal|Return|1|same name, other thing
-packages/core/daimon/core/connections/manage.py|set_outside|refusal|Assign|2|same name, other thing
-packages/core/daimon/core/connections/manage.py|set_outside|refusal|Compare|4|same name, other thing
-packages/core/daimon/core/connections/manage.py|set_outside|refusal|IfExp|1|same name, other thing
-packages/core/daimon/core/connections/manage.py|set_outside|refusal|Return|1|same name, other thing
-packages/core/daimon/core/connections/manage.py|set_preapproved|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/connections/manage.py|set_preapproved|refusal|Return|1|same name, other thing
-packages/core/daimon/core/connections/manage.py|set_tools|refusal|NamedExpr|2|same name, other thing
-packages/core/daimon/core/connections/manage.py|set_tools|refusal|Return|2|same name, other thing
-packages/core/daimon/core/connections/manage_card.py|_change|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/connections/manage_card.py|_change|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/connections/manage_card.py|_change|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/connections/manage_card.py|_change|refusal|Return|2|same name, other thing
-packages/core/daimon/core/connections/manage_card.py|_remove|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/connections/manage_card.py|_remove|refusal|Return|1|same name, other thing
-packages/core/daimon/core/connections/manage_card.py|_share_agent|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/connections/manage_card.py|_share_agent|refusal|Call|1|same name, other thing
-packages/core/daimon/core/connections/manage_card.py|_share_agent|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/connections/upstream.py|open_channel|refusal|Call|1|same name, other thing
-packages/core/daimon/core/connections/upstream.py|open_upstream|refusal|Call|1|same name, other thing
-packages/core/daimon/core/connections/upstream.py|open_upstream|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/connections/upstream.py|open_upstream|refusal|Return|1|same name, other thing
-packages/core/daimon/core/connections/upstream.py|plan_upstream|refusal|Call|1|same name, other thing
-packages/core/daimon/core/connections/views.py|AgentShares|refusal|AnnAssign|1|same name, other thing
-packages/core/daimon/core/connections/views.py|agent_shares|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/connections/views.py|agent_shares|refusal|Call|1|same name, other thing
-packages/core/daimon/core/credential_flow.py|CardEdit|refusal|AnnAssign|1|same name, other thing
-packages/core/daimon/core/credential_flow.py|submit_env|refusal|AnnAssign|1|same name, other thing
-packages/core/daimon/core/credential_flow.py|submit_env|refusal|Call|1|same name, other thing
-packages/core/daimon/core/credential_flow.py|submit_env|refusal|Tuple|1|same name, other thing
-packages/core/daimon/core/credential_flow.py|submit_env|refusal|keyword|2|same name, other thing
-packages/core/daimon/core/credential_flow.py|submit_env_file|refusal|Call|1|same name, other thing
-packages/core/daimon/core/defaults/owned.py|reconcile_owned_agent|refusal|Call|1|same name, other thing
-packages/core/daimon/core/defaults/owned.py|reconcile_owned_agent|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/defaults/reconcile_agents.py|_write_agent._apply|refusal|Call|1|same name, other thing
-packages/core/daimon/core/defaults/reconcile_agents.py|_write_agent._apply|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/defaults/reconcile_agents.py|reconcile_agent|refusal|Call|1|same name, other thing
-packages/core/daimon/core/defaults/reconcile_agents.py|reconcile_agent|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/defaults/report.py|ResourceOutcome|refusal|AnnAssign|1|same name, other thing
-packages/core/daimon/core/door_decision.py|read_decision_io|refusal|Attribute|2|same name, other thing
-packages/core/daimon/core/door_hosted.py|listed_hosted_reads|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/door_hosted.py|listed_hosted_reads|refusal|Tuple|2|same name, other thing
-packages/core/daimon/core/door_routine.py|_decide_unattended_room.proved_scope|refusal|Attribute|1|same name, other thing
-packages/core/daimon/core/door_routine.py|_room_routine_release_by|refusal|Call|1|same name, other thing
-packages/core/daimon/core/door_routine.py|decide_private_read|refusal|Attribute|2|same name, other thing
-packages/core/daimon/core/door_routine.py|decide_private_read.confirm_in|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/door_routine.py|decide_private_read.confirm_in|refusal|Attribute|4|same name, other thing
-packages/core/daimon/core/door_routine.py|decide_private_read.confirm_in|refusal|Raise|1|same name, other thing
-packages/core/daimon/core/door_routine.py|decide_private_read.confirm_in|refusal|Return|2|same name, other thing
-packages/core/daimon/core/environment_admin.py|archive|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/environment_admin.py|archive|refusal|Call|1|same name, other thing
-packages/core/daimon/core/environment_admin.py|archive|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/evals/runner/cli.py|CliTurns.turn|_post|indirect call|1|same name, other thing
-packages/core/daimon/core/evals/world/relay.py|TargetRelay.rpc|refusal|driver builder outside package|1|same name, other thing
-packages/core/daimon/core/features/service.py|change_feature|refusal|Assign|2|same name, other thing
-packages/core/daimon/core/features/service.py|change_feature|refusal|Compare|2|same name, other thing
-packages/core/daimon/core/features/service.py|change_feature|refusal|Raise|1|same name, other thing
-packages/core/daimon/core/features/service.py|set_agent_feature|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/features/service.py|set_agent_feature|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/features/service.py|set_agent_feature|refusal|Raise|1|same name, other thing
-packages/core/daimon/core/features/service.py|set_workspace_feature|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/features/service.py|set_workspace_feature|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/features/service.py|set_workspace_feature|refusal|Raise|1|same name, other thing
-packages/core/daimon/core/github_reviews/client.py|RepoClient._call|_again|indirect call|1|same name, other thing
-packages/core/daimon/core/github_reviews/client.py|RepoClient.files_at|_again|indirect call|1|same name, other thing
-packages/core/daimon/core/github_router_tokens.py|choose_batch_token|refusal|Call|1|same name, other thing
-packages/core/daimon/core/helpers.py|_Desk.serve|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/helpers.py|_Desk.serve|refusal|Call|1|same name, other thing
-packages/core/daimon/core/helpers.py|_Desk.serve|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/lead_intake_workflow.py|workflow_intake.posting.may_post|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/lead_intake_workflow.py|workflow_intake.posting.may_post|refusal|Call|3|same name, other thing
-packages/core/daimon/core/lead_intake_workflow.py|workflow_intake.posting.may_post|refusal|Compare|2|same name, other thing
-packages/core/daimon/core/lead_intake_workflow.py|workflow_intake.posting.may_post|refusal|If|1|same name, other thing
-packages/core/daimon/core/lead_intake_workflow.py|workflow_intake.posting.may_post|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/mcp_skills/protocol.py|call|_post|indirect call|1|same name, other thing
-packages/core/daimon/core/mcp_skills/protocol.py|fetch_resource_listing|_post|indirect call|1|same name, other thing
-packages/core/daimon/core/mcp_skills/protocol.py|fetch_skill_listing|_post|indirect call|1|same name, other thing
-packages/core/daimon/core/mcp_tool_call.py|McpToolSession._rpc|_post|indirect call|1|same name, other thing
-packages/core/daimon/core/mcp_tool_call.py|McpToolSession.initialize|_post|indirect call|1|same name, other thing
-packages/core/daimon/core/ops_alerts.py||_pending|AnnAssign|1|same name, other thing
-packages/core/daimon/core/ops_alerts.py|alert_ops|_pending|Attribute|2|same name, other thing
-packages/core/daimon/core/ops_alerts.py|alert_ops|_post|indirect call|1|same name, other thing
-packages/core/daimon/core/own_tools.py||_post|Dict|1|same name, other thing
-packages/core/daimon/core/platform_names.py||_pending|AnnAssign|1|same name, other thing
-packages/core/daimon/core/platform_names.py|_consume|_pending|While|1|same name, other thing
-packages/core/daimon/core/platform_names.py|_enqueue|_pending|Attribute|1|same name, other thing
-packages/core/daimon/core/platform_names.py|_enqueue|_pending|Call|2|same name, other thing
-packages/core/daimon/core/platform_names.py|_enqueue|_pending|Subscript|2|same name, other thing
-packages/core/daimon/core/platform_names.py|_take_batch|_pending|Call|2|same name, other thing
-packages/core/daimon/core/platform_names.py|_take_batch|_pending|Subscript|3|same name, other thing
-packages/core/daimon/core/platform_names.py|forget_all|_pending|Attribute|1|same name, other thing
-packages/core/daimon/core/platform_names.py|forget_users|_pending|Attribute|1|same name, other thing
-packages/core/daimon/core/platform_names.py|pending_count|_pending|Call|1|same name, other thing
-packages/core/daimon/core/platform_names.py|settle|_pending|While|1|same name, other thing
-packages/core/daimon/core/posted_controls/cards.py|_refusal_content|refusal|Compare|7|same name, other thing
-packages/core/daimon/core/posted_controls/cards.py|build_posted_card|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/posted_controls/cards.py|build_posted_card|refusal|BoolOp|1|same name, other thing
-packages/core/daimon/core/posted_controls/cards.py|build_posted_card|refusal|Call|1|same name, other thing
-packages/core/daimon/core/posted_controls/cards.py|build_posted_card|refusal|Compare|3|same name, other thing
-packages/core/daimon/core/posted_controls/cards.py|card_for_request|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/posted_controls/cards.py|card_for_request|refusal|keyword|1|same name, other thing
-packages/core/daimon/core/posted_controls/lifecycle.py|check_confirmation_admin|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/posted_controls/lifecycle.py|check_confirmation_admin|refusal|Return|2|same name, other thing
-packages/core/daimon/core/promo_credit.py|_redeem_in_session|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/promo_credit.py|_redeem_in_session|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/promo_credit.py|_redeem_in_session|refusal|keyword|1|same name, other thing
-packages/core/daimon/core/promo_credit.py|_redeem_into_channel|refusal|Assign|2|same name, other thing
-packages/core/daimon/core/promo_credit.py|_redeem_into_channel|refusal|Compare|2|same name, other thing
-packages/core/daimon/core/promo_credit.py|_redeem_into_channel|refusal|keyword|2|same name, other thing
-packages/core/daimon/core/provider_routine.py|admit_provider_routine|refusal|keyword|1|same name, other thing
-packages/core/daimon/core/provider_routine.py|require_routine_sandbox|refusal|keyword|1|same name, other thing
-packages/core/daimon/core/provider_routine.py|with_routine_sandbox|refusal|keyword|1|same name, other thing
-packages/core/daimon/core/routine_delivery.py|clear_creator|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/routine_delivery.py|clear_creator|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/routine_delivery.py|clear_creator|refusal|IfExp|1|same name, other thing
-packages/core/daimon/core/routine_owner_notice.py|owner_notice_facts|_pause|indirect call|1|same name, other thing
-packages/core/daimon/core/routine_service.py|create_routine|refusal|Call|1|same name, other thing
-packages/core/daimon/core/routine_service.py|create_routine|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/routine_service.py|update_routine|refusal|Call|1|same name, other thing
-packages/core/daimon/core/routine_service.py|update_routine|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/self_knowledge.py|_source_text|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/self_knowledge.py|_source_text|refusal|Raise|2|same name, other thing
-packages/core/daimon/core/skill_library.py|sync_from_github|refusal|BoolOp|2|same name, other thing
-packages/core/daimon/core/skills/sync.py|_ImportRefusedError.__init__|refusal|Assign|2|same name, other thing
-packages/core/daimon/core/skills/sync.py|summarize_failed_imports|refusal|BoolOp|1|same name, other thing
-packages/core/daimon/core/skills/sync.py|sync_skills|refusal|IfExp|1|same name, other thing
-packages/core/daimon/core/stores/agent_google_binding.py|upsert_agent_google_binding|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/stores/agent_google_binding.py|upsert_agent_google_binding|refusal|Call|1|same name, other thing
-packages/core/daimon/core/stores/agent_google_binding.py|upsert_agent_google_binding|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/stores/audience_facts.py|settle_facts|_pause|indirect call|1|same name, other thing
-packages/core/daimon/core/stores/host_call_cards.py|create_card|_pending|indirect call|2|same name, other thing
-packages/core/daimon/core/stores/routines.py|_private_can_run|refusal|Call|1|same name, other thing
-packages/core/daimon/core/stores/routines.py|_private_can_run|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/stores/secret_shares.py|Reveal|refusal|AnnAssign|1|same name, other thing
-packages/core/daimon/core/support.py|offer_refusal|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/support.py|offer_refusal|refusal|FormattedValue|1|same name, other thing
-packages/core/daimon/core/support.py|offer_refusal|refusal|IfExp|1|same name, other thing
-packages/core/daimon/core/tenant_retirement.py|sweep|_pending|Tuple|1|same name, other thing
-packages/core/daimon/core/thread_handoff.py|ThreadHandoffRefused.__init__|refusal|Assign|2|same name, other thing
-packages/core/daimon/core/thread_handoff.py|ThreadHandoffRefused.__init__|refusal|Attribute|1|same name, other thing
-packages/core/daimon/core/thread_handoff.py|hand_over_thread|refusal|Assign|2|same name, other thing
-packages/core/daimon/core/thread_handoff.py|hand_over_thread|refusal|Compare|2|same name, other thing
-packages/core/daimon/core/thread_handoff.py|hand_over_thread|refusal|IfExp|1|same name, other thing
-packages/core/daimon/core/thread_handoff.py|hand_over_thread|refusal|keyword|1|same name, other thing
-packages/core/daimon/core/thread_handoff.py|render_handoff_refused|refusal|Attribute|4|same name, other thing
-packages/core/daimon/core/thread_handoff.py|switch_thread_on_request|refusal|Attribute|2|same name, other thing
-packages/core/daimon/core/thread_handoff.py|switch_thread_on_request|refusal|Call|1|same name, other thing
-packages/core/daimon/core/tool_safety.py|PagePublishDecision|refusal|AnnAssign|1|same name, other thing
-packages/core/daimon/core/tool_safety.py|page_publish_decision|refusal|Assign|4|same name, other thing
-packages/core/daimon/core/tool_safety.py|page_publish_decision|refusal|Compare|2|same name, other thing
-packages/core/daimon/core/tool_safety.py|page_publish_decision|refusal|keyword|1|same name, other thing
-packages/core/daimon/core/turn/admission.py|_admit_gates|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/turn/admission.py|_admit_gates|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/turn/admission.py|_admit_gates|refusal|keyword|1|same name, other thing
-packages/core/daimon/core/turn/admission.py|_tightened_hold|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/turn/admission.py|_tightened_hold|refusal|Call|1|same name, other thing
-packages/core/daimon/core/turn/admission.py|_tightened_hold|refusal|Compare|2|same name, other thing
-packages/core/daimon/core/turn/admission.py|_tightened_hold|refusal|keyword|1|same name, other thing
-packages/core/daimon/core/turn/approvals.py|_page_change_refusal|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/turn/approvals.py|_page_change_refusal|refusal|Return|1|same name, other thing
-packages/core/daimon/core/turn/approvals.py|admitted_page_publish|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/turn/approvals.py|admitted_page_publish|refusal|Call|1|same name, other thing
-packages/core/daimon/core/turn/approvals.py|admitted_page_publish|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/turn/approvals.py|admitted_person_change|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/turn/approvals.py|admitted_person_change|refusal|BoolOp|1|same name, other thing
-packages/core/daimon/core/turn/approvals.py|interactive_decider._decide|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/turn/approvals.py|interactive_decider._decide|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/turn/approvals.py|interactive_decider._decide|refusal|Return|1|same name, other thing
-packages/core/daimon/core/turn/approvals.py|interactive_decider._decide|refusal|keyword|1|same name, other thing
-packages/core/daimon/core/turn/approvals.py|unattended_decider._decide|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/turn/approvals.py|unattended_decider._decide|refusal|Return|1|same name, other thing
-packages/core/daimon/core/turn/driver.py|_await_or_cancel|_pending|Tuple|1|same name, other thing
-packages/core/daimon/core/turn/driver.py|_bounded|_pending|Tuple|1|same name, other thing
-packages/core/daimon/core/turn/driver.py|_consume_with_reconnect|_pending|Tuple|1|same name, other thing
-packages/core/daimon/core/turn/gemini_state.py|_FlashAccounting.__init__|_pending|AnnAssign|1|same name, other thing
-packages/core/daimon/core/turn/gemini_state.py|_FlashAccounting.after_attempt|_pending|Attribute|2|same name, other thing
-packages/core/daimon/core/turn/gemini_state.py|_FlashAccounting.before_attempt|_pending|Attribute|2|same name, other thing
-packages/core/daimon/core/turn/hosted_io.py|_HostedStream.__anext__|_pending|Attribute|2|same name, other thing
-packages/core/daimon/core/turn/hosted_io.py|_HostedStream.__anext__|_pending|If|1|same name, other thing
-packages/core/daimon/core/turn/hosted_io.py|_HostedStream.__init__|_pending|AnnAssign|1|same name, other thing
-packages/core/daimon/core/turn/hosted_io.py|_HostedStream.close|_pending|Attribute|1|same name, other thing
-packages/core/daimon/core/turn/output.py|OutputAuthorization|refusal|AnnAssign|1|same name, other thing
-packages/core/daimon/core/turn/output.py|OutputAuthorization.check|refusal|Assign|2|same name, other thing
-packages/core/daimon/core/turn/output.py|OutputAuthorization.check|refusal|Call|1|same name, other thing
-packages/core/daimon/core/turn/output.py|_again|AdmissionDenied|indirect call|1|existing indirect refusal-class use
-packages/core/daimon/core/turn/output.py|_again|refusal|Attribute|5|same name, other thing
-packages/core/daimon/core/turn/output.py|_again|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/turn/reducers.py|apply|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/turn/reducers.py|apply|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/turn/reducers.py|apply|refusal|keyword|1|same name, other thing
-packages/core/daimon/core/turn/steering.py|Reply.offer|_post|indirect call|1|same name, other thing
-packages/core/daimon/core/turn/termination.py|termination_reason|AdmissionDenied|MatchClass|1|existing indirect refusal-class use
-packages/core/daimon/core/turn/unattended.py|owner_principal_check.check|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/turn/unattended.py|owner_principal_check.check|refusal|Compare|1|same name, other thing
-packages/core/daimon/core/turn/unattended.py|owner_principal_check.check|refusal|keyword|1|same name, other thing
-packages/core/daimon/core/turn/unattended_capabilities.py|StepTools|refusal|AnnAssign|1|same name, other thing
-packages/core/daimon/core/turn/unattended_capabilities.py|capability_posture|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/turn/unattended_capabilities.py|capability_posture|refusal|IfExp|1|same name, other thing
-packages/core/daimon/core/turn/unattended_capabilities.py|capability_posture.constrained|refusal|BoolOp|2|same name, other thing
-packages/core/daimon/core/workflows/agent_step.py|AgentStepExecutor._recheck|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/workflows/agent_step.py|AgentStepExecutor._recheck|refusal|Attribute|2|same name, other thing
-packages/core/daimon/core/workflows/agent_step.py|AgentStepExecutor._recheck|refusal|Call|1|same name, other thing
-packages/core/daimon/core/workflows/delivery.py|clear_post|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/workflows/delivery.py|clear_post|refusal|Return|1|same name, other thing
-packages/core/daimon/core/workflows/delivery.py|post_refusal|refusal|NamedExpr|1|same name, other thing
-packages/core/daimon/core/workflows/delivery.py|post_refusal|refusal|Return|1|same name, other thing
-packages/core/daimon/core/workflows/ingress.py|receive|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/workflows/ingress.py|receive|refusal|Call|1|same name, other thing
-packages/core/daimon/core/workflows/ingress.py|receive|refusal|keyword|1|same name, other thing
-packages/core/daimon/core/workflows/polls.py|poll_triggers|_pause|indirect call|1|same name, other thing
-packages/core/daimon/core/workflows/routine_translation.py|translate|_pending|indirect call|1|same name, other thing
-packages/core/daimon/core/workflows/runs.py|_block|refusal|Attribute|2|same name, other thing
-packages/core/daimon/core/workflows/runs.py|_block|refusal|keyword|1|same name, other thing
-packages/core/daimon/core/workflows/runs.py|execute|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/workflows/runs.py|execute|refusal|Attribute|5|same name, other thing
-packages/core/daimon/core/workflows/runs.py|execute|refusal|Call|2|same name, other thing
-packages/core/daimon/core/workflows/runs.py|recheck_blocked|refusal|Assign|1|same name, other thing
-packages/core/daimon/core/workflows/runs.py|recheck_blocked|refusal|Attribute|3|same name, other thing
-packages/core/daimon/core/workflows/runs.py|recheck_blocked|refusal|Call|4|same name, other thing
-packages/core/daimon/core/workflows/service.py|_children_refusals|refusal|AnnAssign|1|same name, other thing
-packages/core/daimon/core/workflows/service.py|_children_refusals|refusal|Assign|6|same name, other thing
-packages/core/daimon/core/workflows/service.py|_children_refusals|refusal|Attribute|2|same name, other thing
-packages/core/daimon/core/workflows/service.py|_children_refusals|refusal|Call|1|same name, other thing
-packages/core/daimon/core/workflows/service.py|_problem|refusal|Attribute|3|same name, other thing
-packages/core/daimon/core/workflows/service.py|_refused|refusal|Attribute|2|same name, other thing
-packages/mux/mux/drivers/openai/turn.py|_NormalizedStream.__anext__|_pending|Attribute|2|same name, other thing
-packages/mux/mux/drivers/openai/turn.py|_NormalizedStream.__anext__|_pending|If|1|same name, other thing
-packages/mux/mux/drivers/openai/turn.py|_NormalizedStream.__init__|_pending|AnnAssign|1|same name, other thing
-packages/mux/mux/drivers/openai/turn.py|_NormalizedStream.aclose|_pending|Attribute|1|same name, other thing
+packages/adapters/discord/daimon/adapters/discord/watch_delivery.py|deliver_dm_report|_pause|indirect call|1|watch_delivery.py:174: awaits the local refusal builder before raising it
+packages/adapters/discord/daimon/adapters/discord/watch_delivery.py|deliver_dm_report.guild_id|_pause|indirect call|2|watch_delivery.py:118,137: awaits the local refusal builder before raising it
+packages/adapters/mcp/daimon/adapters/mcp/server.py|create_mcp_app|refusal|Call|1|server.py:914: imported connection helper shares the driver builder's name
+packages/adapters/slack/daimon/adapters/slack/watch_access.py|require_watch_post_access|pause_for_lost_access|indirect call|1|watch_access.py:64: awaits the imported refusal builder before raising it
+packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._require_watch_owner|pause_for_lost_access|indirect call|1|app.py:2574: awaits the imported refusal builder before raising it
+packages/adapters/web/daimon/adapters/web/turns.py||AdmissionDenied|Tuple|1|turns.py:132: stores a refusal class in the existing caught-error tuple
+packages/adapters/web/daimon/adapters/web/turns.py|WebTurns._admitted|AdmissionDenied|indirect call|2|turns.py:503,507: constructs a refusal inside an awaited call
+packages/core/daimon/core/channel_backend.py|backend_refusal_causes|AdmissionDenied|Dict|1|channel_backend.py:1263: existing refusal class to cause mapping
+packages/core/daimon/core/channel_backend.py|backend_refusal_causes|BackendUnsupported|Dict|1|channel_backend.py:1264: existing refusal class to cause mapping
+packages/core/daimon/core/channel_backend.py|backend_refusal_causes|UnsupportedCapability|Dict|1|channel_backend.py:1266: existing refusal class to cause mapping
+packages/core/daimon/core/turn/output.py|_again|AdmissionDenied|indirect call|1|output.py:62: existing assign then return refusal builder
+packages/core/daimon/core/turn/termination.py|termination_reason|AdmissionDenied|MatchClass|1|termination.py:246: matches a caught refusal class
 """
 
 
@@ -2716,6 +2143,11 @@ def _assert_known_forms(
     assert scan.other_forms == expected, (
         f"use a direct form: new={scan.other_forms - expected}; stale={expected - scan.other_forms}"
     )
+    for (path, function, name, form), (_, reason) in known.items():
+        lines = scan.form_lines[path, function, name, form]
+        assert f"{Path(path).name}:{min(lines)}" in reason, (
+            f"{path}:{function}:{name}:{form} needs its current file and line"
+        )
 
 
 def _assert_site_counts(scan: ClosedScan, expected: dict[tuple[str, str], tuple[int, int]]) -> None:
@@ -2799,6 +2231,12 @@ def test_provider_rule_inventory_matches_product() -> None:
     assert not _missing_export_rows(SWITCH_EXPORTS, PROVIDER_RULES)
     _assert_known_forms(scan, _KNOWN_OTHER_FORMS)
     assert not scan.fixed_violations, f"use a direct form: {scan.fixed_violations}"
+    assert not scan.method_name_violations, (
+        f"use a direct form: method builder name collision: {scan.method_name_violations}"
+    )
+    assert scan.method_attribute_counts == {"missing_capability_error": 106}, (
+        f"method builder name use changed: {scan.method_attribute_counts}"
+    )
     _assert_site_counts(scan, _SITE_COUNTS)
     driver_builders = {key for key in scan.builders if _driver_package(key[0]) is not None}
     for key, row in PROVIDER_RULES.items():
@@ -3418,19 +2856,105 @@ def test_driver_builder_attribute_outside_its_package_fails(tmp_path: Path) -> N
     driver = tmp_path / "packages/mux/mux/drivers/planted/context.py"
     driver.parent.mkdir(parents=True)
     driver.write_text(
-        "class Context:\n    def unsupported(self):\n        return UnsupportedCapability('no')\n"
+        "class Context:\n    def missing_capability_error(self):\n"
+        "        return UnsupportedCapability('no')\n"
     )
     caller_path = CORE + "planted.py"
     caller = tmp_path / caller_path
     caller.parent.mkdir(parents=True)
-    caller.write_text("def outside(context):\n    raise context.unsupported()\n")
+    caller.write_text("def outside(context):\n    raise context.missing_capability_error()\n")
     scan = _closed_scan(tmp_path)
     assert (
-        scan.other_forms[caller_path, "outside", "unsupported", "driver builder outside package"]
+        scan.other_forms[
+            caller_path, "outside", "missing_capability_error", "driver builder outside package"
+        ]
         == 1
     )
     with pytest.raises(AssertionError, match="use a direct form"):
         _assert_known_forms(scan, {})
+
+
+def test_unbound_bare_builder_name_does_not_count(tmp_path: Path) -> None:
+    builder = tmp_path / CORE / "builder.py"
+    builder.parent.mkdir(parents=True)
+    builder.write_text("def refusal():\n    return AdmissionDenied(reason='backend_unsupported')\n")
+    caller_path = CORE + "unbound.py"
+    (tmp_path / caller_path).write_text("def other():\n    raise refusal()\n")
+    scan = _closed_scan(tmp_path)
+    assert (caller_path, "other") not in scan.candidates
+    assert not scan.other_forms
+
+
+def test_import_from_reexport_binds_bare_builder_name(tmp_path: Path) -> None:
+    builder = tmp_path / CORE / "builder.py"
+    builder.parent.mkdir(parents=True)
+    builder.write_text("def refusal():\n    return AdmissionDenied(reason='backend_unsupported')\n")
+    caller_path = CORE + "caller.py"
+    (tmp_path / caller_path).write_text(
+        "from unrelated.reexport import refusal\ndef other():\n    raise refusal()\n"
+    )
+    scan = _closed_scan(tmp_path)
+    assert (caller_path, "other") in scan.candidates
+
+
+@pytest.mark.parametrize("imported", [True, False])
+def test_module_builder_attribute_needs_module_import(tmp_path: Path, imported: bool) -> None:
+    builder = tmp_path / CORE / "builder.py"
+    builder.parent.mkdir(parents=True)
+    builder.write_text("def refusal():\n    return AdmissionDenied(reason='backend_unsupported')\n")
+    caller_path = CORE + "caller.py"
+    source = "import daimon.core.builder\n" if imported else ""
+    (tmp_path / caller_path).write_text(source + "def other(mod):\n    raise mod.refusal()\n")
+    scan = _closed_scan(tmp_path)
+    assert ((caller_path, "other") in scan.candidates) is imported
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from daimon.core.builder import *\n",
+        "import daimon.core.builder as renamed\n",
+        "from daimon.core import builder as renamed\n",
+    ],
+)
+def test_builder_module_star_or_alias_import_fails(tmp_path: Path, source: str) -> None:
+    builder = tmp_path / CORE / "builder.py"
+    builder.parent.mkdir(parents=True)
+    builder.write_text("def refusal():\n    return AdmissionDenied(reason='backend_unsupported')\n")
+    caller = tmp_path / CORE / "caller.py"
+    caller.write_text(source)
+    scan = _closed_scan(tmp_path)
+    with pytest.raises(AssertionError, match="use a direct form"):
+        _assert_known_forms(scan, {})
+
+
+def test_unrelated_same_name_function_does_not_bind_builder(tmp_path: Path) -> None:
+    builder = tmp_path / CORE / "builder.py"
+    builder.parent.mkdir(parents=True)
+    builder.write_text("def refusal():\n    return AdmissionDenied(reason='backend_unsupported')\n")
+    caller_path = CORE + "caller.py"
+    (tmp_path / caller_path).write_text(
+        "def refusal():\n    return None\ndef other():\n    raise refusal()\n"
+    )
+    scan = _closed_scan(tmp_path)
+    assert (caller_path, "other") not in scan.candidates
+
+
+def test_method_builder_name_collision_fails(tmp_path: Path) -> None:
+    driver = tmp_path / DRIVERS / "planted/context.py"
+    driver.parent.mkdir(parents=True)
+    driver.write_text(
+        "class Context:\n"
+        "    def missing_capability_error(self):\n"
+        "        return UnsupportedCapability('no')\n"
+    )
+    caller_path = CORE + "caller.py"
+    (tmp_path / caller_path).parent.mkdir(parents=True)
+    (tmp_path / caller_path).write_text(
+        "class Other:\n    def missing_capability_error(self):\n        return None\n"
+    )
+    scan = _closed_scan(tmp_path)
+    assert scan.method_name_violations
 
 
 def test_export_guard_finds_a_missing_row() -> None:
