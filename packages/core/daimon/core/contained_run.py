@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 
 from daimon.core.agent_record_facts import server_rules
-from daimon.core.agent_record_ids import DAIMON_ID_PREFIXES
+from daimon.core.agent_record_ids import is_record
 from daimon.core.capability_tools import ISOLATED_AGENT_TOOLS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.agent_daimon_tools import get_enabled_daimon_tools
@@ -77,7 +77,7 @@ async def definition_now(
     """Read an exact live local definition; never turn a missing record into a provider agent."""
     if agent.id.startswith("agent_"):
         return KEPT_ELSEWHERE
-    if not agent.id.startswith(DAIMON_ID_PREFIXES):
+    if not is_record(agent.id):
         return None
     return await record_definition(session, tenant_id=agent.tenant_id, agent_id=agent.id)
 

@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 from daimon.core._models import AgentToolRuleRecord, Connection, SelfHostedAgentRecord
+from daimon.core.agent_record_ids import is_record
+from daimon.core.connections.definitions import is_record as live_is_record
 from daimon.core.connector_relay import relay_url
 from daimon.core.contained_run import (
     KEPT_ELSEWHERE,
@@ -117,6 +119,15 @@ def test_grant_digest_covers_every_capability() -> None:
         grant.connector_reads,
         definition_urls=(("records", "https://different.example.test/mcp"),),
     ).digest(binding)
+
+
+def test_agent_record_marker_is_the_live_connection_reader() -> None:
+    assert live_is_record is is_record
+    assert [live_is_record(name) for name in ("agent_one", "sh_agent_one", "dm_agent_one")] == [
+        False,
+        True,
+        True,
+    ]
 
 
 @pytest.mark.parametrize("rule", ["allow", "ask", "deny"])
