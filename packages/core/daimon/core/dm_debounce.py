@@ -302,12 +302,27 @@ class DmBursts[K: Hashable, T]:
         if (burst := self._open.get(key)) is not None:
             burst.refuse()
 
+    def detach(self, key: K, burst: DmBurst[T] | None = None) -> DmBurst[T] | None:
+        """Remove and refuse a burst without awaiting its reaction cleanup.
+
+        A caller may then tell the person while a fresh message opens a new burst.
+        The identity check keeps a stale closer from removing that newer burst.
+        """
+        current = self._open.get(key)
+        if burst is None:
+            burst = current
+        if burst is None:
+            return None
+        if current is burst:
+            del self._open[key]
+        burst.refuse()
+        return burst
+
     async def refuse_and_end(self, key: K) -> list[T]:
         """Release a refused pick before its notice can admit another message."""
-        burst = self._open.pop(key, None)
+        burst = self.detach(key)
         if burst is None:
             return []
-        burst.refuse()
         return await burst.close()
 
     def stop(self) -> None:

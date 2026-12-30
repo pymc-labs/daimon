@@ -232,6 +232,28 @@ async def test_ending_a_stale_burst_keeps_the_newer_one() -> None:
     assert bursts.join("k", "still open") is newer and newer.unanswered == ["next", "still open"]
 
 
+async def test_detach_removes_a_refused_burst_before_reaction_cleanup() -> None:
+    bursts: DmBursts[str, str] = DmBursts(str)
+    old = bursts.open("k", "first")
+    cleaning, release = asyncio.Event(), asyncio.Event()
+
+    async def react(_item: str, on: bool) -> None:
+        if not on:
+            cleaning.set()
+            await release.wait()
+
+    await old.mark("first", react)
+    assert bursts.detach("k", old) is old
+    closing = asyncio.create_task(old.close())
+    await cleaning.wait()
+    assert old.refused
+    assert bursts.join("k", "retry") is None
+    fresh = bursts.open("k", "retry")
+    release.set()
+    assert await closing == ["first"]
+    assert bursts.join("k", "later") is fresh
+
+
 async def test_stopping_ends_every_wait_and_skips_later_ones() -> None:
     """A burst opened just after the stop does not wait either."""
     bursts: DmBursts[str, str] = DmBursts(str)

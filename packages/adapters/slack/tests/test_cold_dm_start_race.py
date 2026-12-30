@@ -15,11 +15,17 @@ from aioresponses import CallbackResult
 from daimon.adapters.slack import direct_messages as dm_module
 from daimon.adapters.slack.runtime import new_dm_bursts
 from daimon.core.config import TurnSettings
-from daimon.core.direct_messages import COLD_DM_START_LOST, admit_cold_dm, start_cold_dm
+from daimon.core.direct_messages import (
+    COLD_DM_START_LOST,
+    admit_cold_dm,
+    cold_dm_text,
+    start_cold_dm,
+)
 from daimon.core.native_admins import GroupMembersCache
 from daimon.core.stores.direct_messages import get_conversation, set_dm_agent_name, set_dm_enabled
 from daimon.core.stores.dm_access import set_grant
 from daimon.core.stores.domain import Role
+from daimon.testing.dm_lost_assertions import assert_lost_barrier
 from daimon.testing.factories import (
     make_ledger_entry,
     make_platform_principal,
@@ -40,6 +46,7 @@ from mux.testing.drivers.anthropic.ma import (
     make_fake_memory_store_handler,
     sse_response,
 )
+from sqlalchemy import event as sqla_event
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
 from yarl import URL
@@ -141,6 +148,7 @@ def respond_with(fake: FakeSlackWebClient, method: str, callback) -> None:
 
 @pytest.fixture
 async def real_slack_dm(db_engine, db_clean, monkeypatch, fake_slack_web_client):
+    dm_module._COLD_DM_NOTICES.forget(f"{TEAM}:{USER}")
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     tenants, agents, environments = [], [], []
     async with factory.begin() as session:
@@ -203,7 +211,9 @@ async def active(world):
         )
 
 
-async def competing_start(world, *, other_workspace: bool, agent: str = "daimon"):
+async def competing_start(
+    world, *, other_workspace: bool, agent: str = "daimon", disable_other: bool = True
+):
     tenant = world.tenants[int(other_workspace)]
     deps = world.runtime.turn_deps
     admission = await admit_cold_dm(
@@ -228,7 +238,7 @@ async def competing_start(world, *, other_workspace: bool, agent: str = "daimon"
         channel_id=CHANNEL,
     )
     assert winner is not None
-    if other_workspace:
+    if other_workspace and disable_other:
         async with world.factory.begin() as session:
             await set_dm_enabled(session, tenant_id=tenant.id, enabled=False)
     return winner
@@ -242,55 +252,15 @@ def answers(world):
     ]
 
 
-@pytest.mark.parametrize("other_workspace", [False, True], ids=["winner", "no-winner"])
-async def test_first_burst_lost_start_settles_before_its_notice(real_slack_dm, other_workspace):
-    world = real_slack_dm
-    provider, runtime = world.provider, world.runtime
-    provider.pause_next_listing = True
-    notice_entered, release_notice = asyncio.Event(), asyncio.Event()
-
-    async def post(_url, **kwargs):
-        if shown_text(kwargs["json"]) == COLD_DM_START_LOST:
-            notice_entered.set()
-            await release_notice.wait()
-        return CallbackResult(payload=CHAT_OK_PAYLOAD)
-
-    respond_with(world.fake, "chat.postMessage", post)
-    with capture_logs() as logs:
-        async with hang_limit("first Slack private burst"):
-            first = asyncio.create_task(
-                dm_module.handle_direct_message(runtime, event("first", "1.1"), team_id=TEAM)
-            )
-            await provider.listing_entered.wait()
-            await dm_module.handle_direct_message(runtime, event("joined", "1.2"), team_id=TEAM)
-            winner = await competing_start(world, other_workspace=other_workspace)
-            provider.release_listing.set()
-            if other_workspace:
-                await notice_entered.wait()
-                await dm_module.handle_direct_message(runtime, event("retry", "1.3"), team_id=TEAM)
-                release_notice.set()
-            await first
-    assert (await active(world)).scope_id == winner.scope_id
-    if other_workspace:
-        assert answers(world) == []
-        assert (
-            sum(shown_text(c) == COLD_DM_START_LOST for c in sent(world.fake, "chat.postMessage"))
-            == 1
-        )
-        assert len(sent(world.fake, "chat.postMessage")) >= 2  # retry has its own notice
-        assert len([row for row in logs if row.get("event") == "slack.dm.start_lost"]) == 1
-    else:
-        assert answers(world) == ["private answer"]
-        assert len(provider.submissions) == 1
-        assert "first" in json.dumps(provider.submissions[0])
-        assert "joined" in json.dumps(provider.submissions[0])
-        assert set((await active(world)).recent_message_ids) == {"1.1", "1.2"}
+def visible(world, text: str) -> list[str]:
+    return [
+        shown_text(call)
+        for call in sent(world.fake, "chat.postMessage")
+        if shown_text(call) == text
+    ]
 
 
-@pytest.mark.parametrize("other_workspace", [False, True], ids=["winner", "no-winner"])
-async def test_picker_lost_start_settles_without_waiting_for_expiry(real_slack_dm, other_workspace):
-    world = real_slack_dm
-    provider, runtime = world.provider, world.runtime
+async def allow_picker(world) -> None:
     async with world.factory.begin() as session:
         await set_dm_agent_name(session, tenant_id=world.tenants[0].id, agent_name=None)
         for name in ("daimon", "maya"):
@@ -304,19 +274,95 @@ async def test_picker_lost_start_settles_without_waiting_for_expiry(real_slack_d
                 set_by=None,
                 now=datetime.now(UTC),
             )
+
+
+@pytest.mark.parametrize("other_workspace", [False, True], ids=["winner", "no-winner"])
+async def test_first_burst_lost_start_settles_before_its_notice(real_slack_dm, other_workspace):
+    world = real_slack_dm
+    provider, runtime = world.provider, world.runtime
+    provider.pause_next_listing = True
+    notice_entered, release_notice = asyncio.Event(), asyncio.Event()
+    notice_attempts: list[str] = []
+
+    async def post(_url, **kwargs):
+        if shown_text(kwargs["json"]) == COLD_DM_START_LOST:
+            notice_attempts.append(COLD_DM_START_LOST)
+            notice_entered.set()
+            await release_notice.wait()
+        return CallbackResult(payload=CHAT_OK_PAYLOAD)
+
+    respond_with(world.fake, "chat.postMessage", post)
+    with capture_logs() as logs:
+        async with hang_limit("first Slack private burst"):
+            first = asyncio.create_task(
+                dm_module.handle_direct_message(runtime, event("first", "1.1"), team_id=TEAM)
+            )
+            await provider.listing_entered.wait()
+            await dm_module.handle_direct_message(runtime, event("joined", "1.2"), team_id=TEAM)
+            old_burst = runtime.dm_bursts._open[KEY]
+            winner = await competing_start(world, other_workspace=other_workspace)
+            provider.release_listing.set()
+            if other_workspace:
+                await notice_entered.wait()
+                assert_lost_barrier(
+                    old_burst=old_burst,
+                    open_bursts=runtime.dm_bursts._open,
+                    old_key=KEY,
+                    notice_attempts=notice_attempts,
+                    expected_notice=COLD_DM_START_LOST,
+                    logs=logs,
+                    loss_event="slack.dm.start_lost",
+                )
+                async with world.factory.begin() as session:
+                    await set_dm_enabled(session, tenant_id=world.tenants[0].id, enabled=False)
+                await dm_module.handle_direct_message(runtime, event("retry", "1.3"), team_id=TEAM)
+                assert_lost_barrier(
+                    old_burst=old_burst,
+                    open_bursts=runtime.dm_bursts._open,
+                    old_key=KEY,
+                    notice_attempts=notice_attempts,
+                    expected_notice=COLD_DM_START_LOST,
+                    logs=logs,
+                    loss_event="slack.dm.start_lost",
+                    retry_outcomes=visible(world, cold_dm_text("slack", dms_on=False)),
+                    expected_retry=cold_dm_text("slack", dms_on=False),
+                )
+                release_notice.set()
+            await first
+    assert (await active(world)).scope_id == winner.scope_id
+    if other_workspace:
+        assert answers(world) == []
+        assert visible(world, COLD_DM_START_LOST) == [COLD_DM_START_LOST]
+    else:
+        assert answers(world) == ["private answer"]
+        assert len(provider.submissions) == 1
+        assert "first" in json.dumps(provider.submissions[0])
+        assert "joined" in json.dumps(provider.submissions[0])
+        assert set((await active(world)).recent_message_ids) == {"1.1", "1.2"}
+
+
+@pytest.mark.parametrize("other_workspace", [False, True], ids=["winner", "no-winner"])
+async def test_picker_lost_start_settles_without_waiting_for_expiry(real_slack_dm, other_workspace):
+    world = real_slack_dm
+    provider, runtime = world.provider, world.runtime
+    await allow_picker(world)
     offer_entered, notice_entered, release_notice = (
         asyncio.Event(),
         asyncio.Event(),
         asyncio.Event(),
     )
+    notice_attempts: list[str] = []
 
     async def post(_url, **kwargs):
+        if shown_text(kwargs["json"]) == COLD_DM_START_LOST:
+            notice_attempts.append(COLD_DM_START_LOST)
         if "blocks" in kwargs["json"]:
             offer_entered.set()
         return CallbackResult(payload=CHAT_OK_PAYLOAD)
 
     async def update(_url, **kwargs):
         if shown_text(kwargs["json"]) == COLD_DM_START_LOST:
+            notice_attempts.append(COLD_DM_START_LOST)
             notice_entered.set()
             await release_notice.wait()
         return CallbackResult(payload=CHAT_OK_PAYLOAD)
@@ -330,6 +376,7 @@ async def test_picker_lost_start_settles_without_waiting_for_expiry(real_slack_d
             )
             await offer_entered.wait()
             await dm_module.handle_direct_message(runtime, event("joined", "1.2"), team_id=TEAM)
+            old_burst = runtime.dm_bursts._open[KEY]
             provider.pause_next_listing = True
             action = asyncio.create_task(
                 dm_module.handle_dm_agent_pick(runtime, pick("9999999999"))
@@ -343,7 +390,29 @@ async def test_picker_lost_start_settles_without_waiting_for_expiry(real_slack_d
             provider.release_listing.set()
             if other_workspace:
                 await notice_entered.wait()
+                assert_lost_barrier(
+                    old_burst=old_burst,
+                    open_bursts=runtime.dm_bursts._open,
+                    old_key=KEY,
+                    notice_attempts=notice_attempts,
+                    expected_notice=COLD_DM_START_LOST,
+                    logs=logs,
+                    loss_event="slack.dm.start_lost",
+                )
+                async with world.factory.begin() as session:
+                    await set_dm_enabled(session, tenant_id=world.tenants[0].id, enabled=False)
                 await dm_module.handle_direct_message(runtime, event("retry", "1.3"), team_id=TEAM)
+                assert_lost_barrier(
+                    old_burst=old_burst,
+                    open_bursts=runtime.dm_bursts._open,
+                    old_key=KEY,
+                    notice_attempts=notice_attempts,
+                    expected_notice=COLD_DM_START_LOST,
+                    logs=logs,
+                    loss_event="slack.dm.start_lost",
+                    retry_outcomes=visible(world, cold_dm_text("slack", dms_on=False)),
+                    expected_retry=cold_dm_text("slack", dms_on=False),
+                )
                 release_notice.set()
             await action
             await held
@@ -351,8 +420,94 @@ async def test_picker_lost_start_settles_without_waiting_for_expiry(real_slack_d
     if other_workspace:
         assert answers(world) == []
         assert shown_text(sent(world.fake, "chat.update")[-1]) == COLD_DM_START_LOST
-        assert len([row for row in logs if row.get("event") == "slack.dm.start_lost"]) == 1
+        assert visible(world, cold_dm_text("slack", dms_on=False)) == [
+            cold_dm_text("slack", dms_on=False)
+        ]
     else:
         assert answers(world) == ["private answer"]
         assert len(provider.submissions) == 1
         assert set((await active(world)).recent_message_ids) == {"1.1", "1.2"}
+
+
+async def test_foreign_winner_during_picker_is_never_answered(real_slack_dm):
+    world = real_slack_dm
+    await allow_picker(world)
+    provider, runtime = world.provider, world.runtime
+    offered, release_offer = asyncio.Event(), asyncio.Event()
+    lookup_seen, notice_entered, release_notice = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    notice_attempts: list[str] = []
+
+    async def post(_url, **kwargs):
+        if shown_text(kwargs["json"]) == COLD_DM_START_LOST:
+            notice_attempts.append(COLD_DM_START_LOST)
+        if "blocks" in kwargs["json"]:
+            offered.set()
+            await release_offer.wait()
+        return CallbackResult(payload=CHAT_OK_PAYLOAD)
+
+    async def update(_url, **kwargs):
+        if shown_text(kwargs["json"]) == COLD_DM_START_LOST:
+            notice_attempts.append(COLD_DM_START_LOST)
+            notice_entered.set()
+            await release_notice.wait()
+        return CallbackResult(payload=CHAT_OK_PAYLOAD)
+
+    def saw_route_read(_conn, _cursor, statement, _params, _context, _many):
+        if "direct_message_conversations" in statement:
+            lookup_seen.set()
+
+    respond_with(world.fake, "chat.postMessage", post)
+    respond_with(world.fake, "chat.update", update)
+    with capture_logs() as logs:
+        async with hang_limit("foreign Slack picker winner"):
+            held = asyncio.create_task(
+                dm_module.handle_direct_message(runtime, event("first", "1.1"), team_id=TEAM)
+            )
+            await offered.wait()
+            await dm_module.handle_direct_message(runtime, event("joined", "1.2"), team_id=TEAM)
+            old_burst = runtime.dm_bursts._open[KEY]
+            winner = await competing_start(world, other_workspace=True, disable_other=False)
+            engine = world.factory.kw["bind"]
+            sqla_event.listen(engine.sync_engine, "after_cursor_execute", saw_route_read)
+            try:
+                release_offer.set()
+                await lookup_seen.wait()  # the held picker has read the foreign row
+            finally:
+                sqla_event.remove(engine.sync_engine, "after_cursor_execute", saw_route_read)
+            action = asyncio.create_task(
+                dm_module.handle_dm_agent_pick(runtime, pick("9999999999"))
+            )
+            await notice_entered.wait()
+            assert_lost_barrier(
+                old_burst=old_burst,
+                open_bursts=runtime.dm_bursts._open,
+                old_key=KEY,
+                notice_attempts=notice_attempts,
+                expected_notice=COLD_DM_START_LOST,
+                logs=logs,
+                loss_event="slack.dm.start_lost",
+            )
+            async with world.factory.begin() as session:
+                await set_dm_enabled(session, tenant_id=world.tenants[0].id, enabled=False)
+            await dm_module.handle_direct_message(runtime, event("retry", "1.3"), team_id=TEAM)
+            assert_lost_barrier(
+                old_burst=old_burst,
+                open_bursts=runtime.dm_bursts._open,
+                old_key=KEY,
+                notice_attempts=notice_attempts,
+                expected_notice=COLD_DM_START_LOST,
+                logs=logs,
+                loss_event="slack.dm.start_lost",
+                retry_outcomes=visible(world, cold_dm_text("slack", dms_on=False)),
+                expected_retry=cold_dm_text("slack", dms_on=False),
+            )
+            release_notice.set()
+            await action
+            await held
+    assert (await active(world)).scope_id == winner.scope_id
+    assert answers(world) == []
+    assert provider.submissions == []

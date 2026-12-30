@@ -791,20 +791,20 @@ class DirectMessageCog(commands.Cog):
     async def _settle(self, pending: _PendingSelection, row: AgentRow) -> None:
         """Turn an answered question into the card, or into why nothing was answered."""
         assert pending.picker is not None and pending.picker.message is not None
-        try:
-            if pending.started_scope_id is not None:
+        if pending.started_scope_id is not None:
+            try:
                 name, server = pending.started_identity or (row.name, row.server)
                 await self._show(pending.picker.message, identity_card(name, server))
-            else:
-                # The question is responsible for the notice. Release its messages
-                # before editing it, so a resend during that edit starts a new burst.
-                pending.told = True
-                await self._bursts.refuse_and_end(pending)
+            finally:
                 self._drop(pending)
-                if not await self._show(pending.picker.message, notice_card(pending.drop_notice)):
-                    await self._post(pending.message, notice_card(pending.drop_notice))
-        finally:
-            self._drop(pending)
+            return
+        await self._settle_lost_start(
+            pending.message,
+            reason="pick_failed",
+            tenant_id=None,
+            burst_key=pending,
+            pending=pending,
+        )
 
     async def _expire(self, pending: _PendingSelection) -> None:
         """Say on a question nobody answered that its message went unanswered."""
@@ -1272,12 +1272,18 @@ class DirectMessageCog(commands.Cog):
             move.told |= await self._show(message, card)
 
     async def _make_move(
-        self, message: discord.Message | _DmRequest, move: _Move, *, dropped: bool = False
+        self,
+        message: discord.Message | _DmRequest,
+        move: _Move,
+        *,
+        dropped: bool = False,
+        burst: DmBurst[discord.Message] | None = None,
     ) -> DirectMessageRow | None:
         """Start the conversation a pick asked for; None when it failed, as its message says.
 
         `dropped` when the reply it stopped then goes unanswered, which it says too."""
         moved, failure = None, _MOVED_NOTICE
+        lost = failed = False
         try:
             current = await self._conversation(message)
             moved = await self._start(
@@ -1288,8 +1294,9 @@ class DirectMessageCog(commands.Cog):
                 remember_pick=move.remember,
             )
             if moved is None:
-                self._suppress(message, "start_lost")
+                lost = True
         except _DM_FAILURES as exc:
+            failed = True
             log.warning(
                 "discord.dm.switch_failed",
                 causes=backend_refusal_causes(exc),
@@ -1300,8 +1307,20 @@ class DirectMessageCog(commands.Cog):
                 f"I couldn't switch to {named(move.row.name, move.row.server)}.\n\n{_CHANGE_AGAIN}",
                 move.tenant.external_id,
             )
-        if moved is None and dropped:
+        if moved is None and (dropped or burst is not None):
             failure += f"\n\n{_DROPPED_NOTICE}"
+        if lost or failed:
+            await self._settle_lost_start(
+                message,
+                reason="switch_failed",
+                tenant_id=move.tenant.id,
+                burst_key=(message.author.id, message.channel.id) if burst is not None else None,
+                burst=burst,
+                move=move,
+                notice=failure,
+                already_logged=failed,
+            )
+            return None
         await self._finish(
             move,
             change_card(failure)
@@ -1955,16 +1974,26 @@ class DirectMessageCog(commands.Cog):
                                 burst_key = key
                             await burst.answer(seconds, self._react, answer)
                             return
-                await self._bursts.end(burst_key, burst)
                 if lost_start is not None:
-                    await self._tell_dropped(message, reason="start_lost", tenant_id=lost_start)
-                if pending is not None and pending.consumed:
-                    await self._tell_dropped(
+                    await self._settle_lost_start(
+                        message,
+                        reason="start_lost",
+                        tenant_id=lost_start,
+                        burst_key=burst_key,
+                        burst=burst,
+                    )
+                    return
+                if pending is not None and pending.consumed and not pending.told:
+                    await self._settle_lost_start(
                         message,
                         reason="pick_failed",
                         tenant_id=None,
-                        notice=None if pending.told else pending.drop_notice,
+                        burst_key=burst_key,
+                        burst=burst,
+                        pending=pending,
                     )
+                    return
+                await self._bursts.end(burst_key, burst)
             finally:
                 # An error no turn handled, or a cancellation: nothing left goes unheard.
                 if left := await self._bursts.end(burst_key, burst):
@@ -2098,6 +2127,46 @@ class DirectMessageCog(commands.Cog):
                 await self._post(message, notice_card(notice))
         if not stopping and reason not in ("burst_interrupted", "pick_failed", "switch_failed"):
             await self._report(tenant_id, "dropped", message)
+
+    async def _settle_lost_start(
+        self,
+        message: discord.Message | _DmRequest,
+        *,
+        reason: str,
+        tenant_id: uuid.UUID | None,
+        burst_key: object | None = None,
+        burst: DmBurst[discord.Message] | None = None,
+        pending: _PendingSelection | None = None,
+        move: _Move | None = None,
+        notice: str = _DROPPED_NOTICE,
+        already_logged: bool = False,
+    ) -> None:
+        """Detach every index before cleanup or a lost start's notice can admit a resend."""
+        if pending is not None:
+            pending.told = True
+            self._drop(pending)
+        detached = self._bursts.detach(burst_key, burst) if burst_key is not None else None
+        if detached is not None:
+            await detached.close()
+        card_notice = pending is not None or move is not None
+        if not already_logged:
+            await self._tell_dropped(
+                message,
+                reason=reason,
+                tenant_id=tenant_id,
+                notice=None if card_notice else notice,
+            )
+        if pending is not None:
+            assert pending.picker is not None and pending.picker.message is not None
+            card = notice_card(pending.drop_notice)
+            if not await self._show(pending.picker.message, card):
+                with contextlib.suppress(discord.HTTPException):
+                    await self._post(pending.message, card)
+        elif move is not None:
+            await self._finish(move, change_card(notice))
+            if not move.told:
+                with contextlib.suppress(discord.HTTPException):
+                    await self._post(message, notice_card(notice))
 
     async def _explain_no_private_chat(
         self,
@@ -2486,14 +2555,8 @@ class DirectMessageCog(commands.Cog):
         stopped = False
         while True:
             if (move := self._moves.pop(key, None)) is not None:
-                moved = await self._make_move(message, move, dropped=stopped)
-                if moved is None and stopped:
-                    await self._tell_dropped(
-                        message,
-                        reason="switch_failed",
-                        tenant_id=conversation.tenant_id,
-                        notice=None if move.told else _DROPPED_NOTICE,
-                    )
+                moved = await self._make_move(message, move, dropped=stopped, burst=burst)
+                if moved is None and burst is not None:
                     return conversation
                 conversation = moved or conversation
             answered = await self._turn(

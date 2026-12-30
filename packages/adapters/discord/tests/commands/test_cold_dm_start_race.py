@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+import discord
 import pytest
 from daimon.adapters.discord.commands import direct_messages as module
 from daimon.adapters.discord.commands.cold_dm_views import AgentPicker
@@ -14,6 +17,7 @@ from daimon.core.discord_card import component_text
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Role
 from daimon.testing.builders import admit_chat
+from daimon.testing.dm_lost_assertions import assert_lost_barrier
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.stopped_clock import stopped_clock
 from structlog.testing import capture_logs
@@ -185,6 +189,7 @@ async def test_first_burst_releases_before_lost_notice(real_dm):
         _typed("retry question", 103),
     )
     sent = first.channel.send.return_value
+    notice_attempts: list[str] = []
 
     async def hold_listing():
         if not entered.is_set():
@@ -193,6 +198,7 @@ async def test_first_burst_releases_before_lost_notice(real_dm):
 
     async def post(*args, **kwargs):
         if sent_text(SimpleNamespace(args=args, kwargs=kwargs)) == module._DROPPED_NOTICE:
+            notice_attempts.append(module._DROPPED_NOTICE)
             notice_entered.set()
             await release_notice.wait()
         return sent
@@ -204,22 +210,34 @@ async def test_first_burst_releases_before_lost_notice(real_dm):
             opening = asyncio.create_task(real_dm.cog.on_message(first))
             await entered.wait()
             await real_dm.cog.on_message(joined)
+            key = (999, 555)
+            old_burst = real_dm.cog._bursts._open[key]
             winner = await _move_from_other_workspace(real_dm)
             release.set()
             await notice_entered.wait()
-            assert (
-                len(
-                    [
-                        row
-                        for row in logs
-                        if row.get("event") == "discord.dm.dropped"
-                        and row.get("reason") == "start_lost"
-                    ]
-                )
-                == 1
+            assert_lost_barrier(
+                old_burst=old_burst,
+                open_bursts=real_dm.cog._bursts._open,
+                old_key=key,
+                notice_attempts=notice_attempts,
+                expected_notice=module._DROPPED_NOTICE,
+                logs=logs,
+                loss_event="discord.dm.dropped",
+                loss_reason="start_lost",
             )
-            assert real_dm.cog._bursts.join((999, 555), retry) is None
             await real_dm.cog.on_message(retry)
+            assert_lost_barrier(
+                old_burst=old_burst,
+                open_bursts=real_dm.cog._bursts._open,
+                old_key=key,
+                notice_attempts=notice_attempts,
+                expected_notice=module._DROPPED_NOTICE,
+                logs=logs,
+                loss_event="discord.dm.dropped",
+                loss_reason="start_lost",
+                retry_outcomes=[sent_text(call) for call in retry.channel.send.await_args_list],
+                expected_retry=module._REFUSED_NOTICE,
+            )
             release_notice.set()
             await opening
     assert (await active(real_dm)).scope_id == winner.scope_id
@@ -227,17 +245,6 @@ async def test_first_burst_releases_before_lost_notice(real_dm):
     assert [sent_text(call) for call in first.channel.send.await_args_list] == [
         module._DROPPED_NOTICE
     ]
-    assert retry.channel.send.await_count >= 1  # the resend has its own outcome
-    assert (
-        len(
-            [
-                row
-                for row in logs
-                if row.get("event") == "discord.dm.dropped" and row.get("reason") == "start_lost"
-            ]
-        )
-        >= 1
-    )
 
 
 async def test_picker_releases_before_lost_card_edit(real_dm, monkeypatch):
@@ -256,10 +263,20 @@ async def test_picker_releases_before_lost_card_edit(real_dm, monkeypatch):
         asyncio.Event(),
     )
     sent = first.channel.send.return_value
+    notice_attempts: list[str] = []
+    cleaning, release_cleanup = asyncio.Event(), asyncio.Event()
 
-    async def post(*_, **kwargs):
+    async def remove_mark(*_args, **_kwargs):
+        cleaning.set()
+        await release_cleanup.wait()
+
+    first.remove_reaction.side_effect = remove_mark
+
+    async def post(*args, **kwargs):
         if isinstance(kwargs.get("view"), AgentPicker):
             shown.set()
+        if sent_text(SimpleNamespace(args=args, kwargs=kwargs)) == module._DROPPED_NOTICE:
+            notice_attempts.append(module._DROPPED_NOTICE)
         return sent
 
     first.channel.send.side_effect = post
@@ -267,6 +284,7 @@ async def test_picker_releases_before_lost_card_edit(real_dm, monkeypatch):
 
     async def pause_edit(message_id, view):
         if module._DROPPED_NOTICE in "\n".join(component_text(view.to_components())):
+            notice_attempts.append(module._DROPPED_NOTICE)
             notice_entered.set()
             await release_notice.wait()
         return await original_put(message_id, view)
@@ -283,6 +301,9 @@ async def test_picker_releases_before_lost_card_edit(real_dm, monkeypatch):
             waiting = asyncio.create_task(real_dm.cog.on_message(first))
             await shown.wait()
             await real_dm.cog.on_message(joined)
+            key = (999, 555)
+            pending = real_dm.cog._pending[key]
+            old_burst = real_dm.cog._bursts._open[pending]
             view = selector(first)
             real_dm.provider.on_listing = hold_listing
             click = interaction()
@@ -292,15 +313,191 @@ async def test_picker_releases_before_lost_card_edit(real_dm, monkeypatch):
             await entered.wait()
             winner = await _move_from_other_workspace(real_dm)
             release.set()
+            await cleaning.wait()
+            assert real_dm.cog._pending.get(key) is not pending
+            assert real_dm.cog._bursts._open.get(pending) is not old_burst
+            during_cleanup = _typed("resend during cleanup", 104)
+            await real_dm.cog.on_message(during_cleanup)
+            assert [sent_text(call) for call in during_cleanup.channel.send.await_args_list] == [
+                module._REFUSED_NOTICE
+            ]
+            release_cleanup.set()
             await notice_entered.wait()
-            assert real_dm.cog._bursts.join((999, 555), retry) is None
+            assert_lost_barrier(
+                old_burst=old_burst,
+                open_bursts=real_dm.cog._bursts._open,
+                old_key=pending,
+                pending=pending,
+                pending_index=real_dm.cog._pending,
+                pending_key=key,
+                notice_attempts=notice_attempts,
+                expected_notice=module._DROPPED_NOTICE,
+                logs=logs,
+                loss_event="discord.dm.dropped",
+                loss_reason="pick_failed",
+            )
             await real_dm.cog.on_message(retry)
+            assert_lost_barrier(
+                old_burst=old_burst,
+                open_bursts=real_dm.cog._bursts._open,
+                old_key=pending,
+                pending=pending,
+                pending_index=real_dm.cog._pending,
+                pending_key=key,
+                notice_attempts=notice_attempts,
+                expected_notice=module._DROPPED_NOTICE,
+                logs=logs,
+                loss_event="discord.dm.dropped",
+                loss_reason="pick_failed",
+                retry_outcomes=[sent_text(call) for call in retry.channel.send.await_args_list],
+                expected_retry=module._REFUSED_NOTICE,
+            )
             release_notice.set()
             await picked
             await waiting
     assert (await active(real_dm)).scope_id == winner.scope_id
     assert answers(first) == answers(joined) == answers(retry) == []
-    assert retry.channel.send.await_count >= 1
+
+
+@pytest.mark.parametrize("dropped", [False, True])
+async def test_lost_switch_releases_burst_before_its_card_edit(real_dm, dropped):
+    first = _typed("start", 101)
+    await real_dm.cog.on_message(first)
+    old_scope = (await active(real_dm)).scope_id
+    tenant = real_dm.tenants[0]
+    deps = real_dm.cog.bot.runtime.turn_deps
+    admission = await admit_chat(
+        deps,
+        tenant,
+        external_user_id="999",
+        channel_id="123",
+        now=datetime.now(UTC),
+        role=Role.USER,
+        verified_membership=True,
+        is_dm=True,
+        dm_source_channel_id="123",
+    )
+    held, retry = _typed("held question", 202), _typed("retry question", 203)
+    key = (999, 555)
+    old_burst = real_dm.cog._bursts.open(key, held)
+    await old_burst.mark(held, real_dm.cog._react)
+    move = module._Move(
+        tenant=tenant,
+        admission=admission,
+        remember=False,
+        row=SimpleNamespace(name="daimon", server="Server 700000101"),
+        messages=(held.channel.get_partial_message(888),),
+    )
+    entered, release_start, notice_entered, release_notice = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    notice_attempts: list[str] = []
+    original_put = held.channel.screen.put
+    original_send = held.channel.send.return_value
+
+    async def post(*args, **kwargs):
+        if module._DROPPED_NOTICE in sent_text(SimpleNamespace(args=args, kwargs=kwargs)):
+            notice_attempts.append(module._DROPPED_NOTICE)
+        return original_send
+
+    held.channel.send.side_effect = post
+
+    async def pause_edit(message_id, view):
+        if module._DROPPED_NOTICE in "\n".join(component_text(view.to_components())):
+            notice_attempts.append(module._DROPPED_NOTICE)
+            notice_entered.set()
+            await release_notice.wait()
+        return await original_put(message_id, view)
+
+    held.channel.screen.put = pause_edit
+    factory = real_dm.factory
+
+    class PausedSessions:
+        target: asyncio.Task | None = None
+        paused = False
+        kw = factory.kw
+
+        def __call__(self):
+            return factory()
+
+        def begin(self):
+            if asyncio.current_task() is not self.target or self.paused:
+                return factory.begin()
+            self.paused = True
+
+            @asynccontextmanager
+            async def at_start():
+                entered.set()
+                await release_start.wait()
+                async with factory.begin() as session:
+                    yield session
+
+            return at_start()
+
+    paused = PausedSessions()
+    real_dm.cog.bot.runtime.sessionmaker = paused
+    real_dm.cog.bot.runtime.turn_deps = replace(deps, sessionmaker=paused)
+    with capture_logs() as logs:
+        async with hang_limit("Discord lost switch card"):
+            moving = asyncio.create_task(
+                real_dm.cog._make_move(held, move, dropped=dropped, burst=old_burst)
+            )
+            paused.target = moving
+            await entered.wait()
+            winner = await moved_chat(real_dm)
+            assert winner.scope_id != old_scope
+            release_start.set()
+            await notice_entered.wait()
+            assert_lost_barrier(
+                old_burst=old_burst,
+                open_bursts=real_dm.cog._bursts._open,
+                old_key=key,
+                notice_attempts=notice_attempts,
+                expected_notice=module._DROPPED_NOTICE,
+                logs=logs,
+                loss_event="discord.dm.dropped",
+                loss_reason="switch_failed",
+            )
+            await real_dm.cog.on_message(retry)
+            assert_lost_barrier(
+                old_burst=old_burst,
+                open_bursts=real_dm.cog._bursts._open,
+                old_key=key,
+                notice_attempts=notice_attempts,
+                expected_notice=module._DROPPED_NOTICE,
+                logs=logs,
+                loss_event="discord.dm.dropped",
+                loss_reason="switch_failed",
+                retry_outcomes=answers(retry),
+                expected_retry="private answer",
+            )
+            release_notice.set()
+            assert await moving is None
+    assert (await active(real_dm)).scope_id == winner.scope_id
+    assert answers(held) == []
+
+
+async def test_lost_picker_fallback_failure_keeps_the_burst_released(real_dm):
+    first = _typed("first question", 101)
+    key = (999, 555)
+    pending = module._PendingSelection(first, 9999999999)
+    pending.picker = SimpleNamespace(
+        message=first.channel.get_partial_message(888), stop=lambda: None
+    )
+    real_dm.cog._pending[key] = pending
+    burst = real_dm.cog._bursts.open(pending, first)
+    refused = discord.HTTPException(SimpleNamespace(status=404, reason="Not Found"), "gone")
+    first.channel.screen.refuse = refused
+    first.channel.send.side_effect = refused
+    with capture_logs() as logs:
+        await real_dm.cog._settle(pending, SimpleNamespace(name="daimon", server="Server"))
+    assert pending not in real_dm.cog._bursts._open
+    assert key not in real_dm.cog._pending
+    assert burst.closed and burst.refused
+    assert first.channel.send.await_count == 1  # attempted fallback, without escaping
     assert (
         sum(
             row.get("event") == "discord.dm.dropped" and row.get("reason") == "pick_failed"

@@ -77,7 +77,7 @@ from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.notice_facts import brief
 from daimon.core.slack_mrkdwn import escape_mrkdwn
 from daimon.core.stores.access_policy import load_access_policy
-from daimon.core.stores.direct_messages import DirectMessageRow, dm_enabled, get_conversation
+from daimon.core.stores.direct_messages import DirectMessageRow, dm_enabled
 from daimon.core.stores.domain import Role, TaskContinuationRow
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.turn.admission import admit
@@ -502,14 +502,9 @@ async def _answer_burst(
     may answer, the burst is held for the person's pick (`_pick`).
     """
     team_id, channel_id, user_id = key
-    route_key = f"{team_id}:{channel_id}"
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
+    conversation = await _find_conversation(runtime, key)
     async with runtime.sessionmaker() as session:
-        conversation = await get_conversation(
-            session, platform="slack", route_key=route_key, external_user_id=user_id
-        )
-        if conversation is not None:
-            tenant_id = conversation.tenant_id
         dms_on = await dm_enabled(session, tenant_id=tenant_id)
     if not dms_on:
         await runtime.dm_bursts.end(key, burst)  # one notice speaks for the whole burst
@@ -579,16 +574,20 @@ async def _tell_lost_cold_start(
 ) -> None:
     """Release a lost start's messages before its one notice is posted."""
     team_id, channel_id, user_id = key
-    if burst is None:
-        await runtime.dm_bursts.refuse_and_end(key)
-    else:
-        await runtime.dm_bursts.end(key, burst)
+    # Detach and refuse without yielding: a resend cannot join while marks clear.
+    detached = runtime.dm_bursts.detach(key, burst)
+    if detached is not None:
+        await detached.close()
     log.warning("slack.dm.start_lost", team_id=team_id, user_id=user_id)
     if message_ts:
-        await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
-            channel=channel_id, ts=message_ts, **notice_fields(COLD_DM_START_LOST)
-        )
-    else:
+        try:
+            await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
+                channel=channel_id, ts=message_ts, **notice_fields(COLD_DM_START_LOST)
+            )
+            return
+        except (SlackApiError, aiohttp.ClientError, TimeoutError):
+            pass  # the picker card may have gone; post the same notice below
+    with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
         await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
             channel=channel_id, **notice_fields(COLD_DM_START_LOST)
         )
@@ -1030,10 +1029,13 @@ async def _find_conversation(
     runtime: SlackRuntime, key: tuple[str, str, str]
 ) -> DirectMessageRow | None:
     team_id, channel_id, user_id = key
-    async with runtime.sessionmaker() as session:
-        return await get_conversation(
-            session, platform="slack", route_key=f"{team_id}:{channel_id}", external_user_id=user_id
-        )
+    return await winning_cold_dm(
+        runtime.sessionmaker,
+        tenant_id=derive_tenant_uuid(platform="slack", workspace_id=team_id),
+        platform="slack",
+        route_key=f"{team_id}:{channel_id}",
+        external_user_id=user_id,
+    )
 
 
 async def _pick(

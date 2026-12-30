@@ -1,162 +1,421 @@
-"""Every caller of a compare-and-create private start carries its lost outcome."""
+"""Find every cold DM start caller, including wrappers that pass its result on."""
 
 from __future__ import annotations
 
 import ast
+from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+DISCORD = "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py"
+SLACK = "packages/adapters/slack/daimon/adapters/slack/direct_messages.py"
+CORE = "packages/core/daimon/core/direct_messages.py"
 
-# Each discovered caller states where its lost result ends. A new call fails until
-# someone traces it to release, notice and log, or to a control that tells its presser.
+# A raw read is appropriate only before a workspace is selected. Every start,
+# held pick, and reply with a known workspace uses winning_cold_dm instead.
+RAW_CURRENT_READS = {
+    f"{DISCORD}:DirectMessageCog._conversation": "continue the active DM before a server is selected",
+    f"{DISCORD}:DirectMessageCog._current_card": "show the active DM's server before a new choice",
+    f"{DISCORD}:DirectMessageCog.start_private_answer": "compare the existing scope before replacing it",
+}
+
+# Every end is verified below against its actual handling code. A new caller
+# must be classified before it can silently drop a lost result.
 CALLER_ENDS = {
-    "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py:DirectMessageCog._start": "passes lost to a caller that releases waiting messages, tells once and logs",
-    "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py:DirectMessageCog._discover": "first burst released, then one notice and log on a foreign winner",
-    "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py:DirectMessageCog._open": "passes a lost marker; the first burst is released, told once and logged",
-    "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py:DirectMessageCog.on_message": "closes the lost burst before one notice and log",
-    "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py:DirectMessageCog._offer.start_pick": "held burst released, picker card tells once and suppression is logged",
-    "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py:DirectMessageCog._make_move": "switch card tells and logs; held messages are released",
-    "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py:DirectMessageCog._restart": "no burst waits; restart card tells once and suppression is logged",
-    "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py:DirectMessageCog.start_private_answer": "no burst waits; busy result tells the presser and its outcome is logged",
-    "packages/adapters/slack/daimon/adapters/slack/direct_messages.py:_start_cold": "passes lost to a caller that releases waiting messages, tells once and logs",
-    "packages/adapters/slack/daimon/adapters/slack/direct_messages.py:_answer_burst": "first burst released, then one notice and log",
-    "packages/adapters/slack/daimon/adapters/slack/direct_messages.py:handle_dm_agent_pick": "picker burst released, card tells once and loss is logged",
+    f"{DISCORD}:DirectMessageCog._start": "passes loss onward; waiting messages released, person told once, loss logged at the end",
+    f"{DISCORD}:DirectMessageCog._discover": "passes loss onward; waiting messages released, person told once, loss logged at the end",
+    f"{DISCORD}:DirectMessageCog._open": "passes loss onward; waiting messages released, person told once, loss logged at the end",
+    f"{DISCORD}:DirectMessageCog.on_message": "releases waiting messages, tells once, logs",
+    f"{DISCORD}:DirectMessageCog._offer.start_pick": "passes lost to the picker settlement; releases, tells once, logs",
+    f"{DISCORD}:DirectMessageCog._make_move": "releases waiting messages, tells once, logs",
+    f"{DISCORD}:DirectMessageCog._restart": "no waiting messages; the restart card tells and the loss is logged",
+    f"{DISCORD}:DirectMessageCog.start_private_answer": "no waiting messages; presser sees busy and its outcome is logged",
+    f"{SLACK}:_start_cold": "passes loss onward; waiting messages released, person told once, loss logged at the end",
+    f"{SLACK}:_answer_burst": "releases waiting messages, tells once, logs",
+    f"{SLACK}:handle_dm_agent_pick": "releases waiting messages, tells once, logs",
 }
 
 
 @dataclass(frozen=True)
-class CallSite:
-    key: str
+class Call:
+    owner: str
     target: str
-    discarded: bool
+    node: ast.Call
+    parent: ast.AST
 
 
-def _production_files() -> list[Path]:
-    adapters_root = ROOT / "packages/adapters"
-    adapters = (
-        path
-        for path in adapters_root.rglob("*.py")
-        if "daimon" in path.relative_to(adapters_root).parts
-    )
-    core = (ROOT / "packages/core/daimon").rglob("*.py")
-    return sorted([*adapters, *core])
+def _production_sources() -> dict[str, str]:
+    adapters = ROOT / "packages/adapters"
+    paths = [
+        path for path in adapters.rglob("*.py") if "daimon" in path.relative_to(adapters).parts
+    ]
+    paths += list((ROOT / "packages/core/daimon").rglob("*.py"))
+    return {str(path.relative_to(ROOT)): path.read_text(encoding="utf-8") for path in paths}
 
 
-def _inventory() -> tuple[list[CallSite], dict[str, ast.FunctionDef | ast.AsyncFunctionDef]]:
-    calls: list[CallSite] = []
-    functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+def _module(path: str) -> str:
+    parts = Path(path).parts
+    return ".".join(parts[parts.index("daimon") :]).removesuffix(".py").removesuffix(".__init__")
 
-    class Find(ast.NodeVisitor):
-        def __init__(self, path: Path) -> None:
-            self.path = path
-            self.scope: list[str] = []
-            self.parents: list[ast.AST] = []
 
-        def visit_ClassDef(self, node: ast.ClassDef) -> None:
-            self.scope.append(node.name)
-            self.generic_visit(node)
-            self.scope.pop()
+def _analyze(sources: Mapping[str, str]) -> tuple[dict[str, ast.AST], list[Call], set[str]]:
+    funcs: dict[str, ast.AST] = {}
+    calls: list[Call] = []
+    module_paths = {_module(path): path for path in sources if "daimon" in Path(path).parts}
+    imports: dict[str, dict[str, str]] = {}
 
-        def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-            self.scope.append(node.name)
-            functions[self.key] = node
-            self.generic_visit(node)
-            self.scope.pop()
+    for path, source in sources.items():
+        tree = ast.parse(source, filename=path)
+        aliases: dict[str, str] = {}
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom):
+                imported_module = node.module or ""
+                if node.level:
+                    base = _module(path).split(".")[: -node.level]
+                    imported_module = ".".join(
+                        [*base, *([imported_module] if imported_module else [])]
+                    )
+                for alias in node.names:
+                    aliases[alias.asname or alias.name] = f"{imported_module}.{alias.name}"
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    aliases[alias.asname or alias.name.split(".")[0]] = alias.name
+        imports[path] = aliases
 
-        visit_AsyncFunctionDef = visit_FunctionDef
+        class Visit(ast.NodeVisitor):
+            def __init__(self, path: str, aliases: Mapping[str, str]) -> None:
+                self.path = path
+                self.aliases = aliases
+                self.scope: list[str] = []
+                self.parents: list[ast.AST] = []
 
-        @property
-        def key(self) -> str:
-            return f"{self.path.relative_to(ROOT)}:{'.'.join(self.scope)}"
+            def visit_ClassDef(self, node: ast.ClassDef) -> None:
+                self.scope.append(node.name)
+                self.generic_visit(node)
+                self.scope.pop()
 
-        def generic_visit(self, node: ast.AST) -> None:
-            self.parents.append(node)
-            super().generic_visit(node)
-            self.parents.pop()
+            def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+                self.scope.append(node.name)
+                funcs[f"{self.path}:{'.'.join(self.scope)}"] = node
+                self.generic_visit(node)
+                self.scope.pop()
 
-        def visit_Call(self, node: ast.Call) -> None:
-            name = node.func.id if isinstance(node.func, ast.Name) else None
-            if name is None and isinstance(node.func, ast.Attribute):
-                name = node.func.attr
-            if name is not None:
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+            def generic_visit(self, node: ast.AST) -> None:
+                self.parents.append(node)
+                super().generic_visit(node)
+                self.parents.pop()
+
+            def visit_Call(self, node: ast.Call) -> None:
+                owner = f"{self.path}:{'.'.join(self.scope)}"
+                target = _resolve(node.func, owner, self.aliases, module_paths)
                 statement = next(
-                    (parent for parent in reversed(self.parents) if isinstance(parent, ast.stmt)),
-                    None,
+                    (p for p in reversed(self.parents) if isinstance(p, ast.stmt)), node
                 )
-                calls.append(CallSite(self.key, name, isinstance(statement, ast.Expr)))
-            self.generic_visit(node)
+                calls.append(Call(owner, target, node, statement))
+                self.generic_visit(node)
 
-    for path in _production_files():
-        Find(path).visit(ast.parse(path.read_text(encoding="utf-8")))
-    return calls, functions
+        Visit(path, aliases).visit(tree)
+
+    # Resolve a call to a nested local wrapper from its nearest enclosing scope.
+    resolved: list[Call] = []
+    for call in calls:
+        path, scope = call.owner.split(":", 1)
+        if not isinstance(call.node.func, ast.Name) or call.node.func.id in imports[path]:
+            resolved.append(call)
+            continue
+        name = call.node.func.id
+        parents = scope.split(".")[:-1]
+        candidates = [
+            f"{path}:{'.'.join([*parents[:depth], name])}" for depth in range(len(parents), 0, -1)
+        ]
+        target = next((candidate for candidate in candidates if candidate in funcs), call.target)
+        resolved.append(Call(call.owner, target, call.node, call.parent))
+    calls = resolved
+
+    seed = f"{CORE}:start_cold_dm"
+    wrappers = {seed}
+    by_owner: dict[str, list[Call]] = {}
+    for call in calls:
+        by_owner.setdefault(call.owner, []).append(call)
+    # Reach a fixed point: wrapper of wrapper, including a wrapper in another module.
+    while True:
+        found = {
+            key
+            for key, owned in by_owner.items()
+            if key in funcs
+            and key not in wrappers
+            and any(call.target in wrappers for call in owned)
+            and not any(
+                call.target.endswith(("._settle_lost_start", ":_tell_lost_cold_start"))
+                for call in owned
+            )
+            and _returns_result(funcs[key], owned, wrappers)
+        }
+        if not found:
+            break
+        wrappers.update(found)
+    return funcs, calls, wrappers
+
+
+def _resolve(
+    func: ast.expr, owner: str, aliases: Mapping[str, str], modules: Mapping[str, str]
+) -> str:
+    path, scope = owner.split(":", 1)
+    if isinstance(func, ast.Name):
+        name = func.id
+        imported = aliases.get(name)
+        if imported:
+            mod, _, member = imported.rpartition(".")
+            if mod in modules:
+                return f"{modules[mod]}:{member}"
+        return f"{path}:{name}"
+    if isinstance(func, ast.Attribute):
+        if isinstance(func.value, ast.Name) and func.value.id in {"self", "cls"}:
+            cls = scope.split(".")[0]
+            return f"{path}:{cls}.{func.attr}"
+        if isinstance(func.value, ast.Name) and func.value.id in aliases:
+            mod = aliases[func.value.id]
+            if mod in modules:
+                return f"{modules[mod]}:{func.attr}"
+        return f"{path}:{ast.unparse(func)}"
+    return f"{path}:{ast.unparse(func)}"
+
+
+def _local_nodes(node: ast.AST) -> list[ast.AST]:
+    result: list[ast.AST] = []
+
+    def walk(item: ast.AST) -> None:
+        result.append(item)
+        for child in ast.iter_child_nodes(item):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            walk(child)
+
+    walk(node)
+    return result
+
+
+def _returns_result(node: ast.AST, calls: list[Call], wrappers: set[str]) -> bool:
+    local = _local_nodes(node)
+    source_calls = {id(call.node) for call in calls if call.target in wrappers}
+    if not source_calls:
+        return False
+    variables: set[str] = set()
+
+    def carries(value: ast.AST) -> bool:
+        return any(
+            id(item) in source_calls or isinstance(item, ast.Name) and item.id in variables
+            for item in _local_nodes(value)
+        )
+
+    for item in local:
+        if isinstance(item, ast.Assign) and carries(item.value):
+            targets = item.targets
+        elif (
+            isinstance(item, (ast.AnnAssign, ast.NamedExpr))
+            and item.value is not None
+            and carries(item.value)
+        ):
+            targets = [item.target]
+        else:
+            continue
+        variables.update(
+            name.id
+            for target in targets
+            for name in _local_nodes(target)
+            if isinstance(name, ast.Name)
+        )
+
+    def returned(value: ast.AST) -> bool:
+        if isinstance(value, ast.Name):
+            return value.id in variables
+        if isinstance(value, ast.Call):
+            return id(value) in source_calls
+        if isinstance(value, ast.Await):
+            return returned(value.value)
+        if isinstance(value, ast.IfExp):
+            return returned(value.body) or returned(value.orelse)
+        return False
+
+    return any(
+        isinstance(item, ast.Return) and item.value is not None and returned(item.value)
+        for item in local
+    )
+
+
+def _call_is_discarded(call: Call) -> bool:
+    # An awaited call used as a statement also discards its result.
+    value = call.parent.value if isinstance(call.parent, ast.Expr) else None
+    return value is call.node or isinstance(value, ast.Await) and value.value is call.node
+
+
+def _end_for(key: str, funcs: Mapping[str, ast.AST], calls: list[Call], wrappers: set[str]) -> str:
+    node = funcs[key]
+    local = _local_nodes(node)
+    targets = {call.target for call in calls if call.owner == key}
+    if key in wrappers and key != f"{CORE}:start_cold_dm":
+        return "passes loss onward; waiting messages released, person told once, loss logged at the end"
+    if any(
+        target.endswith("._settle_lost_start") or target.endswith(":_tell_lost_cold_start")
+        for target in targets
+    ):
+        if key.endswith("._offer.start_pick"):
+            return "passes lost to the picker settlement; releases, tells once, logs"
+        return "releases waiting messages, tells once, logs"
+    if key.endswith("._offer.start_pick"):
+        # The nested choose() settles this pick through _settle_lost_start.
+        prefix = key.rsplit(".", 1)[0]
+        if any(
+            call.owner == f"{prefix}.choose" and call.target.endswith("._settle") for call in calls
+        ):
+            return "passes lost to the picker settlement; releases, tells once, logs"
+    if key.endswith("._restart") and any(target.endswith("._suppress") for target in targets):
+        return "no waiting messages; the restart card tells and the loss is logged"
+    if key.endswith(".start_private_answer") and any(
+        isinstance(item, ast.Constant) and item.value == "busy" for item in local
+    ):
+        presser = funcs[
+            "packages/adapters/discord/daimon/adapters/discord/private_answer.py:press_private_answer"
+        ]
+        presser_code = ast.unparse(presser)
+        assert "outcome == 'busy'" in presser_code and "private_answer.pressed" in presser_code
+        return "no waiting messages; presser sees busy and its outcome is logged"
+    raise AssertionError(f"{key} has no code-backed end for a lost start")
+
+
+def _check_sources(sources: Mapping[str, str], expected: Mapping[str, str]) -> None:
+    funcs, calls, wrappers = _analyze(sources)
+    _check_inventory(funcs, calls, wrappers, expected)
+
+
+def _check_inventory(
+    funcs: Mapping[str, ast.AST], calls: list[Call], wrappers: set[str], expected: Mapping[str, str]
+) -> None:
+    followed = [call for call in calls if call.target in wrappers]
+    discarded = [call.owner for call in followed if _call_is_discarded(call)]
+    assert not discarded, f"lost start result discarded: {discarded}"
+    actual = {call.owner for call in followed}
+    assert actual == set(expected), f"unlisted cold start callers: {actual ^ set(expected)}"
+    assert {key: _end_for(key, funcs, calls, wrappers) for key in actual} == expected
+
+
+@cache
+def _inventory() -> tuple[dict[str, ast.AST], list[Call], set[str]]:
+    return _analyze(_production_sources())
 
 
 def test_every_cold_start_caller_carries_its_lost_result() -> None:
-    calls, functions = _inventory()
-    direct = [call for call in calls if call.target == "start_cold_dm"]
+    funcs, calls, wrappers = _inventory()
+    _check_inventory(funcs, calls, wrappers, CALLER_ENDS)
 
-    # Follow the local functions that return a lost row or its explicit marker.
-    # Derive them from their returns, so a new wrapper also exposes its callers.
-    def returns_start_result(function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-        assigned = {
-            target.id
-            for node in ast.walk(function)
-            if isinstance(node, ast.Assign)
-            and any(
-                isinstance(child, ast.Call)
-                and (
-                    child.func.id
-                    if isinstance(child.func, ast.Name)
-                    else getattr(child.func, "attr", None)
-                )
-                == "start_cold_dm"
-                for child in ast.walk(node.value)
-            )
-            for target in node.targets
-            if isinstance(target, ast.Name)
+
+def test_private_adapters_only_read_raw_routes_before_a_workspace_is_selected() -> None:
+    _, calls, _ = _inventory()
+    actual = {
+        call.owner
+        for call in calls
+        if call.target.endswith(":get_conversation")
+        and call.owner.split(":", 1)[0] in {DISCORD, SLACK}
+    }
+    assert actual == set(RAW_CURRENT_READS)
+
+
+def test_lost_settlers_detach_every_index_before_awaiting() -> None:
+    funcs, calls, _ = _inventory()
+    for key in (f"{DISCORD}:DirectMessageCog._settle_lost_start", f"{SLACK}:_tell_lost_cold_start"):
+        node = funcs[key]
+        statements = _local_nodes(node)
+        first_await = min(item.lineno for item in statements if isinstance(item, ast.Await))
+        targets = {
+            call.target for call in calls if call.owner == key and call.node.lineno < first_await
         }
-        return any(
-            isinstance(node, ast.Return)
-            and node.value is not None
-            and (
-                isinstance(node.value, ast.Name)
-                and node.value.id in assigned
-                or any(
-                    isinstance(child, ast.Call)
-                    and (
-                        child.func.id
-                        if isinstance(child.func, ast.Name)
-                        else getattr(child.func, "attr", None)
-                    )
-                    == "start_cold_dm"
-                    for child in ast.walk(node.value)
-                )
-            )
-            for node in ast.walk(function)
-        )
+        assert any(target.endswith(".detach") for target in targets), key
+        if key.startswith(DISCORD):
+            assert any(target.endswith("._drop") for target in targets), key
 
-    wrappers = {call.key for call in direct if returns_start_result(functions[call.key])}
-    wrappers.update(
-        key
-        for key, function in functions.items()
-        if function.returns is not None and "_LostStart" in ast.unparse(function.returns)
-    )
 
-    def calls_wrapper(call: CallSite) -> bool:
-        for wrapper in wrappers:
-            path, scope = wrapper.split(":", 1)
-            owner, _, name = scope.rpartition(".")
-            if call.target != name or not call.key.startswith(f"{path}:"):
-                continue
-            if not owner or call.key.startswith(f"{path}:{owner}."):
-                return True
-        return False
+def test_lost_paths_only_use_the_shared_settlers() -> None:
+    funcs, calls, _ = _inventory()
+    # Each lost branch owns a single settlement call. Its release and notice
+    # happen in that helper, before the first await.
+    for key, marker, helper in (
+        (f"{DISCORD}:DirectMessageCog.on_message", "lost_start is not None", "_settle_lost_start"),
+        (
+            f"{DISCORD}:DirectMessageCog.on_message",
+            "pending is not None and pending.consumed",
+            "_settle_lost_start",
+        ),
+        (f"{DISCORD}:DirectMessageCog._make_move", "lost or failed", "_settle_lost_start"),
+        (f"{SLACK}:_answer_burst", "conversation is None", "_tell_lost_cold_start"),
+        (f"{SLACK}:handle_dm_agent_pick", "started is None", "_tell_lost_cold_start"),
+    ):
+        branches = [
+            item
+            for item in _local_nodes(funcs[key])
+            if isinstance(item, ast.If) and marker in ast.unparse(item.test)
+        ]
+        assert branches, key
+        for branch in branches:
+            body_ids = {id(item) for statement in branch.body for item in _local_nodes(statement)}
+            names = [
+                call.target.rsplit(".", 1)[-1].rsplit(":", 1)[-1]
+                for call in calls
+                if call.owner == key and id(call.node) in body_ids
+            ]
+            assert helper in names, key
+            assert not ({"_drop", "_tell_dropped", "refuse_and_end", "detach"} & set(names)), key
 
-    followed = [call for call in calls if call.target == "start_cold_dm" or calls_wrapper(call)]
-    assert not [call.key for call in followed if call.discarded], (
-        "a lost start result was discarded before its caller could settle it"
-    )
-    assert {call.key for call in followed} == set(CALLER_ENDS), (
-        "review every new caller's released, told and logged end"
-    )
+    settle = funcs[f"{DISCORD}:DirectMessageCog._settle"]
+    assert isinstance(settle, ast.AsyncFunctionDef)
+    ending = settle.body[-1]
+    assert isinstance(ending, ast.Expr) and isinstance(ending.value, ast.Await)
+    assert isinstance(ending.value.value, ast.Call)
+    assert isinstance(ending.value.value.func, ast.Attribute)
+    assert ending.value.value.func.attr == "_settle_lost_start"
+
+
+def test_new_transitive_wrapper_needs_an_end_row() -> None:
+    source = {
+        CORE: "async def start_cold_dm(): pass",
+        "packages/adapters/slack/daimon/extra.py": """
+from daimon.core.direct_messages import start_cold_dm
+async def first(): return await start_cold_dm()
+async def second():
+    found: object = await first()
+    return found
+async def caller():
+    if (result := await second()) is None: return None
+    return result
+""",
+    }
+    try:
+        _check_sources(source, {})
+    except AssertionError as exc:
+        assert "unlisted cold start callers" in str(exc)
+    else:
+        raise AssertionError("a new wrapper was not found")
+
+
+def test_discarded_transitive_wrapper_result_fails() -> None:
+    source = {
+        CORE: "async def start_cold_dm(): pass",
+        "packages/adapters/slack/daimon/extra.py": """
+from daimon.core.direct_messages import start_cold_dm
+async def first(): return await start_cold_dm()
+""",
+        "packages/adapters/slack/daimon/forward.py": """
+from .extra import first
+async def second(): return await first()
+async def caller(): await second()
+""",
+    }
+    try:
+        _check_sources(source, {})
+    except AssertionError as exc:
+        assert "lost start result discarded" in str(exc)
+    else:
+        raise AssertionError("a discarded wrapper result was not found")

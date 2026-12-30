@@ -143,7 +143,7 @@ async def test_dms_off_after_a_conversation_exists_gets_the_off_answer(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with db_session_factory.begin() as session:
-        tenant = await make_tenant(session, platform="slack")
+        tenant = await make_tenant(session, platform="slack", workspace_id="T_COLD_CONV")
         account = await make_account(session, tenant=tenant)
         await make_dm_conversation(
             session,
