@@ -10,24 +10,22 @@ cancels its task, and a task whose process died is reclaimed once its lease runs
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import socket
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Final
 
-import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import structlog
 from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
+from daimon.core.pg_listen import listen
 from daimon.core.stores import tenants, workflow_runs
 from daimon.core.workflows import polls, runs, triggers, waits
 from daimon.core.workflows.endings import contained
 from daimon.core.workflows.engine import RunEnd
 from daimon.core.workflows.features import KEYS, workflow_features
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -43,7 +41,6 @@ INTERVALS_S: Final = {
     "polls": 30.0,
 }
 _BATCH: Final = 50
-_LISTEN_RETRY_S: Final = 5.0
 
 
 class WorkflowEngine:
@@ -271,13 +268,14 @@ async def run_loops(
     async def repeat(name: str, step: Callable[[WorkflowEngine], Awaitable[None]]) -> None:
         wake = engine.wake.get(name)
         while not stop_event.is_set():
+            if wake is not None:
+                wake.clear()  # before the step, so a NOTIFY that arrives during it is kept
             try:
                 await step(engine)
             except Exception:  # named boundary: one loop's error never ends the others
                 log.exception("workflows.loop.failed", loop=name)
             waiters = [asyncio.ensure_future(stop_event.wait())]
             if wake is not None:
-                wake.clear()
                 waiters.append(asyncio.ensure_future(wake.wait()))
             _, pending = await asyncio.wait(
                 waiters, timeout=INTERVALS_S[name], return_when=asyncio.FIRST_COMPLETED
@@ -286,7 +284,20 @@ async def run_loops(
                 waiter.cancel()
 
     async with asyncio.TaskGroup() as loops:
-        listener = loops.create_task(_listen(engine, db)) if db is not None else None
+        listener = (
+            None
+            if db is None
+            else loops.create_task(
+                listen(
+                    async_sessionmaker(db),
+                    {
+                        runs.START_CHANNEL: engine.wake["starts"],
+                        runs.READY_CHANNEL: engine.wake["steps"],
+                        runs.WAITS_CHANNEL: engine.wake["waits"],
+                    },
+                )
+            )
+        )
         for name, step in STEPS.items():
             loops.create_task(repeat(name, step))
         await stop_event.wait()
@@ -294,43 +305,3 @@ async def run_loops(
             listener.cancel()
     for task, _ in list(engine.tasks.values()):
         task.cancel()
-
-
-async def _listen(engine: WorkflowEngine, db: AsyncEngine) -> None:
-    channels = {
-        runs.START_CHANNEL: engine.wake["starts"],
-        runs.READY_CHANNEL: engine.wake["steps"],
-        runs.WAITS_CHANNEL: engine.wake["waits"],
-    }
-    while True:
-        try:
-            await _listen_once(db, channels)
-        except (OSError, SQLAlchemyError, asyncpg.PostgresError, asyncpg.InterfaceError) as err:
-            log.warning("workflows.listen.lost", err_type=type(err).__name__)
-        await asyncio.sleep(_LISTEN_RETRY_S)
-
-
-async def _listen_once(db: AsyncEngine, channels: Mapping[str, asyncio.Event]) -> None:
-    def on_notify(_conn: object, _pid: int, channel: str, _payload: str) -> None:
-        if (event := channels.get(channel)) is not None:
-            event.set()
-
-    async with db.connect() as conn:
-        raw = (await conn.get_raw_connection()).driver_connection
-        if raw is None:
-            return
-        lost = asyncio.Event()
-
-        def on_lost(_conn: object) -> None:
-            lost.set()
-
-        raw.add_termination_listener(on_lost)
-        for channel in channels:
-            await raw.add_listener(channel, on_notify)
-        try:
-            await lost.wait()
-        finally:
-            if not raw.is_closed():
-                for channel in channels:
-                    with contextlib.suppress(asyncpg.PostgresError):
-                        await raw.remove_listener(channel, on_notify)

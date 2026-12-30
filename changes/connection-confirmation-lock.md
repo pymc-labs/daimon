@@ -1,0 +1,1 @@
+- **Connection confirmation allows token audits.** Token delivery can append an account audit while connection confirmation holds the account row. Competing confirmations and account updates still wait.

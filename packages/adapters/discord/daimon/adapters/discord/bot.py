@@ -1629,6 +1629,7 @@ class DaimonBot(commands.Bot):
         )
         from daimon.adapters.discord.commands.workflows import WorkflowsCog
         from daimon.adapters.discord.feedback_reactions import FeedbackReactionCog
+        from daimon.adapters.discord.message_triggers import MessageTriggerCog
 
         await self.add_cog(HelpCog(self))
         await self.add_cog(HereCog(self))
@@ -1650,6 +1651,7 @@ class DaimonBot(commands.Bot):
         self.add_dynamic_items(VersionButton)
         await self.add_cog(FeedbackReactionCog(self))
         await self.add_cog(AwayReactionCog(self))
+        await self.add_cog(MessageTriggerCog(self))
 
         # One-time CLASS registration (not per-button) for the chat-initiated
         # credential-request button. Imported here, not at module level, since

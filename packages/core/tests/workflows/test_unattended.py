@@ -214,7 +214,9 @@ def test_a_workflow_waiver_lifts_the_rule_of_two_for_every_step_but_not_its_writ
 
 def test_every_start_path_counts_inputs_as_untrusted_as_the_taint_rule_does() -> None:
     kinds = {get_args(t.model_fields["kind"].annotation)[0] for t in get_args(get_args(Trigger)[0])}
-    assert {k for k in kinds if untrusted(k)} == {"manual", "webhook", "event", "mention", "poll"}
+    assert {k for k in kinds if untrusted(k)} == {
+        "manual", "webhook", "event", "mention", "message", "poll"
+    }  # fmt: skip
     root = Path(__file__).parents[2] / "daimon/core/workflows"
     literal = {"service.py": "manual", "webhooks.py": "webhook"}
     for name, kind in literal.items():

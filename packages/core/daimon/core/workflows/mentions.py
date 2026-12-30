@@ -42,7 +42,8 @@ class Claimed:
 
 @dataclass(frozen=True)
 class Mention:
-    """A chat message that tags Daimon. `channel_id` is a thread's parent channel."""
+    """A chat message that tags Daimon, or that a message trigger may take (`messages`).
+    `channel_id` is a thread's parent channel."""
 
     tenant_id: uuid.UUID
     platform: str
@@ -91,8 +92,8 @@ async def claim_mention(
         return None
     places = [mention.channel_id, *([mention.thread_id] if mention.thread_id else [])]
     async with sm() as session:
-        listening = await store.mention_triggers_at(
-            session, tenant_id=mention.tenant_id, places=places
+        listening = await store.chat_triggers_at(
+            session, kind="mention", tenant_id=mention.tenant_id, places=places
         )
     if not listening:
         return None
