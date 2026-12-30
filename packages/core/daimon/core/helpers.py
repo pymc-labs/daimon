@@ -881,10 +881,11 @@ class _Desk:
             money=self.budget.left(),
         )
         admission = await admit_helper(deps, request, call, now=datetime.now(UTC))
-        if admission.observation is not None:
-            self.turns[ask.id] = admission.observation
-            if self.observation is not None:
-                follow_helper(admission.observation, self.observation, str(ask.id))
+        observation = admission.observation
+        assert observation is not None, "an admitted turn keeps its observation"
+        self.turns[ask.id] = observation
+        if self.observation is not None:
+            follow_helper(observation, self.observation, str(ask.id))
         if ask.lane is None and admission.limits is not None:
             self.made.add(ask.conversation)
         price: HelperPrice | None = None
@@ -896,8 +897,6 @@ class _Desk:
             if price is None:
                 # Its cost could not be counted toward the budget: it never starts.
                 raise HelperRefused(UNPRICED)
-        observation = admission.observation
-        assert observation is not None, "an admitted turn keeps its observation"
         runs: list[_Quiet] = []
 
         def tally(run: _Quiet, ended: bool, *, final: bool = False) -> None:
