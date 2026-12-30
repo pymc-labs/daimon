@@ -210,6 +210,7 @@ async def _convert_record_to_claude(
             subject=actor.subject,
             public_url=edit.public_url,
             account_id=actor.account_id,
+            settings=edit.settings,
         )
     except UserFacingError as error:
         raise AgentEditError(str(error), kind="conflict") from error

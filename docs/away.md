@@ -78,6 +78,9 @@ or an HR tool. Daimon does not read calendars itself. The feed sends its statuse
 permission (see [Operator tokens](operator-tokens.md)). Add `token:renew` to that token so the feed
 can [renew it](operator-tokens.md#renew-a-token) before it expires, without a person.
 
+A workflow published by an admin can send them too, with no token: its Action step calls the
+same tool with the same source and statuses. See [Steps for admins](workflows-advanced.md#steps-for-admins).
+
 Each push names a source and gives all of that source's statuses. It replaces what the
 source sent before, in one step, so sending the same list again changes nothing, and an
 empty list clears the source. Statuses that have already ended are left out. Other sources

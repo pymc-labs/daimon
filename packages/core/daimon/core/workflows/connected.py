@@ -26,6 +26,7 @@ from daimon.core.connections.review import level_of
 from daimon.core.mcp_server_url import same_ascii_mcp_url
 from daimon.core.stores import connections as store
 from daimon.core.stores import identity, tenants, workflows
+from daimon.core.stores.connection_run_asks import TaskKind
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy, ToolVerdict
@@ -33,6 +34,7 @@ from daimon.core.workflows.place import workflow_subject
 from daimon.core.workflows.preflight import homed
 from daimon.core.workflows.runs import Sessions, StepWork
 from daimon.core.workflows.spec import ActionNode, AgentNode
+from daimon.core.workflows.taint import reads_company_data
 from sqlalchemy.ext.asyncio import AsyncSession
 
 #: Daimon's tools that show an agent its connections, or read what is not a tool.
@@ -61,16 +63,18 @@ async def connection_address(sm: Sessions, run: RunRow, agent_id: str, server: s
     return next((address_of(conn) for conn in meant if conn is not None), None)
 
 
-async def connection_at(sm: Sessions, run: RunRow, agent_id: str, address: str) -> str | None:
-    """The agent's name for the connection at `address` that the person the run runs as reaches:
-    its own address (`address_of`), or, for a call approved while the server was still in the
-    agent's definition, the server's URL."""
+async def connection_at(
+    sm: Sessions, run: RunRow, agent_id: str, address: str
+) -> tuple[str, ConnectionRow] | None:
+    """The connection at `address` that the person the run runs as reaches, and the agent's name
+    for it: its own address (`address_of`), or, for a call approved while the server was still
+    in the agent's definition, the server's URL."""
     servers = await reached_by(sm, tenant_id=run.tenant_id, account_id=run.run_as_account_id)
     held = [(s.name_for(agent_id), s.connection) for s in servers if s.connection is not None]
-    names = [name for name, conn in held if address_of(conn) == address] or [
-        name for name, conn in held if same_ascii_mcp_url(conn.url, address)
+    found = [it for it in held if address_of(it[1]) == address] or [
+        it for it in held if same_ascii_mcp_url(it[1].url, address)
     ]
-    return names[0] if len(names) == 1 else None
+    return found[0] if len(found) == 1 else None
 
 
 async def data_server_name(sm: Sessions, run: RunRow, agent_id: str, signed: str) -> str | None:
@@ -86,7 +90,8 @@ async def turn_of_run(
 ) -> AgentTurn:
     """The run as an agent's turn that nobody attends, for the account it runs as, where the
     step works: an agent step's `at`, an Action's start channel. A step that works nowhere
-    answers only its run, as a routine in a private chat does."""
+    answers only its run, as a routine in a private chat does. An Action on an ordinary
+    connection has no `step`: it works like a routine's run."""
     run = work.run
     place = CallPlace.unknown(run.tenant_id, held=held)
     flow = await workflows.get_workflow(
@@ -114,13 +119,11 @@ async def turn_of_run(
         )
         place = of_routine(subject, platform=tenant.platform, owner=account, held=held)
         place = replace(place, kind=place.kind or "dm", routine_id=None)
-    return await owner_turn(
-        session,
-        place,
-        agent_id,
-        task=("workflow", str(run.workflow_id)),
-        step=run.mode if isinstance(work.node, AgentNode) else None,
-    )
+    step = run.mode if isinstance(work.node, AgentNode) else None
+    if reads_company_data(work.node, work.catalog):
+        step = "action"
+    task: tuple[TaskKind, str] = ("workflow", str(run.workflow_id))
+    return await owner_turn(session, place, agent_id, task=task, step=step)
 
 
 @dataclass(frozen=True, slots=True)

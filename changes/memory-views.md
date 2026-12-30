@@ -1,0 +1,1 @@
+- **Stored notes are no longer shown.** Chat commands, the web app and personal data tools no longer display an agent's stored notes. You can still clear all your notes with an agent using `forget-mine`, the profile action or the personal data tool.

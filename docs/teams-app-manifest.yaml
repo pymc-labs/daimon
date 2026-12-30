@@ -96,7 +96,7 @@ bots:
           - title: routines
             description: Scheduled jobs
           - title: memory
-            description: What the agent remembers
+            description: Clear your notes with this agent
           - title: privacy
             description: See, export or delete your data
           - title: billing
@@ -136,7 +136,7 @@ bots:
           - title: model
             description: This conversation's model
           - title: memory
-            description: What the agent remembers
+            description: Clear your notes with this agent
           - title: routines
             description: Scheduled jobs
           - title: billing

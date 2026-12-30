@@ -356,7 +356,8 @@ async def test_a_targeted_question_starts_no_turn(
 
 
 @pytest.mark.parametrize(
-    ("text", "parsed"), [("/help", ("help", "")), ("/memory mine", ("memory", "mine"))]
+    ("text", "parsed"),
+    [("/help", ("help", "")), ("/memory forget-mine", ("memory", "forget-mine"))],
 )
 def test_the_slash_form_parses_as_the_command(text: str, parsed: tuple[str, str]) -> None:
     assert parse_command(text, {"help": AsyncMock(), "memory": AsyncMock()}) == parsed

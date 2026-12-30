@@ -282,7 +282,7 @@ async def test_switch_back_converts_a_daimon_record_on_a_keyed_install(
             subject=build_subject(is_admin=True, platform_user_id="a"), account_id=person
         ),
         backend_actor=_actor(tenant.id),
-        edit=SimpleNamespace(client=object(), public_url=None),  # type: ignore[arg-type]
+        edit=SimpleNamespace(client=object(), public_url=None, settings=None),  # type: ignore[arg-type]
         backends=None,
     )
     assert said == (
@@ -306,6 +306,6 @@ async def test_switch_back_refuses_a_daimon_record_without_a_key(
             channel_id="chan-4",
             actor=SimpleNamespace(subject=build_subject(is_admin=True, platform_user_id="a")),  # type: ignore[arg-type]
             backend_actor=_actor(tenant.id),
-            edit=SimpleNamespace(client=None, public_url=None),  # type: ignore[arg-type]
+            edit=SimpleNamespace(client=None, public_url=None, settings=None),  # type: ignore[arg-type]
             backends=None,
         )

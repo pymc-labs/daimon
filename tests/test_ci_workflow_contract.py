@@ -135,6 +135,7 @@ def test_every_suite_runs_all_its_shards() -> None:
         assert "--ci-shard-by=file" in shard_options[0]
         assert "--ci-shard-suite=${{ matrix.suite }}" in shard_options[0]
     assert {leg["suite"] for leg in _legs(jobs["pytest-light"])} == {
+        "rule-inventory",
         "report-host",
         "harness",
         "eval-sandbox",

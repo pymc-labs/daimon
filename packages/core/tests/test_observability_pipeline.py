@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator
 
 import pytest
 import sentry_sdk
+import structlog
 from daimon.core.observability import capture_exception_with_scope
 from daimon.testing.sentry_capture import CapturingTransport, capture_sentry
 
@@ -72,6 +73,62 @@ def test_secret_in_a_log_message_never_reaches_the_transport(
 
     assert capturing_sentry.payloads
     assert canary not in capturing_sentry.rendered()
+
+
+def test_marked_error_text_never_reaches_the_transport(
+    capturing_sentry: CapturingTransport,
+) -> None:
+    marker = "PRIVATE_MAIL_MARKER_77bd4"
+    with structlog.contextvars.bound_contextvars(content_free=True):
+        try:
+            raise RuntimeError(f"provider quoted {marker}")
+        except RuntimeError as exc:
+            capture_exception_with_scope(exc)
+    sentry_sdk.flush()
+
+    assert capturing_sentry.payloads
+    assert marker not in capturing_sentry.rendered()
+    assert "RuntimeError" in capturing_sentry.rendered()
+
+
+def test_marked_report_keeps_valid_envelope_and_drops_request_text(
+    capturing_sentry: CapturingTransport,
+) -> None:
+    marker = "PRIVATE_MAIL_MARKER_82fac"
+    with structlog.contextvars.bound_contextvars(content_free=True):
+        sentry_sdk.capture_event(
+            {
+                "level": "error",
+                "platform": "python",
+                "request": {
+                    "data": marker,
+                    "query_string": f"search={marker}",
+                    "headers": {"x-mail": marker},
+                },
+                "breadcrumbs": {"values": [{"message": marker}]},
+                "extra": {"mail": marker},
+                "exception": {
+                    "values": [
+                        {
+                            "type": "RuntimeError",
+                            "value": marker,
+                            "stacktrace": {"frames": [{"vars": {"mail": marker}}]},
+                        }
+                    ]
+                },
+            }
+        )
+    sentry_sdk.flush()
+    assert capturing_sentry.payloads and capturing_sentry.envelopes
+    payload = capturing_sentry.payloads[0]
+    assert isinstance(payload, dict)
+    assert marker not in capturing_sentry.rendered()
+    assert len(str(payload["event_id"])) == 32
+    assert str(payload["platform"]) == "python"
+    assert str(payload["timestamp"]).endswith("Z")
+    envelope = capturing_sentry.envelopes[0]
+    header = json.loads(envelope.split(b"\n", 1)[0])
+    assert header["event_id"] == payload["event_id"]
 
 
 def test_transaction_events_are_scrubbed_too(capturing_sentry: CapturingTransport) -> None:

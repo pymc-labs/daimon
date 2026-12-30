@@ -275,8 +275,7 @@ async def with_routine_sandbox(
         opted_in = opted_in and provider_pin_allows_tools(
             sandbox.pin, revision.backend, admission.agent.id, guardrail_on
         )
-    profile = routine_sandbox_profile(revision)
-    require_routine_sandbox(profile, opted_in=opted_in, refusal=refusal)
+    require_routine_sandbox(routine_sandbox_profile(revision), opted_in=opted_in, refusal=refusal)
     return replace(admission, routine_sandbox_tools=opted_in)
 
 
@@ -284,18 +283,16 @@ def require_routine_sandbox(
     profile_id: str, *, opted_in: bool, refusal: str = SHELL_NEEDS_SANDBOX
 ) -> None:
     """The provider routine's built-in tool admission, shared with switch preflight."""
-    if not opted_in and routine_sandbox_needs_opt_in(profile_id):
+    if not opted_in and shell_always_on(profile_id):
         raise AdmissionDenied(reason="backend_unsupported", detail=refusal)
-
-
-def routine_sandbox_needs_opt_in(profile_id: str) -> bool:
-    """Whether unattended admission requires a pinned sandbox opt-in."""
-    return shell_always_on(profile_id)
 
 
 def routine_sandbox_profile(revision: ResolvedBackend | AgentBackendRevision) -> str:
     """The saved revision's profile, with that revision's provider default if unset."""
-    return revision.profile or backend_profile(revision.backend or DEFAULT_BACKEND)
+    if revision.profile is not None:
+        return revision.profile
+    provider = revision.backend if revision.backend is not None else DEFAULT_BACKEND
+    return backend_profile(provider)
 
 
 async def run_provider_routine(

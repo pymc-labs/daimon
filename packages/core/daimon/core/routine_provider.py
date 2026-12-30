@@ -43,7 +43,7 @@ async def _agent_resolution(session: AsyncSession, row: RoutineFacts) -> PlaceRe
     provider, revision = await agent_native_choice(
         session, tenant_id=row.tenant_id, agent_id=row.agent_id, agent_name=row.agent_name
     )
-    return PlaceResolution(provider or DEFAULT_BACKEND, revision)
+    return PlaceResolution(provider if provider is not None else DEFAULT_BACKEND, revision)
 
 
 async def routine_fire_provider(
@@ -54,9 +54,7 @@ async def routine_fire_provider(
     home: str | None = None,
 ) -> Provider:
     """Resolve the actual fire path's provider, including a fresh DM scope."""
-    if routine_uses_dm_fire(row):
-        return (await _agent_resolution(session, row)).provider
-    return await place_provider(session, row, platform=platform, home=home)
+    return (await routine_fire_resolution(session, row, platform=platform, home=home)).provider
 
 
 async def routine_fire_resolution(
@@ -88,24 +86,23 @@ async def place_resolution(
     """
     channel = routine_destination_channel(row) or row.channel_id or home
     thread_id = routine_thread_id(row, platform=platform)
-    if channel is None:
-        provider = None
-    elif thread_id is not None and (
-        kept := await kept_thread_backend(
-            session,
-            tenant_id=row.tenant_id,
-            platform=platform,
-            channel_id=channel,
-            thread_id=thread_id,
-            caller_id=row.created_by_user_id,
-            # A revision the thread kept for another agent is not this routine's, as in admission.
-            agent_id=derive_agent_uuid(tenant_id=row.tenant_id, ma_agent_id=row.agent_id)
-            if row.agent_id
-            else None,
-        )
-    ):
-        return PlaceResolution(kept, None)
-    else:
+    if channel is not None:
+        if thread_id is not None and (
+            kept := await kept_thread_backend(
+                session,
+                tenant_id=row.tenant_id,
+                platform=platform,
+                channel_id=channel,
+                thread_id=thread_id,
+                caller_id=row.created_by_user_id,
+                # A revision the thread kept for another agent is not this routine's,
+                # as in admission.
+                agent_id=derive_agent_uuid(tenant_id=row.tenant_id, ma_agent_id=row.agent_id)
+                if row.agent_id
+                else None,
+            )
+        ):
+            return PlaceResolution(kept, None)
         place = channel_ref(row.tenant_id, platform, channel)
         pinned = await current_backend(session, place)
         # A cleared pin configures nothing, as admission reads it.
@@ -114,10 +111,7 @@ async def place_resolution(
         )
         if pinned is not None and not cleared:
             return PlaceResolution(pinned.backend, pinned)
-        provider = None
-    if provider is None:
-        return await _agent_resolution(session, row)
-    return PlaceResolution(provider, None)
+    return await _agent_resolution(session, row)
 
 
 async def live_turn_ends(

@@ -15,18 +15,14 @@ from daimon.adapters.teams.app import TeamsApp
 from daimon.adapters.teams.commands import fresh_start
 from daimon.adapters.teams.identity import TeamsInbound
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.continuity.continuation import (
-    ContinuationRequest,
-    ResponderChanged,
-    record_continuation,
-)
+from daimon.core.continuity.continuation import ContinuationRequest, ResponderChanged
 from daimon.core.continuity.wakes import WakeThread, enqueue_wake, poll_wakes_once
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import TaskContinuationRow
 from daimon.core.stores.platform_names import ChannelSighting
-from daimon.core.stores.task_continuations import get_continuation
+from daimon.core.stores.task_continuations import get_continuation, record_continuation
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_agent_bindings import create_binding
 from daimon.core.teams_threads import new_setup_thread_id
@@ -119,7 +115,13 @@ async def _hand_off(
     if timer:
         await enqueue_wake(db, request, available_at=datetime.now(UTC) - timedelta(seconds=1))
     else:
-        await record_continuation(db, request)
+        async with db.begin() as session:
+            await record_continuation(
+                session,
+                **request.model_dump(exclude={"principal_platform"}),
+                # On the messages' clock: the database's may be a few ms off.
+                counts_from=datetime.now(UTC),
+            )
     return request.idempotency_key
 
 

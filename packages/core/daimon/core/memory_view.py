@@ -1,25 +1,6 @@
-"""The memory stores behind a chat's agent, for the `memory` commands.
+"""Resolve the caller's own store and clear it after a private confirmation.
 
-The shared store is read-only here. The caller's OWN personal store can also be
-listed, read and cleared: it is always resolved from the account of the person
-who typed the command, and no argument can name another person, so nobody can
-see or clear anyone else's.
-
-Command grammar, the same on Discord, Slack and Teams (`parse_memory_args`):
-
-- `memory` / `memory <path>`: the shared store, as before; in a held place (the
-  channel is shared with another organisation, or the person asking is from one)
-  the channel's own store, the only memory a turn there mounts.
-- `memory mine` / `memory mine <path>`: the caller's personal store.
-  In a held place personal memory is not used, so both answer that and touch nothing.
-- `memory forget-mine`: shows what would be deleted and a confirmation code.
-- `memory forget-mine <code>`: deletes exactly the memories that were shown,
-  only when the code still matches the store as listed (ids, paths and
-  content hashes), so a stale or guessed code deletes nothing, and a memory
-  written or changed meanwhile is kept and reported.
-
-An agent that lives on self-hosted shows Daimon's own stores; any other agent its
-Anthropic ones, whatever model its replies run on (`memory_store.keeps_daimon_memory`).
+No chat command reads or lists stored note paths or content.
 """
 
 from __future__ import annotations
@@ -49,16 +30,13 @@ from daimon.core.rule_views import is_memory_hidden
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.agent_memory_stores import (
-    get_channel_memory_store_id,
-    get_memory_store_id,
     get_personal_memory_store_id,
 )
 from daimon.core.stores.domain import Platform
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.scoped_config_read import resolve as resolve_config
-from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, personal_scope
+from daimon.core.stores.selfhosted_memory import personal_scope
 from daimon.core.turn_hold import RequesterOrg, TurnHold
-from mux.contracts.ids import Scope
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -185,84 +163,6 @@ async def resolve_channel_agent(
     )
 
 
-async def get_shared_memory_store(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    anthropic: AsyncAnthropic,
-    agent: ChannelAgent,
-    *,
-    scope: Scope | None = None,
-) -> MemoryStore | None:
-    """The store a `memory` command shows: the held channel's own, else the agent-wide one."""
-    if agent.daimon_memory:
-        return await selfhosted_store(
-            sessionmaker,
-            tenant_id=agent.tenant_id,
-            agent_id=agent.agent_id,
-            scope=SHARED_SCOPE
-            if agent.hold is None
-            else channel_scope(agent.hold.platform, agent.hold.channel_id),
-        )
-    if not anthropic_configured(anthropic):
-        raise DaimonError(ANTHROPIC_MEMORY_UNAVAILABLE)
-    async with sessionmaker() as session:
-        if agent.hold is not None:
-            store_id = await get_channel_memory_store_id(
-                session,
-                tenant_id=agent.tenant_id,
-                agent_id=agent.agent_id,
-                platform=agent.hold.platform,
-                channel_id=agent.hold.channel_id,
-            )
-        else:
-            store_id = await get_memory_store_id(
-                session, tenant_id=agent.tenant_id, agent_id=agent.agent_id
-            )
-    return None if store_id is None else AnthropicMemoryStore(anthropic, store_id, scope)
-
-
-async def get_channel_memory_store(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    anthropic: AsyncAnthropic,
-    *,
-    tenant_id: uuid.UUID,
-    platform: Platform,
-    user_id: str,
-    channel_id: str,
-    default: DeploymentDefault,
-    requester_org: RequesterOrg,
-    channel_shared: bool | None,
-    thread_id: str | None = None,
-) -> tuple[str, MemoryStore] | None:
-    """`(agent_name, store)` of the store shown for the agent answering in `channel_id`.
-
-    The agent-wide store, or in a held place that channel's own store.
-
-    With `thread_id`, the agent answering in that thread under it, so a thread
-    bound to another agent shows that agent's memory.
-    `requester_org` and `channel_shared` are the live facts the adapter has about the
-    asker and the channel (`held_place`); a place not proven unheld is held.
-    None when no agent is configured there, it has no memory store yet, or its
-    pin or channel isolation hides it from that place.
-    Raises DaimonError when the configured agent is missing on the MA side.
-    """
-    agent = await resolve_channel_agent(
-        sessionmaker,
-        anthropic,
-        tenant_id=tenant_id,
-        platform=platform,
-        user_id=user_id,
-        channel_id=channel_id,
-        default=default,
-        requester_org=requester_org,
-        channel_shared=channel_shared,
-        thread_id=thread_id,
-    )
-    if agent is None:
-        return None
-    store = await get_shared_memory_store(sessionmaker, anthropic, agent)
-    return None if store is None else (agent.agent_name, store)
-
-
 async def get_own_personal_memory_store(
     sessionmaker: async_sessionmaker[AsyncSession], anthropic: AsyncAnthropic, agent: ChannelAgent
 ) -> MemoryStore | None:
@@ -290,53 +190,51 @@ async def get_own_personal_memory_store(
     return None if store_id is None else AnthropicMemoryStore(anthropic, store_id, scope)
 
 
-type MemoryRequestKind = Literal[
-    "shared_list", "shared_show", "mine_list", "mine_show", "forget_ask", "forget_confirm"
-]
+type MemoryRequestKind = Literal["invalid", "forget_ask", "forget_confirm"]
 
 
 @dataclass(frozen=True, slots=True)
 class MemoryRequest:
     kind: MemoryRequestKind
-    arg: str | None = None  # a path, or the confirmation code
+    arg: str | None = None  # the confirmation code
 
 
-MINE = "mine"
 FORGET_MINE = "forget-mine"
 
 
 def parse_memory_args(text: str | None) -> MemoryRequest:
-    """Read a `memory` command's arguments (see the module docstring)."""
+    """Accept only the command that erases the caller's own notes."""
     words = (text or "").strip().split(maxsplit=1)
     if not words:
-        return MemoryRequest("shared_list")
+        return MemoryRequest("invalid")
     head, rest = words[0], (words[1].strip() if len(words) > 1 else "")
-    if head.lower() == MINE:
-        return MemoryRequest("mine_show", rest) if rest else MemoryRequest("mine_list")
     if head.lower() == FORGET_MINE:
         return MemoryRequest("forget_confirm", rest) if rest else MemoryRequest("forget_ask")
-    return MemoryRequest("shared_show", (text or "").strip())
+    return MemoryRequest("invalid")
 
 
 def is_strict_memory_args(text: str) -> bool:
-    """Whether `text` reads unambiguously as `memory` arguments, not prose.
-
-    For a platform where the command is a plain chat word (Teams): a shared
-    path, `mine` with no or a `/path`, or `forget-mine` with no or a single
-    code-shaped word. Anything else is a message to the agent.
-    """
+    """Recognize erasure and old view forms so Teams can explain their removal."""
     text = text.strip()
-    if not text or text.startswith("/"):
+    if not text:
+        return False
+    if text.lower() == "mine" or text.lower().startswith("mine /") or text.startswith("/"):
         return True
     request = parse_memory_args(text)
-    if request.kind in ("mine_list", "forget_ask"):
+    if request.kind == "forget_ask":
         return True
-    if request.kind == "mine_show":
-        return (request.arg or "").startswith("/")
     if request.kind == "forget_confirm":
         arg = request.arg or ""
         return len(arg) == 6 and all(c in "0123456789abcdefABCDEF" for c in arg)
     return False
+
+
+def memory_views_gone(command: str) -> str:
+    """The shared reply for a retired memory view command."""
+    return (
+        "Memory views are gone. Use "
+        f"`{command} forget-mine` to clear all your notes with this agent."
+    )
 
 
 def forget_code(store_id: str, records: list[MemoryRecord]) -> str:
@@ -360,8 +258,6 @@ class PersonalMemoryReply:
     """What to tell the person; each adapter renders it in its own format."""
 
     title: str
-    paths: tuple[str, ...] = ()
-    content: str | None = None
     hint: str | None = None
     error: bool = False
 
@@ -374,7 +270,7 @@ async def personal_memory_reply(
     command: str,
     held: bool = False,
 ) -> PersonalMemoryReply:
-    """Answer a `mine` or `forget-mine` request against the caller's own store.
+    """Erase the caller's own store after a confirmation with no note details.
 
     `store` must be the caller's own (`get_own_personal_memory_store`).
     `command` is how the platform spells the command (`/memory`, `memory`).
@@ -382,46 +278,24 @@ async def personal_memory_reply(
     is read or deleted whatever the request.
     """
     if held:
-        return PersonalMemoryReply(
-            "Personal memory isn't used in this channel.",
-            hint=(
-                f"Run {command} to see this channel's memory. Everyone in the channel "
-                "sees it, so the agent keeps nothing personal there."
-            ),
-        )
+        return PersonalMemoryReply("Personal notes aren't used in this channel.")
     empty = PersonalMemoryReply(f"You have no personal memory with {agent_name}.")
     if store is None:
         return empty
-    if request.kind == "mine_show":
-        path = request.arg or ""
-        content = await get_memory_content(store, path)
-        if content is None:
-            return PersonalMemoryReply(
-                f"No file called {path} in your personal memory.",
-                hint=f"{command} {MINE} lists them.",
-                error=True,
-            )
-        return PersonalMemoryReply(path, content=content)
-    # Listed once: a forget confirmation is checked against, and deletes only,
-    # exactly this snapshot.
-    records = await store.records()
-    paths = [record.path for record in records]
-    if request.kind == "mine_list":
-        if not paths:
-            return empty
+    if request.kind == "invalid":
         return PersonalMemoryReply(
-            f"Your personal memory with {agent_name} ({_files(len(paths))}). Only you see this.",
-            paths=tuple(paths),
-            hint=f"{command} {MINE} <path> shows one. {command} {FORGET_MINE} clears it.",
+            "Only forgetting your own notes is available.",
+            hint=f"Run {command} {FORGET_MINE} to clear them.",
+            error=True,
         )
+    # Read one snapshot: confirmation deletes only these unchanged records.
+    records = await store.records()
     code = forget_code(store.id, records)
-    if not paths:
+    if not records:
         return empty
     if request.kind == "forget_ask":
         return PersonalMemoryReply(
-            f"This deletes {_files(len(paths))} from your personal memory with {agent_name}. "
-            "Nobody else's memory, and the shared memory, stay as they are.",
-            paths=tuple(paths),
+            f"This deletes all of your notes with {agent_name}. Nobody else's notes are deleted.",
             hint=f"To confirm, run {command} {FORGET_MINE} {code}",
         )
     if request.kind != "forget_confirm":
@@ -437,16 +311,16 @@ async def personal_memory_reply(
     title = f"Deleted {_files(deleted)} from your personal memory with {agent_name}."
     if kept:
         title += (
-            f" Kept {_files(kept)} written or changed since you were shown the list; "
+            f" Kept {_files(kept)} written or changed since you asked to clear them; "
             f"run {command} {FORGET_MINE} again to clear them too."
         )
     return PersonalMemoryReply(title)
 
 
 async def delete_memory_records(store: MemoryStore, records: list[MemoryRecord]) -> int:
-    """Delete exactly `records`, each only while its content is still what was listed.
+    """Delete exactly `records`, each only while its content still matches the snapshot.
 
-    Never lists again: a memory written after `records` were listed is not in
+    Never adds later records: a memory written after the snapshot is not in
     them and stays. One whose content changed since stays too. The store and
     its binding stay. Returns how many were deleted.
     """

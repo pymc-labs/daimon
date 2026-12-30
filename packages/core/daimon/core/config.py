@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+from daimon.core.constants import PENDING_DELETE_RETENTION_DAYS_DEFAULT
 from daimon.core.features.registry import FEATURES, deployment_key, parse_deployment
 from daimon.core.features.removed import (
     without_removed_blocks,
@@ -2036,6 +2037,14 @@ class GeminiSettings(BaseModel):
         description=(
             "Days a Gemini conversation may sit idle before the scheduler prunes its stored "
             "history. A thread that comes back after that starts a new conversation."
+        ),
+    )
+    pending_delete_retention_days: int = Field(
+        default=PENDING_DELETE_RETENTION_DAYS_DEFAULT,
+        ge=55,
+        description=(
+            "Days to retry deletion of a saved provider object before recording that it was "
+            "left to the provider's retention period. Must be at least 55 days."
         ),
     )
 
@@ -4508,6 +4517,19 @@ class Settings(BaseSettings):
             "members. Deprecated: checked with per-agent DM access on every path, the "
             "stricter wins; `daimon dm import-policies` copies it into stored access. "
             "Configure DAIMON_DIRECT_MESSAGE_POLICIES as a JSON object."
+        ),
+    )
+    named_hold_retry_seconds: int = Field(
+        default=60,
+        ge=1,
+        description=(
+            "Seconds between held-mail delivery attempts. Each claim spends one of five "
+            "attempts before any outside call; the count never goes down. Stopping or dying "
+            "before the send still uses one. A stopped worker releases its claim for immediate "
+            "retry, or stale recovery does if release is lost. Five unconfirmed claims end "
+            "refused and listed; a final refusal is listed at once. Held mail stays unread; "
+            "the person sees a notice or its failure. "
+            "Configure DAIMON_NAMED_HOLD_RETRY_SECONDS."
         ),
     )
     table_rendering: dict[uuid.UUID, bool] = Field(

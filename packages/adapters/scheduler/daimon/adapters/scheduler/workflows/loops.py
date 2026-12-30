@@ -10,6 +10,7 @@ cancels its task, and a task whose process died is reclaimed once its lease runs
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
@@ -19,7 +20,9 @@ from typing import Final
 import structlog
 from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.core.config import Settings
+from daimon.core.content_free_logs import marked
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
+from daimon.core.observability import capture_exception_with_scope
 from daimon.core.pg_listen import listen
 from daimon.core.stores import tenants, workflow_runs
 from daimon.core.workflows import polls, runs, triggers, waits
@@ -82,15 +85,19 @@ class WorkflowEngine:
                     self.sm, self.settings, self.executors, claimed, clock=self.clock
                 )
 
-        task = asyncio.create_task(run())
-        self.tasks[step_id] = (task, claimed.step.generation)
-
         def done(finished: asyncio.Task[None]) -> None:
             self.tasks.pop(step_id, None)
             if not finished.cancelled() and (error := finished.exception()) is not None:
                 log.error("workflows.step.crashed", step_id=str(step_id), error=repr(error))
+                if claimed.content_free:
+                    capture_exception_with_scope(error)
 
-        task.add_done_callback(done)
+        # A task and its callback each inherit context from their creation site.
+        # This covers contained's logging and errors after the task has resumed.
+        with marked() if claimed.content_free else contextlib.nullcontext():
+            task = asyncio.create_task(run())
+            self.tasks[step_id] = (task, claimed.step.generation)
+            task.add_done_callback(done)
 
 
 @scheduler_step
