@@ -1,0 +1,228 @@
+"""Inventory every direct path to agent memory stores and pointer rows."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+POINTER_MODULE = "daimon.core.stores.agent_memory_stores"
+HOSTED_MODULE = "daimon.core.stores.selfhosted_memory"
+POINTER_MODELS = {
+    "AgentMemoryStore",
+    "AgentChannelMemoryStore",
+    "AgentPersonalMemoryStore",
+    "SelfHostedMemoryStore",
+    "SelfHostedMemory",
+}
+READ_HELPERS = {
+    "daimon.core.memory_store": {
+        "AnthropicMemoryStore",
+        "SelfHostedMemoryStore",
+        "MemoryStore",
+        "selfhosted_store",
+    },
+    "daimon.core.memory_view": {
+        "get_own_personal_memory_store",
+        "list_memory_paths",
+        "get_memory_content",
+        "personal_memory_reply",
+        "delete_memory_records",
+    },
+    "daimon.core.mux_compat": {"list_memory_entries", "read_memory"},
+    "daimon.core.host_memory": {"HostMemory", "choose_store"},
+    "daimon.core.memory_resource": {
+        "ensure_memory_store_and_mount",
+        "ensure_personal_memory_store_and_mount",
+        "ensure_channel_memory_store_and_mount",
+        "archive_memory_store_for_agent",
+        "delete_personal_memory_stores_for_account",
+        "sweep_erased_personal_memory",
+    },
+    "daimon.core.memory_carry": {"carry_memory"},
+    "daimon.core.memory_personal_scan": {"scan_shared_memory"},
+    "daimon.core.profile": {"forget_personal_memory"},
+}
+READ_HELPER_PATHS = {
+    f"{module}.{symbol}" for module, symbols in READ_HELPERS.items() for symbol in symbols
+}
+# A category records why the reader remains while stored notes are being erased.
+# Generic wrappers name their exact symbol below; they are checked separately.
+READERS = {
+    "packages/core/daimon/core/agent_convert.py": "retention and transfer",
+    "packages/core/daimon/core/agent_lifecycle.py": "retirement",
+    "packages/core/daimon/core/channel_copies.py": "retention and transfer",
+    "packages/adapters/cli/daimon/adapters/cli/commands/memory.py": "operator command",
+    "packages/adapters/discord/daimon/adapters/discord/commands/memory.py": "forgetting",
+    "packages/adapters/mcp/daimon/adapters/mcp/tools/agent_memory.py": "agent tools",
+    "packages/adapters/mcp/daimon/adapters/mcp/tools/my_data.py": "forgetting",
+    "packages/adapters/slack/daimon/adapters/slack/memory.py": "forgetting",
+    "packages/adapters/teams/daimon/adapters/teams/memory.py": "forgetting",
+    "packages/adapters/web/daimon/adapters/web/profile.py": "forgetting",
+    "packages/core/daimon/core/defaults/platform_export.py": "operator export",
+    "packages/core/daimon/core/erasure.py": "erasure",
+    "packages/core/daimon/core/evals/runner/turns.py": "evaluation",
+    "packages/core/daimon/core/host_memory.py": "agent tools",
+    "packages/core/daimon/core/memory_carry.py": "retention and transfer",
+    "packages/core/daimon/core/memory_personal_scan.py": "operator command",
+    "packages/core/daimon/core/memory_resource.py": "conversation preparation and erasure",
+    "packages/core/daimon/core/memory_store.py": "agent tools and forgetting",
+    "packages/core/daimon/core/memory_view.py": "forgetting and operator command",
+    "packages/core/daimon/core/mux_compat.py": "provider memory client",
+    "packages/core/daimon/core/profile.py": "forgetting",
+    "packages/core/daimon/core/purge.py": "erasure",
+    "packages/core/daimon/core/session_preparation_stages.py": "conversation preparation",
+    "packages/core/daimon/core/sessions.py": "conversation preparation",
+    "packages/core/daimon/core/stores/agent_rekey.py": "retention and transfer",
+    "packages/core/daimon/core/stores/tenant_retirement.py": "retirement",
+    "packages/core/daimon/core/turn/prepare.py": "conversation preparation",
+    "packages/core/daimon/core/workspace_move_copy.py": "retention and transfer",
+}
+# Every listed module names a concrete symbol that must still exist. These generic
+# store readers cannot be detected from their method names without false positives.
+SYMBOLS = {
+    "packages/core/daimon/core/agent_convert.py": "convert_agent_to_daimon",
+    "packages/core/daimon/core/agent_lifecycle.py": "archive_memory_store_best_effort",
+    "packages/core/daimon/core/channel_copies.py": "archive_channel_copy",
+    "packages/adapters/cli/daimon/adapters/cli/commands/memory.py": "memory_list_impl",
+    "packages/adapters/discord/daimon/adapters/discord/commands/memory.py": "memory",
+    "packages/adapters/mcp/daimon/adapters/mcp/tools/agent_memory.py": "open_host_memory",
+    "packages/adapters/mcp/daimon/adapters/mcp/tools/my_data.py": "_forget_impl",
+    "packages/adapters/slack/daimon/adapters/slack/memory.py": "handle_memory_command",
+    "packages/adapters/teams/daimon/adapters/teams/memory.py": "show_memory",
+    "packages/adapters/web/daimon/adapters/web/profile.py": "forget",
+    "packages/core/daimon/core/defaults/platform_export.py": "export_platform",
+    "packages/core/daimon/core/erasure.py": "purge_attempt",
+    "packages/core/daimon/core/evals/runner/turns.py": "_seed_memory",
+    "packages/core/daimon/core/host_memory.py": "view",
+    "packages/core/daimon/core/memory_carry.py": "_listing",
+    "packages/core/daimon/core/memory_personal_scan.py": "scan_shared_memory",
+    "packages/core/daimon/core/memory_resource.py": "delete_personal_memory_stores_for_account",
+    "packages/core/daimon/core/memory_store.py": "selfhosted_store",
+    "packages/core/daimon/core/memory_view.py": "personal_memory_reply",
+    "packages/core/daimon/core/mux_compat.py": "list_memory_entries",
+    "packages/core/daimon/core/profile.py": "forget_personal_memory",
+    "packages/core/daimon/core/purge.py": "purge_account",
+    "packages/core/daimon/core/session_preparation_stages.py": "_desired_memory_stores",
+    "packages/core/daimon/core/sessions.py": "project_session_resources",
+    "packages/core/daimon/core/stores/agent_rekey.py": "rekey_agent",
+    "packages/core/daimon/core/stores/tenant_retirement.py": "collect_upstream",
+    "packages/core/daimon/core/turn/prepare.py": "create_ma_session",
+    "packages/core/daimon/core/workspace_move_copy.py": "copy_memory_stores",
+}
+STORAGE = {
+    "packages/core/daimon/core/stores/agent_memory_stores.py",
+    "packages/core/daimon/core/stores/selfhosted_memory.py",
+    "packages/core/daimon/core/_models.py",
+}
+
+
+def _imports(tree: ast.AST) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            for item in node.names:
+                aliases[item.asname or item.name] = f"{node.module}.{item.name}"
+        elif isinstance(node, ast.Import):
+            for item in node.names:
+                aliases[item.asname or item.name.split(".")[0]] = (
+                    item.name if item.asname else item.name.split(".")[0]
+                )
+    return aliases
+
+
+def _name(node: ast.expr, aliases: dict[str, str]) -> str:
+    if isinstance(node, ast.Name):
+        return aliases.get(node.id, node.id)
+    if isinstance(node, ast.Attribute):
+        return f"{_name(node.value, aliases)}.{node.attr}"
+    return ""
+
+
+def _direct_reader(tree: ast.AST) -> bool:
+    aliases = _imports(tree)
+    if any(
+        name in READ_HELPER_PATHS
+        or name in {POINTER_MODULE, HOSTED_MODULE}
+        or name.startswith((f"{POINTER_MODULE}.", f"{HOSTED_MODULE}."))
+        for name in aliases.values()
+    ):
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            name = _name(node.func, aliases)
+            if name in READ_HELPER_PATHS or name.startswith(
+                (f"{POINTER_MODULE}.", f"{HOSTED_MODULE}.")
+            ):
+                return True
+            # A provider client's memory_stores call can read a store either
+            # directly or through its memories client. SDK type imports do not call it.
+            if isinstance(node.func, ast.Attribute) and any(
+                isinstance(part, ast.Attribute) and part.attr == "memory_stores"
+                for part in ast.walk(node.func)
+            ):
+                return True
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "memory_stores":
+                return True
+        if isinstance(node, ast.Name | ast.Attribute) and _name(node, aliases) in {
+            f"daimon.core._models.{model}" for model in POINTER_MODELS
+        }:
+            return True
+    return False
+
+
+def test_every_memory_store_reader_has_a_non_display_purpose() -> None:
+    found: set[str] = set()
+    for base in (ROOT / "packages/core/daimon/core", ROOT / "packages/adapters"):
+        for path in base.rglob("*.py"):
+            rel = path.relative_to(ROOT).as_posix()
+            if "/tests/" in rel or rel in STORAGE:
+                continue
+            if _direct_reader(ast.parse(path.read_text())):
+                found.add(rel)
+    assert found <= set(READERS), f"unclassified memory reader: {sorted(found - set(READERS))}"
+    assert all("shown" not in purpose for purpose in READERS.values())
+    assert set(SYMBOLS) == set(READERS)
+    for rel, symbol in SYMBOLS.items():
+        tree = ast.parse((ROOT / rel).read_text())
+        assert any(
+            isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == symbol
+            for node in ast.walk(tree)
+        ), f"generic memory reader moved: {rel}:{symbol}"
+
+
+def test_reader_scan_follows_imported_helpers_and_provider_store_calls() -> None:
+    readers = (
+        "from daimon.core.memory_store import AnthropicMemoryStore as Store",
+        "from daimon.core.memory_view import list_memory_paths as paths",
+        "from daimon.core.stores import agent_memory_stores as pointers",
+        "from daimon.core import _models as models\nmodels.AgentPersonalMemoryStore",
+        "from daimon.core import profile as p\np.forget_personal_memory()",
+        "native.memory_stores(scope)",
+        "native.memory_stores.memories.list(store_id)",
+    )
+    for source in readers:
+        assert _direct_reader(ast.parse(source)), source
+    assert not _direct_reader(ast.parse("unrelated.records()"))
+    assert not _direct_reader(
+        ast.parse("from anthropic.types.beta.memory_stores import BetaManagedAgentsMemoryStore")
+    )
+
+
+def test_forget_choice_surfaces_use_the_own_pointer_listing_not_the_agent_catalog() -> None:
+    surfaces = (
+        "packages/adapters/web/daimon/adapters/web/profile.py",
+        "packages/adapters/mcp/daimon/adapters/mcp/tools/my_data.py",
+    )
+    for rel in surfaces:
+        tree = ast.parse((ROOT / rel).read_text())
+        aliases = _imports(tree)
+        calls = {_name(node.func, aliases) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+        assert "daimon.core.profile.list_erasable_memory_agents" in calls, rel
+        assert not any(
+            name.startswith("daimon.core.defaults.ma_index.")
+            or name.startswith("daimon.adapters.mcp.tools.agents.")
+            or name.endswith(".agents.agents")
+            or name.endswith(".list_agents")
+            for name in (*aliases.values(), *calls)
+        ), f"forget choices must not come from the agent catalog: {rel}"

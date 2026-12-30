@@ -1,4 +1,4 @@
-// Profile: the signed-in person's own memory, accounts, keys and deletion.
+// Profile: the signed-in person's accounts, keys and deletion.
 import { http, HttpResponse, type HttpHandler } from "msw"
 
 import type { Me } from "@/lib/types"
@@ -12,15 +12,13 @@ const ago = (h: number) => new Date(Date.now() - h * 3_600_000).toISOString()
 const ahead = (d: number) => new Date(Date.now() + d * 86_400_000).toISOString()
 const GONE = () => HttpResponse.json({ detail: "That isn't here any more." }, { status: 404 })
 
-const daimon = { id: "ag_default", name: "Daimon" }
-const mmm = { id: "ag_mmm", name: "MMM Analyst" }
+const daimon = { id: "00000000-0000-0000-0000-000000000003", name: "Daimon" }
+const mmm = { id: "00000000-0000-0000-0000-000000000004", name: "MMM Analyst" }
 
 const state: Profile = {
   name: "",
-  memory: [
-    { agent: daimon, files: ["/style.md", "/projects/larkspur.md", "/people/team.md"] },
-    { agent: mmm, files: ["/priors.md"] },
-  ],
+  agents: [daimon, mmm],
+  memory: [],
   connections: [
     { kind: "microsoft", label: "Microsoft 365", key: "" },
   ],
@@ -111,10 +109,8 @@ export const profileHandlers: HttpHandler[] = [
   }),
   http.post("/api/profile/memory/:id/forget", async ({ params }) => {
     await wait(300)
-    const i = state.memory.findIndex((m) => m.agent.id === params.id)
-    if (i < 0) return GONE()
-    const [gone] = state.memory.splice(i, 1)
-    return HttpResponse.json({ removed: gone!.files.length })
+    if (![daimon.id, mmm.id].includes(String(params.id))) return GONE()
+    return HttpResponse.json({ removed: 1 })
   }),
   http.post("/api/profile/connections/disconnect", async ({ request }) => {
     await wait(300)

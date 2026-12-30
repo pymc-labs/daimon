@@ -30,11 +30,10 @@ from daimon.core.defaults.owned import create_owned_record, owned_scope
 from daimon.core.errors import UserFacingError
 from daimon.core.features.deployment import env_features
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.memory_store import keeps_daimon_memory, selfhosted_store
+from daimon.core.memory_store import AnthropicMemoryStore, keeps_daimon_memory, selfhosted_store
 from daimon.core.memory_view import (
     ChannelAgent,
     get_own_personal_memory_store,
-    get_shared_memory_store,
 )
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_memory_store
@@ -1159,8 +1158,13 @@ async def test_convert_between_claude_and_openai_leaves_every_memory_on_anthropi
         person.id,
         daimon_memory=keeps_daimon_memory(moved.agent.id),
     )
+    async with db_session_factory() as session:
+        shared_id = await bindings.get_memory_store_id(
+            session, tenant_id=tenant.id, agent_id=agent.agent_id
+        )
+    assert shared_id is not None
     for store in (
-        await get_shared_memory_store(db_session_factory, client, agent),
+        AnthropicMemoryStore(client, shared_id),
         await get_own_personal_memory_store(db_session_factory, client, agent),
     ):
         assert store is not None and store.id in seeded.values(), "the same Anthropic store"
