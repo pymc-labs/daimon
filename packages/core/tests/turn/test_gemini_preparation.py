@@ -596,6 +596,7 @@ async def test_a_shared_thread_binds_once_and_a_second_caller_continues_it(host:
     binding = await store.get_binding(Slot(thread=thread, account_id=None))
     assert binding is not None, "the shared slot holds the binding"
     assert binding.id == str(owner) and binding.legacy_account_id is None
+    assert binding.native_refs["agent"] != host.admission.agent.id
     for account in (ACCOUNT, other):
         assert await store.get_binding(Slot(thread=thread, account_id=str(account))) is None, (
             "no per-caller slot is bound for a shared thread"

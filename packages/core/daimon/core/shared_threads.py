@@ -29,9 +29,11 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 
 from daimon.core.channel_backend import BackendUnsupported, check_backend
-from daimon.core.stores import mux_state
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores import mux_state, selfhosted_answering
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
@@ -76,6 +78,52 @@ async def bound_shared_owners(
     """The owners of every shared thread that still has a binding slot."""
     keys = await mux_state.shared_thread_keys(session, tenant_id=tenant_id)
     return {str(shared_owner(shared_slot(*key))) for key in keys}
+
+
+async def count_recent_shared_threads(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    since: datetime,
+) -> int:
+    """Count one recent shared conversation per platform, channel, and thread.
+
+    Chat rows and provider bindings have different storage. The existing
+    agent-thread reader and self-hosted answering rule resolve their owners.
+    """
+    owners = await bound_shared_owners(session, tenant_id=tenant_id)
+    keys = await mux_state.recent_shared_chat_threads(
+        session, tenant_id=tenant_id, agent_id=agent_id, since=since, owners=owners
+    )
+    agent_sessions = {
+        row.session_id
+        for row in await mux_state.agent_threads(
+            session,
+            tenant_id=tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id),
+        )
+        if row.account_id is None and row.last_appended_at >= since
+    }
+    for binding in await mux_state.recent_shared_bindings(
+        session, tenant_id=tenant_id, since=since
+    ):
+        session_id = binding.native_refs.get("session")
+        channel = binding.thread.channel
+        answers = session_id in agent_sessions
+        if not answers and binding.provider == "selfhosted":
+            answers = await selfhosted_answering.answers(session, binding, agent_id)
+        elif (
+            not answers
+            and await mux_state.config_origin(session, channel, binding.config_revision)
+            == "channel"
+        ):
+            answers = (
+                binding.native_refs.get("answers", binding.native_refs.get("agent")) == agent_id
+            )
+        if answers:
+            keys.add((channel.platform, channel.channel_id, binding.thread.thread_id))
+    return len(keys)
 
 
 def may_have_shared_binding(revision: ConfigRevision | None, *, ever_shared: bool) -> bool:

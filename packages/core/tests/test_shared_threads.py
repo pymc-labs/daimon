@@ -30,6 +30,7 @@ from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.channel_backend import (
     channel_ref,
     current_backend_and_sharing,
+    record_born_backend,
     set_channel_backend,
 )
 from daimon.core.config import McpSettings, load_turn_settings
@@ -39,6 +40,7 @@ from daimon.core.mux_backend import managed_agents
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.shared_threads import (
     SharedThread,
+    count_recent_shared_threads,
     may_have_shared_binding,
     record_shared_binding,
     shared_owner,
@@ -68,22 +70,29 @@ from daimon.testing.factories import (
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.stored_rows import mark_flow_completed
-from mux.contracts.config import BackendConfig, CapabilityRequirement, ConfigRevision
+from mux.contracts.config import (
+    BackendConfig,
+    CapabilityRequirement,
+    ConfigRevision,
+    resolve_default,
+)
 from mux.contracts.ids import ResourceRef, Scope
 from mux.contracts.resources import ProviderBinding
+from mux.drivers.gemini.flash import FLASH_PRIMARY
 from mux.errors import (
     BindingConflict,
     ExtensionVersionError,
     MigrationUnsupported,
     UnsupportedCapability,
 )
+from mux.profiles import INLINE_REUSE, LOOP, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
     build_fake_anthropic,
     make_fake_memory_store_handler,
 )
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 _NOW = datetime(2026, 10, 10, tzinfo=UTC)
@@ -330,6 +339,117 @@ def test_only_a_revision_that_can_share_makes_a_thread_read_its_binding() -> Non
     assert may_have_shared_binding(per_caller_changed, ever_shared=False) is False
     assert may_have_shared_binding(per_caller_changed, ever_shared=True) is True
     assert may_have_shared_binding(shared, ever_shared=True) is True
+
+
+async def test_recent_shared_thread_count_reads_each_provider_store(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    now = datetime.now(UTC)
+    for index, (provider, profile, native_agent, origin) in enumerate(
+        (
+            (MANAGED_AGENTS.provider, MANAGED_AGENTS.profile_id, "ag_1", "channel"),
+            (
+                PERSISTENT_WORKSPACE.provider,
+                PERSISTENT_WORKSPACE.profile_id,
+                "native-openai",
+                "agent",
+            ),
+            (INLINE_REUSE.provider, INLINE_REUSE.profile_id, "native-gemini", "agent"),
+            (LOOP.provider, LOOP.profile_id, "sh_agent_setup", "channel"),
+            (PERSISTENT_WORKSPACE.provider, PERSISTENT_WORKSPACE.profile_id, "ag_1", "channel"),
+        )
+    ):
+        slot = shared_slot(tenant.id, "discord", f"room-{index}", f"thread-{index}")
+        binding_id = str(shared_owner(slot))
+        session_id = f"shared-{index}"
+        model = FLASH_PRIMARY if provider == INLINE_REUSE.provider else "gpt-6-luna"
+        if origin == "agent":
+            retained = await record_born_backend(
+                db_session,
+                tenant_id=tenant.id,
+                record_id="ag_1",
+                agent_name="Example",
+                provider=provider,
+                model=model,
+                follow=True,
+            )
+            revision = ConfigRevision.create(
+                slot.thread.channel,
+                1,
+                resolve_default(
+                    BackendConfig(
+                        backend=provider,
+                        profile=profile,
+                        model=model,
+                        thread_mode="shared",
+                    )
+                ),
+            )
+            await mux_state.put_agent_config_revision(db_session, revision, retained=retained)
+        elif provider != MANAGED_AGENTS.provider:
+            await set_channel_backend(
+                db_session,
+                slot.thread.channel,
+                BackendConfig(
+                    backend=provider, profile=profile, model="gpt-6-luna", thread_mode="shared"
+                ),
+            )
+        refs = {"session": session_id, "agent": native_agent}
+        if provider == LOOP.provider:
+            refs["answers"] = "ag_1"
+        await mux_state.put_binding(
+            db_session,
+            ProviderBinding(
+                id=binding_id,
+                thread=slot.thread,
+                provider=provider,
+                profile=profile,
+                native_refs=refs,
+                generation=1,
+                config_revision=1,
+            ),
+            expected_generation=0,
+        )
+        if provider == MANAGED_AGENTS.provider:
+            await new_thread_session(
+                db_session,
+                tenant_id=tenant.id,
+                thread_id=slot.thread.thread_id,
+                ma_session_id=session_id,
+                ma_agent_id="ag_1",
+                channel_id=slot.thread.channel.channel_id,
+                account_id=shared_owner(slot),
+            )
+        else:
+            await db_session.execute(
+                text("""
+                    UPDATE journal_session SET last_appended_at = :at
+                    WHERE session_id = :session
+                """),
+                {
+                    "session": session_id,
+                    "at": now,
+                },
+            )
+    assert (
+        await count_recent_shared_threads(
+            db_session, tenant_id=tenant.id, agent_id="ag_1", since=now - timedelta(days=30)
+        )
+        == 5
+    )
+    assert (
+        await count_recent_shared_threads(
+            db_session, tenant_id=tenant.id, agent_id="another", since=now - timedelta(days=30)
+        )
+        == 0
+    )
+    assert (
+        await count_recent_shared_threads(
+            db_session, tenant_id=tenant.id, agent_id="ag_1", since=now + timedelta(days=1)
+        )
+        == 0
+    )
 
 
 # C01
