@@ -208,19 +208,9 @@ class RestDiscord:
         server = self.servers[parts[1]]
         route = "guild" if len(parts) == 2 else ("threads" if parts[2] == "threads" else parts[2])
         self.log.append(f"{parts[1]}:{route}")
-        server.reads[route] = server.reads.get(route, 0) + 1
+        server.reads[route] += 1
         if (hook := server.hooks.get(route)) is not None and (answer := await hook(request)):
             return answer
-        if route == "members" and len(parts) == 4:  # one member, as `fetch_discord_member` asks
-            found = next((m for m in server.members if m["user"]["id"] == parts[3]), None)
-            if found is None:
-                return httpx.Response(404, json={"message": "Unknown Member", "code": 10007})
-            return httpx.Response(200, json=found)
-        if route == "roles":  # every role, `@everyone` (the guild's id) included
-            roles = {server.guild_id: 0} | server.roles
-            return httpx.Response(
-                200, json=[{"id": str(i), "permissions": str(p)} for i, p in roles.items()]
-            )
         return httpx.Response(200, json=server.payload(route, request.url.params))
 
     def reader(self, **kwargs: Any) -> DiscordRestReader:

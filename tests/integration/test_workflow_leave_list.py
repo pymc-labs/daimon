@@ -4,11 +4,13 @@ linked work emails, reads who is on leave from the company data server, and save
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+import httpx
 from aiohttp import web
 from daimon.adapters.scheduler.daimon_actions import DaimonActionsClient
 from daimon.adapters.scheduler.workflows import WorkflowEngine, run_once
@@ -19,6 +21,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.workflows.action_step import ActionStepExecutor
 from daimon.testing.asgi import asgi_lifespan
 from daimon.testing.factories import make_account, make_ledger_entry, make_platform_principal
+from daimon.testing.sim.discord import DiscordAPI
 from sqlalchemy import text as sql
 
 from packages.core.tests.test_signed_evidence import OTHER, OWNER
@@ -140,6 +143,14 @@ async def _run(flow: Any, *replies: web.Response) -> list[tuple[str, str]]:
 
 async def _leave_feed(world: World) -> Any:
     flow = await _action(world, nodes=NODES, author=OWNER)
+    guild = world.discord.server
+    discord = DiscordAPI(guild=guild.guild_id, owner=guild.owner_id)
+
+    async def one_member(request: httpx.Request) -> httpx.Response | None:
+        asked = re.search(r"/members/[0-9]+$|/roles$", request.url.path)
+        return await discord.handle(request) if asked else None
+
+    world.discord.before = one_member
     await _team(world)
     settings = world.deps.settings
     tools = DaimonActionsClient(flow.tools, company_email_handlers(world.sessions, settings))
