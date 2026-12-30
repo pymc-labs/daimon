@@ -36,9 +36,9 @@ PURPOSE_KEY = "mux_purpose"
 
 def agent_body(spec: AgentSpec, context: Context) -> Object:
     if spec.model.provider != "openai":
-        raise context.unsupported("model_provider")
+        raise context.missing_capability_error("model_provider")
     if spec.description is not None or spec.model.options or spec.extensions:
-        raise context.unsupported("agent_configuration")
+        raise context.missing_capability_error("agent_configuration")
     body: Object = {"name": spec.name, "model": spec.model.id}
     if spec.system is not None:
         body["instructions"] = spec.system
@@ -47,7 +47,7 @@ def agent_body(spec: AgentSpec, context: Context) -> Object:
     if spec.metadata is not None and any(
         reserved(key) or key in (mcp_auth.KEY, PURPOSE_KEY) for key in spec.metadata
     ):
-        raise context.unsupported("reserved_skill_metadata")
+        raise context.missing_capability_error("reserved_skill_metadata")
     if spec.skills is not None:
         body["metadata"] = {
             **object_json(body.get("metadata") or {}),
@@ -60,11 +60,11 @@ def agent_body(spec: AgentSpec, context: Context) -> Object:
         body["metadata"] = {**object_json(body.get("metadata") or {}), PURPOSE_KEY: "eval"}
     if len(object_json(body.get("metadata") or {})) > 15:
         # Leave one native metadata slot for the tenant ownership marker.
-        raise context.unsupported("agent_metadata_size")
+        raise context.missing_capability_error("agent_metadata_size")
     tools: list[JsonValue] = []
     for tool in eval_tools(spec) or ():
         if tool.permission != "auto":
-            raise context.unsupported("tool_confirmation")
+            raise context.missing_capability_error("tool_confirmation")
         if tool.kind == "custom":
             tools.append(
                 {
@@ -85,14 +85,14 @@ def agent_body(spec: AgentSpec, context: Context) -> Object:
             # F1 declares their Bash/apply-patch mapping and verifies the actual
             # session has a hosted environment. Conversation-only cannot bind it.
             if context.profile_id != "openai.persistent_workspace":
-                raise context.unsupported("hosted_builtin_tools")
+                raise context.missing_capability_error("hosted_builtin_tools")
         elif tool.kind == "mcp_toolset" and any(
             server.name == tool.name for server in spec.mcp_servers or ()
         ):
             # The connection below is the provider's toolset configuration.
             continue
         else:
-            raise context.unsupported("agent_tool")
+            raise context.missing_capability_error("agent_tool")
     for mcp in spec.mcp_servers or ():
         tools.append(mcp_auth.tool(mcp, context))
     if spec.tools is not None or spec.mcp_servers is not None:
@@ -202,7 +202,7 @@ class OpenAIAgents:
             or filters.created_after is not None
             or filters.include_archived
         ):
-            raise self._c.unsupported("agent_filters")
+            raise self._c.missing_capability_error("agent_filters")
         raw = await self._c.call("GET", "/agents", params=query(page))
         parsed = page_of(raw, lambda item: self._decode(scope, item))
         return parsed.model_copy(
@@ -225,12 +225,12 @@ class OpenAIAgents:
         self, scope: Scope, ref: ResourceRef, patch: AgentPatch, *, expected: Revision, key: str
     ) -> Agent:
         self._c.check(scope, ref, "agent")
-        raise self._c.unsupported("agent_conditional_update")
+        raise self._c.missing_capability_error("agent_conditional_update")
 
     @owned
     async def archive(self, scope: Scope, ref: ResourceRef, *, key: str) -> Operation:
         self._c.check(scope, ref, "agent")
-        raise self._c.unsupported("agent_archive")
+        raise self._c.missing_capability_error("agent_archive")
 
     @owned
     async def delete(self, scope: Scope, ref: ResourceRef, *, key: str) -> DeletionReceipt:
