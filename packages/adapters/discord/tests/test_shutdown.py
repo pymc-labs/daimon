@@ -621,3 +621,73 @@ async def test_without_a_bot_token_the_process_stays_up_until_it_is_stopped() ->
         assert not running.done()
         signal.raise_signal(signal.SIGTERM)
         await running
+
+
+async def test_named_hold_drain_gives_back_claim_while_channel_opens(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    from datetime import timedelta
+    from uuid import uuid4
+
+    from cryptography.fernet import Fernet
+    from daimon.adapters.discord.lead_notice import discord_named_hold_notifier
+    from daimon.core.github_credentials import build_multifernet
+    from daimon.core.lead_intake import IntakeConfig, LeadSource, LeadSourceKind
+    from daimon.core.lead_named_hold_notices import run_named_hold_poller
+    from daimon.core.stores.direct_messages import set_dm_enabled
+    from daimon.core.stores.lead_intake import IntakeStore
+    from daimon.core.stores.lead_named_holds import claim
+    from daimon.testing.factories import make_tenant
+
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    async with sessions() as session, session.begin():
+        tenant = await make_tenant(session)
+        await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
+    fernet = build_multifernet((Fernet.generate_key().decode(),))
+    store = IntakeStore(sessions, fernet, tenant.id)
+    config = IntakeConfig(
+        agent_id=uuid4(),
+        mode="active",
+        guild_id="1",
+        channel_id="2",
+        gmail_mailbox="owner@example.test",
+        source_connection_id="gmail-1",
+        crm_connection_id="crm-1",
+        portal_id="3",
+        recipients=("sales@example.test",),
+        notifier_user_ids=("7",),
+        reconciliation_start=datetime.now(UTC) - timedelta(days=1),
+    )
+    await store.configure(config, {"hubspot_access_token": "synthetic"})
+    source = LeadSource(
+        kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="drain-1"
+    )
+    await store.capture_named_hold(config, source, "legal", ("8",))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def open_dm(_guild: int, _user: int) -> discord.abc.Messageable:
+        entered.set()
+        await release.wait()
+        raise AssertionError("drain must cancel before a channel opens")
+
+    bot = make_bot(_make_runtime())
+    bot._named_hold_poller_task = asyncio.create_task(
+        run_named_hold_poller(
+            sessions,
+            fernet,
+            discord_named_hold_notifier(open_dm, lambda: bot.draining, {}),
+            should_stop=lambda: bot.draining,
+            interval_s=3600,
+        )
+    )  # pyright: ignore[reportPrivateUsage]
+    try:
+        async with hang_limit("named hold channel opens"):
+            await entered.wait()
+            await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]
+    finally:
+        release.set()
+    item = await claim(
+        sessions, tenant.id, store.digest_of(source), "8", datetime.now(UTC), timedelta(hours=1)
+    )
+    assert item is not None
+    assert item.previous == {}

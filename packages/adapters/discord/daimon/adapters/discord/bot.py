@@ -1024,6 +1024,7 @@ class DaimonBot(commands.Bot):
         self._refused_guild_ids: set[int] = set()
         # Track spawned background tasks so they aren't GC'd; discard on done.
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._named_hold_poller_task: asyncio.Task[None] | None = None
         self._output_sweeps: dict[str, asyncio.Task[None]] = {}
         self._delivery_notice_thread_ids: set[int] = set()
         # Oversize outputs stay listed; each is announced once, not every sweep.
@@ -1418,6 +1419,10 @@ class DaimonBot(commands.Bot):
         recovery, not abandoned: see `docs/architecture.md`.
         """
         self.draining = True
+        if self._named_hold_poller_task is not None:
+            self._named_hold_poller_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._named_hold_poller_task
         self._stop_write_card_refreshes()
         # Held direct messages are answered now, inside the grace window.
         self.dispatch("drain")
@@ -1597,7 +1602,7 @@ class DaimonBot(commands.Bot):
                         should_stop=lambda: self.draining or self.is_closed(),
                     )
                 )
-                self._spawn(
+                self._named_hold_poller_task = self._spawn(
                     run_named_hold_poller(
                         self.runtime.sessionmaker,
                         self.runtime.turn_deps.fernet,

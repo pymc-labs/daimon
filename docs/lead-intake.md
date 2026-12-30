@@ -1,6 +1,6 @@
 # Lead intake
 
-Lead intake records project enquiries from Gmail or an explicit Discord request to register a lead. The workflow is optional. The `lead-intake` skill classifies messages and prepares a dossier. Reply text stays a labelled draft in the lead's private Discord thread. Daimon does not send email.
+Lead intake records project enquiries from Gmail or an explicit Discord request to register a lead. The `lead-intake` skill classifies messages and prepares a dossier. Reply text stays a labelled draft in the lead's private Discord thread. Daimon does not send email.
 
 ## Operator setup
 
@@ -20,7 +20,7 @@ Set `reconciliation_start` to an explicit timestamp with a timezone. Use the cur
 
 The credentials file holds the Gmail and CRM credentials. Keep them out of chat and the agent's vault. `daimon leads configure` stores them locally without contacting providers; portal and CRM property checks precede processing.
 
-Gmail needs access to profiles, messages and lists, plus modify permission to archive messages. It does not need permission to send email. The CRM needs company, contact and deal access. Create the required unique identity properties before enabling processing. Runtime refuses to write when it cannot verify uniqueness or the configured portal.
+Gmail needs profiles, messages, lists and modify permission to archive messages. It does not need permission to send email. The CRM needs company, contact and deal access. Create the required unique identity properties before enabling processing. Runtime refuses to write when it cannot verify uniqueness or the configured portal.
 
 The policy command can keep selected senders' mail in the inbox, indicate that another tool creates deals, or route a type of enquiry to a different private channel:
 
@@ -126,7 +126,7 @@ Intake sends notices by DM to configured owners. A notice contains no email text
 | A routed enquiry needs review. | Review it in the route's private channel. Make sure Daimon can post there. |
 | Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. The message remains in the inbox while it waits. |
 
-Recipients receive a private link to unread held mail. Failures retry up to five times. After Discord's short duplicate protection window, a crash retry sends again rather than risk silence. Policy operators can list failed deliveries; intake readers, records and health cannot:
+Recipients get a private link to held mail. Stalled sends stop by expiry or before erasure's lock wait ends; unconfirmed live holds retry up to five times. After Discord's duplicate protection window, recovery sends again rather than risk silence. Operators can list failed deliveries; intake readers, records and health cannot:
 
 ```bash
 daimon leads held-issues TENANT_UUID

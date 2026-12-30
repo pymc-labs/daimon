@@ -14,8 +14,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
 
-# The sender times out after 30 seconds; reclaim inside the platform's short
-# nonce deduplication window when a process dies before recording the result.
+# Reclaim inside the platform's short nonce deduplication window when a
+# process dies after an unconfirmed outbound request.
 STALE = timedelta(minutes=2)
 MAX_ATTEMPTS = 5
 REFUSAL_REASONS = frozenset(
@@ -32,6 +32,7 @@ REFUSAL_REASONS = frozenset(
 class Condition(StrEnum):
     DELIVERED = "delivered"
     TEMPORARY_FAILURE = "temporary_failure"
+    UNCONFIRMED_TIMEOUT = "unconfirmed_timeout"
     PERMANENT_FAILURE = "permanent_failure"
     POLICY_BLOCKED = "policy_blocked"
     WORKER_STOPPING = "worker_stopping"
@@ -51,6 +52,7 @@ class Outcome(StrEnum):
 OUTCOME_BY_CONDITION: Final = {
     Condition.DELIVERED: Outcome.SENT,
     Condition.TEMPORARY_FAILURE: Outcome.RETRY,
+    Condition.UNCONFIRMED_TIMEOUT: Outcome.RETRY,
     Condition.PERMANENT_FAILURE: Outcome.REFUSED,
     Condition.POLICY_BLOCKED: Outcome.REFUSED,
     Condition.WORKER_STOPPING: Outcome.GIVE_BACK,
@@ -105,6 +107,10 @@ async def due(
         for tenant_id, digest, recipients, deliveries in rows
         for person in recipients
         if deliveries.get(person, {}).get("state") not in ("sent", "refused")
+        and (
+            deliveries.get(person, {}).get("state") != "sending"
+            or datetime.fromisoformat(deliveries[person]["at"]) <= now - STALE
+        )
     ]
 
 
@@ -125,7 +131,7 @@ async def claim(
                 live_hold(now),
                 LeadNamedHold.tenant_id.in_(live_tenant_ids()),
             )
-            .with_for_update()
+            .with_for_update(skip_locked=True)
         )
         if row is None:
             return None
@@ -214,7 +220,7 @@ def settle_locked(
     attempts = int(previous["attempts"])
     if state == Outcome.RETRY and attempts >= MAX_ATTEMPTS:
         state = OUTCOME_BY_CONDITION[Condition.ATTEMPTS_EXHAUSTED]
-        reason = "Private message did not arrive after five tries"
+        reason = reason or "Private message did not arrive after five tries"
     entry: dict[str, str | int] = {"state": state.value, "at": now.isoformat()}
     if state == Outcome.RETRY:
         entry.update(attempts=attempts, nonce=item.nonce)

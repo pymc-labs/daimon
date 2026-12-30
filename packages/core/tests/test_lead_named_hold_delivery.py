@@ -33,11 +33,22 @@ from daimon.core.stores.lead_named_holds import (
     settle,
 )
 from daimon.testing.discord_surface import OfflineDiscordGateway
-from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_tenant
 from daimon.testing.hang_limit import hang_limit
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+
+
+def _prepare(send):
+    """Adapt a test transport to the production prepare/attempt boundary."""
+
+    async def prepare(tenant, guild, person):
+        async def attempt(url, nonce, permitted):
+            return await send(tenant, guild, person, url, nonce, permitted)
+
+        return attempt
+
+    return prepare
 
 
 def _config() -> IntakeConfig:
@@ -137,7 +148,11 @@ async def test_retry_is_bounded_and_refusal_is_the_operator_issue(
     for attempt in range(5):
         assert (
             await poll_named_holds_once(
-                sessions, fernet, send, clock=lambda: times[0], retry_after=timedelta(seconds=1)
+                sessions,
+                fernet,
+                _prepare(send),
+                clock=lambda: times[0],
+                retry_after=timedelta(seconds=1),
             )
             == 0
         )
@@ -155,7 +170,9 @@ async def test_retry_is_bounded_and_refusal_is_the_operator_issue(
         "Private message did not arrive after five tries",
     )
     assert at == times[0] - timedelta(seconds=2)
-    assert await poll_named_holds_once(sessions, fernet, send, clock=lambda: times[0]) == 0
+    assert (
+        await poll_named_holds_once(sessions, fernet, _prepare(send), clock=lambda: times[0]) == 0
+    )
     assert len(calls) == 5
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
@@ -199,7 +216,10 @@ async def test_crash_after_accepted_send_reuses_nonce_within_window_and_retries_
     start = datetime.now(UTC)
     elapsed = [0.0]
     gateway = OfflineDiscordGateway(
-        evidence_id="held-mail", channel_id=108, clock=lambda: elapsed[0]
+        evidence_id="held-mail",
+        channel_id=108,
+        clock=lambda: elapsed[0],
+        nonce_window_s=OfflineDiscordGateway.NONCE_WINDOW_S,
     )
     client = discord.Client(intents=discord.Intents.none())
     client._connection.http = cast(Any, gateway)  # pyright: ignore[reportPrivateUsage]
@@ -211,18 +231,17 @@ async def test_crash_after_accepted_send_reuses_nonce_within_window_and_retries_
     notifier = discord_named_hold_notifier(open_dm, lambda: False, {})
     accepted, release = asyncio.Event(), asyncio.Event()
 
-    async def die_after_accept(
-        tenant_id: object,
-        guild: str,
-        person: str,
-        url: str,
-        nonce: str,
-        permitted: Callable[[], bool],
-    ) -> tuple[Outcome, str | None]:
-        result = await notifier(tenant_id, guild, person, url, nonce, permitted)
-        accepted.set()
-        await release.wait()
-        return result
+    async def die_after_accept(tenant_id: object, guild: str, person: str):
+        prepared = await notifier(tenant_id, guild, person)
+        assert callable(prepared)
+
+        async def attempt(url: str, nonce: str, permitted: Callable[[], bool]):
+            result = await prepared(url, nonce, permitted)
+            accepted.set()
+            await release.wait()
+            return result
+
+        return attempt
 
     first = asyncio.create_task(
         poll_named_holds_once(
@@ -248,127 +267,104 @@ async def test_crash_after_accepted_send_reuses_nonce_within_window_and_retries_
     assert await issues(sessions, tenant.id) == []
 
 
-async def test_two_pollers_send_only_once_while_a_delivery_is_in_flight(
+async def test_second_poller_finishes_another_hold_while_first_is_in_flight(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
-    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
-    async with sessions() as session, session.begin():
-        tenant = await make_tenant(session)
-        await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
-    fernet = build_multifernet((Fernet.generate_key().decode(),))
-    store = IntakeStore(sessions, fernet, tenant.id)
+    sessions, _tenant, fernet, store, _source = await _held(db_nullpool_engine, "hold-worker-1")
     config = _config()
-    await store.configure(config, {"hubspot_access_token": "synthetic"})
-    source = LeadSource(
-        kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="hold-6"
+    await store.capture_named_hold(
+        config,
+        LeadSource(
+            kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="hold-worker-2"
+        ),
+        "legal",
+        ("9",),
     )
-    await store.capture_named_hold(config, source, "legal", ("8",))
     entered, finish = asyncio.Event(), asyncio.Event()
     sends: list[str] = []
 
     async def send(
         _tenant: object,
         _guild: str,
-        _person: str,
+        person: str,
         _url: str,
-        nonce: str,
+        _nonce: str,
         permitted: Callable[[], bool],
     ) -> tuple[Outcome, str | None]:
-        sends.append(nonce)
-        entered.set()
-        await finish.wait()
         assert permitted()
+        sends.append(person)
+        if person == "8":
+            entered.set()
+            await finish.wait()
         return Outcome.SENT, None
 
     now = datetime.now(UTC)
-    first = asyncio.create_task(poll_named_holds_once(sessions, fernet, send, clock=lambda: now))
-    second: asyncio.Task[int] | None = None
+    first = asyncio.create_task(
+        poll_named_holds_once(sessions, fernet, _prepare(send), clock=lambda: now)
+    )
     try:
         async with hang_limit("first delivery reaches the platform"):
             await entered.wait()
-        second = asyncio.create_task(
-            poll_named_holds_once(sessions, fernet, send, clock=lambda: now)
-        )
-        assert len(sends) == 1
+            second = asyncio.create_task(
+                poll_named_holds_once(sessions, fernet, _prepare(send), clock=lambda: now)
+            )
+            assert await second == 1
+        assert sends == ["8", "9"]
     finally:
         finish.set()
-    async with hang_limit("first delivery settles"):
-        assert await first == 1
-        assert second is not None and await second == 0
-    assert await poll_named_holds_once(sessions, fernet, send, clock=lambda: now) == 0
-    assert len(sends) == 1
+    assert await first == 1
+    assert await poll_named_holds_once(sessions, fernet, _prepare(send), clock=lambda: now) == 0
+    assert sends == ["8", "9"]
 
 
 @pytest.mark.parametrize("last_recipient", [False, True])
-async def test_erasure_waits_for_a_private_channel_open_and_send(
+async def test_account_erasure_completes_while_private_channel_opens(
     db_nullpool_engine: AsyncEngine, db_clean: None, last_recipient: bool
 ) -> None:
+    from daimon.core.purge import purge_account
+    from daimon.testing.factories import make_account, make_platform_principal
+
     recipients = ("8",) if last_recipient else ("8", "9")
     sessions, tenant, fernet, store, source = await _held(
         db_nullpool_engine, "hold-erase", recipients
     )
+    async with sessions() as session, session.begin():
+        account = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, platform="discord", external_id="8", tenant=tenant, account=account
+        )
     entered, finish = asyncio.Event(), asyncio.Event()
-    erase_started = asyncio.Event()
-    eraser_pid: list[int] = []
-    stop = [False]
-    order: list[str] = []
+    sends: list[int] = []
 
-    async def open_dm(_guild: int, _user: int) -> Any:
-        entered.set()
-        await finish.wait()
+    async def open_dm(_guild: int, user: int) -> Any:
+        if user == 8:
+            entered.set()
+            await finish.wait()
 
         class Channel:
             async def send(self, **_: object) -> None:
-                order.append("sent")
-                stop[0] = True
+                sends.append(user)
 
         return Channel()
 
-    notifier = discord_named_hold_notifier(open_dm, lambda: False, {})
-    now = datetime.now(UTC)
     worker = asyncio.create_task(
         poll_named_holds_once(
-            sessions, fernet, notifier, clock=lambda: now, should_stop=lambda: stop[0]
+            sessions,
+            fernet,
+            discord_named_hold_notifier(open_dm, lambda: False, {}),
+            should_stop=lambda: bool(sends),
         )
     )
     async with hang_limit("private channel opening"):
         await entered.wait()
-
-    async def erase() -> None:
-        async with sessions() as session, session.begin():
-            pid = await session.scalar(text("SELECT pg_backend_pid()"))
-            assert pid is not None
-            eraser_pid.append(pid)
-            erase_started.set()
-            assert await erase_named_holds_for_user(session, tenant.id, "8") == 1
-        order.append("erased")
-
-    erasure = asyncio.create_task(erase())
-    await erase_started.wait()
-
-    async def blocked_on_send() -> bool:
-        async with sessions() as watcher:
-            return bool(
-                await watcher.scalar(
-                    text("SELECT cardinality(pg_blocking_pids(:pid)) > 0"),
-                    {"pid": eraser_pid[0]},
-                )
-            )
-
-    try:
-        assert await eventually(blocked_on_send), "erasure waits on the send's row lock"
-    finally:
-        finish.set()
-    async with hang_limit("send and erasure serialize"):
-        assert await worker == 1
-        await erasure
-    assert order == ["sent", "erased"]
-    assert await claim(sessions, tenant.id, store.digest_of(source), "8", now) is None
+        await purge_account(doors=(), confirmation=None, sm=sessions, account_id=account.id)
+    finish.set()
+    assert await worker == (0 if last_recipient else 1)
+    assert sends == ([] if last_recipient else [9])
+    assert await claim(sessions, tenant.id, store.digest_of(source), "8", datetime.now(UTC)) is None
     if last_recipient:
         async with sessions() as session:
             assert await session.scalar(select(LeadNamedHold)) is None
-    else:
-        assert await due(sessions, now) == [(tenant.id, store.digest_of(source), "9")]
 
 
 async def test_expiry_during_private_channel_open_prevents_outbound_request(
@@ -400,6 +396,108 @@ async def test_expiry_during_private_channel_open_prevents_outbound_request(
     finish.set()
     assert await worker == 0
     assert sends == []
+
+
+async def test_private_channel_timeout_is_a_bounded_retry(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions, tenant, fernet, _store, _source = await _held(db_nullpool_engine, "hold-open-timeout")
+
+    async def open_dm(_guild: int, _user: int) -> Any:
+        raise TimeoutError("synthetic transport timeout")
+
+    assert (
+        await poll_named_holds_once(
+            sessions, fernet, discord_named_hold_notifier(open_dm, lambda: False, {})
+        )
+        == 0
+    )
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None
+        assert row.deliveries["8"]["state"] == "retry"
+        assert row.deliveries["8"]["attempts"] == 1
+    assert await issues(sessions, tenant.id) == []
+
+
+async def test_account_erasure_completes_when_send_hits_its_lock_budget(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    from daimon.core.purge import purge_account
+    from daimon.testing.factories import make_account, make_platform_principal
+    from daimon.testing.stopped_clock import stopped_clock
+
+    sessions, tenant, fernet, _store, _source = await _held(db_nullpool_engine, "hold-send-purge")
+    async with sessions() as session, session.begin():
+        account = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, platform="discord", external_id="8", tenant=tenant, account=account
+        )
+    gateway = OfflineDiscordGateway(evidence_id="purge", channel_id=108, clock=lambda: 0.0)
+    client = discord.Client(intents=discord.Intents.none())
+    client._connection.http = cast(Any, gateway)  # pyright: ignore[reportPrivateUsage]
+    channel = discord.PartialMessageable(state=client._connection, id=108)  # pyright: ignore[reportPrivateUsage]
+
+    async def open_dm(_guild: int, _user: int) -> discord.abc.Messageable:
+        return channel
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    gateway.pause_next_send(entered, release)
+    with stopped_clock() as stopped:
+        worker = asyncio.create_task(
+            poll_named_holds_once(
+                sessions, fernet, discord_named_hold_notifier(open_dm, lambda: False, {})
+            )
+        )
+        async with hang_limit("outbound attempt reaches transport"):
+            await entered.wait()
+        erasure = asyncio.create_task(
+            purge_account(doors=(), confirmation=None, sm=sessions, account_id=account.id)
+        )
+        await stopped.advance(3)
+        async with hang_limit("erasure completes inside its real lock timeout"):
+            assert await worker == 0
+            await erasure
+    assert gateway.events == []
+
+
+async def test_expiry_during_rate_limited_transport_sends_no_link(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    from daimon.testing.stopped_clock import stopped_clock
+
+    sessions, _tenant, fernet, _store, _source = await _held(db_nullpool_engine, "hold-rate-limit")
+    start = datetime.now(UTC)
+    async with sessions() as session, session.begin():
+        row = await session.scalar(select(LeadNamedHold).with_for_update())
+        assert row is not None
+        row.expires_at = start + timedelta(seconds=1)
+    now = [start]
+    gateway = OfflineDiscordGateway(evidence_id="expiry", channel_id=108, clock=lambda: 0.0)
+    client = discord.Client(intents=discord.Intents.none())
+    client._connection.http = cast(Any, gateway)  # pyright: ignore[reportPrivateUsage]
+    channel = discord.PartialMessageable(state=client._connection, id=108)  # pyright: ignore[reportPrivateUsage]
+
+    async def open_dm(_guild: int, _user: int) -> discord.abc.Messageable:
+        return channel
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    gateway.pause_next_send(entered, release)
+    with stopped_clock() as stopped:
+        worker = asyncio.create_task(
+            poll_named_holds_once(
+                sessions,
+                fernet,
+                discord_named_hold_notifier(open_dm, lambda: False, {}),
+                clock=lambda: now[0],
+            )
+        )
+        async with hang_limit("rate-limited outbound attempt"):
+            await entered.wait()
+        now[0] += timedelta(seconds=2)
+        await stopped.advance(2)
+        assert await worker == 0
+    assert gateway.events == []
 
 
 async def test_exhausted_stale_claim_refuses_once_under_two_workers(
@@ -453,7 +551,7 @@ async def test_stopping_worker_gives_back_claim_without_wait_or_attempt(
         await poll_named_holds_once(
             sessions,
             fernet,
-            stopping_send,
+            _prepare(stopping_send),
             clock=lambda: now,
             retry_after=timedelta(hours=1),
             should_stop=lambda: stop[0],
@@ -474,6 +572,7 @@ def test_every_delivery_condition_has_one_outcome() -> None:
     assert OUTCOME_BY_CONDITION == {
         Condition.DELIVERED: Outcome.SENT,
         Condition.TEMPORARY_FAILURE: Outcome.RETRY,
+        Condition.UNCONFIRMED_TIMEOUT: Outcome.RETRY,
         Condition.PERMANENT_FAILURE: Outcome.REFUSED,
         Condition.POLICY_BLOCKED: Outcome.REFUSED,
         Condition.WORKER_STOPPING: Outcome.GIVE_BACK,
@@ -580,7 +679,7 @@ async def test_stopping_worker_does_not_claim_rest_of_batch(
     now = datetime.now(UTC)
     assert (
         await poll_named_holds_once(
-            sessions, fernet, send, clock=lambda: now, should_stop=lambda: stop[0]
+            sessions, fernet, _prepare(send), clock=lambda: now, should_stop=lambda: stop[0]
         )
         == 0
     )
@@ -648,7 +747,7 @@ async def test_stopped_poller_exits_before_a_long_interval(
         await run_named_hold_poller(
             sessions,
             build_multifernet((Fernet.generate_key().decode(),)),
-            send,
+            _prepare(send),
             should_stop=should_stop,
             interval_s=3600,
         )

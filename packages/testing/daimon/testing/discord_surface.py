@@ -6,6 +6,7 @@ connection, credential reads, provider extraction or headless return is involved
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import json
 import time
@@ -139,17 +140,30 @@ class OfflineDiscordGateway:
     # exercise both sides; they do not assert the live service's exact duration.
     NONCE_WINDOW_S = 180.0
 
-    def __init__(self, *, evidence_id: str, channel_id: int, clock: Callable[[], float]) -> None:
+    def __init__(
+        self,
+        *,
+        evidence_id: str,
+        channel_id: int,
+        clock: Callable[[], float],
+        nonce_window_s: float | None = None,
+    ) -> None:
         self.evidence_id = evidence_id
         self.channel_id = channel_id
         self.clock = clock
+        self.nonce_window_s = nonce_window_s
         self.events: list[DiscordPostEvent] = []
         self._messages: dict[int, dict[str, Any]] = {}
         self._orders: dict[int, int] = {}
         self._next_id = next(_MESSAGE_IDS)
         self._file_bytes: dict[str, bytes] = {}
         self._failures: dict[str, Exception] = {}
-        self._nonces: dict[str, tuple[int, float]] = {}
+        self._nonces: dict[tuple[int, str], tuple[int, float]] = {}
+        self._next_send_pause: tuple[asyncio.Event, asyncio.Event] | None = None
+
+    def pause_next_send(self, entered: asyncio.Event, release: asyncio.Event) -> None:
+        """Pause at the network edge, before the server accepts the request."""
+        self._next_send_pause = (entered, release)
 
     def fail_next(self, operation: Literal["send", "edit", "delete"], error: Exception) -> None:
         self._failures[operation] = error
@@ -219,12 +233,18 @@ class OfflineDiscordGateway:
         return request, result
 
     async def send_message(self, channel_id: int, *, params: MultipartParameters) -> MessagePayload:
+        if self._next_send_pause is not None:
+            entered, release = self._next_send_pause
+            self._next_send_pause = None
+            entered.set()
+            await release.wait()
         self._check(channel_id, "send")
         request, response_fields = self._request(params)
         nonce = request.get("nonce") if request.get("enforce_nonce") is True else None
-        if nonce is not None:
-            previous = self._nonces.get(str(nonce))
-            if previous is not None and self.clock() - previous[1] < self.NONCE_WINDOW_S:
+        key = (channel_id, str(nonce)) if nonce is not None else None
+        if key is not None and self.nonce_window_s is not None:
+            previous = self._nonces.get(key)
+            if previous is not None and self.clock() - previous[1] < self.nonce_window_s:
                 return cast("MessagePayload", json.loads(json.dumps(self._messages[previous[0]])))
         message_id = self._next_id
         self._next_id += 100
@@ -253,8 +273,8 @@ class OfflineDiscordGateway:
         }
         payload["content"] = payload.get("content") or ""
         self._messages[message_id] = payload
-        if nonce is not None:
-            self._nonces[str(nonce)] = (message_id, self.clock())
+        if key is not None and self.nonce_window_s is not None:
+            self._nonces[key] = (message_id, self.clock())
         self._orders[message_id] = len(self._orders)
         self._record("send", message_id, request)
         return cast("MessagePayload", json.loads(json.dumps(payload)))

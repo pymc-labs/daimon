@@ -91,6 +91,13 @@ async def test_a_lead_notice_retries_an_unverified_404(
     assert await send(_notice(channel="2"), "400") == outcome
 
 
+async def _send_hold(prepare, tenant, guild, recipient, url, nonce, permitted):
+    result = await prepare(tenant, guild, recipient)
+    if callable(result):
+        return await result(url, nonce, permitted)
+    return result
+
+
 async def test_named_hold_card_has_only_fixed_words_and_a_link_with_stable_nonce() -> None:
     dm = MagicMock(send=AsyncMock())
     opened: list[tuple[int, int]] = []
@@ -101,7 +108,10 @@ async def test_named_hold_card_has_only_fixed_words_and_a_link_with_stable_nonce
 
     send = discord_named_hold_notifier(open_dm, lambda: False, {})
     link = "https://mail.google.com/mail/u/owner@example.test/#all/private-1"
-    assert await send(uuid.uuid4(), "1", "400", link, "1234", lambda: True) == ("sent", None)
+    assert await _send_hold(send, uuid.uuid4(), "1", "400", link, "1234", lambda: True) == (
+        "sent",
+        None,
+    )
     assert opened == [(1, 400)]
     kwargs = dm.send.await_args.kwargs
     components = kwargs["view"].to_components()
@@ -117,8 +127,8 @@ async def test_named_hold_card_has_only_fixed_words_and_a_link_with_stable_nonce
 async def test_named_hold_permanent_delivery_errors_are_refused(code: int) -> None:
     error = discord.NotFound(MagicMock(status=404, reason="Not Found"), {"code": code})
     send = discord_named_hold_notifier(AsyncMock(side_effect=error), lambda: False, {})
-    assert await send(
-        uuid.uuid4(), "1", "400", "https://mail.example.test/x", "123", lambda: True
+    assert await _send_hold(
+        send, uuid.uuid4(), "1", "400", "https://mail.example.test/x", "123", lambda: True
     ) == (
         "refused",
         "Discord could not deliver a private message",
@@ -130,11 +140,23 @@ async def test_named_hold_transient_errors_retry_and_disabled_delivery_refuses()
     send = discord_named_hold_notifier(AsyncMock(side_effect=error), lambda: False, {})
     tenant = uuid.uuid4()
     link = "https://mail.example.test/x"
-    assert await send(tenant, "1", "400", link, "123", lambda: True) == ("retry", None)
-    assert await discord_named_hold_notifier(AsyncMock(), lambda: True, {})(
-        tenant, "1", "400", link, "123", lambda: True
+    assert await _send_hold(send, tenant, "1", "400", link, "123", lambda: True) == ("retry", None)
+    assert await _send_hold(
+        discord_named_hold_notifier(AsyncMock(), lambda: True, {}),
+        tenant,
+        "1",
+        "400",
+        link,
+        "123",
+        lambda: True,
     ) == ("give_back", None)
     blocked = {tenant: DirectMessagePolicy(mode="disabled")}
-    assert await discord_named_hold_notifier(AsyncMock(), lambda: False, blocked)(
-        tenant, "1", "400", link, "123", lambda: True
+    assert await _send_hold(
+        discord_named_hold_notifier(AsyncMock(), lambda: False, blocked),
+        tenant,
+        "1",
+        "400",
+        link,
+        "123",
+        lambda: True,
     ) == ("refused", "Private message blocked by delivery policy")

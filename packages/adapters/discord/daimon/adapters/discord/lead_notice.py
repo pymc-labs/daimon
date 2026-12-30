@@ -11,7 +11,7 @@ from daimon.adapters.discord.card import card_rows, card_view
 from daimon.core.config import DirectMessagePolicy, env_admits
 from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.lead_intake_notices import LeadNotice, SendNotice
-from daimon.core.lead_named_hold_notices import Send as SendNamedHold
+from daimon.core.lead_named_hold_notices import Attempt, Prepare
 from daimon.core.stores.lead_intake_notices import Outcome
 from daimon.core.stores.lead_named_holds import (
     OUTCOME_BY_CONDITION,
@@ -92,54 +92,22 @@ def discord_named_hold_notifier(
     open_dm: OpenDm,
     is_closed: Callable[[], bool],
     policies: Mapping[uuid.UUID, DirectMessagePolicy],
-) -> SendNamedHold:
+) -> Prepare:
     """Send the fixed link-only card to a captured recipient in a private message."""
 
-    async def send(
+    async def prepare(
         tenant_id: uuid.UUID,
         guild_id: str,
         recipient: str,
-        url: str,
-        nonce: str,
-        may_send: Callable[[], bool],
-    ) -> tuple[HoldOutcome, str | None]:
+    ) -> Attempt | tuple[HoldOutcome, str | None]:
         if is_closed():
             return OUTCOME_BY_CONDITION[Condition.WORKER_STOPPING], None
-        if not may_send():
-            return OUTCOME_BY_CONDITION[Condition.NO_LONGER_ELIGIBLE], None
         if not env_admits(policies, tenant_id, recipient):
             return OUTCOME_BY_CONDITION[
                 Condition.POLICY_BLOCKED
             ], "Private message blocked by delivery policy"
         try:
             dm = await open_dm(int(guild_id), int(recipient))
-            # Opening a private channel can wait while retention expires.
-            # The caller holds the hold row lock; erasure cannot pass this send.
-            if is_closed():
-                return OUTCOME_BY_CONDITION[Condition.WORKER_STOPPING], None
-            if not may_send():
-                return OUTCOME_BY_CONDITION[Condition.NO_LONGER_ELIGIBLE], None
-            if not env_admits(policies, tenant_id, recipient):
-                return (
-                    OUTCOME_BY_CONDITION[Condition.POLICY_BLOCKED],
-                    "Private message blocked by delivery policy",
-                )
-            await dm.send(
-                view=card_view(
-                    "A mail in the shared inbox needs you.\n"
-                    "Open it in Gmail and act on it; Daimon leaves it unread.",
-                    controls=card_rows(
-                        [
-                            discord.ui.Button[discord.ui.LayoutView](
-                                label="Open it in Gmail", url=url
-                            )
-                        ]
-                    ),
-                ),
-                allowed_mentions=discord.AllowedMentions.none(),
-                nonce=nonce,
-            )
-            return OUTCOME_BY_CONDITION[Condition.DELIVERED], None
         except discord.HTTPException as exc:
             if _permanent_delivery_refusal(exc):
                 return OUTCOME_BY_CONDITION[
@@ -149,4 +117,46 @@ def discord_named_hold_notifier(
         except (LookupError, ValueError):
             return OUTCOME_BY_CONDITION[Condition.PERMANENT_FAILURE], "Recipient is unavailable"
 
-    return send
+        async def attempt(
+            url: str, nonce: str, may_send: Callable[[], bool]
+        ) -> tuple[HoldOutcome, str | None]:
+            if is_closed():
+                return OUTCOME_BY_CONDITION[Condition.WORKER_STOPPING], None
+            if not may_send():
+                return OUTCOME_BY_CONDITION[Condition.NO_LONGER_ELIGIBLE], None
+            if not env_admits(policies, tenant_id, recipient):
+                return (
+                    OUTCOME_BY_CONDITION[Condition.POLICY_BLOCKED],
+                    "Private message blocked by delivery policy",
+                )
+            try:
+                await dm.send(
+                    view=card_view(
+                        "A mail in the shared inbox needs you.\n"
+                        "Open it in Gmail and act on it; Daimon leaves it unread.",
+                        controls=card_rows(
+                            [
+                                discord.ui.Button[discord.ui.LayoutView](
+                                    label="Open it in Gmail", url=url
+                                )
+                            ]
+                        ),
+                    ),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                    nonce=nonce,
+                )
+                return OUTCOME_BY_CONDITION[Condition.DELIVERED], None
+            except discord.HTTPException as exc:
+                if _permanent_delivery_refusal(exc):
+                    return OUTCOME_BY_CONDITION[
+                        Condition.PERMANENT_FAILURE
+                    ], "Discord could not deliver a private message"
+                return OUTCOME_BY_CONDITION[Condition.TEMPORARY_FAILURE], None
+            except discord.RateLimited:
+                return OUTCOME_BY_CONDITION[Condition.TEMPORARY_FAILURE], None
+            except (LookupError, ValueError):
+                return OUTCOME_BY_CONDITION[Condition.PERMANENT_FAILURE], "Recipient is unavailable"
+
+        return attempt
+
+    return prepare
