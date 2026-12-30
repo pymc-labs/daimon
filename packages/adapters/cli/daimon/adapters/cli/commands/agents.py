@@ -58,6 +58,7 @@ from daimon.core.agent_servers import server_url
 from daimon.core.authz import Subject
 from daimon.core.backend_check import (
     ACCEPTABLE_KINDS,
+    CHECK_SECTION_TITLES,
     SECTIONS,
     CheckContext,
     CheckIdentity,
@@ -1096,8 +1097,8 @@ def agents_backend_set_command(
 
 
 CHECK_LIMIT_NOTE = (
-    "This check does not find rules written inline in the product. "
-    "Rehearse on staging and check the first job fires."
+    "This check may miss other rules that affect a job. "
+    "Rehearse on staging and watch the first jobs run."
 )
 
 
@@ -1158,9 +1159,9 @@ def agents_backend_check_command(
     try:
         target = BackendConfig.model_validate({"backend": to}).backend
     except ValidationError as exc:
-        raise typer.BadParameter("Choose a backend supported by this deployment.") from exc
+        raise typer.BadParameter("Choose a model provider available here.") from exc
     if target is None:
-        raise typer.BadParameter("--to needs a backend.")
+        raise typer.BadParameter("--to needs a model provider.")
     console = Console(highlight=False)
 
     async def perform_check() -> None:
@@ -1239,7 +1240,7 @@ def agents_backend_check_command(
                 signed_error = None
                 if target != DEFAULT_BACKEND:
                     if actual is None:
-                        signed_error = "Agent record is unreadable."
+                        signed_error = "The agent's saved information could not be read."
                     else:
                         try:
                             if planned is not None:
@@ -1279,7 +1280,7 @@ def agents_backend_check_command(
             chosen = set(accept or ())
             if invalid := chosen - ACCEPTABLE_KINDS:
                 raise typer.BadParameter(
-                    "--accept must name an acceptable broken kind in this check: "
+                    "--accept must name one of these broken kinds that can be accepted: "
                     + ", ".join(sorted(invalid))
                 )
             items = accepted_items(items, chosen)
@@ -1288,8 +1289,9 @@ def agents_backend_check_command(
                 for section in SECTIONS
             }
             notes = (
-                "Run backend set --dry-run to see capture losses; rehearse listed work on staging.",
-                "Skill uploads are checked separately.",
+                "Run backend set --dry-run to see what the switch would remove; "
+                "rehearse listed work on staging.",
+                "Check skill uploads separately before switching.",
                 CHECK_LIMIT_NOTE,
             )
             if as_json:
@@ -1314,7 +1316,7 @@ def agents_backend_check_command(
                 )
             else:
                 for section in SECTIONS:
-                    console.print(f"{section.name.replace('_', ' ').title()}:", markup=False)
+                    console.print(f"{CHECK_SECTION_TITLES[section.name]}:", markup=False)
                     for item in items:
                         if item.section == section.name:
                             console.print(
@@ -1362,7 +1364,7 @@ def agents_backend_check_command(
                 )
             else:
                 for section in SECTIONS:
-                    console.print(f"{section.name.replace('_', ' ').title()}:", markup=False)
+                    console.print(f"{CHECK_SECTION_TITLES[section.name]}:", markup=False)
                     for item in rows:
                         if item.section == section.name:
                             console.print(f"unknown: read {item.ref}: {item.reason}", markup=False)

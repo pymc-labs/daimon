@@ -6,7 +6,6 @@ produce a break; an incomplete or unreadable read produces unknown.
 
 from __future__ import annotations
 
-import re
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -96,7 +95,7 @@ from mux.contracts.config import (
 from mux.contracts.ids import Provider
 from mux.errors import InvalidConfig, UnsupportedCapability
 from pydantic import ValidationError
-from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 Word = Literal["listed", "changes", "breaks", "unknown"]
@@ -136,6 +135,23 @@ SECTIONS: tuple[Section, ...] = (
     Section("claimed_work", "claimed-work lister", None),
     Section("running_replies", "replies still running", "current_lease"),
 )
+CHECK_SECTION_TITLES = {
+    "target": "Target",
+    "backend": "Current model provider",
+    "storage": "Where conversations are kept",
+    "jobs": "Jobs",
+    "private_job_creation": "New private jobs",
+    "opt_ins": "Sandbox settings",
+    "pins_and_picks": "Saved room and conversation choices",
+    "pending_wakes": "Work waiting to resume",
+    "watches": "Watches",
+    "workflow_steps": "Workflow steps",
+    "signed_servers": "Signed connections",
+    "shared_conversations": "Shared conversations",
+    "conversations": "Conversations",
+    "claimed_work": "Work already running",
+    "running_replies": "Replies still running",
+}
 
 
 @dataclass(frozen=True)
@@ -256,17 +272,24 @@ async def job_admission_facts(
     """
     subject = routine_subject(routine)
     if routine_uses_dm_fire(subject):
-        return JobAdmissionFacts(None, None, None, "Fresh DM scope cannot be read from this job.")
+        return JobAdmissionFacts(
+            None,
+            None,
+            None,
+            "This job starts a new private conversation; its choice cannot be read here.",
+        )
     thread_id = routine_thread_id(subject, platform=platform)
     if thread_id is not None and await has_thread_kept_state(
         session, tenant_id=tenant_id, platform=platform, thread_id=thread_id
     ):
-        return JobAdmissionFacts(None, None, None, "Thread has kept state; rehearse on staging.")
+        return JobAdmissionFacts(
+            None, None, None, "This thread has saved conversation information; rehearse on staging."
+        )
     route = await routine_fire_resolution(
         session, subject, platform=platform, home=subject.home_channel_id
     )
     if context.settings is None or context.anthropic is None or context.sessionmaker is None:
-        return JobAdmissionFacts(None, None, None, "Admission inputs could not be read.")
+        return JobAdmissionFacts(None, None, None, "How this job will start could not be read.")
     admitted = await read_job_admitted_agent(
         context,
         tenant_id=tenant_id,
@@ -274,7 +297,7 @@ async def job_admission_facts(
         admitted_by_name=admitted_by_name,
     )
     if admitted.source is None:
-        return JobAdmissionFacts(None, None, None, "Admitted agent source could not be read.")
+        return JobAdmissionFacts(None, None, None, "The agent this job will use could not be read.")
     own_id = admitted.source.ref.id
     place = channel_ref(tenant_id, platform, routine_scope_channel(subject))
     pin, _ = await admission_channel_pin(
@@ -283,7 +306,9 @@ async def job_admission_facts(
     if pin is not None:
         return JobAdmissionFacts(pin.backend, own_id, pin, routed_provider=route.provider)
     if not context.settings.turn.channel_backends:
-        return JobAdmissionFacts(None, own_id, None, "Backend selection is off for this place.")
+        return JobAdmissionFacts(
+            None, own_id, None, "Choosing a model provider per place is switched off here."
+        )
     decided = await decide_turn_backend(
         session,
         place,
@@ -298,7 +323,7 @@ async def job_admission_facts(
         selection = decided.selection
     else:
         return JobAdmissionFacts(
-            None, own_id, None, "The default profile could not be read from a saved choice."
+            None, own_id, None, "The default model choice could not be read from saved settings."
         )
     return JobAdmissionFacts(selection.backend, own_id, selection, routed_provider=route.provider)
 
@@ -310,7 +335,15 @@ def row(section: str, kind: str, ref: str, word: Word, reason: str) -> CheckItem
 def complete_rows(section: str, rows: list[CheckItem], *, complete: bool) -> list[CheckItem]:
     """One rule for every reader: absence is printed only after a complete read."""
     if not complete:
-        return [row(section, "read", section, "unknown", "Read was incomplete; run again.")]
+        return [
+            row(
+                section,
+                "read",
+                section,
+                "unknown",
+                "Some saved information could not be read; run again.",
+            )
+        ]
     elif not rows:
         rows.append(row(section, "read", section, "listed", "None."))
     return rows
@@ -320,20 +353,14 @@ def unreadable_rows(
     error: Exception, *, completed: frozenset[str] = frozenset()
 ) -> list[CheckItem]:
     """An interrupted read cannot certify sections it has not completed."""
-    source = "a reader"
-    if isinstance(error, DBAPIError):
-        source = "a database query"
-        match = re.search(r'\b(?:FROM|JOIN)\s+"?([a-z_][a-z_0-9]*)', error.statement or "", re.I)
-        if match is not None:
-            source = match.group(1)
     return [
         row(
             section.name,
             "read",
             section.name,
             "unknown",
-            f"Could not read {source} ({type(error).__name__}); "
-            f"{section.name} is unconfirmed. Run again.",
+            f"Could not read saved information for {CHECK_SECTION_TITLES[section.name].lower()}; "
+            "this part of the check is unconfirmed. Run again.",
         )
         for section in SECTIONS
         if section.name not in completed
@@ -369,14 +396,34 @@ async def read_backend_inventory(
 
 def target_rows(context: CheckContext, target: Provider) -> list[CheckItem]:
     if context.target_refusal is not None:
-        return [row("target", "target", target, "breaks", context.target_refusal)]
+        return [
+            row(
+                "target",
+                "target",
+                target,
+                "breaks",
+                f"The proposed model provider change was refused ({context.target_refusal}).",
+            )
+        ]
     if context.planned is None:
-        return [row("target", "target", target, "unknown", "Target row is unreadable.")]
+        return [
+            row("target", "target", target, "unknown", "The proposed settings could not be read.")
+        ]
     if context.current is not None and context.planned == context.current:
-        return [row("target", "target", target, "listed", "Target row read; rehearse on staging.")]
+        return [
+            row(
+                "target", "target", target, "listed", "Proposed settings read; rehearse on staging."
+            )
+        ]
     if context.planned.previous_local != (context.current.local if context.current else None):
-        return [row("target", "target", target, "unknown", "Agent setting changed while reading.")]
-    return [row("target", "target", target, "listed", "Target row read; rehearse on staging.")]
+        return [
+            row(
+                "target", "target", target, "unknown", "The agent's settings changed while reading."
+            )
+        ]
+    return [
+        row("target", "target", target, "listed", "Proposed settings read; rehearse on staging.")
+    ]
 
 
 def accepted_items(items: list[CheckItem], accepted: set[str]) -> list[CheckItem]:
@@ -419,10 +466,10 @@ async def check_backend(
             "revision",
             identity.routing_name,
             "listed",
-            f"Revision {context.current.local if context.current else 0}; "
-            f"provider {current_provider}; settings "
+            f"Saved settings version {context.current.local if context.current else 0}; "
+            f"model provider {current_provider}; settings "
             f"{context.current.model_dump(mode='json') if context.current else {}}."
-            + (" Already on this provider." if target == current_provider else ""),
+            + (" Already on this model provider." if target == current_provider else ""),
         )
     )
     if proposed is not None and target != current_provider:
@@ -432,8 +479,8 @@ async def check_backend(
                 "provider_storage",
                 identity.routing_name,
                 "changes",
-                f"{target} keeps each conversation at that provider; "
-                f"current provider {current_provider}.",
+                f"{target} keeps each conversation on its service; "
+                f"current model provider {current_provider}.",
             )
         )
     elif proposed is None and target != current_provider:
@@ -443,7 +490,7 @@ async def check_backend(
                 "provider_storage",
                 identity.routing_name,
                 "listed",
-                "Not computed: the target is refused.",
+                "Not checked because the target was refused.",
             )
         )
 
@@ -473,8 +520,8 @@ async def check_backend(
                     "routine",
                     str(routine.id),
                     "listed",
-                    f"{routine.name}; {place}; routine_destination_parent_unknown; "
-                    "provider not computed because this destination is refused today.",
+                    f"{routine.name}; {place}; the destination room could not be found. "
+                    "This job is already refused; its model provider was not checked.",
                 )
             )
             continue
@@ -494,8 +541,8 @@ async def check_backend(
                         "routine",
                         str(routine.id),
                         "listed",
-                        f"{routine.name}; {place}; provider now {before}; "
-                        "not computed: the target is refused.",
+                        f"{routine.name}; {place}; model provider now {before}; "
+                        "the proposed choice was not checked because the target was refused.",
                     )
                 )
                 continue
@@ -513,14 +560,14 @@ async def check_backend(
                         tenant_id=tenant_id,
                         platform=workspace.platform,
                     )
-        except (ValueError, KeyError, AgentBackendRefused, BackendUnsupported) as error:
+        except (ValueError, KeyError, AgentBackendRefused, BackendUnsupported):
             jobs.append(
                 row(
                     "jobs",
                     "routine",
                     str(routine.id),
                     "unknown",
-                    f"{place}: admission could not be read ({type(error).__name__}).",
+                    f"{place}: whether this job's run will start could not be read.",
                 )
             )
             continue
@@ -531,14 +578,16 @@ async def check_backend(
                     "private_job" if not saved_private_allowed else "routine",
                     str(routine.id),
                     "breaks" if not saved_private_allowed else "listed",
-                    f"private_job_save_allowed: {routine.name}; {place}; provider now {before}; "
-                    "the fresh DM scope is not predicted.",
+                    f"{routine.name}; {place}; model provider now {before}; "
+                    "this job starts a new private conversation whose choice is not shown here.",
                 )
             )
             continue
         assert admission_facts is not None
         if admission_facts.unreadable is not None:
-            if admission_facts.unreadable.startswith("Thread has kept state"):
+            if admission_facts.unreadable.startswith(
+                "This thread has saved conversation information"
+            ):
                 kept_state_count += 1
             jobs.append(
                 row(
@@ -546,7 +595,8 @@ async def check_backend(
                     "routine",
                     str(routine.id),
                     "unknown",
-                    f"{routine.name}; {place}; provider now {before}; {admission_facts.unreadable}",
+                    f"{routine.name}; {place}; model provider now {before}; "
+                    f"{admission_facts.unreadable}",
                 )
             )
             continue
@@ -555,14 +605,22 @@ async def check_backend(
         selected = admission_facts.selection
         if after is None or admitted_id is None or selected is None:
             jobs.append(
-                row("jobs", "routine", str(routine.id), "unknown", "Admission is unreadable.")
+                row(
+                    "jobs",
+                    "routine",
+                    str(routine.id),
+                    "unknown",
+                    "How this job will start could not be read.",
+                )
             )
             continue
         facts = (
-            f"{routine.name}; {place}; enabled {routine.enabled}; "
-            f"private {routine.private}; provider now {before}, after {after}; "
-            f"scheduler route after {admission_facts.routed_provider}. "
-            "This verdict covers the sandbox opt-in, not admission of a fire."
+            f"{routine.name}; {place}; switched on {'yes' if routine.enabled else 'no'}; "
+            f"private {'yes' if routine.private else 'no'}; "
+            f"model provider now {before}, after {after}; "
+            f"job's model provider after {admission_facts.routed_provider}. "
+            "This result is about the sandbox setting only; "
+            "it does not say the job's run will start."
         )
         if not routine.enabled:
             jobs.append(row("jobs", "routine", str(routine.id), "listed", facts))
@@ -574,7 +632,13 @@ async def check_backend(
             deciding = await pinned_opt_in(session, routine, workspace.platform)
             if deciding is None or (pin := stored_pin(deciding)) is None:
                 jobs.append(
-                    row("jobs", "routine", str(routine.id), "unknown", "Sandbox pin is unreadable.")
+                    row(
+                        "jobs",
+                        "routine",
+                        str(routine.id),
+                        "unknown",
+                        "The saved sandbox choice could not be read.",
+                    )
                 )
                 continue
             if provider_pin_matches_run_agent(pin, after, admitted_id):
@@ -585,7 +649,7 @@ async def check_backend(
                             "routine",
                             str(routine.id),
                             "unknown",
-                            "Tool setting is unreadable.",
+                            "The setting for this job's tools could not be read.",
                         )
                     )
                     continue
@@ -607,7 +671,7 @@ async def check_backend(
                     "routine",
                     str(routine.id),
                     "breaks",
-                    f"{error.reason}: this job needs its tools turned on; {facts}",
+                    f"This job needs its tools turned on ({error.reason}); {facts}",
                 )
             )
             continue
@@ -618,7 +682,8 @@ async def check_backend(
                     "routine",
                     str(routine.id),
                     "unknown",
-                    "Sandbox pin matches, but its environment is unconfirmed; rehearse on staging.",
+                    "The saved sandbox choice matches, but its tools could not be confirmed; "
+                    "rehearse on staging.",
                 )
             )
             continue
@@ -630,7 +695,8 @@ async def check_backend(
                 "kept_state_count",
                 identity.routing_name,
                 "unknown",
-                f"{kept_state_count} jobs have a thread with kept state; rehearse each on staging.",
+                f"{kept_state_count} jobs have saved conversation information in their thread; "
+                "rehearse each on staging.",
             )
         )
     if any(routine.destination_kind == "dm" for routine in routines):
@@ -641,7 +707,7 @@ async def check_backend(
                     "dm-signing",
                     identity.routing_name,
                     "listed",
-                    "DM binding not computed: the target is refused.",
+                    "Private-message connection not checked because the target was refused.",
                 )
             )
         elif context.settings is None:
@@ -651,7 +717,7 @@ async def check_backend(
                     "dm-signing",
                     identity.routing_name,
                     "unknown",
-                    "DM signing setting is unreadable.",
+                    "The private-message connection setting could not be read.",
                 )
             )
         else:
@@ -664,9 +730,9 @@ async def check_backend(
                     "dm-signing",
                     identity.routing_name,
                     "listed" if enabled else "breaks",
-                    "provider_dm_binding_enabled: target provider DM binding; "
-                    f"{sum(r.destination_kind == 'dm' for r in routines)} DM jobs. "
-                    "A kept conversation may use another provider.",
+                    "Private-message connection on the proposed model provider; "
+                    f"{sum(r.destination_kind == 'dm' for r in routines)} private-message jobs. "
+                    "A saved conversation may use another model provider.",
                 )
             )
     items.extend(complete_rows("jobs", jobs, complete=True))
@@ -688,9 +754,9 @@ async def check_backend(
             "private-job-create",
             identity.routing_name,
             private_word,
-            "agent_may_hold_private_job: saving a private job on this provider."
+            "Whether this agent can save a private job on the proposed model provider."
             if proposed is not None
-            else "Not computed: the target is refused.",
+            else "Not checked because the target was refused.",
         )
     )
 
@@ -716,7 +782,7 @@ async def check_backend(
                     "sandbox_opt_in",
                     str(value.routine_id or value.agent_id),
                     "unknown",
-                    "Stored provider is unreadable.",
+                    "The saved model provider could not be read.",
                 )
             )
             continue
@@ -727,8 +793,8 @@ async def check_backend(
                     "sandbox_opt_in",
                     str(value.routine_id or value.agent_id),
                     "listed",
-                    f"Tier {value.tier}; stored provider {pin.provider}; "
-                    "not computed: the target is refused.",
+                    f"Choice for {value.tier}; saved model provider {pin.provider}; "
+                    "not checked because the target was refused.",
                 )
             )
             continue
@@ -739,7 +805,7 @@ async def check_backend(
                     "sandbox_opt_in",
                     str(value.routine_id),
                     "listed",
-                    "Provider not computed because this destination is refused today.",
+                    "Model provider not checked because this destination is already refused.",
                 )
             )
             continue
@@ -770,7 +836,7 @@ async def check_backend(
                     "sandbox_opt_in",
                     str(value.routine_id or value.agent_id),
                     "unknown",
-                    "Job provider is unreadable.",
+                    "The model provider for this job could not be read.",
                 )
             )
             continue
@@ -787,7 +853,7 @@ async def check_backend(
                     "sandbox_opt_in",
                     str(value.routine_id),
                     "unknown",
-                    "Admitted agent is unreadable.",
+                    "The agent this job will use could not be read.",
                 )
             )
             continue
@@ -802,8 +868,8 @@ async def check_backend(
                 "sandbox_opt_in",
                 str(value.routine_id or value.agent_id),
                 word,
-                f"Tier {value.tier}; stored provider {pin.provider}; "
-                f"job provider after {value_provider_after}.",
+                f"Choice for {value.tier}; saved model provider {pin.provider}; "
+                f"job's model provider after {value_provider_after}.",
             )
         )
     for routine in routines:
@@ -817,7 +883,8 @@ async def check_backend(
                     "job_opt_in",
                     str(routine.id),
                     "listed",
-                    f"Job uses {tier} opt-in; not computed: the target is refused.",
+                    f"Job uses the {tier} sandbox setting; "
+                    "not checked because the target was refused.",
                 )
             )
             continue
@@ -828,8 +895,8 @@ async def check_backend(
                     "job_opt_in",
                     str(routine.id),
                     "listed",
-                    f"Job uses {tier} opt-in; provider not computed because this "
-                    "destination is refused today.",
+                    f"Job uses the {tier} sandbox setting; model provider not checked because "
+                    "this destination is already refused.",
                 )
             )
             continue
@@ -850,7 +917,7 @@ async def check_backend(
                     "job_opt_in",
                     str(routine.id),
                     "unknown",
-                    "Job admission is unreadable.",
+                    "How this job will start could not be read.",
                 )
             )
             continue
@@ -865,7 +932,7 @@ async def check_backend(
                     "job_opt_in",
                     str(routine.id),
                     "unknown",
-                    "Deciding sandbox pin is unreadable.",
+                    "The saved sandbox choice this job will use could not be read.",
                 )
             )
             continue
@@ -877,7 +944,7 @@ async def check_backend(
                     "job_opt_in",
                     str(routine.id),
                     "unknown",
-                    "Deciding sandbox pin is unreadable.",
+                    "The saved sandbox choice this job will use could not be read.",
                 )
             )
             continue
@@ -892,7 +959,7 @@ async def check_backend(
                 "job_opt_in",
                 str(routine.id),
                 word,
-                f"Job uses {tier} opt-in; job provider after {job_provider_after}.",
+                f"Job uses the {tier} sandbox setting; model provider after {job_provider_after}.",
             )
         )
     items.extend(complete_rows("opt_ins", opt_ins, complete=workspace is not None))
@@ -906,7 +973,7 @@ async def check_backend(
                     "room_pin",
                     pin.channel_id,
                     "listed",
-                    f"Provider {pin.provider}; room {pin.channel_id}.",
+                    f"Model provider {pin.provider}; room {pin.channel_id}.",
                 )
             )
     bindings = await list_agent_binding_facts(session, tenant_id=tenant_id, agent_id=identity.uuid)
@@ -917,7 +984,8 @@ async def check_backend(
                 "thread_binding",
                 f"{binding.channel_id}/{binding.thread_id}",
                 "listed",
-                f"Provider {binding.provider}; origin {binding.origin}; model {binding.model}.",
+                f"Model provider {binding.provider}; saved from {binding.origin}; "
+                f"model {binding.model}.",
             )
         )
     choices, choices_truncated = await list_agent_thread_model_choices(
@@ -930,7 +998,7 @@ async def check_backend(
                 "thread_model",
                 choice.thread_id,
                 "listed",
-                f"Explicit model {choice.model.id} on {choice.model.provider}.",
+                f"Chosen model {choice.model.id} on {choice.model.provider}.",
             )
         )
     items.extend(complete_rows("pins_and_picks", pins, complete=not choices_truncated))
@@ -947,7 +1015,8 @@ async def check_backend(
                 "wake",
                 str(wake.id),
                 "listed",
-                f"{wake.reason}; {scope} {wake.parent_channel_id}/{wake.thread_id}; {due}.",
+                f"{wake.reason.replace('_', ' ')}; {scope} "
+                f"{wake.parent_channel_id}/{wake.thread_id}; {due}.",
             )
         )
     for reason, example in reasons.items():
@@ -968,12 +1037,18 @@ async def check_backend(
                     kind,
                     reason,
                     "listed",
-                    f"{count} pending; not computed: the target is refused.",
+                    f"{count} waiting; not checked because the target was refused.",
                 )
             )
         elif selection is None:
             wake_rows.append(
-                row("pending_wakes", kind, reason, "unknown", "Target profile is unreadable.")
+                row(
+                    "pending_wakes",
+                    kind,
+                    reason,
+                    "unknown",
+                    "The proposed model choice could not be read.",
+                )
             )
         else:
             supported = wake_profile_supported(selection.profile, example.reason)
@@ -983,8 +1058,9 @@ async def check_backend(
                     kind,
                     reason,
                     "listed" if supported else "breaks",
-                    f"wake_profile_supported: target profile {selection.profile} for "
-                    f"{count} {reason} wakes. A kept conversation may use another provider.",
+                    f"Proposed model choice {selection.profile} for {count} "
+                    f"{reason.replace('_', ' ')} "
+                    "waiting items. A saved conversation may use another model provider.",
                 )
             )
     items.extend(complete_rows("pending_wakes", wake_rows, complete=len(wakes) <= 500))
@@ -1003,8 +1079,8 @@ async def check_backend(
                 "watch_item",
                 str(watch.id),
                 "listed",
-                f"Delivery {watch.delivery}; {watch.parent_channel_id}/{watch.thread_id}; "
-                f"fired {watch.fire_count}; past end date {ended}.",
+                f"Sent to {watch.delivery}; {watch.parent_channel_id}/{watch.thread_id}; "
+                f"fired {watch.fire_count} times; past end date {'yes' if ended else 'no'}.",
             )
         )
     if watched:
@@ -1015,7 +1091,7 @@ async def check_backend(
                     "watch",
                     identity.routing_name,
                     "listed",
-                    "Not computed: the target is refused.",
+                    "Not checked because the target was refused.",
                 )
             )
         elif selection is None:
@@ -1025,7 +1101,7 @@ async def check_backend(
                     "watch",
                     identity.routing_name,
                     "unknown",
-                    "Target profile is unreadable.",
+                    "The proposed model choice could not be read.",
                 )
             )
         else:
@@ -1036,8 +1112,8 @@ async def check_backend(
                     "watch",
                     identity.routing_name,
                     "listed" if supported else "breaks",
-                    f"watch_report_supported: target profile {selection.profile} for "
-                    f"{len(watched)} watches. A kept conversation may use another provider.",
+                    f"Proposed model choice {selection.profile} for {len(watched)} watches. "
+                    "A saved conversation may use another model provider.",
                 )
             )
     items.extend(complete_rows("watches", watched, complete=watch_count <= 500))
@@ -1051,7 +1127,7 @@ async def check_backend(
                 "read",
                 "default agent setting",
                 "unknown",
-                "Default agent setting is unreadable.",
+                "The default agent setting could not be read.",
             )
         )
     else:
@@ -1069,7 +1145,7 @@ async def check_backend(
                         "workflow",
                         str(workflow.id),
                         "unknown",
-                        "Live version is missing.",
+                        "The saved version used by this workflow is missing.",
                     )
                 )
                 continue
@@ -1082,7 +1158,7 @@ async def check_backend(
                         "workflow",
                         str(workflow.id),
                         "unknown",
-                        "Workflow spec is unreadable.",
+                        "This workflow's saved instructions could not be read.",
                     )
                 )
                 continue
@@ -1098,7 +1174,7 @@ async def check_backend(
                             "step",
                             f"{workflow.name}/{node_id}",
                             "unknown",
-                            "Step agent is unreadable.",
+                            "The agent for this workflow step could not be read.",
                         )
                     )
                 elif slug(chosen) in aliases:
@@ -1108,7 +1184,7 @@ async def check_backend(
                             "step",
                             f"{workflow.name}/{node_id}",
                             "listed",
-                            f"Agent {chosen}; preflight is not asked by this check.",
+                            f"Agent {chosen}; this check does not test whether the step will run.",
                         )
                     )
     items.extend(complete_rows("workflow_steps", steps, complete=True))
@@ -1125,7 +1201,7 @@ async def check_backend(
                 "read",
                 "signed servers",
                 "listed",
-                "Not assessed on this provider.",
+                "Not checked on this model provider.",
             )
         )
     else:
@@ -1133,26 +1209,26 @@ async def check_backend(
             if proposed is None:
                 word: Word = "listed"
                 reason = (
-                    f"Mounted {pair.server}; provider now {pair.answers_on}; "
-                    "not computed: the target is refused."
+                    f"Connected server {pair.server}; model provider now {pair.answers_on}; "
+                    "not checked because the target was refused."
                 )
             elif pair.closed == "unknown_server":
                 word = "unknown"
                 reason = (
-                    f"Mounted {pair.server}; answers on {pair.answers_on}; "
-                    "this install has no such server."
+                    f"Connected server {pair.server}; answers on {pair.answers_on}; "
+                    "this installation has no server by that name."
                 )
             elif pair.closed is not None:
                 word = "breaks"
                 reason = (
-                    f"Mounted {pair.server}; answers on {pair.answers_on}; closed: {pair.closed}."
+                    f"Connected server {pair.server}; answers on {pair.answers_on}; "
+                    f"access is closed: {pair.closed.replace('_', ' ')}."
                 )
             else:
                 word = "listed"
                 reason = (
-                    f"Mounted {pair.server}; answers on {pair.answers_on}; "
-                    "reader found no closed reason; "
-                    "rehearse access on staging."
+                    f"Connected server {pair.server}; answers on {pair.answers_on}; "
+                    "no reason to block access was found; rehearse access on staging."
                 )
             signed.append(row("signed_servers", "signed_server", pair.server, word, reason))
     items.extend(complete_rows("signed_servers", signed, complete=True))
@@ -1163,11 +1239,11 @@ async def check_backend(
         else (context.current.thread_mode if context.current is not None else None)
     )
     shared_word: Word = "listed"
-    shared_reason = f"Stored thread mode {stored_mode}."
+    shared_reason = f"Saved conversation-sharing choice {stored_mode}."
     if proposed is not None and stored_mode == "shared":
         if selection is None:
             shared_word = "unknown"
-            shared_reason = "Target profile is unreadable."
+            shared_reason = "The proposed model choice could not be read."
         else:
             profile = selection.profile
             try:
@@ -1175,8 +1251,9 @@ async def check_backend(
             except AdmissionDenied as error:
                 shared_word = "breaks"
                 shared_reason = (
-                    f"{error.reason}: this provider cannot start the agent's own "
-                    "shared conversation. Change the thread mode before switching."
+                    f"The proposed model provider cannot start the agent's own shared "
+                    f"conversation ({error.reason}). Change how this agent shares "
+                    "conversations before switching."
                 )
     shared: list[CheckItem] = [
         row(
@@ -1196,8 +1273,8 @@ async def check_backend(
                 "shared_thread",
                 binding.thread_id,
                 "listed",
-                f"Stored provider {binding.provider}; origin {binding.origin}; "
-                "this conversation keeps its saved provider.",
+                f"Saved model provider {binding.provider}; saved from {binding.origin}; "
+                "this conversation keeps its model provider.",
             )
         )
     items.extend(complete_rows("shared_conversations", shared, complete=True))
@@ -1212,8 +1289,9 @@ async def check_backend(
             "conversation_count",
             identity.routing_name,
             "listed" if not conversation_truncated else "unknown",
-            f"{'More than ' if conversation_truncated else ''}{count} live conversations; "
-            "pins and picks may keep their provider.",
+            f"{'More than ' if conversation_truncated else ''}{count} "
+            f"{'conversation' if count == 1 else 'conversations'} still in use; "
+            "saved conversation choices may keep their model provider.",
         )
     ]
     if proposed is not None and proposed != context.current:
@@ -1227,7 +1305,8 @@ async def check_backend(
                     "agent_chat_changes",
                     identity.routing_name,
                     "changes",
-                    f"{other_chats} other agent chats end when this revision is saved.",
+                    f"{other_chats} other chats with this agent end when its new "
+                    "settings are saved.",
                 )
             )
     items.extend(conversation_rows)
@@ -1250,7 +1329,7 @@ async def check_backend(
                 "claimed_work",
                 fact.ref,
                 word,
-                f"{fact.kind} is active; wait, then rerun.",
+                f"{fact.kind.replace('_', ' ')} is running; wait, then run this check again.",
             )
         )
     items.extend(complete_rows("claimed_work", claims, complete=not claimed_truncated))
@@ -1263,9 +1342,10 @@ async def check_backend(
             "unknown" if fact.unreadable else "breaks",
             f"{fact.platform} thread {fact.thread_id}: a reply is running here; "
             "the check does not tell whose. Wait and rerun, or accept: "
-            "a reply that is running at the switch finishes on its present provider."
+            "a reply that is running at the switch finishes on its present model provider."
             if not fact.unreadable
-            else f"{fact.platform} thread {fact.thread_id}: lease could not be read.",
+            else f"{fact.platform} thread {fact.thread_id}: whether a reply is still running "
+            "could not be read.",
         )
         for fact in running
     ]

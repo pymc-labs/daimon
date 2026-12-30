@@ -107,7 +107,7 @@ async def test_saved_routine_lists_its_place_and_unknown_admission(
     routine = next(item for item in items if item.kind == "routine" and item.ref == str(row.id))
     assert routine.verdict == "unknown"
     assert "None:None" in routine.reason
-    assert "Admission inputs could not be read" in routine.reason
+    assert "How this job will start could not be read" in routine.reason
     assert "provider now" in routine.reason
     assert any(item.kind == "provider_storage" and item.verdict == "changes" for item in items)
 
@@ -157,7 +157,7 @@ async def test_saved_job_without_admission_inputs_stays_unknown(
     )
     job = next(item for item in items if item.section == "jobs" and item.ref == str(routine.id))
     assert job.verdict == "unknown"
-    assert "Admission inputs could not be read" in job.reason
+    assert "How this job will start could not be read" in job.reason
     assert check_blocks(accepted_items([job], {"routine"}))
 
 
@@ -216,7 +216,7 @@ async def test_job_pin_without_admission_inputs_stays_unknown(
     )
     job = next(item for item in items if item.section == "jobs" and item.ref == str(routine.id))
     assert job.verdict == "unknown"
-    assert "Admission inputs could not be read" in job.reason
+    assert "How this job will start could not be read" in job.reason
     assert check_blocks([job])
 
 
@@ -296,9 +296,9 @@ async def test_saved_private_job_refusal_is_exact_and_cannot_be_accepted(
     saved = saved_rows[0]
     creation = next(item for item in items if item.section == "private_job_creation")
     assert saved.verdict == creation.verdict == ("listed" if allowed else "breaks")
-    assert "agent_may_hold_private_job" in creation.reason
+    assert "can save a private job" in creation.reason
     if not allowed:
-        assert "private_job_save_allowed" in saved.reason
+        assert "starts a new private conversation" in saved.reason
         assert not accepted_items([saved], {"private-job-create", "private_job"})[0].accepted
         assert check_blocks([saved])
 
@@ -316,7 +316,7 @@ async def test_private_job_creation_checks_agent_without_saved_job(
     )
     creation = next(item for item in items if item.section == "private_job_creation")
     assert creation.verdict == ("listed" if allowed else "breaks")
-    assert "agent_may_hold_private_job" in creation.reason
+    assert "can save a private job" in creation.reason
     assert accepted_items([creation], {"private-job-create"})[0].accepted is not allowed
 
 
@@ -340,10 +340,10 @@ async def test_private_job_creation_is_listed_when_target_is_refused(
     ]
     creation = next(item for item in items if item.section == "private_job_creation")
     assert creation.verdict == "listed"
-    assert creation.reason == "Not computed: the target is refused."
+    assert creation.reason == "Not checked because the target was refused."
     storage = next(item for item in items if item.section == "storage")
     assert storage.verdict == "listed"
-    assert storage.reason == "Not computed: the target is refused."
+    assert storage.reason == "Not checked because the target was refused."
     interrupted = unreadable_rows(
         RuntimeError("later reader failed"), completed=frozenset(item.section for item in items)
     )
@@ -368,7 +368,7 @@ async def test_job_with_unknown_thread_parent_lists_current_refusal_without_prov
     )
     job = next(item for item in items if item.kind == "routine" and item.ref == str(routine.id))
     assert job.verdict == "listed"
-    assert "routine_destination_parent_unknown" in job.reason
+    assert "destination room could not be found" in job.reason
     assert "provider now" not in job.reason
 
 
@@ -397,7 +397,7 @@ async def test_job_provider_uses_workspace_platform_and_saved_channel(
 def test_incomplete_claimed_read_cannot_say_none_or_be_accepted() -> None:
     rows = complete_rows("claimed_work", [], complete=False)
     assert [(item.verdict, item.reason) for item in rows] == [
-        ("unknown", "Read was incomplete; run again.")
+        ("unknown", "Some saved information could not be read; run again.")
     ]
     assert check_blocks(accepted_items(rows, {"claimed_work"}))
 
@@ -501,11 +501,11 @@ async def test_watch_and_old_conversation_are_listed(
         item for item in items if item.kind == "watch_item" and item.ref == str(watch.id)
     )
     assert watched.verdict == "listed"
-    assert "fired 0" in watched.reason and "past end date True" in watched.reason
+    assert "fired 0 times" in watched.reason and "past end date yes" in watched.reason
 
     conversation = next(item for item in items if item.kind == "conversation_count")
     assert conversation.verdict == "listed"
-    assert "1 live conversations" in conversation.reason
+    assert "1 conversation still in use" in conversation.reason
 
 
 async def test_held_lease_and_claimed_routine_block(
@@ -890,7 +890,7 @@ async def test_active_long_job_is_listed_on_every_provider(
             item for item in items if item.kind == "claimed_work" and item.ref == str(job.id)
         )
         assert found.verdict == "breaks"
-        assert "long_job" in found.reason
+        assert "long job is running" in found.reason
 
 
 @pytest.mark.parametrize(

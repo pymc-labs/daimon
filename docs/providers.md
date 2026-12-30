@@ -62,8 +62,8 @@ Channels default to Anthropic and the agent's model. Another backend uses its
 default model unless you pass `--model`.
 
 `backend check` lists work and blocks; rehearse on staging.
-Exit zero means complete reads and no known block.
-`--accept KIND` acknowledges eligible breaks; `backend set --dry-run` shows capture losses.
+Zero means all reads finished; no known block remains.
+`--accept KIND` accepts eligible breaks; `backend set --dry-run` lists removals.
 Backend commands, including `backend check`, are hidden when selection is off.
 
 ```bash

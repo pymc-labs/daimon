@@ -16,6 +16,8 @@ import pytest
 from daimon.adapters.cli.commands.agents import agents_backend_check_command
 from daimon.adapters.cli.main import app
 from daimon.core.backend_check import (
+    CHECK_SECTION_TITLES,
+    SECTIONS,
     CheckContext,
     CheckIdentity,
     accepted_items,
@@ -54,10 +56,19 @@ def test_target_refusal_is_one_break() -> None:
     )
     rows = target_rows(context, "openai")
     assert [(item.kind, item.verdict, item.reason) for item in rows] == [
-        ("target", "breaks", "model_not_offered")
+        (
+            "target",
+            "breaks",
+            "The proposed model provider change was refused (model_not_offered).",
+        )
     ]
     assert not accepted_items(rows, {"target"})[0].accepted
     assert check_blocks(rows)
+
+
+def test_plain_titles_cover_every_saved_work_section() -> None:
+    assert set(CHECK_SECTION_TITLES) == {section.name for section in SECTIONS}
+    assert CHECK_SECTION_TITLES["backend"] == "Current model provider"
 
 
 async def test_read_only_factory_rejects_writes(db_preflight: DatabasePreflight) -> None:
@@ -256,7 +267,7 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
                 result.exception,
             )
             payload = json.loads(result.output[result.output.index('{\n  "sections"') :])
-            assert payload["notes"][-1].startswith("This check does not find rules written inline")
+            assert payload["notes"][-1].startswith("This check may miss other rules")
             assert payload["sections"]["target"][0]["verdict"] == (
                 "listed" if target in ("anthropic", "selfhosted") else "breaks"
             ), payload["sections"]["target"]
@@ -284,7 +295,7 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
                 assert storage[0]["verdict"] == "changes"
             else:
                 assert storage[0]["verdict"] == "listed"
-                assert storage[0]["reason"] == "Not computed: the target is refused."
+                assert storage[0]["reason"] == "Not checked because the target was refused."
         plain = await asyncio.to_thread(
             CliRunner().invoke,
             app,
@@ -301,9 +312,11 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
         )
         assert plain.exit_code == 0, (plain.output, plain.exception)
         assert "Target:" in plain.output
-        assert "listed: target anthropic: Target row read; rehearse on staging." in plain.output
+        assert (
+            "listed: target anthropic: Proposed settings read; rehearse on staging." in plain.output
+        )
         assert " ".join(plain.output.split()).endswith(
-            "Rehearse on staging and check the first job fires."
+            "Rehearse on staging and watch the first jobs run."
         )
         async with sessions() as db:
             assert (
@@ -451,9 +464,7 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
         assert '{\n  "sections"' in unknown.output, (unknown.output, unknown.exception)
         unknown_payload = json.loads(unknown.output[unknown.output.index('{\n  "sections"') :])
         unknown_rows = unknown_payload["sections"]
-        assert unknown_payload["notes"][-1].startswith(
-            "This check does not find rules written inline"
-        )
+        assert unknown_payload["notes"][-1].startswith("This check may miss other rules")
         assert unknown_rows["conversations"][0]["verdict"] == "unknown"
         async with sessions.begin() as db:
             await db.execute(

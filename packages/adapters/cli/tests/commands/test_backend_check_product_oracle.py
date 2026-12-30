@@ -770,7 +770,9 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 item for item in items if item.section == "jobs" and item.ref == str(routine.id)
             )
             refused = is_routine_parent_unknown(routine_subject(routine))
-            if refused and (job.verdict != "listed" or "parent_unknown" not in job.reason):
+            if refused and (
+                job.verdict != "listed" or "destination room could not be found" not in job.reason
+            ):
                 mismatches.append(f"{state.label}: refused job {job}")
             elif not refused:
                 async with sessions() as session:
@@ -926,7 +928,13 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
             )
     if [
         (item.kind, item.verdict, item.reason) for item in refused_rows if item.section == "target"
-    ] != [("target", "breaks", preview_refusal.value.reason)]:
+    ] != [
+        (
+            "target",
+            "breaks",
+            f"The proposed model provider change was refused ({preview_refusal.value.reason}).",
+        )
+    ]:
         mismatches.append("refused target: writer refused but check did not")
 
     # A host rule saved with the agent survives the proposed change. Both the
@@ -995,7 +1003,10 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
             )
     shown_target = [item for item in host_rows if item.section == "target"]
     if [(item.verdict, item.reason) for item in shown_target] != [
-        ("breaks", writer_refused.value.reason)
+        (
+            "breaks",
+            f"The proposed model provider change was refused ({writer_refused.value.reason}).",
+        )
     ]:
         mismatches.append(f"host rule: check {shown_target}, writer {writer_refused.value.reason}")
 
@@ -1412,4 +1423,4 @@ async def test_partial_agent_record_keeps_live_identity(
         )
     assert product_session is not None and product_session.ma_agent_id == actual.id
     shown_count = next(item for item in items if item.kind == "conversation_count")
-    assert "1 live conversations" in shown_count.reason
+    assert "1 conversation still in use" in shown_count.reason
