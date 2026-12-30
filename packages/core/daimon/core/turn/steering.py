@@ -82,6 +82,7 @@ class Reply:
         self._posts: dict[str, tuple[str, list[MediaBlockParam]]] = {}
         self._confirmed: set[str] = set()
         self._confirmation_events: dict[str, asyncio.Event] = {}
+        self.recorded: Callable[[str], Awaitable[bool]] | None = None
 
     def confirm(self, key: str) -> None:
         """The running turn journaled the harness's proof that it took this input."""
@@ -109,7 +110,14 @@ class Reply:
             and task.result() == "processed"
         )
 
-    def open(self, session: str, steer: Steer, end: End) -> None:
+    def open(
+        self,
+        session: str,
+        steer: Steer,
+        end: End,
+        *,
+        recorded: Callable[[str], Awaitable[bool]] | None = None,
+    ) -> None:
         """The backend can take steered messages from now on; only the session of the turn
         that bound this reply opens it, never a helper's turn running inside it."""
         if self._steer is None and not self._closed and session == self.session:
@@ -129,6 +137,7 @@ class Reply:
                 await run_in_turn(end)
 
             self._steer, self._end = in_turn, end_in_turn
+            self.recorded = recorded
 
     def offer(
         self, person: str, text: str, key: str, load: Load | None = None
@@ -319,11 +328,16 @@ async def took(key: str) -> bool:
     """Whether a reply took the message keyed `key`; it is then answered. One its reply left
     undecided is asked about again, its turn ended; still unknown, the backend could not be
     reached, and the next reply, which needs it too, answers it or fails."""
+    await resolve_unsettled(key)
+    return take_processed(key)
+
+
+async def resolve_unsettled(key: str) -> None:
+    """Finish any harness lookup before a durable queue takes its row lock."""
     if (reply := _unsettled.pop(key, None)) is not None:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(reply.decide(key, "unknown"), SETTLE_S)
         _unsettled.pop(key, None)
-    return take_processed(key)
 
 
 async def partition_followups[T](
@@ -332,6 +346,7 @@ async def partition_followups[T](
     *,
     recorded: Callable[[str], Awaitable[bool]] | None = None,
     receipt_processed: Callable[[T], bool] | None = None,
+    resolve_unsettled: bool = True,
 ) -> tuple[list[T], list[T]]:
     """Keep each follow-up's identity until the next reply actually starts.
 
@@ -345,7 +360,7 @@ async def partition_followups[T](
         key = key_of(message)
         if key is not None and (
             (receipt_processed is not None and receipt_processed(message))
-            or await took(key)
+            or (await took(key) if resolve_unsettled else take_processed(key))
             or (recorded is not None and await recorded(key))
         ):
             taken.append(message)

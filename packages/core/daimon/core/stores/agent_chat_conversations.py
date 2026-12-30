@@ -19,7 +19,7 @@ from daimon.core._models import AgentChatBundle, AgentChatConversation, Journal
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
 from daimon.core.turn import steering
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
-from sqlalchemy import ColumnElement, Update, cast, delete, literal, select, update
+from sqlalchemy import ColumnElement, Update, cast, delete, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -226,7 +226,7 @@ async def create(
     )
     session.add(row)
     await session.flush()
-    return AgentChatConversationRow.model_validate(row)
+    return _row(row)
 
 
 async def get(
@@ -235,7 +235,7 @@ async def get(
     row = await session.scalar(
         select(AgentChatConversation).where(*_where(tenant_id, conversation_id))
     )
-    return None if row is None else AgentChatConversationRow.model_validate(row)
+    return None if row is None else _row(row)
 
 
 async def get_locked(
@@ -245,7 +245,7 @@ async def get_locked(
     row = await session.scalar(
         select(AgentChatConversation).where(*_where(tenant_id, conversation_id)).with_for_update()
     )
-    return None if row is None else AgentChatConversationRow.model_validate(row)
+    return None if row is None else _row(row)
 
 
 async def list_owned(
@@ -261,14 +261,14 @@ async def list_owned(
         )
         .order_by(AgentChatConversation.created_at.desc())
     )
-    return [AgentChatConversationRow.model_validate(row) for row in rows]
+    return [_row(row) for row in rows]
 
 
 async def _updated(session: AsyncSession, statement: Update) -> AgentChatConversationRow | None:
     row = await session.scalar(
         statement.returning(AgentChatConversation).execution_options(synchronize_session="fetch")
     )
-    return None if row is None else AgentChatConversationRow.model_validate(row)
+    return None if row is None else _row(row)
 
 
 async def begin_turn(
@@ -311,9 +311,32 @@ async def begin_turn(
 
 
 def _queued(current: AgentChatConversation) -> list[QueuedFollowUp]:
-    items = _QUEUED.validate_python(current.next_items)
-    if items or current.next_message is None:
-        return items
+    # The scalar fields are the authority while older workers can write this row.
+    # Their append changes next_message alone; their drain clears it alone.
+    if current.next_message is None:
+        return []
+    items = [
+        item for item in _QUEUED.validate_python(current.next_items) if not item.receipt_processed
+    ]
+    if items:
+        text = "\n\n".join(item.text for item in items)
+        if current.next_message == text:
+            return items
+        if current.next_message.startswith(text + "\n\n"):
+            return [
+                *items,
+                QueuedFollowUp(
+                    turn_id=current.next_turn_id or "",
+                    text=current.next_message[len(text) + 2 :],
+                    role=current.next_role,
+                    role_ids=current.next_role_ids,
+                    sender=(
+                        None
+                        if current.next_sender is None
+                        else Sender.model_validate(current.next_sender)
+                    ),
+                ),
+            ]
     # A row queued by code before the keyed-list migration is still a reply.
     return [
         QueuedFollowUp(
@@ -329,33 +352,85 @@ def _queued(current: AgentChatConversation) -> list[QueuedFollowUp]:
 
 
 def _set_queued(current: AgentChatConversation, items: list[QueuedFollowUp]) -> None:
+    # Keep processed text for replay, but never project it into the scalar queue:
+    # a worker rolled back to those fields must not start another reply for it.
     current.next_items = _QUEUED.dump_python(items, mode="json")
-    if not items:
+    waiting = [item for item in items if not item.receipt_processed]
+    if not waiting:
         current.next_turn_id = current.next_message = current.next_role = None
         current.next_role_ids = []
         current.next_sender = None
         return
-    current.next_turn_id = items[0].turn_id
-    current.next_message = "\n\n".join(item.text for item in items)
-    current.next_role = items[-1].role
-    current.next_role_ids = items[-1].role_ids
-    current.next_sender = _dumped(items[-1].sender)
+    current.next_turn_id = waiting[0].turn_id
+    current.next_message = "\n\n".join(item.text for item in waiting)
+    current.next_role = waiting[-1].role
+    current.next_role_ids = waiting[-1].role_ids
+    current.next_sender = _dumped(waiting[-1].sender)
+
+
+def _processed_shadow(current: AgentChatConversation) -> list[QueuedFollowUp]:
+    return [item for item in _QUEUED.validate_python(current.next_items) if item.receipt_processed]
+
+
+def _row(current: AgentChatConversation) -> AgentChatConversationRow:
+    """Expose the legacy queue's latest append or clear on every store read."""
+    row = AgentChatConversationRow.model_validate(current)
+    return row.model_copy(update={"next_items": [*_processed_shadow(current), *_queued(current)]})
+
+
+async def queued_text_for_input(
+    session: AsyncSession, *, tenant_id: uuid.UUID, session_id: str, key: str
+) -> str | None:
+    """The durable queued text for a harness input replayed by a new worker."""
+    current = await session.scalar(
+        select(AgentChatConversation).where(
+            AgentChatConversation.tenant_id == tenant_id,
+            AgentChatConversation.session_id == session_id,
+        )
+    )
+    if current is None:
+        return None
+    for item in _QUEUED.validate_python(current.next_items):
+        if item.offer_key == key:
+            return item.text
+    return None
 
 
 async def recorded_taken(session: AsyncSession, session_id: str | None, key: str) -> bool:
-    """The harness's durable proof, including when a receipt fallback wrote first."""
+    """The queued key matched a harness input event, even after a process restart."""
     if session_id is None:
         return False
     return (
         await session.scalar(
             select(Journal.sequence).where(
                 Journal.session_id == session_id,
-                Journal.source_key == "selfhosted:taken:" + key,
-                Journal.event["type"].astext == "native.daimon.steer_taken",
+                or_(
+                    (
+                        (Journal.source_key == "selfhosted:taken:" + key)
+                        & (Journal.event["type"].astext == "native.daimon.steer_taken")
+                    ),
+                    (
+                        (Journal.event["type"].astext == "user.message")
+                        & (Journal.event["payload"]["input_id"].astext == key)
+                        & (Journal.event["native"]["event_type"].astext == "user_input")
+                    ),
+                ),
             )
         )
         is not None
     )
+
+
+async def queued_offer_keys(
+    session: AsyncSession, *, tenant_id: uuid.UUID, conversation_id: uuid.UUID
+) -> tuple[str, ...]:
+    """Snapshot keys for harness settlement outside the conversation row lock."""
+    current = await session.scalar(
+        select(AgentChatConversation).where(*_where(tenant_id, conversation_id))
+    )
+    if current is None:
+        return ()
+    return tuple(item.offer_key for item in _queued(current) if item.offer_key is not None)
 
 
 async def _next_reply(
@@ -366,6 +441,7 @@ async def _next_reply(
         lambda item: item.offer_key,
         recorded=lambda key: recorded_taken(session, current.session_id, key),
         receipt_processed=lambda item: item.receipt_processed,
+        resolve_unsettled=False,
     )
     _set_queued(current, waiting)
     return waiting
@@ -395,6 +471,7 @@ async def queue_next(
     _set_queued(
         current,
         [
+            *_processed_shadow(current),
             *_queued(current),
             QueuedFollowUp(
                 turn_id=turn_id,
@@ -409,7 +486,7 @@ async def queue_next(
     )
     current.updated_at = now
     await session.flush()
-    return AgentChatConversationRow.model_validate(current)
+    return _row(current)
 
 
 async def finish_turn(
@@ -458,7 +535,7 @@ async def finish_turn(
         current.cancel_requested = False
     current.updated_at = now
     await session.flush()
-    return AgentChatConversationRow.model_validate(current)
+    return _row(current)
 
 
 async def set_cost(
@@ -598,7 +675,7 @@ async def list_stale(
         .order_by(AgentChatConversation.runner_seen_at)
         .limit(limit)
     )
-    return [AgentChatConversationRow.model_validate(row) for row in rows]
+    return [_row(row) for row in rows]
 
 
 async def set_session(

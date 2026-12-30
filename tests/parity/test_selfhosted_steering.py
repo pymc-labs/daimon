@@ -90,15 +90,46 @@ def test_live_and_replayed_taken_inputs_use_one_journal_hook() -> None:
     assert not _calls(hook, "record")
 
 
-def test_every_offer_caller_keeps_a_key_until_the_next_reply_decision() -> None:
-    core = ROOT / "packages/core/daimon/core"
+def _production_paths() -> list[tuple[Path, Path]]:
+    paths = []
+    for root in ("packages", "apps", "docker", "defaults", "scripts"):
+        for path in (ROOT / root).rglob("*.py"):
+            relative = path.relative_to(ROOT)
+            if "tests" not in relative.parts and relative.parts[:2] != ("packages", "testing"):
+                paths.append((path, relative))
+    return paths
+
+
+def _offer_callers(paths: list[tuple[Path, Path]]) -> set[tuple[str, str, str]]:
     callers: set[tuple[str, str, str]] = set()
 
     class OfferCallers(ast.NodeVisitor):
-        def __init__(self, path: str) -> None:
+        def __init__(self, path: str, tree: ast.Module) -> None:
             self.path = path
             self.owner = ""
             self.method = ""
+            self.modules = {"steering"}
+            self.functions: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    if node.module == "daimon.core.turn":
+                        self.modules.update(
+                            alias.asname or alias.name
+                            for alias in node.names
+                            if alias.name == "steering"
+                        )
+                    if node.module == "daimon.core.turn.steering":
+                        self.functions.update(
+                            alias.asname or alias.name
+                            for alias in node.names
+                            if alias.name == "offer"
+                        )
+                if isinstance(node, ast.Import):
+                    self.modules.update(
+                        alias.asname
+                        for alias in node.names
+                        if alias.name == "daimon.core.turn.steering" and alias.asname is not None
+                    )
 
         def visit_ClassDef(self, node: ast.ClassDef) -> None:
             previous, self.owner = self.owner, node.name
@@ -116,24 +147,40 @@ def test_every_offer_caller_keeps_a_key_until_the_next_reply_decision() -> None:
             self.method = previous
 
         def visit_Call(self, node: ast.Call) -> None:
-            if (
+            direct = isinstance(node.func, ast.Name) and node.func.id in self.functions
+            module = (
                 isinstance(node.func, ast.Attribute)
                 and node.func.attr == "offer"
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "steering"
-            ):
+                and (
+                    isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in self.modules
+                    or isinstance(node.func.value, ast.Attribute)
+                    and ast.unparse(node.func.value) == "daimon.core.turn.steering"
+                )
+            )
+            if direct or module:
                 callers.add((self.path, self.owner, self.method))
             self.generic_visit(node)
 
-    for path in core.rglob("*.py"):
+    for path, relative in paths:
         source = path.read_text()
-        if "steering.offer" in source:
-            OfferCallers(str(path.relative_to(core))).visit(ast.parse(source))
-    assert callers == {
-        ("turn/thread_queue.py", "HeldThreads", "offer"),
-        ("dm_debounce.py", "DmBurst", "offer"),
-        ("agent_chat_turns.py", "AgentChats", "_send"),
+        if "steering" in source:
+            tree = ast.parse(source)
+            OfferCallers(str(relative), tree).visit(tree)
+    return callers
+
+
+def _assert_offer_callers(paths: list[tuple[Path, Path]]) -> None:
+    assert _offer_callers(paths) == {
+        ("packages/core/daimon/core/turn/thread_queue.py", "HeldThreads", "offer"),
+        ("packages/core/daimon/core/dm_debounce.py", "DmBurst", "offer"),
+        ("packages/core/daimon/core/agent_chat_turns.py", "AgentChats", "_send"),
     }
+
+
+def test_every_offer_caller_keeps_a_key_until_the_next_reply_decision() -> None:
+    _assert_offer_callers(_production_paths())
+    core = ROOT / "packages/core/daimon/core"
     chats = next(
         node
         for node in _tree(core / "agent_chat_turns.py").body
@@ -149,6 +196,16 @@ def test_every_offer_caller_keeps_a_key_until_the_next_reply_decision() -> None:
         for call in _calls(send, "queue_next")
         for keyword in call.keywords
     ), "an uncertain MCP offer must keep its key in the durable queue"
+    assert min(call.lineno for call in _calls(send, "partition_followups")) < min(
+        call.lineno for call in _calls(send, "begin_turn")
+    ), "a completed turn must check the key before starting another reply"
+    assert any(
+        keyword.arg == "resolve_unsettled"
+        and isinstance(keyword.value, ast.Constant)
+        and keyword.value.value is False
+        for call in _calls(send, "partition_followups")
+        for keyword in call.keywords
+    ), "a locked send must not await the harness"
     for path, owner, methods in (
         ("turn/thread_queue.py", "ThreadQueue", ("_pop",)),
         ("dm_debounce.py", "DmBurst", ("answer", "ask_again")),
@@ -176,6 +233,46 @@ def test_every_offer_caller_keeps_a_key_until_the_next_reply_decision() -> None:
         if isinstance(node, ast.AsyncFunctionDef) and node.name == "finish_turn"
     )
     assert _calls(finish, "_next_reply"), "a queued MCP message needs reconciliation at start"
+    next_reply = next(
+        node
+        for node in store.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_next_reply"
+    )
+    assert any(
+        keyword.arg == "resolve_unsettled"
+        and isinstance(keyword.value, ast.Constant)
+        and keyword.value.value is False
+        for call in _calls(next_reply, "partition_followups")
+        for keyword in call.keywords
+    ), "a locked finish must not await the harness"
+
+
+@pytest.mark.parametrize(
+    "import_line,call",
+    [
+        ("from daimon.core.turn import steering as steer", "steer.offer(None, '', '', 'key')"),
+        (
+            "from daimon.core.turn.steering import offer as send_offer",
+            "send_offer(None, '', '', 'key')",
+        ),
+    ],
+)
+@pytest.mark.parametrize("local_import", [False, True])
+def test_an_adapter_offer_cannot_escape_the_caller_scan(
+    tmp_path: Path, import_line: str, call: str, local_import: bool
+) -> None:
+    planted = tmp_path / "packages/adapters/planted.py"
+    planted.parent.mkdir(parents=True)
+    source = (
+        f"async def send():\n    {import_line}\n    {call}\n"
+        if local_import
+        else f"{import_line}\nasync def send():\n    {call}\n"
+    )
+    planted.write_text(source)
+    with pytest.raises(AssertionError):
+        _assert_offer_callers(
+            [*_production_paths(), (planted, Path("packages/adapters/planted.py"))]
+        )
 
 
 @pytest.mark.parametrize(("source", "function"), ARRIVALS.items())

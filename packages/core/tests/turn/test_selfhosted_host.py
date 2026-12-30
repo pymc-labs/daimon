@@ -2529,6 +2529,138 @@ async def test_replay_records_a_taken_input_after_the_stream_is_lost(composed, f
     assert not await steering.took("follow-up")
 
 
+async def test_a_fresh_driver_and_host_replay_taken_input_without_offer_maps(composed):
+    from daimon.core.dm_debounce import DmBurst
+    from daimon.core.turn.hosted_io import SelfHostedTurnIO
+    from daimon.core.turn.thread_queue import HeldThreads, ThreadQueue
+    from mux.contracts.actions import UserMessage
+    from mux.contracts.events import TextPart, UserMessagePayload
+
+    request, wire, store, _ = composed
+    wire.capabilities = ["steer", "open_events"]
+    prepared = await prepare_selfhosted(request)
+    first = await prepared.backend.events.send(
+        SCOPE, prepared.session_ref, (UserMessage(content=(TextPart(text="first"),)),), key="first"
+    )
+    assert first.turn_id is not None
+    wire.events.pop()
+
+    def handle(call):
+        if call.url.path.endswith("/input"):
+            body = json.loads(call.content)
+            wire.events.append(
+                dict(
+                    seq=len(wire.events) + 1,
+                    session_id=prepared.session_ref.id,
+                    turn_id=first.turn_id,
+                    at=datetime.now(UTC).isoformat(),
+                    type="user_input",
+                    data={"input_id": body["input_id"]},
+                )
+            )
+            return httpx.Response(202, json={"input_id": body["input_id"], "state": "queued"})
+        return None
+
+    wire.intercept = handle
+    receipt = await prepared.backend.events.send(
+        SCOPE,
+        prepared.session_ref,
+        (UserMessage(content=(TextPart(text="follow-up"),), mode="steer"),),
+        key="follow-up",
+        expected_turn=first.turn_id,
+    )
+    assert receipt.status == "queued"
+    runtime = selfhosted_host.runtime_for(request.deps.turn_runtimes[PROFILE], REVISION)
+    binding = prepared.backend.events._c.binding(SCOPE, prepared.session_ref)
+    fresh_driver = selfhosted_host.driver(runtime, REVISION, SCOPE, binding, store=store)
+    assert fresh_driver.events.steer_key(prepared.session_ref, "follow-up") is None
+    recorded = {}
+
+    class Store:
+        async def read_events(self, session_id, *, after=-1, limit=1000):
+            assert session_id == prepared.session_ref.id
+            return [event for event in recorded.values() if event.sequence > after][:limit]
+
+    class Persistence:
+        store = Store()
+
+        async def record(self, session, event, *, source_key=None):
+            recorded.setdefault(source_key, event)
+
+    async def baseline(session, roots, after):
+        return (), True, 0
+
+    async def queued_text(session, key):
+        assert session == prepared.session_ref and key == "follow-up"
+        return "follow-up"
+
+    fresh_host = SelfHostedTurnIO(
+        fresh_driver,
+        SCOPE,
+        prepared.session_ref,
+        persistence=Persistence(),
+        root_turn_id=first.turn_id,
+        baseline_loader=baseline,
+        steer_text=queued_text,
+    )
+    assert fresh_host._steer_messages == {}
+    assert not any(event.type == "native.daimon.steer_taken" for event in recorded.values())
+    replayed = await fresh_host.replay()
+    (marker,) = [event for event in recorded.values() if event.type == "native.daimon.steer_taken"]
+    assert marker.payload == {"key": "follow-up"}
+    assert marker.native.cursor == str(wire.events[-1]["seq"])
+    (taken_input,) = [event for event in recorded.values() if event.type == "user.message"]
+    assert [
+        part.text for part in UserMessagePayload.model_validate(taken_input.payload).content
+    ] == ["follow-up"]
+    assert [
+        part.text for event in replayed if event.type == "user.message" for part in event.content
+    ] == ["follow-up"]
+
+    held = HeldThreads[str]()
+    held.start_turn("thread")
+
+    def start_thread(key: str) -> None:
+        held.start_turn(key)
+        reply = held.reply_for(key)
+        assert reply is not None
+        reply.recorded = fresh_host._recorded_taken
+
+    queue = ThreadQueue[str, tuple[str, str]](held, {}, start_turn=start_thread)
+    queue.enqueue("thread", ("follow-up", "follow-up"))
+    thread_replies = []
+
+    async def thread_run(item):
+        thread_replies.append(item)
+
+    async def finished(items):
+        assert items == [("follow-up", "follow-up")]
+
+    await queue.drain(
+        "thread",
+        initial=[("first", "first")],
+        compose=lambda items: items,
+        run=thread_run,
+        steered=(lambda item: item[0], finished),
+    )
+    assert thread_replies == [("first", "first")]
+
+    burst = DmBurst(("first", "first"), lambda item: item[1], lambda item: item[0])
+    burst.add(("follow-up", "follow-up"))
+    dm_replies = []
+
+    async def dm_run(items):
+        assert burst.reply is not None
+        burst.reply.recorded = fresh_host._recorded_taken
+        dm_replies.extend(items)
+
+    async def react(item, on):
+        pass
+
+    await burst.answer(0, react, dm_run, finished)
+    assert dm_replies == [("first", "first")]
+
+
 async def test_replay_pages_past_five_thousand_records_in_one_turn(composed, monkeypatch):
     from daimon.core.turn.hosted_io import SelfHostedTurnIO
     from daimon.core.turn.reducers import apply

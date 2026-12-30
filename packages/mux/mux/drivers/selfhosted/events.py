@@ -54,6 +54,15 @@ log = logging.getLogger(__name__)
 NO_ACTIVE_TURN = "No active turn"
 
 
+def steer_input_id(session: ResourceRef, key: str) -> str:
+    """The stable harness input id for an offer key, including after a restart."""
+    return (
+        key
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", key)
+        else "sh_input_" + str(uuid5(NAMESPACE_URL, session.model_dump_json() + key))
+    )
+
+
 def next_delay(delay: float, *, new: bool, took: float) -> float:
     """The most to wait before the next events read. It grows while nothing happens, except
     after a read the harness held (`wire.EVENTS_WAIT`), which was the wait."""
@@ -588,11 +597,7 @@ class SelfHostedEvents:
         until the input is delivered, asks the harness again for its state."""
         if not message.content:
             raise ProviderError("invalid_request", retryable=False, native_code="empty_input")
-        input_id = (
-            key
-            if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", key)
-            else "sh_input_" + str(uuid5(NAMESPACE_URL, session.model_dump_json() + key))
-        )
+        input_id = steer_input_id(session, key)
         turn_id = turn_id or (await self.reconcile(scope, session)).active_root_turn
         if turn_id is None:
             raise ProviderError("conflict", retryable=False, native_code="turn_not_running")

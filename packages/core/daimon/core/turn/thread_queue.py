@@ -61,6 +61,9 @@ class HeldThreads[Key: Hashable](set[Key]):
         """
         return await steering.offer(self._replies.get(key), person, text, message_key, load)
 
+    def reply_for(self, key: Key) -> steering.Reply | None:
+        return self._replies.get(key)
+
     def generation(self, key: Key) -> object | None:
         return self._generations.get(key)
 
@@ -160,7 +163,10 @@ class ThreadQueue[Key: Hashable, Message]:
         if steered is None:
             return queued
         key_of, finish = steered
-        taken, waiting = await steering.partition_followups(queued, key_of)
+        reply = self.processing.reply_for(key) if isinstance(self.processing, HeldThreads) else None
+        taken, waiting = await steering.partition_followups(
+            queued, key_of, recorded=None if reply is None else reply.recorded
+        )
         if taken:
             await finish(taken)
         return waiting

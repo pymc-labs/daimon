@@ -65,7 +65,7 @@ from mux.contracts.receipts import CancelReceipt, OperationStatus, SendReceipt, 
 from mux.contracts.resources import ProjectionSnapshot
 from mux.contracts.usage import UsageObservation
 from mux.drivers.openai import SCHEMA_DATE, OpenAIUsage
-from mux.drivers.selfhosted import FILE_NAMESPACE, SelfHostedUsage
+from mux.drivers.selfhosted import FILE_NAMESPACE, SelfHostedUsage, steer_input_id
 from mux.drivers.selfhosted.wire import (
     CLEANUP_EXHAUSTED,
     DAIMON_UNREACHABLE,
@@ -1051,6 +1051,7 @@ class SelfHostedTurnIO(HostedTurnIO):
         baseline_loader: SelfHostedBaselineLoader | None = None,
         spend_guard: SpendGuard | None = None,
         message_key: str | None = None,
+        steer_text: Callable[[ResourceRef, str], Awaitable[str | None]] | None = None,
     ) -> None:
         super().__init__(
             backend,
@@ -1062,6 +1063,7 @@ class SelfHostedTurnIO(HostedTurnIO):
         )
         #: The turn's durable key, which names the person's message in the record.
         self._message_key = message_key
+        self._steer_text = steer_text
         self._baseline_loader = baseline_loader
         self._notice_loader = notice_loader
         self._history_cursor = history_cursor
@@ -1074,6 +1076,8 @@ class SelfHostedTurnIO(HostedTurnIO):
         self._steers_recorded: set[str] = set()
         self._steer_messages: dict[str, UserMessage] = {}
         self._steer_record_lock = asyncio.Lock()
+        if (reply := steering.current.get()) is not None and reply.session == session.id:
+            reply.recorded = self._recorded_taken
 
     async def _record_event(self, event: Event) -> Event:
         """Bind the harness's taken-input event to the offered message before journaling."""
@@ -1082,22 +1086,30 @@ class SelfHostedTurnIO(HostedTurnIO):
             or event.turn_id != self._root
             or event.thread_id is not None
             or event.authority not in ("record", "reconciled")
-            or not isinstance(self._backend.events, SteerKeyLookup)
         ):
             return await super()._record_event(event)
         payload = UserMessagePayload.model_validate(event.payload)
         if payload.mode != "steer":
             return await super()._record_event(event)
-        key = self._backend.events.steer_key(self._session, payload.input_id)
-        if key is None or (message := self._steer_messages.get(key)) is None:
+        key = self._taken_key(event, payload)
+        if key is None:
             return await super()._record_event(event)
         async with self._steer_record_lock:
-            text = tuple(part for part in message.content if isinstance(part, TextPart))
-            event = event.model_copy(
-                update={
-                    "payload": payload.model_copy(update={"content": text}).model_dump(mode="json")
-                }
+            message = self._steer_messages.get(key)
+            text = (
+                tuple(part for part in message.content if isinstance(part, TextPart))
+                if message is not None
+                else ()
             )
+            if (
+                not text
+                and self._steer_text is not None
+                and (saved_text := await self._steer_text(self._session, key))
+            ):
+                text = (TextPart(text=saved_text),)
+            if text:
+                enriched = payload.model_copy(update={"content": text}).model_dump(mode="json")
+                event = event.model_copy(update={"payload": enriched})
             event = await super()._record_event(event)
             # The receipt fallback can have won the user.message source key. Keep
             # the harness's later proof separately so a restarted queue can tell
@@ -1117,6 +1129,7 @@ class SelfHostedTurnIO(HostedTurnIO):
                         provider="selfhosted",
                         api_revision="daimon-steer-taken@1",
                         event_id=taken_id,
+                        cursor=event.native.cursor,
                     ),
                 )
             )
@@ -1124,6 +1137,38 @@ class SelfHostedTurnIO(HostedTurnIO):
         if (reply := steering.current.get()) is not None:
             reply.confirm(key)
         return event
+
+    def _taken_key(self, event: Event, payload: UserMessagePayload) -> str | None:
+        """The harness input id is the offer key on the wire, including after reattach."""
+        if not payload.input_id:
+            return None
+        if isinstance(self._backend.events, SteerKeyLookup):
+            known = self._backend.events.steer_key(self._session, payload.input_id)
+            if known is not None and (
+                event.native.event_type == "user_input" or known in self._steer_messages
+            ):
+                return known
+        return payload.input_id if event.native.event_type == "user_input" else None
+
+    async def _recorded_taken(self, key: str) -> bool:
+        """Check the harness's saved input, using the same key after a worker handover."""
+        store = getattr(self._persistence, "store", None)
+        if store is None:
+            return False
+        after = -1
+        input_id = steer_input_id(self._session, key)
+        while events := await store.read_events(self._session.id, after=after):
+            for event in events:
+                if event.turn_id != self._root:
+                    continue
+                if event.type == "native.daimon.steer_taken" and event.payload.get("key") == key:
+                    return True
+                if event.type == "user.message" and event.native.event_type == "user_input":
+                    payload = UserMessagePayload.model_validate(event.payload)
+                    if payload.input_id == input_id:
+                        return True
+            after = events[-1].sequence
+        return False
 
     async def _history(self) -> list[Event]:
         # A single model turn can exceed thousands of journal records. Advance
@@ -1152,14 +1197,10 @@ class SelfHostedTurnIO(HostedTurnIO):
             self._input_started = self._input_started or resumed
 
     def _journal_source(self, event: Event) -> str:
-        if (
-            event.type == "user.message"
-            and event.turn_id == self._root
-            and isinstance(self._backend.events, SteerKeyLookup)
-        ):
+        if event.type == "user.message" and event.turn_id == self._root:
             payload = UserMessagePayload.model_validate(event.payload)
-            key = self._backend.events.steer_key(self._session, payload.input_id)
-            if payload.mode == "steer" and key is not None and key in self._steer_messages:
+            key = self._taken_key(event, payload) if payload.mode == "steer" else None
+            if key is not None:
                 # The receipt fallback and the harness's taken-input event are
                 # one person's message, whichever reaches the journal first.
                 return "selfhosted:message:steer:" + key
@@ -1204,7 +1245,7 @@ class SelfHostedTurnIO(HostedTurnIO):
         with self._nothing_sent():
             await super().send(events)
         if (reply := steering.current.get()) is not None:
-            reply.open(self._session.id, self._steer, self._end)
+            reply.open(self._session.id, self._steer, self._end, recorded=self._recorded_taken)
 
     async def wait_for_room(self) -> None:
         """A reply waiting on an approval holds no place in the harness's pool: once decided, it

@@ -123,6 +123,110 @@ async def test_a_queued_follow_up_from_before_keyed_rows_still_starts(
     assert following is not None and (following.turn_id, following.message) == ("next", "next")
 
 
+async def test_mixed_workers_use_the_legacy_queue_as_the_authority(
+    db_session: AsyncSession,
+) -> None:
+    account = await make_account(db_session)
+
+    async def running() -> dict[str, uuid.UUID]:
+        key = {"tenant_id": account.tenant_id, "conversation_id": uuid.uuid4()}
+        await conversations.create(
+            db_session,
+            **key,
+            account_id=account.id,
+            external_user_id="person",
+            agent_id="agent",
+            agent_name="helper",
+            platform="discord",
+            channel_id="channel",
+            surface="agent_chat",
+            personal_memory=False,
+            billing_exempt=None,
+            agent_revision="revision",
+            title=None,
+            now=NOW,
+        )
+        await conversations.begin_turn(db_session, **key, turn_id="first", message="first", now=NOW)
+        return key
+
+    appended = await running()
+    await conversations.queue_next(
+        db_session, **appended, turn_id="keyed", message="keyed", offer_key="keyed", now=NOW
+    )
+    await db_session.execute(
+        update(AgentChatConversation)
+        .where(AgentChatConversation.id == appended["conversation_id"])
+        .values(next_message="keyed\n\nolder")
+    )
+    read = await conversations.get(db_session, **appended)
+    assert read is not None and [item.text for item in read.next_items] == ["keyed", "older"]
+    joined = await conversations.queue_next(
+        db_session, **appended, turn_id="newer", message="newer", now=NOW
+    )
+    assert joined is not None and joined.next_message == "keyed\n\nolder\n\nnewer"
+    added = await conversations.finish_turn(
+        db_session, **appended, turn_id="first", error=None, cost_usd=None, now=NOW
+    )
+    assert added is not None and (added.turn_id, added.message) == (
+        "keyed",
+        "keyed\n\nolder\n\nnewer",
+    )
+
+    drained = await running()
+    await conversations.queue_next(
+        db_session, **drained, turn_id="keyed", message="keyed", offer_key="keyed", now=NOW
+    )
+    await db_session.execute(
+        update(AgentChatConversation)
+        .where(AgentChatConversation.id == drained["conversation_id"])
+        .values(next_turn_id=None, next_message=None)
+    )
+    read = await conversations.get(db_session, **drained)
+    assert read is not None and read.next_items == []
+    cleared = await conversations.finish_turn(
+        db_session, **drained, turn_id="first", error=None, cost_usd=None, now=NOW
+    )
+    assert cleared is not None and cleared.status == "idle" and cleared.next_items == []
+
+    processed = await running()
+    queued = await conversations.queue_next(
+        db_session,
+        **processed,
+        turn_id="keyed",
+        message="already answered",
+        offer_key="keyed",
+        receipt_processed=True,
+        now=NOW,
+    )
+    assert queued is not None and queued.next_message is None
+    assert [item.text for item in queued.next_items] == ["already answered"]
+    await conversations.set_session(db_session, **processed, session_id="processed-session")
+    assert (
+        await conversations.queued_text_for_input(
+            db_session,
+            tenant_id=account.tenant_id,
+            session_id="processed-session",
+            key="keyed",
+        )
+        == "already answered"
+    )
+    # A rolled-back worker finishes using only the scalar fields. On upgrade,
+    # the processed shadow must not become a second reply.
+    await db_session.execute(
+        update(AgentChatConversation)
+        .where(AgentChatConversation.id == processed["conversation_id"])
+        .values(status="idle", message=None, next_turn_id=None, next_message=None)
+    )
+    began = await conversations.begin_turn(
+        db_session, **processed, turn_id="after-upgrade", message="new request", now=NOW
+    )
+    assert began is not None and began.message == "new request"
+    upgraded = await conversations.finish_turn(
+        db_session, **processed, turn_id="after-upgrade", error=None, cost_usd=None, now=NOW
+    )
+    assert upgraded is not None and upgraded.status == "idle" and upgraded.next_items == []
+
+
 async def test_a_conversations_turn_costs_answer_from_any_start(db_session: AsyncSession) -> None:
     """A running turn costs its requests so far; an earlier turn of a conversation nobody
     pays for still answers; a late measure moves an earlier turn's cost only, and the

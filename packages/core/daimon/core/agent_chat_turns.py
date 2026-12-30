@@ -603,6 +603,7 @@ class AgentChats:
             reply = runner.reply
             await steering.offer(reply, person, message, turn_id)
             receipt_processed = reply is not None and reply.processed_receipt(turn_id)
+            await steering.resolve_unsettled(turn_id)
         key = {"tenant_id": row.tenant_id, "conversation_id": row.id}
         role, role_ids, sender = _role_of(caller), caller.role_ids, _sender_of(caller)
         for _ in range(3):  # a turn may end between the two writes
@@ -616,6 +617,7 @@ class AgentChats:
                         [turn_id],
                         lambda value: value,
                         receipt_processed=lambda _: receipt_processed,
+                        resolve_unsettled=False,
                         recorded=lambda value, session_id=session_id: conversations.recorded_taken(
                             db, session_id, value
                         ),
@@ -689,6 +691,10 @@ class AgentChats:
                 if runner.cancel.is_set():
                     error = None
                 cost = None if state is None else self._cost(state, row, runner.turn_id)
+                async with self._deps.sessionmaker() as db:
+                    pending_keys = await conversations.queued_offer_keys(db, **key)
+                for offer_key in pending_keys:
+                    await steering.resolve_unsettled(offer_key)
                 async with self._deps.sessionmaker.begin() as db:
                     following = await conversations.finish_turn(
                         db,

@@ -177,7 +177,9 @@ class DmBurst[T]:
                 if (key_of := self._key_of) is not None:
                     # What the reply took is answered; the rest waits for the next.
                     taken, self.unanswered = await steering.partition_followups(
-                        self.unanswered, key_of
+                        self.unanswered,
+                        key_of,
+                        recorded=None if self.reply is None else self.reply.recorded,
                     )
                     if taken and finish is not None:
                         await finish(taken)
@@ -191,7 +193,11 @@ class DmBurst[T]:
         """
         assert self._key_of is not None, "only a burst that can steer has a reply to replace"
         waiting = self.unanswered[len(group) :]
-        taken, _ = await steering.partition_followups(waiting, self._key_of)
+        taken, _ = await steering.partition_followups(
+            waiting,
+            self._key_of,
+            recorded=None if self.reply is None else self.reply.recorded,
+        )
         # A stopped reply has not answered even the messages it took. Retry those
         # with its original group, while preserving each later arrival.
         rest = self.unanswered[len(group) :]  # one may have joined during the lookup

@@ -547,7 +547,7 @@ async def test_a_message_sent_meanwhile_is_steered_or_runs_next(world, turns) ->
     harness.take = False
     queued = await agent_chats.continue_(row.tenant_id, row.id, **key, message="later")
     assert harness.steered == ["steered"], "the running turn took the first"
-    assert queued.status == "running" and queued.next_message == "steered\n\nlater"
+    assert queued.status == "running" and queued.next_message == "later"
     assert [item.text for item in queued.next_items] == ["steered", "later"]
     assert all(item.offer_key == item.turn_id for item in queued.next_items)
     assert [item.receipt_processed for item in queued.next_items] == [True, False]
@@ -598,14 +598,14 @@ async def test_mcp_keeps_the_receipt_of_the_reply_it_offered_to(world, turns) ->
     runner.reply = steering.begin()  # another turn may bind while the offer returns
     harness.offer_gate.set()
     queued = await sending
-    assert queued.next_items[0].receipt_processed
+    assert queued.next_message is None and queued.next_items[0].receipt_processed
     runner.reply = reply
     harness.release.set()
     await turns.join(agent_chats)
     assert [request.message for request in harness.requests] == ["first"]
 
 
-@pytest.mark.parametrize("proof", ["event", "processed_receipt"])
+@pytest.mark.parametrize("proof", ["event", "raw_event", "processed_receipt"])
 async def test_a_restarted_mcp_queue_reads_taken_proof_before_starting_a_reply(
     world, db_session_factory, proof
 ) -> None:
@@ -657,17 +657,27 @@ async def test_a_restarted_mcp_queue_reads_taken_proof_before_starting_a_reply(
         expected_generation=0,
     )
     assert not steering.take_processed("taken"), "the resumed process has no in-memory fact"
-    if proof == "event":
+    if proof in ("event", "raw_event"):
         async with db_session_factory.begin() as db:
             db.add(
                 Journal(
                     session_id=session_id,
                     sequence=0,
                     tenant_id=world.account.tenant_id,
-                    source_key="selfhosted:taken:taken",
+                    source_key=(
+                        "selfhosted:taken:taken" if proof == "event" else "harness:user_input:taken"
+                    ),
                     revision=0,
                     preview=False,
-                    event={"type": "native.daimon.steer_taken"},
+                    event=(
+                        {"type": "native.daimon.steer_taken"}
+                        if proof == "event"
+                        else {
+                            "type": "user.message",
+                            "payload": {"input_id": "taken", "content": [], "mode": "steer"},
+                            "native": {"event_type": "user_input"},
+                        }
+                    ),
                 )
             )
     async with db_session_factory.begin() as db:
@@ -676,6 +686,62 @@ async def test_a_restarted_mcp_queue_reads_taken_proof_before_starting_a_reply(
         )
     assert following is not None
     assert (following.turn_id, following.message) == ("waiting", "still waiting")
+
+
+async def test_reattached_turn_drops_a_follow_up_taken_before_its_marker(world, turns) -> None:
+    stopped = Harness()
+    gone = turns.process(stopped)
+    row = await gone.start(world.caller, agent_name="helper", message="first")
+    await turns.ready(gone, stopped, row)
+    assert row.turn_id is not None
+    key = {"tenant_id": row.tenant_id, "conversation_id": row.id}
+    channel = ChannelRef(tenant_id=str(row.tenant_id), platform="discord", channel_id="c")
+    await PostgresStateStore(world.deps.sessionmaker).put_binding(
+        ProviderBinding(
+            id="binding-" + uuid.uuid4().hex,
+            thread=ThreadRef(channel=channel, thread_id=chats.agent_chat_scope(row.id)),
+            provider="selfhosted",
+            profile="selfhosted.loop",
+            native_refs={"session": "session-1"},
+            generation=1,
+            config_revision=0,
+        ),
+        expected_generation=0,
+    )
+    async with world.deps.sessionmaker.begin() as db:
+        queued = await conversations.queue_next(
+            db, **key, turn_id="taken", message="taken once", offer_key="taken", now=NOW
+        )
+        assert queued is not None and queued.next_message == "taken once"
+        db.add(
+            Journal(
+                session_id="session-1",
+                sequence=0,
+                tenant_id=row.tenant_id,
+                source_key="harness:user_input:taken",
+                revision=0,
+                preview=False,
+                event={
+                    "type": "user.message",
+                    "payload": {"input_id": "taken", "content": [], "mode": "steer"},
+                    "native": {"event_type": "user_input"},
+                },
+            )
+        )
+        marked = await conversations.heartbeat(
+            db, **key, turn_id=row.turn_id, now=NOW - timedelta(minutes=5)
+        )
+        assert marked is not None
+    resumed = Harness()
+    resumed.release.set()
+    sweeper = turns.process(resumed)
+    assert await sweeper.reattach_stale() == 1
+    await turns.join(sweeper)
+    assert [request.message for request in resumed.requests] == ["first"]
+    current = await sweeper.get(row.tenant_id, row.id)
+    assert current is not None and current.status == "idle"
+    stopped.release.set()
+    await turns.join(gone)
 
 
 @pytest.mark.parametrize(("route", "answer_lost", "order"), offer_orders())
@@ -802,7 +868,10 @@ async def test_generated_mcp_offer_orders_start_one_reply_per_message(
             async with hang_limit("MCP offer settlement window"):
                 await asyncio.gather(settling, return_exceptions=True)
     queued = await sending
-    assert queued.next_items[0].offer_key == offer_key
+    if queued.next_items:
+        assert queued.next_items[0].offer_key == offer_key
+    else:
+        assert queued.next_message is None and not answer_lost
     async with world.deps.sessionmaker.begin() as db:
         following = await conversations.finish_turn(
             db, **key, turn_id="first", error=None, cost_usd=None, now=NOW
