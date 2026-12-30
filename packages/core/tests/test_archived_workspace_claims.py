@@ -299,6 +299,9 @@ _EXEMPT: dict[tuple[str, str], str] = {
     ("stores/memory_purge.py", "pointer_rows"): (
         "inventory and verification include archived workspace pointers; their provider stores remain"
     ),
+    ("stores/memory_purge.py", "workspace_ids"): (
+        "verification checks fresh provider stores against live and archived local workspaces"
+    ),
     ("stores/memory_purge.py", "memory_table_counts"): (
         "verification counts memory in archived workspaces because their provider stores remain"
     ),

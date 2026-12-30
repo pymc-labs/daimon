@@ -12,6 +12,7 @@ from daimon.core._models import (
     AgentPersonalMemoryStore,
     SelfHostedMemory,
     SelfHostedMemoryStore,
+    Tenant,
     TenantRetirement,
     ThreadSession,
     WorkflowAttempt,
@@ -90,6 +91,12 @@ async def move_store_ids(sessions: async_sessionmaker[AsyncSession]) -> set[str]
                 )
             ).all()
         )
+
+
+async def workspace_ids(sessions: async_sessionmaker[AsyncSession]) -> set[str]:
+    """All local workspaces, including archived ones, for fresh provider verification."""
+    async with sessions() as session:
+        return {str(value) for value in (await session.scalars(select(Tenant.id))).all()}
 
 
 async def move_store_id_exists(sessions: async_sessionmaker[AsyncSession], store_id: str) -> bool:

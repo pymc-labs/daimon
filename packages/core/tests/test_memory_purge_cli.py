@@ -38,6 +38,7 @@ from daimon.core._models import (
     WorkflowStep,
     WorkspaceMoveMap,
 )
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.stores.tenants import set_provision_status
 from daimon.testing.factories import make_tenant
 from mux.testing.drivers.anthropic.ma import (
@@ -96,6 +97,30 @@ def _runtime(
             settings=settings,
         ),
     )
+
+
+async def _rerun_leaves_review_untouched(
+    rt: CliRuntime,
+    path: Path,
+    tenant: uuid.UUID,
+    state: FakeMemoryStoreState,
+    connection: object,
+) -> None:
+    writes: list[str] = []
+    deletes_before = list(state.delete_calls)
+
+    def record_write(_conn: object, _cursor: object, statement: str, *args: object) -> None:
+        if statement.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")):
+            writes.append(statement)
+
+    event.listen(connection, "before_cursor_execute", record_write)
+    try:
+        with pytest.raises(PurgeRefused, match="left for review"):
+            await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    finally:
+        event.remove(connection, "before_cursor_execute", record_write)
+    assert state.delete_calls == deletes_before
+    assert writes == []
 
 
 async def _plant(
@@ -273,11 +298,15 @@ async def test_inventory_and_apply_one_workspace(
         await verify(rt, path, workspace_id=tenant, all_workspaces=False)
 
 
+@pytest.mark.parametrize("key", [None, "", ANTHROPIC_UNCONFIGURED_PLACEHOLDER])
 async def test_inventory_without_key_makes_no_provider_call(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    key: str | None,
 ) -> None:
     rt = _runtime(db_session_factory, FakeMemoryStoreState())
-    rt.settings.anthropic.api_key = None
+    rt.settings.anthropic.api_key = SecretStr(key) if key is not None else None
 
     def reject_call(_request: httpx.Request) -> httpx.Response:
         raise AssertionError("inventory called the provider without a key")
@@ -546,7 +575,13 @@ async def test_repointed_row_is_kept(
     with pytest.raises(PurgeRefused, match="left for review"):
         await apply(rt, path, workspace_id=tenant, all_workspaces=False)
     assert ids["agent"] in state.stores
-    async with rt.sessionmaker() as session:
+    assert (
+        next(e for e in json.loads(path.read_text())["entries"] if e["store_id"] == ids["agent"])[
+            "state"
+        ]
+        == "row_changed"
+    )
+    async with rt.sessionmaker.begin() as session:
         row = (
             await session.scalars(
                 select(AgentMemoryStore).where(
@@ -555,7 +590,19 @@ async def test_repointed_row_is_kept(
                 )
             )
         ).one()
-        assert row.memory_store_id == "memstore_new"
+        row.memory_store_id = ids["agent"]
+    await _rerun_leaves_review_untouched(rt, path, tenant, state, db_session.bind.sync_connection)
+    assert ids["agent"] in state.stores
+    async with rt.sessionmaker() as session:
+        row = (
+            await session.scalars(
+                select(AgentMemoryStore).where(
+                    AgentMemoryStore.tenant_id == tenant,
+                    AgentMemoryStore.memory_store_id == ids["agent"],
+                )
+            )
+        ).one()
+        assert row.memory_store_id == ids["agent"]
     with pytest.raises(PurgeRefused, match='"incomplete": 1') as failure:
         await verify(rt, path, workspace_id=tenant, all_workspaces=False)
     assert '"unexpected_rows": 2' in str(failure.value)
@@ -633,6 +680,14 @@ async def test_changed_store_metadata_is_skipped(
     with pytest.raises(PurgeRefused, match="left for review"):
         await apply(rt, path, workspace_id=tenant, all_workspaces=False)
     assert ids["agent"] in state.stores
+    assert (
+        next(e for e in json.loads(path.read_text())["entries"] if e["store_id"] == ids["agent"])[
+            "state"
+        ]
+        == "changed"
+    )
+    state.stores[ids["agent"]]["metadata"]["daimon_tenant"] = str(tenant)
+    await _rerun_leaves_review_untouched(rt, path, tenant, state, db_session.bind.sync_connection)
     async with rt.sessionmaker() as session:
         assert (
             await session.scalars(
@@ -660,6 +715,82 @@ async def test_verify_detects_reappeared_store(
     state.stores[ids["agent"]] = old
     with pytest.raises(PurgeRefused, match="Verification failed"):
         await verify(rt, path, workspace_id=tenant, all_workspaces=False)
+
+
+@pytest.mark.parametrize("all_workspaces", [False, True])
+async def test_verify_reports_store_created_after_inventory_for_local_workspace(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    all_workspaces: bool,
+) -> None:
+    tenant = await make_tenant(db_session, workspace_id="new-after-inventory")
+    state = FakeMemoryStoreState()
+    rt = _runtime(db_session_factory, state)
+    original = await rt.anthropic.beta.memory_stores.create(
+        name="original", metadata={"daimon_tenant": str(tenant.id)}
+    )
+    db_session.add(
+        AgentMemoryStore(tenant_id=tenant.id, agent_id=uuid.uuid4(), memory_store_id=original.id)
+    )
+    await db_session.commit()
+    path = tmp_path / "new-store.json"
+    selected = None if all_workspaces else tenant.id
+    await inventory(rt, path, workspace_id=selected, all_workspaces=all_workspaces)
+    await apply(rt, path, workspace_id=selected, all_workspaces=all_workspaces)
+    assert (await verify(rt, path, workspace_id=selected, all_workspaces=all_workspaces))[
+        "appeared_after_inventory"
+    ] == 0
+    new = await rt.anthropic.beta.memory_stores.create(
+        name="new", metadata={"daimon_tenant": str(tenant.id)}
+    )
+    with pytest.raises(PurgeRefused, match="Verification failed") as failure:
+        await verify(rt, path, workspace_id=selected, all_workspaces=all_workspaces)
+    report = json.loads(str(failure.value).removeprefix("Verification failed: "))
+    assert report["appeared_after_inventory"] == 1
+    assert report["appeared_after_inventory_ids"] == [new.id]
+    assert new.id in state.stores
+
+
+@pytest.mark.parametrize("all_workspaces", [False, True])
+async def test_verify_counts_new_store_without_owner_evidence(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    all_workspaces: bool,
+) -> None:
+    tenant = await make_tenant(db_session, workspace_id="unowned-after-inventory")
+    state = FakeMemoryStoreState()
+    rt = _runtime(db_session_factory, state)
+    path = tmp_path / "unowned.json"
+    selected = None if all_workspaces else tenant.id
+    await inventory(rt, path, workspace_id=selected, all_workspaces=all_workspaces)
+    await rt.anthropic.beta.memory_stores.create(name="no metadata")
+    if all_workspaces:
+        with pytest.raises(PurgeRefused, match='"no_owner_evidence": 1'):
+            await verify(rt, path, workspace_id=selected, all_workspaces=all_workspaces)
+    else:
+        report = await verify(rt, path, workspace_id=selected, all_workspaces=all_workspaces)
+        assert report["no_owner_evidence"] == 1
+        assert report["appeared_after_inventory"] == 0
+
+
+async def test_verify_reports_new_move_record_store_without_metadata(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    await make_tenant(db_session, workspace_id="new-move-store")
+    state = FakeMemoryStoreState()
+    rt = _runtime(db_session_factory, state)
+    path = tmp_path / "new-move.json"
+    await inventory(rt, path, workspace_id=None, all_workspaces=True)
+    new = await rt.anthropic.beta.memory_stores.create(name="new move")
+    async with rt.sessionmaker.begin() as session:
+        session.add(WorkspaceMoveMap(kind="memory_store", old_id="memstore_prior", new_id=new.id))
+    with pytest.raises(PurgeRefused, match="Verification failed") as failure:
+        await verify(rt, path, workspace_id=None, all_workspaces=True)
+    report = json.loads(str(failure.value).removeprefix("Verification failed: "))
+    assert report["appeared_after_inventory_ids"] == [new.id]
+    assert report["no_owner_evidence"] == 0
 
 
 async def test_verify_rechecks_already_gone_and_full_pointer_bindings(
@@ -952,6 +1083,54 @@ async def test_unknown_post_delete_fetch_keeps_the_pending_checkpoint(
     assert json.loads(path.read_text())["entries"][0]["state"] == "done"
     proof = await verify(rt, path, workspace_id=tenant.id, all_workspaces=False)
     assert proof["incomplete"] == proof["rows_left"] == 0
+
+
+async def test_old_inventory_finishes_verified_gone_but_refuses_a_new_deletion(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    from datetime import timedelta
+
+    tenant = await make_tenant(db_session, workspace_id="old-checkpoint")
+    rt_state = FakeMemoryStoreState()
+    rt = _runtime(db_session_factory, rt_state)
+    for _ in range(2):
+        store = await rt.anthropic.beta.memory_stores.create(
+            name="checkpoint", metadata={"daimon_tenant": str(tenant.id)}
+        )
+        db_session.add(
+            AgentMemoryStore(tenant_id=tenant.id, agent_id=uuid.uuid4(), memory_store_id=store.id)
+        )
+    await db_session.commit()
+    path = tmp_path / "old-checkpoint.json"
+    data = await inventory(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    first, second = (entry["store_id"] for entry in data["entries"])
+    connection = db_session.bind.sync_connection
+
+    def interrupt_clear(_conn: object, _cursor: object, statement: str, *args: object) -> None:
+        if statement.lstrip().startswith("DELETE FROM agent_memory_store"):
+            raise RuntimeError("interrupted before pointer commit")
+
+    event.listen(connection, "before_cursor_execute", interrupt_clear)
+    try:
+        with pytest.raises(RuntimeError, match="interrupted"):
+            await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    finally:
+        event.remove(connection, "before_cursor_execute", interrupt_clear)
+    saved = json.loads(path.read_text())
+    assert [entry["state"] for entry in saved["entries"]] == ["verified_gone", "pending"]
+    saved["created_at"] = (datetime.now(UTC) - timedelta(hours=25)).isoformat()
+    path.write_text(json.dumps(saved))
+    with pytest.raises(PurgeRefused, match="older than 24 hours"):
+        await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    assert [entry["state"] for entry in json.loads(path.read_text())["entries"]] == [
+        "done",
+        "pending",
+    ]
+    assert rt_state.delete_calls.count(first) == 1
+    assert second not in rt_state.delete_calls
+    async with rt.sessionmaker() as session:
+        rows = (await session.scalars(select(AgentMemoryStore))).all()
+        assert [row.memory_store_id for row in rows] == [second]
 
 
 async def test_conditional_clear_miss_is_an_apply_failure(

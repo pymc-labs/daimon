@@ -24,6 +24,7 @@ from anthropic import APIError, NotFoundError
 from anthropic.types.beta import BetaManagedAgentsMemoryStore
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
+from daimon.core.anthropic_guard import anthropic_key_configured
 from daimon.core.config import load_settings
 from daimon.core.errors import DaimonError
 from daimon.core.features.deployment import deployment_value
@@ -37,6 +38,7 @@ from daimon.core.stores.memory_purge import (
     move_store_ids,
     pending_work,
     pointer_rows,
+    workspace_ids,
 )
 from daimon.core.workspace_move_copy import Workspace
 from rich.console import Console
@@ -57,12 +59,14 @@ def classify_row(workspace: str, fetched_workspace: str | None, *, found: bool) 
 
 def _key_fingerprint(rt: CliRuntime) -> str:
     key = rt.settings.anthropic.api_key
-    if key is None:
+    raw = key.get_secret_value() if key is not None else None
+    if not anthropic_key_configured(raw):
         raise PurgeRefused("A managed-agents provider key is required.")
+    assert raw is not None
     # The provider does not expose a workspace identity through this resource API.
     # The digest binds apply and verify to the exact key and endpoint used by inventory.
     endpoint = str(rt.settings.anthropic.base_url)
-    return hashlib.sha256(f"{endpoint}\0{key.get_secret_value()}".encode()).hexdigest()
+    return hashlib.sha256(f"{endpoint}\0{raw}".encode()).hexdigest()
 
 
 def _selected(workspace_id: uuid.UUID | None, all_workspaces: bool) -> str | None:
@@ -153,6 +157,24 @@ def _delete_refused_in_use(error: APIError) -> bool:
 
 
 _KNOWN_ENTRY_STATES = frozenset({"verified_gone", "done", "row_changed", "changed", "in_use"})
+_APPLY_ACTION = {
+    "done": "skip",
+    "changed": "review",
+    "row_changed": "review",
+    "verified_gone": "finish",
+    "in_use": "retry",
+    "pending": "new",
+    None: "new",
+    "error": "new",  # Earlier inventory files may hold an ambiguous error, without proof.
+}
+
+
+def _apply_action(entry: dict[str, Any]) -> str:
+    state = entry.get("state", "pending")
+    try:
+        return _APPLY_ACTION[state]
+    except KeyError as exc:
+        raise PurgeRefused("The inventory has an unknown entry state.") from exc
 
 
 def _record_entry_state(entry: dict[str, Any], observation: str | None) -> None:
@@ -320,20 +342,32 @@ async def apply(
     selected = _selected(workspace_id, all_workspaces)
     data = _load(path)
     _check_file(rt, data, selected)
-    if datetime.now(UTC) - datetime.fromisoformat(data["created_at"]) > MAX_INVENTORY_AGE:
-        raise PurgeRefused("The inventory is older than 24 hours; make a new inventory.")
-    await _apply_refusals(rt)
+    targets = [
+        entry
+        for entry in data["entries"]
+        if entry["class"] in ("deletable_row", "deletable_move", "already_gone")
+    ]
+    new_refusal: PurgeRefused | None = None
+    if any(_apply_action(entry) == "new" for entry in targets):
+        try:
+            if datetime.now(UTC) - datetime.fromisoformat(data["created_at"]) > MAX_INVENTORY_AGE:
+                raise PurgeRefused("The inventory is older than 24 hours; make a new inventory.")
+            await _apply_refusals(rt)
+        except PurgeRefused as exc:
+            new_refusal = exc
     provider = _Provider(rt)
     failures = 0
-    for entry in data["entries"]:
-        if entry["class"] not in ("deletable_row", "deletable_move", "already_gone"):
+    for entry in targets:
+        action = _apply_action(entry)
+        if action in ("skip", "review"):
             continue
-        if entry["state"] == "done":
+        if action == "new" and new_refusal is not None:
+            failures += 1
             continue
         store_id = entry["store_id"]
         current_rows = await pointer_rows(rt.sessionmaker, None)
         current_names = [row for row in current_rows if row["store_id"] == store_id]
-        if entry["state"] == "verified_gone" and not current_names:
+        if action == "finish" and not current_names:
             status, _ = await provider.fetch(store_id)
             if status == "error":
                 failures += 1
@@ -371,7 +405,7 @@ async def apply(
                 failures += 1
             elif status == "not_found":
                 _record_entry_state(entry, "verified_gone")
-        elif entry["state"] == "verified_gone":
+        elif action == "finish":
             # A prior run verified deletion and saved the checkpoint. Recheck
             # before touching the database, including after an interruption.
             if status != "not_found":
@@ -415,7 +449,7 @@ async def apply(
             else:
                 _record_entry_state(entry, "verified_gone")
         _save(path, data)
-        if entry["state"] == "verified_gone":
+        if _apply_action(entry) == "finish":
             if entry["class"] == "deletable_move":
                 _record_entry_state(entry, "done")
             else:
@@ -433,20 +467,13 @@ async def apply(
                 _record_entry_state(entry, "done" if cleared else "row_changed")
                 failures += not cleared
             _save(path, data)
-    incomplete = sum(
-        entry["state"] != "done"
-        for entry in data["entries"]
-        if entry["class"] in ("deletable_row", "deletable_move", "already_gone")
-    )
+    incomplete = sum(_apply_action(entry) != "skip" for entry in targets)
     if failures or incomplete:
-        in_use = sum(
-            entry["state"] == "in_use"
-            for entry in data["entries"]
-            if entry["class"] in ("deletable_row", "deletable_move", "already_gone")
-        )
+        in_use = sum(entry["state"] == "in_use" for entry in targets)
         raise PurgeRefused(
             f"{incomplete} inventory entries remain incomplete ({in_use} in use) "
             "and were left for review."
+            + (f" New deletions refused: {new_refusal}" if new_refusal is not None else "")
         )
     return data
 
@@ -466,15 +493,32 @@ async def verify(
         status, _ = await provider.fetch(entry["store_id"])
         still_found += status == "found"
         fetch_errors += status == "error"
-    listed_ids = {store.id for store in await provider.list()}
-    moved = await move_store_ids(rt.sessionmaker)
+    listed = await provider.list()
+    listed_ids = {store.id for store in listed}
+    all_moved = await move_store_ids(rt.sessionmaker)
+    local_workspaces = await workspace_ids(rt.sessionmaker)
     own_stores, own_memories = await memory_table_counts(rt.sessionmaker)
     erasures, retirements = await pending_work(rt.sessionmaker)
-    if selected is not None:
-        moved = {
-            entry["store_id"] for entry in data["entries"] if entry["class"] == "deletable_move"
-        }
+    moved = (
+        all_moved
+        if selected is None
+        else {entry["store_id"] for entry in data["entries"] if entry["class"] == "deletable_move"}
+    )
     inventory_ids = {entry["store_id"] for entry in data["entries"]}
+    fresh = [store for store in listed if store.id not in inventory_ids]
+    appeared_after_inventory = sorted(
+        store.id
+        for store in fresh
+        if (
+            (_metadata_workspace(store) in local_workspaces or store.id in all_moved)
+            if selected is None
+            else _metadata_workspace(store) == selected
+        )
+    )
+    no_owner_evidence = sum(
+        _metadata_workspace(store) not in local_workspaces and store.id not in all_moved
+        for store in fresh
+    )
     rows = await pointer_rows(rt.sessionmaker, None)
     deliberately_kept = {
         _binding(entry): entry["class"]
@@ -490,6 +534,9 @@ async def verify(
         "inventory_still_found": still_found,
         "inventory_fetch_errors": fetch_errors,
         "listed_ids_remaining": len(listed_ids & (inventory_ids | moved)),
+        "appeared_after_inventory": len(appeared_after_inventory),
+        "appeared_after_inventory_ids": appeared_after_inventory,
+        "no_owner_evidence": no_owner_evidence,
         "incomplete": incomplete,
         "in_use_stores": sum(entry["state"] == "in_use" for entry in targets),
         "rows_left": len(rows),
@@ -504,6 +551,8 @@ async def verify(
         still_found
         or fetch_errors
         or result["listed_ids_remaining"]
+        or appeared_after_inventory
+        or (selected is None and no_owner_evidence)
         or unexpected_rows
         or result["rows_left"]
         or own_stores
