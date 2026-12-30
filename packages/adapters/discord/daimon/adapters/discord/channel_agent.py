@@ -45,7 +45,7 @@ async def channel_agent_selection(
     """The selected agent id and any final answer-rule refusal reason."""
     try:
         async with runtime.sessionmaker() as session:
-            from daimon.core.stores.answering import resolve_asking_person
+            from daimon.core.stores.answering import requester_fields, resolve_asking_person
 
             person = (
                 (
@@ -66,11 +66,7 @@ async def channel_agent_selection(
                 channel_id=channel_id,
                 platform="discord",
                 thread_id=thread_id,
-                requester_present=person is not None,
-                requester_internal=person.internal if person is not None else None,
-                requester_role_ids=tuple(person.role_ids)
-                if person is not None and person.role_ids is not None
-                else None,
+                **requester_fields(person),
             )
             config = await resolve_config(
                 session, context=scope, default=runtime.deployment_default

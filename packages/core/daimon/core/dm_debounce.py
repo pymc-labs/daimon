@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable, Hashable, Sequence
 from dataclasses import dataclass
 from time import monotonic
 
+from daimon.core.agent_names import normalize_agent_name
 from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace, Sessions, place_feature
 from daimon.core.scope import DeploymentDefault
@@ -258,15 +259,16 @@ class DmBurst[T]:
             return False
         reply = self.reply
         identity = self.answer_identity
-        from daimon.core.who_answers import starts_over
-
         return await steering.offer_for_answer(
             reply,
             current=lambda: self.reply is reply,
             answer=answer,
             matches=lambda name: (
                 identity is None
-                or (name is not None and not starts_over(identity.agent_name, name))
+                or (
+                    name is not None
+                    and normalize_agent_name(identity.agent_name) == normalize_agent_name(name)
+                )
             ),
             person=person,
             text=self._text_of(item),

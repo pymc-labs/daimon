@@ -240,6 +240,54 @@ def test_a_thread_steers_only_to_the_running_agents_reply() -> None:
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+@pytest.mark.parametrize(
+    ("running_name", "queued_name", "steered"),
+    [
+        ("agent-a", "agent-b", False),
+        ("old-name", "new-name", False),
+        ("Support", "ＳＵＰＰＯＲＴ", True),
+    ],
+    ids=["different", "renamed", "same-normalized-name"],
+)
+async def test_running_reply_steers_only_for_the_same_normalized_name(
+    platform: str, running_name: str, queued_name: str, steered: bool
+) -> None:
+    held: HeldThreads[str] = HeldThreads()
+    held.add(platform)
+    held.set_responder(platform, running_name)
+    harness = Harness("processed")
+    reply = held._replies[platform]  # pyright: ignore[reportPrivateUsage]
+    assert steering.bind("ann", "session") is reply
+    reply.open("session", harness, harness.end)
+
+    async def answer() -> str:
+        return queued_name
+
+    assert await held.offer_for_answer(platform, "ann", "next", "m1", answer=answer) is steered
+    assert bool(harness.posts) is steered
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+@pytest.mark.parametrize(
+    ("running_name", "queued_name", "steered"),
+    [("agent-a", "agent-b", False), ("Support", "ＳＵＰＰＯＲＴ", True)],
+)
+async def test_private_reply_uses_the_same_normalized_name_rule(
+    platform: str, running_name: str, queued_name: str, steered: bool
+) -> None:
+    burst = DmBurst("m0", str, str)
+    burst.answer_identity = DmAnswerIdentity(uuid.UUID(int=1), platform, "dm-thread", running_name)
+    harness = Harness("processed")
+    burst.reply = running(harness)
+
+    async def answer() -> str:
+        return queued_name
+
+    assert await burst.offer_for_answer("ann", "m1", answer) is steered
+    assert bool(harness.posts) is steered
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
 async def test_a_thread_lookup_cannot_offer_to_the_next_turn(platform: str) -> None:
     held: HeldThreads[str] = HeldThreads()
     held.add(platform)

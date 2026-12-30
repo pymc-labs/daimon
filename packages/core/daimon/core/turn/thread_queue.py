@@ -7,6 +7,7 @@ process slots, durable dedupe and turn execution remain with their callers.
 from collections.abc import Awaitable, Callable, Hashable
 from time import monotonic
 
+from daimon.core.agent_names import normalize_agent_name
 from daimon.core.turn import steering
 
 QUEUE_NOTICE_AFTER_S = 3.0 * 60.0
@@ -36,13 +37,20 @@ class HeldThreads[Key: Hashable](set[Key]):
         self._replies[key] = steering.begin()
         self._responders.pop(key, None)
 
-    def set_responder(self, key: Key, agent_id: str) -> None:
-        """Record the agent admitted for the running reply before steering is possible."""
-        if key in self:
-            self._responders[key] = agent_id
+    def set_responder(self, key: Key, agent_name: str) -> None:
+        """Record the running reply's normalized name before steering is possible.
 
-    def same_responder(self, key: Key, agent_id: str | None) -> bool:
-        return agent_id is not None and self._responders.get(key) == agent_id
+        A deleted agent replaced under that name, or two swapped names, can join the
+        old reply once until it ends. A rename during a reply instead starts the next
+        message normally, without steering it into that reply.
+        """
+        if key in self:
+            self._responders[key] = normalize_agent_name(agent_name)
+
+    def same_responder(self, key: Key, agent_name: str | None) -> bool:
+        return agent_name is not None and self._responders.get(key) == normalize_agent_name(
+            agent_name
+        )
 
     def has_responder(self, key: Key) -> bool:
         """Whether admission has identified this running reply's agent."""

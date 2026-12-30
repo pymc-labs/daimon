@@ -7,11 +7,15 @@ import uuid
 
 import pytest
 from daimon.core._models import Base, TenantAccessPolicyRecord
+from daimon.core.access_policy import _LEGACY_KEYS, TenantAccessPolicy
+from daimon.core.spaces import _SPACE_KEYS, SpaceSpec
 from daimon.core.stores.access_policy import policy_revision
 from daimon.core.stores.agent_avatars import get_or_create_avatar
 from daimon.core.stores.agent_rename import (
     _KEYED_NAME_COLUMNS,  # pyright: ignore[reportPrivateUsage]
     _LIVE_NAME_COLUMNS,  # pyright: ignore[reportPrivateUsage]
+    _POLICY_AGENT_VALUE_PATHS,  # pyright: ignore[reportPrivateUsage]
+    _POLICY_NAME_KEYS,  # pyright: ignore[reportPrivateUsage]
     count_agent_references,
     policy_keys_to_move,
     rename_agent_references,
@@ -220,6 +224,42 @@ async def test_rename_references_when_policy_names_agent_then_moves_rule_unless_
     )
 
 
+async def test_space_agent_rename_is_counted_in_preview_and_moved_in_the_policy(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    db_session.add(
+        TenantAccessPolicyRecord(
+            tenant_id=tenant.id,
+            policy={
+                "spaces": {
+                    "outside": SpaceSpec(
+                        "outside", guest_roles=("710000000000000001",), agent="Support"
+                    ).to_json()
+                }
+            },
+        )
+    )
+    await db_session.flush()
+
+    counts = await count_agent_references(
+        db_session, tenant_id=tenant.id, old="support", new="help"
+    )
+    assert counts["policy.spaces.agent"] == 1
+    assert await policy_keys_to_move(
+        db_session, tenant_id=tenant.id, old="support", new="help"
+    ) == ["spaces"]
+
+    await rename_policy_keys(db_session, tenant_id=tenant.id, old="support", new="help")
+    policy = await db_session.scalar(
+        select(TenantAccessPolicyRecord.policy)
+        .where(TenantAccessPolicyRecord.tenant_id == tenant.id)
+        .execution_options(populate_existing=True)
+    )
+    assert policy is not None
+    assert policy["spaces"]["outside"]["agent"] == "help"
+
+
 @pytest.mark.parametrize(
     ("names", "result", "after"),
     [
@@ -303,6 +343,14 @@ _KEPT_NAME_COLUMNS = {
 # Moved outside the column lists: by `rename_selfhosted_agent` and by hand.
 _OTHER_RENAMED = {("selfhosted_agents", "name"), ("user_config", "agent_name")}
 _AGENT_LIKE = re.compile(r"agent|responder|helper|target")
+# Every stored policy key or nested field that identifies an agent. The columns
+# above form the other half of the same inventory; schema walks check both.
+_POLICY_AGENT_INVENTORY = {
+    "agent_rules": "moved name key",
+    "agent_channel_pins": "moved legacy name key",
+    "spaces[*].agent": "moved name value",
+    "agent_approvals": "kept id key",
+}
 
 
 def test_agent_name_columns_when_schema_walked_then_each_is_renamed_or_kept() -> None:
@@ -322,6 +370,25 @@ def test_agent_name_columns_when_schema_walked_then_each_is_renamed_or_kept() ->
     }
     assert found <= handled, f"rename or keep each agent-name column: {found - handled}"
     assert handled <= found, f"drop entries for columns that are gone: {handled - found}"
+
+
+def test_stored_policy_agent_name_inventory_matches_rename_lists_and_schema() -> None:
+    fields = {name for name in TenantAccessPolicy.model_fields if "agent" in name} | {
+        name for name in _LEGACY_KEYS if "agent" in name
+    }
+    fields |= {f"spaces[*].{name}" for name in _SPACE_KEYS if "agent" in name}
+    assert fields == set(_POLICY_AGENT_INVENTORY), (
+        f"class every agent field in the stored policy: {fields ^ set(_POLICY_AGENT_INVENTORY)}"
+    )
+    moved = set(_POLICY_NAME_KEYS) | {
+        f"{collection}[*].{field}" for collection, field in _POLICY_AGENT_VALUE_PATHS
+    }
+    kept = {
+        name for name, decision in _POLICY_AGENT_INVENTORY.items() if decision.startswith("kept")
+    }
+    assert moved | kept == fields, (
+        f"rename or keep each policy agent field: {fields - moved - kept}"
+    )
 
 
 # JSON payloads that could hold an agent name, with why none is moved.
@@ -384,6 +451,7 @@ async def test_count_references_when_dry_running_then_matches_what_the_rename_mo
     expected |= {f"{t}.{c}" for t, c, _ in _KEYED_NAME_COLUMNS} | {
         "user_config.agent_name",
         "workflows.spec",
+        "policy.spaces.agent",
     }
     assert set(counts) == expected, "every column the rename moves is counted"
     nonzero = {label: n for label, n in counts.items() if n}

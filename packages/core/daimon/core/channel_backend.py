@@ -386,7 +386,7 @@ async def answering_agent(
     from daimon.core.defaults.owned import owned_scope
     from daimon.core.ma_resolver import named_record
     from daimon.core.scope import ScopeContext
-    from daimon.core.stores.answering import resolve_asking_person
+    from daimon.core.stores.answering import requester_fields, resolve_asking_person
     from daimon.core.stores.scoped_config_read import resolve
     from daimon.core.stores.thread_models import named_thread_consent
 
@@ -413,13 +413,7 @@ async def answering_agent(
                     channel_id=channel_id,
                     platform=platform,
                     thread_id=thread_id,
-                    requester_present=person is not None,
-                    requester_internal=person.internal if person is not None else None,
-                    requester_role_ids=(
-                        tuple(person.role_ids)
-                        if person is not None and person.role_ids is not None
-                        else None
-                    ),
+                    **requester_fields(person),
                 ),
                 default=default,
             )

@@ -1415,7 +1415,7 @@ async def _admit_gates(
         if (observation := current_outcome.get()) is not None:
             observation.account_id = account_id
 
-        from daimon.core.stores.answering import resolve_asking_person
+        from daimon.core.stores.answering import requester_fields, resolve_asking_person
 
         asking_evidence = await resolve_asking_person(
             session,
@@ -1435,9 +1435,7 @@ async def _admit_gates(
             platform=platform,
             thread_id=thread_id,
             helper=helper.target if helper is not None else None,
-            requester_internal=asking.internal,
-            requester_role_ids=tuple(asking.role_ids) if asking.role_ids is not None else None,
-            requester_present=True,
+            **requester_fields(asking),
         )
         config = await resolve_config(session, context=scope, default=deps.deployment_default)
         if dm_agent_name is not None:

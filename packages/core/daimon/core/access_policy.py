@@ -26,6 +26,7 @@ ChannelWriters = Literal["any", "own", "none"]
 nobody, admins and daimon's notices included."""
 
 Approvals = Literal["inherit", "off", "on"]
+SPACE_POLICY_KEY: Final = "spaces"
 
 
 class ChannelRule(BaseModel):
@@ -313,7 +314,7 @@ class TenantAccessPolicy(BaseModel):
         if not isinstance(data, dict):
             return data
         fields = cast("dict[str, Any]", data)
-        spaces = fields.get("spaces")
+        spaces = fields.get(SPACE_POLICY_KEY)
         if not isinstance(spaces, dict) or not spaces:
             return {k: v for k, v in fields.items() if k != "space_order"}
         named = cast("dict[str, Any]", spaces)
@@ -323,7 +324,7 @@ class TenantAccessPolicy(BaseModel):
         names = cast("list[object] | tuple[object, ...]", given)
         listed = [n for n in dict.fromkeys(names) if isinstance(n, str) and n in named]
         order = [*listed, *(n for n in named if n not in listed)]
-        return {**fields, "spaces": {n: named[n] for n in order}, "space_order": order}
+        return {**fields, SPACE_POLICY_KEY: {n: named[n] for n in order}, "space_order": order}
 
     @field_validator("invoker_role_ids", "internal_role_ids", "team_role_ids")
     @classmethod

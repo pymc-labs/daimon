@@ -478,13 +478,7 @@ async def is_thread_turn_refused(
             channel_id=channel_id,
             platform=platform,
             thread_id=thread_id,
-            requester_present=person is not None,
-            requester_internal=person.internal if person is not None else None,
-            requester_role_ids=(
-                tuple(person.role_ids)
-                if person is not None and person.role_ids is not None
-                else None
-            ),
+            **requester_fields(person),
         )
         try:
             config = await resolve(session, context=context, default=default)

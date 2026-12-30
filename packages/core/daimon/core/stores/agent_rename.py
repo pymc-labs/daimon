@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from typing import Any, Literal, cast, get_args
 
 from daimon.core._models import Base, TenantAccessPolicyRecord
+from daimon.core.access_policy import SPACE_POLICY_KEY
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
 from daimon.core.stores.access_policy import record_policy_revision
 from daimon.core.stores.agent_avatars import normalize_agent_name
@@ -80,6 +81,8 @@ _KEYED_NAME_COLUMNS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("user_skills", "agent_name", ("tenant_id", "principal_id", "name")),
 )
 _POLICY_NAME_KEYS = ("agent_rules", "agent_channel_pins")
+# Stored policy maps whose entries name an agent in a value rather than a key.
+_POLICY_AGENT_VALUE_PATHS = ((SPACE_POLICY_KEY, "agent"),)
 
 SelfHostedState = Literal["pending", "absent", "taken", "ambiguous"]
 
@@ -196,6 +199,18 @@ async def count_agent_references(
     counts["workflows.spec"] = await count_workflow_agents(
         session, tenant_id=tenant_id, old=old, new=new
     )
+    policy = await session.scalar(
+        select(TenantAccessPolicyRecord.policy).where(
+            TenantAccessPolicyRecord.tenant_id == tenant_id
+        )
+    )
+    for collection, field in _POLICY_AGENT_VALUE_PATHS:
+        entries = cast("dict[str, dict[str, Any]]", (policy or {}).get(collection) or {})
+        counts[f"policy.{collection}.{field}"] = sum(
+            isinstance(entry.get(field), str)
+            and normalize_agent_name(entry[field]) == normalize_agent_name(old)
+            for entry in entries.values()
+        )
     return counts
 
 
@@ -254,6 +269,22 @@ def _moved_policy(
         if moved != rules:
             renamed[key] = moved
             changed.append(key)
+    for collection, field in _POLICY_AGENT_VALUE_PATHS:
+        entries = cast("dict[str, dict[str, Any]] | None", renamed.get(collection))
+        if not entries:
+            continue
+        moved_entries = {
+            name: (
+                {**entry, field: new}
+                if isinstance(entry.get(field), str)
+                and normalize_agent_name(entry[field]) == legacy
+                else entry
+            )
+            for name, entry in entries.items()
+        }
+        if moved_entries != entries:
+            renamed[collection] = moved_entries
+            changed.append(collection)
     return renamed, changed
 
 

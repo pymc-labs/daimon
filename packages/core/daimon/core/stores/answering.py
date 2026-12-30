@@ -86,9 +86,7 @@ async def current_answer_name(
                 platform=platform,
                 channel_id=channel_id,
                 thread_id=thread_id,
-                requester_present=True,
-                requester_internal=evidence.person.internal,
-                requester_role_ids=evidence.role_ids,
+                **requester_fields(evidence.person),
             ),
             default=default,
         )

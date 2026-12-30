@@ -144,6 +144,7 @@ def _routing_aliases(tree: ast.Module) -> list[str]:
 def test_every_answer_question_call_has_a_class_and_person_argument() -> None:
     found: dict[Key, ast.Call] = {}
     aliases: list[str] = []
+    manual_fields: list[str] = []
     for root in (ROOT / "packages/core/daimon/core", ROOT / "packages/adapters"):
         for path in root.rglob("*.py"):
             if "tests" in path.parts:
@@ -152,8 +153,10 @@ def test_every_answer_question_call_has_a_class_and_person_argument() -> None:
             tree = ast.parse(path.read_text())
             found.update(scan_one(relative, tree))
             aliases.extend(f"{relative}:{alias}" for alias in _routing_aliases(tree))
+            manual_fields.extend(f"{relative}:{line}" for line in _manual_requester_fields(tree))
     check_rows(found, _rows())
     assert not aliases, f"hidden routing imports: {aliases}"
+    assert not manual_fields, f"answer contexts must use requester_fields: {manual_fields}"
 
 
 def test_scan_rejects_an_extra_call_or_dropped_person_or_hidden_alias() -> None:
@@ -167,6 +170,26 @@ def test_scan_rejects_an_extra_call_or_dropped_person_or_hidden_alias() -> None:
             found,
             {("synthetic.py", "new", "load_here_card", 1): Row("person", "requester_id", "viewer")},
         )
+
+
+def _manual_requester_fields(tree: ast.Module) -> list[int]:
+    return [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "ScopeContext"
+        and any(
+            keyword.arg in {"requester_present", "requester_internal", "requester_role_ids"}
+            for keyword in node.keywords
+        )
+    ]
+
+
+def test_requester_field_scan_rejects_a_hand_assembled_answer_context() -> None:
+    assert _manual_requester_fields(
+        ast.parse("ScopeContext(requester_present=True, requester_role_ids=())")
+    )
 
 
 ROLLOUT_MAY_START = False

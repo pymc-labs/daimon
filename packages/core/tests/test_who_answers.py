@@ -132,6 +132,15 @@ def test_every_no_answer_reason_has_a_turn_outcome() -> None:
             Place("room", "discord", "room-a"),
             Person(False, frozenset({"outside"})),
             (
+                SpaceSpec("one", guest_roles=("outside",), agent="Support"),
+                SpaceSpec("two", guest_roles=("outside",), agent="support"),
+            ),
+            Answers("Support", 1),
+        ),
+        (
+            Place("room", "discord", "room-a"),
+            Person(False, frozenset({"outside"})),
+            (
                 SpaceSpec("one", rooms=("room-a",), guest_roles=("outside",), agent="agent-a"),
                 SpaceSpec("two", guest_roles=("outside",), agent="agent-b"),
             ),
@@ -265,6 +274,29 @@ async def test_steering_reads_the_current_answer_for_the_queued_writer(
         default=DeploymentDefault(),
     )
     assert changed == "agent-b"
+
+
+@pytest.mark.parametrize(
+    ("platform", "channel_id"),
+    [("slack", "D12345"), ("teams", "a:personal-chat")],
+)
+async def test_unbound_private_steering_uses_the_default_without_a_member_row(
+    db_session: AsyncSession, db_session_factory, platform: str, channel_id: str
+) -> None:
+    tenant = await make_tenant(db_session, platform=platform, workspace_id=f"{platform}-workspace")
+    await db_session.commit()
+    assert (
+        await current_answer_name(
+            db_session_factory,
+            tenant_id=tenant.id,
+            platform=platform,
+            channel_id=channel_id,
+            thread_id=None,
+            user_id="unmirrored-member",
+            default=DeploymentDefault(agent_name="default-agent"),
+        )
+        == "default-agent"
+    )
 
 
 async def test_dm_steering_reads_the_real_conversations_binding_not_the_discord_dm_channel(

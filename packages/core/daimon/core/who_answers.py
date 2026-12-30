@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from daimon.core.agent_names import normalize_agent_name
+
 if TYPE_CHECKING:
     from daimon.core.spaces import SpaceSpec
 
@@ -93,9 +95,12 @@ def who_answers(place: Place, person: Person | None, setup: Setup) -> Answers | 
         room_id = place.parent_id or place.channel_id if place.kind == "room" else None
         pinned = [space for space in matches if room_id in space.rooms]
         candidates = pinned or matches
-        agents = {space.agent for space in candidates if space.agent is not None}
+        agents: dict[str, str] = {}
+        for space in candidates:
+            if space.agent is not None:
+                agents.setdefault(normalize_agent_name(space.agent), space.agent)
         if len(agents) == 1:
-            return Answers(next(iter(agents)), 1)
+            return Answers(next(iter(agents.values())), 1)
         if len(agents) > 1:
             return NoAnswer("several_agents")
         if place.kind == "dm":

@@ -26,7 +26,7 @@ packages/adapters/discord/daimon/adapters/discord/bot.py|DaimonBot._message_agen
 packages/adapters/discord/daimon/adapters/discord/bot.py|DaimonBot._participation_fire|resolve|1|place||this reads the place for setup, an operator, or a system task
 packages/adapters/discord/daimon/adapters/discord/bot.py|DaimonBot._queue_behind_inflight_turn|current_answer_name|1|person|user_id|the asking person determines the routed answer or access
 packages/adapters/discord/daimon/adapters/discord/channel_agent.py|channel_agent_id|channel_agent_selection|1|person|requester_id|the asking person determines the routed answer or access
-packages/adapters/discord/daimon/adapters/discord/channel_agent.py|channel_agent_selection|ScopeContext|1|person|requester_present|the asking person determines the routed answer or access
+packages/adapters/discord/daimon/adapters/discord/channel_agent.py|channel_agent_selection|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
 packages/adapters/discord/daimon/adapters/discord/channel_agent.py|channel_agent_selection|resolve_config|1|person|context|the asking person determines the routed answer or access
 packages/core/daimon/core/dm_debounce.py|current_dm_answer_name|current_answer_name|1|person|user_id|the conversation's stored channel and asking person determine steering
 packages/adapters/discord/daimon/adapters/discord/commands/here.py|HereCog.here|load_here_card|1|person|requester_id|the asking person determines the routed answer or access
@@ -94,7 +94,7 @@ packages/core/daimon/core/agent_details.py|load_agent_details|resolve|1|person|c
 packages/core/daimon/core/agent_fork.py|_copy_owned_agent|resolve|1|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/anthropic_guard.py|guard_selfhosted_channel|answering_agent|1|person|caller_id|the asking person determines the routed answer or access
 packages/core/daimon/core/channel_audience.py|_is_internal|resolve|1|other||this call does not choose a person-facing room answer
-packages/core/daimon/core/channel_backend.py|answering_agent|ScopeContext|1|person|requester_present|the asking person determines the routed answer or access
+packages/core/daimon/core/channel_backend.py|answering_agent|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
 packages/core/daimon/core/channel_backend.py|answering_agent|resolve|1|person|context|the asking person determines the routed answer or access
 packages/core/daimon/core/channel_environments.py|authorize_environment_pick|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
 packages/core/daimon/core/channel_environments.py|authorize_environment_pick|resolve|1|place||this reads the place for setup, an operator, or a system task
@@ -151,7 +151,7 @@ packages/core/daimon/core/routine_sandbox.py|current_agent_pin|ScopeContext|1|pl
 packages/core/daimon/core/routine_sandbox.py|current_agent_pin|resolve|1|place||this reads the place for setup, an operator, or a system task
 packages/core/daimon/core/routine_sandbox.py|pin_at|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
 packages/core/daimon/core/routine_sandbox.py|pin_at|resolve|1|place||this reads the place for setup, an operator, or a system task
-packages/core/daimon/core/rule_views.py|is_thread_turn_refused|ScopeContext|1|person|requester_present|the asking person determines the routed answer or access
+packages/core/daimon/core/rule_views.py|is_thread_turn_refused|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
 packages/core/daimon/core/rule_views.py|is_thread_turn_refused|resolve|1|person|context|the asking person determines the routed answer or access
 packages/core/daimon/core/rule_views.py|load_location_responders|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
 packages/core/daimon/core/rule_views.py|load_location_responders|resolve|1|person|context|the asking person determines the routed answer or access
@@ -167,7 +167,7 @@ packages/core/daimon/core/skills/add.py|_read_repo_skill|resolve|2|other||this c
 packages/core/daimon/core/skills/add.py|_read_repo_skill|resolve|3|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/skills/pipeline.py|fetched_skills|resolve|1|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/skills/pipeline.py|fetched_skills|resolve|2|other||this call does not choose a person-facing room answer
-packages/core/daimon/core/stores/answering.py|current_answer_name|ScopeContext|1|person|requester_present|the asking person determines the routed answer or access
+packages/core/daimon/core/stores/answering.py|current_answer_name|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
 packages/core/daimon/core/stores/answering.py|current_answer_name|resolve|1|person|context|the asking person determines the routed answer or access
 packages/core/daimon/core/stores/github_connect.py|requester_linked_github_user_id|resolve|1|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/stores/scoped_config_read.py|is_agent_reachable_in_tenant|is_agent_reachable|1|owed||Space agent reachability needs its own change before rollout
@@ -181,7 +181,7 @@ packages/core/daimon/core/thread_handoff.py|hand_over_thread|is_agent_reachable_
 packages/core/daimon/core/thread_handoff.py|hand_over_thread|resolve|1|place||this reads the place for setup, an operator, or a system task
 packages/core/daimon/core/thread_model_flow.py|build_thread_pick|thread_pick_for|1|person|platform_user_id|the asking person determines the routed answer or access
 packages/core/daimon/core/thread_model_switch.py|thread_pick_for|load_roster|1|person|requester_id|the asking person determines the routed answer or access
-packages/core/daimon/core/turn/admission.py|_admit_gates|ScopeContext|1|person|requester_present|the asking person determines the routed answer or access
+packages/core/daimon/core/turn/admission.py|_admit_gates|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
 packages/core/daimon/core/turn/admission.py|_admit_gates|resolve|1|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/turn/admission.py|_admit_gates|resolve|2|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/turn/admission.py|_admit_gates|resolve_config|1|person|context|the asking person determines the routed answer or access
