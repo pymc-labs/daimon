@@ -83,6 +83,10 @@ _AUDIT = _OTHER + "test_a_run_shows_what_each_call_sent_and_who_approved_it"
 _ACTION = "tests/integration/test_workflow_action_data.py::"
 _ACTION_READS = _ACTION + "test_an_action_reads_through_daimons_own_server"
 _ACTION_STOPS = _ACTION + "test_a_running_action_loses_the_data_server_at_once"
+_ACTION_FREE = (
+    "tests/integration/test_workflow_leave_list.py::"
+    "test_an_admins_workflow_saves_who_is_away_and_never_loses_a_list_it_could_not_read"
+)
 _ACTION_WRITES = _ACTION + "test_an_action_never_changes_company_data"
 _DATA_REFUSED = (
     _DATA_PUBLISH + "test_publishing_refuses_a_data_tool_that_could_not_run",
@@ -958,7 +962,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "Self-hosted agents can't use company data.": _DATA_REFUSED[3],
     "An Action can read company data too": (
         _ACTION_READS,
-        _ACTION + "test_an_empty_balance_does_not_stop_a_read_that_costs_nothing",
+        _ACTION_FREE,
     ),
     "It calls one tool, and `steps.<id>.output.result` holds": (
         _ACTION_READS,
