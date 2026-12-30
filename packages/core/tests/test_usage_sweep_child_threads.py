@@ -30,6 +30,7 @@ from daimon.core.turn.posture import UsageRecorder
 from daimon.core.turn.prepare import bind_recorder
 from daimon.core.usage_sweep import (
     note_child_costs,
+    settle_backlog,
     settle_session,
     settle_stamped_session,
     sweep_headless_usage,
@@ -55,6 +56,9 @@ from .child_thread_support import (
 )
 
 MARKUP = Decimal("1.1")
+
+MIDWAY = datetime(2026, 10, 31, 12, 34, 12, tzinfo=UTC)
+"""Three of the children's six calls were made before this."""
 
 type Sessionmaker = async_sessionmaker[AsyncSession]
 
@@ -217,7 +221,7 @@ async def test_what_ran_before_child_threads_were_billed_is_not_charged(
     db_session.add(
         SessionSettleState(
             managed_session_id=session_settle_state.CHILD_THREADS_CUTOFF_ID,
-            covered_through=datetime(2026, 10, 31, 12, 34, 12, tzinfo=UTC),
+            covered_through=MIDWAY,
         )
     )
     await db_session.commit()
@@ -234,6 +238,44 @@ async def test_what_ran_before_child_threads_were_billed_is_not_charged(
     lead = _debits(model_calls(recorded("fanout")), LEAD_MODEL, MARKUP)
     children = set(await _ledger(db_session_factory)) - set(lead)
     assert len(children) == 3, "each child's calls after the cutoff, none before it"
+
+
+async def test_the_operators_backlog_settle_bills_the_children_up_to_its_cutoff(
+    db_session: AsyncSession, db_session_factory: Sessionmaker
+) -> None:
+    tenant = await make_tenant(db_session)
+    db_session.add(
+        SessionSettleState(
+            managed_session_id=session_settle_state.BACKLOG_CUTOFF_ID, covered_through=MIDWAY
+        )
+    )
+    await db_session.commit()
+    session = coordinator_session(metadata={MA_METADATA_KEY_TENANT: str(tenant.id)})
+    ma = FanoutMA(session)
+
+    receipt = await settle_backlog(
+        ma.client,
+        db_session_factory,
+        internal=frozenset({tenant.id}),
+        markup=MARKUP,
+        session_ids=[FANOUT],
+        apply=True,
+    )
+
+    ledger = await _ledger(db_session_factory)
+    lead = _debits(model_calls(recorded("fanout")), LEAD_MODEL, MARKUP)
+    earlier = {
+        f"turn:{FANOUT}:{e['id']}"
+        for thread_id in (FIRST, SECOND)
+        for e in model_calls(ma.state.thread_events[thread_id])
+        if datetime.fromisoformat(e["processed_at"]) < MIDWAY
+    }
+    assert ledger.keys() - lead.keys() == earlier and len(earlier) == 3
+    assert [t.debited_usd for t in receipt.tenants] == [-sum(ledger.values())], "all on the receipt"
+
+    await settle_stamped_session(ma.client, db_session_factory, session, markup=MARKUP)
+
+    assert await _ledger(db_session_factory) == _expected(ma), "later calls are ordinary billing"
 
 
 @pytest.mark.parametrize("exempt", [False, True], ids=["billed", "exempt"])
@@ -341,3 +383,8 @@ async def test_the_turn_knows_what_its_children_cost_at_list_price(
     assert observation.side_costs == {FIRST: SideCost(cost, refs), SECOND: SideCost(None)}, (
         "one thread's failed read hides only its own cost"
     )
+
+    ma.fail = lambda path: False
+    ma.state.thread_events[SECOND] = ma.state.thread_events[SECOND][:-4]
+    await note_child_costs(ma.client, FANOUT, observation, scope=LEG_SCOPE)
+    assert observation.side_costs[SECOND] == SideCost(None), "one that still runs may spend more"

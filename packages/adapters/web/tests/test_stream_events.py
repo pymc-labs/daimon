@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
-from daimon.adapters.web.lifecycle import WebTurnLifecycle
+from daimon.adapters.web.lifecycle import CHECKPOINT_S, WebTurnLifecycle
 from daimon.adapters.web.stream import TurnStream
 from daimon.adapters.web.stream_events import ReplyView, events_between, view_of
 from daimon.core.stores.domain import WebApprovalCard, WebMessageBlocks, WebMessageRow, WebStep
@@ -211,28 +211,35 @@ async def test_the_saved_reply_keeps_the_helper_steps_the_browser_does_not_show(
             status="complete",
         )
 
-    saved: list[ReplyView] = []
+    saved: list[tuple[str, ReplyView]] = []
 
     async def save(reply_id, view, status, card, took, files, cost):
-        saved.append(view)
+        saved.append((status, view))
         return _row()
 
+    now = [0.0]
     stream = TurnStream(uuid.uuid4())
-    lifecycle = WebTurnLifecycle(stream, save, clock=lambda: 0.0)
+    lifecycle = WebTurnLifecycle(stream, save, clock=lambda: now[0])
     state = TurnState(content=[call("ask_helper"), call("wait_for_helpers")])
     observation = TurnObservation(async_sessionmaker(), None, "web")
     observation.helpers = (HelperLine("Astra", "pricing", "done"),)
     with observation.activate():
         await lifecycle.on_render(state)
         assert lifecycle._view.steps == ()  # the browser shows the section instead
+        now[0] = CHECKPOINT_S
+        await lifecycle.on_render(state)
+        await lifecycle.notice("chart.png is too large to send.")
         await lifecycle.end_segment(WebApprovalCard(id="a", state="pending", title="Update?"))
         lifecycle.next_segment()
         await lifecycle.on_render(TurnState(content=[*state.content, call("stop_helper")]))
         await lifecycle.finish("done")
     await stream.close()
 
-    assert [[s.id for s in view.steps] for view in saved] == [
-        ["ask_helper", "wait_for_helpers"],
-        ["stop_helper"],
+    asked = ["ask_helper", "wait_for_helpers"]
+    assert [(status, [s.id for s in view.steps]) for status, view in saved] == [
+        ("running", asked),
+        ("running", asked),
+        ("done", asked),
+        ("done", ["stop_helper"]),
     ]
-    assert all(view.helpers == () for view in saved)
+    assert all(view.helpers == () for _, view in saved)

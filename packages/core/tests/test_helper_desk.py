@@ -451,8 +451,9 @@ async def test_files_that_cannot_be_added_are_named_and_the_rest_still_come(
     ask = await _running(sm, origin, await _ask(sm, origin, "m", agent="ag_a"))
     big = b"x" * (MAX_UPLOAD_BYTES + 1)
 
-    note = await desk._collect(ask, SessionOutputs({"big.bin": big, "ok.txt": b"fine"}))  # pyright: ignore[reportPrivateUsage]
-    assert note == "\n\nNot added to the folder: big.bin."
+    outputs = SessionOutputs({"big.bin": big, "x" * 300: b"no path", "ok.txt": b"fine"})
+    note = await desk._collect(ask, outputs)  # pyright: ignore[reportPrivateUsage]
+    assert note == f"\n\nNot added to the folder: big.bin, {'x' * 300}."
 
     monkeypatch.setattr(helper_folder, "MAX_FOLDER_FILES", 1)
     note = await desk._collect(ask, SessionOutputs({"more.txt": b"too many"}))  # pyright: ignore[reportPrivateUsage]

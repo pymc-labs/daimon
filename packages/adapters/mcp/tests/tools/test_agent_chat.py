@@ -3621,6 +3621,8 @@ async def test_get_turn_cost_counts_the_copies_claude_ran_each_at_its_own_model(
     total = listed(model_calls(recorded("fanout")), LEAD_MODEL) + listed(copies, CHILD_MODEL)
     total += 2 * AGENT_WEB_SEARCH_USD  # a failed search is free
     assert result == {"cost_usd": str(total), "event_count": 12}, "the lead's and the copies'"
+    with pytest.raises(ToolError, match="Pass the one start_turn or continue_turn returned"):
+        await _get_turn_cost_impl(_runtime(ma.client), auth, FANOUT, "yesterday", "sevt_boundary")
 
 
 async def test_get_turn_cost_rejects_a_sibling_agents_session_and_lists_no_events() -> None:

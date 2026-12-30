@@ -1,9 +1,11 @@
 """Helper tools: who may be asked, by which turn, and how replies come back."""
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -18,6 +20,7 @@ from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER, with
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
 from daimon.core.features.service import set_workspace_feature
+from daimon.core.helper_folder import FOLDER_FULL, FOLDER_FULL_BLOCKED
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_owners, helper_asks, helper_folder
@@ -27,9 +30,13 @@ from daimon.core.stores.file_uploads import create_upload, store_upload_content
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import create_origin, mark_serving_helpers
+from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_account, make_tenant, make_web_person
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent_payload
+from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from mux.contracts.ids import ModelRef, Scope
 from mux.contracts.resources import AgentSpec
 from mux.profiles.selfhosted import LOOP
@@ -712,12 +719,13 @@ async def _asks(
     origin: TurnOriginRow,
     *answers: HelperAnswer,
 ) -> list[HelperAskRow]:
+    """The turn's asks that `answers` are of; all of them when none is given."""
     async with sessionmaker() as session:
         return await helper_asks.list_asks(
             session,
             tenant_id=auth.tenant_id,
             origin_id=origin.id,
-            ids=[uuid.UUID(a.ask_id) for a in answers],
+            ids=[uuid.UUID(a.ask_id) for a in answers] or None,
         )
 
 
@@ -1081,6 +1089,57 @@ async def test_an_upload_that_cannot_go_in_the_folder_refuses_the_ask(
     assert await _asks(committing_sessionmaker, auth, origin) == [], "no ask was made"
 
 
+@pytest.mark.parametrize(
+    ("blocked", "words"),
+    [(False, FOLDER_FULL), (True, FOLDER_FULL_BLOCKED)],
+    ids=["can-delete", "cannot-reach-it"],
+)
+async def test_an_upload_the_folder_has_no_room_for_refuses_the_ask(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    blocked: bool,
+    words: str,
+) -> None:
+    """What the agent is told to do is something it can do from its own sandbox."""
+    monkeypatch.setattr(helper_folder, "MAX_FOLDER_FILES", 1)
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    async with committing_sessionmaker.begin() as session:
+        await mark_serving_helpers(
+            session, origin_id=origin.id, folder_token="folder-secret", folder_blocked=blocked
+        )
+    await _put(committing_sessionmaker, auth, origin, "kept.txt", b"x")
+    handle = await _landed(committing_sessionmaker, auth.tenant_id)
+
+    with pytest.raises(ToolError) as refused:
+        await _ask(world.runtime(URL), auth, origin, "argon", files=[handle])
+
+    assert str(refused.value) == words
+    assert await _asks(committing_sessionmaker, auth, origin) == [], "no ask was made"
+
+
+async def test_waiting_and_stopping_say_which_ids_they_take(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    runtime = world.runtime(URL)
+
+    for ids, words in (
+        ([], "Say which helpers to wait for: pass their ask ids."),
+        (["argon"], "Use the ask ids ask_helper gave you for this message."),
+    ):
+        with pytest.raises(ToolError) as refused:
+            await tool._wait_for_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+                runtime, auth, origin_context_id=str(origin.id), ask_ids=ids
+            )
+        assert str(refused.value) == words
+    with pytest.raises(ToolError) as refused:
+        await tool._stop_helper_impl(  # pyright: ignore[reportPrivateUsage]
+            runtime, auth, origin_context_id=str(origin.id), ask_id="argon"
+        )
+    assert str(refused.value) == "Use an ask id ask_helper gave you for this message."
+
+
 async def test_waiting_reads_the_folder_only_when_it_returns(
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
@@ -1089,22 +1148,103 @@ async def test_waiting_reads_the_folder_only_when_it_returns(
     world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
     runtime = world.runtime(URL)
     started = await _ask(runtime, auth, origin, "argon")
-    monkeypatch.setattr(tool, "WAIT_S", 0.05)
-    monkeypatch.setattr(tool, "_POLL_S", 0.01)
+    monkeypatch.setattr(tool, "WAIT_S", 3600.0)
+    monkeypatch.setattr(tool, "_POLL_S", 0.0)
     sent: list[str] = []
     bind = committing_sessionmaker.kw["bind"].sync_engine
 
     def record(_conn: object, _cur: object, statement: str, *_rest: object) -> None:
         sent.append(statement)
 
+    async def polled() -> bool:
+        return sum("FROM helper_asks" in sql for sql in sent) > 1
+
     event.listen(bind, "before_cursor_execute", record)
     try:
-        waited = await tool._wait_for_helpers_impl(  # pyright: ignore[reportPrivateUsage]
-            runtime, auth, origin_context_id=str(origin.id), ask_ids=[started.ask_id]
-        )
+        async with hang_limit("the helper's reply"), asyncio.TaskGroup() as tasks:
+            waiting = tasks.create_task(
+                tool._wait_for_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+                    runtime, auth, origin_context_id=str(origin.id), ask_ids=[started.ask_id]
+                )
+            )
+            assert await eventually(polled), "it looks again until the helper is done"
+            async with committing_sessionmaker.begin() as session:
+                await helper_asks.finish_ask(
+                    session,
+                    ask_id=uuid.UUID(started.ask_id),
+                    status="done",
+                    reply="ok",
+                    now=datetime.now(UTC),
+                )
     finally:
         event.remove(bind, "before_cursor_execute", record)
 
-    assert waited.answers[0].status == "queued", "it gave up waiting"
+    assert [answer.status for answer in waiting.result().answers] == ["done"]
     assert sum("FROM helper_folder_files" in sql for sql in sent) == 1
-    assert sum("FROM helper_asks" in sql for sql in sent) > 1, "it did poll"
+
+
+class _As(Middleware):
+    """Stands in for the identity edge: every call is this agent's."""
+
+    def __init__(self, auth: AuthIdentity) -> None:
+        self._auth = auth
+
+    async def on_request(self, context: MiddlewareContext, call_next: CallNext) -> object:
+        assert context.fastmcp_context is not None, "every request has a context"
+        await context.fastmcp_context.set_state("auth", self._auth, serializable=False)
+        return await call_next(context)
+
+
+async def test_what_the_model_gives_each_tool_reaches_it(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other tests call what is behind the tools; this one calls them as a model does."""
+    monkeypatch.setattr(tool, "WAIT_S", 3600.0)
+    monkeypatch.setattr(tool, "_POLL_S", 0.0)
+    sm = committing_sessionmaker
+    world, auth, origin = await _setup(db_session, sm, folder=True)
+    await _put(sm, auth, origin, "notes.txt", b"abc")
+    mcp = FastMCP("helpers", middleware=[_As(auth)])
+    tool.register_helper_tools(mcp, world.runtime(URL))
+
+    async with hang_limit("the helper tools"), Client(mcp) as client:
+
+        async def call(name: str, **given: object) -> dict[str, Any]:
+            done = await client.call_tool(name, {"origin_context_id": str(origin.id), **given})
+            assert done.structured_content is not None, f"{name} answers with data"
+            return done.structured_content
+
+        reader = await call(
+            "ask_helper",
+            helper="argon",
+            message="Read the notes",
+            title="Reading",
+            files=["notes.txt"],
+            wait=False,
+        )
+        thinker = await call(
+            "ask_helper",
+            helper="new",
+            message="Think it over",
+            title="Thinking",
+            tools=["web_search"],
+            wait=False,
+        )
+        with pytest.raises(ToolError, match="Only new takes a model or tools"):
+            await call("ask_helper", helper="argon", message="go", model="Astra", wait=False)
+        stopped = await call("stop_helper", ask_id=reader["ask_id"])
+        asked = [thinker["ask_id"], reader["ask_id"]]
+        first = await call("wait_for_helpers", ask_ids=asked, first=True)
+        listed = await call("list_helpers")
+
+    one, two = await _asks(sm, auth, origin)
+    assert (one.helper_name, one.message, one.title) == ("argon", "Read the notes", "Reading")
+    assert [f.id for f in one.files] == ["notes.txt"]
+    assert (two.message, two.title, two.files) == ("Think it over", "Thinking", [])
+    assert two.setup is not None and two.setup.tools == ("web_search",)
+    assert (stopped["ask_id"], stopped["status"]) == (reader["ask_id"], "stopped")
+    statuses = {answer["ask_id"]: answer["status"] for answer in first["answers"]}
+    assert statuses == {reader["ask_id"]: "stopped", thinker["ask_id"]: "queued"}
+    assert [line["title"] for line in listed["asks"]] == ["Reading", "Thinking"]

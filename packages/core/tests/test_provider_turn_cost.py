@@ -7,7 +7,7 @@ from decimal import Decimal
 import pytest
 from daimon.core.pricing import provider_prices
 from daimon.core.provider_turn_cost import LateTurnCosts
-from daimon.core.turn.outcomes import TurnObservation
+from daimon.core.turn.outcomes import SideCost, TurnObservation
 from daimon.core.usage_totals import ProviderUsageTotals
 from mux.contracts.ids import ResourceRef
 from mux.contracts.usage import UsageObservation
@@ -93,6 +93,27 @@ async def test_a_helpers_late_usage_is_counted_only_while_its_askers_footer_can_
     _settle(costs, _reading(2, final=True))
     counted = helper.billed_cost(Decimal(1)) is not None
     assert (told, counted) == ((["changed"], True) if ending == "still waiting" else ([], False))
+
+
+async def test_a_finished_footer_follows_what_its_helpers_used_until_it_expires() -> None:
+    now, shown = [0.0], list[float]()
+
+    async def show(debit: float, *, estimated: bool = False) -> bool:
+        shown.append(debit)
+        return True
+
+    costs = LateTurnCosts(max_age_s=10.0, clock=lambda: now[0])
+    turn = TurnObservation(None, None, "discord", thread_id="t")
+    turn.side_costs["ask"] = SideCost(None)
+    costs.follow_sides(turn, own=1.0, estimated=False, markup=Decimal(1), show=show)
+    edits = list[int]()
+    for at, used in ((0.0, "0.5"), (9.0, "0.7"), (10.0, "0.9")):
+        now[0], turn.side_costs["ask"] = at, SideCost(Decimal(used))
+        costs.poke(turn)
+        await costs.wait()
+        edits.append(len(shown))
+    assert edits == [1, 2, 2], "the last report came too late for an edit"
+    assert set(shown) == {1.0}, "`show` is given the turn's own debit and adds its helpers'"
 
 
 async def _yield() -> None:

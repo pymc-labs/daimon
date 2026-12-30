@@ -170,6 +170,24 @@ def test_a_copy_an_error_and_a_later_turn(observation: TurnObservation) -> None:
     assert _lines(later) == {FIRST: ("Copy", "running")}, "only the child that works again"
 
 
+@pytest.mark.parametrize(("finished", "second"), [(False, "failed"), (True, "done")])
+def test_work_left_by_a_terminated_child_or_session_is_shown_failed(
+    finished: bool, second: str, observation: TurnObservation
+) -> None:
+    """The recorded turn up to where SECOND goes idle. Then SECOND, and after it the session,
+    is terminated: both events are synthetic, of documented types."""
+    events = recorded("fanout")
+    idle = _at(events, "session.thread_status_idle", SECOND)
+    gone = {key: value for key, value in events[idle].items() if key != "stop_reason"}
+    gone |= {"id": "sevt_gone", "type": "session.thread_status_terminated"}
+    note_threads(session_events([*events[: idle + finished], gone]))
+    assert _lines(observation) == {FIRST: (CHILD, "running"), SECOND: (CHILD, second)}
+
+    over = {"id": "sevt_over", "type": "session.status_terminated"}
+    note_threads(session_events([{**over, "processed_at": gone["processed_at"]}]))
+    assert _lines(observation) == {FIRST: (CHILD, "failed"), SECOND: (CHILD, second)}
+
+
 @pytest.mark.parametrize("allow", [True, False], ids=["approve", "deny"])
 async def test_an_answer_reaches_the_child_that_asked(
     allow: bool, observation: TurnObservation

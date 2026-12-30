@@ -18,7 +18,7 @@ import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core import temporary_helpers
 from daimon.core.authz import Subject
-from daimon.core.channel_backend import BackendActor
+from daimon.core.channel_backend import BackendActor, channel_ref
 from daimon.core.channel_settings import ChannelActor, set_provider_pin
 from daimon.core.config import McpSettings
 from daimon.core.features.model_input import SessionToolset
@@ -41,12 +41,14 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.thread_models import get_thread_choice, set_thread_model
 from daimon.core.temporary_helpers import (
     COORDINATOR_REFUSED,
+    FIXED_AGENT_REFUSED,
     MODEL_REFUSED,
     HelperMaker,
     HelperRefused,
     helper_limits,
     helper_maker,
     offered_tools,
+    refuse_unmet_limits,
     tools_refusal,
 )
 from daimon.core.thread_model_switch import (
@@ -71,6 +73,7 @@ from daimon.testing.factories import (
 )
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
+from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.contracts.usage import UsageObservation
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import HttpUrl
@@ -158,6 +161,13 @@ async def _helper(
     return await admit_helper(deps, turn.request, helper, now=NOW)
 
 
+def _on(tenant: TenantRow, profile: str, model: str) -> ConfigRevision:
+    """The channel's `backend:model`, as a turn there would run it."""
+    backend, name = model.split(":", 1)
+    config = resolve_default(BackendConfig(backend=backend, profile=profile, model=name))
+    return ConfigRevision.create(channel_ref(tenant.id, "discord", "chan-1"), 1, config)
+
+
 async def test_a_helper_may_be_given_only_what_the_agent_and_the_person_can_use(
     db_session: AsyncSession, db_session_factory: Sessions, tmp_path: Path
 ) -> None:
@@ -213,6 +223,23 @@ async def test_an_agent_that_leads_others_on_claude_lends_itself_to_no_temporary
     with pytest.raises(HelperRefused, match=COORDINATOR_REFUSED[:30]):
         await _helper(deps, asking, setup=HelperSetup(model=None, tools=()))
     assert (await _helper(deps, asking)).limits is None, "a copy still runs as it is"
+
+
+async def test_a_channels_agent_that_is_fixed_at_its_provider_is_no_temporary_helper(
+    db_session: AsyncSession, db_session_factory: Sessions, tmp_path: Path
+) -> None:
+    """Its tools are set up there for everyone, so a helper would have them all."""
+    deps, tenant, asking = await _asking(db_session, db_session_factory, tmp_path)
+    helper = replace(
+        await _helper(deps, asking, setup=HelperSetup(model=None, tools=())),
+        backend_revision=_on(tenant, "openai.persistent_workspace", LUNA),
+        backend_revision_origin="agent",
+    )
+    await refuse_unmet_limits(deps, helper)  # The agent's own model choice: made for this job.
+    fixed = replace(helper, backend_revision_origin="channel")
+    with pytest.raises(HelperRefused, match=FIXED_AGENT_REFUSED[:30]):
+        await refuse_unmet_limits(deps, fixed)
+    await refuse_unmet_limits(deps, replace(fixed, limits=None))  # A copy runs as it is.
 
 
 def test_every_reason_a_helper_cannot_run_ends_on_what_to_do_instead() -> None:
@@ -477,14 +504,20 @@ async def test_a_helpers_model_is_kept_for_it_alone_or_refused_in_plain_words(sw
 async def test_a_running_helper_is_priced_from_what_it_used(
     db_session: AsyncSession, db_session_factory: Sessions, tmp_path: Path
 ) -> None:
-    deps, _, asking = await _asking(db_session, db_session_factory, tmp_path)
+    deps, tenant, asking = await _asking(db_session, db_session_factory, tmp_path)
     price = await helper_price(deps, asking, now=NOW)
     assert price is not None and price.rates == MODEL_PRICING[asking.agent.model.id]
     million = TurnState(usage_totals=UsageTotals(input_tokens=1_000_000))
     assert price.cost(million, ended=True) == Decimal(str(price.rates.input))
     unpriced = asking.agent.model.model_copy(update={"id": "claude-unknown"})
     unknown = replace(asking, agent=asking.agent.model_copy(update={"model": unpriced}))
-    assert await helper_price(deps, unknown, now=NOW) is None, "refused before it starts"
+    gone = replace(
+        asking,
+        backend_revision=_on(tenant, "selfhosted.loop", "selfhosted:acme/gone"),
+        backend_revision_origin="agent",
+    )
+    for each in (unknown, gone):
+        assert await helper_price(deps, each, now=NOW) is None, "refused before it starts"
 
     rates = provider_prices("openai.persistent_workspace")["openai", "gpt-6-luna"]
     other = HelperPrice("openai", rates)
@@ -503,6 +536,11 @@ async def test_a_running_helper_is_priced_from_what_it_used(
     )
     assert other.cost(used(known, lost), ended=False) == counted, "it may still be reported"
     assert other.cost(used(known, lost), ended=True) == counted + UNREPORTED_USD
+    lite = ("gemini", "gemini-3.5-flash-lite")
+    third = HelperPrice("gemini", provider_prices("gemini.inline_reuse")[lite])
+    odd = used(observation("gemini", observed_at=NOW, input_cache_write_tokens=1))
+    assert third.cost(odd, ended=False) == 0, "its price list has no rate for that"
+    assert third.cost(odd, ended=True) == UNREPORTED_USD
     said: list[Any] = [TextBlock(kind="text", text="Half an answer")]
     for each in (price, other):
         assert each.cost(TurnState(content=said), ended=False) == 0

@@ -426,19 +426,25 @@ async def test_a_cancelled_harness_joins_its_waiters():
 
 async def test_a_turns_cost_has_what_its_helpers_used_once_each_is_known(world) -> None:
     turn = TurnObservation(None, None, "discord", thread_id="t")
-    turn.side_costs["ask"] = SideCost(None)  # a helper that has not reported
+    turn.side_costs |= {"ask": SideCost(None), "other": SideCost(None)}  # neither has reported
     world.current["admission"] = replace(world.current["admission"], observation=turn)
     harness = Harness()
     harness.release.set()
     agent_chats = AgentChats(world.deps, drive=harness)
     row = await agent_chats.start(world.caller, agent_name="helper", message="hi", wait=True)
     assert row.cost_usd is None, "not priced while a helper's cost is not known"
-    turn.side_costs["ask"] = SideCost(Decimal("0.5"))
-    LATE_TURN_COSTS.poke(turn)
-    await LATE_TURN_COSTS.wait()
-    async with world.deps.sessionmaker() as db:
-        latest = await conversations.get(db, tenant_id=row.tenant_id, conversation_id=row.id)
-    assert latest is not None and latest.cost_usd == Decimal("2"), "(3.0 + 0.5 x 2) before markup"
+
+    async def reported(helper: str, used: str) -> Decimal | None:
+        turn.side_costs[helper] = SideCost(Decimal(used))
+        LATE_TURN_COSTS.poke(turn)
+        await LATE_TURN_COSTS.wait()
+        async with world.deps.sessionmaker() as db:
+            latest = await conversations.get(db, tenant_id=row.tenant_id, conversation_id=row.id)
+        assert latest is not None, "the conversation is still there"
+        return latest.cost_usd
+
+    assert await reported("ask", "0.2") is None, "the other's is still not known"
+    assert await reported("other", "0.3") == Decimal("2"), "(3.0 + 0.5 x 2) before markup"
 
 
 async def test_a_conversation_runs_its_turns_on_one_session_and_keeps_their_cost(world) -> None:

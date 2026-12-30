@@ -14,13 +14,16 @@ from pathlib import Path
 import httpx
 import pytest
 import uvicorn
+from daimon.adapters.mcp import helper_folder_route
 from daimon.adapters.mcp.helper_folder_route import build_helper_folder_route
-from daimon.core.helper_folder import folder_commands
+from daimon.core.helper_folder import folder_commands, one_file
 from daimon.core.stores import helper_asks, helper_folder
 from daimon.core.stores.domain import HelperAskRow, Role, TurnOriginRow
 from daimon.core.stores.file_uploads import MAX_UPLOAD_BYTES
 from daimon.core.stores.turn_origins import create_origin, mark_serving_helpers
+from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_account, make_tenant
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.routing import Route
@@ -225,6 +228,86 @@ async def test_what_the_folder_may_not_take_is_refused_in_plain_words_and_saves_
     async with committing_sessionmaker() as session:
         names = [f.path for f in await helper_folder.list_files(session, origin_id=origin.id)]
     assert names == ["ok.txt"], "the refused uploads left nothing behind"
+
+
+async def test_a_name_that_is_taken_and_a_folder_that_is_full_say_so_and_the_rest_stays(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _turn(committing_sessionmaker)
+    monkeypatch.setattr(helper_folder, "MAX_FOLDER_FILES", 2)
+    folder = f"/helper-folder/{TOKEN}"
+    async with _client(committing_sessionmaker) as client:
+        await client.put(f"{folder}/a", content=b"1")
+        taken = await client.put(f"{folder}/a/x", content=b"2")
+        archive = await client.put(folder, content=_tar({"a/x": b"2", "b": b"3"}))
+        full = await client.put(f"{folder}/c", content=b"4")
+        unnamed = await client.delete(folder)
+        kept = await client.get(folder)
+
+    assert (taken.status_code, taken.text) == (
+        409,
+        "a/x was not saved: a file and a folder can't share a name.\n",
+    )
+    assert archive.text == "Saved 1 file.\nA file and a folder can't share a name: a/x.\n"
+    assert full.status_code == 413 and "delete_file" in full.text
+    assert (unnamed.status_code, unnamed.text) == (400, "Name the one file to delete.\n")
+    assert _untar(kept.content) == {"a": b"1", "b": b"3"}
+
+
+async def test_an_archive_larger_than_the_folder_is_not_read_past_its_limit(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _turn(committing_sessionmaker)
+    monkeypatch.setattr(helper_folder_route, "MAX_UNPACKED_BYTES", 10)
+    read = 0
+
+    async def body() -> AsyncIterator[bytes]:
+        nonlocal read
+        for _ in range(5):
+            read += 1
+            yield b"123456"
+
+    async with _client(committing_sessionmaker) as client:
+        told = await client.put(
+            f"/helper-folder/{TOKEN}", content=body(), headers={"content-length": "11"}
+        )
+        assert read == 0, "its size says enough"
+        untold = await client.put(f"/helper-folder/{TOKEN}", content=body())
+    assert read == 2
+    for refused in (told, untold):
+        assert refused.status_code == 413 and refused.text.startswith("Nothing was saved.")
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [("PUT", "", _tar({"b.txt": b"b"})), ("PUT", "/c.txt", b"c"), ("DELETE", "/a.txt", b"")],
+    ids=["archive", "one file", "delete"],
+)
+async def test_what_a_stopped_helper_still_had_waiting_changes_nothing(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], method: str, path: str, body: bytes
+) -> None:
+    origin, ask = await _turn(committing_sessionmaker)
+    main, now = helper_folder.FolderAccess(origin.id, origin.tenant_id), datetime.now(UTC)
+    async with _client(committing_sessionmaker) as client:
+        async with committing_sessionmaker.begin() as writing:  # The main agent's own write.
+            await helper_folder.write_files(
+                writing, access=main, files=one_file("a.txt", b"a"), keep_newer=False, now=now
+            )
+            url = f"/helper-folder/{ask.files_token}{path}"
+            late = asyncio.create_task(client.request(method, url, content=body))
+
+            async def waits() -> bool:
+                blocked = "SELECT count(*) FROM pg_locks WHERE NOT granted "
+                by_this = "AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"
+                return await writing.scalar(text(blocked + by_this)) == 1
+
+            assert await eventually(waits)
+            await helper_asks.stop_open_asks(writing, origin_id=origin.id, now=now)
+        answer = await late
+        kept = await client.get(f"/helper-folder/{TOKEN}")
+
+    assert (answer.status_code, answer.text) == (404, "unknown or expired link\n")
+    assert _untar(kept.content) == {"a.txt": b"a"}
 
 
 def _free_port() -> int:

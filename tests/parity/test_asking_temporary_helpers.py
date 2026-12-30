@@ -41,7 +41,7 @@ from daimon.core.confirmation import AskedBy, ConfirmationAnswer, ConfirmationPr
 from daimon.core.defaults.owned import owned_scope
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.helper_folder import one_file
-from daimon.core.helper_spend import BUDGET_SPENT
+from daimon.core.helper_spend import BUDGET_SPENT, UNPRICED
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.pricing import provider_prices
 from daimon.core.provider_turn_cost import LATE_TURN_COSTS
@@ -793,6 +793,16 @@ async def test_a_model_a_helper_cannot_have_is_refused_before_anything_is_asked(
         assert not await turn.read(helper_asks.list_asks, origin_id=turn.origin.id)
 
 
+async def test_the_turn_judges_a_named_model_by_the_person_it_answers(team: Team) -> None:
+    """Here the tool took its caller for an admin, who may name any model."""
+    await _switch_off(team, "thread_providers")
+    async with _asking(team, role=Role.ADMIN) as turn:
+        refused = await turn.ask("new", model="Astra")
+        assert refused.status == "failed"
+        assert "Only the agent's owner or an admin" in refused.reply
+        assert not await turn.picks()
+
+
 async def test_a_new_helper_asked_without_a_title_is_refused_but_asked_again_needs_none(
     team: Team,
 ) -> None:
@@ -821,6 +831,42 @@ async def test_a_tool_the_agent_lacks_and_a_provider_that_is_down_stop_only_that
         assert (await turn.ask("new")).status == "failed"
         team.moves.claude.down = False
         assert (await turn.ask("new")).status == "done", "neither spends the budget"
+
+
+async def test_a_temporary_ask_recorded_without_a_setup_has_the_least(team: Team) -> None:
+    e2e, claude = team.moves.e2e, team.moves.claude
+    async with _asking(team) as turn:
+        assert (await turn.ask("new")).status == "done"
+        async with e2e.sessionmaker.begin() as db:
+            ask = await helper_asks.create_ask(
+                db,
+                tenant_id=e2e.tenant_id,
+                origin_id=turn.origin.id,
+                helper_agent_id=claude.agent.id,
+                helper_name="Helper",
+                message="Do the job",
+                now=datetime.now(UTC),
+                lane_kind="new",
+            )
+
+        async def answered() -> bool:
+            asks = await turn.read(helper_asks.list_asks, origin_id=turn.origin.id)
+            return {each.id: each.status for each in asks}[ask.id] == "done"
+
+        assert await eventually(answered)
+    bare, unset = (session["agent"] for session in claude.sessions.values())
+    assert unset == bare and not bare["mcp_servers"]
+
+
+async def test_a_helper_whose_models_price_is_not_known_never_starts(team: Team) -> None:
+    claude = team.moves.claude
+    claude.agent.model.id = "claude-unpriced"
+    async with _asking(team) as turn:
+        refused = await turn.ask("new")
+        assert refused.status == "failed" and UNPRICED in refused.reply
+        assert not claude.sessions
+        named = await turn.ask("new", model=":".join(CLAUDE))
+        assert named.status == "done", "the refusal says to name another model"
 
 
 async def test_the_spending_limit_stops_temporary_helpers_and_no_saved_agent(team: Team) -> None:
@@ -865,6 +911,11 @@ async def test_an_agent_made_in_this_turn_spends_the_turns_budget_and_a_saved_on
         assert (made.status, made.reply) == ("stopped", BUDGET_SPENT)
         for refused in (await turn.ask("Made"), await turn.ask("new")):
             assert (refused.status, refused.reply) == ("failed", BUDGET_SPENT)
+        await _hire(team, "agent_late", "Late", made=datetime.now(UTC))
+        started = len(team.moves.claude.sessions)
+        late = await turn.ask("Late")
+        assert (late.status, late.reply) == ("failed", BUDGET_SPENT), "also when first asked"
+        assert len(team.moves.claude.sessions) == started
         script.finish(next(iter(script.waiting)))
         [answer] = await turn.wait(saved)
         assert (answer.status, answer.reply) == ("done", "From Claude")
@@ -1210,7 +1261,7 @@ async def test_a_cost_gemini_has_not_told_yet_stops_nobody_until_it_is_known(
 ) -> None:
     monkeypatch.setattr(host_spend_cap, "POLL_INTERVAL_S", 0)
     gemini = team.gemini
-    gemini.running, gemini.output_tokens = True, 110_000  # $0.41
+    gemini.running, gemini.output_tokens = True, 110_000  # $0.41, twice that from 2027
 
     async def working() -> bool:
         return gemini.turns == 1
@@ -1360,6 +1411,50 @@ async def test_a_replaced_session_of_a_helper_that_leads_copies_is_the_one_count
         claude.sessions["sess_2"]["usage"]["list_cost"]["amount"] = "1100"
         [answer] = await turn.wait(ask)
         assert (answer.status, answer.reply) == ("stopped", BUDGET_SPENT)
+
+
+async def test_a_copy_that_worked_in_a_lost_session_counts_once(
+    team: Team, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What it cost is in what that session cost, so none of it is the next session's."""
+    monkeypatch.setattr(host_spend_cap, "POLL_INTERVAL_S", 0.01)
+    claude, script = team.moves.claude, Script(team.moves.claude, {"WRITE": []})
+    lost = _lose_once(claude)
+    _leads_itself(team)
+    await _credit(team, 20)
+
+    def reads() -> int:
+        return sum(c.method == "GET" and c.url.path == "/v1/sessions/sess_1" for c in claude.calls)
+
+    async def approve(_: ConfirmationPrompt) -> ConfirmationAnswer:
+        claude.sessions["sess_1"]["usage"]["list_cost"]["amount"] = "300"
+        before = reads()
+
+        async def counted() -> bool:
+            return reads() > before + 1
+
+        assert await eventually(counted)
+        return "approved"
+
+    async def in_session(session: str) -> None:
+        async def waiting() -> bool:
+            return session in script.waiting
+
+        assert await eventually(waiting)
+
+    async with _asking(team, confirm=approve) as turn:
+        ask = await turn.ask("new", "WRITE", tools=["daimon-mcp"], wait=False)
+        await in_session("sess_1")
+        script.copy_worked("sess_1", 4_000_000)
+        script._emit("sess_1", _held_call("daimon-mcp", GATED))  # pyright: ignore[reportPrivateUsage]
+        await in_session("sess_2")
+        assert lost == ["sess_1"]
+        script._emit("sess_2", [_spent(2_000_000)])  # pyright: ignore[reportPrivateUsage]
+        script.finish("sess_2")
+        assert (await turn.wait(ask))[0].status == "done"
+        assert (await turn.ask("new")).status == "done"
+    left = claude.sessions["sess_3"]["budget"]["max_list_cost"]["amount"]
+    assert left == "600", "$3 for the lost session, $1 for the next, and no more for the copy"
 
 
 def _limited(team: Team, *hosts: str, servers: bool) -> None:
@@ -2141,8 +2236,10 @@ async def test_a_temporary_helper_calls_a_connected_server_it_was_given_through_
     team.moves.openai.uses = team.gemini.uses = ("notes", _read_note)
 
     async with _asking(team, hosted=to != A) as turn:
+        alone = await turn.ask("new", model=to[1], tools=["notes"])
         answer = await turn.ask("new", model=to[1], tools=["notes", "daimon-mcp"])
 
+    assert alone.status == "failed" and "Give it daimon-mcp too." in alone.reply
     assert answer.status == "done", answer.reply
     assert notes.calls == [("read_note", {"title": "Plan"})], "the call must reach the server once"
     assert notes.keys == {None}, "the server must not be shown Daimon's own credential"
