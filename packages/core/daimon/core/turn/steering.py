@@ -85,6 +85,8 @@ class Reply:
         self._confirmation_events: dict[str, asyncio.Event] = {}
         self.recorded: Callable[[str], Awaitable[bool]] | None = None
         self.persist_processed: Callable[[str, str], Awaitable[None]] | None = None
+        self.on_open: Callable[[], Awaitable[None]] | None = None
+        self._recovery: asyncio.Task[None] | None = None
 
     def confirm(self, key: str) -> None:
         """The running turn journaled the harness's proof that it took this input."""
@@ -100,22 +102,6 @@ class Reply:
     def offered(self, key: str, state: str | None) -> bool:
         """One answer for every exit: the running reply's proof wins over the receipt."""
         return self.confirmed(key) or state in ("queued", "processed")
-
-    def processed_receipt(self, key: str) -> bool:
-        """The harness definitively accepted an offer, even without input events."""
-        task = self._offers.get(key)
-        return (
-            task is not None
-            and task.done()
-            and not task.cancelled()
-            and task.exception() is None
-            and task.result() == "processed"
-        )
-
-    @property
-    def offer_count(self) -> int:
-        """The settled reply cannot accept more offers; bound the finish rechecks."""
-        return len(self._offers)
 
     def open(
         self,
@@ -145,6 +131,21 @@ class Reply:
 
             self._steer, self._end = in_turn, end_in_turn
             self.recorded = recorded
+            if self.on_open is not None:
+                on_open = self.on_open
+
+                async def recover() -> None:
+                    await on_open()
+
+                self._recovery = asyncio.create_task(recover())
+
+    async def wait_recovery(self) -> None:
+        """A reattached turn's saved offer is queried before its finish decision."""
+        if self._recovery is not None:
+            try:
+                await asyncio.shield(self._recovery)
+            except Exception:
+                log.warning("steering.recovery_failed", exc_info=True)
 
     def offer(
         self, person: str, text: str, key: str, load: Load | None = None
@@ -192,6 +193,7 @@ class Reply:
     async def settle(self) -> None:
         """Close, then record each offer the backend delivered; one still waiting ends the
         turn, so its answer becomes final. One undecided at the bound waits for `took`."""
+        await self.wait_recovery()
         self._closed = True
         offers = [(key, task) for key, task in self._offers.items() if not self.confirmed(key)]
         for key, _ in offers:

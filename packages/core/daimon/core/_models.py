@@ -9445,11 +9445,6 @@ class AgentChatConversation(Base):
     created_at: Mapped[TsNow]
     updated_at: Mapped[TsNow]
     archived_at: Mapped[datetime | None]
-    # Kept for rolling deployment of workers that still know this column. New
-    # code never reads or writes it; the scalar next_* fields are the queue.
-    next_items: Mapped[list[dict[str, Any]]] = mapped_column(
-        JSONB, server_default=text("'[]'::jsonb")
-    )
     processed_offers: Mapped[dict[str, str]] = mapped_column(
         JSONB, server_default=text("'{}'::jsonb")
     )

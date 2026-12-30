@@ -1051,7 +1051,7 @@ class SelfHostedTurnIO(HostedTurnIO):
         baseline_loader: SelfHostedBaselineLoader | None = None,
         spend_guard: SpendGuard | None = None,
         message_key: str | None = None,
-        steer_text: Callable[[ResourceRef, str], Awaitable[str | None]] | None = None,
+        steer_text: Callable[[ResourceRef, str], Awaitable[tuple[str, str] | None]] | None = None,
     ) -> None:
         super().__init__(
             backend,
@@ -1104,8 +1104,9 @@ class SelfHostedTurnIO(HostedTurnIO):
             if (
                 not text
                 and self._steer_text is not None
-                and (saved_text := await self._steer_text(self._session, key))
+                and (saved := await self._steer_text(self._session, payload.input_id or key))
             ):
+                key, saved_text = saved
                 text = (TextPart(text=saved_text),)
             if text:
                 enriched = payload.model_copy(update={"content": text}).model_dump(mode="json")
@@ -1118,7 +1119,7 @@ class SelfHostedTurnIO(HostedTurnIO):
             await super()._record_event(
                 Event(
                     type="native.daimon.steer_taken",
-                    payload={"key": key},
+                    payload={"key": key, "input_id": payload.input_id},
                     id=taken_id,
                     session_id=self._session.id,
                     turn_id=event.turn_id,
@@ -1161,7 +1162,10 @@ class SelfHostedTurnIO(HostedTurnIO):
             for event in events:
                 if event.turn_id != self._root:
                     continue
-                if event.type == "native.daimon.steer_taken" and event.payload.get("key") == key:
+                if event.type == "native.daimon.steer_taken" and event.payload.get("key") in (
+                    key,
+                    input_id,
+                ):
                     return True
                 if event.type == "user.message" and event.native.event_type == "user_input":
                     payload = UserMessagePayload.model_validate(event.payload)

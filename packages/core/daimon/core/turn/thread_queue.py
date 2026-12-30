@@ -146,7 +146,10 @@ class ThreadQueue[Key: Hashable, Message]:
         escaping error or cancellation leaves only later batches in pending.
         `steered` names each message's key, and finishes those a reply took.
         """
-        recorded: list[Callable[[str], Awaitable[bool]]] = []
+        reply = self.processing.reply_for(key) if isinstance(self.processing, HeldThreads) else None
+        recorded: list[Callable[[str], Awaitable[bool]]] = (
+            [reply.recorded] if reply is not None and reply.recorded is not None else []
+        )
         turns = initial if initial is not None else compose(await self._pop(key, steered, recorded))
         while turns:
             for turn in turns:

@@ -205,6 +205,7 @@ def _assert_offer_callers(paths: list[tuple[Path, Path]]) -> None:
         ("packages/core/daimon/core/turn/thread_queue.py", "HeldThreads", "offer"),
         ("packages/core/daimon/core/dm_debounce.py", "DmBurst", "offer"),
         ("packages/core/daimon/core/agent_chat_turns.py", "AgentChats", "_send"),
+        ("packages/core/daimon/core/agent_chat_turns.py", "AgentChats", "recover_offer"),
     }
 
 
@@ -236,6 +237,21 @@ def test_every_offer_caller_keeps_a_key_until_the_next_reply_decision() -> None:
         for call in _calls(send, "partition_followups")
         for keyword in call.keywords
     ), "a locked send must not await the harness"
+    run = next(
+        node
+        for node in chats.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_run"
+    )
+    assert min(call.lineno for call in _calls(run, "wait_recovery")) < min(
+        call.lineno for call in _calls(run, "_finish_turn")
+    ), "a recovered offer's false answer must reach the durable finish decision"
+    reattach = next(
+        node
+        for node in chats.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "reattach"
+    )
+    assert "claimed.next_turn_id" in ast.unparse(reattach)
+    assert "claimed.next_message" in ast.unparse(reattach)
     for path, owner, methods in (
         ("turn/thread_queue.py", "ThreadQueue", ("_pop",)),
         ("dm_debounce.py", "DmBurst", ("answer", "ask_again")),

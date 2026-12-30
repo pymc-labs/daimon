@@ -598,7 +598,9 @@ class SelfHostedEvents:
         if not message.content:
             raise ProviderError("invalid_request", retryable=False, native_code="empty_input")
         input_id = steer_input_id(session, key)
-        turn_id = turn_id or (await self.reconcile(scope, session)).active_root_turn
+        turn_id = turn_id or expected_turn
+        if turn_id is None:
+            turn_id = (await self.reconcile(scope, session)).active_root_turn
         if turn_id is None:
             raise ProviderError("conflict", retryable=False, native_code="turn_not_running")
         if expected_turn is not None and expected_turn != turn_id:

@@ -22,7 +22,6 @@ async def test_agent_chat_migration_down_up_matches_the_model(db_session: AsyncS
     assert spec is not None and spec.loader is not None, "the migration loads"
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    offers = load_migration("agent_chat_offers")
     processed = load_migration("agent_chat_processed_offers")
     connection = await db_session.connection()
 
@@ -33,7 +32,6 @@ async def test_agent_chat_migration_down_up_matches_the_model(db_session: AsyncS
             names = inspect(sync).get_table_names(schema=here)
             assert not set(TABLES) & set(names), "the downgrade drops both tables"
             module.upgrade()
-            offers.upgrade()
             processed.upgrade()
             for table in TABLES:
                 columns = [c["name"] for c in inspect(sync).get_columns(table, schema=here)]

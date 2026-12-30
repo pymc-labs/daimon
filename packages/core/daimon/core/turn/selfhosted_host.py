@@ -145,7 +145,7 @@ class SelfHostedHostRuntime(TurnRuntime):
     record_usage: Callable[[UsageObservation, str], Awaitable[bool]] | None = None
     finalize: Callable[[], Awaitable[None]] | None = None
     history_cursor: Callable[[ResourceRef], Awaitable[int]] | None = None
-    steer_text: Callable[[ResourceRef, str], Awaitable[str | None]] | None = None
+    steer_text: Callable[[ResourceRef, str], Awaitable[tuple[str, str] | None]] | None = None
     explicit_ask: Callable[[str], bool] | None = None
     skipped_notice: Callable[[], str] | None = None
     #: Stops a reply whose priced usage passes the setup's per-reply limit.
@@ -965,14 +965,14 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
     backend = driver(runtime, revision, scope, binding, store=store)
     ref = session_ref(binding)
 
-    async def steer_text(target: ResourceRef, key: str) -> str | None:
+    async def steer_text(target: ResourceRef, input_id: str) -> tuple[str, str] | None:
         if target != ref:
             raise ScopeViolation(target.id, "steered message differs from bound session")
         from daimon.core.stores import agent_chat_conversations
 
         async with request.deps.sessionmaker() as db:
             return await agent_chat_conversations.queued_text_for_input(
-                db, tenant_id=request.tenant_id, session_id=ref.id, key=key
+                db, tenant_id=request.tenant_id, target=target, input_id=input_id
             )
 
     runtime = replace(runtime, steer_text=steer_text)

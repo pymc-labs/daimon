@@ -10,6 +10,7 @@ from daimon.core._models import AgentChatConversation
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.turn import steering
 from daimon.testing.factories import make_account
+from mux.contracts.ids import ResourceRef
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -197,15 +198,19 @@ async def test_mixed_workers_use_the_legacy_queue_as_the_authority(
     assert queued is not None and queued.next_message is None
     assert queued.processed_offers == {"keyed": "already answered"}
     await conversations.set_session(db_session, **processed, session_id="processed-session")
-    assert (
-        await conversations.queued_text_for_input(
-            db_session,
-            tenant_id=account.tenant_id,
-            session_id="processed-session",
-            key="keyed",
-        )
-        == "already answered"
-    )
+    assert await conversations.queued_text_for_input(
+        db_session,
+        tenant_id=account.tenant_id,
+        target=ResourceRef(
+            id="processed-session",
+            kind="session",
+            provider="selfhosted",
+            account_scope_id="account",
+            tenant_id="tenant",
+            account_id="account",
+        ),
+        input_id="keyed",
+    ) == ("keyed", "already answered")
     # A rolled-back worker finishes using only the scalar fields. On upgrade,
     # the durable receipt remains, without a second waiting queue.
     await db_session.execute(
@@ -336,6 +341,47 @@ async def test_settlement_receipt_survives_restart_before_finish(
     # A new worker has no reply object or in-memory receipt.
     steering.current.set(None)
     await db_session.flush()
+    db_session.expunge_all()
+    following = await conversations.finish_turn(
+        db_session, **key, turn_id="first", error=None, cost_usd=None, now=NOW
+    )
+    assert following is not None and following.status == "idle"
+    assert following.next_message is None
+
+
+async def test_exact_receipt_for_one_paragraph_message_still_counts_after_restart(
+    db_session: AsyncSession,
+) -> None:
+    account = await make_account(db_session)
+    key = {"tenant_id": account.tenant_id, "conversation_id": uuid.uuid4()}
+    await conversations.create(
+        db_session,
+        **key,
+        account_id=account.id,
+        external_user_id="person",
+        agent_id="agent",
+        agent_name="helper",
+        platform="discord",
+        channel_id="channel",
+        surface="agent_chat",
+        personal_memory=False,
+        billing_exempt=None,
+        agent_revision="revision",
+        title=None,
+        now=NOW,
+    )
+    await conversations.begin_turn(db_session, **key, turn_id="first", message="first", now=NOW)
+    text = "paragraph one\n\nparagraph two"
+    await conversations.queue_next(
+        db_session, **key, turn_id="one-offer", message=text, offer_key="one-offer", now=NOW
+    )
+    # The receipt is durable, then an older scalar writer leaves the same
+    # waiting message. No text separator is an identity signal.
+    await db_session.execute(
+        update(AgentChatConversation)
+        .where(AgentChatConversation.id == key["conversation_id"])
+        .values(processed_offers={"one-offer": text})
+    )
     db_session.expunge_all()
     following = await conversations.finish_turn(
         db_session, **key, turn_id="first", error=None, cost_usd=None, now=NOW

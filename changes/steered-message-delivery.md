@@ -1,1 +1,1 @@
-- **Follow-up messages stay answered once.** When a running self-hosted reply takes a follow-up, Daimon keeps that result even if its answer is lost or arrives after the message is queued for another reply.
+- **Follow-ups survive reply handovers.** Daimon checks the harness's saved input and receipts before starting another reply for a waiting message. A harness that provides neither can still cause a second answer; appended messages that share one queue identity can also repeat.

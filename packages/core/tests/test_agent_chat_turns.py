@@ -15,7 +15,7 @@ from typing import Any, cast
 import pytest
 import pytest_asyncio
 from daimon.core import agent_chat_turns as chats
-from daimon.core._models import Journal
+from daimon.core._models import AgentChatConversation, Journal
 from daimon.core.agent_chat_turns import AgentChats, ChatCaller, ConversationRefused, DriveRequest
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ResolvedConfig
@@ -42,7 +42,7 @@ from mux.contracts.events import Event, TextPart, UserMessagePayload
 from mux.contracts.ids import ChannelRef, ResourceRef, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.state.lease import Slot
-from sqlalchemy import text
+from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 12, 18, 12, tzinfo=UTC)
@@ -612,6 +612,183 @@ async def test_mcp_keeps_the_receipt_of_the_reply_it_offered_to(world, turns) ->
     assert [request.message for request in harness.requests] == ["first"]
 
 
+@pytest.mark.parametrize("proof", ["receipt", "event"])
+async def test_sender_rechecks_proof_after_reply_finishes_before_row_lock(
+    world, turns, proof
+) -> None:
+    """Settlement starts after the unlocked check but before the sender's row lock."""
+    key = {"tenant_id": world.account.tenant_id, "conversation_id": uuid.uuid4()}
+    async with world.deps.sessionmaker.begin() as db:
+        await conversations.create(
+            db,
+            **key,
+            account_id=world.account.id,
+            external_user_id="ann",
+            agent_id="agent",
+            agent_name="helper",
+            platform="discord",
+            channel_id="channel",
+            surface="agent_chat",
+            personal_memory=False,
+            billing_exempt=None,
+            agent_revision=chats.agent_revision(world.current["admission"]),
+            title=None,
+            now=NOW,
+        )
+        row = await conversations.begin_turn(db, **key, turn_id="first", message="first", now=NOW)
+        await conversations.set_session(db, **key, session_id="session-1")
+    assert row is not None
+    await PostgresStateStore(world.deps.sessionmaker).put_binding(
+        ProviderBinding(
+            id="binding-" + uuid.uuid4().hex,
+            thread=ThreadRef(
+                channel=ChannelRef(
+                    tenant_id=str(row.tenant_id), platform="discord", channel_id="channel"
+                ),
+                thread_id=chats.agent_chat_scope(row.id),
+            ),
+            provider="selfhosted",
+            profile="selfhosted.loop",
+            native_refs={"session": "session-1"},
+            generation=1,
+            config_revision=0,
+        ),
+        expected_generation=0,
+    )
+    first_answer, requery_entered, requery_release = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    attempts = 0
+
+    async def steer(text: str, offer_key: str, media: Any) -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            first_answer.set()
+            raise ConnectionError("harness answer lost")
+        requery_entered.set()
+        await requery_release.wait()
+        return "processed" if proof == "receipt" else "queued"
+
+    async def end() -> None:
+        return None
+
+    reply = steering.begin()
+    assert steering.bind("ann", "session-1") is reply
+    reply.open("session-1", steer, end)
+
+    async def persist_processed(offer_key: str, text: str) -> None:
+        async with sessions.begin() as db:
+            await conversations.record_processed_offer(db, **key, key=offer_key, text=text)
+
+    reply.persist_processed = persist_processed
+    harness = Harness()
+    harness.release.set()
+    agent_chats = turns.process(harness)
+    agent_chats._runners[key["conversation_id"]] = chats._Runner("first", reply=reply)
+    sessions = world.deps.sessionmaker
+    entered, release, decided = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    armed = asyncio.Event()
+    sending: asyncio.Task[Any] | None = None
+
+    class GatedSessions:
+        def __call__(self):
+            return sessions()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(sessions, name)
+
+        @asynccontextmanager
+        async def begin(self):
+            gated = armed.is_set() and asyncio.current_task() is sending
+            if gated:
+                entered.set()
+                await release.wait()
+            try:
+                async with sessions.begin() as db:
+                    yield db
+            finally:
+                if gated:
+                    decided.set()
+
+    world.deps.sessionmaker = GatedSessions()
+    sending = asyncio.create_task(
+        agent_chats._send(
+            row,
+            world.current["admission"],
+            world.caller,
+            "taken before lock",
+            lifecycle=None,
+            wait=False,
+        )
+    )
+    await first_answer.wait()
+    armed.set()
+    await entered.wait()
+    offer_key = next(iter(reply._offers))
+    settling = asyncio.create_task(reply.settle())
+    await requery_entered.wait()
+    async with sessions.begin() as db:
+        finished = await conversations.finish_turn(
+            db, **key, turn_id="first", error=None, cost_usd=None, now=NOW
+        )
+    assert finished is not None and finished.status == "idle"
+    release.set()
+    await decided.wait()  # the old code committed a second claim before proof arrived
+    if proof == "event":
+        async with sessions.begin() as db:
+            db.add_all(
+                [
+                    Journal(
+                        session_id="session-1",
+                        sequence=sequence,
+                        tenant_id=row.tenant_id,
+                        source_key=source,
+                        revision=0,
+                        preview=False,
+                        event=event,
+                    )
+                    for sequence, source, event in (
+                        (
+                            0,
+                            "selfhosted:message:steer:" + offer_key,
+                            {
+                                "type": "user.message",
+                                "payload": {
+                                    "input_id": offer_key,
+                                    "mode": "steer",
+                                    "content": [{"type": "text", "text": "taken before lock"}],
+                                },
+                                "native": {"event_type": "user_input"},
+                            },
+                        ),
+                        (
+                            1,
+                            "selfhosted:taken:" + offer_key,
+                            {
+                                "type": "native.daimon.steer_taken",
+                                "payload": {
+                                    "key": offer_key,
+                                    "input_id": offer_key,
+                                },
+                            },
+                        ),
+                    )
+                ]
+            )
+        reply.confirm(offer_key)
+    requery_release.set()
+    await settling
+    sent = await sending
+    if not agent_chats._tasks:
+        agent_chats._runners.pop(key["conversation_id"], None)
+    await turns.join(agent_chats)
+    assert sent.status == "idle"
+    assert not harness.requests, "the already answered message starts no new reply"
+
+
 async def test_a_queued_key_between_an_early_read_and_finish_is_checked(world) -> None:
     conversation_id = uuid.uuid4()
     key = {"tenant_id": world.account.tenant_id, "conversation_id": conversation_id}
@@ -655,6 +832,59 @@ async def test_a_queued_key_between_an_early_read_and_finish_is_checked(world) -
     finish_allowed.set()
     following = await finishing
     assert following is not None and (following.turn_id, following.message) == ("late", "late")
+
+
+async def test_successor_finishes_a_prior_replys_unsettled_offer_without_sticking(
+    world, turns, monkeypatch
+) -> None:
+    """The successor has no offers of its own, yet must resolve the previous one's key."""
+    monkeypatch.setattr(steering, "_ASKS", 1)
+    key = {"tenant_id": world.account.tenant_id, "conversation_id": uuid.uuid4()}
+    async with world.deps.sessionmaker.begin() as db:
+        await conversations.create(
+            db,
+            **key,
+            account_id=world.account.id,
+            external_user_id="ann",
+            agent_id="agent",
+            agent_name="helper",
+            platform="discord",
+            channel_id="channel",
+            surface="agent_chat",
+            personal_memory=False,
+            billing_exempt=None,
+            agent_revision=chats.agent_revision(world.current["admission"]),
+            title=None,
+            now=NOW,
+        )
+        await conversations.begin_turn(db, **key, turn_id="A", message="A", now=NOW)
+        await conversations.queue_next(db, **key, turn_id="B", message="B", offer_key="B", now=NOW)
+        await db.execute(
+            update(AgentChatConversation)
+            .where(AgentChatConversation.id == key["conversation_id"])
+            .values(runner_seen_at=NOW - timedelta(days=1))
+        )
+
+    async def queued(text: str, offer_key: str, media: Any) -> str:
+        return "queued"
+
+    async def end() -> None:
+        return None
+
+    reply = steering.begin()
+    assert steering.bind("ann", "session-1") is reply
+    reply.open("session-1", queued, end)
+    await steering.offer(reply, "ann", "B", "B")
+    await reply.settle()
+    harness = Harness()
+    harness.release.set()
+    agent_chats = turns.process(harness)
+    stale = await agent_chats.get(**key)
+    assert stale is not None and await agent_chats.reattach(stale)
+    await turns.join(agent_chats)
+    done = await agent_chats.get(**key)
+    assert done is not None and done.status == "idle"
+    assert [request.message for request in harness.requests] == ["A"]
 
 
 async def test_processed_offer_after_successor_starts_is_not_queued(world, turns) -> None:
@@ -770,6 +1000,76 @@ async def test_a_restarted_mcp_queue_reads_taken_proof_before_starting_a_reply(
             "taken",
             "taken late\n\nstill waiting",
         )
+
+
+async def test_reattach_requeries_a_processed_receipt_lost_before_commit(world, turns) -> None:
+    """The harness remembers processed; the old process left only a queued row."""
+    key = {"tenant_id": world.account.tenant_id, "conversation_id": uuid.uuid4()}
+    async with world.deps.sessionmaker.begin() as db:
+        await conversations.create(
+            db,
+            **key,
+            account_id=world.account.id,
+            external_user_id="ann",
+            agent_id="agent",
+            agent_name="helper",
+            platform="discord",
+            channel_id="channel",
+            surface="agent_chat",
+            personal_memory=False,
+            billing_exempt=None,
+            agent_revision=chats.agent_revision(world.current["admission"]),
+            title=None,
+            now=NOW,
+        )
+        await conversations.begin_turn(db, **key, turn_id="first", message="first", now=NOW)
+        await conversations.set_session(db, **key, session_id="session-1")
+        await conversations.queue_next(
+            db, **key, turn_id="lost-receipt", message="follow-up", now=NOW
+        )
+        await db.execute(
+            update(AgentChatConversation)
+            .where(AgentChatConversation.id == key["conversation_id"])
+            .values(runner_seen_at=NOW - timedelta(days=1))
+        )
+    processed, commit_gate = asyncio.Event(), asyncio.Event()
+
+    async def delivered(text: str, offer_key: str, media: Any) -> str:
+        assert (text, offer_key) == ("follow-up", "lost-receipt")
+        processed.set()
+        return "processed"
+
+    async def end() -> None:
+        return None
+
+    async def lost_commit(offer_key: str, text: str) -> None:
+        await commit_gate.wait()
+        raise ConnectionError("the old process stopped before its receipt commit")
+
+    old_reply = steering.begin()
+    assert steering.bind("ann", "session-1") is old_reply
+    old_reply.persist_processed = lost_commit
+    old_reply.open("session-1", delivered, end)
+    old_offer = asyncio.create_task(steering.offer(old_reply, "ann", "follow-up", "lost-receipt"))
+    await processed.wait()
+    async with world.deps.sessionmaker() as db:
+        before = await conversations.get(db, **key)
+    assert before is not None and before.processed_offers == {}
+    commit_gate.set()
+    with pytest.raises(ConnectionError, match="before its receipt commit"):
+        await old_offer
+    harness = Harness()
+    restarted = turns.process(harness)
+    row = await restarted.get(**key)
+    assert row is not None and row.processed_offers == {}
+    assert await restarted.reattach(row)
+    await turns.ready(restarted, harness, row)
+    harness.release.set()
+    await turns.join(restarted)
+    done = await restarted.get(**key)
+    assert done is not None and done.status == "idle"
+    assert done.next_message is None and done.processed_offers == {"lost-receipt": "follow-up"}
+    assert [request.message for request in harness.requests] == ["first"]
 
 
 async def test_reattached_turn_drops_a_follow_up_taken_before_its_marker(world, turns) -> None:

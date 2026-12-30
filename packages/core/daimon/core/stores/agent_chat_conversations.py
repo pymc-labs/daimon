@@ -19,8 +19,10 @@ from typing import Any, Literal
 from daimon.core._models import AgentChatBundle, AgentChatConversation, Journal
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
 from daimon.core.turn import steering
+from mux.contracts.ids import ResourceRef
+from mux.drivers.selfhosted import steer_input_id
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
-from sqlalchemy import ColumnElement, Update, cast, delete, literal, or_, select, update
+from sqlalchemy import ColumnElement, Update, cast, delete, literal, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -329,20 +331,24 @@ def _row(current: AgentChatConversation) -> AgentChatConversationRow:
 
 
 async def queued_text_for_input(
-    session: AsyncSession, *, tenant_id: uuid.UUID, session_id: str, key: str
-) -> str | None:
-    """The durable queued text for a harness input replayed by a new worker."""
+    session: AsyncSession, *, tenant_id: uuid.UUID, target: ResourceRef, input_id: str
+) -> tuple[str, str] | None:
+    """The durable offer key and text for a harness input replayed by a new worker."""
     current = await session.scalar(
         select(AgentChatConversation).where(
             AgentChatConversation.tenant_id == tenant_id,
-            AgentChatConversation.session_id == session_id,
+            AgentChatConversation.session_id == target.id,
         )
     )
     if current is None:
         return None
-    if current.next_turn_id == key:
-        return current.next_message
-    return current.processed_offers.get(key)
+    candidates = (
+        [(current.next_turn_id, current.next_message)] if current.next_turn_id else []
+    ) + list(current.processed_offers.items())
+    for key, text in candidates:
+        if text is not None and steer_input_id(target, key) == input_id:
+            return key, text
+    return None
 
 
 async def record_processed_offer(
@@ -368,35 +374,45 @@ async def record_processed_offer(
         await session.flush()
 
 
-async def recorded_taken(session: AsyncSession, session_id: str | None, key: str) -> bool:
-    """The queued key matched a harness input event, even after a process restart."""
+async def recorded_taken(
+    session: AsyncSession, session_id: str | None, key: str, text: str
+) -> bool:
+    """The harness took this exact queued input, including its original text."""
     if session_id is None:
         return False
-    receipt = await session.scalar(
-        select(AgentChatConversation.processed_offers).where(
-            AgentChatConversation.session_id == session_id
+    marker = await session.scalar(
+        select(Journal.event).where(
+            Journal.session_id == session_id,
+            Journal.source_key == "selfhosted:taken:" + key,
         )
     )
-    if receipt is not None and key in receipt:
-        return True
-    return (
-        await session.scalar(
-            select(Journal.sequence).where(
-                Journal.session_id == session_id,
-                or_(
-                    (
-                        (Journal.source_key == "selfhosted:taken:" + key)
-                        & (Journal.event["type"].astext == "native.daimon.steer_taken")
-                    ),
-                    (
-                        (Journal.event["type"].astext == "user.message")
-                        & (Journal.event["payload"]["input_id"].astext == key)
-                        & (Journal.event["native"]["event_type"].astext == "user_input")
-                    ),
-                ),
-            )
+    input_id = marker.get("payload", {}).get("input_id", key) if marker is not None else key
+    rows = await session.scalars(
+        select(Journal.event).where(
+            Journal.session_id == session_id,
+            Journal.source_key.in_(
+                ("selfhosted:message:steer:" + input_id, "selfhosted:message:steer:" + key)
+            ),
         )
-        is not None
+    )
+    events = list(rows)
+    proof = (
+        marker is not None
+        and marker.get("payload", {}).get("key") == key
+        or any(
+            event.get("type") == "user.message"
+            and event.get("native", {}).get("event_type") == "user_input"
+            and event.get("payload", {}).get("input_id") == key
+            for event in events
+        )
+    )
+    return proof and any(
+        event.get("type") == "user.message"
+        and any(
+            part.get("type") == "text" and part.get("text") == text
+            for part in event.get("payload", {}).get("content", [])
+        )
+        for event in events
     )
 
 
@@ -413,16 +429,12 @@ async def _next_reply(
     _, waiting = await steering.partition_followups(
         _queued(current),
         lambda item: item.turn_id,
-        recorded=lambda key: recorded_taken(session, current.session_id, key),
-        receipt_processed=lambda item: (
-            current.processed_offers.get(item.turn_id) == item.text and "\n\n" not in item.text
+        recorded=lambda key: recorded_taken(
+            session, current.session_id, key, current.next_message or ""
         ),
+        receipt_processed=lambda item: current.processed_offers.get(item.turn_id) == item.text,
         resolve_unsettled=False,
     )
-    # One scalar cannot distinguish later appends under the first key. If it
-    # contains a joined message, answer it rather than discard anyone's text.
-    if not waiting and current.next_message is not None and "\n\n" in current.next_message:
-        waiting = _queued(current)
     if not waiting:
         current.next_turn_id = current.next_message = current.next_role = None
         current.next_role_ids = []
@@ -453,6 +465,10 @@ async def queue_next(
     )
     if current is None or current.status != "running" or current.archived_at is not None:
         return None
+    if keys := steering.unsettled_keys(
+        tuple(key for key in (current.next_turn_id, offer_key) if key is not None)
+    ):
+        raise UnsettledOffers(keys)
     await _next_reply(session, current)
     if receipt_processed:
         current.processed_offers = {**current.processed_offers, turn_id: message}
