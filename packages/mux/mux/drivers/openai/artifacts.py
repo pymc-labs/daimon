@@ -108,7 +108,7 @@ class OpenAIArtifacts:
             async for chunk in body:
                 size += len(chunk)
                 if size > 512 * 1024 * 1024:
-                    raise self._c.unsupported("provider_file_size_limit")
+                    raise self._c.missing_capability_error("provider_file_size_limit")
                 file.write(chunk)
             file.seek(0)
             raw = await self._resource.multipart(
