@@ -5,10 +5,13 @@ routines and agent-chat turns are not tool calls."""
 from __future__ import annotations
 
 import ast
+import asyncio
 import datetime as dt
+import gc
 import uuid
 from pathlib import Path
 from typing import cast
+from weakref import ref
 
 import pytest
 from daimon.adapters.mcp.auth.verifier import CHAT_EXECUTION_CLAIM, TOKEN_KIND_CLAIM
@@ -23,15 +26,57 @@ from daimon.core.security_audit import record_authz_denial
 from daimon.core.stores import monitoring as store
 from daimon.core.stores.domain import FeatureTarget, MonitoredEventRow
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.testing import db as db_fixtures
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.factories import make_account, make_tenant
 from fastmcp import FastMCP
 from fastmcp.exceptions import AuthorizationError, ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 AGENT_CHAT = Path(__file__).resolve().parents[1] / "daimon/adapters/mcp/tools/agent_chat.py"
 TOKEN = "monitoring-test-credential"
+
+
+async def test_database_drain_waits_for_monitoring_after_server_is_dropped(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    server = _server(committing_sessionmaker, uuid.uuid4(), uuid.uuid4())
+    middleware = next(m for m in server.middleware if isinstance(m, IdentityMiddleware))
+    # A fixture setup drain must leave this middleware registered for teardown.
+    await db_fixtures._drain_background_tasks()  # pyright: ignore[reportPrivateUsage]
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def write() -> None:
+        async with committing_sessionmaker() as session, session.begin():
+            await session.execute(text("SELECT 1"))
+            started.set()
+            await release.wait()
+
+    middleware._queue_monitoring("tool", write)  # pyright: ignore[reportPrivateUsage]
+    task = next(iter(middleware._monitoring_tasks))  # pyright: ignore[reportPrivateUsage]
+    server_ref = ref(server)
+    middleware_ref = ref(middleware)
+    del middleware, server
+    teardown: asyncio.Task[None] | None = None
+    try:
+        gc.collect()
+        assert server_ref() is None
+        await started.wait()
+        assert middleware_ref() is not None
+        teardown = asyncio.create_task(db_fixtures._drain_background_tasks())  # pyright: ignore[reportPrivateUsage]
+        marker = asyncio.Event()
+        asyncio.get_running_loop().call_soon(marker.set)
+        await marker.wait()
+        assert not teardown.done(), "database teardown must await the monitoring writer"
+    finally:
+        release.set()
+        if teardown is not None:
+            await teardown
+        await task
+    assert task.done()
 
 
 async def _seed(sm: async_sessionmaker[AsyncSession], *, monitored: bool) -> tuple[uuid.UUID, ...]:
