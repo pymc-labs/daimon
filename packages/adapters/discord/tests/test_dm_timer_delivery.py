@@ -128,10 +128,10 @@ async def test_a_dm_timer_the_owner_may_no_longer_receive_is_skipped(
     assert row.skip_reason == "admission_denied:invoker_not_allowed"
 
 
-async def test_a_non_timer_in_a_dm_scope_is_skipped_not_run(
+async def test_a_non_timer_in_a_channel_scope_is_skipped_not_run(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    _, key = await _seed(db_session_factory, thread_id=f"dm:{uuid.uuid4()}", reason="task_handoff")
+    _, key = await _seed(db_session_factory, thread_id=f"ch:{uuid.uuid4()}", reason="task_handoff")
     bot = _bot(db_session_factory)
     run = AsyncMock()
     bot._run_dm_timer = run  # pyright: ignore[reportPrivateUsage]
@@ -204,6 +204,7 @@ class _Delivery:
     present: bool
     member_error: Exception | None = None
     open_error: Exception | None = None
+    server: str | None = None
 
     async def run(self, sessionmaker: async_sessionmaker[AsyncSession]) -> int:
         policy = self.policy
@@ -215,6 +216,7 @@ class _Delivery:
             member_present=AsyncMock(return_value=self.present, side_effect=self.member_error),
             dm_policy=lambda _tenant: policy,
             membership_resolver=None,
+            server_of=lambda _guild_id: self.server,
         )
 
 
@@ -247,6 +249,18 @@ async def _delivery(
         member_error=member_error,
         open_error=open_error,
     )
+
+
+async def test_the_reply_opens_by_naming_the_timer_and_its_server(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    delivery = await _delivery(db_session_factory, text="hello")
+    delivery.server = "Acme"
+
+    await delivery.run(db_session_factory)
+
+    said = delivery.channel.send.await_args.kwargs["content"]
+    assert said == '-# Timer "drink some water" in Acme\n\nhello'
 
 
 async def test_the_reply_is_sent_in_chunks_with_mentions_off(

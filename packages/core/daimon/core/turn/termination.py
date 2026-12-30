@@ -41,6 +41,7 @@ from mux.errors import ProviderError
 
 __all__ = [
     "NOT_USER_FAILURES",
+    "STOPPED_ENDS",
     "USER_VISIBLE_FAILURES",
     "TerminationReason",
     "denial_termination_reason",
@@ -117,6 +118,15 @@ class TerminationReason(StrEnum):
 
 _NOT_FAILURES = frozenset({TerminationReason.COMPLETED, TerminationReason.INTERRUPTED})
 
+
+STOPPED_ENDS = frozenset(
+    {
+        TerminationReason.INTERRUPTED,
+        TerminationReason.INTERRUPT_TIMEOUT,
+        TerminationReason.RECOVERY_CANCELLED,
+    }
+)
+"""Ends where someone stopped the turn before it finished."""
 
 USER_VISIBLE_FAILURES = frozenset(
     {

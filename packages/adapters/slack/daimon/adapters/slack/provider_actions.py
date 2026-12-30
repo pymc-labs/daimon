@@ -15,6 +15,7 @@ import aiohttp
 import structlog
 from daimon.adapters.slack.agent_post import post_as_agent
 from daimon.adapters.slack.blockkit import notice_fields
+from daimon.core.access_policy import real_thread_id
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.posted_controls.lifecycle import edit_card_within
 from daimon.core.turn.prepare import PreparedTurn
@@ -104,14 +105,14 @@ class SlackProviderActions:
         client: AsyncWebClient,
         *,
         channel: str,
-        thread_ts: str,
+        thread_ts: str | None,
         identity: AgentIdentity | None = None,
         record_post: Callable[[str], Awaitable[None]] | None = None,
     ) -> ProviderActionHook:
         async def request(prompt: ProviderActionPrompt) -> NativeActionResponse | None:
             if (
                 prompt.context.requester.platform != "slack"
-                or prompt.context.requester.thread_id != thread_ts
+                or real_thread_id(prompt.context.requester.thread_id) != thread_ts
                 or datetime.now(UTC) >= prompt.context.expires_at
             ):
                 return None
@@ -119,7 +120,7 @@ class SlackProviderActions:
                 asyncio.get_running_loop().create_future()
             )
             token = secrets.token_urlsafe(12)
-            posted = PendingAction(prompt, answer, client, channel, thread_ts)
+            posted = PendingAction(prompt, answer, client, channel, thread_ts or "")
             self.pending[token] = posted
             status = "Expired"
             title, _ = _words(prompt)

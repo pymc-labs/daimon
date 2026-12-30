@@ -103,6 +103,7 @@ def help_view_v2() -> Any:
 @entry("privacy_panel_v2", "discord", "message")
 def privacy_panel_v2() -> Any:
     from daimon.adapters.discord.privacy_panel.panel import PrivacyPanelView
+    from daimon.adapters.discord.privacy_panel.state import HeldAccount, PrivacyPanel
 
     runtime = MagicMock()
     runtime.settings.privacy_policy_url = "https://example.com/privacy"
@@ -111,14 +112,12 @@ def privacy_panel_v2() -> Any:
     runtime.settings.discord.bot_display_name = "research-bot"
 
     def build() -> dict[str, Any]:
-        view = PrivacyPanelView(
-            runtime=runtime,
-            tenant_id=uuid.UUID(int=101),
-            account_id=uuid.uuid4(),
-            allowed_user_id=1,
-            user_name="example",
+        held = HeldAccount(uuid.uuid4(), uuid.UUID(int=101))
+        return _layout_body(
+            PrivacyPanelView(
+                PrivacyPanel(runtime, user_id=1, user_name="example", guild_id=101, chosen=held)
+            )
         )
-        return _layout_body(view)
 
     return call_in_event_loop(build)
 
@@ -306,7 +305,7 @@ def secret_share_card_v2() -> Any:
     from daimon.core import secret_shares as words
 
     text = words.card_text(
-        sender="1", recipient="2", label="Toggl", expires_at=datetime(2026, 12, 11, tzinfo=UTC)
+        sender="1", label="Toggl", server="Acme", expires_at=datetime(2026, 12, 11, tzinfo=UTC)
     )
     custom_id = words.build_custom_id(str(uuid.uuid4()), str(uuid.uuid4()))
     return call_in_event_loop(lambda: _layout_body(share_card(text, custom_id, "Reveal")))

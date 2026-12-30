@@ -45,6 +45,7 @@ from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.posted_controls import edit_posted_card
 from daimon.adapters.slack.runtime import SlackRuntime
+from daimon.core.access_policy import real_thread_id
 from daimon.core.agent_pins import (
     FormPinRefused,
     agent_pin_names,
@@ -189,7 +190,7 @@ def _port(
         runtime,
         client,
         channel_id=request.parent_channel_id or channel_id,
-        thread_ts=request.origin_thread_id,
+        thread_ts=real_thread_id(request.origin_thread_id),
         user_id=user_id,
         dispatch_continuations=dispatch_continuations,
     )
@@ -381,7 +382,7 @@ async def _validate_submission(
         await post_ephemeral(
             client,
             channel_id=row.parent_channel_id or channel_id,
-            thread_ts=row.origin_thread_id,
+            thread_ts=real_thread_id(row.origin_thread_id),
             user_id=user_id,
             text=NO_LONGER_VALID_MESSAGE,
             error=True,
@@ -397,7 +398,7 @@ async def _validate_submission(
         await post_ephemeral(
             client,
             channel_id=row.parent_channel_id or channel_id,
-            thread_ts=row.origin_thread_id,
+            thread_ts=real_thread_id(row.origin_thread_id),
             user_id=user_id,
             text=AGENT_GONE_MESSAGE,
             error=True,
@@ -409,7 +410,7 @@ async def _validate_submission(
         await post_ephemeral(
             client,
             channel_id=row.parent_channel_id or channel_id,
-            thread_ts=row.origin_thread_id,
+            thread_ts=real_thread_id(row.origin_thread_id),
             user_id=user_id,
             text=pin_refusal,
             error=True,
@@ -889,7 +890,7 @@ async def run_skill_repo_credential_submission(
     request, agent = validated
     channel_id = request.parent_channel_id or channel_id
     message_ts = request.posted_message_id or message_ts
-    thread_ts = request.origin_thread_id
+    thread_ts = real_thread_id(request.origin_thread_id)
 
     if await refuse_unless_allowed(
         runtime,
@@ -1150,7 +1151,7 @@ async def run_repo_bind_credential_submission(
     request, agent = validated
     channel_id = request.parent_channel_id or channel_id
     message_ts = request.posted_message_id or message_ts
-    thread_ts = request.origin_thread_id
+    thread_ts = real_thread_id(request.origin_thread_id)
 
     if await refuse_if_shared_and_not_admin_for_request(
         runtime,

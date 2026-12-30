@@ -14,7 +14,7 @@ import discord
 
 
 def build_post_delete_container(
-    result: AccountPurgeResult, *, bot_display_name: str = "daimon"
+    result: AccountPurgeResult, *, bot_display_name: str = "daimon", where: str = ""
 ) -> discord.ui.Container[discord.ui.LayoutView]:
     """V2 container shown after a successful purge. Controls-less."""
     rows: list[str] = []
@@ -52,7 +52,8 @@ def build_post_delete_container(
         layout.header(
             "✅ Account deleted",
             subtext=(
-                f"Your {bot_display_name} account has been deleted.\n"
+                f"Your {bot_display_name} account{f' in {where}' if where else ''}"
+                " has been deleted.\n"
                 f"-# You can start again by using {bot_display_name}."
             ),
         ),

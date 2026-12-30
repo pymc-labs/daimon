@@ -7,6 +7,7 @@ import uuid
 from daimon.adapters.discord.card import card_edit, card_view
 from daimon.adapters.discord.checks import refuse_if_not_admin
 from daimon.adapters.discord.origin import interaction_origin
+from daimon.adapters.discord.press import tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import build_subject
@@ -30,7 +31,7 @@ class MakeConfidentialView(discord.ui.View):
     ) -> None:
         if await refuse_if_not_admin(interaction, action=DelegatedAction.CHANNEL_PERMISSIONS):  # pyright: ignore[reportArgumentType]
             return
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer()
         async with self.runtime.sessionmaker.begin() as session:
             actor = await get_or_create_platform_principal(
                 session,
@@ -55,7 +56,7 @@ class MakeConfidentialView(discord.ui.View):
                 actor_account_id=actor.account_id,
             )
         except DaimonError as exc:
-            await interaction.followup.send(str(exc), ephemeral=True)
+            await tell_presser(interaction, str(exc))
             return
         # The /here card is a card for good: its last edit is a card too.
         await interaction.edit_original_response(

@@ -2306,6 +2306,8 @@ class TestCredentialButtonRegistration:
         assert dynamic_items.get(template) is StalePictureChangeButton
         template = ChangeButton.__discord_ui_compiled_template__
         assert dynamic_items.get(template) is ChangeButton, "a DM card works after a restart"
+        views = bot._connection._view_store._views  # pyright: ignore[reportPrivateUsage]  # as above
+        assert (3, "dmp:agent") in views[None], "and so does the form it had turned into"
 
 
 @pytest.mark.parametrize("enabled", [False, True])

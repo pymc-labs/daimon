@@ -14,8 +14,11 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import structlog
-from daimon.adapters.discord.card import notice_card
+from daimon.adapters.discord.checks import CARD_UNAVAILABLE as UNAVAILABLE
+from daimon.adapters.discord.checks import PressRefused, card_presser
+from daimon.adapters.discord.names import server_name
 from daimon.adapters.discord.posted_controls.view import build_card_view
+from daimon.adapters.discord.press import tell_presser
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.host_calls import (
     CUSTOM_ID_PATTERN,
@@ -24,6 +27,8 @@ from daimon.core.host_calls import (
     press_host_call,
 )
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.posted_controls import dm_card
+from daimon.core.stores import host_call_cards
 
 import discord
 
@@ -33,7 +38,6 @@ if TYPE_CHECKING:
 log = structlog.get_logger()
 
 NOT_YOURS = "Only the person who asked can answer this."
-UNAVAILABLE = "This card is unavailable. Ask again to redo it."
 
 
 class HostCallControl(
@@ -72,22 +76,34 @@ class HostCallControl(
 
         bot = cast("DaimonBot", interaction.client)
         guild = interaction.guild
-        if guild is None or interaction.message is None:
-            await interaction.response.send_message(view=notice_card(UNAVAILABLE), ephemeral=True)
+        if interaction.message is None or (guild is None and interaction.guild_id is not None):
+            await tell_presser(interaction, UNAVAILABLE)
             return
         await interaction.response.defer()
-
-        async def current_admin(clicker: str) -> bool:
-            role, _ = await requester_role(guild, clicker)
-            return role is Role.ADMIN
-
         runtime = bot.runtime
+        server: str | None = None
         try:
+            if guild is None:
+                async with runtime.sessionmaker() as session:
+                    found = await host_call_cards.tenant_of(session, self.card_id)
+                presser = await card_presser(interaction, runtime, found)
+                server = server_name(interaction.client, presser.server_id)
+                workspace = presser.server_id
+            else:
+                presser, workspace = None, str(guild.id)
+
+            async def current_admin(clicker: str) -> bool:
+                if presser is not None:
+                    return presser.admin
+                assert guild is not None, "a press outside a direct message has its server"
+                role, _ = await requester_role(guild, clicker)
+                return role is Role.ADMIN
+
             press = await press_host_call(
                 sessionmaker=runtime.sessionmaker,
                 # Off is a rollback: presses on cards already posted are refused too.
                 enabled=deployment_on(runtime.settings, "host_call_gate", "discord"),
-                tenant_id=derive_tenant_uuid(platform="discord", workspace_id=str(guild.id)),
+                tenant_id=derive_tenant_uuid(platform="discord", workspace_id=workspace),
                 card_id=self.card_id,
                 action=self.press,
                 clicker=str(interaction.user.id),
@@ -95,18 +111,24 @@ class HostCallControl(
                 current_admin=current_admin,
                 now=datetime.now(UTC),
             )
+        except PressRefused as refused:
+            await tell_presser(interaction, str(refused))
+            return
         except Exception:
             # Boundary: a failed press must answer the presser, not leave the click hanging.
             log.exception("host_call.press_failed", card_id=str(self.card_id))
-            await interaction.followup.send(view=notice_card(UNAVAILABLE), ephemeral=True)
+            await tell_presser(interaction, UNAVAILABLE)
             return
         if press is None:
-            await interaction.followup.send(view=notice_card(NOT_YOURS), ephemeral=True)
+            await tell_presser(interaction, NOT_YOURS)
             return
         if not press.closed:
-            await interaction.followup.send(view=notice_card(press.text), ephemeral=True)
+            await tell_presser(interaction, press.text)
             return
+        card = answered_call_card(press.text, approved=press.approved)
+        if guild is None:
+            card = dm_card(card, server)
         await interaction.message.edit(
-            view=build_card_view(answered_call_card(press.text, approved=press.approved)),
+            view=build_card_view(card),
             allowed_mentions=discord.AllowedMentions.none(),
         )

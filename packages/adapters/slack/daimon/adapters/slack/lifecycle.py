@@ -160,7 +160,7 @@ class SlackTurnLifecycle(OutputGate):
         *,
         client: AsyncWebClient,
         channel: str,
-        thread_ts: str,
+        thread_ts: str | None,
         cancel: asyncio.Event,
         author_id: str,
         requester_is_admin: bool = False,
@@ -719,7 +719,7 @@ class SlackTurnLifecycle(OutputGate):
         summary = len(blocks) - 1
         if feedback and (controls := self._feedback_block()) is not None:
             blocks.append(controls)
-        fallback = "Something went wrong. Mention me to try again."
+        fallback = f"Something went wrong. {self._ask_again}"
         if self._state.phase is TurnPhase.DONE:
             fallback = "Done."
         text = fallback_text or fallback
@@ -777,6 +777,13 @@ class SlackTurnLifecycle(OutputGate):
         notice in its place. A card that only shrank to its summary, or holds the first part
         of an answer, says neither."""
         return self._notice_shown or self.final_ts is not None
+
+    @property
+    def _ask_again(self) -> str:
+        """The step after a failure: nobody has to mention Daimon in a direct message."""
+        if self._channel.startswith("D"):
+            return "Send your message again."
+        return "@mention Daimon to try again."
 
     async def end_unstarted(self, *, stopped: bool, text: str = QUEUE_TIMED_OUT_TEXT) -> None:
         """End a card whose turn never started: Stop while it waited for a slot
@@ -853,7 +860,7 @@ class SlackTurnLifecycle(OutputGate):
         surface_replaced = False
         # A no-answer collapse (tool-only done footer, "Turn cancelled.") must
         # not be repaired with copy that claims an answer existed.
-        repair_notice = "Something went wrong.\nMention me to try again."
+        repair_notice = f"Something went wrong.\n{self._ask_again}"
         try:
             answer_parts = [
                 text
@@ -883,7 +890,7 @@ class SlackTurnLifecycle(OutputGate):
                 self.final_ts = self._status_ts
                 return
 
-            repair_notice = "I couldn't send the full answer.\nMention me to try again."
+            repair_notice = f"I couldn't send the full answer.\n{self._ask_again}"
             if notify_on_completion:
                 final_text = await self._name_people(final_text)
             deliveries = await render_slack_tables(
@@ -1037,11 +1044,7 @@ class SlackTurnLifecycle(OutputGate):
             )
         try:
             label = "Something went wrong."
-            body = (
-                "Send your message again."
-                if self._channel.startswith("D")
-                else "@mention Daimon to try again."
-            )
+            body = self._ask_again
             fallback_text: str | None = None
             reason = request_id = None
             # The notice is words on top of the ❌ card, never a reason not to
@@ -1089,12 +1092,7 @@ class SlackTurnLifecycle(OutputGate):
             self.final_ts = self._status_ts
         except Exception:
             log.warning("turn.terminal_failure.flush_failed", exc_info=True)
-            action = (
-                "Send your message again."
-                if self._channel.startswith("D")
-                else "@mention Daimon to try again."
-            )
-            await self._repair_terminal_flush(f"Something went wrong.\n\n{action}")
+            await self._repair_terminal_flush(f"Something went wrong.\n\n{self._ask_again}")
         finally:
             await self._clear_acknowledgment()
             if self._status_ts is not None:

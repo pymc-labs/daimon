@@ -143,7 +143,7 @@ async def sync_live(
                 values |= {"state": kept, "enabled": True, "next_fire_at": now}
         else:
             values["next_fire_at"] = None
-        if kind == "mention":
+        if kind in ("mention", "message"):
             channels = cast("list[object] | None", spec.get("channels"))
             values["places"] = [str(c) for c in channels] if channels else None
         if old is None:
@@ -565,7 +565,7 @@ async def count_events_since(
     tenant_id: uuid.UUID | None = None,
     reason: str | None = None,
 ) -> int:
-    """Deliveries of one trigger, or of every webhook trigger of a workspace, since `since`;
+    """Deliveries of one trigger, or of a workspace's webhook and message triggers, since `since`;
     with `reason`, only the rows with it. Bad signatures and rate-limit rows are left out
     unless asked for, so strangers cannot use up a sender's allowance."""
     stmt = select(func.count()).where(WorkflowTriggerEvent.received_at >= since)
@@ -583,7 +583,8 @@ async def count_events_since(
     if tenant_id is not None:
         # Through the triggers, so the (trigger, received) index serves it.
         ids = select(WorkflowTrigger.id).where(
-            WorkflowTrigger.tenant_id == tenant_id, WorkflowTrigger.kind == "webhook"
+            WorkflowTrigger.tenant_id == tenant_id,
+            WorkflowTrigger.kind.in_(("webhook", "message")),
         )
         stmt = stmt.where(WorkflowTriggerEvent.trigger_id.in_(ids))
     return await session.scalar(stmt) or 0
@@ -731,17 +732,21 @@ async def event_triggers_for(
     return [TriggerRow.model_validate(r) for r in rows]
 
 
-async def mention_triggers_at(
-    session: AsyncSession, *, tenant_id: uuid.UUID, places: Sequence[str]
+async def chat_triggers_at(
+    session: AsyncSession,
+    *,
+    kind: Literal["mention", "message"],
+    tenant_id: uuid.UUID,
+    places: Sequence[str],
 ) -> list[TriggerRow]:
-    """Live mention triggers of the workspace's active workflows that listen at one of
+    """Live triggers of `kind` of the workspace's active workflows that listen at one of
     `places` (or anywhere), the oldest published first."""
     rows = await session.scalars(
         select(WorkflowTrigger)
         .join(Workflow, Workflow.id == WorkflowTrigger.workflow_id)
         .where(
             WorkflowTrigger.tenant_id == tenant_id,
-            WorkflowTrigger.kind == "mention",
+            WorkflowTrigger.kind == kind,
             WorkflowTrigger.enabled.is_(True),
             WorkflowTrigger.config.has_key("spec"),
             Workflow.status == "active",

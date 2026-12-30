@@ -6,7 +6,7 @@ free-text criticism itself. There is no category picker and no second input
 -- the row being annotated is already fixed by the `feedback_id` carried in
 the button's `custom_id`, so the user never retypes anything else.
 
-Write path: `on_submit` defers ephemerally, rejects whitespace-only input
+Write path: `on_submit` defers, rejects whitespace-only input
 server-side (the client already enforces `required=True`, but that is not
 trusted alone), then calls `daimon.core.stores.message_feedback.
 attach_feedback_text`, which gates the write on the clicking user's own
@@ -34,7 +34,7 @@ import uuid
 from typing import cast
 
 import structlog
-from daimon.adapters.discord.card import notice_card
+from daimon.adapters.discord.press import acknowledge, tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.support_escalation import answer_place
 from daimon.adapters.discord.support_post import post_to_support_channel
@@ -81,11 +81,11 @@ class FeedbackModal(discord.ui.Modal, title="What went wrong?"):
         self.add_item(self.text_input)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await acknowledge(interaction)
         raw_text = str(self.text_input.value or "")
 
         if not raw_text.strip():
-            await interaction.followup.send(view=notice_card(_EMPTY_TEXT), ephemeral=True)
+            await tell_presser(interaction, _EMPTY_TEXT)
             return
 
         async with self._runtime.sessionmaker() as session, session.begin():
@@ -98,7 +98,7 @@ class FeedbackModal(discord.ui.Modal, title="What went wrong?"):
 
         if updated_row is None:
             _log.info("feedback_modal.no_longer_available", feedback_id=str(self._feedback_id))
-            await interaction.followup.send(view=notice_card(_NO_LONGER_AVAILABLE), ephemeral=True)
+            await tell_presser(interaction, _NO_LONGER_AVAILABLE)
             return
 
         _log.info("feedback_modal.submit", feedback_id=str(self._feedback_id))
@@ -129,7 +129,7 @@ class FeedbackModal(discord.ui.Modal, title="What went wrong?"):
                 feedback_id=str(self._feedback_id),
                 delivered=delivered,
             )
-        await interaction.followup.send(view=notice_card(_THANKS), ephemeral=True)
+        await tell_presser(interaction, _THANKS, done=True)
 
     async def _support_post(self, interaction: discord.Interaction, row: MessageFeedbackRow) -> str:
         """Who, a link to the answer, the agent, and the text. Not the answer itself."""
@@ -165,12 +165,7 @@ class FeedbackModal(discord.ui.Modal, title="What went wrong?"):
         it to also send an apology.
         """
         _log.exception("feedback_modal.on_error", err_type=type(error).__name__)
-        if interaction.response.is_done():
-            await interaction.followup.send(view=notice_card(_SUBMIT_FAILED), ephemeral=True)
-        else:
-            await interaction.response.send_message(
-                view=notice_card(_SUBMIT_FAILED), ephemeral=True
-            )
+        await tell_presser(interaction, _SUBMIT_FAILED)
 
 
 async def support_channel_for(

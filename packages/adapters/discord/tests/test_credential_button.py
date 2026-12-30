@@ -79,6 +79,7 @@ def _interaction(*, user_id: str, client: Any) -> MagicMock:
     interaction.guild_id = _GUILD_ID
     interaction.client = client
     interaction.response.send_message = AsyncMock()
+    interaction.response.is_done = MagicMock(return_value=False)
     interaction.response.send_modal = AsyncMock()
     return interaction
 

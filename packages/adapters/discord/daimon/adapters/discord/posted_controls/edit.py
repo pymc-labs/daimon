@@ -18,16 +18,26 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from contextlib import suppress
+from typing import Unpack
 
 import aiohttp
 import structlog
+from daimon.adapters.discord.names import server_name_of
 from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.adapters.discord.posted_controls.view import build_card_view
 from daimon.core.continuity.messages import ConfigurationChange
+from daimon.core.credential_flow import CardEdit
 from daimon.core.credential_requests import discord_card_channel
 from daimon.core.credential_submit import credential_card_edit, note_credential_save_failure
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.posted_controls import CardState, RefusalReason, card_for_request
+from daimon.core.posted_controls import (
+    CardState,
+    PostedCard,
+    RefusalReason,
+    card_for_request,
+    dm_card,
+)
+from daimon.core.stores.direct_messages import is_dm_thread
 from daimon.core.stores.domain import CredentialRequestRow
 
 import discord
@@ -35,6 +45,16 @@ import discord
 __all__ = ["edit_expired_posted_card", "edit_posted_card"]
 
 _log = structlog.get_logger()
+
+
+def _card(
+    client: discord.Client, row: CredentialRequestRow, state: CardState, **shown: Unpack[CardEdit]
+) -> PostedCard:
+    """The request's card, as its channel shows it: a direct message names the server."""
+    card = card_for_request(row, state=state, **shown)
+    if not is_dm_thread("discord", row.origin_thread_id or ""):
+        return card
+    return dm_card(card, server_name_of(client, row.tenant_id))
 
 
 async def edit_posted_card(
@@ -67,7 +87,8 @@ async def edit_posted_card(
         if card_channel is None or row.posted_message_id is None:
             return
         view = build_card_view(
-            card_for_request(
+            _card(
+                client,
                 row,
                 state=state,
                 outcome=outcome,
@@ -160,7 +181,7 @@ async def edit_expired_posted_card(client: discord.Client, *, row: CredentialReq
         message = await channel.get_partial_message(message_id).fetch()
         if message.id != message_id or message.channel.id != channel_id:
             return False
-        view = build_card_view(card_for_request(row, state="expired"))
+        view = build_card_view(_card(client, row, state="expired"))
         if message.webhook_id is not None:
             transport = DiscordPostTransport(
                 client, channel, name=message.author.name, avatar_url=None, builtin=False

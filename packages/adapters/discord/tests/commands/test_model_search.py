@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 from daimon.adapters.discord.commands import model as model_command
-from daimon.adapters.discord.model_search import SEARCH_LABEL, ModelSearchModal
+from daimon.adapters.discord.model_search import SEARCH_LABEL, SearchModal
 from daimon.core.thread_model_flow import ThreadOption, ThreadOptions
 
 _OPTIONS = (ThreadOption("GPT-6", "openai:gpt-6"), ThreadOption("Agent default", "default"))
@@ -42,7 +42,7 @@ async def test_a_submitted_search_redraws_the_menu_with_the_matches() -> None:
     picker = model_command._ModelPicker(  # pyright: ignore[reportPrivateUsage]
         cog, "place", ThreadOptions(_OPTIONS, more=True), MagicMock(), text="Pick."
     )
-    modal = ModelSearchModal("", picker._searched)  # pyright: ignore[reportPrivateUsage]
+    modal = SearchModal("", picker._searched)  # pyright: ignore[reportPrivateUsage]
     modal.query._value = " gpt "  # pyright: ignore[reportPrivateUsage]
     interaction = MagicMock()
     order: list[str] = []
@@ -53,3 +53,17 @@ async def test_a_submitted_search_redraws_the_menu_with_the_matches() -> None:
     assert order == ["defer", "picker"], "answered before the database is read"
     assert cog.picker.await_args.args[1:] == ("place", "gpt", "Pick.")
     assert interaction.edit_original_response.await_args.kwargs["view"] is shown
+
+
+async def test_an_expired_picker_goes_away_in_a_dm_and_only_loses_its_menus_in_a_server() -> None:
+    """The person opened it; in a private chat nothing is left to tidy up for anyone else."""
+    for guild_id, deleted in ((None, True), (77, False)):
+        shown = MagicMock(guild_id=guild_id)
+        shown.delete_original_response = AsyncMock()
+        shown.edit_original_response = AsyncMock()
+        picker = model_command._ModelPicker(  # pyright: ignore[reportPrivateUsage]
+            MagicMock(), MagicMock(), ThreadOptions(_OPTIONS), shown
+        )
+        await picker.on_timeout()
+        assert shown.delete_original_response.await_count == int(deleted)
+        assert shown.edit_original_response.await_count == int(not deleted)

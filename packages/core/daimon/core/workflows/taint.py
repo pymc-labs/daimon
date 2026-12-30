@@ -1,6 +1,6 @@
 """Which steps see untrusted data, for the Rule of Two.
 
-Untrusted: inputs and trigger data when a webhook, event, mention or poll can start the run
+Untrusted: inputs and trigger data when a webhook, event, mention, message or poll can start the run
 (or when the caller says so, as for a manual run by someone other than the publisher),
 Action results, Wait payloads, answers from people who are not the owner or an editor,
 `workflow.state` and `workflow.last_run` (earlier runs wrote them), built-in web tools,
@@ -43,7 +43,7 @@ _TRUSTED_ANSWERERS: Final = frozenset({"owner", "editors"})
 ANY_TOOL: Final = "*"
 #: Triggers whose runs start from outside data. A manual run counts: anyone with access
 #: may start one with inputs of their own, and any workflow can be run by hand.
-UNTRUSTED_TRIGGERS: Final = frozenset({"manual", "webhook", "event", "mention", "poll"})
+UNTRUSTED_TRIGGERS: Final = frozenset({"manual", "webhook", "event", "mention", "message", "poll"})
 
 
 def untrusted(trigger_kind: str) -> bool:

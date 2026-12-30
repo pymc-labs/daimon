@@ -57,6 +57,7 @@ from daimon.core.continuity.poll_tools import (
     require_listed,
     validate_mcp_poll,
 )
+from daimon.core.continuity.watch_notices import watch_label
 from daimon.core.dm_access import member_roles, roles_by_membership
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.snapshot import FeaturePlace, feature_in
@@ -67,6 +68,7 @@ from daimon.core.mcp_tool_call import McpCallError
 from daimon.core.membership_subject import resolve_subject
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
+from daimon.core.notice_facts import thing_in
 from daimon.core.stores import (
     artifact_pages,
     mux_state,
@@ -216,10 +218,17 @@ def list_entry(
     )
 
 
+def _watch_phrase(watch: WatchRow) -> str:
+    """The watch as its owner knows it: what it watches, never its id."""
+    words = watch_label(watch)
+    return f'watch "{words}"' if words else "your watch"
+
+
 async def private_owner_message(
-    runtime: McpRuntime, auth: AuthIdentity, watch: WatchRow, *, content: str
+    runtime: McpRuntime, auth: AuthIdentity, watch: WatchRow, *, title: str, body: str
 ) -> None:
-    """DM a secret to the owner. Never return it in an MCP result or post it in a conversation."""
+    """DM a secret to the owner, headed by `title` and the server. Never return it in an MCP
+    result or post it in a conversation."""
     policy = env_dm_policy(runtime.settings.direct_message_policies, watch.tenant_id)
     if not policy.allows(watch.owner_external_id):
         raise ToolError("Private owner delivery is disabled")
@@ -239,6 +248,7 @@ async def private_owner_message(
             groups=member_roles(str(role.id) for role in member.roles),
         )
         dm = await member.create_dm()
+        content = f"{thing_in(title, guild.name)}:\n{body}"
         await dm.send(content, allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -254,8 +264,8 @@ async def private_key_delivery(
         runtime,
         auth,
         watch,
-        content=(
-            f"Page signing key for watch {watch.id}, page {watch.page_id}:\n"
+        title=f"Page signing key for {_watch_phrase(watch)}, page {watch.page_id}",
+        body=(
             f"key_id={key_id}\nkey={key}\n"
             "Install it privately on the page host and sidecar. This key is shown once."
         ),
@@ -757,8 +767,8 @@ async def create_callback_watch(
             runtime,
             auth,
             watch,
-            content=(
-                f"Callback link for watch {watch.id}:\n"
+            title=f"Callback link for {_watch_phrase(watch)}",
+            body=(
                 f"{base}/callbacks/watches/{watch.id}/{token}\n"
                 "Anyone with this link can wake the watch with a POST body of up to "
                 f"{settings.callback_max_body_bytes // 1024} KiB. "

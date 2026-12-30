@@ -199,7 +199,8 @@ def answered_call_card(text: str, *, approved: bool) -> PostedCard:
         return PostedCard(kind="call", state="applied", headline=f"✅ {text}")
     if text == EXPIRED_TEXT:
         return PostedCard(kind="call", state="expired", headline=f"⌛ {text}")
-    return PostedCard(kind="call", state="refused", headline=f"🛡️ {text}")
+    headline, *facts = text.split("\n\n")
+    return PostedCard(kind="call", state="refused", headline=f"🛡️ {headline}", facts=tuple(facts))
 
 
 async def post_call_card(
@@ -294,11 +295,13 @@ async def press_host_call(
     """Answer one press. None: not the requester's card (it stays as it is).
 
     The requester and message are checked before the claim, so nobody else's press
-    can use the card up. An approve claims and queues its wake in one transaction;
+    can use the card up. A card whose private conversation is over is closed with why.
+    An approve claims and queues its wake in one transaction;
     with `queue_wake` off the caller runs the wake turn itself (the web press's reply).
     """
     from daimon.core.continuity.continuation import ContinuationRequest
     from daimon.core.continuity.wakes import enqueue_wake
+    from daimon.core.dm_access import private_chat_over
     from daimon.core.stores import host_call_cards as cards
 
     async with sessionmaker() as session:
@@ -309,6 +312,17 @@ async def press_host_call(
         return CallPress(OFF_TEXT, closed=False)
     if card.status != "pending":
         return CallPress(card.outcome or ANSWERED_TEXT, closed=True)
+    async with sessionmaker.begin() as session:
+        over = await private_chat_over(
+            session,
+            tenant_id=tenant_id,
+            account_id=card.requester_account_id,
+            platform=card.platform,
+            scope_id=card.thread_id,
+        )
+        if over is not None:
+            await cards.cancel(session, tenant_id=tenant_id, card_id=card_id, outcome=over)
+            return CallPress(over, closed=True)
     if (
         action == "approve"
         and card.reference.get("admin") is True

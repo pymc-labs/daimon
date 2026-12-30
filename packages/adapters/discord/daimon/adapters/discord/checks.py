@@ -14,12 +14,15 @@ from __future__ import annotations
 import functools
 import uuid
 from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
 from typing import Any, Concatenate, ParamSpec, cast
 
 from daimon.adapters.discord.card import notice_card
+from daimon.adapters.discord.names import server_name
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.membership_subject import resolve_subject_authority
 from daimon.core.native_admins import AdminCaller, is_daimon_admin, is_guild_admin_by_permissions
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.workspace_admission import AllowedWorkspaces
@@ -35,6 +38,9 @@ P = ParamSpec("P")
 NOT_REGISTERED_NOTICE = "This server is not registered. Ask an operator to register it."
 
 _ADMIN_ONLY_MESSAGE = "That action needs a Daimon admin — ask one to do it."
+
+#: A card whose server Daimon no longer serves, or that belongs to another one.
+CARD_UNAVAILABLE = "This card is unavailable. Ask again to redo it."
 
 #: Discord's own name for the person a member is sent to when a change needs
 #: elevated permission. Copy never says "admin" in the abstract.
@@ -53,21 +59,6 @@ def is_member_guild_admin(member: discord.Member, *, guild_owner_id: int | None)
         administrator=member.guild_permissions.administrator,
         manage_guild=member.guild_permissions.manage_guild,
     )
-
-
-async def guild_admin_of(client: discord.Client, guild_id: str, user_id: int) -> bool | None:
-    """Whether the user is an admin of the server now. None when the bot is not in the server or
-    the user is not in it (they left, or Discord would not say)."""
-    guild = client.get_guild(int(guild_id))
-    if guild is None:
-        return None
-    member = guild.get_member(user_id)
-    if member is None:
-        try:
-            member = await guild.fetch_member(user_id)
-        except discord.HTTPException:
-            return None
-    return is_member_guild_admin(member, guild_owner_id=guild.owner_id)
 
 
 def member_role_ids(member: discord.Member) -> list[str]:
@@ -123,6 +114,66 @@ async def is_guild_admin(
             )
     except (SQLAlchemyError, ValueError):
         return False  # unavailable grants never confer authority
+
+
+class PressRefused(Exception):
+    """A press on a card that may do nothing; its text is what the presser reads."""
+
+
+@dataclass(frozen=True)
+class CardPresser:
+    """Who pressed a card, in the server the card belongs to."""
+
+    user_id: str
+    server_id: str
+    #: Their admin standing there now, by Discord's own permissions.
+    admin: bool
+    caller: AdminCaller
+
+
+async def card_presser(
+    interaction: discord.Interaction, runtime: DiscordRuntime, tenant_id: uuid.UUID | None
+) -> CardPresser:
+    """Who presses a card of `tenant_id`, which the card's own record names and never the press.
+
+    In that server it is what Discord sent with the press. A direct message says nothing of a
+    server, so the person's membership is read from Discord now: someone who left, or whose
+    membership could not be read, is refused (`PressRefused`). That read can take longer than
+    the three seconds Discord gives a press, so acknowledge the press first.
+    """
+    user = str(interaction.user.id)
+    if interaction.guild_id is not None:
+        here = str(interaction.guild_id)
+        if derive_tenant_uuid(platform="discord", workspace_id=here) != tenant_id:
+            raise PressRefused(CARD_UNAVAILABLE)
+        return CardPresser(
+            user, here, is_platform_admin(interaction), admin_caller(interaction.user)
+        )
+    async with runtime.sessionmaker() as session:
+        tenant = None if tenant_id is None else await get_tenant(session, tenant_id)
+    if tenant is None or tenant.archived_at is not None or tenant.platform != "discord":
+        raise PressRefused(CARD_UNAVAILABLE)
+    subject, admin = await resolve_subject_authority(
+        runtime.sessionmaker,
+        runtime.turn_deps.membership_resolver,
+        tenant_id=tenant.id,
+        user_id=user,
+        require_fresh=True,
+    )
+    server = server_name(interaction.client, tenant.external_id) or "the server this card is from"
+    if subject.verified_membership is None:
+        raise PressRefused(
+            f"Daimon could not check that you are in {server}, so nothing was done. "
+            "Try again in a minute."
+        )
+    if not subject.verified_membership:
+        raise PressRefused(f"You are no longer in {server}, so you can't use this card.")
+    caller = AdminCaller(
+        platform_user_id=user,
+        is_server_admin=admin,
+        role_ids=(*subject.role_ids, tenant.external_id),
+    )
+    return CardPresser(user, tenant.external_id, admin, caller)
 
 
 async def refuse_if_not_admin(
