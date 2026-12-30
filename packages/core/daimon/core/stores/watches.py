@@ -1173,7 +1173,6 @@ async def list_tenant_watches(
     tenant_id: uuid.UUID,
     now: datetime,
     owner_account_id: uuid.UUID | None = None,
-    limit: int = 500,
 ) -> list[WatchActivity]:
     """Every watch in one tenant, or one owner's, with firing counts; never another tenant's.
 
@@ -1194,7 +1193,7 @@ async def list_tenant_watches(
         .outerjoin(fired, fired.c.watch_id == Watch.id)
         .where(Watch.tenant_id == tenant_id)
         .order_by(Watch.created_at, Watch.id)
-        .limit(limit)
+        .limit(500)
     )
     if owner_account_id is not None:
         query = query.where(Watch.owner_account_id == owner_account_id)
@@ -1203,6 +1202,16 @@ async def list_tenant_watches(
         WatchActivity(WatchRow.model_validate(watch), fires_today or 0, last_fired_at)
         for watch, fires_today, last_fired_at in rows.all()
     ]
+
+
+async def count_tenant_watches_for_check(session: AsyncSession, *, tenant_id: uuid.UUID) -> int:
+    """Count the tenant's watches so an operator can detect a truncated list."""
+    return int(
+        await session.scalar(
+            select(func.count()).select_from(Watch).where(Watch.tenant_id == tenant_id)
+        )
+        or 0
+    )
 
 
 async def require_owned_watch(

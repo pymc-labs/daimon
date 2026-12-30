@@ -19,6 +19,8 @@ DECISIONS: dict[str, tuple[str, ...]] = {
     "wake_profile_supported": ("profile", "reason"),
     "watch_report_supported": ("profile",),
     "provider_pin_matches_provider": ("pin", "provider"),
+    "opted_in_by_many": ("session", "rows", "platform"),
+    "pinned_opt_in": ("session", "row", "platform"),
     "revision_selection": ("revision",),
     "plan_revision": (
         "session",
@@ -39,20 +41,35 @@ OMITTED: dict[str, frozenset[str]] = {
     "signed_pairs_for_agent": frozenset({"revisions"}),
 }
 
+# The switch command computes these protocol inputs exactly as its writer does.
+BUILT_INPUTS: dict[str, frozenset[str]] = {
+    "plan_revision": frozenset({"expected_revision", "operation"}),
+}
+READ_PRODUCERS = frozenset(
+    {
+        "get_tenant",
+        "list_routines_for_tenant",
+        "find_agent_or_builtin",
+        "load_backend_agent",
+        "current_backend_revision",
+        "plan_revision",
+        "revision_selection",
+        "routine_subject",
+        "routine_fire_provider",
+        "stored_pin",
+        "pinned_opt_in",
+    }
+)
 
-def _read_value(node: ast.expr) -> bool:
-    if isinstance(node, ast.Name):
-        return True
-    return isinstance(node, ast.Attribute) and _read_value(node.value)
+
+def _call_name(call: ast.Call) -> str | None:
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    return call.func.attr if isinstance(call.func, ast.Attribute) else None
 
 
-def decision_calls(
-    source: str,
-    *,
-    decisions: dict[str, tuple[str, ...]] = DECISIONS,
-    function: str | None = None,
-) -> list[tuple[str, ast.Call]]:
-    tree = ast.parse(source)
+def _tree(source: str, function: str | None) -> ast.AST:
+    tree: ast.AST = ast.parse(source)
     if function is not None:
         matches = [
             node
@@ -61,17 +78,88 @@ def decision_calls(
         ]
         assert len(matches) == 1, function
         tree = matches[0]
-    found: list[tuple[str, ast.Call]] = []
-    for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
-        name = (
-            call.func.id
-            if isinstance(call.func, ast.Name)
-            else (call.func.attr if isinstance(call.func, ast.Attribute) else None)
-        )
-        if name not in decisions:
+    return tree
+
+
+def _decision_calls(
+    tree: ast.AST, decisions: dict[str, tuple[str, ...]]
+) -> list[tuple[str, ast.Call]]:
+    return [
+        (name, call)
+        for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call))
+        if (name := _call_name(call)) is not None and name in decisions
+    ]
+
+
+def decision_calls(
+    source: str,
+    *,
+    decisions: dict[str, tuple[str, ...]] = DECISIONS,
+    function: str | None = None,
+) -> list[tuple[str, ast.Call]]:
+    return _decision_calls(_tree(source, function), decisions)
+
+
+def _scope(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> ast.AST | None:
+    cursor: ast.AST | None = node
+    while cursor is not None:
+        if isinstance(cursor, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return cursor
+        cursor = parents.get(cursor)
+    return None
+
+
+def _read_value(
+    node: ast.expr,
+    *,
+    scope: ast.AST | None,
+    parents: dict[ast.AST, ast.AST],
+    before: int,
+    seen: frozenset[str] = frozenset(),
+) -> bool:
+    if isinstance(node, ast.Attribute):
+        return _read_value(node.value, scope=scope, parents=parents, before=before, seen=seen)
+    if isinstance(node, ast.Await):
+        return _read_value(node.value, scope=scope, parents=parents, before=before, seen=seen)
+    if isinstance(node, ast.Call):
+        return _call_name(node) in READ_PRODUCERS
+    if not isinstance(node, ast.Name):
+        return False
+    if node.id in seen:
+        return False
+    if scope is None:
+        return True
+    assignments: list[ast.expr] = []
+    for candidate in ast.walk(scope):
+        if (
+            _scope(candidate, parents) is not scope
+            or getattr(candidate, "lineno", before) >= before
+        ):
             continue
-        found.append((name, call))
-    return found
+        if isinstance(candidate, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == node.id for target in candidate.targets
+        ):
+            assignments.append(candidate.value)
+        elif isinstance(candidate, ast.AnnAssign) and (
+            isinstance(candidate.target, ast.Name) and candidate.target.id == node.id
+        ):
+            if candidate.value is not None:
+                assignments.append(candidate.value)
+        elif isinstance(candidate, ast.NamedExpr) and (
+            isinstance(candidate.target, ast.Name) and candidate.target.id == node.id
+        ):
+            assignments.append(candidate.value)
+    if not assignments:
+        return True  # a parameter or a value yielded by a row reader
+    values = [
+        value
+        for value in assignments
+        if not (isinstance(value, ast.Constant) and value.value is None)
+    ]
+    return bool(values) and all(
+        _read_value(value, scope=scope, parents=parents, before=before, seen=seen | {node.id})
+        for value in values
+    )
 
 
 def argument_violations(
@@ -81,12 +169,21 @@ def argument_violations(
     omitted: dict[str, frozenset[str]] = OMITTED,
     function: str | None = None,
 ) -> list[str]:
+    tree = _tree(source, function)
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
     problems: list[str] = []
-    for name, call in decision_calls(source, decisions=decisions, function=function):
+    for name, call in _decision_calls(tree, decisions):
         params = decisions[name]
         supplied = set(params[: len(call.args)]) | {kw.arg for kw in call.keywords if kw.arg}
-        for value in (*call.args, *(kw.value for kw in call.keywords)):
-            if not _read_value(value):
+        scope = _scope(call, parents)
+        arguments = [
+            *(zip(params, call.args, strict=False)),
+            *((kw.arg, kw.value) for kw in call.keywords),
+        ]
+        for parameter, value in arguments:
+            if parameter in BUILT_INPUTS.get(name, frozenset()):
+                continue
+            if not _read_value(value, scope=scope, parents=parents, before=call.lineno):
                 problems.append(f"{name}:{call.lineno}: argument is built in the check")
         for missing in set(params) - supplied - omitted.get(name, frozenset()):
             problems.append(f"{name}:{call.lineno}: missing {missing}")
@@ -123,6 +220,17 @@ def test_argument_scan_rejects_built_values_and_missing_defaults() -> None:
     assert argument_violations(defaulted, decisions=decisions, omitted={}, function="check") == [
         "decide:4: missing mode"
     ]
+    for assignment in (
+        "built = True",
+        "built = value or fallback",
+        "built = settings.get('value')",
+        "built = value if ready else fallback",
+    ):
+        source = f"def check(value, fallback, settings, ready):\n    {assignment}\n    decide(built, mode)\n"
+        assert any(
+            "argument is built" in item
+            for item in argument_violations(source, decisions=decisions, omitted={})
+        ), assignment
 
 
 def test_shared_reader_calls_reject_built_arguments() -> None:

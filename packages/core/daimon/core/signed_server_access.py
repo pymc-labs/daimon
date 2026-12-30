@@ -18,33 +18,13 @@ from collections.abc import Awaitable, Callable, Collection, Iterable
 from typing import Final, Literal
 
 from daimon.core.config import SignedIdentityServer, agent_entry_id
-from daimon.core.connector_relay import connectors_of
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAMES
-from daimon.core.mcp_identity import relay_server_name
 from daimon.core.stores.agent_avatars import normalize_agent_name
-from mux.contracts.resources import AgentSpec
 
 ListRefusal = Literal["workspace_not_allowed", "agent_list_missing", "agent_not_allowed"]
 LIST_REFUSALS: Final[frozenset[str]] = frozenset(
     {"workspace_not_allowed", "agent_list_missing", "agent_not_allowed"}
 )
-
-
-def mounted_signed_server_names(spec: AgentSpec, public_url: str) -> frozenset[str]:
-    """Signed relay addresses actually mounted on this agent's toolset."""
-    return frozenset(
-        name
-        for connector in connectors_of(spec).values()
-        if (name := relay_server_name(connector.url, public_url)) is not None
-    )
-
-
-def mounted_signed_servers(
-    spec: AgentSpec, public_url: str, servers: Iterable[SignedIdentityServer]
-) -> tuple[SignedIdentityServer, ...]:
-    """Only configured signed servers this agent can call through its toolset."""
-    names = mounted_signed_server_names(spec, public_url)
-    return tuple(server for server in servers if server.name in names)
 
 
 def _names(server: SignedIdentityServer) -> frozenset[str]:
@@ -143,8 +123,6 @@ __all__ = [
     "ListRefusal",
     "applying_lists",
     "list_refusal",
-    "mounted_signed_server_names",
-    "mounted_signed_servers",
     "names_builtin",
     "rename_refusal",
 ]

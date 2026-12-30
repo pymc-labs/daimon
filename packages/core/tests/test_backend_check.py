@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from daimon.core._models import LongJobRecord, Routine, WorkflowRun, WorkflowStep
+from daimon.core._models import LongJobRecord, Routine, ThreadLease, WorkflowRun, WorkflowStep
 from daimon.core.backend_check import (
     CheckContext,
     CheckIdentity,
@@ -15,6 +15,7 @@ from daimon.core.backend_check import (
     check_backend,
     check_blocks,
     complete_rows,
+    unreadable_rows,
 )
 from daimon.core.config import Settings
 from daimon.core.continuity.continuation import ContinuationRequest
@@ -190,6 +191,13 @@ async def test_private_job_creation_is_listed_when_target_is_refused(
     creation = next(item for item in items if item.section == "private_job_creation")
     assert creation.verdict == "listed"
     assert creation.reason == "Not computed: the target is refused."
+    storage = next(item for item in items if item.section == "storage")
+    assert storage.verdict == "listed"
+    assert storage.reason == "Not computed: the target is refused."
+    interrupted = unreadable_rows(
+        RuntimeError("later reader failed"), completed=frozenset(item.section for item in items)
+    )
+    assert not any(item.section == "storage" for item in interrupted)
 
 
 async def test_job_with_unknown_thread_parent_lists_current_refusal_without_provider(
@@ -365,7 +373,9 @@ async def test_held_lease_and_claimed_routine_block(
     assert [row.id for row in await claim_due_fireable(db_session, now=now, limit=1)] == [
         routine.id
     ]
-    thread = await make_thread_session(db_session, tenant=tenant, ma_agent_id="agent-1")
+    thread = await make_thread_session(
+        db_session, tenant=tenant, ma_agent_id="agent-1", channel_id="c1"
+    )
     await mux_state.acquire_lease(
         db_session,
         Slot(
@@ -494,6 +504,28 @@ async def test_hosted_binding_lease_blocks_while_thread_is_listed(
         item.kind == "claimed_work" and item.verdict == "breaks" and "thread_lease" in item.reason
         for item in items
     )
+    await create_thread_session(
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        channel_id="room",
+        thread_id="room-thread",
+        account_id=account.id,
+        ma_session_id="session-for-lease",
+        ma_agent_id="agent-1",
+    )
+    await db_session.execute(
+        update(ThreadLease)
+        .where(ThreadLease.tenant_id == tenant.id)
+        .values(active={"invalid": "lease"})
+    )
+    from daimon.core.stores.backend_check import list_claimed_agent_work
+
+    claims, incomplete = await list_claimed_agent_work(
+        db_session, tenant_id=tenant.id, agent_id="agent-1", agent_name="Agent One"
+    )
+    assert not incomplete
+    assert [claim.kind for claim in claims].count("thread_lease_unknown") == 1
 
 
 async def test_active_long_job_is_listed_on_every_provider(

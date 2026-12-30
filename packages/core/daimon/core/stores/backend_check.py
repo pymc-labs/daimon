@@ -26,12 +26,15 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.long_jobs import scope as long_job_scope
 from daimon.core.stores.mux_state import current_lease
-from daimon.core.stores.routines import _open_claim  # pyright: ignore[reportPrivateUsage]
+from daimon.core.stores.routines import (
+    _open_claim,  # pyright: ignore[reportPrivateUsage]
+    _unfinished,  # pyright: ignore[reportPrivateUsage]
+)
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.spec import AgentNode, ForEachNode, parse_spec, slug
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.state.lease import Slot
-from sqlalchemy import Integer, and_, or_, select
+from sqlalchemy import Integer, String, and_, cast, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -114,7 +117,12 @@ async def list_claimed_agent_work(
             and_(
                 ThreadSession.tenant_id == ThreadLease.tenant_id,
                 ThreadSession.platform == ThreadLease.platform,
+                ThreadSession.channel_id == ThreadLease.channel_id,
                 ThreadSession.thread_id == ThreadLease.thread_id,
+                or_(
+                    ThreadLease.account_id.is_(None),
+                    ThreadLease.account_id == cast(ThreadSession.account_id, String),
+                ),
             ),
         )
         .where(
@@ -171,27 +179,40 @@ async def list_claimed_agent_work(
         ids = (await session.scalars(query.limit(501))).all()
         result.extend(ClaimedWork(kind, str(value)) for value in ids[:500])
         truncated |= len(ids) > 500
-    candidates = (
-        await session.scalars(
-            select(Routine)
-            .where(
-                Routine.tenant_id == tenant_id,
-                or_(Routine.agent_id.in_(spellings), Routine.agent_name.in_(names)),
-                or_(
-                    Routine.delivery_status.in_(("pending", "claimed")),
-                    Routine.last_fired_at.is_not(None),
-                ),
+    candidates = select(Routine).where(
+        Routine.tenant_id == tenant_id,
+        or_(Routine.agent_id.in_(spellings), Routine.agent_name.in_(names)),
+        or_(
+            Routine.delivery_status.in_(("pending", "claimed")),
+            and_(Routine.last_fired_at.is_not(None), _unfinished()),
+        ),
+    )
+    after_id: uuid.UUID | None = None
+    routine_count = 0
+    while True:
+        page = (
+            await session.scalars(
+                candidates.where(Routine.id > after_id).order_by(Routine.id).limit(100)
+                if after_id is not None
+                else candidates.order_by(Routine.id).limit(100)
             )
-            .limit(501)
-        )
-    ).all()
-    for candidate in candidates[:500]:
-        stored = RoutineRow.model_validate(candidate)
-        open_claim = await session.scalar(select(Routine.id).where(_open_claim(stored)))
-        if stored.delivery_status in ("pending", "claimed") or open_claim is not None:
-            result.append(ClaimedWork("routine_fire", str(stored.id)))
-    truncated |= len(candidates) > 500
+        ).all()
+        if not page:
+            break
+        for candidate in page:
+            stored = RoutineRow.model_validate(candidate)
+            open_claim = await session.scalar(select(Routine.id).where(_open_claim(stored)))
+            if stored.delivery_status in ("pending", "claimed") or open_claim is not None:
+                routine_count += 1
+                if routine_count > 500:
+                    truncated = True
+                    break
+                result.append(ClaimedWork("routine_fire", str(stored.id)))
+        if routine_count > 500 or len(page) < 100:
+            break
+        after_id = page[-1].id
     held_ids: set[str] = set()
+    unknown_held_ids: set[str] = set()
     for query in lease_queries:
         rows = (await session.execute(query.limit(501))).all()
         for lease_id, platform, channel_id, thread_id, account_id in rows[:500]:
@@ -208,9 +229,12 @@ async def list_claimed_agent_work(
             if isinstance(lease, tuple):
                 held_ids.add(str(lease_id))
             elif lease == "invalid":
-                result.append(ClaimedWork("thread_lease_unknown", str(lease_id)))
+                unknown_held_ids.add(str(lease_id))
         truncated |= len(rows) > 500
     result.extend(ClaimedWork("thread_lease", lease_id) for lease_id in sorted(held_ids))
+    result.extend(
+        ClaimedWork("thread_lease_unknown", lease_id) for lease_id in sorted(unknown_held_ids)
+    )
 
     rows = (
         await session.execute(

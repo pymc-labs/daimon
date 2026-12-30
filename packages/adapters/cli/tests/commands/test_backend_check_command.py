@@ -170,7 +170,7 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
-    reader_role = "neon_check_" + uuid.uuid4().hex[:12]
+    reader_role = "check_reader_" + uuid.uuid4().hex[:12]
     reader_role_created = False
     database_name = make_url(db_preflight.url).database
     assert database_name is not None and database_name.replace("_", "").isalnum()
@@ -222,7 +222,14 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
                 "conversations",
                 "claimed_work",
             }
-            assert bool(payload["sections"]["storage"]) == (target == "selfhosted")
+            storage = payload["sections"]["storage"]
+            if target == "anthropic":
+                assert storage == []
+            elif target == "selfhosted":
+                assert storage[0]["verdict"] == "changes"
+            else:
+                assert storage[0]["verdict"] == "listed"
+                assert storage[0]["reason"] == "Not computed: the target is refused."
         plain = await asyncio.to_thread(
             CliRunner().invoke,
             app,
@@ -319,7 +326,7 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
                 text(
                     "INSERT INTO thread_sessions "
                     "(tenant_id, platform, thread_id, ma_session_id, ma_agent_id) "
-                    "SELECT :tenant, 'cli', 'neon-unknown-' || n, 'neon-session-' || n, :agent "
+                    "SELECT :tenant, 'cli', 'overflow-thread-' || n, 'overflow-session-' || n, :agent "
                     "FROM generate_series(1, 501) AS n"
                 ),
                 {"tenant": tenant.id, "agent": agent.id},
@@ -349,7 +356,7 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
             await db.execute(
                 text(
                     "DELETE FROM thread_sessions WHERE tenant_id = :tenant AND "
-                    "thread_id LIKE 'neon-unknown-%'"
+                    "thread_id LIKE 'overflow-thread-%'"
                 ),
                 {"tenant": tenant.id},
             )

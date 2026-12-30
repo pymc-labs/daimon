@@ -24,7 +24,11 @@ from daimon.core.provider_switch_rules import (
     watch_report_supported,
 )
 from daimon.core.routine_provider import routine_fire_provider
-from daimon.core.routine_sandbox import opted_in_by_many, provider_pin_matches_provider
+from daimon.core.routine_sandbox import (
+    opted_in_by_many,
+    pinned_opt_in,
+    provider_pin_matches_provider,
+)
 from daimon.core.rule_views import is_routine_parent_unknown
 from daimon.core.stores.agent_backends import revision_view
 from daimon.core.stores.backend_check import list_claimed_agent_work
@@ -44,7 +48,7 @@ from daimon.core.stores.task_continuations import list_agent_switch_wakes
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_models import list_agent_thread_model_choices
 from daimon.core.stores.thread_sessions import list_recent_live_sessions_for_agent
-from daimon.core.stores.watches import list_tenant_watches
+from daimon.core.stores.watches import count_tenant_watches_for_check, list_tenant_watches
 from daimon.core.stores.workflows import get_version, list_workflows
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.preflight import default_agent_name
@@ -223,6 +227,8 @@ def target_rows(context: CheckContext, target: Provider) -> list[CheckItem]:
         return [row("target", "target", target, "breaks", context.target_refusal)]
     if context.planned is None:
         return [row("target", "target", target, "unknown", "Target row is unreadable.")]
+    if context.current is not None and context.planned == context.current:
+        return [row("target", "target", target, "listed", "Target row read; rehearse on staging.")]
     if context.planned.previous_local != (context.current.local if context.current else None):
         return [row("target", "target", target, "unknown", "Agent setting changed while reading.")]
     return [row("target", "target", target, "listed", "Target row read; rehearse on staging.")]
@@ -284,19 +290,31 @@ async def check_backend(
                 f"current provider {current_provider}.",
             )
         )
+    elif proposed is None and target != current_provider:
+        items.append(
+            row(
+                "storage",
+                "provider_storage",
+                identity.routing_name,
+                "listed",
+                "Not computed: the target is refused.",
+            )
+        )
 
+    all_routines = await list_routines_for_tenant(session, tenant_id=tenant_id)
     routines = [
         routine
-        for routine in await list_routines_for_tenant(session, tenant_id=tenant_id)
+        for routine in all_routines
         if routine.agent_id in identity.ids or routine.agent_name in identity.names
     ]
     jobs: list[CheckItem] = []
-    provider_after: dict[uuid.UUID, Provider] = {}
+    parent_unknown: set[uuid.UUID] = set()
     workspace = await get_tenant(session, tenant_id)
     for routine in routines:
         place = f"{routine.destination_kind}:{routine.destination_id}"
         subject = routine_subject(routine)
         if is_routine_parent_unknown(subject):
+            parent_unknown.add(routine.id)
             jobs.append(
                 row(
                     "jobs",
@@ -347,7 +365,6 @@ async def check_backend(
                 )
             )
             continue
-        provider_after[routine.id] = after
         facts = (
             f"{routine.name}; {place}; enabled {routine.enabled}; "
             f"private {routine.private}; provider now {before}, after {after}."
@@ -425,8 +442,16 @@ async def check_backend(
         )
     )
 
-    values = await list_feature_values(session, tenant_id=tenant_id, keys=[SANDBOX_KEY])
-    tiers = await opted_in_by_many(session, routines, context.platform)
+    values = (
+        await list_feature_values(session, tenant_id=tenant_id, keys=[SANDBOX_KEY])
+        if workspace is not None
+        else []
+    )
+    tiers = (
+        await opted_in_by_many(session, all_routines, workspace.platform)
+        if workspace is not None
+        else {}
+    )
     opt_ins: list[CheckItem] = []
     for value in values:
         if value.value != "on" or not (
@@ -460,12 +485,39 @@ async def check_backend(
                 )
             )
             continue
-        after = (
-            provider_after.get(value.routine_id)
-            if value.routine_id
-            else (selection.backend if selection is not None else None)
-        )
-        if after is None:
+        if value.routine_id in parent_unknown:
+            opt_ins.append(
+                row(
+                    "opt_ins",
+                    "sandbox_opt_in",
+                    str(value.routine_id),
+                    "listed",
+                    "Provider not computed because this destination is refused today.",
+                )
+            )
+            continue
+        value_provider_after: Provider | None = None
+        if value.routine_id is None:
+            if selection is not None:
+                value_provider_after = selection.backend
+        else:
+            for routine in routines:
+                if routine.id != value.routine_id:
+                    continue
+                subject = routine_subject(routine)
+                assert workspace is not None
+                try:
+                    async with revision_view(session, proposed):
+                        value_provider_after = await routine_fire_provider(
+                            session,
+                            subject,
+                            platform=workspace.platform,
+                            home=subject.home_channel_id,
+                        )
+                except (ValueError, KeyError):
+                    pass
+                break
+        if value_provider_after is None:
             opt_ins.append(
                 row(
                     "opt_ins",
@@ -476,14 +528,17 @@ async def check_backend(
                 )
             )
             continue
-        word: Word = "listed" if provider_pin_matches_provider(pin, after) else "changes"
+        word: Word = (
+            "listed" if provider_pin_matches_provider(pin, value_provider_after) else "changes"
+        )
         opt_ins.append(
             row(
                 "opt_ins",
                 "sandbox_opt_in",
                 str(value.routine_id or value.agent_id),
                 word,
-                f"Tier {value.tier}; stored provider {pin.provider}; job provider after {after}.",
+                f"Tier {value.tier}; stored provider {pin.provider}; "
+                f"job provider after {value_provider_after}.",
             )
         )
     for routine in routines:
@@ -501,8 +556,29 @@ async def check_backend(
                 )
             )
             continue
-        after = provider_after.get(routine.id)
-        if after is None:
+        if routine.id in parent_unknown:
+            opt_ins.append(
+                row(
+                    "opt_ins",
+                    "job_opt_in",
+                    str(routine.id),
+                    "listed",
+                    f"Job uses {tier} opt-in; provider not computed because this "
+                    "destination is refused today.",
+                )
+            )
+            continue
+        assert workspace is not None
+        subject = routine_subject(routine)
+        try:
+            async with revision_view(session, proposed):
+                job_provider_after = await routine_fire_provider(
+                    session,
+                    subject,
+                    platform=workspace.platform,
+                    home=subject.home_channel_id,
+                )
+        except (ValueError, KeyError):
             opt_ins.append(
                 row(
                     "opt_ins",
@@ -513,10 +589,34 @@ async def check_backend(
                 )
             )
             continue
+        deciding = await pinned_opt_in(session, routine, workspace.platform)
+        if deciding is None:
+            opt_ins.append(
+                row(
+                    "opt_ins",
+                    "job_opt_in",
+                    str(routine.id),
+                    "unknown",
+                    "Deciding sandbox pin is unreadable.",
+                )
+            )
+            continue
+        deciding_pin = stored_pin(deciding)
+        if deciding_pin is None:
+            opt_ins.append(
+                row(
+                    "opt_ins",
+                    "job_opt_in",
+                    str(routine.id),
+                    "unknown",
+                    "Deciding sandbox pin is unreadable.",
+                )
+            )
+            continue
         word = (
-            "changes"
-            if tier == "agent" and after == current_provider and target != current_provider
-            else "listed"
+            "listed"
+            if provider_pin_matches_provider(deciding_pin, job_provider_after)
+            else "changes"
         )
         opt_ins.append(
             row(
@@ -524,10 +624,10 @@ async def check_backend(
                 "job_opt_in",
                 str(routine.id),
                 word,
-                f"Job uses {tier} opt-in; job provider after {after}.",
+                f"Job uses {tier} opt-in; job provider after {job_provider_after}.",
             )
         )
-    items.extend(complete_rows("opt_ins", opt_ins, complete=True))
+    items.extend(complete_rows("opt_ins", opt_ins, complete=workspace is not None))
 
     pins: list[CheckItem] = []
     for pin in await list_channel_pin_facts(session, tenant_id=tenant_id):
@@ -621,7 +721,8 @@ async def check_backend(
             )
     items.extend(complete_rows("pending_wakes", wake_rows, complete=len(wakes) <= 500))
 
-    watches = await list_tenant_watches(session, tenant_id=tenant_id, now=now, limit=501)
+    watches = await list_tenant_watches(session, tenant_id=tenant_id, now=now)
+    watch_count = await count_tenant_watches_for_check(session, tenant_id=tenant_id)
     watched: list[CheckItem] = []
     for activity in watches[:500]:
         watch = activity.watch
@@ -671,7 +772,7 @@ async def check_backend(
                     f"{len(watched)} watches. A kept conversation may use another provider.",
                 )
             )
-    items.extend(complete_rows("watches", watched, complete=len(watches) <= 500))
+    items.extend(complete_rows("watches", watched, complete=watch_count <= 500))
 
     steps: list[CheckItem] = []
     default = default_agent_name(context.settings) if context.settings is not None else None

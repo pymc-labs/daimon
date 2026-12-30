@@ -7,12 +7,12 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime
-from functools import partial
 from pathlib import Path
 from typing import Annotated, Final, Literal, cast, get_args
 
 import click
 import typer
+from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.cli.commands.channels import agent_rule_app
 from daimon.adapters.cli.commands.mcp_signed_pairs import signed_pairs_for_agent
 from daimon.adapters.cli.errors import run_cli
@@ -1093,6 +1093,31 @@ def agents_backend_set_command(
     run_cli(work(), console=console)
 
 
+def _backend_check_identity(
+    tenant_id: uuid.UUID,
+    requested_name: str,
+    actual: BetaManagedAgentsAgent | None,
+    agent: channel_backend.BackendAgent,
+) -> CheckIdentity:
+    from daimon.core.agent_ownership import own_agent_names
+
+    if actual is None:
+        routing_name = agent.name
+        source_id = str(agent.agent_id)
+        names = (requested_name, agent.name)
+    else:
+        routing_name = (actual.metadata or {}).get(MA_METADATA_KEY_NAME) or actual.name
+        source_id = actual.id
+        names = own_agent_names(requested_name, actual)
+    return CheckIdentity.of(
+        tenant_id,
+        routing_name=routing_name,
+        agent_id=source_id,
+        names=names,
+        agent_uuid=agent.agent_id,
+    )
+
+
 @backend_app.command("check")
 def agents_backend_check_command(
     ctx: typer.Context,
@@ -1106,7 +1131,6 @@ def agents_backend_check_command(
 
     Zero means nothing known blocks and every read completed; staging proves what works.
     """
-    from daimon.core.agent_ownership import own_agent_names
     from daimon.core.db import read_only_session_factory
     from daimon.core.defaults.builtin_agent import find_agent_or_builtin
     from daimon.core.errors import ConfigError
@@ -1152,26 +1176,7 @@ def agents_backend_check_command(
                 agent_name=canonical,
                 actual_agent=actual,
             )
-            if agent.source is None:
-                routing_name = agent.name
-                source_id = str(agent.agent_id)
-                names = (name, agent.name)
-            else:
-                metadata = agent.source.spec.metadata or {}
-                routing_name = metadata.get(MA_METADATA_KEY_NAME) or agent.name
-                source_id = agent.source.ref.id
-                names = (
-                    own_agent_names(name, agent.source.spec)  # pyright: ignore[reportArgumentType]
-                    if metadata
-                    else tuple(dict.fromkeys((name, agent.source.spec.name)))
-                )
-            identity = CheckIdentity.of(
-                tenant_id,
-                routing_name=routing_name,
-                agent_id=source_id,
-                names=names,
-                agent_uuid=agent.agent_id,
-            )
+            identity = _backend_check_identity(tenant_id, name, actual, agent)
             service = channel_backend.make_backend_service(
                 readonly,
                 settings.turn,
@@ -1440,42 +1445,6 @@ def agents_backend_revert_command(
     run_cli(work(), console=console)
 
 
-def _cli_backend_service(
-    rt: CliRuntime, *, tenant_id: uuid.UUID, account_id: uuid.UUID, os_user: str, name: str
-) -> channel_backend.AgentBackendService:
-    """Use the same source capture for previews and preflight checks."""
-    from daimon.core.authz import Place
-    from daimon.core.scope import ScopeContext
-    from daimon.core.turn.admission import capture_backend_source
-    from daimon.core.turn.deps import build_turn_deps
-
-    deps = build_turn_deps(
-        rt.settings,
-        rt.anthropic,
-        rt.sessionmaker,
-        deployment_default=rt.deployment_default,
-        resolver_cache=rt.resolver_cache,
-        billing_config=None,
-    )
-    return channel_backend.make_backend_service(
-        rt.sessionmaker,
-        rt.settings.turn,
-        capture_source=partial(
-            capture_backend_source,
-            deps,
-            context=ScopeContext(tenant_id=tenant_id, account_id=account_id, platform="cli"),
-            subject=Subject(is_admin=True, operator=True),
-            place=Place(),
-            is_dm=False,
-            slack_turn_context_id=None,
-            private_dm_id=None,
-            external_user_id=os_user,
-            explicit_target_name=name,
-        ),
-        deployment=rt.settings,
-    )
-
-
 async def agents_backend_change(
     *,
     rt: CliRuntime,
@@ -1524,12 +1493,41 @@ async def agents_backend_change(
         account_id=principal.account_id,
         subject=Subject(is_admin=True, operator=True),
     )
-    service = _cli_backend_service(
-        rt,
-        tenant_id=tenant_id,
-        account_id=principal.account_id,
-        os_user=principal.os_user,
-        name=name,
+    from functools import partial
+
+    from daimon.core.authz import Place
+    from daimon.core.scope import ScopeContext
+    from daimon.core.turn.admission import capture_backend_source
+    from daimon.core.turn.deps import build_turn_deps
+
+    deps = build_turn_deps(
+        rt.settings,
+        rt.anthropic,
+        rt.sessionmaker,
+        deployment_default=rt.deployment_default,
+        resolver_cache=rt.resolver_cache,
+        billing_config=None,
+    )
+    service = channel_backend.make_backend_service(
+        rt.sessionmaker,
+        rt.settings.turn,
+        capture_source=partial(
+            capture_backend_source,
+            deps,
+            context=ScopeContext(
+                tenant_id=tenant_id,
+                account_id=principal.account_id,
+                platform="cli",
+            ),
+            subject=actor.subject,
+            place=Place(),
+            is_dm=False,
+            slack_turn_context_id=None,
+            private_dm_id=None,
+            external_user_id=principal.os_user,
+            explicit_target_name=name,
+        ),
+        deployment=rt.settings,
     )
     agent = await channel_backend.load_backend_agent(
         rt.anthropic, rt.sessionmaker, tenant_id=tenant_id, agent_name=name

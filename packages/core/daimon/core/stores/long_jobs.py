@@ -176,24 +176,6 @@ async def get(
     return None if row is None else LongJob.model_validate(row)
 
 
-async def list_agent_switch_jobs(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_ids: set[str], agent_names: set[str]
-) -> list[LongJob]:
-    """Active long jobs for an agent, bounded so preflight can flag an incomplete read."""
-    await scope(session, tenant_id)
-    rows = await session.scalars(
-        select(LongJobRecord)
-        .where(
-            LongJobRecord.tenant_id == tenant_id,
-            LongJobRecord.state.in_(ACTIVE_STATES),
-            or_(LongJobRecord.agent_id.in_(agent_ids), LongJobRecord.agent_name.in_(agent_names)),
-        )
-        .order_by(LongJobRecord.created_at, LongJobRecord.id)
-        .limit(501)
-    )
-    return [LongJob.model_validate(row) for row in rows]
-
-
 async def list_jobs(
     session: AsyncSession, *, tenant_id: uuid.UUID, owner_account_id: uuid.UUID, admin: bool = False
 ) -> list[LongJob]:
