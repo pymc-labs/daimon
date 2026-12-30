@@ -48,7 +48,14 @@ from daimon.core.fire.subject import Subject as Facts
 from daimon.core.media.filenames import sanitize_title
 from daimon.core.membership import MembershipResolver
 from daimon.core.membership_subject import resolve_subject
-from daimon.core.outbound.mentions import Platform, RenderedPost, attribution_line, render_post
+from daimon.core.notice_facts import fact_lines
+from daimon.core.outbound.mentions import (
+    Platform,
+    RenderedPost,
+    attribution_line,
+    render_post,
+    source_line,
+)
 from daimon.core.outbound.opt_out import untag_opted_out
 from daimon.core.outbound.reach import ReachPlan, ReachTally, check_reach
 from daimon.core.output_delivery import (
@@ -98,6 +105,7 @@ from daimon.core.workflows.spec import (
     Deliver,
     FinishNode,
     MentionTrigger,
+    MessageTrigger,
     PostNode,
     Spec,
     private_steps,
@@ -119,7 +127,9 @@ __all__ = [
     "DestinationProblems",
     "destination_problems",
     "files_after_post",
+    "is_direct",
     "load_files",
+    "place_refusal",
     "origin_target",
     "post_refusal",
     "post_text",
@@ -140,6 +150,7 @@ log = structlog.get_logger(__name__)
 DM_OFF: Final[str] = "dm_disabled"
 #: An ask or reminder whose wait closed before it went: nothing to post, no one to tell.
 ASK_CLOSED: Final[str] = "ask_closed"
+#: The title of a notice queued before notices carried their own.
 NOTICE_TITLE: Final[str] = "Workflow run failed"
 #: A templated address outside the spec's destinations, the run's origin and its own threads.
 NOT_A_DESTINATION: Final[str] = "not_a_destination"
@@ -234,6 +245,19 @@ def origin_target(
         return target_for(channel, **live)
     under = str(thread).rsplit(":", 1)[-1]
     return target_for(f"{channel}{_TEAMS_THREAD if platform == 'teams' else ':'}{under}", **live)
+
+
+def _reaction_target(run: RunRow) -> dict[str, Any] | None:
+    """The message a live run started from, to react on: in its thread when it is in one, which
+    on Discord is a channel. None when no person's Discord message started it: started from a
+    card, a run's `origin` is that card."""
+    origin = run.origin or {}
+    if run.mode != "live" or run.trigger_kind not in ("mention", "message"):
+        return None
+    if origin.get("platform") != "discord" or not origin.get("message"):
+        return None
+    channel = str(origin.get("thread") or origin.get("channel") or "")
+    return {"kind": "react", "channel_id": channel, "message_id": str(origin["message"])}
 
 
 def _titled(target: dict[str, Any], title: str | None) -> dict[str, Any]:
@@ -359,6 +383,23 @@ async def queue_deliver(
     """Render a Finish's or post step's `deliver` and queue it; the message is `fallback`
     unless it names one. `step_key` keys the post's send-time warnings to its step, so a
     private post's are hidden as its files are. Raises `ExpressionError`."""
+    if deliver.react is not None:
+        # The emoji is the post's text, so an empty one settles as any empty post does.
+        emoji = _text(render(deliver.react, context, now=now)).strip()
+        on = _reaction_target(run)
+        return await queue_post(
+            session,
+            run=run,
+            workflow=workflow,
+            kind=kind,
+            targets=[on or {"kind": "react"}],
+            text=emoji,
+            files=[],
+            status="pending" if emoji and on else "skipped",
+            note=None if emoji and on else NOTHING_TO_POST,
+            speaker=run.run_as_account_id,
+            step_id=step_id,
+        )
     home, owner = _home(spec, workflow.home_channel_id), workflow.owner_account_id
     reach = Reach(
         tuple(spec.destinations or ()),
@@ -526,11 +567,6 @@ async def queue_finish(
     return events
 
 
-def _notice_text(workflow_name: str, number: int, end: RunEnd) -> str:
-    what = "ran out of time" if end.status == "timed_out" else "failed"
-    return f'Run {number} of "{workflow_name}" {what}. Open the run to see why and retry it.'
-
-
 async def queue_failure_notice(
     session: AsyncSession,
     *,
@@ -540,9 +576,10 @@ async def queue_failure_notice(
     end: RunEnd,
     dm_policies: Mapping[uuid.UUID, DirectMessagePolicy],
 ) -> Event | None:
-    """Tell the owner when a live run fails, once per streak of failures. For the workflow
-    lead intake is bound to, tell the people lead intake's policy names instead, by DM: the
-    owner and home channel are lead intake's, not theirs to hear from."""
+    """Tell the owner when a live run fails, once per streak of failures: what failed, when,
+    at which step and why, as each reader may know it. For the workflow lead intake is bound
+    to, tell the people lead intake's policy names instead, by DM: the owner and home channel
+    are lead intake's, not theirs to hear from."""
     owner = workflow.owner_account_id
     if run.mode != "live" or end.status not in ("failed", "timed_out") or owner is None:
         return None
@@ -562,17 +599,31 @@ async def queue_failure_notice(
             else dm_target(owner, home=None)
         ]
     )
-    _, events = await queue_post(
-        session,
-        run=run,
-        workflow=workflow,
-        kind="notice",
-        targets=targets,
-        text=_notice_text(workflow.name, run.number, end),
-        files=[],
-        speaker=owner,
-    )
-    return events[0]
+    # Lazy: the run's views reach this module through the asks.
+    from daimon.core.workflows.notices import failure_text
+
+    what = "ran out of time" if end.status == "timed_out" else "failed"
+    queued: list[Event] = []
+    for target in targets:
+        _, events = await queue_post(
+            session,
+            run=run,
+            workflow=workflow,
+            kind="notice",
+            targets=[target],
+            # A channel has many readers, so it is told what anyone may know.
+            text=await failure_text(session, run.id, spec, reader=_uuid(target.get("account_id"))),
+            files=[],
+            speaker=owner,
+            extra={"title": f"{workflow.name} {what}"},
+        )
+        queued += events
+    return queued[0]
+
+
+def is_direct(row: DeliveryRow) -> bool:
+    """Whether the post goes to a person's DM, or edits or replies to one there."""
+    return row.target.get("kind") == "dm" or row.payload.get("direct") is True
 
 
 @dataclass(frozen=True)
@@ -589,7 +640,8 @@ class WorkflowPost:
     link: str | None
     #: A DM's recipient on the platform; `channel_id` is then the target's `via`, or "".
     dm_to: str | None = None
-    #: A reminder or an ask's update goes to this earlier post (`reply`, `edit` targets).
+    #: A reminder or an ask's update goes to this earlier post (`reply`, `edit` targets); a
+    #: reaction goes on this message (`react`).
     message_id: str | None = None
     #: Under the channel, the thread with this exact title (`titled_thread`).
     title: str | None = None
@@ -601,6 +653,11 @@ class WorkflowPost:
         return self.row.kind == "notice"
 
     @property
+    def heading(self) -> str:
+        """A notice's title: which workflow, and what went wrong."""
+        return str(self.row.payload.get("title") or NOTICE_TITLE)
+
+    @property
     def home(self) -> bool:
         return self.row.target.get("home") is True
 
@@ -609,6 +666,10 @@ class WorkflowPost:
         """The agent a Post goes out as, where agent identity is on (`resolve_post_identity`)."""
         agent = self.row.payload.get("as_agent")
         return agent if isinstance(agent, str) and self.dm_to is None else None
+
+    @property
+    def reaction(self) -> bool:
+        return self.row.target.get("kind") == "react"
 
     @property
     def placed(self) -> bool:
@@ -813,8 +874,9 @@ def _literal_places(spec: Spec) -> tuple[list[str], bool]:
 
 
 def _mention_channels(spec: Spec) -> list[str]:
-    """The channels a mention trigger listens in, which Daimon must be able to read."""
-    triggers = [t for t in spec.triggers or [] if isinstance(t, MentionTrigger)]
+    """The channels a mention or message trigger listens in, which Daimon must be able to
+    read."""
+    triggers = [t for t in spec.triggers or [] if isinstance(t, MentionTrigger | MessageTrigger)]
     found = [c for t in triggers for c in t.channels or []]
     return list(dict.fromkeys(found))
 
@@ -897,7 +959,7 @@ async def destination_problems(
             # The routine resolvers' words, said of the workflow.
             words = answer.replace("a routine", "the workflow").replace(" Nothing was saved.", "")
             if mention:
-                found.warnings.append(f"Mentions in {place} may not reach Daimon: {words}")
+                found.warnings.append(f"Messages in {place} may not reach Daimon: {words}")
             else:
                 found.errors.append(f"{place}: {words}")
     return found
@@ -1053,9 +1115,11 @@ async def place_refusal(
     place_id: str,
     parent_channel_id: str | None = None,
     category_id: str | None = None,
+    posts: bool = True,
 ) -> str | None:
     """Why a workflow may not post in this place, or None: the place's audience under its
-    gate, and the tenant's posting rule on the workflow surface."""
+    gate, and the tenant's posting rule on the workflow surface. A reaction (`posts=False`)
+    writes nothing, so only the audience holds it."""
     try:
         audience = await gate.audience(place_id, parent_channel_id)
     except Exception:  # named boundary: an unreadable audience refuses the post
@@ -1073,7 +1137,7 @@ async def place_refusal(
     )
     if decision.reason == "audience_contained":
         return "audience_contained"
-    if not decision:
+    if posts and not decision:
         return "protected_channel"
     return None
 
@@ -1245,26 +1309,41 @@ async def load_files(
 
 async def post_text(
     sm: async_sessionmaker[AsyncSession],
-    post: WorkflowPost,
+    row: DeliveryRow,
     platform: Platform,
     *,
+    link: str | None = None,
     lines: Sequence[str] = (),
+    server: str | None = None,
 ) -> RenderedPost:
     """The post's words with its mentions first, then `lines` (`PostFiles.lines`), every
-    mention rule, the run link and, unless it is the owner's notice, the line naming the
-    workflow."""
-    answer = display_reply_links(str(post.row.payload.get("text") or ""))
-    words = "\n\n".join(p for p in (answer, *lines) if p)
-    if tags := await _mention_tags(sm, post.row, platform):
+    mention rule, the run `link` and the line naming the workflow. A Discord DM also names its
+    `server`, under a question's title and in a notice's facts: one bot's DMs serve them all.
+    A notice names its workflow in its title, and the adapter makes its link a button."""
+    server = server if platform == "discord" and is_direct(row) else None
+    name = str(row.payload.get("workflow") or "")
+    words = display_reply_links(str(row.payload.get("text") or ""))
+    if row.kind == "notice":
+        words = "\n".join(p for p in (fact_lines(("Server", server)), words) if p)
+    words = "\n\n".join(p for p in (words, *lines) if p)
+    if tags := await _mention_tags(sm, row, platform):
         # An ask's words open with its `## title`, which must start a line.
-        gap = "\n" if post.row.kind == "ask" else " "
+        gap = "\n" if row.kind == "ask" else " "
         words = f"{tags}{gap}{words}"
-    text = await untag_opted_out(sm, tenant_id=post.row.tenant_id, platform=platform, text=words)
-    if post.link is not None:
-        text = f"{text}\n\n{post.link}"
-    name = str(post.row.payload.get("workflow") or "")
-    line = None if post.notice else attribution_line(platform, workflow_name=name)
-    return render_post(text, platform, attribution=line)
+    text = await untag_opted_out(sm, tenant_id=row.tenant_id, platform=platform, text=words)
+    if row.kind == "notice":
+        return render_post(text, platform)
+    if link is not None:
+        text = f"{text}\n\n{link}"
+    if server is None:
+        return render_post(
+            text, platform, attribution=attribution_line(platform, workflow_name=name)
+        )
+    source = source_line(name, server)
+    title, _, rest = text.partition("\n")
+    if row.kind in ("ask", "ask_update") and title.startswith("## "):
+        return render_post(f"{title}\n{source}\n{rest}", platform)
+    return render_post(text, platform, attribution=source)
 
 
 #: Opens a thread with this title under the post's channel; returns the platform's thread id.

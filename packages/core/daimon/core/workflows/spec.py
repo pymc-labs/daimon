@@ -327,6 +327,9 @@ class Deliver(_Model):
     message: str | None = None
     #: File refs to attach, such as `${{ steps.report.files }}` (at most 10).
     files: Template = None
+    #: Instead of a post: this emoji (or a template) on the message the run started from.
+    #: Discord only, with `to: origin` alone.
+    react: str | None = None
 
 
 class PostNode(_Flow, Deliver):
@@ -460,6 +463,20 @@ class MentionTrigger(_Model):
     spend_cap_usd: float | None = Field(default=None, gt=0)
 
 
+class MessageTrigger(_Model):
+    """Any chat message in `channels` (their threads too) or passing `match` starts a run, as
+    the publisher: nobody addressed Daimon, so it is a machine trigger. Discord only."""
+
+    id: Id
+    kind: Literal["message"]
+    channels: list[str] | None = None
+    #: An expression over `message` (its `mentions` say who is away) and `thread`.
+    match: str | None = None
+    inputs: Template = None
+    #: Spend its runs may cost a day in all, in USD.
+    spend_cap_usd: float | None = Field(default=None, gt=0)
+
+
 class PollTrigger(_Model):
     """Call a read tool every `every`; each new (or, with `updated`, changed) row starts a run."""
 
@@ -489,6 +506,7 @@ Trigger = Annotated[
     | EventTrigger
     | CallTrigger
     | MentionTrigger
+    | MessageTrigger
     | PollTrigger,
     Field(discriminator="kind"),
 ]
@@ -566,6 +584,19 @@ AnyNode = (
     | PostNode
     | FinishNode
 )
+
+
+#: Trigger kinds no person starts: `triggered_by` names nobody for a run they start.
+MACHINE_TRIGGERS: Final = frozenset({"schedule", "webhook", "event", "message", "poll"})
+_FREE: Final = frozenset({"branch", "transform", "wait", "post", "finish", "approval"})
+
+
+def can_spend(spec: Spec) -> bool:
+    """Whether a run may cost money. One that can't skips the spend gate and daily caps."""
+    steps = (n.do if isinstance(n, ForEachNode) else n for n in spec.nodes.values())
+    return any(
+        s.kind not in _FREE or (isinstance(s, WaitNode) and s.poll is not None) for s in steps
+    )
 
 
 def private_steps(spec: Spec) -> frozenset[str]:

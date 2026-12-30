@@ -67,7 +67,6 @@ from typing import Any, Final, Self, cast
 
 import structlog
 from daimon.adapters.discord.bot import DaimonBot
-from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import is_platform_admin
 from daimon.adapters.discord.connection_forms import press_connection_card
 from daimon.adapters.discord.credential_modals import (
@@ -81,6 +80,7 @@ from daimon.adapters.discord.credential_repo_bind import (
     refuse_if_shared_and_not_admin_for_request,
 )
 from daimon.adapters.discord.posted_controls import edit_posted_card
+from daimon.adapters.discord.press import tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.connections.connect_card import CONNECT_KINDS
 from daimon.core.credential_requests import (
@@ -238,24 +238,16 @@ class CredentialRequestButton(
         try:
             request_row = self.request_row
             if request_row is None:
-                await interaction.response.send_message(
-                    view=notice_card(NO_LONGER_VALID_MESSAGE), ephemeral=True
-                )
+                await tell_presser(interaction, NO_LONGER_VALID_MESSAGE)
                 return False
             if str(interaction.user.id) != request_row.requester_platform_user_id:
-                await interaction.response.send_message(
-                    view=notice_card(WRONG_REQUESTER_MESSAGE), ephemeral=True
-                )
+                await tell_presser(interaction, WRONG_REQUESTER_MESSAGE)
                 return False
             if not is_credential_interaction_valid(interaction, request_row):
-                await interaction.response.send_message(
-                    view=notice_card(NO_LONGER_VALID_MESSAGE), ephemeral=True
-                )
+                await tell_presser(interaction, NO_LONGER_VALID_MESSAGE)
                 return False
             if is_expired(request_row, now=datetime.now(UTC)):
-                await interaction.response.send_message(
-                    view=notice_card(_expired_message_for_row(request_row)), ephemeral=True
-                )
+                await tell_presser(interaction, _expired_message_for_row(request_row))
                 # The request-expiry poller retires an unclicked card on its
                 # next tick, but only best effort and in bounded batches; a
                 # click before then, or on a card its edit failed for,
@@ -267,9 +259,7 @@ class CredentialRequestButton(
                 await edit_posted_card(interaction.client, row=request_row, state="expired")
                 return False
             if request_row.used_at is not None:
-                await interaction.response.send_message(
-                    view=notice_card(ALREADY_USED_MESSAGE), ephemeral=True
-                )
+                await tell_presser(interaction, ALREADY_USED_MESSAGE)
                 return False
             return True
         except Exception as err:
@@ -278,7 +268,7 @@ class CredentialRequestButton(
             _log.exception(
                 "credential_button.interaction_check_failed", err_type=type(err).__name__
             )
-            await interaction.response.send_message(view=notice_card(_CHECK_FAILED), ephemeral=True)
+            await tell_presser(interaction, _CHECK_FAILED)
             return False
 
     async def callback(  # type: ignore[override]  # see from_custom_id
@@ -322,9 +312,7 @@ class CredentialRequestButton(
             # dynamic-item dispatch is an adapter boundary (see module docstring); discord.py's own
             # dispatcher swallows anything raised here
             _log.exception("credential_button.callback_failed", err_type=type(err).__name__)
-            await interaction.response.send_message(
-                view=notice_card(_CALLBACK_FAILED), ephemeral=True
-            )
+            await tell_presser(interaction, _CALLBACK_FAILED)
 
     async def _open_repo_modal(
         self,

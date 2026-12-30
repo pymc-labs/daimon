@@ -14,7 +14,7 @@ from daimon.core.config import Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.resolver import ResolvedFeature
-from daimon.core.features.snapshot import Sessions, resolve_agent_features
+from daimon.core.features.snapshot import Sessions, feature_by_agent, resolve_agent_features
 from daimon.core.stores.agent_avatars import (
     get_agent_avatar,
     get_or_create_avatar,
@@ -67,6 +67,26 @@ async def agent_display_name(
         log.warning("agent_identity.display_name_failed", error_type=type(exc).__name__)
         return fallback
     return shown_name(found.features.get("display_name"), fallback)
+
+
+async def agent_display_names(
+    sessions: Sessions, *, tenant_id: uuid.UUID, fallbacks: Mapping[str, str]
+) -> dict[str, str]:
+    """`agent_display_name` of each agent id in `fallbacks`, from one read."""
+    try:
+        async with sessions() as session:
+            found = await feature_by_agent(
+                session,
+                None,
+                tenant_id=tenant_id,
+                platform="",
+                key="display_name",
+                agent_ids=fallbacks,
+            )
+    except Exception as exc:  # as `agent_display_name`: the agents' own names show
+        log.warning("agent_identity.display_name_failed", error_type=type(exc).__name__)
+        return dict(fallbacks)
+    return {agent_id: shown_name(found[agent_id], name) for agent_id, name in fallbacks.items()}
 
 
 def identity_enabled_for(

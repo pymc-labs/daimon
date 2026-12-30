@@ -27,12 +27,13 @@ from daimon.adapters.discord.commands.privacy import PrivacyCog
 from daimon.adapters.discord.context import build_context_xml
 from daimon.adapters.discord.privacy_panel.embeds import build_post_delete_container
 from daimon.adapters.discord.privacy_panel.panel import (
-    _export_placeholder_message,  # pyright: ignore[reportPrivateUsage]
+    build_export_container,
     build_privacy_main_container,
 )
 from daimon.core.config import DiscordSettings
 from daimon.core.discord_card import component_text
 from daimon.core.platform_words import DESCRIPTIONS
+from daimon.core.privacy import PurgePreview, PurgePreviewRow
 from daimon.core.purge import AccountPurgeResult, PurgeReport
 from pydantic import SecretStr
 
@@ -180,6 +181,12 @@ class TestCreditDepletedMessage:
             "Your team's Daimon credit has run out.\n\nAn admin can top up with `/billing`."
         )
 
+    def test_a_dm_points_at_a_server_since_the_command_is_not_in_dms(self) -> None:
+        settings = MagicMock()
+        settings.discord = DiscordSettings(bot_token=SecretStr("test-bot-token"))
+        text = admission_refusal_message("balance_depleted", settings, in_dm=True)
+        assert text.endswith("An admin can top up with `/billing` in a server channel.")
+
     def test_a_provider_refusal_carries_the_reference_it_asks_for(self) -> None:
         settings = MagicMock()
         settings.discord = DiscordSettings(bot_token=SecretStr("test-bot-token"))
@@ -229,18 +236,13 @@ class TestPrivacyMainContainer:
         assert "daimon-staging stores your linked accounts" in texts
 
 
-class TestExportPlaceholderMessage:
-    def test_unset_matches_todays_text(self) -> None:
-        assert _export_placeholder_message("daimon") == (
-            "📤 **Export** is not yet implemented.\n\n"
-            "When ready, this will produce a JSON dump of every daimon-side row "
-            "tied to your identity and either attach it here or DM you a 7-day "
-            "signed URL."
-        )
-
-    def test_set_name_changes_text(self) -> None:
-        result = _export_placeholder_message("daimon-staging")
-        assert "every daimon-staging-side row" in result
+class TestExportContainer:
+    @pytest.mark.parametrize("name", ["daimon", "daimon-staging"])
+    def test_names_the_bot_that_holds_the_data(self, name: str) -> None:
+        nothing = PurgePreviewRow(count=0, example=None)
+        preview = PurgePreview(**dict.fromkeys(PurgePreview.model_fields, nothing))
+        texts = _collect_text(build_export_container(preview, bot_display_name=name))
+        assert f"{name} holds nothing listed here." in texts
 
 
 class TestPostDeleteContainer:

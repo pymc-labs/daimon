@@ -169,6 +169,11 @@ async def get_card(
     return _row(record) if record is not None else None
 
 
+async def tenant_of(session: AsyncSession, card_id: uuid.UUID) -> uuid.UUID | None:
+    """A card's workspace, for a press in a private message that names none."""
+    return await session.scalar(select(HostCallCard.tenant_id).where(HostCallCard.id == card_id))
+
+
 async def list_cards(
     session: AsyncSession, *, tenant_id: uuid.UUID, thread_ids: Collection[str] | None = None
 ) -> list[HostCallCardRow]:

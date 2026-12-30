@@ -19,7 +19,7 @@ export type ArgRule = { in?: (string | number | boolean)[]; prefix?: string[]; d
 /** A write a step may make unattended: its tool, fixed rules per argument and the arguments left free. */
 export type WriteScope = { tool: string; where?: Record<string, ArgRule>; free?: string[] }
 /** Where a Finish result or a post goes: a target, a thread title, extra DMs and mentions. */
-export type Deliver = { to: string; thread?: string; also?: string[]; mention?: string[]; message?: string; files?: string }
+export type Deliver = { to: string; thread?: string; also?: string[]; mention?: string[]; message?: string; files?: string; react?: string }
 
 export type Node = {
   kind: Kind; title?: string; description?: string; stage?: string
@@ -61,7 +61,7 @@ export type Node = {
   /** Agent: where it works (`home`, `origin`, a channel or thread id) and whether the run-as person's personal memory is mounted, which keeps its result private. */
   at?: string; memory?: "personal"
   // post (also Deliver's fields); `as_agent` posts under that agent's name and picture
-  to?: string; thread?: string; also?: string[]; mention?: string[]; message?: string; files?: string; as_agent?: string
+  to?: string; thread?: string; also?: string[]; mention?: string[]; message?: string; files?: string; react?: string; as_agent?: string
   // for_each
   items?: string; as?: string; do?: Node; concurrency?: number; tolerate_failures?: number
   // workflow
@@ -84,7 +84,7 @@ export type Platform = "discord" | "slack" | "teams"
 /** What earlier runs saved with a Finish step (`workflow.state`). */
 export type SavedState = { state: Record<string, unknown>; updated_at: string | null }
 
-export type TriggerKind = "manual" | "schedule" | "webhook" | "event" | "call" | "mention" | "poll"
+export type TriggerKind = "manual" | "schedule" | "webhook" | "event" | "call" | "mention" | "message" | "poll"
 export type Trigger = {
   id: string; kind: TriggerKind
   cron?: string; timezone?: string; catch_up?: "skip" | "run-once"; every_weeks?: number; anchor?: string; at?: string

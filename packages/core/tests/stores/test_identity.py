@@ -36,6 +36,7 @@ from daimon.core.stores.identity import (
     get_teams_principal_for_account,
     list_cli_principals_for_account,
     list_platform_principals_for_account,
+    list_platform_principals_for_user,
     list_principals_by_external_ids,
     mark_principal_foreign,
 )
@@ -45,6 +46,7 @@ from daimon.testing.factories import (
     make_cli_principal,
     make_platform_principal,
     make_tenant,
+    make_usage_event,
     make_web_person,
 )
 from sqlalchemy import delete, func, select, text, update
@@ -82,6 +84,25 @@ async def test_get_or_create_platform_principal_creates_new_account_when_unseen(
         db_session, tenant_id=tenant.id, platform="discord", external_id="12345"
     )
     assert again.id == p.id
+
+
+async def test_a_chat_users_principals_are_listed_last_used_first(
+    db_session: AsyncSession,
+) -> None:
+    used, idle = await make_tenant(db_session), await make_tenant(db_session)
+    slack = await make_tenant(db_session, platform="slack")
+    for tenant, user in ((used, "1"), (idle, "1"), (idle, "2"), (slack, "1")):
+        await make_platform_principal(
+            db_session, platform=tenant.platform, external_id=user, tenant=tenant
+        )
+    await db_session.execute(
+        update(PlatformPrincipal).values(created_at=datetime(2026, 1, 1, tzinfo=UTC))
+    )
+    await make_usage_event(db_session, tenant=used, platform_user_id="1")
+    listed = await list_platform_principals_for_user(
+        db_session, platform="discord", external_id="1"
+    )
+    assert [p.tenant_id for p in listed] == [used.id, idle.id]
 
 
 async def test_cli_principal_tenant_isolation(

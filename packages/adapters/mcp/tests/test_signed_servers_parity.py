@@ -83,6 +83,7 @@ from daimon.core.turn_hold import RequesterOrg, TurnHold
 from daimon.core.turn_origin import ExecutionFlags, execution_origin, turn_origin, wake_turn
 from daimon.testing.builders import plain_turn_deps
 from daimon.testing.factories import (
+    make_dm_conversation,
     make_ledger_entry,
     make_platform_principal,
     make_tenant,
@@ -151,9 +152,8 @@ class At:
 
 
 #: The shapes that the four apps make; `tests/parity/test_approved_signed_writes.py` holds
-#: each thread, the Teams private chat and the web chat to the app's own turns. Discord posts
-#: no approval card in a private chat and answers a room in a thread: those two shapes show
-#: that the proof does not depend on that.
+#: each thread, the Teams private chat and the web chat to the app's own turns. Discord
+#: answers a room in a thread: that shape shows that the proof does not depend on it.
 PLACES: Final[dict[str, At]] = {
     "discord thread": At(),
     "discord thread opened for the answer": At(channel=ROOM, message="thread-1"),
@@ -467,6 +467,14 @@ async def _case(sessions: Sessions, provider: Provider, **turn: Any) -> AsyncIte
         )
     await _switch(sessions, person, "audience_hold", "on")
     await _facts(sessions, person, {ROOM: TEAM})
+    if at.thread.startswith("dm:"):
+        async with sessions.begin() as db:
+            tenant = await get_tenant(db, person.tenant_id)
+            assert tenant is not None, "the person's workspace"
+            await make_dm_conversation(
+                db, tenant=tenant, account_id=person.account_id, external_user_id="user-1",
+                scope_id=at.thread, route_key=at.channel, source_channel_id="an-open-room",
+            )  # fmt: skip
     case = Case(sessions, provider, person)
     case.credential, _ = await _turn(sessions, person, provider, **turn)
     yield case

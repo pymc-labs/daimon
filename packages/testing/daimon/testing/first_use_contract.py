@@ -267,7 +267,13 @@ async def a_routine_asks_its_owner_to_sign_in(chat: UseChat) -> None:
     for words in ("Weekly report", "#growth", "mcp.tracker.example.com"):
         assert words in pressed.posted.words, pressed.posted.words
     assert chat_cards.NOT_YOURS in pressed.told[0], "an admin does not get their link"
-    assert re.search(r"https://\S+state=\S+$", pressed.told[1]), (
+    link = r"https://[^\s|>)]+state=[^\s|>)]+"
+    named = {
+        "discord": rf"\[Open sign-in\]\({link}\)$",
+        "slack": rf"<{link}\|Open sign-in>$",
+        "teams": rf"{link}$",  # a toast is plain text
+    }
+    assert re.search(named[person.platform], pressed.told[1]), (
         f"the owner alone reads their link: {pressed.told}"
     )
     assert pressed.told[2] == "", "once in, the card says they can use it"
