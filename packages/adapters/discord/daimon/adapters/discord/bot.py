@@ -4410,11 +4410,25 @@ class DaimonBot(commands.Bot):
         release, which forgets it.
         """
         stopped = self._thread_stops.get(thread_id) is not None
-        self._release_thread(thread_id)
+        unstarted = self._thread_queue.release_pending(
+            thread_id, lambda: self._release_thread(thread_id)
+        )
         if stopped:
-            await self._drop_queued(self._pending.pop(thread_id, []), tenant_id)
-        elif clear_reactions:
-            await self._clear_queued_reactions(self._pending.pop(thread_id, []))
+            await self._drop_queued(unstarted, tenant_id)
+        elif unstarted:
+            await self._clear_queued_reactions(unstarted)
+            # The drain restored these messages before an error or cancellation
+            # escaped. Give each to the existing prologue failure boundary once.
+            for message in unstarted:
+                may_post = await self._may_post_in(tenant_id=tenant_id, channel=message.channel)
+                await self._handle_prologue_failure(
+                    message,
+                    RuntimeError("thread turn ended before its queued message ran"),
+                    str(message.guild.id) if message.guild is not None else "",
+                    post_state=(
+                        ProtectionState.UNPROTECTED if may_post else ProtectionState.PROTECTED
+                    ),
+                )
 
     async def _handle_prologue_failure(
         self,
@@ -4443,7 +4457,7 @@ class DaimonBot(commands.Bot):
         except discord.HTTPException:
             log.exception("mention_prologue_error_send_failed", guild_id=guild_id)
 
-    @property
+    @functools.cached_property
     def _thread_queue(self) -> ThreadQueue[int, discord.Message]:
         return ThreadQueue(self._processing, self._pending, start_turn=self._processing.start_turn)
 
@@ -4479,6 +4493,7 @@ class DaimonBot(commands.Bot):
                 for message in messages:
                     draining.pop(id(message), None)
                 await self._drop_queued(messages, tenant_id)
+                self._thread_queue.handed_off(thread_id, messages)
                 return
             try:
                 await self._handle_mention(
@@ -4490,6 +4505,7 @@ class DaimonBot(commands.Bot):
                     admitted_message_ids=tuple(str(m.id) for m in messages),
                     query_messages=tuple(messages),
                 )
+                self._thread_queue.handed_off(thread_id, messages)
             finally:
                 await self._clear_queued_reactions(messages)
                 for message in messages:

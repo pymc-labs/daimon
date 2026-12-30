@@ -224,6 +224,175 @@ async def test_a_thread_drain_finishes_what_a_reply_took_and_runs_the_rest():
     assert ran == [[("ann", "m0")], [("bob", "m2")]]
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_failed_taken_cleanup_restores_unanswered_items_ahead_of_new_arrivals(cancel):
+    held: HeldThreads[str] = HeldThreads()
+    pending: dict[str, list[str]] = {}
+    queue: ThreadQueue[str, str] = ThreadQueue(held, pending, start_turn=held.start_turn)
+    queue.claim("thread")
+    for item in ("taken", "waiting-one", "waiting-two"):
+        queue.enqueue("thread", item)
+    reply = running(Harness("processed"))
+    assert await steering.offer(reply, "ann", "taken", "taken")
+    await steering.settle(reply)
+    entered, release = asyncio.Event(), asyncio.Event()
+    ran: list[str] = []
+
+    async def finish(items: list[str]) -> None:
+        assert items == ["taken"]
+        with pytest.raises(RuntimeError, match="owned batch"):
+            queue.release_pending("thread", lambda: held.discard("thread"))
+        entered.set()
+        await release.wait()
+        raise ValueError("cleanup failed")
+
+    async def run(item: list[str]) -> None:
+        ran.extend(item)
+
+    task = asyncio.create_task(
+        queue.drain(
+            "thread",
+            compose=lambda items: [[item] for item in items],
+            run=run,
+            steered=(str, finish),
+        )
+    )
+    await entered.wait()
+    queue.enqueue("thread", "arrived-later")
+    if cancel:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        release.set()
+        with pytest.raises(ValueError, match="cleanup failed"):
+            await task
+    assert pending["thread"] == ["waiting-one", "waiting-two", "arrived-later"]
+    assert ran == []
+    assert not await steering.took("taken")
+
+
+async def test_empty_composed_batch_drains_an_arrival_without_another_wake():
+    held: HeldThreads[str] = HeldThreads()
+    queue: ThreadQueue[str, str] = ThreadQueue(held, {}, start_turn=held.start_turn)
+    queue.claim("thread")
+    queue.enqueue("thread", "taken")
+    reply = running(Harness("processed"))
+    assert await steering.offer(reply, "ann", "taken", "taken")
+    await steering.settle(reply)
+    ran: list[str] = []
+
+    async def finish(items: list[str]) -> None:
+        assert items == ["taken"]
+        queue.enqueue("thread", "arrived-during-cleanup")
+
+    async def run(item: list[str]) -> None:
+        ran.extend(item)
+
+    await queue.drain(
+        "thread",
+        compose=lambda items: [[item] for item in items],
+        run=run,
+        steered=(str, finish),
+    )
+    assert ran == ["arrived-during-cleanup"]
+    assert queue.pending == {}
+
+
+async def test_cancelled_steering_lookup_restores_the_first_taken_batch():
+    held: HeldThreads[str] = HeldThreads()
+    queue: ThreadQueue[str, str] = ThreadQueue(held, {}, start_turn=held.start_turn)
+    queue.claim("thread")
+    queue.enqueue("thread", "lookup")
+    queue.enqueue("thread", "after-lookup")
+    first_retry, lookup_started = asyncio.Event(), asyncio.Event()
+    blocker = asyncio.Event()
+    calls = 0
+
+    async def steer(_text: str, _key: str, _media: Any) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return "queued"
+        (first_retry if calls == 2 else lookup_started).set()
+        await blocker.wait()
+        return "queued"
+
+    async def end() -> None:
+        pass
+
+    reply = steering.begin()
+    assert steering.bind("ann", "session") is reply
+    reply.open("session", steer, end)
+    assert await steering.offer(reply, "ann", "also", "lookup")
+    settling = asyncio.create_task(reply.settle())
+    await first_retry.wait()
+    settling.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await settling
+
+    async def run(_batch: list[str]) -> None:
+        pytest.fail("a cancelled lookup must not start a turn")
+
+    async def finish(_items: list[str]) -> None:
+        pytest.fail("the lookup did not confirm an answer")
+
+    draining = asyncio.create_task(
+        queue.drain("thread", compose=lambda items: [items], run=run, steered=(str, finish))
+    )
+    await lookup_started.wait()
+    queue.enqueue("thread", "arrived-later")
+    draining.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await draining
+    assert queue.pending["thread"] == ["lookup", "after-lookup", "arrived-later"]
+
+
+async def test_escaping_turn_failure_restores_its_group_and_unrun_groups():
+    held: HeldThreads[str] = HeldThreads()
+    queue: ThreadQueue[str, str] = ThreadQueue(held, {}, start_turn=held.start_turn)
+    queue.claim("thread")
+    for item in ("author-one", "author-two"):
+        queue.enqueue("thread", item)
+
+    async def fail(_item: list[str]) -> None:
+        raise ValueError("turn failed")
+
+    with pytest.raises(ValueError, match="turn failed"):
+        await queue.drain("thread", compose=lambda items: [[item] for item in items], run=fail)
+    assert queue.pending["thread"] == ["author-one", "author-two"]
+
+
+async def test_completed_group_stays_handed_off_if_its_cleanup_fails():
+    held: HeldThreads[str] = HeldThreads()
+    queue: ThreadQueue[str, str] = ThreadQueue(held, {}, start_turn=held.start_turn)
+    queue.claim("thread")
+    queue.enqueue("thread", "answered")
+    queue.enqueue("thread", "still-waiting")
+
+    async def run(group: list[str]) -> None:
+        queue.handed_off("thread", group)
+        raise ValueError("reaction cleanup failed")
+
+    with pytest.raises(ValueError, match="reaction cleanup failed"):
+        await queue.drain("thread", compose=lambda items: [[item] for item in items], run=run)
+    assert queue.pending["thread"] == ["still-waiting"]
+
+
+def test_thread_release_transfers_pending_before_clearing_ownership():
+    held: HeldThreads[str] = HeldThreads()
+    queue: ThreadQueue[str, str] = ThreadQueue(held, {}, start_turn=held.start_turn)
+    queue.claim("thread")
+    queue.enqueue("thread", "unstarted")
+
+    def release() -> None:
+        assert "thread" not in queue.pending
+        held.discard("thread")
+
+    assert queue.release_pending("thread", release) == ["unstarted"]
+    assert "thread" not in held
+
+
 async def test_a_dm_burst_drops_what_its_reply_took():
     burst: DmBurst[str] = DmBurst("m0", lambda m: "text " + m, lambda m: m)
     harness = Harness("queued", "processed", ENDED)

@@ -1,0 +1,1 @@
+- **Thread follow-ups stay in line.** A follow-up sent during a reply is answered, held for restart where appropriate, or given a failure notice if its turn cannot start.

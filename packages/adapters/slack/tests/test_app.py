@@ -2727,6 +2727,9 @@ async def test_cancelled_drain_clears_the_pending_reaction_of_every_popped_reque
         "9100000013.000002",
         "9100000013.000003",
     ]
+    notices = _sent(fake_slack_web_client, "chat.postMessage")
+    assert len(notices) == 2, "each unstarted author gets one failure notice"
+    assert all("Try again." in shown_text(notice) for notice in notices)
 
 
 @pytest.mark.parametrize(

@@ -119,6 +119,9 @@ class ThreadQueue[Key: Hashable, Message]:
         self.processing = processing
         self.pending = pending
         self._start_turn = start_turn
+        # A turn can open a nested drain while handing off one author group.
+        # Keep each drain's batch separately so the inner one cannot replace it.
+        self._owned: dict[Key, list[list[Message]]] = {}
 
     def enqueue(self, key: Key, message: Message) -> None:
         """Append synchronously, before a port awaits its wait response."""
@@ -127,43 +130,108 @@ class ThreadQueue[Key: Hashable, Message]:
     def claim(self, key: Key) -> None:
         self.processing.add(key)
 
-    async def drain[Turn](
+    def release_pending(self, key: Key, release: Callable[[], None]) -> list[Message]:
+        """Transfer leftovers to adapter cleanup and release without an await.
+
+        A drain has restored its unresolved batch before this point. No other
+        arrival can interleave the empty check, transfer and release.
+        """
+        if self._owned.get(key):
+            raise RuntimeError("cannot release a thread with an owned batch")
+        unstarted = self.pending.pop(key, [])
+        try:
+            release()
+        except BaseException:
+            if unstarted:
+                self.pending[key] = unstarted + self.pending.get(key, [])
+            raise
+        return unstarted
+
+    async def drain(
         self,
         key: Key,
         *,
-        compose: Callable[[list[Message]], list[Turn]],
-        run: Callable[[Turn], Awaitable[None]],
-        initial: list[Turn] | None = None,
+        compose: Callable[[list[Message]], list[list[Message]]],
+        run: Callable[[list[Message]], Awaitable[None]],
+        initial: list[list[Message]] | None = None,
         steered: tuple[Callable[[Message], str], Callable[[list[Message]], Awaitable[None]]]
         | None = None,
+        defer: Callable[[], bool] = lambda: False,
     ) -> None:
-        """Finish each popped batch before inspecting arrivals during its turns.
+        """Keep each taken batch owned through reconciliation and turn handoff.
 
-        The run callback owns the platform's error boundary and turn tail. An
-        escaping error or cancellation leaves only later batches in pending.
-        `steered` names each message's key, and finishes those a reply took.
+        On an escaping error or cancellation, unresolved items return to the
+        front of pending for the adapter's existing cleanup. `defer` lets a
+        shutting-down adapter transfer them to its durable hold instead.
         """
-        turns = initial if initial is not None else compose(await self._pop(key, steered))
-        while turns:
-            for turn in turns:
-                # Each author batch starts a new turn while ownership stays held.
-                self._start_turn(key)
-                await run(turn)
-            turns = compose(await self._pop(key, steered))
+        owned: list[Message] = []
+        self._owned.setdefault(key, []).append(owned)
+        confirmed: set[int] = set()
+        turns = initial
+        initial_handoff = turns is not None
+        if turns is not None:
+            owned.extend(message for turn in turns for message in turn)
+        try:
+            while True:
+                if defer():
+                    return
+                if turns is None:
+                    queued = self.pending.pop(key, [])
+                    if not queued:
+                        # No await separates this check from the caller's release.
+                        return
+                    owned[:] = queued
+                    if steered is not None:
+                        key_of, finish = steered
+                        taken: list[Message] = []
+                        for message in queued:
+                            if await steering.took(key_of(message)):
+                                taken.append(message)
+                                confirmed.add(id(message))
+                        if taken:
+                            await finish(taken)
+                        owned[:] = [message for message in owned if id(message) not in confirmed]
+                        confirmed.clear()
+                    turns = compose(owned)
+                    # The adapter's compose policy owns any items it omits.
+                    owned[:] = [message for turn in turns for message in turn]
+                    if not turns:
+                        owned.clear()
+                        turns = None
+                        continue
+                    initial_handoff = False
+                for turn in turns:
+                    if defer():
+                        return
+                    self._start_turn(key)
+                    if initial_handoff:
+                        # The caller already admitted this initial turn. Its own
+                        # error boundary owns it once run starts.
+                        self._drop_owned(owned, turn)
+                    await run(turn)
+                    if not initial_handoff:
+                        self._drop_owned(owned, turn)
+                owned.clear()
+                turns = None
+        finally:
+            stack = self._owned[key]
+            stack[:] = [batch for batch in stack if batch is not owned]
+            if not stack:
+                self._owned.pop(key)
+            unresolved = [message for message in owned if id(message) not in confirmed]
+            if unresolved:
+                self.pending[key] = unresolved + self.pending.get(key, [])
 
-    async def _pop(
-        self,
-        key: Key,
-        steered: tuple[Callable[[Message], str], Callable[[list[Message]], Awaitable[None]]] | None,
-    ) -> list[Message]:
-        queued = self.pending.pop(key, [])
-        if steered is None:
-            return queued
-        key_of, finish = steered
-        taken = {id(message) for message in queued if await steering.took(key_of(message))}
-        if taken:
-            await finish([message for message in queued if id(message) in taken])
-        return [message for message in queued if id(message) not in taken]
+    def _drop_owned(self, owned: list[Message], items: list[Message]) -> None:
+        ids = {id(item) for item in items}
+        owned[:] = [item for item in owned if id(item) not in ids]
+
+    def handed_off(self, key: Key, items: list[Message]) -> None:
+        """Record items an adapter has answered before its later cleanup awaits."""
+        stack = self._owned.get(key)
+        if stack is None:
+            raise RuntimeError("no owned thread batch to hand off")
+        self._drop_owned(stack[-1], items)
 
 
 def claim_dispatch[Key: Hashable, DispatchKey: Hashable, Request](

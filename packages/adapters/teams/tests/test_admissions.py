@@ -182,6 +182,40 @@ async def test_a_turn_ending_during_the_drain_starts_no_queued_turn(
     assert ran == ["one", "two"], "the next process runs the held message"
 
 
+async def test_shutdown_while_a_taken_batch_runs_holds_its_unstarted_message_for_restart(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    sender = FakeSender()
+    teams = _app(db_session_factory, sender)
+    one = make_inbound("one", kind="group")
+    two = make_inbound("two", kind="group")
+    three = make_inbound("three", user="other", kind="group")
+    started, release, taken = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    ran: list[str] = []
+
+    async def _turn(self: TeamsApp, inbound: TeamsInbound, tenant_id: uuid.UUID) -> None:
+        if inbound.activity_id == one.activity_id:
+            started.set()
+            await release.wait()
+        elif inbound.activity_id == two.activity_id and not taken.is_set():
+            taken.set()
+            await asyncio.Event().wait()
+        ran.append(inbound.text)
+
+    with patch.object(TeamsApp, "_run_turn", _turn):  # patch-ok: barrier holds the turn at shutdown
+        teams.spawn(teams._admit(one), name="turn")
+        await started.wait()
+        await teams._admit(two)
+        await teams._admit(three)
+        release.set()
+        await taken.wait()
+        await teams.drain(timeout=0.0)
+        await _boot(_app(db_session_factory, FakeSender()))
+
+    assert _texts(sender) == [HOLDING], "the taken batch transfers once to the shutdown hold"
+    assert ran == ["one", "three"], "the next process runs only the unstarted message"
+
+
 async def test_a_message_arriving_during_the_drain_is_held_unless_unaddressed(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:

@@ -1668,8 +1668,7 @@ class TeamsApp:
             with holding(ticket):
                 yield
         finally:
-            self._release(key)
-            unstarted = self._pending.pop(key, [])
+            unstarted = self._thread_queue.release_pending(key, lambda: self._release(key))
             self._reactions.clear_queued(unstarted)
             if self.draining:
                 if unstarted:
@@ -1679,7 +1678,7 @@ class TeamsApp:
                     with contextlib.suppress(*TEAMS_SEND_ERRORS):
                         await self._say(item, _FAILED)
 
-    @property
+    @functools.cached_property
     def _thread_queue(self) -> ThreadQueue[str, TeamsInbound]:
         return ThreadQueue(self._processing, self._pending, start_turn=self._processing.start_turn)
 
@@ -1693,11 +1692,9 @@ class TeamsApp:
             self._reactions.clear_queued(batch)
             for item in batch if not burst else ():
                 self._reactions.mark_waiting(item, on=False)  # a steered message's 👀
-            if self.draining:
-                # A turn started now would be cut off: `_holding` holds these instead.
-                self._pending.setdefault(key, []).extend(batch)
-                return
             if not burst and batch[0].kind == "dm" and not batch[0].setup_thread_id:
+                # The burst owns its items and restores any it did not answer.
+                self._thread_queue.handed_off(key, batch)
                 await self._answer_burst(key, tenant_id, batch)
                 return
             kept = await self._finish(batch)  # one another process has drops alone
@@ -1705,12 +1702,10 @@ class TeamsApp:
                 return
             turn = await route_to_setup(self.runtime.sessionmaker, _compose(kept), tenant_id)
             await self._run_turn_guarded(turn, tenant_id)
+            self._thread_queue.handed_off(key, batch)
             await self._dispatch_continuations(turn.thread_id, tenant_id, turn.service_url)
 
         def compose(queued: list[TeamsInbound]) -> list[list[TeamsInbound]]:
-            if self.draining and queued:
-                self._pending.setdefault(key, []).extend(queued)
-                return []
             return _by_author(queued)
 
         async def steered(items: list[TeamsInbound]) -> None:
@@ -1724,6 +1719,7 @@ class TeamsApp:
             compose=compose,
             run=run,
             steered=(lambda item: item.activity_id, steered),
+            defer=lambda: self.draining,
         )
 
     async def _run_turn_guarded(self, inbound: TeamsInbound, tenant_id: uuid.UUID) -> None:

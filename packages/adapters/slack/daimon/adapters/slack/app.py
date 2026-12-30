@@ -2378,8 +2378,9 @@ class SlackApp:
                 error = exc
                 raise
             finally:
-                self._release_thread(thread_key)
-                still_pending = self._pending.pop(thread_key, [])
+                still_pending = self._thread_queue.release_pending(
+                    thread_key, lambda: self._release_thread(thread_key)
+                )
                 await self._notify_undrained_mentions(
                     still_pending,
                     channel=channel,
@@ -2388,7 +2389,7 @@ class SlackApp:
                     error=error,
                 )
 
-    @property
+    @functools.cached_property
     def _thread_queue(self) -> ThreadQueue[tuple[str, str, str], dict[str, Any]]:
         return ThreadQueue(self._processing, self._pending, start_turn=self._processing.start_turn)
 
@@ -2423,6 +2424,7 @@ class SlackApp:
 
         async def run(user_events: list[dict[str, Any]]) -> None:
             failure = TurnFailure()
+            handled = False
             try:
                 await self._run_thread_turn(
                     user_events[0],
@@ -2454,12 +2456,17 @@ class SlackApp:
                             thread_ts=thread_id,
                             **render_error_notice(exc, request_id=failure.request_id),
                         )
+                handled = True
+            else:
+                handled = True
             finally:
-                for event in user_events:
-                    unsettled.pop(id(event), None)
-                await self._clear_pending_reactions(
-                    user_events, channel=channel, web_client=web_client
-                )
+                if handled:
+                    self._thread_queue.handed_off((team_id, channel, thread_id), user_events)
+                    for event in user_events:
+                        unsettled.pop(id(event), None)
+                    await self._clear_pending_reactions(
+                        user_events, channel=channel, web_client=web_client
+                    )
 
         async def taken(events: list[dict[str, Any]]) -> None:
             await self._clear_pending_reactions(events, channel=channel, web_client=web_client)
@@ -2472,8 +2479,11 @@ class SlackApp:
                 steered=(_steer_key, taken),
             )
         finally:
+            restored = {id(event) for event in self._pending.get((team_id, channel, thread_id), [])}
             await self._clear_pending_reactions(
-                list(unsettled.values()), channel=channel, web_client=web_client
+                [event for identity, event in unsettled.items() if identity not in restored],
+                channel=channel,
+                web_client=web_client,
             )
 
     async def _clear_pending_reactions(
@@ -4225,9 +4235,11 @@ class SlackApp:
             error = exc
             raise
         finally:
-            self._release_thread(thread_key)
+            still_pending = self._thread_queue.release_pending(
+                thread_key, lambda: self._release_thread(thread_key)
+            )
             await self._notify_undrained_mentions(
-                self._pending.pop(thread_key, []),
+                still_pending,
                 channel=channel,
                 web_client=web_client,
                 thread_id=thread_id,

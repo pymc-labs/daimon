@@ -112,6 +112,8 @@ class Replay:
         self.obj._run_turn_guarded = self.teams_turn
         self.obj._turn_cap = self.turn_cap
         self.obj._message_feature_on = self.feature_off
+        self.obj._may_post_in = self.may_post
+        self.obj._handle_prologue_failure = self.discord_failure
         self.obj._supersede_batch = lambda item: self.effects.append(
             ("supersede", item.activity_id)
         )
@@ -166,6 +168,12 @@ class Replay:
 
     async def feature_off(self, *args, **kwargs):
         return False
+
+    async def may_post(self, **kwargs):
+        return True
+
+    async def discord_failure(self, item, exc, guild_id, *, post_state):
+        self.effects.append(("response", item.id, "turn failed"))
 
     async def post(self, **kwargs):
         # The apology is a card now, in other words; the flow is what is compared.

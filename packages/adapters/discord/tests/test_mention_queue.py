@@ -1457,6 +1457,24 @@ async def test_cancelled_drain_clears_unrun_authors_in_popped_batch(queued_bot):
     assert not queued_bot._queued_reactions
 
 
+async def test_unstarted_thread_message_gets_the_existing_failure_card_once(
+    queued_bot: DaimonBot,
+) -> None:
+    message = _make_thread_message()
+    message.channel.parent_id = 789
+    message.channel.parent = None
+    message.channel.guild.fetch_channel = AsyncMock(return_value=message.channel)
+    queued_bot._processing.add(789)
+    queued_bot._thread_queue.enqueue(789, message)
+
+    await queued_bot._release_and_clear(
+        789, derive_tenant_uuid(platform="discord", workspace_id="123456"), clear_reactions=True
+    )
+
+    message.channel.send.assert_awaited_once()
+    assert 789 not in queued_bot._pending
+
+
 async def test_long_turn_queue_notice_posts_once(queued_bot: DaimonBot) -> None:
     from daimon.core.turn.thread_queue import QUEUE_NOTICE, QUEUE_NOTICE_AFTER_S, HeldThreads
 
