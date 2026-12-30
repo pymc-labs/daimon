@@ -68,7 +68,7 @@ function TriggerBlock({ t, c }: { t: Trigger; c: Ctx }) {
       {t.kind === "manual" && <Manual c={c} />}
       {t.kind === "event" && <Event t={t} />}
       {t.kind === "poll" && <Poll t={t} c={c} />}
-      {t.kind === "mention" && <Mention t={t} c={c} />}
+      {(t.kind === "mention" || t.kind === "message") && <Mention t={t} c={c} />}
       {t.kind === "call" && <Part><Facts rows={[["Called by", "Other workflows"]]} /></Part>}
     </section>
   )

@@ -8089,9 +8089,15 @@ class WorkflowTrigger(Base):
             postgresql_where=text("enabled AND next_fire_at IS NOT NULL"),
         ),
         Index("ix_workflow_triggers_places", "places", postgresql_using="gin"),
+        #: Read on every chat message (`chat_triggers_at`).
+        Index(
+            "ix_workflow_triggers_message",
+            "tenant_id",
+            postgresql_where=text("kind = 'message'"),
+        ),
         _one_of(
             "kind",
-            ("manual", "schedule", "webhook", "event", "call", "mention", "poll"),
+            ("manual", "schedule", "webhook", "event", "call", "mention", "message", "poll"),
             "workflow_triggers",
         ),
     )
@@ -8107,7 +8113,7 @@ class WorkflowTrigger(Base):
     last_fired_slot: Mapped[datetime | None]
     seeded_after: Mapped[datetime | None]
     listening_until: Mapped[datetime | None]
-    #: Channels a mention trigger listens in.
+    #: Channels a mention or message trigger listens in.
     places: Mapped[list[str] | None]
     #: A poll's seen items, by key.
     state: Mapped[dict[str, Any] | None]

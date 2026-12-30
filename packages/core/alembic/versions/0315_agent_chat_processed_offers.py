@@ -1,4 +1,6 @@
-"""Keep each agent-chat follow-up's offer key across a runner restart.
+"""Keep definitive harness receipts across an agent-chat runner restart.
+
+Older workers ignore this column and keep using the scalar waiting queue.
 
 downgrade: destructive
 schema: expand
@@ -10,8 +12,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0313_agent_chat_offers"
-down_revision: str | None = "0312_named_mail_holds"
+revision: str = "0315_agent_chat_processed_offers"
+down_revision: str | None = "0314_agent_chat_offers"
 branch_labels: str | None = None
 depends_on: str | None = None
 
@@ -21,13 +23,13 @@ def upgrade() -> None:
     op.add_column(
         "agent_chat_conversation",
         sa.Column(
-            "next_items",
+            "processed_offers",
             postgresql.JSONB(),
             nullable=False,
-            server_default=sa.text("'[]'::jsonb"),
+            server_default=sa.text("'{}'::jsonb"),
         ),
     )
 
 
 def downgrade() -> None:
-    op.drop_column("agent_chat_conversation", "next_items")
+    op.drop_column("agent_chat_conversation", "processed_offers")

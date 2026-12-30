@@ -4,8 +4,14 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Hashable, Iterable
+from typing import TYPE_CHECKING
 
 from daimon.core.name_mentions import mentions_by_name
+
+import discord
+
+if TYPE_CHECKING:
+    from daimon.core.config import Settings
 
 _MENTION_TOKENS = re.compile(r"\\+|`+|<@!?([0-9]+)>")
 
@@ -101,6 +107,28 @@ def is_allowed_bot_author(
     if self_user_id is not None and author_id == self_user_id:
         return False
     return author_id in qa_bot_user_ids
+
+
+def person_wrote(
+    message: discord.Message, me: discord.ClientUser | None, settings: Settings
+) -> bool:
+    """Whether a new message is a person's own in a server, for what listens to every message:
+    no webhook, no bot but an allow-listed QA driver, no line of Discord's own (a pin, a join)."""
+    if message.guild is None or message.webhook_id is not None:
+        return False
+    if message.type not in (discord.MessageType.default, discord.MessageType.reply):
+        return False
+    return not message.author.bot or is_allowed_bot_author(
+        author_id=str(message.author.id),
+        self_user_id=None if me is None else str(me.id),
+        qa_bot_user_ids=() if settings.discord is None else settings.discord.qa_bot_user_ids,
+    )
+
+
+def mentioned_people(message: discord.Message) -> list[str]:
+    """Ids of the people a message mentions, once each: not its author, not a bot."""
+    people = (u for u in message.mentions if not u.bot and u.id != message.author.id)
+    return list(dict.fromkeys(str(u.id) for u in people))
 
 
 def is_plain_text_mention_candidate(

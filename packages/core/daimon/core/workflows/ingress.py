@@ -177,9 +177,11 @@ def _secrets(settings: Settings, encrypted: list[bytes]) -> list[str]:
     return plain
 
 
-async def _limited(
+async def over_rate_limit(
     session: AsyncSession, settings: Settings, trigger: TriggerRow, now: datetime
 ) -> bool:
+    """Whether the trigger, or its workspace's webhook and message triggers together, took
+    this minute's share of the starts loop every workspace uses."""
     limits = settings.workflows
     since = now - _MINUTE
     if await store.count_events_since(session, since=since, trigger_id=trigger.id) >= (
@@ -310,7 +312,7 @@ async def receive(
             if held < settings.workflows.webhook_per_minute:
                 await reject(409, "paused", None)
             return Reply(409, {"error": "paused"})
-        if await _limited(session, settings, trigger, now):
+        if await over_rate_limit(session, settings, trigger, now):
             await _note_limited(session, trigger, now, test)
             return Reply(429, {"error": "rate_limited"})
         payload = parse(body, headers.get("content-type", ""))
