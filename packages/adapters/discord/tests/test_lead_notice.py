@@ -160,3 +160,61 @@ async def test_named_hold_transient_errors_retry_and_disabled_delivery_refuses()
         "123",
         lambda: True,
     ) == ("refused", "Private message blocked by delivery policy")
+
+
+async def test_named_hold_global_rate_limit_restores_the_shared_http_gate() -> None:
+    import asyncio
+    import json
+    from typing import Any
+
+    from daimon.testing.hang_limit import hang_limit
+    from discord.http import HTTPClient, Route
+
+    client = HTTPClient(asyncio.get_running_loop())
+    client._global_over = asyncio.Event()  # pyright: ignore[reportPrivateUsage]
+    client._global_over.set()  # pyright: ignore[reportPrivateUsage]
+
+    class Response:
+        def __init__(self, status: int) -> None:
+            self.status = status
+            self.reason = "rate limited" if status == 429 else "OK"
+            self.headers = {"content-type": "application/json", "Via": "fake-discord"}
+
+        async def __aenter__(self) -> Response:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            pass
+
+        async def text(self, **kwargs: Any) -> str:
+            # Synthetic global 429, driven through discord.py's actual HTTP client.
+            return json.dumps({"global": True, "retry_after": 0.02}) if self.status == 429 else "{}"
+
+    class Session:
+        requests = 0
+
+        def request(self, *args: Any, **kwargs: Any) -> Response:
+            self.requests += 1
+            return Response(429 if self.requests == 1 else 200)
+
+    session = Session()
+    client._HTTPClient__session = session  # pyright: ignore[reportPrivateUsage]
+
+    class Channel:
+        async def send(self, **kwargs: Any) -> None:
+            await client.request(
+                Route("POST", "/channels/{channel_id}/messages", channel_id=20),
+                json={"content": "A mail needs you", "nonce": kwargs["nonce"]},
+            )
+
+    async def open_dm(_guild: int, _user: int) -> Any:
+        return Channel()
+
+    notifier = discord_named_hold_notifier(open_dm, lambda: False, {})
+    async with hang_limit("Discord restores its shared rate-limit gate after the notice"):
+        assert await _send_hold(
+            notifier, uuid.uuid4(), "1", "400", "https://mail.example.test/x", "123", lambda: True
+        ) == ("sent", None)
+        assert client._global_over.is_set()  # pyright: ignore[reportPrivateUsage]
+        await client.request(Route("GET", "/channels/{channel_id}", channel_id=99))
+    assert session.requests == 3

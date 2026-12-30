@@ -1,6 +1,6 @@
 # Lead intake
 
-Lead intake records project enquiries from Gmail or an explicit Discord request to register a lead. The `lead-intake` skill classifies messages and prepares a dossier. Reply text stays a labelled draft in the lead's private Discord thread. Daimon does not send email.
+Lead intake records project enquiries from Gmail or an explicit Discord request to register a lead. The `lead-intake` skill classifies messages. Reply text stays a draft in the lead's private Discord thread. Daimon never sends email.
 
 ## Operator setup
 
@@ -126,7 +126,7 @@ Intake sends notices by DM to configured owners. A notice contains no email text
 | A routed enquiry needs review. | Review it in the route's private channel. Make sure Daimon can post there. |
 | Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. The message remains in the inbox while it waits. |
 
-Recipients get a private link to held mail. Stalled sends stop by expiry or before erasure's lock wait ends; unconfirmed live holds retry up to five times. After Discord's duplicate protection window, recovery sends again rather than risk silence. Operators can list failed deliveries; intake readers, records and health cannot:
+Recipients get a private link to held mail. Unconfirmed live holds retry up to five times. After Discord's duplicate protection window, recovery sends again rather than risk silence. Operators can list failed deliveries; intake readers, records and health cannot:
 
 ```bash
 daimon leads held-issues TENANT_UUID
@@ -163,7 +163,7 @@ Lead lists apply live authorization before counting the visible page limit. Hidd
 
 Lead text, names, research, draft and resolution evidence are encrypted for up to 90 days. Reconstructed raw email, without attachments, expires after seven days. Operators can shorten both periods. The scheduler erases expired content independently of mailbox activity. Reads hide expired evidence immediately, and resume also enforces erasure.
 
-After expiry, Daimon keeps a tenant-scoped source digest and minimal ledger metadata so the same email is not processed again. Effects, remote IDs and resolution audit are erased with the content. Tenant deletion removes intake storage. Account privacy deletion removes that actor's submitted evidence and local audit/effects while retaining a replay tombstone.
+After expiry, Daimon keeps a tenant-scoped source digest and minimal ledger metadata so the same email is not processed again. Effects, remote IDs and resolution audit are erased with the content. Tenant deletion removes intake storage. Account privacy deletion removes that actor's submitted evidence and local audit/effects while retaining a replay tombstone. Erasure does not wait for Discord; one content-free card already past its final check may still arrive.
 
 A direct submit of mail that expired before a decision is dropped, even if it was ordinary mail. The expired ledger marks that mail as already seen.
 

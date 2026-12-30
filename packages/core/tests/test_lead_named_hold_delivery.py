@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import discord
 import pytest
+import structlog.testing
 from cryptography.fernet import Fernet
 from daimon.adapters.discord.lead_notice import discord_named_hold_notifier
 from daimon.core._models import LeadNamedHold, Tenant
@@ -29,7 +30,7 @@ from daimon.core.stores.lead_named_holds import (
     claim,
     due,
     issues,
-    lock_for_send,
+    ready_for_send,
     settle,
 )
 from daimon.testing.discord_surface import OfflineDiscordGateway
@@ -229,31 +230,17 @@ async def test_crash_after_accepted_send_reuses_nonce_within_window_and_retries_
         return channel
 
     notifier = discord_named_hold_notifier(open_dm, lambda: False, {})
-    accepted, release = asyncio.Event(), asyncio.Event()
-
-    async def die_after_accept(tenant_id: object, guild: str, person: str):
-        prepared = await notifier(tenant_id, guild, person)
-        assert callable(prepared)
-
-        async def attempt(url: str, nonce: str, permitted: Callable[[], bool]):
-            result = await prepared(url, nonce, permitted)
-            accepted.set()
-            await release.wait()
-            return result
-
-        return attempt
-
-    first = asyncio.create_task(
-        poll_named_holds_once(
-            sessions, fernet, die_after_accept, clock=lambda: start + timedelta(seconds=elapsed[0])
-        )
-    )
-    async with hang_limit("Discord accepts the first private card"):
-        await accepted.wait()
+    first = await claim(sessions, tenant.id, _store.digest_of(_source), "8", start)
+    assert first is not None
+    prepared = await notifier(first.tenant_id, first.guild_id, "8")
+    assert callable(prepared)
+    assert await prepared(
+        "https://mail.google.com/mail/u/owner@example.test/#all/hold-crash",
+        first.nonce,
+        lambda: True,
+    ) == (Outcome.SENT, None)
+    # The process dies before settlement. Its durable claim is all recovery has.
     assert len(gateway.events) == 1
-    first.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await first
     elapsed[0] = float(elapsed_s)
     assert (
         await poll_named_holds_once(
@@ -398,7 +385,41 @@ async def test_expiry_during_private_channel_open_prevents_outbound_request(
     assert sends == []
 
 
-async def test_private_channel_timeout_is_a_bounded_retry(
+async def test_workspace_dm_switch_is_rechecked_after_channel_open(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions, tenant, fernet, _store, _source = await _held(db_nullpool_engine, "hold-dm-off")
+    entered, release = asyncio.Event(), asyncio.Event()
+    sends: list[int] = []
+
+    async def open_dm(_guild: int, _user: int) -> Any:
+        entered.set()
+        await release.wait()
+
+        class Channel:
+            async def send(self, **_: object) -> None:
+                sends.append(1)
+
+        return Channel()
+
+    worker = asyncio.create_task(
+        poll_named_holds_once(
+            sessions, fernet, discord_named_hold_notifier(open_dm, lambda: False, {})
+        )
+    )
+    async with hang_limit("private channel opens before the final switch check"):
+        await entered.wait()
+        async with sessions() as session, session.begin():
+            await set_dm_enabled(session, tenant_id=tenant.id, enabled=False)
+    release.set()
+    assert await worker == 0
+    assert sends == []
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None and row.deliveries == {}
+
+
+async def test_private_channel_transport_timeout_retries(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
     sessions, tenant, fernet, _store, _source = await _held(db_nullpool_engine, "hold-open-timeout")
@@ -420,12 +441,11 @@ async def test_private_channel_timeout_is_a_bounded_retry(
     assert await issues(sessions, tenant.id) == []
 
 
-async def test_account_erasure_completes_when_send_hits_its_lock_budget(
+async def test_erasure_after_final_read_does_not_wait_or_restore_the_row(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
     from daimon.core.purge import purge_account
     from daimon.testing.factories import make_account, make_platform_principal
-    from daimon.testing.stopped_clock import stopped_clock
 
     sessions, tenant, fernet, _store, _source = await _held(db_nullpool_engine, "hold-send-purge")
     async with sessions() as session, session.begin():
@@ -443,7 +463,7 @@ async def test_account_erasure_completes_when_send_hits_its_lock_budget(
 
     entered, release = asyncio.Event(), asyncio.Event()
     gateway.pause_next_send(entered, release)
-    with stopped_clock() as stopped:
+    with structlog.testing.capture_logs() as logs:
         worker = asyncio.create_task(
             poll_named_holds_once(
                 sessions, fernet, discord_named_hold_notifier(open_dm, lambda: False, {})
@@ -451,53 +471,84 @@ async def test_account_erasure_completes_when_send_hits_its_lock_budget(
         )
         async with hang_limit("outbound attempt reaches transport"):
             await entered.wait()
-        erasure = asyncio.create_task(
-            purge_account(doors=(), confirmation=None, sm=sessions, account_id=account.id)
-        )
-        await stopped.advance(3)
-        async with hang_limit("erasure completes inside its real lock timeout"):
-            assert await worker == 0
-            await erasure
-    assert gateway.events == []
+            await purge_account(doors=(), confirmation=None, sm=sessions, account_id=account.id)
+        assert gateway.events == []
+        release.set()
+        assert await worker == 1
+    assert len(gateway.events) == 1
+    async with sessions() as session:
+        assert await session.scalar(select(LeadNamedHold)) is None
+    assert all(value != "8" for entry in logs for value in entry.values())
 
 
-async def test_expiry_during_rate_limited_transport_sends_no_link(
+async def test_successful_send_settles_after_a_long_platform_wait(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
     from daimon.testing.stopped_clock import stopped_clock
 
-    sessions, _tenant, fernet, _store, _source = await _held(db_nullpool_engine, "hold-rate-limit")
-    start = datetime.now(UTC)
-    async with sessions() as session, session.begin():
-        row = await session.scalar(select(LeadNamedHold).with_for_update())
-        assert row is not None
-        row.expires_at = start + timedelta(seconds=1)
-    now = [start]
-    gateway = OfflineDiscordGateway(evidence_id="expiry", channel_id=108, clock=lambda: 0.0)
-    client = discord.Client(intents=discord.Intents.none())
-    client._connection.http = cast(Any, gateway)  # pyright: ignore[reportPrivateUsage]
-    channel = discord.PartialMessageable(state=client._connection, id=108)  # pyright: ignore[reportPrivateUsage]
-
-    async def open_dm(_guild: int, _user: int) -> discord.abc.Messageable:
-        return channel
-
+    sessions, _tenant, fernet, _store, _source = await _held(db_nullpool_engine, "hold-slow")
     entered, release = asyncio.Event(), asyncio.Event()
-    gateway.pause_next_send(entered, release)
+
+    async def send(
+        _tenant: object,
+        _guild: str,
+        _person: str,
+        _url: str,
+        _nonce: str,
+        permitted: Callable[[], bool],
+    ) -> tuple[Outcome, str | None]:
+        assert permitted()
+        entered.set()
+        await release.wait()
+        return Outcome.SENT, None
+
     with stopped_clock() as stopped:
-        worker = asyncio.create_task(
-            poll_named_holds_once(
-                sessions,
-                fernet,
-                discord_named_hold_notifier(open_dm, lambda: False, {}),
-                clock=lambda: now[0],
-            )
-        )
-        async with hang_limit("rate-limited outbound attempt"):
+        worker = asyncio.create_task(poll_named_holds_once(sessions, fernet, _prepare(send)))
+        async with hang_limit("outbound attempt starts"):
             await entered.wait()
-        now[0] += timedelta(seconds=2)
-        await stopped.advance(2)
-        assert await worker == 0
-    assert gateway.events == []
+        await stopped.advance(3)
+        release.set()
+        assert await worker == 1
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None and row.deliveries["8"]["state"] == "sent"
+
+
+async def test_lost_claim_counts_one_unconfirmed_attempt(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions, tenant, _fernet, store, source = await _held(db_nullpool_engine, "hold-lost")
+    now = datetime.now(UTC)
+    first = await claim(sessions, tenant.id, store.digest_of(source), "8", now)
+    assert first is not None
+    assert first.previous == {}
+    recovered = await claim(
+        sessions, tenant.id, store.digest_of(source), "8", now + timedelta(minutes=3)
+    )
+    assert recovered is not None
+    assert recovered.previous["attempts"] == 1
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None and row.deliveries["8"]["attempts"] == 2
+    assert recovered.nonce == first.nonce
+
+
+async def test_old_claim_cannot_settle_a_recovered_claim(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions, tenant, _fernet, store, source = await _held(db_nullpool_engine, "hold-reclaimed")
+    now = datetime.now(UTC)
+    first = await claim(sessions, tenant.id, store.digest_of(source), "8", now)
+    assert first is not None
+    recovered_at = now + timedelta(minutes=3)
+    second = await claim(sessions, tenant.id, store.digest_of(source), "8", recovered_at)
+    assert second is not None
+    await settle(sessions, first, Outcome.SENT, None, recovered_at)
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None
+        assert row.deliveries["8"]["state"] == "sending"
+        assert row.deliveries["8"]["token"] == second.token
 
 
 async def test_exhausted_stale_claim_refuses_once_under_two_workers(
@@ -505,23 +556,22 @@ async def test_exhausted_stale_claim_refuses_once_under_two_workers(
 ) -> None:
     sessions, tenant, _fernet, store, source = await _held(db_nullpool_engine, "hold-stale")
     now = datetime.now(UTC)
-    first = await claim(sessions, tenant.id, store.digest_of(source), "8", now)
-    assert first is not None
-    async with sessions() as session, session.begin():
-        row = await session.scalar(select(LeadNamedHold).with_for_update())
-        assert row is not None
-        row.deliveries = {
-            "8": {
-                "state": "sending",
-                "at": (now - timedelta(minutes=3)).isoformat(),
-                "token": first.token,
-                "nonce": first.nonce,
-                "attempts": 5,
-            }
-        }
+    claims = []
+    for attempt in range(5):
+        item = await claim(
+            sessions,
+            tenant.id,
+            store.digest_of(source),
+            "8",
+            now + timedelta(minutes=3 * attempt),
+        )
+        assert item is not None
+        claims.append(item)
+    assert len({item.nonce for item in claims}) == 1
+    recovered_at = now + timedelta(minutes=15)
     recovered = await asyncio.gather(
-        claim(sessions, tenant.id, store.digest_of(source), "8", now),
-        claim(sessions, tenant.id, store.digest_of(source), "8", now),
+        claim(sessions, tenant.id, store.digest_of(source), "8", recovered_at),
+        claim(sessions, tenant.id, store.digest_of(source), "8", recovered_at),
     )
     assert recovered == [None, None]
     assert [
@@ -535,23 +585,30 @@ async def test_stopping_worker_gives_back_claim_without_wait_or_attempt(
     sessions, tenant, fernet, store, source = await _held(db_nullpool_engine, "hold-stop")
     stop = [False]
     now = datetime.now(UTC)
+    previous = {
+        "state": "retry",
+        "at": (now - timedelta(hours=2)).isoformat(),
+        "attempts": 4,
+        "nonce": "42",
+    }
+    async with sessions() as session, session.begin():
+        row = await session.scalar(select(LeadNamedHold).with_for_update())
+        assert row is not None
+        row.deliveries = {"8": previous}
 
-    async def stopping_send(
-        _tenant: object,
-        _guild: str,
-        _person: str,
-        _url: str,
-        _nonce: str,
-        _permitted: Callable[[], bool],
-    ) -> tuple[Outcome, str | None]:
+    async def prepare(_tenant: object, _guild: str, _person: str):
         stop[0] = True
-        return Outcome.GIVE_BACK, None
+
+        async def attempt(_url: str, _nonce: str, _permitted: Callable[[], bool]):
+            pytest.fail("a stopping worker must not start a send")
+
+        return attempt
 
     assert (
         await poll_named_holds_once(
             sessions,
             fernet,
-            _prepare(stopping_send),
+            prepare,
             clock=lambda: now,
             retry_after=timedelta(hours=1),
             should_stop=lambda: stop[0],
@@ -560,11 +617,11 @@ async def test_stopping_worker_gives_back_claim_without_wait_or_attempt(
     )
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
-        assert row is not None and row.deliveries == {}
-    assert (
-        await claim(sessions, tenant.id, store.digest_of(source), "8", now, timedelta(hours=1))
-        is not None
+        assert row is not None and row.deliveries == {"8": previous}
+    next_claim = await claim(
+        sessions, tenant.id, store.digest_of(source), "8", now, timedelta(hours=1)
     )
+    assert next_claim is not None and next_claim.previous == previous
 
 
 def test_every_delivery_condition_has_one_outcome() -> None:
@@ -572,7 +629,6 @@ def test_every_delivery_condition_has_one_outcome() -> None:
     assert OUTCOME_BY_CONDITION == {
         Condition.DELIVERED: Outcome.SENT,
         Condition.TEMPORARY_FAILURE: Outcome.RETRY,
-        Condition.UNCONFIRMED_TIMEOUT: Outcome.RETRY,
         Condition.PERMANENT_FAILURE: Outcome.REFUSED,
         Condition.POLICY_BLOCKED: Outcome.REFUSED,
         Condition.WORKER_STOPPING: Outcome.GIVE_BACK,
@@ -645,7 +701,7 @@ def test_every_delivery_read_uses_the_live_hold_rule() -> None:
     assert {name for path, name in found if path == "stores/lead_named_holds.py"} == {
         "due",
         "claim",
-        "lock_for_send",
+        "ready_for_send",
         "settle",
         "issues",
     }
@@ -674,20 +730,20 @@ async def test_stopping_worker_does_not_claim_rest_of_batch(
         assert permitted()
         seen.append(url)
         stop[0] = True
-        return Outcome.GIVE_BACK, None
+        return Outcome.SENT, None
 
     now = datetime.now(UTC)
     assert (
         await poll_named_holds_once(
             sessions, fernet, _prepare(send), clock=lambda: now, should_stop=lambda: stop[0]
         )
-        == 0
+        == 1
     )
     assert len(seen) == 1
-    assert len(await due(sessions, now)) == 2
+    assert len(await due(sessions, now)) == 1
     async with sessions() as session:
         rows = (await session.scalars(select(LeadNamedHold))).all()
-    assert all(row.deliveries == {} for row in rows)
+    assert sorted(row.deliveries.get("8", {}).get("state", "") for row in rows) == ["", "sent"]
     assert await issues(sessions, tenant.id) == []
 
 
@@ -719,8 +775,7 @@ async def test_erasure_after_claim_invalidates_the_send_boundary(
     assert item is not None
     async with sessions() as session, session.begin():
         assert await erase_named_holds_for_user(session, tenant.id, "8") == 1
-    async with sessions() as session, session.begin():
-        assert await lock_for_send(session, item, now) is None
+    assert not await ready_for_send(sessions, item, now)
 
 
 async def test_stopped_poller_exits_before_a_long_interval(

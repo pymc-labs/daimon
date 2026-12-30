@@ -1420,9 +1420,11 @@ class DaimonBot(commands.Bot):
         """
         self.draining = True
         if self._named_hold_poller_task is not None:
-            self._named_hold_poller_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._named_hold_poller_task
+            _, pending = await asyncio.wait(
+                {self._named_hold_poller_task}, timeout=_DRAIN_NOTICES_S
+            )
+            if pending:
+                log.warning("discord.drain_named_holds_pending", budget_s=_DRAIN_NOTICES_S)
         self._stop_write_card_refreshes()
         # Held direct messages are answered now, inside the grace window.
         self.dispatch("drain")

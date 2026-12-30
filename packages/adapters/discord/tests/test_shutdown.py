@@ -623,8 +623,8 @@ async def test_without_a_bot_token_the_process_stays_up_until_it_is_stopped() ->
         await running
 
 
-async def test_named_hold_drain_gives_back_claim_while_channel_opens(
-    db_nullpool_engine: AsyncEngine, db_clean: None
+async def test_named_hold_drain_wait_bound_leaves_claim_owner_to_finish(
+    db_nullpool_engine: AsyncEngine, db_clean: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from datetime import timedelta
     from uuid import uuid4
@@ -665,12 +665,18 @@ async def test_named_hold_drain_gives_back_claim_while_channel_opens(
     await store.capture_named_hold(config, source, "legal", ("8",))
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def open_dm(_guild: int, _user: int) -> discord.abc.Messageable:
+    async def open_dm(_guild: int, _user: int) -> Any:
         entered.set()
         await release.wait()
-        raise AssertionError("drain must cancel before a channel opens")
+
+        class Channel:
+            async def send(self, **_: object) -> None:
+                pytest.fail("a stopping worker must not send a card")
+
+        return Channel()
 
     bot = make_bot(_make_runtime())
+    monkeypatch.setattr(bot_module, "_DRAIN_NOTICES_S", 0.01)
     bot._named_hold_poller_task = asyncio.create_task(
         run_named_hold_poller(
             sessions,
@@ -680,12 +686,13 @@ async def test_named_hold_drain_gives_back_claim_while_channel_opens(
             interval_s=3600,
         )
     )  # pyright: ignore[reportPrivateUsage]
-    try:
-        async with hang_limit("named hold channel opens"):
-            await entered.wait()
-            await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]
-    finally:
-        release.set()
+    async with hang_limit("named hold channel opens"):
+        await entered.wait()
+        await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]
+    assert bot._named_hold_poller_task is not None  # pyright: ignore[reportPrivateUsage]
+    assert not bot._named_hold_poller_task.done()  # pyright: ignore[reportPrivateUsage]
+    release.set()
+    await bot._named_hold_poller_task  # pyright: ignore[reportPrivateUsage]
     item = await claim(
         sessions, tenant.id, store.digest_of(source), "8", datetime.now(UTC), timedelta(hours=1)
     )

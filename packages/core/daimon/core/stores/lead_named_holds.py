@@ -9,6 +9,8 @@ from typing import Final
 from uuid import UUID, uuid4
 
 from daimon.core._models import LeadNamedHold
+from daimon.core.erasure import PURGE_LOCK_TIMEOUT, set_purge_lock_timeout
+from daimon.core.stores.direct_messages import dm_enabled
 from daimon.core.stores.tenants import live_tenant_ids
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -32,7 +34,6 @@ REFUSAL_REASONS = frozenset(
 class Condition(StrEnum):
     DELIVERED = "delivered"
     TEMPORARY_FAILURE = "temporary_failure"
-    UNCONFIRMED_TIMEOUT = "unconfirmed_timeout"
     PERMANENT_FAILURE = "permanent_failure"
     POLICY_BLOCKED = "policy_blocked"
     WORKER_STOPPING = "worker_stopping"
@@ -52,7 +53,6 @@ class Outcome(StrEnum):
 OUTCOME_BY_CONDITION: Final = {
     Condition.DELIVERED: Outcome.SENT,
     Condition.TEMPORARY_FAILURE: Outcome.RETRY,
-    Condition.UNCONFIRMED_TIMEOUT: Outcome.RETRY,
     Condition.PERMANENT_FAILURE: Outcome.REFUSED,
     Condition.POLICY_BLOCKED: Outcome.REFUSED,
     Condition.WORKER_STOPPING: Outcome.GIVE_BACK,
@@ -67,7 +67,7 @@ def live_hold(now: datetime) -> ColumnElement[bool]:
 
 
 def may_send(row: LeadNamedHold, person: str, now: datetime, attempts: int) -> bool:
-    """The one send permission, checked under the hold row lock at every boundary."""
+    """A named, live hold with an attempt still within the limit."""
     return person in row.recipient_ids and row.expires_at > now and 0 < attempts <= MAX_ATTEMPTS
 
 
@@ -180,32 +180,33 @@ def _refuse(row: LeadNamedHold, person: str, now: datetime, reason: str) -> None
     }
 
 
-async def lock_for_send(session: AsyncSession, item: Claim, now: datetime) -> LeadNamedHold | None:
-    """Call within a transaction that remains open through the bounded outbound call."""
-    row = await session.scalar(
-        select(LeadNamedHold)
-        .where(
-            LeadNamedHold.tenant_id == item.tenant_id,
-            LeadNamedHold.source_digest == item.digest,
-            live_hold(now),
-            LeadNamedHold.tenant_id.in_(live_tenant_ids()),
+async def ready_for_send(
+    sessions: async_sessionmaker[AsyncSession], item: Claim, now: datetime
+) -> bool:
+    """Read the claim, recipient, hold and workspace switch without a row lock."""
+    async with sessions() as session:
+        row = await session.scalar(
+            select(LeadNamedHold).where(
+                LeadNamedHold.tenant_id == item.tenant_id,
+                LeadNamedHold.source_digest == item.digest,
+                live_hold(now),
+                LeadNamedHold.tenant_id.in_(live_tenant_ids()),
+            )
         )
-        .with_for_update()
-    )
-    if row is None:
-        return None
-    state = row.deliveries.get(item.recipient, {})
-    if state.get("token") != item.token or not may_send(
-        row, item.recipient, now, int(state.get("attempts", 0))
-    ):
-        return None
-    return row
+        if row is None:
+            return False
+        delivery = row.deliveries.get(item.recipient, {})
+        return (
+            delivery.get("token") == item.token
+            and may_send(row, item.recipient, now, int(delivery.get("attempts", 0)))
+            and await dm_enabled(session, tenant_id=item.tenant_id)
+        )
 
 
 def settle_locked(
     row: LeadNamedHold, item: Claim, state: Outcome, reason: str | None, now: datetime
 ) -> None:
-    """Settle while the same row lock still fences erasure and other workers."""
+    """Settle only the claim still on this row, including a final refusal."""
     previous = row.deliveries.get(item.recipient, {})
     if previous.get("token") != item.token:
         return
@@ -242,6 +243,7 @@ async def settle(
 ) -> None:
     """The permanent refusal and operator issue are one update and one commit."""
     async with sessions() as session, session.begin():
+        await set_purge_lock_timeout(session, timeout=PURGE_LOCK_TIMEOUT)
         row = await session.scalar(
             select(LeadNamedHold)
             .where(
